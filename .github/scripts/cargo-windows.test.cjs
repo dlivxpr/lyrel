@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, existsSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
@@ -9,7 +10,18 @@ const { test } = require('node:test');
 
 const root = path.resolve(__dirname, '../..');
 const wrapper = path.join(root, 'scripts/cargo-windows.ps1');
+const runner = path.join(root, 'scripts/cargo-windows-runner.ps1');
+const pin = JSON.parse(readFileSync(path.join(root, 'assets/windows/conpty/manifest.json'), 'utf8'));
+const runtimeFiles = { ...pin.files.x64, 'LICENSE-ConPTY.txt': pin.licenseSha256 };
 const windows = process.platform === 'win32';
+
+function assertPrivateConpty(directory) {
+  for (const [name, hash] of Object.entries(runtimeFiles)) {
+    const file = path.join(directory, 'conpty', pin.packageVersion, name);
+    assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex').toUpperCase(), hash, file);
+    assert.equal(existsSync(path.join(directory, name)), false, `unexpected flat ${name}`);
+  }
+}
 
 function fixture(t) {
   const dir = mkdtempSync(path.join(tmpdir(), 'lyrel-cargo-wrapper-'));
@@ -21,6 +33,15 @@ function fixture(t) {
   writeFileSync(path.join(bin, 'cargo.cjs'), `
     const fs = require('node:fs');
     fs.appendFileSync(process.env.CARGO_FIXTURE_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');
+    if (process.env.CARGO_FIXTURE_NEXTEST_METADATA) {
+      if (process.argv[2] !== 'nextest' || process.argv[3] !== 'list') process.exit(72);
+      process.stdout.write(fs.readFileSync(process.env.CARGO_FIXTURE_NEXTEST_METADATA, 'utf8'));
+      process.exitCode = 0;
+      return;
+    }
+    if (process.env.CARGO_FIXTURE_ARTIFACT) {
+      console.log(JSON.stringify({ reason: 'compiler-artifact', executable: process.env.CARGO_FIXTURE_ARTIFACT }));
+    }
     console.log(JSON.stringify({ reason: 'compiler-message', message: { rendered: 'fixture diagnostic\\n' } }));
     console.log('fixture non-JSON output');
     if (process.env.CARGO_FIXTURE_RELEASE) {
@@ -45,6 +66,9 @@ function fixture(t) {
 
 test('Windows Cargo wrapper streams rendered diagnostics before Cargo exits', { skip: !windows }, async (t) => {
   const f = fixture(t);
+  const outputDirectory = path.join(f.dir, 'custom build output');
+  mkdirSync(outputDirectory);
+  f.env.CARGO_FIXTURE_ARTIFACT = path.join(outputDirectory, 'lyrel-app.exe');
   f.env.CARGO_FIXTURE_RELEASE = path.join(f.dir, 'diagnostic-received');
   const child = spawn('pwsh', ['-NoProfile', '-File', wrapper, 'test', '--locked', '--lib'], {
     cwd: root, env: f.env, stdio: ['ignore', 'pipe', 'pipe'],
@@ -69,6 +93,7 @@ test('Windows Cargo wrapper streams rendered diagnostics before Cargo exits', { 
   const calls = readFileSync(f.env.CARGO_FIXTURE_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length, 1, 'test execution must not invoke Cargo a second time');
   assert.ok(calls[0].includes('profile.test.package.lyrel.opt-level=0'));
+  assertPrivateConpty(outputDirectory);
 });
 
 test('Windows Cargo wrapper preserves a failed Cargo exit status', { skip: !windows }, (t) => {
@@ -79,6 +104,42 @@ test('Windows Cargo wrapper preserves a failed Cargo exit status', { skip: !wind
   assert.equal(result.status, 37, result.stdout + result.stderr);
   const args = JSON.parse(readFileSync(f.env.CARGO_FIXTURE_CALLS, 'utf8').trim());
   assert.ok(!args.some(arg => arg.startsWith('profile.test.')));
+});
+
+test('Windows Cargo runner stages the private runtime before the test starts', { skip: !windows }, (t) => {
+  const f = fixture(t);
+  const probe = path.join(f.dir, 'runtime probe.ps1');
+  const checks = Object.keys(runtimeFiles).map(name =>
+    `if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'conpty/${pin.packageVersion}/${name}') -PathType Leaf)) { exit 37 }`
+  );
+  writeFileSync(probe, [...checks, 'exit 0'].join('\n'));
+  const result = spawnSync('pwsh', ['-NoProfile', '-File', runner, probe], {
+    cwd: root, env: f.env, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assertPrivateConpty(f.dir);
+});
+
+test('Windows nextest stages the private runtime for test and non-test binaries', { skip: !windows }, (t) => {
+  const f = fixture(t);
+  const target = path.join(f.dir, 'custom target');
+  const profile = path.join(target, 'custom-debug');
+  const deps = path.join(profile, 'deps');
+  mkdirSync(deps, { recursive: true });
+  f.env.CARGO_FIXTURE_NEXTEST_METADATA = path.join(f.dir, 'binaries.json');
+  writeFileSync(f.env.CARGO_FIXTURE_NEXTEST_METADATA, JSON.stringify({
+    'rust-binaries': { 'test-bin': { 'binary-path': path.join(deps, 'test-bin.exe') } },
+    'rust-build-meta': {
+      'target-directory': target,
+      'non-test-binaries': { 'fixture-package': [{ path: 'custom-debug/lyrel-app.exe' }] },
+    },
+  }));
+  const result = spawnSync('pwsh', ['-NoProfile', '-File', wrapper, 'nextest', 'run', '--no-run'], {
+    cwd: root, env: f.env, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assertPrivateConpty(deps);
+  assertPrivateConpty(profile);
 });
 
 test('Windows Cargo wrapper rejects equal-length corruption before invoking Cargo', { skip: !windows }, (t) => {

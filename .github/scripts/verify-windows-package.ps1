@@ -16,6 +16,7 @@
 # 在仓库根目录运行：& ./.github/scripts/verify-windows-package.ps1 <arch> [version]
 # version 默认使用根 Cargo.toml，与打包脚本相同。
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../../scripts/conpty-staging.ps1')
 
 $Arch = $args[0]
 if (-not $Arch) { throw "usage: verify-windows-package.ps1 <arch> [version]" }
@@ -119,7 +120,9 @@ function Assert-BinaryArchitecture([string]$path, [string]$label) {
 # Microsoft ships conpty.dll and OpenConsole.exe as one supported unit. Check
 # the pinned architecture, version and bytes in the actual package, including
 # its MIT notice; a same-version damaged pair is not a valid payload.
-$ConptyManifest = Get-Content -LiteralPath 'assets/windows/conpty/manifest.json' -Raw | ConvertFrom-Json
+$ConptyManifest = Get-PinnedConptyManifest
+$ConptyRelativeDirectory = Get-ConptyRelativeDirectory $ConptyManifest.packageVersion
+$ConptyFiles = @('conpty.dll', 'OpenConsole.exe', 'LICENSE-ConPTY.txt')
 $ConptyArch = @{ 'x86_64' = 'x64' }[$Arch]
 function Assert-ConptyPair([string]$directory, [string]$label) {
     $manifestPath = Join-Path $directory 'ConPTY-manifest.json'
@@ -129,28 +132,48 @@ function Assert-ConptyPair([string]$directory, [string]$label) {
               (Get-FileHash -LiteralPath 'assets/windows/conpty/manifest.json' -Algorithm SHA256).Hash) {
         Fail "$label carries a target ConPTY manifest that differs from the release pin"
     }
-    $versions = @{}
+    foreach ($file in $ConptyFiles) {
+        if (Test-Path -LiteralPath (Join-Path $directory $file)) {
+            Fail "$label carries a legacy flat ConPTY entry: $file"
+        }
+    }
+    $privateRoot = Join-Path $directory 'conpty'
+    $runtimeDirectory = Join-Path $directory $ConptyRelativeDirectory
+    if (Test-Path -LiteralPath $privateRoot -PathType Container) {
+        foreach ($entry in Get-ChildItem -LiteralPath $privateRoot -Force) {
+            if (-not $entry.PSIsContainer -or $entry.Name -cne $ConptyManifest.packageVersion) {
+                Fail "$label carries an unexpected ConPTY entry: conpty/$($entry.Name)"
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $runtimeDirectory -PathType Container)) {
+        Fail "$label is missing the private ConPTY directory $ConptyRelativeDirectory"
+        return
+    }
+    foreach ($entry in Get-ChildItem -LiteralPath $runtimeDirectory -Force) {
+        if ($entry.PSIsContainer -or $entry.Name -cnotin $ConptyFiles) {
+            Fail "$label carries an unexpected ConPTY entry: $ConptyRelativeDirectory/$($entry.Name)"
+        }
+    }
     foreach ($file in 'conpty.dll', 'OpenConsole.exe') {
-        $path = Join-Path $directory $file
+        $path = Join-Path $runtimeDirectory $file
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             Fail "$label is missing the bundled $file"
-            return
+            continue
         }
-        $versions[$file] = (Get-Item -LiteralPath $path).VersionInfo.FileVersion
-        if ($versions[$file] -ne $ConptyManifest.fileVersion) {
-            Fail "$label carries $file version '$($versions[$file])', expected '$($ConptyManifest.fileVersion)'"
+        Assert-BinaryArchitecture $path "$label $file"
+        $fileVersion = (Get-Item -LiteralPath $path).VersionInfo.FileVersion
+        if ($fileVersion -ne $ConptyManifest.fileVersion) {
+            Fail "$label carries $file version '$fileVersion', expected '$($ConptyManifest.fileVersion)'"
         }
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $ConptyManifest.files.$ConptyArch.$file) {
             Fail "$label carries $file with a SHA-256 mismatch"
         }
     }
-    if ($versions['conpty.dll'] -ne $versions['OpenConsole.exe']) {
-        Fail ("$label carries a mismatched ConPTY pair: conpty.dll is " +
-              "$($versions['conpty.dll']), OpenConsole.exe is $($versions['OpenConsole.exe'])")
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $directory 'LICENSE-ConPTY.txt') -PathType Leaf)) {
+    $licensePath = Join-Path $runtimeDirectory 'LICENSE-ConPTY.txt'
+    if (-not (Test-Path -LiteralPath $licensePath -PathType Leaf)) {
         Fail "$label ships the bundled ConPTY without its MIT notice"
-    } elseif ((Get-FileHash -LiteralPath (Join-Path $directory 'LICENSE-ConPTY.txt') -Algorithm SHA256).Hash -ne $ConptyManifest.licenseSha256) {
+    } elseif ((Get-FileHash -LiteralPath $licensePath -Algorithm SHA256).Hash -ne $ConptyManifest.licenseSha256) {
         Fail "$label carries a ConPTY MIT notice with a SHA-256 mismatch"
     }
 }
@@ -198,14 +221,21 @@ if (-not (Test-Path -LiteralPath $Zip)) {
     $managed = @(
         'lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe', '.lyrel-portable',
         'completions', 'server', 'LICENSE.txt', 'README.md',
-        'conpty.dll', 'OpenConsole.exe', 'LICENSE-ConPTY.txt', 'ConPTY-manifest.json'
+        'conpty', 'ConPTY-manifest.json'
     )
-    $roots = @($entries |
-        ForEach-Object { ($_ -split '[\\/]', 2)[0] } |
-        Sort-Object -Unique)
-    foreach ($root in $roots) {
-        if ($managed -notcontains $root) {
+    $conptyEntries = @('conpty/', "$ConptyRelativeDirectory/") +
+        @($ConptyFiles | ForEach-Object { "$ConptyRelativeDirectory/$_" })
+    $seenConpty = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $entries) {
+        $root = ($entry -split '[\\/]', 2)[0]
+        if ($root -cnotin $managed) {
             Fail "the portable archive has a top-level entry the updater rejects: $root"
+        } elseif ($root -ceq 'conpty') {
+            if ($entry -cnotin $conptyEntries) {
+                Fail "the portable archive contains an unexpected ConPTY entry: $entry"
+            } elseif (-not $seenConpty.Add($entry)) {
+                Fail "the portable archive repeats a ConPTY entry: $entry"
+            }
         }
     }
 

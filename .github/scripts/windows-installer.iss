@@ -8,6 +8,7 @@
 ;   /DOutputDir=<abs path>  where the setup exe is written
 ;   /DOutputName=<basename> setup exe filename, without ".exe"
 ;   /DArchitectures=<id>    Inno architecture: x64compatible
+;   /DConptyVersion and the three ConPTY SHA-256 defines describe the private runtime.
 ;
 ; Defaults to a per-user install ({localappdata}\Programs\lyrel — no UAC
 ; prompt), with an "install for all users" escape hatch in the dialog. The
@@ -23,6 +24,18 @@
 #ifndef Architectures
   #error Missing /DArchitectures — this script is meant to be compiled via bundle-windows.ps1
 #endif
+#ifndef ConptyVersion
+  #error Missing /DConptyVersion
+#endif
+#ifndef ConptyLicenseSha256
+  #error Missing /DConptyLicenseSha256
+#endif
+#ifndef ConptyDllSha256
+  #error Missing /DConptyDllSha256
+#endif
+#ifndef OpenConsoleSha256
+  #error Missing /DOpenConsoleSha256
+#endif
 
 [Setup]
 ; lyrel 使用独立 AppId；后续升级保持此值，不接管其他产品的安装。
@@ -33,6 +46,8 @@ AppVerName=lyrel
 UninstallDisplayName=lyrel
 AppVersion={#AppVersion}
 VersionInfoVersion={#VersionInfoVersion}
+; An updated helper leaves the DLL lock check to this Setup preflight.
+VersionInfoDescription=lyrel Setup (ConPTY preflight v1)
 AppPublisher=dlivxpr
 AppPublisherURL=https://github.com/dlivxpr/lyrel
 AppSupportURL=https://github.com/dlivxpr/lyrel/issues
@@ -58,6 +73,9 @@ WizardStyle=modern
 ; PrepareToInstall below; keep the Restart Manager as a backstop but don't let
 ; it relaunch anything (the GUI respawns the daemon itself on next start).
 CloseApplications=yes
+; PrepareToInstall checks the target version directory. Locks on a different
+; version or a legacy root DLL do not prevent writing the new payload.
+CloseApplicationsFilterExcludes=conpty.dll,OpenConsole.exe
 RestartApplications=no
 
 [Tasks]
@@ -81,14 +99,8 @@ Source: "{#StageDir}\lyrel-updater.exe"; DestDir: "{app}"; Flags: ignoreversion 
 ; updates. The portable archive is created before the marker enters the stage.
 Source: "{#StageDir}\.lyrel-inno-install"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\completions\*"; DestDir: "{app}\completions"; Flags: ignoreversion recursesubdirs
-; Microsoft's redistributable ConPTY. It has to land in {app} rather than a
-; subdirectory: `portable-pty` finds it through the DLL search path, which
-; starts at the directory of the executable that loads it (the daemon is
-; {app}\lyrel-app.exe). The two files are a matched pair — never update one
-; alone. See assets\windows\conpty\README.md.
-Source: "{#StageDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\LICENSE-ConPTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+; Matching runtime directories are immutable and shared across Lyrel releases.
+Source: "{#StageDir}\conpty\{#ConptyVersion}\*"; DestDir: "{app}\conpty\{#ConptyVersion}"; Flags: ignoreversion; Check: ShouldInstallConpty
 Source: "{#StageDir}\ConPTY-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -115,6 +127,8 @@ Root: HKA; Subkey: "Software\Classes\CLSID\{{{#ToastActivator}}"; Flags: uninsde
 Root: HKA; Subkey: "Software\Classes\CLSID\{{{#ToastActivator}}\LocalServer32"; ValueType: string; ValueData: """{app}\lyrel-app.exe"""; Flags: uninsdeletekey
 
 [Run]
+; Retire old files only after Setup has installed the new runtime and binaries.
+Filename: "{app}\lyrel-app.exe"; Parameters: "--retire-conpty"; Flags: runhidden waituntilterminated
 ; The registry shape lives in core::explorer_context_menu, not here: the app
 ; reads those same keys to decide whether an existing registration still points
 ; at this install, and two hand-kept copies of the layout would drift. Runs
@@ -146,27 +160,51 @@ Filename: "{app}\lyrel-app.exe"; Parameters: "--stop-daemon --update-install-dir
 Filename: "{app}\lyrel-app.exe"; Parameters: "--unregister-explorer-menu"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterExplorerMenu"
 
 [Code]
-(* Gracefully stop the persistent daemon before we overwrite lyrel-app.exe. We can't
-  run the *installed* binary here — on an upgrade from an older build it may not
-  understand --stop-daemon and would launch the GUI instead — so we extract the
-  *new* lyrel-app.exe to {tmp} and run that. It connects to the running daemon, hangs
-  up every shell, waits for it to exit (releasing the file lock), then returns
-  without opening a window. Naming {app} widens the stop into "make this directory
-  replaceable": ConPTY hosts (OpenConsole.exe) orphaned by a daemon that never got
-  to shut down keep the installed images open — invisible to the daemon stop, fatal
-  to the DeleteFile below — so anything still running from {app} is terminated and
-  the call waits until the images there actually open for writing. Best effort: any
-  failure falls through to the Restart Manager backstop, and a fresh install simply
-  has nothing to stop. *)
+var
+  ReuseConpty: Boolean;
+
+function ShouldInstallConpty(): Boolean;
+begin
+  Result := not ReuseConpty;
+end;
+
+function InstalledConptyMatches(const Dir: String): Boolean;
+begin
+  try
+    Result :=
+      (CompareText(GetSHA256OfFile(Dir + '\conpty.dll'), '{#ConptyDllSha256}') = 0) and
+      (CompareText(GetSHA256OfFile(Dir + '\OpenConsole.exe'), '{#OpenConsoleSha256}') = 0) and
+      (CompareText(GetSHA256OfFile(Dir + '\LICENSE-ConPTY.txt'), '{#ConptyLicenseSha256}') = 0);
+  except
+    Result := False;
+  end;
+end;
+
+(* Setup owns target-runtime preflight. The legacy root DLL is never replaced.
+  Run the new helper from {tmp} so older installations can migrate. *)
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
+  Dir, RuntimeDir, Args: String;
   ResultCode: Integer;
 begin
-  ExtractTemporaryFile('lyrel-app.exe');
-  Exec(ExpandConstant('{tmp}\lyrel-app.exe'),
-       '--stop-daemon --update-install-dir "' + ExpandConstant('{app}') + '"', '',
-       SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
+  Dir := ExpandConstant('{app}');
+  if not DirExists(Dir) then
+    exit;
+  RuntimeDir := Dir + '\conpty\{#ConptyVersion}';
+  ReuseConpty := InstalledConptyMatches(RuntimeDir);
+  if ReuseConpty then
+    Log('Reusing the verified ConPTY runtime at ' + RuntimeDir)
+  else if DirExists(RuntimeDir) or FileExists(RuntimeDir) then
+  begin
+    Result := 'The ConPTY runtime at "' + RuntimeDir + '" is incomplete or damaged. Close Lyrel and remove this version directory before retrying.';
+    exit;
+  end;
+  Args := '--stop-daemon --leave-legacy-conpty --update-install-dir "' + Dir + '"';
+  ExtractTemporaryFile('lyrel-app.exe');
+  if not Exec(ExpandConstant('{tmp}\lyrel-app.exe'), Args, '',
+              SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    Result := 'Could not prepare the lyrel installation for replacement. Close applications using files in "' + Dir + '" and try again.';
 end;
 
 (* Take {app} back out of the user's PATH.

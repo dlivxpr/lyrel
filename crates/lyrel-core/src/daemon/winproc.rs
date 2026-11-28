@@ -182,6 +182,7 @@ mod ctrl_c_tests {
     /// and the shell outlives the deadline. Nothing here reads a message, so it
     /// holds on a non-English Windows too.
     fn interruptible() -> bool {
+        crate::daemon::conpty::ensure_prepared().expect("load the pinned ConPTY");
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: 24,

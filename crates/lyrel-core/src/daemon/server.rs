@@ -395,6 +395,14 @@ pub fn run_daemon() -> anyhow::Result<()> {
     result
 }
 
+/// Windows headless-server entry point. Only this binary accepts the flat
+/// Windows SSH server distribution layout.
+#[cfg(windows)]
+pub fn run_windows_server_daemon() -> anyhow::Result<()> {
+    crate::daemon::conpty::select_server_runtime()?;
+    run_daemon()
+}
+
 /// A GUI-launched macOS process commonly inherits a 256-descriptor soft
 /// limit. Each pane and desktop/phone connection owns several descriptors;
 /// around fifty tabs can leave accept() enough room for a socket but not
@@ -680,31 +688,6 @@ pub fn control_services() -> crate::host::server::Services {
     }
 }
 
-/// Say which pseudoconsole this daemon's panes will run on.
-///
-/// `portable-pty` loads a sideloaded `conpty.dll` if one sits beside the
-/// running executable — and lyrel requires that pinned one: `daemon::conpty`
-/// verifies the set before a pane starts and refuses the in-box conhost, so a
-/// missing file here means panes that will not start, never a silent
-/// fallback. The choice still belongs in the log: the pane error says what to
-/// restore, and this line says it before the first pane has to ask.
-#[cfg(windows)]
-fn report_conpty_host() {
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("conpty.dll")));
-    match bundled {
-        Some(path) if path.is_file() => {
-            log::info!("panes use the bundled ConPTY at {}", path.display())
-        }
-        _ => log::warn!(
-            "no conpty.dll beside this executable; panes will refuse to start until the pinned \
-             ConPTY set (conpty.dll, OpenConsole.exe, LICENSE-ConPTY.txt) from the matching lyrel \
-             release is restored next to this executable"
-        ),
-    }
-}
-
 /// `alone` says this process holds the single-server seat. It decides how the
 /// endpoint left by whoever was here before may be dealt with — see
 /// [`transport::clear_endpoint_before_bind`].
@@ -715,9 +698,6 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
 
     let listener = transport::bind()?;
     log::info!("daemon listening on {}", transport::endpoint_display());
-
-    #[cfg(windows)]
-    report_conpty_host();
 
     crate::daemon::pidfile::write_current();
 

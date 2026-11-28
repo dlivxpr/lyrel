@@ -1,4 +1,4 @@
-# Streams Cargo diagnostics and stages the pinned ConPTY beside reported binaries.
+# Streams Cargo diagnostics and stages the pinned ConPTY under conpty/<packageVersion>/ beside reported binaries.
 # Usage: pwsh scripts/cargo-windows.ps1 build|test|t-lib|t-core|... [Cargo arguments]
 #        pwsh scripts/cargo-windows.ps1 nextest run [nextest arguments]
 $ErrorActionPreference = 'Stop'

@@ -384,6 +384,8 @@ mod conpty_contract {
     use std::fs;
     use std::path::Path;
 
+    use lyrel_core::conpty_files::runtime_directory;
+
     /// The pinned manifest bytes double as a valid target manifest: the
     /// staged pair beside this test executable is the pinned pair.
     const PINNED_MANIFEST: &[u8] = include_bytes!("../../../assets/windows/conpty/manifest.json");
@@ -394,21 +396,22 @@ mod conpty_contract {
             .parent()
             .unwrap()
             .to_path_buf();
-        fs::read(directory.join(name)).expect(
-            "lyrel-core's build script stages the pinned ConPTY files beside every test executable",
+        fs::read(runtime_directory(&directory).join(name)).expect(
+            "the Windows Cargo wrapper stages the pinned ConPTY files beside every test executable",
         )
     }
 
+    fn write_runtime(root: &Path) {
+        let directory = runtime_directory(root);
+        fs::create_dir_all(&directory).unwrap();
+        for name in ["conpty.dll", "OpenConsole.exe", "LICENSE-ConPTY.txt"] {
+            fs::write(directory.join(name), staged(name)).unwrap();
+        }
+    }
+
     fn payload(root: &Path, manifest: &[u8]) {
-        fs::create_dir_all(root).unwrap();
+        write_runtime(root);
         fs::write(root.join("ConPTY-manifest.json"), manifest).unwrap();
-        fs::write(root.join("conpty.dll"), staged("conpty.dll")).unwrap();
-        fs::write(root.join("OpenConsole.exe"), staged("OpenConsole.exe")).unwrap();
-        fs::write(
-            root.join("LICENSE-ConPTY.txt"),
-            staged("LICENSE-ConPTY.txt"),
-        )
-        .unwrap();
     }
 
     #[test]
@@ -421,18 +424,7 @@ mod conpty_contract {
     #[test]
     fn rejects_a_missing_target_manifest() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path()).unwrap();
-        fs::write(root.path().join("conpty.dll"), staged("conpty.dll")).unwrap();
-        fs::write(
-            root.path().join("OpenConsole.exe"),
-            staged("OpenConsole.exe"),
-        )
-        .unwrap();
-        fs::write(
-            root.path().join("LICENSE-ConPTY.txt"),
-            staged("LICENSE-ConPTY.txt"),
-        )
-        .unwrap();
+        write_runtime(root.path());
         let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
         assert!(error.contains("ConPTY-manifest.json"), "{error}");
     }
@@ -475,7 +467,7 @@ mod conpty_contract {
     fn rejects_a_missing_pair_member() {
         let root = tempfile::tempdir().unwrap();
         payload(root.path(), PINNED_MANIFEST);
-        fs::remove_file(root.path().join("OpenConsole.exe")).unwrap();
+        fs::remove_file(runtime_directory(root.path()).join("OpenConsole.exe")).unwrap();
         let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
         assert!(error.contains("OpenConsole.exe"), "{error}");
     }
@@ -487,7 +479,7 @@ mod conpty_contract {
         let mut damaged = staged("conpty.dll");
         let last = damaged.len() - 1;
         damaged[last] ^= 0xff;
-        fs::write(root.path().join("conpty.dll"), damaged).unwrap();
+        fs::write(runtime_directory(root.path()).join("conpty.dll"), damaged).unwrap();
         let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
         assert!(error.contains("SHA-256 mismatch"), "{error}");
     }
@@ -500,6 +492,50 @@ mod conpty_contract {
         payload(root.path(), &serde_json::to_vec(&manifest).unwrap());
         let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
         assert!(error.contains("missing a digest"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_private_runtime_with_another_version_directory() {
+        let root = tempfile::tempdir().unwrap();
+        payload(root.path(), PINNED_MANIFEST);
+        fs::create_dir(root.path().join("conpty/0.0.0")).unwrap();
+        let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
+        assert!(
+            error.contains("unexpected entry in the portable ConPTY root"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_manifest_package_version_that_is_not_numeric() {
+        let mut manifest: serde_json::Value = serde_json::from_slice(PINNED_MANIFEST).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_runtime(root.path());
+        for version in ["../escape", "1.2", "1.2.3.4", "1..3", "1.2.３"] {
+            manifest["packageVersion"] = version.into();
+            fs::write(
+                root.path().join("ConPTY-manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
+            assert!(
+                error.contains("invalid target ConPTY manifest packageVersion"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_payload_mixing_private_and_flat_runtime_files() {
+        let root = tempfile::tempdir().unwrap();
+        payload(root.path(), PINNED_MANIFEST);
+        fs::write(root.path().join("conpty.dll"), staged("conpty.dll")).unwrap();
+        let error = crate::windows::verify_portable_conpty(root.path()).unwrap_err();
+        assert!(
+            error.contains("mixes private and flat ConPTY files"),
+            "{error}"
+        );
     }
 }
 

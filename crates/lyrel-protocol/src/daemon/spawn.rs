@@ -1259,14 +1259,16 @@ const REAP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// (except the caller), then waits until the replaceable images there can be
 /// opened for writing. An error names what is still locked, so the update log
 /// finally says *why* an upgrade could not replace its files.
+/// Private-runtime updates leave ConPTY files alone. An OpenConsole host
+/// launched by a foreign process can still be running from an older runtime.
 #[cfg(windows)]
-pub fn stop_for_update(install_dir: &Path) -> Result<(), String> {
+pub fn stop_for_update(install_dir: &Path, replace_legacy_conpty: bool) -> Result<(), String> {
     use crate::daemon::winproc;
 
     stop();
 
     let deadline = Instant::now() + UPDATE_CLEAR_TIMEOUT;
-    let holdouts = winproc::processes_running_from(install_dir);
+    let holdouts = winproc::processes_running_from(install_dir, replace_legacy_conpty);
     for &pid in &holdouts {
         log::warn!(
             "terminating pid {pid} still running from {}",
@@ -1275,18 +1277,21 @@ pub fn stop_for_update(install_dir: &Path) -> Result<(), String> {
     }
     winproc::terminate_and_wait_all(&holdouts, deadline);
 
-    wait_until_images_unlocked(install_dir, deadline)
+    wait_until_images_unlocked(install_dir, deadline, replace_legacy_conpty)
 }
 
 #[cfg(windows)]
 const UPDATE_CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Waits until every .exe and .dll directly in `dir` can be opened for
-/// writing — the same access an installer needs to replace it. Only the top
-/// level: that is where the locked images (lyrel-app.exe, OpenConsole.exe,
-/// conpty.dll) live, and a recursive sweep would stall on unrelated content.
+/// writing — the same access an installer needs to replace it. Versioned
+/// ConPTY folders are managed separately and never probed recursively.
 #[cfg(windows)]
-fn wait_until_images_unlocked(dir: &Path, deadline: Instant) -> Result<(), String> {
+fn wait_until_images_unlocked(
+    dir: &Path,
+    deadline: Instant,
+    replace_legacy_conpty: bool,
+) -> Result<(), String> {
     // Never probe our own image: the legitimate callers run from a staged
     // copy outside `dir`, but if someone invokes the *installed* binary with
     // this flag, its own image can never open for writing and the wait would
@@ -1296,6 +1301,13 @@ fn wait_until_images_unlocked(dir: &Path, deadline: Instant) -> Result<(), Strin
         .map_err(|error| format!("reading {}: {error}", dir.display()))?
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| {
+            replace_legacy_conpty
+                || !path.file_name().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("conpty.dll")
+                        || name.eq_ignore_ascii_case("OpenConsole.exe")
+                })
+        })
         .filter(|path| {
             path.extension()
                 .and_then(|ext| ext.to_str())

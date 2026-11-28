@@ -32,6 +32,104 @@ use std::ffi::OsString;
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn validate_server_status(
+    status: &lyrel_core::daemon::control::ServerStatus,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    if status.control_version != lyrel_core::daemon::control::CONTROL_VERSION {
+        return Err(format!(
+            "the relaunched daemon speaks control v{}, expected v{}",
+            status.control_version,
+            lyrel_core::daemon::control::CONTROL_VERSION
+        ));
+    }
+    if status.protocol_version != lyrel_core::daemon::protocol::PROTOCOL_VERSION {
+        return Err(format!(
+            "the relaunched daemon speaks pane protocol {}, expected {}",
+            status.protocol_version,
+            lyrel_core::daemon::protocol::PROTOCOL_VERSION
+        ));
+    }
+    if let Some(expected) = expected_version
+        && status.build != expected.trim_start_matches('v')
+    {
+        return Err(format!(
+            "the relaunched daemon reports build {}, expected {}",
+            status.build, expected
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn verify_installation_health(expected_version: Option<&str>) -> Result<(), String> {
+    let deadline = Instant::now() + HEALTH_CHECK_TIMEOUT;
+    let hello = lyrel_core::daemon::control::ControlHello::host_rpc("lyrel-updater", "local");
+    loop {
+        let last_error = match lyrel_core::client::ControlClient::connect(&hello) {
+            Ok(client) => {
+                let result = match client
+                    .request(lyrel_core::daemon::control::ControlRequest::Status)
+                {
+                    Ok(lyrel_core::daemon::control::ReplyOk::Status(status)) => {
+                        validate_server_status(&status, expected_version)
+                    }
+                    Ok(reply) => Err(format!(
+                        "the daemon returned an unexpected status reply: {reply:?}"
+                    )),
+                    Err(error) => Err(format!("querying the relaunched daemon status: {error}")),
+                };
+                client.close();
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                }
+            }
+            Err(error) => format!("connecting to the relaunched daemon: {error}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("{last_error} after {HEALTH_CHECK_TIMEOUT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod health_tests {
+    use super::*;
+
+    fn status(build: &str) -> lyrel_core::daemon::control::ServerStatus {
+        lyrel_core::daemon::control::ServerStatus {
+            pid: 1,
+            uptime_secs: 1,
+            panes: 0,
+            control_version: lyrel_core::daemon::control::CONTROL_VERSION,
+            protocol_version: lyrel_core::daemon::protocol::PROTOCOL_VERSION,
+            build: build.to_string(),
+            socket: String::new(),
+        }
+    }
+
+    #[test]
+    fn health_accepts_matching_protocol_and_build() {
+        assert!(validate_server_status(&status("0.5.1"), Some("v0.5.1")).is_ok());
+    }
+
+    #[test]
+    fn health_rejects_mismatched_protocol_or_build() {
+        let mut wrong_build = status("0.5.0");
+        assert!(validate_server_status(&wrong_build, Some("0.5.1")).is_err());
+
+        wrong_build.protocol_version += 1;
+        assert!(validate_server_status(&wrong_build, None).is_err());
+    }
+}
 
 /// The named options every install verb accepts after its positional
 /// arguments.

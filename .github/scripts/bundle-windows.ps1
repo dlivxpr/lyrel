@@ -7,11 +7,12 @@
 # Fonts are embedded via include_bytes! and the app icon is compiled into the
 # executable as a resource (see build.rs). So the payload is lyrel-app.exe plus a
 # sibling completions\ dir (loaded at runtime — see terminal::signature), the
-# bundled ConPTY pair (loaded by the DLL search path — see below) and the
-# license/readme. Windows release artifacts are intentionally unsigned. The
+# bundled ConPTY runtime under conpty/<packageVersion>/, the pinned manifest
+# and the license/readme. Windows release artifacts are intentionally unsigned. The
 # in-app updater verifies the published SHA-256 checksum and PE file version
 # before and after waiting for the GUI to exit.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../../scripts/conpty-staging.ps1')
 
 $Target = $args[0]
 $Arch   = $args[1]
@@ -46,43 +47,21 @@ Copy-Item "assets/completions/LICENSE-Fig.txt" "$Stage/completions/"
 Copy-Item LICENSE "$Stage/LICENSE.txt"
 Copy-Item README.md "$Stage/README.md"
 
-# Microsoft's redistributable ConPTY, which `portable-pty` prefers over the
-# in-box conhost when it sits beside the running executable — and the daemon is
-# `lyrel-app.exe --daemon`, so beside it is exactly here. The in-box host
-# swallows a pane's OSC 11 background query (#345); this pair forwards it. The
-# pair is prepared out-of-band by scripts/prepare-conpty.ps1 (pinned nupkg,
-# verified against assets/windows/conpty/manifest.json); packaging consumes
-# that verified tree the same way the build does — via LYREL_CONPTY_DIR or the
-# default .conpty/ — and never downloads anything itself. The two files are
-# one unit, so a missing half or a pair that drifts from the pinned version is
-# an error rather than a warning. See assets/windows/conpty/README.md.
+# Stage Microsoft's pinned redistributable in its private version directory.
+# Both binaries and the MIT notice are verified against the repository pin.
 $ConptyArch = @{ 'x86_64-pc-windows-msvc' = 'x64' }[$Target]
 if (-not $ConptyArch) { throw "no prepared ConPTY for $Target - see assets/windows/conpty/README.md" }
-$ConptyDir = if ($env:LYREL_CONPTY_DIR) { $env:LYREL_CONPTY_DIR } else { '.conpty' }
-$ConptyManifest = Get-Content -LiteralPath 'assets/windows/conpty/manifest.json' -Raw | ConvertFrom-Json
-foreach ($File in 'conpty.dll', 'OpenConsole.exe') {
-    $Source = Join-Path $ConptyDir "$ConptyArch/$File"
-    if (-not (Test-Path $Source)) { throw "missing prepared ConPTY file: $Source - run: pwsh scripts/prepare-conpty.ps1" }
-    $SourceVersion = (Get-Item -LiteralPath $Source).VersionInfo.FileVersion
+$ConptyManifest = Get-PinnedConptyManifest
+$ConptyFiles = @(Get-PinnedConptyFiles -Manifest $ConptyManifest)
+foreach ($File in $ConptyFiles) {
+    if ($File.Name -eq 'LICENSE-CONPTY.txt') { continue }
+    $SourceVersion = (Get-Item -LiteralPath $File.Source).VersionInfo.FileVersion
     if ($SourceVersion -ne $ConptyManifest.fileVersion) {
-        throw "prepared $File reports FileVersion '$SourceVersion', manifest requires '$($ConptyManifest.fileVersion)' ($Source) - run: pwsh scripts/prepare-conpty.ps1"
-    }
-    $ExpectedHash = $ConptyManifest.files.$ConptyArch.$File
-    if ((Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ne $ExpectedHash) {
-        throw "prepared ConPTY SHA-256 mismatch: $Source - run: pwsh scripts/prepare-conpty.ps1"
-    }
-    Copy-Item $Source "$Stage/$File"
-    if ((Get-FileHash -LiteralPath "$Stage/$File" -Algorithm SHA256).Hash -ne $ExpectedHash) {
-        throw "staged ConPTY SHA-256 mismatch: $Stage/$File"
+        throw "prepared $($File.Name) reports FileVersion '$SourceVersion', manifest requires '$($ConptyManifest.fileVersion)' ($($File.Source)) - run: pwsh scripts/prepare-conpty.ps1"
     }
 }
-$ConptyLicense = Join-Path $ConptyDir 'LICENSE-ConPTY.txt'
-if (-not (Test-Path $ConptyLicense)) { throw "missing prepared ConPTY license: $ConptyLicense - run: pwsh scripts/prepare-conpty.ps1" }
-if ((Get-FileHash -LiteralPath $ConptyLicense -Algorithm SHA256).Hash -ne $ConptyManifest.licenseSha256) {
-    throw "prepared ConPTY MIT notice SHA-256 mismatch: $ConptyLicense - run: pwsh scripts/prepare-conpty.ps1"
-}
-Copy-Item $ConptyLicense "$Stage/LICENSE-ConPTY.txt"
-# The archive checksum authenticates the target pin for older updater helpers.
+Copy-PinnedConptyFiles -Directory $Stage -Files $ConptyFiles
+# The release archive checksum authenticates the target pin at the package root.
 Copy-Item 'assets/windows/conpty/manifest.json' "$Stage/ConPTY-manifest.json"
 
 # WSL 只使用随包提供的同架构 Linux musl server，不回退下载。
@@ -132,6 +111,10 @@ if (-not $Iscc) { $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
     "/DOutputDir=$((Resolve-Path dist).Path)" `
     "/DOutputName=$Name-setup" `
     "/DArchitectures=$InstallArch" `
+    "/DConptyVersion=$($ConptyManifest.packageVersion)" `
+    "/DConptyDllSha256=$($ConptyManifest.files.$ConptyArch.'conpty.dll')" `
+    "/DOpenConsoleSha256=$($ConptyManifest.files.$ConptyArch.'OpenConsole.exe')" `
+    "/DConptyLicenseSha256=$($ConptyManifest.licenseSha256)" `
     "$PSScriptRoot/windows-installer.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC exited with $LASTEXITCODE" }
 

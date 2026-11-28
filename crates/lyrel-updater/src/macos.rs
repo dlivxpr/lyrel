@@ -200,7 +200,7 @@ fn install_inner(plan: &InstallPlan) -> Result<(), String> {
             &plan.expected_version,
             &result,
         );
-        let _ = launch_app(&plan.current);
+        let _ = launch_app(&plan.current, None);
         return result;
     }
     log_line(&plan.log, &format!("replacing {}", plan.current.display()));
@@ -212,8 +212,15 @@ fn install_inner(plan: &InstallPlan) -> Result<(), String> {
             result,
         );
     };
-    replace_and_relaunch(&plan.current, &replacement, &plan.stage, launch_app, report)
-        .inspect_err(|error| log_line(&plan.log, error))
+    replace_and_relaunch(
+        &plan.current,
+        &replacement,
+        &plan.stage,
+        |app| launch_app(app, Some(&plan.expected_version)),
+        |app| launch_app(app, None),
+        report,
+    )
+    .inspect_err(|error| log_line(&plan.log, error))
 }
 
 fn verify_archive(archive: &Path, checksums: &Path, asset_name: &str) -> Result<(), String> {
@@ -373,7 +380,8 @@ fn replace_and_relaunch(
     current: &Path,
     replacement: &Path,
     stage: &Path,
-    launch: impl Fn(&Path) -> Result<(), String>,
+    launch_replacement: impl Fn(&Path) -> Result<(), String>,
+    launch_previous: impl Fn(&Path) -> Result<(), String>,
     report: impl Fn(&Result<(), String>),
 ) -> Result<(), String> {
     // The staging directory is a fresh TempDir created beside the current
@@ -404,7 +412,7 @@ fn replace_and_relaunch(
         return result;
     }
 
-    match launch(current) {
+    match launch_replacement(current) {
         Ok(()) => {
             let _ = remove_path(&backup);
             let _ = fs::remove_dir_all(stage);
@@ -429,14 +437,14 @@ fn replace_and_relaunch(
             // (#540).
             report(&result);
             if relaunch {
-                let _ = launch(current);
+                let _ = launch_previous(current);
             }
             result
         }
     }
 }
 
-fn launch_app(app: &Path) -> Result<(), String> {
+fn launch_app(app: &Path, expected_version: Option<&str>) -> Result<(), String> {
     let executable = app.join("Contents/MacOS/lyrel-app");
     let mut child = Command::new(&executable)
         .stdin(Stdio::null())
@@ -444,16 +452,16 @@ fn launch_app(app: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("launching {}: {error}", executable.display()))?;
-    healthy_after_grace(&mut child)
+    healthy_after_grace(&mut child, expected_version)
 }
 
-fn healthy_after_grace(child: &mut Child) -> Result<(), String> {
+fn healthy_after_grace(child: &mut Child, expected_version: Option<&str>) -> Result<(), String> {
     thread::sleep(LAUNCH_GRACE);
     match child
         .try_wait()
         .map_err(|error| format!("checking the relaunched app: {error}"))?
     {
-        None => Ok(()),
+        None => crate::verify_installation_health(expected_version),
         Some(status) => Err(format!(
             "the relaunched app exited immediately with {status}"
         )),
@@ -684,7 +692,15 @@ mod tests {
         bundle(&current, "old");
         bundle(&replacement, "new");
 
-        replace_and_relaunch(&current, &replacement, &stage, |_| Ok(()), |_| ()).unwrap();
+        replace_and_relaunch(
+            &current,
+            &replacement,
+            &stage,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| (),
+        )
+        .unwrap();
 
         assert_eq!(fs::read_to_string(current.join("marker")).unwrap(), "new");
         assert!(!stage.exists());
@@ -714,6 +730,7 @@ mod tests {
                     Ok(())
                 }
             },
+            |_| Ok(()),
             |_| reported_after_launches.set(launches.get()),
         )
         .unwrap_err();
@@ -746,7 +763,15 @@ mod tests {
             bundle(path, "legacy");
         }
 
-        replace_and_relaunch(&current, &replacement, &stage, |_| Ok(()), |_| ()).unwrap();
+        replace_and_relaunch(
+            &current,
+            &replacement,
+            &stage,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| (),
+        )
+        .unwrap();
 
         assert_eq!(fs::read_to_string(current.join("marker")).unwrap(), "new");
         assert_eq!(fs::read_to_string(sibling.join("marker")).unwrap(), "keep");

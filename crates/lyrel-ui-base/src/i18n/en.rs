@@ -1532,6 +1532,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsUpdateDismiss => "Dismiss",
         L10nKey::SettingsUpdateDownloadManually => "Download manually",
         L10nKey::SettingsUpdateFailedTitle => "Updating to {version} failed.",
+        L10nKey::SettingsUpdateInterrupted => "An update was interrupted",
+        L10nKey::SettingsUpdateInterruptedDetail => {
+            "Installed files may be from different versions. Restore the files from {backups} or reinstall lyrel before deleting the backup."
+        }
         L10nKey::SettingsUpdateReady => "Version {version} is downloaded and ready to install.",
         L10nKey::SettingsUpdateReadyNextLaunch => {
             "It will be installed the next time you start lyrel."

@@ -293,10 +293,8 @@ pub fn graphics_fixture_shell(mode: &str) -> ShellSpec {
     }
 }
 
-/// `portable-pty` loads `conpty.dll` from the daemon executable's directory and
-/// the daemon verifies the pinned triple before every pane. The test entry
-/// stages that triple beside the test executable, which lives in a different
-/// directory than the fixture binary, so carry the verified bytes across.
+/// Cargo may stage the test and the fixture in different executable directories.
+/// Carry the private ConPTY runtime across before the fixture starts a daemon.
 #[cfg(windows)]
 fn graphics_fixture_stage_conpty(fixture: &Path) {
     let source_dir = std::env::current_exe()
@@ -307,6 +305,10 @@ fn graphics_fixture_stage_conpty(fixture: &Path) {
     if source_dir.as_path() == target_dir {
         return;
     }
+    let source_dir = lyrel_core::conpty_files::runtime_directory(&source_dir);
+    let target_dir = lyrel_core::conpty_files::runtime_directory(target_dir);
+    std::fs::create_dir_all(&target_dir)
+        .unwrap_or_else(|error| panic!("cannot create {}: {error}", target_dir.display()));
     const FILES: [&str; 3] = ["conpty.dll", "OpenConsole.exe", "LICENSE-ConPTY.txt"];
     let needs_copy = FILES.iter().any(|name| {
         let source = source_dir.join(name);

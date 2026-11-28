@@ -2700,7 +2700,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn real_conpty_pip_shrink_and_restore_reflows_wrapped_lines() {
-        let _ = crate::daemon::conpty::ensure_prepared();
         let (tx, rx) = std::sync::mpsc::channel();
         let pane = DaemonPane::spawn(
             1,

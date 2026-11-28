@@ -511,11 +511,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
-      # The server's build.rs fails closed without the prepared ConPTY pair,
-      # and the packaging step below zips exactly the files it staged beside
-      # the built executable — the same prepare entry a developer runs, so
-      # this asset and every dev/test executable carry the identical pinned
-      # set.
+      # Build against the same prepared ConPTY pin used by development and tests.
       - name: Prepare ConPTY
         working-directory: lyrel
         shell: pwsh
@@ -531,43 +527,21 @@ jobs:
         shell: pwsh
         run: '& ./.github/scripts/assert-no-vcruntime.ps1 "target/${{ matrix.target }}/release/lyrel-server.exe"'
 
-      # Zip the server with the pinned ConPTY set beside it. The build script
-      # stages the same trio; copy it from the prepared tree as well so a
-      # reused target directory whose build-script fingerprint is fresh cannot
-      # silently drop these side files. The hash check below is the trust
-      # boundary — the installer unpacks exactly this flat layout
-      # (`daemon::install::package`).
+      # The remote installer unpacks an explicitly flat ZIP
+      # (`daemon::install::package`). Only this isolated stage uses that layout.
       - name: Stage the asset
         working-directory: lyrel
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $Release = "target/${{ matrix.target }}/release"
-          $ConptyArch = @{ 'x86_64-pc-windows-msvc' = 'x64' }['${{ matrix.target }}']
-          if (-not $ConptyArch) { throw "no prepared ConPTY for ${{ matrix.target }}" }
-          $Source = ".conpty/$ConptyArch"
-          Copy-Item "$Source/conpty.dll" "$Release/conpty.dll" -Force
-          Copy-Item "$Source/OpenConsole.exe" "$Release/OpenConsole.exe" -Force
-          Copy-Item '.conpty/LICENSE-ConPTY.txt' "$Release/LICENSE-ConPTY.txt" -Force
-          $Manifest = Get-Content -LiteralPath 'assets/windows/conpty/manifest.json' -Raw | ConvertFrom-Json
-          foreach ($File in 'conpty.dll', 'OpenConsole.exe') {
-            $Path = "$Release/$File"
-            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "build did not stage $Path" }
-            if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Manifest.files.$ConptyArch.$File) {
-              throw "$Path SHA-256 mismatch against the pinned ConPTY manifest"
-            }
-          }
-          if ((Get-FileHash -LiteralPath "$Release/LICENSE-ConPTY.txt" -Algorithm SHA256).Hash -ne $Manifest.licenseSha256) {
-            throw "$Release/LICENSE-ConPTY.txt SHA-256 mismatch against the pinned ConPTY manifest"
-          }
-          New-Item -ItemType Directory -Force dist/server-stage | Out-Null
-          Copy-Item "$Release/lyrel-server.exe" 'dist/server-stage/lyrel-server.exe'
-          Copy-Item "$Release/conpty.dll" 'dist/server-stage/conpty.dll'
-          Copy-Item "$Release/OpenConsole.exe" 'dist/server-stage/OpenConsole.exe'
-          Copy-Item "$Release/LICENSE-ConPTY.txt" 'dist/server-stage/LICENSE-ConPTY.txt'
-          Copy-Item 'LICENSE' 'dist/server-stage/LICENSE.txt'
-          Compress-Archive -Path 'dist/server-stage/*' -DestinationPath "dist/${{ matrix.asset }}" -Force
-          Remove-Item -Recurse -Force dist/server-stage
+          $Stage = 'dist/server-stage'
+          . ./scripts/conpty-staging.ps1
+          Copy-PinnedConptyFiles -Directory $Stage -Files @(Get-PinnedConptyFiles) -Flat
+          Copy-Item -LiteralPath "$Release/lyrel-server.exe" -Destination "$Stage/lyrel-server.exe"
+          Copy-Item -LiteralPath 'LICENSE' -Destination "$Stage/LICENSE.txt"
+          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.asset }}" -Force
+          Remove-Item -LiteralPath $Stage -Recurse -Force
 
       - uses: actions/upload-artifact@v7
         with:

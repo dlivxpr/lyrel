@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
@@ -22,21 +23,26 @@ use windows_sys::Win32::Foundation::{
     WAIT_FAILED, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO,
-    VerQueryValueW,
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, GetFileVersionInfoSizeW, GetFileVersionInfoW,
+    MoveFileExW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
 use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
+// Authenticated installer metadata. Older installers still need the full
+// outer lock check because they unconditionally replace the ConPTY DLL.
+const INNO_CONPTY_PREFLIGHT_DESCRIPTION: &str = "lyrel Setup (ConPTY preflight v1)";
 const LAUNCH_GRACE: Duration = Duration::from_secs(1);
 const PORTABLE_PAYLOAD_DIR: &str = "portable-payload";
+const PORTABLE_CONPTY_ROOT: &str = "conpty";
+const PORTABLE_CONPTY_MANIFEST: &str = "ConPTY-manifest.json";
+const CONPTY_DLL: &str = "conpty.dll";
+const PORTABLE_CONPTY_FILES: [&str; 3] = [CONPTY_DLL, "OpenConsole.exe", "LICENSE-ConPTY.txt"];
 const MAX_PORTABLE_ENTRIES: usize = 4096;
 const MAX_PORTABLE_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024;
-// Everything the release package owns: an entry outside this list is
-// rejected on extraction, and everything in it is moved aside and replaced
-// during an in-place portable update. A file the package ships but this
-// list omits would survive forever at its installed version.
+// Versioned ConPTY is published separately so the previous app can still
+// open its own runtime. A private update also skips all flat runtime files.
 const PORTABLE_MANAGED_ROOTS: [&str; 12] = [
     "lyrel-app.exe",
     "lyrel.exe",
@@ -46,12 +52,10 @@ const PORTABLE_MANAGED_ROOTS: [&str; 12] = [
     "server",
     "LICENSE.txt",
     "README.md",
-    // The target release owns the complete pair, notice and manifest.
-    // The archive checksum authenticates all four before validation.
-    "conpty.dll",
-    "OpenConsole.exe",
-    "LICENSE-ConPTY.txt",
-    "ConPTY-manifest.json",
+    PORTABLE_CONPTY_FILES[0],
+    PORTABLE_CONPTY_FILES[1],
+    PORTABLE_CONPTY_FILES[2],
+    PORTABLE_CONPTY_MANIFEST,
 ];
 
 /// The updater cannot repair a bad ConPTY payload from the user's
@@ -88,7 +92,8 @@ pub fn run() -> Result<(), String> {
                     asset_name,
                     expected_version,
                     &stage.join(PORTABLE_PAYLOAD_DIR),
-                ),
+                )
+                .map(|_| ()),
             }
         }
         "install" => {
@@ -858,7 +863,11 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
     // Every path out of this function releases the guard — `launch_app`
     // on the relaunch-here paths, an explicit clear on the elevated ones.
     lyrel_core::daemon::update_guard::hold();
-    if let Err(error) = lyrel_core::daemon::spawn::stop_for_update(&plan.install_dir) {
+    let installer_checks_conpty = version_string(&plan.installer, "FileDescription")
+        .is_ok_and(|description| description.trim_end() == INNO_CONPTY_PREFLIGHT_DESCRIPTION);
+    if let Err(error) =
+        lyrel_core::daemon::spawn::stop_for_update(&plan.install_dir, !installer_checks_conpty)
+    {
         return recover_from_failed_update(plan, error, completion);
     }
 
@@ -896,7 +905,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
         return Ok(());
     }
     log_line(&plan.log, "the Windows update completed; relaunching lyrel");
-    let result = launch_app(&plan.install_dir);
+    let result = launch_app(&plan.install_dir, Some(&plan.expected_version));
     if let Err(error) = &result {
         log_line(&plan.log, error);
     }
@@ -1437,7 +1446,9 @@ fn finish_watch(plan: &WatcherPlan, gui: &GuiProcess, end: WatchOutcome) -> Resu
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("launching {}: {error}", plan.app.display()))
-        .and_then(|mut child| healthy_after_grace(&mut child));
+        .and_then(|mut child| {
+            healthy_after_grace(&mut child, outcome.ok.then_some(outcome.version.as_str()))
+        });
     if let Err(error) = health {
         // "Installed but nothing came back" is a failure the user must
         // see, so it replaces the outcome the chain recorded.
@@ -1569,22 +1580,25 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
         &plan.log,
         "re-verifying the staged Windows portable archive",
     );
-    if let Err(error) = verify_portable_update(
+    let private_conpty = match verify_portable_update(
         &plan.archive,
         &plan.checksums,
         &plan.asset_name,
         &plan.expected_version,
         &payload,
     ) {
-        return recover_without_replacement(
-            &plan.log,
-            &plan.install_dir,
-            &plan.stage,
-            plan.result_file.as_deref(),
-            &plan.expected_version,
-            error,
-        );
-    }
+        Ok(private_conpty) => private_conpty,
+        Err(error) => {
+            return recover_without_replacement(
+                &plan.log,
+                &plan.install_dir,
+                &plan.stage,
+                plan.result_file.as_deref(),
+                &plan.expected_version,
+                error,
+            );
+        }
+    };
 
     log_line(
         &plan.log,
@@ -1594,7 +1608,9 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
     // records must be this process's — the payload child below exits
     // immediately, and a guard naming a dead writer holds nothing.
     lyrel_core::daemon::update_guard::hold();
-    if let Err(error) = stop_daemon_from_payload(&payload, &plan.install_dir) {
+    if let Err(error) =
+        stop_daemon_from_payload(&payload, &plan.install_dir, private_conpty.is_some())
+    {
         return recover_without_replacement(
             &plan.log,
             &plan.install_dir,
@@ -1617,11 +1633,12 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
     let result = replace_portable_and_relaunch(
         &plan.install_dir,
         &payload,
+        private_conpty.as_ref(),
         |directory| {
             verify_installed_payload(directory, &plan.expected_version)?;
-            launch_app(directory)
+            launch_app(directory, Some(&plan.expected_version))
         },
-        launch_app,
+        |directory| launch_app(directory, None),
         &report,
     );
     if let Err(error) = &result {
@@ -1647,7 +1664,8 @@ fn recover_without_replacement(
     // merges it into the update state at startup, and a write afterward
     // races that merge (#540).
     report_outcome(result_file, log, version, &result);
-    let _ = launch_app(install_dir);
+    let _ = launch_app(install_dir, None);
+
     queue_cleanup(install_dir, stage);
     result
 }
@@ -1676,7 +1694,7 @@ fn verify_portable_update(
     asset_name: &str,
     expected_version: &str,
     payload: &Path,
-) -> Result<(), String> {
+) -> Result<Option<PrivateConpty>, String> {
     if archive.file_name() != Some(OsStr::new(asset_name)) {
         return Err(format!(
             "the staged portable archive filename does not match the release asset \
@@ -1752,6 +1770,9 @@ fn extract_portable_archive(archive: &Path, payload: &Path) -> Result<(), String
             ));
         }
         validate_portable_relative_path(&relative)?;
+        if name.split('/').next() == Some(PORTABLE_CONPTY_ROOT) {
+            validate_private_conpty_zip_path(name)?;
+        }
         let expected_size = entry
             .uncompressed_size()
             .map_err(|error| format!("reading portable ZIP entry {name}: {error}"))?;
@@ -1947,7 +1968,7 @@ fn validate_portable_relative_path(path: &Path) -> Result<(), String> {
     let root = root
         .to_str()
         .ok_or_else(|| format!("the portable ZIP path is not UTF-8: {}", path.display()))?;
-    if !PORTABLE_MANAGED_ROOTS.contains(&root) {
+    if root != PORTABLE_CONPTY_ROOT && !PORTABLE_MANAGED_ROOTS.contains(&root) {
         return Err(format!(
             "the portable ZIP contains an unknown top-level entry: {root}"
         ));
@@ -1964,6 +1985,40 @@ fn validate_portable_relative_path(path: &Path) -> Result<(), String> {
             .to_str()
             .ok_or_else(|| format!("the portable ZIP path is not UTF-8: {}", path.display()))?;
         validate_windows_component(component)?;
+    }
+    Ok(())
+}
+
+fn valid_conpty_package_version(version: &str) -> bool {
+    let mut count = 0;
+    for component in version.split('.') {
+        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3
+}
+
+fn validate_private_conpty_zip_path(name: &str) -> Result<(), String> {
+    // Path::components normalizes `//` and `/./`; check the raw spelling
+    // so only the directory entries and exact runtime filenames are accepted.
+    let directory = name.ends_with('/');
+    let mut components = name.strip_suffix('/').unwrap_or(name).split('/').skip(1);
+    let valid = match (components.next(), components.next(), components.next()) {
+        (None, None, None) => directory,
+        (Some(version), None, None) => directory && valid_conpty_package_version(version),
+        (Some(version), Some(file), None) => {
+            !directory
+                && valid_conpty_package_version(version)
+                && PORTABLE_CONPTY_FILES.contains(&file)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(format!(
+            "the portable ZIP contains an invalid private ConPTY path: {name}"
+        ));
     }
     Ok(())
 }
@@ -2031,7 +2086,10 @@ fn portable_path_key(path: &Path) -> Result<String, String> {
         .map(|components| components.join("/"))
 }
 
-fn verify_portable_payload(payload: &Path, expected_version: &str) -> Result<(), String> {
+fn verify_portable_payload(
+    payload: &Path,
+    expected_version: &str,
+) -> Result<Option<PrivateConpty>, String> {
     for required in [
         "lyrel-app.exe",
         "lyrel.exe",
@@ -2070,7 +2128,7 @@ fn verify_portable_payload(payload: &Path, expected_version: &str) -> Result<(),
         expected_version,
         "staged portable lyrel-updater.exe",
     )?;
-    verify_portable_conpty(payload)
+    verify_portable_conpty_layout(payload)
 }
 
 /// Only called on a freshly extracted, checksum-verified release ZIP.
@@ -2082,21 +2140,69 @@ fn verify_portable_payload(payload: &Path, expected_version: &str) -> Result<(),
 /// missing, malformed, or digest-mismatched manifests and pairs all fail
 /// closed here.
 pub fn verify_portable_conpty(payload: &Path) -> Result<(), String> {
+    verify_portable_conpty_layout(payload).map(|_| ())
+}
+
+/// Created only after checking the archive's target pin and runtime bytes.
+/// Keep the authenticated manifest for verification at the destination.
+#[derive(Debug)]
+struct PrivateConpty {
+    relative_path: PathBuf,
+    manifest: serde_json::Value,
+}
+
+fn verify_portable_conpty_layout(payload: &Path) -> Result<Option<PrivateConpty>, String> {
     let arch = lyrel_core::conpty_files::architecture(std::env::consts::ARCH)
         .ok_or_else(|| "unsupported portable ConPTY architecture".to_string())?;
-    let text = fs::read_to_string(payload.join("ConPTY-manifest.json")).map_err(|error| {
+    let text = fs::read_to_string(payload.join(PORTABLE_CONPTY_MANIFEST)).map_err(|error| {
         format!("reading target ConPTY-manifest.json: {error}; {PORTABLE_CONPTY_REMEDY}")
     })?;
     let manifest: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| format!("invalid target ConPTY manifest: {error}"))?;
     if manifest["schemaVersion"].as_u64() != Some(1)
         || manifest["package"].as_str() != Some("Microsoft.Windows.Console.ConPTY")
-        || manifest["packageVersion"]
-            .as_str()
-            .is_none_or(str::is_empty)
     {
         return Err("unsupported target ConPTY manifest schema or package".to_string());
     }
+    let Some(package_version) = manifest["packageVersion"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("unsupported target ConPTY manifest schema or package".to_string());
+    };
+
+    let private_root = payload.join(PORTABLE_CONPTY_ROOT);
+    let private_path = if let Some(metadata) = optional_metadata(&private_root)? {
+        require_conpty_directory(&private_root, &metadata)?;
+        if !valid_conpty_package_version(package_version) {
+            return Err("invalid target ConPTY manifest packageVersion".to_string());
+        }
+        for name in PORTABLE_CONPTY_FILES {
+            if optional_metadata(&payload.join(name))?.is_some() {
+                return Err(format!(
+                    "the portable ZIP mixes private and flat ConPTY files: {name}"
+                ));
+            }
+        }
+        for entry in read_conpty_entries(&private_root)? {
+            let entry =
+                entry.map_err(|error| format!("reading {}: {error}", private_root.display()))?;
+            if entry.file_name().as_os_str() != OsStr::new(package_version) {
+                return Err(format!(
+                    "unexpected entry in the portable ConPTY root: {}; expected only {package_version}",
+                    entry.path().display()
+                ));
+            }
+        }
+        Some(Path::new(PORTABLE_CONPTY_ROOT).join(package_version))
+    } else {
+        None
+    };
+    let private_runtime = private_path.as_ref().map(|path| payload.join(path));
+    if let Some(directory) = &private_runtime {
+        check_private_conpty_entries(directory)?;
+    }
+    let runtime = private_runtime.as_deref().unwrap_or(payload);
     let expected_version = manifest["fileVersion"]
         .as_str()
         .and_then(|version| {
@@ -2111,7 +2217,7 @@ pub fn verify_portable_conpty(payload: &Path) -> Result<(), String> {
         })
         .ok_or_else(|| "invalid target ConPTY manifest fileVersion".to_string())?;
     let files = lyrel_core::conpty_files::read_verified_manifest_with_remedy(
-        payload,
+        runtime,
         arch,
         false,
         &manifest,
@@ -2137,14 +2243,130 @@ pub fn verify_portable_conpty(payload: &Path) -> Result<(), String> {
                 "target ConPTY {name} has the wrong PE architecture (expected {arch})"
             ));
         }
-        let actual_version = fixed_file_version(&payload.join(name))?;
+        let actual_version = fixed_file_version(&runtime.join(name))?;
         if actual_version != expected_version {
             return Err(format!(
                 "target ConPTY {name} reports version {actual_version:?}, expected paired version {expected_version:?}"
             ));
         }
     }
+    Ok(private_path.map(|relative_path| PrivateConpty {
+        relative_path,
+        manifest,
+    }))
+}
+
+fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
+    }
+}
+
+fn require_conpty_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "expected a plain ConPTY directory at {}",
+            path.display()
+        ));
+    }
     Ok(())
+}
+
+fn read_conpty_entries(directory: &Path) -> Result<fs::ReadDir, String> {
+    fs::read_dir(directory).map_err(|error| format!("reading {}: {error}", directory.display()))
+}
+
+fn check_private_conpty_entries(directory: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+        format!(
+            "reading target ConPTY directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    require_conpty_directory(directory, &metadata)?;
+    for entry in read_conpty_entries(directory)? {
+        let entry = entry.map_err(|error| format!("reading {}: {error}", directory.display()))?;
+        let name = entry.file_name();
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        if !name
+            .to_str()
+            .is_some_and(|name| PORTABLE_CONPTY_FILES.contains(&name))
+            || !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(format!(
+                "unexpected entry in the private ConPTY directory: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl PrivateConpty {
+    fn verify_directory(&self, directory: &Path) -> Result<(), String> {
+        check_private_conpty_entries(directory)?;
+        let arch = lyrel_core::conpty_files::architecture(std::env::consts::ARCH)
+            .ok_or_else(|| "unsupported portable ConPTY architecture".to_string())?;
+        // The authenticated hashes also pin the PE architecture and version
+        // already verified in the extracted release.
+        lyrel_core::conpty_files::read_verified_manifest_with_remedy(
+            directory,
+            arch,
+            false,
+            &self.manifest,
+            PORTABLE_CONPTY_REMEDY,
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
+    fn publish(&self, install_dir: &Path, payload: &Path) -> Result<(), String> {
+        let root = install_dir.join(PORTABLE_CONPTY_ROOT);
+        if let Err(error) = fs::create_dir(&root)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(format!("creating {}: {error}", root.display()));
+        }
+        let metadata = fs::symlink_metadata(&root)
+            .map_err(|error| format!("reading {}: {error}", root.display()))?;
+        require_conpty_directory(&root, &metadata)?;
+        let destination = install_dir.join(&self.relative_path);
+        if optional_metadata(&destination)?.is_some() {
+            return self.verify_directory(&destination);
+        }
+
+        let staged = tempfile::Builder::new()
+            .prefix(".lyrel-conpty-")
+            .tempdir_in(&root)
+            .map_err(|error| format!("staging ConPTY under {}: {error}", root.display()))?;
+        let source = payload.join(&self.relative_path);
+        for name in PORTABLE_CONPTY_FILES {
+            copy_path(&source.join(name), &staged.path().join(name))?;
+        }
+        self.verify_directory(staged.path())?;
+
+        let from = wide_path(staged.path());
+        let to = wide_path(&destination);
+        // SAFETY: the paths are NUL-terminated and live through the call.
+        // Both paths are under the same root. Zero flags prevent the OS
+        // from copying across volumes or replacing an existing directory.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if optional_metadata(&destination)?.is_some() {
+                return self.verify_directory(&destination);
+            }
+            return Err(format!("publishing {}: {error}", destination.display()));
+        }
+        // The old temporary path can be reused by another process now.
+        // Disarm TempDir so its destructor cannot remove that new path.
+        let _ = staged.keep();
+        Ok(())
+    }
 }
 
 fn verify_installed_payload(install_dir: &Path, expected_version: &str) -> Result<(), String> {
@@ -2185,12 +2407,21 @@ fn run_installer(installer: &Path, log: &Path) -> Result<ExitStatus, String> {
         .map_err(|error| format!("starting {}: {error}", installer.display()))
 }
 
-fn stop_daemon_from_payload(payload: &Path, install_dir: &Path) -> Result<(), String> {
+fn stop_daemon_from_payload(
+    payload: &Path,
+    install_dir: &Path,
+    leave_legacy_conpty: bool,
+) -> Result<(), String> {
     let executable = payload.join("lyrel-app.exe");
-    let status = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    command
         .arg("--stop-daemon")
         .arg("--update-install-dir")
-        .arg(install_dir)
+        .arg(install_dir);
+    if leave_legacy_conpty {
+        command.arg("--leave-legacy-conpty");
+    }
+    let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2211,18 +2442,27 @@ fn stop_daemon_from_payload(payload: &Path, install_dir: &Path) -> Result<(), St
 fn replace_portable_and_relaunch(
     install_dir: &Path,
     payload: &Path,
+    private_conpty: Option<&PrivateConpty>,
     activate_replacement: impl Fn(&Path) -> Result<(), String>,
     relaunch_previous: impl Fn(&Path) -> Result<(), String>,
     report: &impl Fn(&Result<(), String>),
 ) -> Result<(), String> {
-    // A unique backup inside the portable directory is on the same volume
-    // as every managed path, so moving old files aside does not degrade to
-    // a cross-volume copy. Keep it explicitly: if rollback itself fails,
-    // dropping a TempDir must never delete the only remaining old binary.
-    //
     // Every failure arm reports its outcome before relaunching the
     // previous app: the relaunched GUI merges the outcome at startup, and
     // a write afterward races that merge (#540).
+    if let Some(runtime) = private_conpty
+        && let Err(cause) = runtime.publish(install_dir, payload)
+    {
+        report(&Err(cause.clone()));
+        return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
+    }
+    // An external legacy DLL may still launch OpenConsole from this root.
+    // The new GUI retires the entire flat runtime after activation.
+    let roots = PORTABLE_MANAGED_ROOTS
+        .into_iter()
+        .filter(|root| private_conpty.is_none() || !PORTABLE_CONPTY_FILES.contains(root));
+    // An in-tree backup keeps moves on the same volume. If rollback
+    // itself fails, keep it as the only remaining copy of the old files.
     let backup = match tempfile::Builder::new()
         .prefix(PORTABLE_BACKUP_PREFIX)
         .tempdir_in(install_dir)
@@ -2240,19 +2480,29 @@ fn replace_portable_and_relaunch(
             return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
         }
     };
-    // Marked incomplete before any installed file moves. Nothing here
-    // removes the marker on rollback: a rollback that succeeds removes
-    // the whole backup, and one that fails leaves an installation whose
-    // state really is suspect.
-    if let Err(error) = fs::write(backup.join(PORTABLE_BACKUP_INCOMPLETE), b"") {
-        let cause = format!("marking the update backup {}: {error}", backup.display());
-        let _ = remove_path(&backup);
-        report(&Err(cause.clone()));
-        return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
-    }
+    // The replacement GUI starts before launch verification finishes. Keep a
+    // handle that excludes readers so it can distinguish an active transaction
+    // from an interrupted one. Windows releases the handle on process exit.
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    let marker_path = backup.join(PORTABLE_BACKUP_INCOMPLETE);
+    let marker = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(&marker_path)
+    {
+        Ok(marker) => marker,
+        Err(error) => {
+            let cause = format!("marking the update backup {}: {error}", backup.display());
+            let _ = remove_path(&backup);
+            report(&Err(cause.clone()));
+            return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
+        }
+    };
 
     let mut moved = Vec::new();
-    for root in PORTABLE_MANAGED_ROOTS {
+    for root in roots.clone() {
         let current = install_dir.join(root);
         if !current.exists() {
             continue;
@@ -2265,26 +2515,46 @@ fn replace_portable_and_relaunch(
             );
             report(&Err(cause.clone()));
             let restore = restore_moved_roots(install_dir, &backup, &moved);
-            let relaunch = relaunch_previous(install_dir);
+            if restore.is_ok() {
+                let _ = fs::remove_file(&marker_path);
+            }
+            drop(marker);
             if restore.is_ok() {
                 let _ = remove_path(&backup);
             }
+            let relaunch = relaunch_previous(install_dir);
             return Err(recovery_error(cause, restore, relaunch, &backup));
         }
         moved.push(root);
     }
 
-    let copy_result = PORTABLE_MANAGED_ROOTS
-        .iter()
+    let copy_result = roots
+        .clone()
         .map(|root| (payload.join(root), install_dir.join(root)))
         .filter(|(source, _)| source.exists())
         .try_for_each(|(source, destination)| copy_path(&source, &destination));
     if let Err(error) = copy_result {
-        return rollback_portable_failure(install_dir, &backup, error, &relaunch_previous, report);
+        return rollback_portable_failure(
+            install_dir,
+            &backup,
+            marker,
+            roots,
+            error,
+            &relaunch_previous,
+            report,
+        );
     }
 
     if let Err(error) = activate_replacement(install_dir) {
-        return rollback_portable_failure(install_dir, &backup, error, &relaunch_previous, report);
+        return rollback_portable_failure(
+            install_dir,
+            &backup,
+            marker,
+            roots,
+            error,
+            &relaunch_previous,
+            report,
+        );
     }
 
     // The replacement survived its launch grace period. Old managed files
@@ -2292,7 +2562,8 @@ fn replace_portable_and_relaunch(
     // removed manually rather than turning a successful update into rollback.
     // The marker leaves first: a backup that outlives this process without
     // it is finished business the next launch may discard on its own.
-    let _ = fs::remove_file(backup.join(PORTABLE_BACKUP_INCOMPLETE));
+    let _ = fs::remove_file(&marker_path);
+    drop(marker);
     let _ = remove_path(&backup);
     report(&Ok(()));
     Ok(())
@@ -2301,16 +2572,22 @@ fn replace_portable_and_relaunch(
 fn rollback_portable_failure(
     install_dir: &Path,
     backup: &Path,
+    marker: fs::File,
+    roots: impl Iterator<Item = &'static str>,
     cause: String,
     relaunch_previous: &impl Fn(&Path) -> Result<(), String>,
     report: &impl Fn(&Result<(), String>),
 ) -> Result<(), String> {
     report(&Err(cause.clone()));
-    let restore = restore_portable_backup(install_dir, backup);
-    let relaunch = relaunch_previous(install_dir);
+    let restore = restore_portable_backup(install_dir, backup, roots);
+    if restore.is_ok() {
+        let _ = fs::remove_file(backup.join(PORTABLE_BACKUP_INCOMPLETE));
+    }
+    drop(marker);
     if restore.is_ok() {
         let _ = remove_path(backup);
     }
+    let relaunch = relaunch_previous(install_dir);
     Err(recovery_error(cause, restore, relaunch, backup))
 }
 
@@ -2333,9 +2610,13 @@ fn restore_moved_roots(install_dir: &Path, backup: &Path, moved: &[&str]) -> Res
     }
 }
 
-fn restore_portable_backup(install_dir: &Path, backup: &Path) -> Result<(), String> {
+fn restore_portable_backup(
+    install_dir: &Path,
+    backup: &Path,
+    roots: impl Iterator<Item = &'static str>,
+) -> Result<(), String> {
     let mut errors = Vec::new();
-    for root in PORTABLE_MANAGED_ROOTS {
+    for root in roots {
         let destination = install_dir.join(root);
         if let Err(error) = remove_path(&destination) {
             errors.push(error);
@@ -2438,7 +2719,7 @@ fn installer_arguments(log: &Path) -> Vec<OsString> {
     ]
 }
 
-fn launch_app(install_dir: &Path) -> Result<(), String> {
+fn launch_app(install_dir: &Path, expected_version: Option<&str>) -> Result<(), String> {
     // Every relaunch — success, failure recovery, rollback — is a point
     // where the installation is no longer being replaced, so the daemon
     // spawn guard ends here, before the app comes up and asks for one.
@@ -2450,16 +2731,16 @@ fn launch_app(install_dir: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("launching {}: {error}", executable.display()))?;
-    healthy_after_grace(&mut child)
+    healthy_after_grace(&mut child, expected_version)
 }
 
-fn healthy_after_grace(child: &mut Child) -> Result<(), String> {
+fn healthy_after_grace(child: &mut Child, expected_version: Option<&str>) -> Result<(), String> {
     thread::sleep(LAUNCH_GRACE);
     match child
         .try_wait()
         .map_err(|error| format!("checking the relaunched app: {error}"))?
     {
-        None => Ok(()),
+        None => crate::verify_installation_health(expected_version),
         Some(status) => Err(format!(
             "the relaunched app exited immediately with {status}"
         )),
@@ -2596,6 +2877,10 @@ fn fixed_file_version(path: &Path) -> Result<(u16, u16, u16, u16), String> {
 }
 
 fn product_version(path: &Path) -> Result<String, String> {
+    version_string(path, "ProductVersion")
+}
+
+fn version_string(path: &Path, field: &str) -> Result<String, String> {
     let data = version_resource(path)?;
     let translation_path = wide_string("\\VarFileInfo\\Translation");
     let mut translations: *mut c_void = null_mut();
@@ -2628,7 +2913,7 @@ fn product_version(path: &Path) -> Result<String, String> {
         let language = u16::from_le_bytes(unsafe { [*entry, *entry.add(1)] });
         let code_page = u16::from_le_bytes(unsafe { [*entry.add(2), *entry.add(3)] });
         let query = wide_string(&format!(
-            "\\StringFileInfo\\{language:04x}{code_page:04x}\\ProductVersion"
+            "\\StringFileInfo\\{language:04x}{code_page:04x}\\{field}"
         ));
         let mut value: *mut c_void = null_mut();
         let mut value_len = 0u32;
@@ -2649,14 +2934,14 @@ fn product_version(path: &Path) -> Result<String, String> {
         let value = value.strip_suffix(&[0]).unwrap_or(value);
         return String::from_utf16(value).map_err(|error| {
             format!(
-                "the ProductVersion string in {} is invalid UTF-16: {error}",
+                "the {field} string in {} is invalid UTF-16: {error}",
                 path.display()
             )
         });
     }
 
     Err(format!(
-        "the version resource in {} has no ProductVersion string",
+        "the version resource in {} has no {field} string",
         path.display()
     ))
 }
@@ -3018,7 +3303,11 @@ mod tests {
     fn portable_archive_verification_extracts_a_complete_release_payload() {
         let root = tempfile::tempdir().unwrap();
         let payload = root.path().join("payload");
-        verify_portable_entries(root.path(), &complete_portable_entries()).unwrap();
+        assert!(
+            verify_portable_entries(root.path(), &complete_portable_entries())
+                .unwrap()
+                .is_none()
+        );
 
         assert_eq!(
             fs::read(payload.join(PORTABLE_MARKER)).unwrap(),
@@ -3299,7 +3588,11 @@ mod tests {
             bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
             bytes.extend(comment);
             fs::write(&archive, bytes).unwrap();
-            verify_written_portable_archive(root.path(), &archive).unwrap();
+            assert!(
+                verify_written_portable_archive(root.path(), &archive)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -3335,10 +3628,10 @@ mod tests {
     fn staged_conpty_files() -> [(&'static str, Vec<u8>); 3] {
         let executable = std::env::current_exe().unwrap();
         let directory = executable.parent().unwrap();
-        ["conpty.dll", "OpenConsole.exe", "LICENSE-ConPTY.txt"].map(|name| {
-            let bytes = fs::read(directory.join(name)).expect(
-                "lyrel-core's build script stages the pinned ConPTY files \
-                 beside test executables",
+        let runtime = lyrel_core::conpty_files::runtime_directory(directory);
+        PORTABLE_CONPTY_FILES.map(|name| {
+            let bytes = fs::read(runtime.join(name)).expect(
+                "the Windows Cargo wrapper stages the pinned ConPTY files beside test executables",
             );
             (name, bytes)
         })
@@ -3349,8 +3642,13 @@ mod tests {
     /// it the package version resource), the ConPTY files are the pinned
     /// staged bytes.
     fn complete_portable_entries() -> Vec<(&'static str, Vec<u8>)> {
+        let mut entries = portable_product_entries();
+        entries.extend(pinned_conpty_entries());
+        entries
+    }
+
+    fn portable_product_entries() -> Vec<(&'static str, Vec<u8>)> {
         let executable = fs::read(std::env::current_exe().unwrap()).unwrap();
-        let [dll, console, license] = staged_conpty_files();
         vec![
             ("lyrel-app.exe", executable.clone()),
             ("lyrel.exe", executable.clone()),
@@ -3363,6 +3661,12 @@ mod tests {
             ),
             ("LICENSE.txt", b"license".to_vec()),
             ("README.md", b"readme".to_vec()),
+        ]
+    }
+
+    fn pinned_conpty_entries() -> [(&'static str, Vec<u8>); 4] {
+        let [dll, console, license] = staged_conpty_files();
+        [
             (
                 "ConPTY-manifest.json",
                 include_bytes!("../../../assets/windows/conpty/manifest.json").to_vec(),
@@ -3376,14 +3680,20 @@ mod tests {
     /// The exact gate `install_portable_inner` re-runs after the GUI
     /// exits and before the daemon stops or any installed file moves: a
     /// rejection here leaves the previous installation untouched.
-    fn verify_portable_entries(root: &Path, entries: &[(&str, Vec<u8>)]) -> Result<(), String> {
+    fn verify_portable_entries(
+        root: &Path,
+        entries: &[(impl AsRef<str>, Vec<u8>)],
+    ) -> Result<Option<PrivateConpty>, String> {
         let asset_name = format!("lyrel-{}-windows-x86_64.zip", env!("CARGO_PKG_VERSION"));
         let archive = root.join(&asset_name);
         write_test_zip(&archive, entries);
         verify_written_portable_archive(root, &archive)
     }
 
-    fn verify_written_portable_archive(root: &Path, archive: &Path) -> Result<(), String> {
+    fn verify_written_portable_archive(
+        root: &Path,
+        archive: &Path,
+    ) -> Result<Option<PrivateConpty>, String> {
         let asset_name = archive.file_name().unwrap().to_str().unwrap();
         let manifest = root.join("checksums.txt");
         write_manifest(archive, &manifest, asset_name);
@@ -3439,12 +3749,18 @@ mod tests {
         });
     }
 
+    fn next_conpty_entries() -> Vec<(&'static str, Vec<u8>)> {
+        let mut entries = portable_product_entries();
+        entries.extend(next_conpty_runtime_entries());
+        entries
+    }
+
     /// Model a subsequent published pair by changing the real staged PE
     /// fixtures' fixed FileVersion build number and the target release pin.
     /// The verifier must read the changed version, not just trust the JSON.
     /// These fixtures are never executed and need no next-release download.
-    fn next_conpty_entries() -> Vec<(&'static str, Vec<u8>)> {
-        let mut entries = complete_portable_entries();
+    fn next_conpty_runtime_entries() -> [(&'static str, Vec<u8>); 4] {
+        let mut entries = pinned_conpty_entries();
         let manifest: serde_json::Value = serde_json::from_slice(
             &entries
                 .iter()
@@ -3487,30 +3803,252 @@ mod tests {
         entries
     }
 
+    fn fixture_package_version(entries: &[(&str, Vec<u8>)]) -> String {
+        let (_, manifest) = entries
+            .iter()
+            .find(|(name, _)| *name == PORTABLE_CONPTY_MANIFEST)
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        manifest["packageVersion"].as_str().unwrap().to_owned()
+    }
+
     #[test]
-    fn portable_archive_accepts_a_target_conpty_version_newer_than_the_helper_pin() {
+    fn portable_archive_accepts_a_private_target_conpty_version_newer_than_the_helper_pin() {
         let root = tempfile::tempdir().unwrap();
         let entries = next_conpty_entries();
-        verify_portable_entries(root.path(), &entries).unwrap();
-        let target = root.path().join("payload");
-        let dll_version = fixed_file_version(&target.join("conpty.dll")).unwrap();
+        let package_version = fixture_package_version(&entries);
+        let relative_runtime = format!("conpty/{package_version}");
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .map(|(name, bytes)| {
+                let path = if PORTABLE_CONPTY_FILES.contains(&name) {
+                    format!("{relative_runtime}/{name}")
+                } else {
+                    name.to_string()
+                };
+                (path, bytes)
+            })
+            .collect();
+        // ZIP producers can supply explicit directory records after the files.
+        entries.push(("conpty/".to_string(), Vec::new()));
+        entries.push((format!("{relative_runtime}/"), Vec::new()));
+        assert!(
+            verify_portable_entries(root.path(), &entries)
+                .unwrap()
+                .is_some()
+        );
+        let payload = root.path().join("payload");
+        let runtime = payload.join(&relative_runtime);
+        let dll_version = fixed_file_version(&runtime.join(CONPTY_DLL)).unwrap();
         assert_eq!(
             dll_version,
-            fixed_file_version(&target.join("OpenConsole.exe")).unwrap()
+            fixed_file_version(&runtime.join("OpenConsole.exe")).unwrap()
         );
         let current = std::env::current_exe().unwrap();
+        let pinned = lyrel_core::conpty_files::runtime_directory(current.parent().unwrap());
         assert_ne!(
             dll_version,
-            fixed_file_version(&current.parent().unwrap().join("conpty.dll")).unwrap()
+            fixed_file_version(&pinned.join(CONPTY_DLL)).unwrap()
         );
-        for (name, bytes) in entries.iter().filter(|(name, _)| {
-            matches!(
-                *name,
-                "conpty.dll" | "OpenConsole.exe" | "LICENSE-ConPTY.txt"
-            )
-        }) {
-            assert_eq!(fs::read(target.join(name)).unwrap(), *bytes);
+        for (name, bytes) in entries
+            .iter()
+            .filter(|(name, _)| name.starts_with(relative_runtime.as_str()) && !name.ends_with('/'))
+        {
+            assert_eq!(fs::read(payload.join(name)).unwrap(), *bytes);
         }
+        assert!(!payload.join(CONPTY_DLL).exists());
+    }
+
+    #[test]
+    fn portable_archive_rejects_noncanonical_or_extra_private_conpty_paths() {
+        for name in [
+            "conpty/1.2.3/./conpty.dll",
+            "conpty//1.2.3/conpty.dll",
+            "conpty/1.2.3/CONPTY.DLL",
+            "conpty/1.2.3/conpty.dll/",
+            "conpty/1.2.3/extra/",
+            "conpty/1.2.３/conpty.dll",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let archive = root.path().join("invalid-conpty-path.zip");
+            write_test_zip(&archive, &[(name, Vec::new())]);
+            let error =
+                extract_portable_archive(&archive, &root.path().join("payload")).unwrap_err();
+            assert!(
+                error.contains("invalid private ConPTY path"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    fn next_private_payload(root: &Path) -> (PathBuf, PrivateConpty) {
+        let entries = next_conpty_runtime_entries();
+        let runtime = root.join("conpty").join(fixture_package_version(&entries));
+        fs::create_dir_all(&runtime).unwrap();
+        for (name, bytes) in entries {
+            let path = if name == PORTABLE_CONPTY_MANIFEST {
+                root.join(name)
+            } else {
+                runtime.join(name)
+            };
+            fs::write(path, bytes).unwrap();
+        }
+        fs::write(root.join("lyrel-app.exe"), b"new app").unwrap();
+        let private = verify_portable_conpty_layout(root).unwrap().unwrap();
+        (runtime, private)
+    }
+
+    fn hold_conpty_dll(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn portable_replacement_reuses_a_matching_held_runtime() {
+        let install = tempfile::tempdir().unwrap();
+        let payload = tempfile::tempdir().unwrap();
+        let (source, private) = next_private_payload(payload.path());
+        let runtime = install
+            .path()
+            .join("conpty")
+            .join(source.file_name().unwrap());
+        fs::create_dir(runtime.parent().unwrap()).unwrap();
+        copy_path(&source, &runtime).unwrap();
+        let dll = runtime.join(CONPTY_DLL);
+        let _held = hold_conpty_dll(&dll);
+        fs::write(install.path().join("lyrel-app.exe"), b"old app").unwrap();
+
+        replace_portable_and_relaunch(
+            install.path(),
+            payload.path(),
+            Some(&private),
+            |directory| {
+                assert_eq!(
+                    fs::read(directory.join("lyrel-app.exe")).unwrap(),
+                    b"new app"
+                );
+                assert_eq!(
+                    fs::read(&dll).unwrap(),
+                    fs::read(source.join(CONPTY_DLL)).unwrap()
+                );
+                Ok(())
+            },
+            |_| panic!("the verified runtime must be reused"),
+            &|result| assert!(result.is_ok()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(runtime.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn portable_replacement_rejects_a_mismatched_runtime_before_moving_current_files() {
+        let install = tempfile::tempdir().unwrap();
+        let payload = tempfile::tempdir().unwrap();
+        let (source, private) = next_private_payload(payload.path());
+        let runtime = install
+            .path()
+            .join("conpty")
+            .join(source.file_name().unwrap());
+        fs::create_dir(runtime.parent().unwrap()).unwrap();
+        copy_path(&source, &runtime).unwrap();
+        let dll = runtime.join(CONPTY_DLL);
+        fs::write(&dll, b"wrong candidate").unwrap();
+        let old_app = install.path().join("lyrel-app.exe");
+        fs::write(&old_app, b"old app").unwrap();
+        let reported = Cell::new(false);
+
+        let error = replace_portable_and_relaunch(
+            install.path(),
+            payload.path(),
+            Some(&private),
+            |_| panic!("a mismatched runtime must block activation"),
+            |_| {
+                assert!(reported.get());
+                assert_eq!(fs::read(&old_app).unwrap(), b"old app");
+                Ok(())
+            },
+            &|result| reported.set(result.is_err()),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        assert_eq!(fs::read(dll).unwrap(), b"wrong candidate");
+        assert_eq!(fs::read_dir(install.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn portable_replacement_publishes_new_runtime_and_preserves_held_old_version_on_rollback() {
+        let install = tempfile::tempdir().unwrap();
+        let payload = tempfile::tempdir().unwrap();
+        let (source, private) = next_private_payload(payload.path());
+        let runtime = install
+            .path()
+            .join("conpty")
+            .join(source.file_name().unwrap());
+        let previous = lyrel_core::conpty_files::runtime_directory(install.path());
+        fs::create_dir_all(&previous).unwrap();
+        let old_manifest = install.path().join(PORTABLE_CONPTY_MANIFEST);
+        let original_manifest = include_bytes!("../../../assets/windows/conpty/manifest.json");
+        fs::write(&old_manifest, original_manifest).unwrap();
+        for (name, bytes) in staged_conpty_files() {
+            fs::write(previous.join(name), &bytes).unwrap();
+            fs::write(install.path().join(name), bytes).unwrap();
+        }
+        let _held_old = hold_conpty_dll(&previous.join(CONPTY_DLL));
+        let _held_legacy = hold_conpty_dll(&install.path().join(CONPTY_DLL));
+        let app = install.path().join("lyrel-app.exe");
+        fs::write(&app, b"old app").unwrap();
+        let reported = Cell::new(false);
+        let assert_legacy_preserved = || {
+            for name in PORTABLE_CONPTY_FILES {
+                assert_eq!(
+                    fs::read(install.path().join(name)).unwrap(),
+                    fs::read(previous.join(name)).unwrap()
+                );
+            }
+        };
+
+        let error = replace_portable_and_relaunch(
+            install.path(),
+            payload.path(),
+            Some(&private),
+            |_| {
+                assert_eq!(fs::read(&app).unwrap(), b"new app");
+                assert_ne!(
+                    fs::read(&old_manifest).unwrap().as_slice(),
+                    original_manifest
+                );
+                for name in PORTABLE_CONPTY_FILES {
+                    assert_eq!(
+                        fs::read(runtime.join(name)).unwrap(),
+                        fs::read(source.join(name)).unwrap()
+                    );
+                }
+                assert_legacy_preserved();
+                Err("the new app exited immediately".to_string())
+            },
+            |_| {
+                assert!(reported.get());
+                assert_eq!(fs::read(&app).unwrap(), b"old app");
+                assert_eq!(
+                    fs::read(&old_manifest).unwrap().as_slice(),
+                    original_manifest
+                );
+                assert_legacy_preserved();
+                Ok(())
+            },
+            &|result| reported.set(result.is_err()),
+        )
+        .unwrap_err();
+
+        assert_eq!(error, "the new app exited immediately");
+        assert_eq!(fs::read_dir(runtime.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]
@@ -3763,6 +4301,7 @@ mod tests {
         replace_portable_and_relaunch(
             install.path(),
             payload.path(),
+            None,
             |directory| {
                 assert_eq!(
                     fs::read(directory.join("lyrel-app.exe")).unwrap(),
@@ -3819,6 +4358,7 @@ mod tests {
         replace_portable_and_relaunch(
             install.path(),
             payload.path(),
+            None,
             |_| Ok(()),
             |_| panic!("the previous version must not relaunch after success"),
             &|_| {},
@@ -3847,6 +4387,7 @@ mod tests {
         replace_portable_and_relaunch(
             install.path(),
             payload.path(),
+            None,
             move |_| {
                 let backups: Vec<_> = fs::read_dir(&install_dir)
                     .unwrap()
@@ -3908,6 +4449,7 @@ mod tests {
         let error = replace_portable_and_relaunch(
             install.path(),
             payload.path(),
+            None,
             |_| Err("the new app exited immediately".to_string()),
             |_| {
                 // The outcome must already be on disk when the previous
@@ -3954,6 +4496,7 @@ mod tests {
         let error = replace_portable_and_relaunch(
             &install,
             payload.path(),
+            None,
             |_| panic!("replacement activation must not run without a backup"),
             |directory| {
                 assert_eq!(directory, install);
@@ -3975,14 +4518,14 @@ mod tests {
         );
     }
 
-    fn write_test_zip(path: &Path, entries: &[(&str, Vec<u8>)]) {
+    fn write_test_zip(path: &Path, entries: &[(impl AsRef<str>, Vec<u8>)]) {
         let bytes = smol::block_on(async {
             let mut output = Vec::new();
             {
                 let mut writer = async_zip::base::write::ZipFileWriter::new(&mut output);
                 for (name, bytes) in entries {
                     let options = async_zip::ZipEntryBuilder::new(
-                        (*name).into(),
+                        name.as_ref().into(),
                         async_zip::Compression::Stored,
                     );
                     writer.write_entry_whole(options, bytes).await.unwrap();

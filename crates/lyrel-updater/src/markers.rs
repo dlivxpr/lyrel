@@ -27,9 +27,7 @@ pub const PORTABLE_MARKER_CONTENT: &[u8] = b"portable-v1";
 pub const PORTABLE_BACKUP_PREFIX: &str = ".lyrel-update-backup-";
 
 /// Lives inside a portable-update backup from before the first installed
-/// file moves until the replacement is fully in place. A backup found later
-/// still carrying it names a replacement that was cut short — power loss, a
-/// kill — and an installation that may mix two versions; one without it is a
-/// finished update whose backup deletion lost to an antivirus scan. The app
-/// reads it at launch to decide whether to warn.
+/// file moves until the replacement is committed. A marker held by the
+/// updater disallows readers. An unheld marker names an interrupted
+/// replacement whose backup must survive for manual recovery.
 pub const PORTABLE_BACKUP_INCOMPLETE: &str = ".lyrel-replace-incomplete";

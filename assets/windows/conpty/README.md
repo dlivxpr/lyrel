@@ -9,7 +9,7 @@ Microsoft 的可再分发伪控制台，与 `lyrel-app.exe` 一起安装，避�
 | 许可证 | MIT，见 `LICENSE.txt`；打包时以 `LICENSE-ConPTY.txt` 名称暂存 |
 | 完整性 | `manifest.json` 固定 nupkg 的 SHA-512（取自 NuGet catalog 的 `packageHash`）与每个文件的 SHA-256 |
 
-**本目录不再保存二进制副本。** `conpty.dll` 与 `OpenConsole.exe` 由显式准备步骤取得：`crates/lyrel-core/build.rs` 为 GUI、server、CLI 及测试程序核验同一输入，`scripts/cargo-windows.ps1` 与 `.github/scripts/bundle-windows.ps1` 使用同一准备目录。构建与打包校验固定摘要；daemon 首次创建 pane 前也核验程序旁的文件对与 MIT 通知，缺失、损坏、架构或版本不匹配均明确报错，不静默退回系统 conhost。
+**本目录不保存二进制副本。** `crates/lyrel-core/build.rs` 核验显式准备的 ConPTY 输入。`scripts/cargo-windows.ps1` 与 `.github/scripts/bundle-windows.ps1` 使用同一准备目录。daemon 首次创建 pane 前校验配对文件与 MIT 通知。缺失、损坏、架构或版本不匹配均使创建 pane 失败。
 
 ## 准备
 
@@ -42,10 +42,12 @@ in-box conhost:  terminal side sees <ESC>[?9001h<ESC>[?1004h   -> client: no rep
 sideloaded:      terminal side sees ... <ESC>]11;?<BEL>        -> client: rgb:efef/f1f1/f5f5
 ```
 
-`portable-pty` 优先旁加载 `conpty.dll`，而不是使用 `kernel32` 提供的系统实现（`src/win/psuedocon.rs`）。DLL 搜索路径从运行程序所在目录开始，因此文件对与 `LICENSE-ConPTY.txt` 放在 GUI／server 程序旁。Windows 源码构建使用 `pwsh scripts/cargo-windows.ps1 build --locked`，测试使用 `pwsh scripts/cargo-windows.ps1 test --locked`；支持原 Cargo 参数、`-p`、`--target`、`--no-run` 与 `--` 后的测试参数。脚本从 Cargo JSON 的 `compiler-artifact.executable` 获取全部实际程序路径，核验并暂存固定文件后再执行原测试。Cargo 1.100 已改变中间产物布局，不再从 `OUT_DIR` 层数或固定 `deps/` 推断 executable 目录。只运行裸 `cargo build`／`cargo test --no-run` 不执行暂存；直接启动这些产物前也须完成同一次 artifact-aware 构建。运行时仅在首次创建 pane 前校验一次；恢复文件后需重启对应 daemon。
+Windows 桌面 daemon 校验并按绝对路径加载 `conpty/<packageVersion>/conpty.dll`，同时确认 `portable-pty` 按文件名查找时会使用已加载的副本。`OpenConsole.exe` 与 `LICENSE-ConPTY.txt` 放在同一目录。远端 Windows server 发行包仍将三者放在 server 程序旁，server 同样按绝对路径加载。
 
-便携发行包另带 `ConPTY-manifest.json`，内容为该发行版本的 `manifest.json`。旧版本 updater 在整个下载 ZIP 通过校验和验证后，以包内目标清单核验 ConPTY 摘要、PE 架构、实际配对版本和 MIT 通知，因此可以验证后续发行采用的新官方包，而不是只接受旧 helper 编译时的固定版本。不能改用现有安装目录旁的独立清单作为信任来源，也不执行目标程序来完成验证；构建与 daemon 的编译期固定 pin 不变。
+Windows 源码构建使用 `pwsh scripts/cargo-windows.ps1 build --locked`，测试使用 `pwsh scripts/cargo-windows.ps1 test --locked`。脚本从 Cargo JSON 的 `compiler-artifact.executable` 获取实际程序路径，将固定文件暂存到对应 `conpty/<packageVersion>/`。启动裸 `cargo build` 或 `cargo test --no-run` 的产物前也要完成暂存。运行库恢复后需重启对应 daemon。
+
+便携发行包根目录带有 `ConPTY-manifest.json`。新版 updater 先校验整个 ZIP，再使用包内目标清单核验配对文件的摘要、PE 架构、实际版本和 MIT 通知。这样现有 helper 能验证采用新 ConPTY 版本的后续发行。安装目录中的独立清单不参与验证，daemon 继续使用编译期固定 pin。
 
 ## 更新
 
-两个文件是一个整体：Microsoft 支持成对使用，不支持单独替换。更新时修改 `manifest.json` 中的包版本、文件版本与完整性摘要，重新运行 `pwsh scripts/prepare-conpty.ps1`。当前发行只覆盖 x64 目标；新增架构时同步准备脚本、清单、`crates/lyrel-core/conpty_files.rs` 的架构映射与打包脚本，不将未发布的 x86 目标计为已验证。
+两个文件是一个整体。更新时修改 `manifest.json` 的包版本、文件版本与完整性摘要，再运行 `pwsh scripts/prepare-conpty.ps1`。桌面升级在不同的目录中写入新版本。旧版本在释放文件锁后清理，升级无需写入被占用的副本。旧版布局的迁移步骤见[更新说明](../../../docs/reference/updates.mdx#平台限制)。当前发行只覆盖 x64。新增发布目标时须同步准备脚本、清单、`crates/lyrel-core/src/conpty_files.rs` 的架构映射与打包脚本。

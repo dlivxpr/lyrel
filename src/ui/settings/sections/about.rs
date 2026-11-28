@@ -69,9 +69,23 @@ impl SettingsWindow {
             self.settings_row(t(L10nKey::SettingsVersion), version_desc, check, cx)
                 .into_any_element(),
         ];
+        if let Some(detail) = status.interrupted_install {
+            let download = kit::button(
+                "recover-interrupted-update",
+                t(L10nKey::SettingsUpdateDownloadManually),
+                BtnKind::Link,
+            )
+            .on_click(cx.listener(|_, _, _w, _cx| crate::core::update::open_releases_page()))
+            .into_any_element();
+            rows.push(
+                self.settings_row(t(L10nKey::SettingsUpdateInterrupted), detail, download, cx)
+                    .into_any_element(),
+            );
+        }
         // A failure the user can act on. Persisted, so it is still here
         // tomorrow.
         if let Some(failure) = status.failure.clone() {
+            let has_update = ready.is_some() || status.available.is_some();
             let control = h_flex()
                 .gap(px(12.))
                 .child(
@@ -92,18 +106,19 @@ impl SettingsWindow {
                         cx.listener(|_, _, _w, _cx| crate::core::update::open_releases_page()),
                     ),
                 )
-                .child(
-                    kit::button(
-                        "update-retry",
-                        t(L10nKey::SettingsUpdateRetry),
-                        BtnKind::Secondary,
+                .when(has_update, |controls| {
+                    controls.child(
+                        kit::button(
+                            "update-retry",
+                            t(L10nKey::SettingsUpdateRetry),
+                            BtnKind::Secondary,
+                        )
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)),
+                        ),
                     )
-                    .disabled(busy)
-                    .on_click(cx.listener(|_, _, _w, cx| {
-                        crate::core::update::dismiss_failure(cx);
-                        crate::core::update::install_available(cx);
-                    })),
-                )
+                })
                 .into_any_element();
             rows.push(
                 self.settings_row(

@@ -630,6 +630,11 @@ pub fn run() {
         lyrel_terminal::desktop_notification::windows_toast::run_embedding();
         return;
     }
+    #[cfg(target_os = "windows")]
+    if args.as_slice() == [std::ffi::OsStr::new("--retire-conpty")] {
+        crate::core::update::retire_conpty();
+        return;
+    }
     {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))
@@ -702,7 +707,10 @@ pub fn run() {
             // window would relock them. The guard needs no clearing; it goes
             // stale the moment that parent is gone.
             lyrel_core::daemon::update_guard::hold_for_parent();
-            if let Err(error) = crate::daemon::spawn::stop_for_update(&dir) {
+            let replace_legacy_conpty = !args
+                .iter()
+                .any(|arg| arg == std::ffi::OsStr::new("--leave-legacy-conpty"));
+            if let Err(error) = crate::daemon::spawn::stop_for_update(&dir, replace_legacy_conpty) {
                 log::error!(
                     "preparing {} for replacement failed: {error}",
                     dir.display()
