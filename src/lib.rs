@@ -723,6 +723,9 @@ pub fn run() {
         return;
     }
 
+    let update_health_file = args.windows(2).find_map(|pair| {
+        (pair[0] == lyrel_updater::HEALTH_FILE_ARG).then(|| std::path::PathBuf::from(&pair[1]))
+    });
     let open_path = open_path_from(args.into_iter());
     if forward_open_path(open_path.as_deref()) {
         return;
@@ -871,6 +874,13 @@ pub fn run() {
         crate::ui::windows::open_at(cx, reopen.map(|(id, _)| id), open_path);
         if crate::ui::windows::WindowRegistry::count(cx) > 0 {
             crate::ui::settings::statistics::schedule_local_warmup(cx);
+            if let Some(path) = update_health_file {
+                cx.background_executor()
+                    .spawn(smol::unblock(move || {
+                        lyrel_updater::report_launch_health(&path)
+                    }))
+                    .detach();
+            }
         }
         crate::ui::windows::announce_detached_at_launch(cx, reopen);
         if config_outcome.failed() {

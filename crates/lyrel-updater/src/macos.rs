@@ -1,14 +1,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use crate::{log_line, next_path, next_pid, next_string, reject_extra, report_outcome};
 
 const PARENT_POLL: Duration = Duration::from_millis(100);
-const LAUNCH_GRACE: Duration = Duration::from_secs(1);
 
 pub fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -216,7 +215,7 @@ fn install_inner(plan: &InstallPlan) -> Result<(), String> {
         &plan.current,
         &replacement,
         &plan.stage,
-        |app| launch_app(app, Some(&plan.expected_version)),
+        |app| launch_app(app, Some((&plan.expected_version, &plan.log))),
         |app| launch_app(app, None),
         report,
     )
@@ -405,10 +404,20 @@ fn replace_and_relaunch(
     }
 
     if let Err(error) = fs::rename(replacement, current) {
-        let _ = fs::rename(&backup, current);
-        let _ = fs::remove_dir_all(stage);
-        let result = Err(format!("putting the staged app in place: {error}"));
+        let result = match fs::rename(&backup, current) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(stage);
+                Err(format!("putting the staged app in place: {error}"))
+            }
+            Err(restore) => Err(format!(
+                "putting the staged app in place: {error}; restoring the previous app: {restore}; backup preserved at {}",
+                backup.display()
+            )),
+        };
         report(&result);
+        if current.exists() && !backup.exists() {
+            let _ = launch_previous(current);
+        }
         return result;
     }
 
@@ -428,7 +437,10 @@ fn replace_and_relaunch(
                     (Err(error), true)
                 }
                 Err(restore) => (
-                    Err(format!("{error}; restoring the previous app: {restore}")),
+                    Err(format!(
+                        "{error}; restoring the previous app: {restore}; backup preserved at {}",
+                        backup.display()
+                    )),
                     false,
                 ),
             };
@@ -444,28 +456,14 @@ fn replace_and_relaunch(
     }
 }
 
-fn launch_app(app: &Path, expected_version: Option<&str>) -> Result<(), String> {
-    let executable = app.join("Contents/MacOS/lyrel-app");
-    let mut child = Command::new(&executable)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("launching {}: {error}", executable.display()))?;
-    healthy_after_grace(&mut child, expected_version)
-}
-
-fn healthy_after_grace(child: &mut Child, expected_version: Option<&str>) -> Result<(), String> {
-    thread::sleep(LAUNCH_GRACE);
-    match child
-        .try_wait()
-        .map_err(|error| format!("checking the relaunched app: {error}"))?
-    {
-        None => crate::verify_installation_health(expected_version),
-        Some(status) => Err(format!(
-            "the relaunched app exited immediately with {status}"
-        )),
-    }
+fn launch_app(app: &Path, check: Option<(&str, &Path)>) -> Result<(), String> {
+    crate::launch_and_check(
+        Command::new(app.join("Contents/MacOS/lyrel-app"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        check,
+    )
 }
 
 fn wait_for_exit(pid: u32) {
@@ -724,13 +722,12 @@ mod tests {
             &stage,
             |_| {
                 launches.set(launches.get() + 1);
-                if launches.get() == 1 {
-                    Err("new app failed".to_string())
-                } else {
-                    Ok(())
-                }
+                Err("new app failed".to_string())
             },
-            |_| Ok(()),
+            |_| {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
             |_| reported_after_launches.set(launches.get()),
         )
         .unwrap_err();

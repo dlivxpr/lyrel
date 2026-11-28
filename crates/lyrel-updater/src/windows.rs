@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +33,6 @@ use windows_sys::Win32::System::Threading::{
 // Authenticated installer metadata. Older installers still need the full
 // outer lock check because they unconditionally replace the ConPTY DLL.
 const INNO_CONPTY_PREFLIGHT_DESCRIPTION: &str = "lyrel Setup (ConPTY preflight v1)";
-const LAUNCH_GRACE: Duration = Duration::from_secs(1);
 const PORTABLE_PAYLOAD_DIR: &str = "portable-payload";
 const PORTABLE_CONPTY_ROOT: &str = "conpty";
 const PORTABLE_CONPTY_MANIFEST: &str = "ConPTY-manifest.json";
@@ -905,7 +904,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
         return Ok(());
     }
     log_line(&plan.log, "the Windows update completed; relaunching lyrel");
-    let result = launch_app(&plan.install_dir, Some(&plan.expected_version));
+    let result = launch_app(&plan.install_dir, Some((&plan.expected_version, &plan.log)));
     if let Err(error) = &result {
         log_line(&plan.log, error);
     }
@@ -1440,15 +1439,15 @@ fn finish_watch(plan: &WatcherPlan, gui: &GuiProcess, end: WatchOutcome) -> Resu
     // the new version after a completed install, the previous one after
     // a recovery. Spawned from this never-elevated process, so the app
     // comes back as the original user whatever the chain ran as.
-    let health = Command::new(&plan.app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("launching {}: {error}", plan.app.display()))
-        .and_then(|mut child| {
-            healthy_after_grace(&mut child, outcome.ok.then_some(outcome.version.as_str()))
-        });
+    let health = crate::launch_and_check(
+        Command::new(&plan.app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        outcome
+            .ok
+            .then_some((outcome.version.as_str(), plan.log.as_path())),
+    );
     if let Err(error) = health {
         // "Installed but nothing came back" is a failure the user must
         // see, so it replaces the outcome the chain recorded.
@@ -1636,7 +1635,7 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
         private_conpty.as_ref(),
         |directory| {
             verify_installed_payload(directory, &plan.expected_version)?;
-            launch_app(directory, Some(&plan.expected_version))
+            launch_app(directory, Some((&plan.expected_version, &plan.log)))
         },
         |directory| launch_app(directory, None),
         &report,
@@ -2719,32 +2718,19 @@ fn installer_arguments(log: &Path) -> Vec<OsString> {
     ]
 }
 
-fn launch_app(install_dir: &Path, expected_version: Option<&str>) -> Result<(), String> {
+fn launch_app(install_dir: &Path, check: Option<(&str, &Path)>) -> Result<(), String> {
     // Every relaunch — success, failure recovery, rollback — is a point
     // where the installation is no longer being replaced, so the daemon
     // spawn guard ends here, before the app comes up and asks for one.
     lyrel_core::daemon::update_guard::clear();
     let executable = install_dir.join("lyrel-app.exe");
-    let mut child = Command::new(&executable)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("launching {}: {error}", executable.display()))?;
-    healthy_after_grace(&mut child, expected_version)
-}
-
-fn healthy_after_grace(child: &mut Child, expected_version: Option<&str>) -> Result<(), String> {
-    thread::sleep(LAUNCH_GRACE);
-    match child
-        .try_wait()
-        .map_err(|error| format!("checking the relaunched app: {error}"))?
-    {
-        None => crate::verify_installation_health(expected_version),
-        Some(status) => Err(format!(
-            "the relaunched app exited immediately with {status}"
-        )),
-    }
+    crate::launch_and_check(
+        Command::new(&executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        check,
+    )
 }
 
 /// How long a parent that can only be *observed*, not waited on, is

@@ -32,102 +32,138 @@ use std::ffi::OsString;
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::PathBuf;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HEALTH_FILE_ARG: &str = "--update-health-file";
 
+/// Called by the replacement GUI after opening its window. The running GUI
+/// speaks the release's own dialect. It can reuse a compatible older daemon.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn validate_server_status(
-    status: &lyrel_core::daemon::control::ServerStatus,
-    expected_version: Option<&str>,
-) -> Result<(), String> {
-    if status.control_version != lyrel_core::daemon::control::CONTROL_VERSION {
-        return Err(format!(
-            "the relaunched daemon speaks control v{}, expected v{}",
-            status.control_version,
-            lyrel_core::daemon::control::CONTROL_VERSION
-        ));
-    }
-    if status.protocol_version != lyrel_core::daemon::protocol::PROTOCOL_VERSION {
-        return Err(format!(
-            "the relaunched daemon speaks pane protocol {}, expected {}",
-            status.protocol_version,
-            lyrel_core::daemon::protocol::PROTOCOL_VERSION
-        ));
-    }
-    if let Some(expected) = expected_version
-        && status.build != expected.trim_start_matches('v')
+pub fn report_launch_health(path: &Path) {
+    use lyrel_core::daemon::{control, protocol};
+    use std::io::Write as _;
+
+    let hello = control::ControlHello::host_rpc(protocol::process_instance(), "this computer");
+    let health = (|| -> Result<(), String> {
+        let client =
+            lyrel_core::client::ControlClient::connect(&hello).map_err(|e| e.to_string())?;
+        let result = match client.request(control::ControlRequest::Status) {
+            Ok(control::ReplyOk::Status(status))
+                if status.control_version == control::CONTROL_VERSION
+                    && status.protocol_version == protocol::PROTOCOL_VERSION =>
+            {
+                Ok(())
+            }
+            Ok(control::ReplyOk::Status(status)) => Err(format!(
+                "daemon build {} uses control v{} and pane protocol v{}",
+                status.build, status.control_version, status.protocol_version
+            )),
+            Ok(_) => Err("unexpected daemon status reply".into()),
+            Err(error) => Err(error.to_string()),
+        };
+        client.close();
+        result
+    })();
+    let receipt = outcome::UpdateOutcome {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        ok: health.is_ok(),
+        detail: health.err(),
+    };
+    // The updater owns a fresh private directory. Never overwrite a path
+    // supplied to the GUI by a caller's environment.
+    if let Ok(bytes) = serde_json::to_vec(&receipt)
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
     {
-        return Err(format!(
-            "the relaunched daemon reports build {}, expected {}",
-            status.build, expected
-        ));
+        let _ = file.write_all(&bytes);
     }
-    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn verify_installation_health(expected_version: Option<&str>) -> Result<(), String> {
-    let deadline = Instant::now() + HEALTH_CHECK_TIMEOUT;
-    let hello = lyrel_core::daemon::control::ControlHello::host_rpc("lyrel-updater", "local");
+fn launch_and_check(
+    command: &mut std::process::Command,
+    check: Option<(&str, &Path)>,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let receipt_dir = check.and_then(|(_, log)| match tempfile::tempdir() {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            log_line(
+                log,
+                &format!("creating the relaunch health directory: {error}"),
+            );
+            None
+        }
+    });
+    let receipt = receipt_dir
+        .as_ref()
+        .map(|dir| dir.path().join("ready.json"));
+    if let Some(path) = &receipt {
+        command.arg(HEALTH_FILE_ARG).arg(path);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "launching {}: {error}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
+    std::thread::sleep(Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let last_error = match lyrel_core::client::ControlClient::connect(&hello) {
-            Ok(client) => {
-                let result = match client
-                    .request(lyrel_core::daemon::control::ControlRequest::Status)
-                {
-                    Ok(lyrel_core::daemon::control::ReplyOk::Status(status)) => {
-                        validate_server_status(&status, expected_version)
-                    }
-                    Ok(reply) => Err(format!(
-                        "the daemon returned an unexpected status reply: {reply:?}"
-                    )),
-                    Err(error) => Err(format!("querying the relaunched daemon status: {error}")),
-                };
-                client.close();
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error,
+        match child.try_wait() {
+            Ok(Some(status)) => return Err(format!("the relaunched app exited with {status}")),
+            Ok(None) => (),
+            Err(error) => {
+                // An observation error does not establish that the process
+                // has exited. The installation may still be in use.
+                if let Some((_, log)) = check {
+                    log_line(log, &format!("checking the relaunched app: {error}"));
                 }
+                return Ok(());
             }
-            Err(error) => format!("connecting to the relaunched daemon: {error}"),
+        }
+        let (Some((expected, log)), Some(path)) = (check, receipt.as_deref()) else {
+            return Ok(());
         };
+        if let Ok(Some(health)) = outcome::read_outcome(path) {
+            if health.version != expected.strip_prefix('v').unwrap_or(expected) {
+                log_line(
+                    log,
+                    &format!(
+                        "relaunch reported GUI version {}, expected {expected}",
+                        health.version
+                    ),
+                );
+            } else if health.ok {
+                log_line(
+                    log,
+                    "replacement GUI opened and its local daemon answered with compatible protocols",
+                );
+            } else {
+                log_line(
+                    log,
+                    &format!(
+                        "replacement GUI opened, but its daemon check failed: {}",
+                        health.detail.as_deref().unwrap_or("unknown error")
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        // A living GUI may be slow, waiting for user consent to restart an
+        // incompatible daemon, or predate the receipt. Never overwrite its
+        // binaries or stop its sessions on that evidence alone.
         if Instant::now() >= deadline {
-            return Err(format!("{last_error} after {HEALTH_CHECK_TIMEOUT:?}"));
+            log_line(
+                log,
+                "replacement GUI is running, but readiness was not confirmed within the startup window",
+            );
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
-    }
-}
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
-mod health_tests {
-    use super::*;
-
-    fn status(build: &str) -> lyrel_core::daemon::control::ServerStatus {
-        lyrel_core::daemon::control::ServerStatus {
-            pid: 1,
-            uptime_secs: 1,
-            panes: 0,
-            control_version: lyrel_core::daemon::control::CONTROL_VERSION,
-            protocol_version: lyrel_core::daemon::protocol::PROTOCOL_VERSION,
-            build: build.to_string(),
-            socket: String::new(),
-        }
-    }
-
-    #[test]
-    fn health_accepts_matching_protocol_and_build() {
-        assert!(validate_server_status(&status("0.5.1"), Some("v0.5.1")).is_ok());
-    }
-
-    #[test]
-    fn health_rejects_mismatched_protocol_or_build() {
-        let mut wrong_build = status("0.5.0");
-        assert!(validate_server_status(&wrong_build, Some("0.5.1")).is_err());
-
-        wrong_build.protocol_version += 1;
-        assert!(validate_server_status(&wrong_build, None).is_err());
     }
 }
 

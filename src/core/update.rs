@@ -34,36 +34,31 @@ const REMIND_LATER: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// crash. On macOS they sit in /Applications, so nobody finds them by accident.
 const STAGE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Set by `cancel_download`, read by the transfer's progress callback. One
-/// download runs at a time (`spawn_download` refuses to start a second), so a
-/// single flag is the whole mechanism.
-static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DownloadIntent {
+    #[default]
+    Stage,
+    InstallNow,
+    InstallOnLaunch,
+}
 
-/// Whether the user has asked to install as soon as the package is ready. Set
-/// by pressing the install button while a background download is still going,
-/// which is the common case now that checking starts one on its own.
-static INSTALL_WHEN_READY: AtomicBool = AtomicBool::new(false);
-
-/// Whether the staged package should be applied by the next launch without
-/// asking again.
-static APPLY_ON_LAUNCH: AtomicBool = AtomicBool::new(false);
-
-/// Byte counters the download thread publishes and the UI samples. Cheaper and
-/// less fussy than a channel for something the user reads a few times a second.
-static DOWNLOAD_RECEIVED: AtomicU64 = AtomicU64::new(0);
-/// Zero when the server sent no usable `content-length`.
-static DOWNLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Set once the bytes are in and the hashing, unpacking and signature checks
-/// start. That work has no progress to report, and a percentage frozen at 100
-/// is indistinguishable from a hang.
-static DOWNLOAD_VERIFYING: AtomicBool = AtomicBool::new(false);
-/// Monotonic tokens invalidate results from checks and downloads that the user
-/// has already superseded.
-static CHECK_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Cancelled workers may still be unwinding while a replacement starts.
+// Only their cancellation token is shared; their progress is per attempt.
 static DOWNLOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn next_generation(counter: &AtomicU64) -> u64 {
-    counter.fetch_add(1, Ordering::SeqCst) + 1
+#[derive(Default)]
+struct DownloadProgress {
+    received: AtomicU64,
+    total: AtomicU64,
+    verifying: AtomicBool,
+}
+
+fn next_download_generation() -> u64 {
+    DOWNLOAD_GENERATION.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn download_is_current(generation: u64) -> bool {
+    DOWNLOAD_GENERATION.load(Ordering::Relaxed) == generation
 }
 
 impl UpdateStatus {
@@ -74,6 +69,11 @@ impl UpdateStatus {
     fn accepts_download(&self, generation: u64) -> bool {
         self.download_generation == generation
     }
+}
+
+fn check_is_current(cx: &App, generation: u64) -> bool {
+    cx.try_global::<UpdateStatus>()
+        .is_some_and(|status| status.accepts_check(generation))
 }
 
 const PROGRESS_TICK: Duration = Duration::from_millis(120);
@@ -161,8 +161,9 @@ pub struct UpdateStatus {
     /// when the app closes is one the user can neither act on nor report.
     pub failure: Option<FailureRecord>,
     pub(crate) interrupted_install: Option<String>,
-    pub(crate) check_generation: u64,
-    pub(crate) download_generation: u64,
+    check_generation: u64,
+    download_generation: u64,
+    download_intent: DownloadIntent,
 }
 impl Global for UpdateStatus {}
 
@@ -245,10 +246,11 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
     if is_busy(cx) {
         return;
     }
-    let generation = next_generation(&CHECK_GENERATION);
+    let mut generation = 0;
     update_status(cx, |status| {
         status.phase = UpdatePhase::Checking;
-        status.check_generation = generation;
+        status.check_generation += 1;
+        generation = status.check_generation;
     });
 
     let manual_proxy = cx.global::<Config>().http_proxy.clone();
@@ -267,16 +269,16 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
             Err(e) => {
                 log::debug!("update check skipped: {e:#}");
                 let detail = format!("{e:#}");
-                let _ = cx.update(|cx| {
-                    update_status(cx, |status| {
-                        if status.accepts_check(generation) {
+                cx.update(|cx| {
+                    if check_is_current(cx, generation) {
+                        update_status(cx, |status| {
                             status.phase = if report_failure {
                                 UpdatePhase::Failed(UpdateFailure::Check(detail))
                             } else {
                                 UpdatePhase::Idle
                             };
-                        }
-                    })
+                        });
+                    }
                 });
                 return;
             }
@@ -284,20 +286,14 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
 
         if !is_update_available(&version, current) {
             log::debug!("update check: up to date ({version}, running {current})");
-            let accepted = cx.update(|cx| {
-                let mut accepted = false;
-                update_status(cx, |status| {
-                    if status.accepts_check(generation) {
+            cx.update(|cx| {
+                if check_is_current(cx, generation) {
+                    update_status(cx, |status| {
                         status.available = None;
                         status.phase = UpdatePhase::UpToDate;
-                        accepted = true;
-                    }
-                });
-                accepted
+                    });
+                }
             });
-            if !accepted {
-                return;
-            }
             return;
         }
 
@@ -313,15 +309,14 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
         log::info!("update available: {version} (running {current})");
 
         let accepted = cx.update(|cx| {
-            let mut accepted = false;
+            if !check_is_current(cx, generation) {
+                return false;
+            }
             update_status(cx, |status| {
-                if status.accepts_check(generation) {
-                    status.available = Some(available.clone());
-                    status.phase = UpdatePhase::Idle;
-                    accepted = true;
-                }
+                status.available = Some(available.clone());
+                status.phase = UpdatePhase::Idle;
             });
-            accepted
+            true
         });
         if !accepted {
             return;
@@ -333,11 +328,7 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
         // read the dialog the package is usually already there.
         let staged = state.pending.as_ref().is_some_and(|p| p.version == version);
         if auto_download && available.installable && !staged {
-            // Fetching ahead is not consent to install. Cleared explicitly
-            // because the flag outlives one download: a package armed by an
-            // earlier "Install on Next Launch" must not arm this one too.
-            APPLY_ON_LAUNCH.store(false, Ordering::Relaxed);
-            cx.update(|cx| spawn_download(available.clone(), cx));
+            cx.update(|cx| spawn_download(available.clone(), DownloadIntent::Stage, cx));
         }
 
         if !should_prompt(&state, &version) {
@@ -346,25 +337,22 @@ fn spawn_check_inner(report_failure: bool, cx: &mut App) {
         let Some(window) = wait_for_window(cx).await else {
             return;
         };
-        let shown = cx.update(|cx| {
-            window
+        cx.update(|cx| {
+            if !check_is_current(cx, generation) || !should_prompt(&UpdateState::load(), &version) {
+                return;
+            }
+            if window
                 .update(cx, |_root, window, cx| {
                     prompt_update(&available, generation, window, cx)
                 })
                 .is_ok()
+            {
+                let mut state = UpdateState::load();
+                state.last_prompted = Some(version);
+                state.remind_after = None;
+                state.save();
+            }
         });
-        if shown {
-            let _ = cx.update(|cx| {
-                update_status(cx, |status| {
-                    if status.accepts_check(generation) {
-                        let mut state = UpdateState::load();
-                        state.last_prompted = Some(version.clone());
-                        state.remind_after = None;
-                        state.save();
-                    }
-                });
-            });
-        }
     })
     .detach();
 }
@@ -510,48 +498,18 @@ fn prompt_update(update: &AvailableUpdate, generation: u64, window: &mut Window,
         // With elevation in play, button 1 *is* "Later" — only a layout that
         // offered "next launch" may treat index 1 as that answer.
         let offered_next_launch = installable && !update.needs_elevation();
-        match answer.await {
-            Ok(0) if installable => {
-                let _ = cx.update(|cx| {
-                    if cx
-                        .try_global::<UpdateStatus>()
-                        .is_some_and(|status| status.accepts_check(generation))
-                    {
-                        install_available(cx);
-                    }
-                });
+        let answer = answer.await;
+        cx.update(|cx| {
+            if !check_is_current(cx, generation) {
+                return;
             }
-            Ok(0) => {
-                let accepted = cx.update(|cx| {
-                    cx.try_global::<UpdateStatus>()
-                        .is_some_and(|status| status.accepts_check(generation))
-                });
-                if accepted {
-                    open_releases_page();
-                }
+            match answer {
+                Ok(0) if installable => install_offer(update, cx),
+                Ok(0) => open_releases_page(),
+                Ok(1) if offered_next_launch => stage_for_next_launch(update, cx),
+                _ => remind_later(),
             }
-            Ok(1) if offered_next_launch => {
-                let _ = cx.update(|cx| {
-                    if cx
-                        .try_global::<UpdateStatus>()
-                        .is_some_and(|status| status.accepts_check(generation))
-                    {
-                        stage_for_next_launch(update, cx);
-                    }
-                });
-            }
-            // "Later" — index 1 or 2 depending on the shape — plus a dropped
-            // channel and a closed window. All of them change nothing.
-            _ => {
-                let accepted = cx.update(|cx| {
-                    cx.try_global::<UpdateStatus>()
-                        .is_some_and(|status| status.accepts_check(generation))
-                });
-                if accepted {
-                    remind_later();
-                }
-            }
-        }
+        });
     })
     .detach();
 }
@@ -568,12 +526,18 @@ fn remind_later() {
 /// Abandons the transfer. The staging directory is removed by the download
 /// thread as it unwinds, so nothing is left to collect.
 pub fn cancel_download(cx: &mut App) {
-    DOWNLOAD_CANCELLED.store(true, Ordering::Relaxed);
-    INSTALL_WHEN_READY.store(false, Ordering::Relaxed);
-    APPLY_ON_LAUNCH.store(false, Ordering::Relaxed);
-    let generation = next_generation(&DOWNLOAD_GENERATION);
+    if !cx.try_global::<UpdateStatus>().is_some_and(|status| {
+        matches!(
+            status.phase,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
+        )
+    }) {
+        return;
+    }
+    let generation = next_download_generation();
     update_status(cx, |status| {
         status.download_generation = generation;
+        status.download_intent = DownloadIntent::Stage;
         status.phase = UpdatePhase::Idle;
     });
 }
@@ -586,7 +550,7 @@ pub fn install_available(cx: &mut App) {
         && pending.is_usable()
         && is_update_available(&pending.version, current_version())
     {
-        install_pending_after_preflight(pending, cx);
+        launch_pending(pending, cx);
         return;
     }
     let Some(update) = status.available.clone() else {
@@ -596,17 +560,19 @@ pub fn install_available(cx: &mut App) {
         open_releases_page();
         return;
     }
-    INSTALL_WHEN_READY.store(true, Ordering::Relaxed);
-    // Asking to install now overrides an earlier "at next launch": whatever
-    // lands is being handed straight to the updater.
-    APPLY_ON_LAUNCH.store(false, Ordering::Relaxed);
-    // A check with auto-download on has usually started one already; joining it
-    // beats running a second copy of the same transfer.
-    if !matches!(
-        status.phase,
-        UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
-    ) {
-        spawn_download(update, cx);
+    install_offer(update, cx);
+}
+
+fn install_offer(update: AvailableUpdate, cx: &mut App) {
+    if let Some(pending) = cx
+        .try_global::<UpdateStatus>()
+        .and_then(|status| status.ready.as_ref())
+        .filter(|pending| pending.version == update.version && pending.is_usable())
+        .cloned()
+    {
+        launch_pending(pending, cx);
+    } else {
+        spawn_download(update, DownloadIntent::InstallNow, cx);
     }
 }
 
@@ -623,11 +589,10 @@ pub fn stage_for_next_launch(update: AvailableUpdate, cx: &mut App) {
         install_available(cx);
         return;
     }
-    APPLY_ON_LAUNCH.store(true, Ordering::Relaxed);
-    // Overrides a pending "install as soon as it lands": choosing next launch
-    // is choosing not to be restarted now.
-    INSTALL_WHEN_READY.store(false, Ordering::Relaxed);
     let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
+    if matches!(status.phase, UpdatePhase::Installing) {
+        return;
+    }
     if let Some(pending) = status
         .ready
         .clone()
@@ -636,12 +601,7 @@ pub fn stage_for_next_launch(update: AvailableUpdate, cx: &mut App) {
         arm_pending(pending, cx);
         return;
     }
-    if !matches!(
-        status.phase,
-        UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
-    ) {
-        spawn_download(update, cx);
-    }
+    spawn_download(update, DownloadIntent::InstallOnLaunch, cx);
 }
 
 /// Marks an already-staged package for unattended install at next launch.
@@ -676,26 +636,34 @@ pub fn dismiss_failure(cx: &mut App) {
     });
 }
 
-fn spawn_download(update: AvailableUpdate, cx: &mut App) {
-    if matches!(
-        cx.try_global::<UpdateStatus>().map(|status| &status.phase),
-        Some(UpdatePhase::Downloading { .. } | UpdatePhase::Verifying | UpdatePhase::Installing)
-    ) {
-        return;
+fn spawn_download(update: AvailableUpdate, intent: DownloadIntent, cx: &mut App) {
+    if let Some(status) = cx.try_global::<UpdateStatus>() {
+        match status.phase {
+            UpdatePhase::Installing => return,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying => {
+                if intent != DownloadIntent::Stage
+                    && status
+                        .available
+                        .as_ref()
+                        .is_some_and(|active| active.version == update.version)
+                {
+                    update_status(cx, |status| status.download_intent = intent);
+                }
+                return;
+            }
+            _ => {}
+        }
     }
-    let generation = next_generation(&DOWNLOAD_GENERATION);
-
     let Some(asset) = update.asset.clone() else {
         open_releases_page();
         return;
     };
-
-    DOWNLOAD_CANCELLED.store(false, Ordering::Relaxed);
-    DOWNLOAD_VERIFYING.store(false, Ordering::Relaxed);
-    DOWNLOAD_RECEIVED.store(0, Ordering::Relaxed);
-    DOWNLOAD_TOTAL.store(0, Ordering::Relaxed);
+    let generation = next_download_generation();
+    let progress = std::sync::Arc::new(DownloadProgress::default());
     update_status(cx, |status| {
         status.download_generation = generation;
+        status.download_intent = intent;
+        status.check_generation += u64::from(matches!(status.phase, UpdatePhase::Checking));
         status.available = Some(update.clone());
         status.failure = None;
         status.phase = UpdatePhase::Downloading {
@@ -703,63 +671,40 @@ fn spawn_download(update: AvailableUpdate, cx: &mut App) {
             total: None,
         };
     });
-    spawn_progress_pump(cx, generation);
+    spawn_progress_pump(cx, generation, progress.clone());
 
     let version = update.version.clone();
     let task = cx.background_executor().spawn(smol::unblock(move || {
-        prepare_update(&version, &asset, &|received, total| {
-            DOWNLOAD_RECEIVED.store(received, Ordering::Relaxed);
-            DOWNLOAD_TOTAL.store(total.unwrap_or(0), Ordering::Relaxed);
-            if DOWNLOAD_CANCELLED.load(Ordering::Relaxed) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
+        prepare_update(&version, &asset, generation, &progress)
     }));
 
     cx.spawn(async move |cx| {
-        let prepared = match task.await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let detail = format!("{error:#}");
-                let cancelled = DOWNLOAD_CANCELLED.load(Ordering::Relaxed);
-                let _ = cx.update(|cx| {
-                    let current = cx
-                        .try_global::<UpdateStatus>()
-                        .is_some_and(|status| status.accepts_download(generation));
-                    if !current {
-                        return;
-                    }
-                    INSTALL_WHEN_READY.store(false, Ordering::Relaxed);
-                    APPLY_ON_LAUNCH.store(false, Ordering::Relaxed);
-                    if cancelled {
-                        log::info!("update download cancelled");
-                        update_status(cx, |status| status.phase = UpdatePhase::Idle);
-                    } else {
-                        log::error!("update failed: {detail}");
-                        record_failure(&update.version, &detail, cx);
-                        update_status(cx, |status| {
-                            status.phase =
-                                UpdatePhase::Failed(UpdateFailure::Prepare(detail.clone()));
-                        });
-                    }
-                });
-                return;
-            }
-        };
-
-        let pending = prepared.into_pending(
-            update.version.clone(),
-            APPLY_ON_LAUNCH.load(Ordering::Relaxed),
-        );
-        let _ = cx.update(|cx| {
-            if !cx
+        let result = task.await;
+        cx.update(|cx| {
+            let Some(intent) = cx
                 .try_global::<UpdateStatus>()
-                .is_some_and(|status| status.accepts_download(generation))
-            {
+                .filter(|status| status.accepts_download(generation))
+                .map(|status| status.download_intent)
+            else {
+                if let Ok(prepared) = result {
+                    cleanup_download_stage(cx, prepared.stage);
+                }
                 return;
-            }
+            };
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    log::error!("update failed: {detail}");
+                    record_failure(&update.version, &detail, cx);
+                    update_status(cx, |status| {
+                        status.phase = UpdatePhase::Failed(UpdateFailure::Prepare(detail));
+                    });
+                    return;
+                }
+            };
+            let pending =
+                prepared.into_pending(update.version, intent == DownloadIntent::InstallOnLaunch);
             let mut state = UpdateState::load();
             state.pending = Some(pending.clone());
             state.last_failure = None;
@@ -769,8 +714,8 @@ fn spawn_download(update: AvailableUpdate, cx: &mut App) {
                 status.failure = None;
                 status.phase = UpdatePhase::Idle;
             });
-            if INSTALL_WHEN_READY.swap(false, Ordering::Relaxed) {
-                install_pending_after_preflight(pending, cx);
+            if intent == DownloadIntent::InstallNow {
+                launch_pending(pending, cx);
             }
         });
     })
@@ -780,34 +725,35 @@ fn spawn_download(update: AvailableUpdate, cx: &mut App) {
 /// Samples the download counters into the global the UI renders from. Stops as
 /// soon as the phase leaves the transfer, so a finished, cancelled or failed
 /// download does not leave a timer running.
-fn spawn_progress_pump(cx: &mut App, generation: u64) {
+fn spawn_progress_pump(cx: &mut App, generation: u64, progress: std::sync::Arc<DownloadProgress>) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(PROGRESS_TICK).await;
             let live = cx.update(|cx| {
-                let received = DOWNLOAD_RECEIVED.load(Ordering::Relaxed);
-                let total = DOWNLOAD_TOTAL.load(Ordering::Relaxed);
-                let verifying = DOWNLOAD_VERIFYING.load(Ordering::Relaxed);
-                let mut live = false;
-                update_status(cx, |status| {
-                    if status.accepts_download(generation)
-                        && matches!(
-                            status.phase,
-                            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
-                        )
-                    {
-                        status.phase = if verifying {
-                            UpdatePhase::Verifying
-                        } else {
-                            UpdatePhase::Downloading {
-                                received,
-                                total: (total > 0).then_some(total),
-                            }
-                        };
-                        live = true;
+                let Some(status) = cx.try_global::<UpdateStatus>() else {
+                    return false;
+                };
+                if !status.accepts_download(generation)
+                    || !matches!(
+                        status.phase,
+                        UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
+                    )
+                {
+                    return false;
+                }
+                let phase = if progress.verifying.load(Ordering::Relaxed) {
+                    UpdatePhase::Verifying
+                } else {
+                    let total = progress.total.load(Ordering::Relaxed);
+                    UpdatePhase::Downloading {
+                        received: progress.received.load(Ordering::Relaxed),
+                        total: (total > 0).then_some(total),
                     }
-                });
-                live
+                };
+                if status.phase != phase {
+                    update_status(cx, |status| status.phase = phase);
+                }
+                true
             });
             if !live {
                 return;
@@ -817,67 +763,32 @@ fn spawn_progress_pump(cx: &mut App, generation: u64) {
     .detach();
 }
 
-#[derive(Debug)]
-struct DaemonPreflight {
-    panes: u64,
-    build: String,
-    handoff: bool,
-}
-
-fn query_daemon_preflight() -> Result<Option<DaemonPreflight>, String> {
-    let hello = lyrel_core::daemon::control::ControlHello::host_rpc("lyrel-updater", "local");
-    let client = match lyrel_core::client::ControlClient::connect(&hello) {
-        Ok(client) => client,
-        Err(error) => return Err(format!("connecting to the daemon: {error}")),
-    };
-    let handoff = client
-        .hello()
-        .has_feature(lyrel_core::daemon::protocol::FEATURE_HANDOFF);
-    let result = match client.request(lyrel_core::daemon::control::ControlRequest::Status) {
-        Ok(lyrel_core::daemon::control::ReplyOk::Status(status)) => Ok(Some(DaemonPreflight {
-            panes: status.panes,
-            build: status.build,
-            handoff,
-        })),
-        Ok(reply) => Err(format!(
-            "the daemon returned an unexpected status reply: {reply:?}"
-        )),
-        Err(error) => Err(format!("querying the daemon status: {error}")),
-    };
-    client.close();
-    result
-}
-
-fn install_pending_after_preflight(pending: PendingUpdate, cx: &mut App) {
-    let probe = cx
-        .background_executor()
-        .spawn(smol::unblock(query_daemon_preflight));
-    cx.spawn(async move |cx| {
-        match probe.await {
-            Ok(Some(preflight)) => log::info!(
-                "update install preflight: daemon build={}, panes={}, handoff={}",
-                preflight.build,
-                preflight.panes,
-                preflight.handoff
-            ),
-            Ok(None) => log::info!("update install preflight: no daemon was connected"),
-            Err(error) => log::warn!("update install preflight failed: {error}"),
-        }
-        cx.update(|cx| {
-            let still_ready = cx
-                .try_global::<UpdateStatus>()
-                .and_then(|status| status.ready.as_ref())
-                .is_some_and(|ready| ready.version == pending.version && ready.is_usable());
-            if still_ready {
-                launch_pending(pending, cx);
+fn cleanup_download_stage(cx: &App, stage: PathBuf) {
+    cx.background_executor()
+        .spawn(smol::unblock(move || {
+            if let Err(error) = std::fs::remove_dir_all(&stage) {
+                log::warn!(
+                    "removing abandoned update stage {}: {error}",
+                    stage.display()
+                );
             }
-        });
-    })
-    .detach();
+        }))
+        .detach();
 }
 
 fn launch_pending(pending: PendingUpdate, cx: &mut App) {
-    update_status(cx, |status| status.phase = UpdatePhase::Installing);
+    if cx
+        .try_global::<UpdateStatus>()
+        .is_some_and(|status| matches!(status.phase, UpdatePhase::Installing))
+    {
+        return;
+    }
+    let download_generation = next_download_generation();
+    update_status(cx, |status| {
+        status.check_generation += 1;
+        status.download_generation = download_generation;
+        status.phase = UpdatePhase::Installing;
+    });
     #[cfg(target_os = "windows")]
     if pending.needs_elevation {
         return launch_pending_elevated(pending, cx);
@@ -968,6 +879,7 @@ fn record_failure(version: &str, detail: &str, cx: &mut App) {
     let record = FailureRecord {
         version: version.to_string(),
         detail: detail.to_string(),
+        installed: false,
     };
     let mut state = UpdateState::load();
     state.last_failure = Some(record.clone());
@@ -1064,6 +976,7 @@ pub fn apply_pending_at_launch() -> bool {
             state.last_failure = Some(FailureRecord {
                 version: pending.version.clone(),
                 detail,
+                installed: false,
             });
             state.save();
             false
@@ -1084,11 +997,10 @@ pub fn absorb_update_outcome_at_launch() {
     let mut state = UpdateState::load();
     let current = current_version();
     let mut changed = false;
-    if state
-        .last_failure
-        .as_ref()
-        .is_some_and(|failure| !is_update_available(&failure.version, current))
-    {
+    if state.last_failure.as_ref().is_some_and(|failure| {
+        !is_update_available(&failure.version, current)
+            && !(failure.installed && same_update_version(&failure.version, current))
+    }) {
         state.last_failure = None;
         changed = true;
     }
@@ -1106,12 +1018,17 @@ pub fn absorb_update_outcome_at_launch() {
         match lyrel_updater::outcome::read_outcome(&path) {
             Ok(None) => (),
             Ok(Some(outcome)) => {
-                let _ = std::fs::remove_file(&path);
+                let installed = same_update_version(&outcome.version, current);
                 if outcome.ok {
-                    if parse_version(&outcome.version)
-                        .zip(parse_version(current))
-                        .is_some_and(|(target, running)| target.cmp_precedence(&running).is_eq())
-                    {
+                    if installed {
+                        if state
+                            .last_failure
+                            .as_ref()
+                            .is_some_and(|failure| same_update_version(&failure.version, current))
+                        {
+                            state.last_failure = None;
+                            changed = true;
+                        }
                         log::info!("the update to {} completed", outcome.version);
                     } else {
                         log::warn!(
@@ -1119,7 +1036,13 @@ pub fn absorb_update_outcome_at_launch() {
                             outcome.version
                         );
                     }
-                } else if is_update_available(&outcome.version, current) {
+                } else if is_update_available(&outcome.version, current)
+                    || (installed
+                        && state
+                            .last_failure
+                            .as_ref()
+                            .is_none_or(|failure| !is_update_available(&failure.version, current)))
+                {
                     let detail = outcome.detail.unwrap_or_else(|| {
                         "the update failed without recording a reason".to_string()
                     });
@@ -1127,12 +1050,19 @@ pub fn absorb_update_outcome_at_launch() {
                     state.last_failure = Some(FailureRecord {
                         version: outcome.version.clone(),
                         detail,
+                        installed,
                     });
-                    // Offer retry in Settings without prompting again at every launch (#540).
-                    state.last_prompted = Some(outcome.version);
-                    state.remind_after = Some(now_secs() + REMIND_LATER.as_secs());
+                    if !installed {
+                        // Offer retry in Settings without prompting again at every launch (#540).
+                        state.last_prompted = Some(outcome.version);
+                        state.remind_after = Some(now_secs() + REMIND_LATER.as_secs());
+                    }
                     changed = true;
                 }
+                if !changed || state.save() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return;
             }
             Err(error) => {
                 log::warn!(
@@ -1691,6 +1621,9 @@ fn shell_execute_elevated(
 pub struct FailureRecord {
     pub version: String,
     pub detail: String,
+    /// The installer reported failure after the target version reached disk.
+    #[serde(default)]
+    installed: bool,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1726,20 +1659,22 @@ impl UpdateState {
         })
     }
 
-    fn save(&self) {
+    fn save(&self) -> bool {
         let Some(path) = Self::path() else {
-            return;
+            return false;
         };
         let json = match serde_json::to_string_pretty(self) {
             Ok(j) => j,
             Err(e) => {
                 log::warn!("failed to serialize update state: {e}");
-                return;
+                return false;
             }
         };
         if let Err(e) = lyrel_core::core::config::write_atomic(&path, json.as_bytes()) {
             log::warn!("failed to write {}: {e}", path.display());
+            return false;
         }
+        true
     }
 }
 
@@ -2129,7 +2064,8 @@ fn updater_speaks_elevation(install_dir: &Path) -> bool {
 fn prepare_update(
     version: &str,
     asset: &ReleaseAsset,
-    on_progress: &dyn Fn(u64, Option<u64>) -> ControlFlow<()>,
+    generation: u64,
+    progress: &DownloadProgress,
 ) -> Result<PreparedUpdate> {
     // Runs off the main thread, so the `Config` global is out of reach.
     let cfg = Config::load();
@@ -2141,10 +2077,18 @@ fn prepare_update(
         .map_err(anyhow::Error::msg)
         .context("downloading checksums.txt")?;
     let archive = fetcher
-        .get_cancellable(&asset.url, on_progress)
+        .get_cancellable(&asset.url, &|received, total| {
+            if !download_is_current(generation) {
+                return ControlFlow::Break(());
+            }
+            progress.received.store(received, Ordering::Relaxed);
+            progress.total.store(total.unwrap_or(0), Ordering::Relaxed);
+            ControlFlow::Continue(())
+        })
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("downloading {}", asset.name))?;
-    DOWNLOAD_VERIFYING.store(true, Ordering::Relaxed);
+    anyhow::ensure!(download_is_current(generation), "update download cancelled");
+    progress.verifying.store(true, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
         return prepare_macos_update(version, &asset.name, &archive, &checksums);
@@ -2758,6 +2702,12 @@ fn parse_version(version: &str) -> Option<semver::Version> {
     semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
 }
 
+fn same_update_version(target: &str, current: &str) -> bool {
+    parse_version(target)
+        .zip(parse_version(current))
+        .is_some_and(|(target, running)| target.cmp_precedence(&running).is_eq())
+}
+
 fn is_update_available(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(latest), Some(current)) => {
@@ -3258,6 +3208,7 @@ mod tests {
         state.last_failure = Some(FailureRecord {
             version: "27.0.0".into(),
             detail: "downloading lyrel-27.0.0-macos-arm64.zip: timed out".into(),
+            installed: false,
         });
         if state.last_prompted.as_deref() == Some("27.0.0") {
             state.last_prompted = None;
@@ -3335,6 +3286,7 @@ mod tests {
             Some(FailureRecord {
                 version: "27.0.0".into(),
                 detail: "the installer exited with code 5".into(),
+                installed: false,
             })
         );
         assert!(!should_prompt(&state, "27.0.0"));
@@ -3368,6 +3320,7 @@ mod tests {
                 last_failure: Some(FailureRecord {
                     version,
                     detail: "first attempt failed".into(),
+                    installed: false,
                 }),
                 ..Default::default()
             }
@@ -3385,6 +3338,7 @@ mod tests {
         let future = FailureRecord {
             version: "27.0.0".into(),
             detail: "could not install a newer update".into(),
+            installed: false,
         };
         UpdateState {
             last_failure: Some(future.clone()),
@@ -3423,6 +3377,36 @@ mod tests {
         absorb_update_outcome_at_launch();
         assert_eq!(UpdateState::load().last_failure, Some(future));
         assert!(!outcome_path.exists());
+
+        // Setup can exit unsuccessfully after placing the new executable.
+        // The new GUI still shows that failure across launches until a
+        // successful receipt for this build supersedes it.
+        let detail = "the Windows installer exited with code 5";
+        let _ = std::fs::remove_file(&state_path);
+        write_outcome(
+            &outcome_path,
+            &UpdateOutcome {
+                version: current_version().into(),
+                ok: false,
+                detail: Some(detail.into()),
+            },
+        )
+        .unwrap();
+        absorb_update_outcome_at_launch();
+        assert!(!outcome_path.exists());
+        absorb_update_outcome_at_launch();
+        assert_eq!(UpdateState::load().last_failure.unwrap().detail, detail);
+        write_outcome(
+            &outcome_path,
+            &UpdateOutcome {
+                version: current_version().into(),
+                ok: true,
+                detail: None,
+            },
+        )
+        .unwrap();
+        absorb_update_outcome_at_launch();
+        assert!(UpdateState::load().last_failure.is_none());
 
         let _ = std::fs::remove_file(&state_path);
     }
