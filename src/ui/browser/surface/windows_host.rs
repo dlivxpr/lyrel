@@ -8,7 +8,10 @@
 //! process, and every answer the page gets is the one this file writes.
 
 use super::super::route::BrowserSiteData;
-use super::{BrowserCommand, BrowserEvent, BrowserParentWindow, BrowserSurfaceError, RouteGuard};
+use super::{
+    BrowserCommand, BrowserEvent, BrowserParentWindow, BrowserSurfaceError, DiagnosticKind,
+    ElementRect, PageDiagnosticEvent, PickedElement, RouteGuard,
+};
 use gpui_kit::{Bounds, Pixels};
 use smol::channel::Sender;
 use std::cell::RefCell;
@@ -43,6 +46,10 @@ struct Shared {
     closed: bool,
     /// The loopback rule the panel set for this page (#392).
     guard: RouteGuard,
+    find_query: String,
+    find_case: bool,
+    picker_active: bool,
+    cdp_receivers: Vec<ICoreWebView2DevToolsProtocolEventReceiver>,
     sender: Sender<BrowserEvent>,
 }
 
@@ -95,6 +102,10 @@ impl Host {
             rect,
             closed: false,
             guard,
+            find_query: String::new(),
+            find_case: false,
+            picker_active: false,
+            cdp_receivers: Vec::new(),
             sender: events,
         }));
         unsafe {
@@ -231,15 +242,14 @@ impl Host {
         }
         let settings = unsafe { webview.Settings()? };
         unsafe {
-            // No DevTools, no script dialogs, no status bar. Default context
-            // menus stay: they are page chrome, and their "open in new
-            // window" requests land in the new-window handler below, which
-            // only a user gesture passes.
-            settings.SetAreDevToolsEnabled(false)?;
+            // DevTools and zoom are enabled for frontend debugging; script
+            // dialogs, host objects, status bar, and page->workbench web
+            // messages remain disabled.
+            settings.SetAreDevToolsEnabled(true)?;
             settings.SetAreDefaultScriptDialogsEnabled(false)?;
             settings.SetAreHostObjectsAllowed(false)?;
             settings.SetIsStatusBarEnabled(false)?;
-            settings.SetIsZoomControlEnabled(false)?;
+            settings.SetIsZoomControlEnabled(true)?;
             settings.SetIsScriptEnabled(true)?;
             settings.SetIsWebMessageEnabled(false)?;
         }
@@ -277,6 +287,57 @@ impl Host {
                 })),
                 &mut token,
             )?;
+        }
+        let zoom_shared = shared.clone();
+        unsafe {
+            let _ = controller.add_ZoomFactorChanged(
+                &ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+                    let Some(controller) = controller else {
+                        return Ok(());
+                    };
+                    let mut factor = 1.0f64;
+                    if controller.ZoomFactor(&mut factor).is_ok() {
+                        let factor_pct = (factor * 100.0).round().clamp(50.0, 200.0) as u16;
+                        emit(&zoom_shared, BrowserEvent::ZoomChanged { factor_pct });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        let accel_shared = shared.clone();
+        unsafe {
+            let _ = controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut vk = 0u32;
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                    if args.VirtualKey(&mut vk).is_err() || args.KeyEventKind(&mut kind).is_err() {
+                        return Ok(());
+                    }
+                    // VK_ESCAPE (0x1B) cancels element picker while WebView2 holds Win32 focus.
+                    if vk == 0x1B && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+                        let webview = {
+                            let mut state = accel_shared.borrow_mut();
+                            if !state.picker_active {
+                                None
+                            } else {
+                                state.picker_active = false;
+                                state.webview.clone()
+                            }
+                        };
+                        if let Some(webview) = webview {
+                            set_element_picker(&accel_shared, &webview, false);
+                            let _ = args.SetHandled(true);
+                            emit(&accel_shared, BrowserEvent::ElementPickerCancelled);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
         }
 
         // Top-level routes: HTTP, HTTPS, about:blank. Everything else —
@@ -571,6 +632,37 @@ impl Host {
                 &mut token,
             )?;
         }
+
+        if let Ok(webview28) = webview.cast::<ICoreWebView2_28>()
+            && let Ok(find) = unsafe { webview28.Find() }
+        {
+            let active_shared = shared.clone();
+            let _ = unsafe {
+                find.add_ActiveMatchIndexChanged(
+                    &FindActiveMatchIndexChangedEventHandler::create(Box::new(move |find, _| {
+                        if let Some(find) = find {
+                            emit_find_result(&active_shared, &find);
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+            let count_shared = shared.clone();
+            let _ = unsafe {
+                find.add_MatchCountChanged(
+                    &FindMatchCountChangedEventHandler::create(Box::new(move |find, _| {
+                        if let Some(find) = find {
+                            emit_find_result(&count_shared, &find);
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+        }
+
+        install_cdp_observers(shared, &webview);
         Ok(())
     }
 
@@ -668,6 +760,29 @@ impl Host {
                 BrowserCommand::Reload => {
                     let _ = webview.Reload();
                 }
+                BrowserCommand::OpenDevTools => {
+                    let _ = webview.OpenDevToolsWindow();
+                }
+                BrowserCommand::SetZoom { factor_pct } => {
+                    if let Some(controller) = self.shared.borrow().controller.clone() {
+                        let factor = f64::from(factor_pct.clamp(50, 200)) / 100.0;
+                        let _ = controller.SetZoomFactor(factor);
+                    }
+                }
+                BrowserCommand::Find {
+                    query,
+                    forward,
+                    match_case,
+                } => {
+                    self.run_find(&webview, query, forward, match_case);
+                }
+                BrowserCommand::StopFind => {
+                    self.stop_find(&webview);
+                }
+                BrowserCommand::SetElementPicker { active } => {
+                    self.shared.borrow_mut().picker_active = active;
+                    set_element_picker(&self.shared, &webview, active);
+                }
                 BrowserCommand::Navigate { url } => {
                     webview
                         .Navigate(&HSTRING::from(url.as_str()))
@@ -718,6 +833,94 @@ impl Host {
             }
         }
         Ok(())
+    }
+
+    fn run_find(
+        &mut self,
+        webview: &ICoreWebView2,
+        query: String,
+        forward: bool,
+        match_case: bool,
+    ) {
+        if query.is_empty() {
+            self.stop_find(webview);
+            return;
+        }
+        let Ok(webview28) = webview.cast::<ICoreWebView2_28>() else {
+            return;
+        };
+        let Ok(find) = (unsafe { webview28.Find() }) else {
+            return;
+        };
+        let same_session = {
+            let state = self.shared.borrow();
+            state.find_query == query && state.find_case == match_case
+        };
+        if same_session {
+            unsafe {
+                if forward {
+                    let _ = find.FindNext();
+                } else {
+                    let _ = find.FindPrevious();
+                }
+            }
+            emit_find_result(&self.shared, &find);
+            return;
+        }
+        let env = self.shared.borrow().env.clone();
+        let Some(env15) = env.and_then(|env| env.cast::<ICoreWebView2Environment15>().ok()) else {
+            return;
+        };
+        let Ok(options) = (unsafe { env15.CreateFindOptions() }) else {
+            return;
+        };
+        unsafe {
+            let _ = options.SetFindTerm(&HSTRING::from(query.as_str()));
+            let _ = options.SetIsCaseSensitive(match_case);
+            let _ = options.SetShouldHighlightAllMatches(true);
+            let _ = options.SetSuppressDefaultFindDialog(true);
+        }
+        {
+            let mut state = self.shared.borrow_mut();
+            state.find_query = query;
+            state.find_case = match_case;
+        }
+        let shared = self.shared.clone();
+        let find_done = find.clone();
+        let handler = FindStartCompletedHandler::create(Box::new(move |_| {
+            if !forward {
+                unsafe {
+                    let _ = find_done.FindPrevious();
+                }
+            }
+            emit_find_result(&shared, &find_done);
+            Ok(())
+        }));
+        unsafe {
+            let _ = find.Start(&options, &handler);
+        }
+    }
+
+    fn stop_find(&mut self, webview: &ICoreWebView2) {
+        {
+            let mut state = self.shared.borrow_mut();
+            state.find_query.clear();
+            state.find_case = false;
+        }
+        if let Ok(webview28) = webview.cast::<ICoreWebView2_28>()
+            && let Ok(find) = unsafe { webview28.Find() }
+        {
+            unsafe {
+                let _ = find.Stop();
+            }
+        }
+        emit(
+            &self.shared,
+            BrowserEvent::FindResult {
+                active: 0,
+                total: 0,
+            },
+        );
     }
 }
 
@@ -792,6 +995,7 @@ impl Drop for Host {
             state.closed = true;
             state.webview = None;
             state.env = None;
+            state.cdp_receivers.clear();
             (state.controller.take(), state.sender.clone())
         };
         if let Some(controller) = controller {
@@ -882,4 +1086,542 @@ fn fail(shared: &Rc<RefCell<Shared>>, message: impl Into<String>) {
             message: message.into(),
         },
     );
+}
+
+fn emit_find_result(shared: &Rc<RefCell<Shared>>, find: &ICoreWebView2Find) {
+    let mut active = 0i32;
+    let mut total = 0i32;
+    unsafe {
+        let _ = find.ActiveMatchIndex(&mut active);
+        let _ = find.MatchCount(&mut total);
+    }
+    emit(
+        shared,
+        BrowserEvent::FindResult {
+            active: active.max(0) as usize,
+            total: total.max(0) as usize,
+        },
+    );
+}
+
+fn cdp_call_noop(webview: &ICoreWebView2, method: &str, params: &str) {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(
+            &HSTRING::from(method),
+            &HSTRING::from(params),
+            &handler,
+        );
+    }
+}
+
+fn set_element_picker(shared: &Rc<RefCell<Shared>>, webview: &ICoreWebView2, active: bool) {
+    if active {
+        cdp_call_noop(webview, "DOM.enable", "{}");
+        let shared_cb = shared.clone();
+        let webview_cb = webview.clone();
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+            if !shared_cb.borrow().picker_active {
+                return Ok(());
+            }
+            cdp_call_noop(
+                &webview_cb,
+                "Overlay.setInspectMode",
+                r#"{"mode":"searchForNode","highlightConfig":{"showInfo":true,"showStyles":true,"contentColor":{"r":31,"g":107,"b":240,"a":0.20},"borderColor":{"r":31,"g":107,"b":240,"a":0.85}}}"#,
+            );
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.CallDevToolsProtocolMethod(
+                &HSTRING::from("Overlay.enable"),
+                &HSTRING::from("{}"),
+                &handler,
+            );
+        }
+    } else {
+        cdp_call_noop(webview, "Overlay.hideHighlight", "{}");
+        cdp_call_noop(webview, "Overlay.setInspectMode", r#"{"mode":"none"}"#);
+        cdp_call_noop(webview, "Overlay.disable", "{}");
+    }
+}
+
+fn install_cdp_observers(shared: &Rc<RefCell<Shared>>, webview: &ICoreWebView2) {
+    cdp_call_noop(webview, "Runtime.enable", "{}");
+    cdp_call_noop(webview, "Network.enable", "{}");
+
+    let mut receivers = Vec::new();
+    let mut token = 0i64;
+
+    if let Ok(receiver) = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.consoleAPICalled"))
+    } {
+        let shared_cb = shared.clone();
+        let _ = unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(json) = cdp_event_json(args.as_ref())
+                        && let Some(diag) = parse_cdp_console(&json)
+                    {
+                        emit(&shared_cb, BrowserEvent::Diagnostic(diag));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        receivers.push(receiver);
+    }
+
+    if let Ok(receiver) = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(&HSTRING::from("Runtime.exceptionThrown"))
+    } {
+        let shared_cb = shared.clone();
+        let _ = unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(json) = cdp_event_json(args.as_ref())
+                        && let Some(diag) = parse_cdp_exception(&json)
+                    {
+                        emit(&shared_cb, BrowserEvent::Diagnostic(diag));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        receivers.push(receiver);
+    }
+
+    if let Ok(receiver) = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.responseReceived"))
+    } {
+        let shared_cb = shared.clone();
+        let _ = unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(json) = cdp_event_json(args.as_ref())
+                        && let Some(diag) = parse_cdp_network_response(&json)
+                    {
+                        emit(&shared_cb, BrowserEvent::Diagnostic(diag));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        receivers.push(receiver);
+    }
+
+    if let Ok(receiver) =
+        unsafe { webview.GetDevToolsProtocolEventReceiver(&HSTRING::from("Network.loadingFailed")) }
+    {
+        let shared_cb = shared.clone();
+        let _ = unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(json) = cdp_event_json(args.as_ref())
+                        && let Some(diag) = parse_cdp_network_failed(&json)
+                    {
+                        emit(&shared_cb, BrowserEvent::Diagnostic(diag));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        receivers.push(receiver);
+    }
+
+    if let Ok(receiver) = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(&HSTRING::from("Overlay.inspectNodeRequested"))
+    } {
+        let shared_cb = shared.clone();
+        let _ = unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(json) = cdp_event_json(args.as_ref()) else {
+                        return Ok(());
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+                        return Ok(());
+                    };
+                    let Some(backend_node_id) = value.get("backendNodeId").and_then(|v| v.as_i64())
+                    else {
+                        return Ok(());
+                    };
+                    let webview = {
+                        let mut state = shared_cb.borrow_mut();
+                        state.picker_active = false;
+                        state.webview.clone()
+                    };
+                    if let Some(webview) = webview {
+                        set_element_picker(&shared_cb, &webview, false);
+                        resolve_and_emit_picked_element(&shared_cb, &webview, backend_node_id);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        receivers.push(receiver);
+    }
+
+    shared.borrow_mut().cdp_receivers = receivers;
+}
+
+fn cdp_event_json(
+    args: Option<&ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
+) -> Option<String> {
+    let args = args?;
+    let mut ptr = PWSTR::null();
+    unsafe { args.ParameterObjectAsJson(&mut ptr).ok()? };
+    Some(take_pwstr(ptr))
+}
+
+fn resolve_and_emit_picked_element(
+    shared: &Rc<RefCell<Shared>>,
+    webview: &ICoreWebView2,
+    backend_node_id: i64,
+) {
+    let params = serde_json::json!({ "backendNodeId": backend_node_id }).to_string();
+    let shared_resolve = shared.clone();
+    let webview_resolve = webview.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |result, json_str| {
+            if result.is_err() {
+                emit(&shared_resolve, BrowserEvent::ElementPickerCancelled);
+                return Ok(());
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                emit(&shared_resolve, BrowserEvent::ElementPickerCancelled);
+                return Ok(());
+            };
+            let Some(object_id) = value
+                .pointer("/object/objectId")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                emit(&shared_resolve, BrowserEvent::ElementPickerCancelled);
+                return Ok(());
+            };
+            let fn_decl = r#"function() {
+                if (!(this instanceof Element)) return null;
+                const el = this;
+                const tag = el.tagName.toLowerCase();
+                const buildSelector = (node) => {
+                    if (node.id) return '#' + CSS.escape(node.id);
+                    const testId = node.getAttribute('data-testid');
+                    if (testId) return '[data-testid="' + testId.replace(/"/g, '\\"') + '"]';
+                    const parts = [];
+                    let cur = node;
+                    for (let i = 0; i < 4 && cur && cur.nodeType === 1; i++) {
+                        let part = cur.tagName.toLowerCase();
+                        if (cur.id) {
+                            parts.unshift('#' + CSS.escape(cur.id));
+                            break;
+                        }
+                        const cls = Array.from(cur.classList).slice(0, 2).map(c => '.' + CSS.escape(c)).join('');
+                        part += cls;
+                        parts.unshift(part);
+                        cur = cur.parentElement;
+                    }
+                    return parts.join(' > ');
+                };
+                const r = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                const keys = ['display','position','color','background-color','font-size','font-weight','padding','margin'];
+                const styles = keys.map(k => [k, cs.getPropertyValue(k)]).filter(([,v]) => v && v !== 'none' && v !== '0px' && v !== 'normal');
+                const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+                const outer = (el.outerHTML || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+                return {
+                    tag,
+                    selector: buildSelector(el),
+                    text_preview: text,
+                    rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+                    styles,
+                    outer_html: outer
+                };
+            }"#;
+            let call_params = serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": fn_decl,
+                "returnByValue": true,
+            })
+            .to_string();
+            let shared_call = shared_resolve.clone();
+            let call_handler =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, out| {
+                    if res.is_ok()
+                        && let Some(picked) = parse_picked_element_json(&out)
+                    {
+                        emit(&shared_call, BrowserEvent::ElementPicked(picked));
+                    } else {
+                        emit(&shared_call, BrowserEvent::ElementPickerCancelled);
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                let _ = webview_resolve.CallDevToolsProtocolMethod(
+                    &HSTRING::from("Runtime.callFunctionOn"),
+                    &HSTRING::from(call_params.as_str()),
+                    &call_handler,
+                );
+            }
+            Ok(())
+        },
+    ));
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(
+            &HSTRING::from("DOM.resolveNode"),
+            &HSTRING::from(params.as_str()),
+            &handler,
+        );
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &input[..end])
+}
+
+fn parse_cdp_console(json: &str) -> Option<PageDiagnosticEvent> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let kind = match value.get("type").and_then(|v| v.as_str())? {
+        "error" | "assert" => DiagnosticKind::ConsoleError,
+        "warning" => DiagnosticKind::ConsoleWarn,
+        _ => return None,
+    };
+    let message = value
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|args| {
+            args.iter()
+                .filter_map(|arg| {
+                    arg.get("value")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| Some(v.to_string()))
+                        })
+                        .or_else(|| {
+                            arg.get("description")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let message = truncate_utf8(message.trim(), 1024);
+    if message.is_empty() {
+        return None;
+    }
+    let source = value.pointer("/stackTrace/callFrames/0").and_then(|frame| {
+        let url = frame.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let line = frame
+            .get("lineNumber")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            + 1;
+        (!url.is_empty()).then(|| format!("{url}:{line}"))
+    });
+    Some(PageDiagnosticEvent {
+        kind,
+        message,
+        source,
+        detail: None,
+    })
+}
+
+fn parse_cdp_exception(json: &str) -> Option<PageDiagnosticEvent> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let details = value.get("exceptionDetails")?;
+    let text = details
+        .pointer("/exception/description")
+        .and_then(|v| v.as_str())
+        .or_else(|| details.get("text").and_then(|v| v.as_str()))
+        .unwrap_or("Uncaught exception");
+    let source = details
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            let line = details
+                .get("lineNumber")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                + 1;
+            format!("{url}:{line}")
+        });
+    let mut lines = text.lines();
+    let first = truncate_utf8(lines.next().unwrap_or(text).trim(), 512);
+    let rest: String = lines.take(6).collect::<Vec<_>>().join("\n");
+    Some(PageDiagnosticEvent {
+        kind: DiagnosticKind::Exception,
+        message: first,
+        source,
+        detail: (!rest.is_empty()).then(|| truncate_utf8(&rest, 1536)),
+    })
+}
+
+fn parse_cdp_network_response(json: &str) -> Option<PageDiagnosticEvent> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let response = value.get("response")?;
+    let status = response.get("status").and_then(|v| v.as_u64())?;
+    if status < 400 {
+        return None;
+    }
+    let url = response.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let status_text = response
+        .get("statusText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let message = if status_text.is_empty() {
+        format!("HTTP {status} {url}")
+    } else {
+        format!("HTTP {status} {status_text} {url}")
+    };
+    Some(PageDiagnosticEvent {
+        kind: DiagnosticKind::NetworkError,
+        message: truncate_utf8(&message, 1024),
+        source: (!url.is_empty()).then(|| truncate_utf8(url, 512)),
+        detail: None,
+    })
+}
+
+fn parse_cdp_network_failed(json: &str) -> Option<PageDiagnosticEvent> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if value
+        .get("canceled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let error_text = value
+        .get("errorText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Network request failed");
+    let resource_type = value
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Request");
+    Some(PageDiagnosticEvent {
+        kind: DiagnosticKind::NetworkError,
+        message: truncate_utf8(&format!("{resource_type} failed: {error_text}"), 512),
+        source: None,
+        detail: None,
+    })
+}
+
+fn parse_picked_element_json(json: &str) -> Option<PickedElement> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let payload = root.pointer("/result/value")?;
+    if payload.is_null() {
+        return None;
+    }
+    let tag = payload.get("tag")?.as_str()?.to_string();
+    let selector = payload.get("selector")?.as_str()?.to_string();
+    let text_preview = payload
+        .get("text_preview")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, 160))
+        .unwrap_or_default();
+    let outer_html = payload
+        .get("outer_html")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_utf8(s, 600))
+        .unwrap_or_default();
+    let rect = payload.get("rect").and_then(|r| {
+        Some(ElementRect {
+            x: r.get("x")?.as_f64()?,
+            y: r.get("y")?.as_f64()?,
+            width: r.get("width")?.as_f64()?,
+            height: r.get("height")?.as_f64()?,
+        })
+    });
+    let styles = payload
+        .get("styles")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|pair| {
+                    let arr = pair.as_array()?;
+                    Some((
+                        arr.first()?.as_str()?.to_string(),
+                        arr.get(1)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PickedElement {
+        tag,
+        selector,
+        text_preview,
+        rect,
+        styles,
+        outer_html,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_parsers_extract_console_exception_network_and_element() {
+        let console = parse_cdp_console(
+            r#"{"type":"error","args":[{"value":"Boom"},{"description":"TypeError"}],"stackTrace":{"callFrames":[{"url":"http://localhost:5173/app.tsx","lineNumber":41}]}}"#,
+        )
+        .expect("console error");
+        assert_eq!(console.kind, DiagnosticKind::ConsoleError);
+        assert_eq!(console.message, "Boom TypeError");
+        assert_eq!(
+            console.source.as_deref(),
+            Some("http://localhost:5173/app.tsx:42")
+        );
+        assert!(parse_cdp_console(r#"{"type":"log","args":[{"value":"ignored"}]}"#).is_none());
+
+        let exc = parse_cdp_exception(
+            r#"{"exceptionDetails":{"text":"Uncaught","url":"http://localhost:5173/main.js","lineNumber":9,"exception":{"description":"ReferenceError: x is not defined\n    at main.js:10"}}}"#,
+        )
+        .expect("exception");
+        assert_eq!(exc.kind, DiagnosticKind::Exception);
+        assert_eq!(exc.message, "ReferenceError: x is not defined");
+        assert_eq!(
+            exc.source.as_deref(),
+            Some("http://localhost:5173/main.js:10")
+        );
+        assert!(exc.detail.as_deref().unwrap_or("").contains("main.js:10"));
+
+        let net = parse_cdp_network_response(
+            r#"{"response":{"status":500,"statusText":"Internal Server Error","url":"http://localhost:5173/api/orders"}}"#,
+        )
+        .expect("500 response");
+        assert_eq!(net.kind, DiagnosticKind::NetworkError);
+        assert!(net.message.contains("500"));
+        assert!(
+            parse_cdp_network_response(
+                r#"{"response":{"status":200,"statusText":"OK","url":"http://localhost:5173/ok"}}"#
+            )
+            .is_none()
+        );
+
+        let picked = parse_picked_element_json(
+            r#"{"result":{"value":{"tag":"button","selector":"button.submit","text_preview":"Submit","rect":{"x":10,"y":20,"width":120,"height":36},"styles":[["display","flex"]],"outer_html":"<button class=\"submit\">Submit</button>"}}}"#,
+        )
+        .expect("picked element");
+        assert_eq!(picked.tag, "button");
+        assert_eq!(picked.selector, "button.submit");
+        assert_eq!(picked.rect.unwrap().width, 120.0);
+    }
 }

@@ -1384,3 +1384,610 @@ fn info_panel_ports_open_in_browser_by_default_and_system_browser_on_shift_or_me
     );
     assert_eq!(cx.opened_url().as_deref(), Some("http://127.0.0.1:55123"));
 }
+
+#[gpui_kit::test]
+fn browser_address_bar_supports_editing_selection_and_home_end(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    let url = "https://www.baidu.com/s?wd=test&baidutop10&fr=top1000&rsv_idx=2&hisfilter=1";
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    let tab_id = app.update_in(&mut vcx, |app, _, cx| {
+        app.open_web_page(url, None, cx);
+        let tab_id = active_web(app).expect("the page is the front detail");
+        app.attach_test_browser_surface(&tab_id, cx);
+        tab_id
+    });
+    settle(&mut vcx);
+
+    // Simulate the page finishing navigation and reporting its URL, as happens on a real webpage.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::Navigated {
+                url: url.to_string(),
+                can_back: true,
+                can_forward: false,
+            },
+            cx,
+        );
+    });
+    settle(&mut vcx);
+
+    // Focus the address bar by clicking inside it (not programmatic focus).
+    vcx.update(|window, cx| {
+        let chrome = window.find("browser-chrome").bounds();
+        let click_at = gpui_kit::point(chrome.center().x, chrome.center().y);
+        window.pointer_move(click_at, None, cx);
+        window.pointer_down(click_at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(click_at, gpui_kit::MouseButton::Left, cx);
+    });
+    settle(&mut vcx);
+
+    let input = app.read_with(&vcx, |app, _| {
+        app.browser_chrome.as_ref().unwrap().input.clone()
+    });
+
+    // 0. Mouse drag inside address bar should select a non-empty range.
+    vcx.update(|window, cx| {
+        let chrome = window.find("browser-chrome").bounds();
+        let start = gpui_kit::point(chrome.center().x + gpui_kit::px(40.), chrome.center().y);
+        let end = gpui_kit::point(chrome.center().x - gpui_kit::px(40.), chrome.center().y);
+        window.pointer_move(start, None, cx);
+        window.pointer_down(start, gpui_kit::MouseButton::Left, cx);
+        window.pointer_move(end, Some(gpui_kit::MouseButton::Left), cx);
+        window.pointer_up(end, gpui_kit::MouseButton::Left, cx);
+    });
+    settle(&mut vcx);
+    assert!(
+        !input.read_with(&vcx, |state, _| state.selected_range().is_empty()),
+        "mouse drag inside address bar should select text"
+    );
+
+    // 1. Home key should move cursor to 0.
+    vcx.update(|window, cx| window.press("home", cx));
+    settle(&mut vcx);
+    assert_eq!(
+        input.read_with(&vcx, |state, _| state.cursor()),
+        0,
+        "Home key should move cursor to start of address bar"
+    );
+
+    // 2. End key should move cursor to end.
+    vcx.update(|window, cx| window.press("end", cx));
+    settle(&mut vcx);
+    assert_eq!(
+        input.read_with(&vcx, |state, _| state.cursor()),
+        url.len(),
+        "End key should move cursor to end of address bar"
+    );
+
+    // 3. Select all (Ctrl+A / Cmd+A).
+    vcx.update(|window, cx| window.press("secondary-a", cx));
+    settle(&mut vcx);
+    assert_eq!(
+        input.read_with(&vcx, |state, _| state.selected_range()),
+        0..url.len(),
+        "secondary-a should select the entire URL"
+    );
+
+    // 4. Editing via backspace / typing.
+    vcx.update(|window, cx| {
+        window.press("end", cx);
+        window.press("backspace", cx);
+        window.input("9", cx);
+    });
+    settle(&mut vcx);
+    let expected = format!("{}9", &url[..url.len() - 1]);
+    assert_eq!(
+        input.read_with(&vcx, |state, _| state.value().to_string()),
+        expected,
+        "editing the address bar should update its value"
+    );
+}
+
+#[gpui_kit::test]
+fn browser_devtools_zoom_find_and_address_bar_shortcuts(cx: &mut TestAppContext) {
+    let url = "https://example.test/docs";
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    let tab_id = app.update_in(&mut vcx, |app, _, cx| {
+        app.open_web_page(url, None, cx);
+        let tab_id = active_web(app).expect("the page is the front detail");
+        app.attach_test_browser_surface(&tab_id, cx);
+        tab_id
+    });
+    settle(&mut vcx);
+
+    // focus_browser_address selects the entire URL.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.focus_browser_address(window, cx);
+    });
+    settle(&mut vcx);
+    let address_input = app.read_with(&vcx, |app, _| {
+        app.browser_chrome.as_ref().unwrap().input.clone()
+    });
+    assert_eq!(
+        address_input.read_with(&vcx, |state, _| state.selected_range()),
+        0..url.len(),
+        "focus_browser_address must select all text"
+    );
+
+    // Editing and pressing Escape reverts the address bar to the current URL.
+    app.update_in(&mut vcx, |_, window, cx| {
+        address_input.update(cx, |state, cx| {
+            state.set_value("unfinished edit", window, cx);
+        });
+    });
+    vcx.update(|window, cx| window.press("escape", cx));
+    settle(&mut vcx);
+    assert_eq!(
+        address_input.read_with(&vcx, |state, _| state.value().to_string()),
+        url,
+        "Escape in address bar must revert unsaved edits"
+    );
+
+    // Submitting a non-URL search phrase falls back to Bing search.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.focus_browser_address(window, cx);
+        address_input.update(cx, |state, cx| {
+            state.set_value("rust gpui", window, cx);
+        });
+    });
+    vcx.update(|window, cx| window.press("enter", cx));
+    settle(&mut vcx);
+    assert!(
+        app.read_with(&vcx, |app, _| app.browser_surface_commands(&tab_id))
+            .contains(&BrowserCommand::Navigate {
+                url: "https://www.bing.com/search?q=rust+gpui".into(),
+            }),
+        "non-URL typed input must navigate to Bing search"
+    );
+
+    // DevTools and Zoom commands + zoom pill visibility.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.browser_open_devtools(&tab_id, cx);
+        app.browser_zoom_in(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(
+            window.try_find("browser-zoom-reset").is_some(),
+            "zoom reset pill must appear when zoom != 100%"
+        );
+    });
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.browser_zoom_reset(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(
+            window.try_find("browser-zoom-reset").is_none(),
+            "zoom reset pill must hide at 100%"
+        );
+    });
+    let commands = app.read_with(&vcx, |app, _| app.browser_surface_commands(&tab_id));
+    assert!(commands.contains(&BrowserCommand::OpenDevTools));
+    assert!(commands.contains(&BrowserCommand::SetZoom { factor_pct: 110 }));
+    assert!(commands.contains(&BrowserCommand::SetZoom { factor_pct: 100 }));
+
+    // Find bar opens, sends Find command, displays match count, and closes cleanly.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_find_open(&tab_id, window, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-find-bar").is_some());
+    });
+    vcx.update(|window, cx| {
+        window.input("hello", cx);
+    });
+    settle(&mut vcx);
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::FindResult {
+                active: 2,
+                total: 5,
+            },
+            cx,
+        );
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-find-count").is_some());
+    });
+    assert_eq!(
+        app.read_with(&vcx, |app, _| {
+            let find = app.right_panel.web_pages[&tab_id].find.as_ref().unwrap();
+            (find.active, find.total)
+        }),
+        (2, 5)
+    );
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.browser_find_close(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-find-bar").is_none());
+    });
+    let commands = app.read_with(&vcx, |app, _| app.browser_surface_commands(&tab_id));
+    assert!(commands.contains(&BrowserCommand::Find {
+        query: "hello".into(),
+        forward: true,
+        match_case: false,
+    }));
+    assert!(commands.contains(&BrowserCommand::StopFind));
+}
+
+#[gpui_kit::test]
+fn browser_diagnostics_drawer_and_element_picker_feed_into_agent_share(cx: &mut TestAppContext) {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_path = scratch.path().to_string_lossy().into_owned();
+    let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    settle(&mut vcx);
+
+    let tab_id = app.update_in(&mut vcx, |app, _, cx| {
+        app.reveal_agent_preview(
+            app.workspace,
+            1,
+            "http://localhost:5173/app",
+            None,
+            &scratch_path,
+            cx,
+        )
+        .expect("agent preview opens");
+        let tab_id = active_web(app).expect("agent preview is front detail");
+        app.attach_test_browser_surface(&tab_id, cx);
+        tab_id
+    });
+    settle(&mut vcx);
+
+    // Diagnostics arrive and populate the drawer.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::Diagnostic(super::surface::PageDiagnosticEvent {
+                kind: super::surface::DiagnosticKind::ConsoleError,
+                message: "TypeError: boom".into(),
+                source: Some("http://localhost:5173/app.tsx:42".into()),
+                detail: None,
+            }),
+            cx,
+        );
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::Diagnostic(super::surface::PageDiagnosticEvent {
+                kind: super::surface::DiagnosticKind::NetworkError,
+                message: "HTTP 500 /api/orders".into(),
+                source: Some("http://localhost:5173/api/orders".into()),
+                detail: None,
+            }),
+            cx,
+        );
+        app.browser_toggle_diagnostics_drawer(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-diagnostics-drawer").is_some());
+        assert!(window.try_find("browser-diagnostics-list").is_some());
+    });
+    assert_eq!(
+        app.read_with(&vcx, |app, _| app.right_panel.web_pages[&tab_id]
+            .diagnostics
+            .error_count),
+        2
+    );
+
+    // Element picker toggles on, shows banner, and receives a picked element.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.browser_toggle_element_picker(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-picker-banner").is_some());
+    });
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::ElementPicked(super::surface::PickedElement {
+                tag: "button".into(),
+                selector: "button.submit-btn".into(),
+                text_preview: "Submit".into(),
+                rect: Some(super::surface::ElementRect {
+                    x: 12.0,
+                    y: 34.0,
+                    width: 120.0,
+                    height: 36.0,
+                }),
+                styles: vec![("display".into(), "flex".into())],
+                outer_html: "<button class=\"submit-btn\">Submit</button>".into(),
+            }),
+            cx,
+        );
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(window.try_find("browser-picker-banner").is_none());
+        assert!(window.try_find("browser-picked-element-bar").is_some());
+    });
+
+    // Open feedback composer, toggle screenshot off, and send element + diagnostics + note directly.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_preview_feedback_open(&tab_id, window, cx);
+        let feedback_input = app.right_panel.web_pages[&tab_id]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .input
+            .clone();
+        feedback_input.update(cx, |state, cx| {
+            state.set_value("Fix button alignment", window, cx);
+        });
+        app.browser_preview_toggle_attachment(&tab_id, super::FeedbackAttachment::Screenshot, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(
+            window
+                .try_find("browser-preview-attach-screenshot")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("browser-preview-attach-element", 0usize))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("browser-preview-attach-diagnostics")
+                .is_some()
+        );
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_preview_feedback_send(&tab_id, window, cx);
+    });
+    settle(&mut vcx);
+
+    let inputs = wait_for_inputs(&mut vcx, &mut streams[0], "context share");
+    let sent_text = String::from_utf8(inputs.concat()).expect("the prompt is UTF-8");
+    assert!(
+        sent_text.contains("Fix button alignment"),
+        "prompt must contain user feedback: {sent_text}"
+    );
+    assert!(
+        sent_text.contains("button.submit-btn"),
+        "prompt must contain picked element selector: {sent_text}"
+    );
+    assert!(
+        sent_text.contains("TypeError: boom") && sent_text.contains("HTTP 500 /api/orders"),
+        "prompt must contain page diagnostics: {sent_text}"
+    );
+    assert!(
+        !sent_text.contains("Screenshot (PNG)"),
+        "unchecking screenshot must omit PNG attachment: {sent_text}"
+    );
+}
+
+#[gpui_kit::test]
+fn ordinary_page_picker_cancels_on_escape_and_sends_to_context_pane(cx: &mut TestAppContext) {
+    use gpui_kit::AssetSource as _;
+    assert!(
+        crate::ui::assets::Assets
+            .load("icons/crosshair.svg")
+            .unwrap()
+            .is_some(),
+        "crosshair icon must be bundled"
+    );
+    assert!(
+        crate::ui::assets::Assets
+            .load("icons/bug.svg")
+            .unwrap()
+            .is_some(),
+        "bug icon must be bundled"
+    );
+
+    let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    crate::daemon::protocol::DaemonMsg::Agent(Some(lyrel_core::core::cli_agent::CLIAgent::OhMyPi))
+        .encode(&mut streams[0])
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_running_agent_candidates(window, cx).is_empty()
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane 1 must report Claude running"
+        );
+        settle(&mut vcx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tab_id = app.update_in(&mut vcx, |app, _, cx| {
+        app.open_web_page("https://example.test/page", None, cx);
+        let tab_id = active_web(app).expect("page is front detail");
+        app.attach_test_browser_surface(&tab_id, cx);
+        tab_id
+    });
+    settle(&mut vcx);
+
+    // Toggle picker on, then press Escape anywhere in the window -> picker cancels.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.browser_toggle_element_picker(&tab_id, cx);
+    });
+    settle(&mut vcx);
+    assert!(app.read_with(&vcx, |app, _| {
+        app.right_panel.web_pages[&tab_id].picker_active
+    }));
+    vcx.update(|window, cx| window.press("escape", cx));
+    settle(&mut vcx);
+    assert!(
+        !app.read_with(&vcx, |app, _| app.right_panel.web_pages[&tab_id]
+            .picker_active),
+        "Escape must cancel element picker"
+    );
+
+    // Pick an element on this ordinary (non-agent-preview) page and send it to the active pane.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::ElementPicked(super::surface::PickedElement {
+                tag: "div".into(),
+                selector: "#rcnt".into(),
+                text_preview: "Search results".into(),
+                rect: Some(super::surface::ElementRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 2005.0,
+                    height: 3023.0,
+                }),
+                styles: vec![],
+                outer_html: "<div id=\"rcnt\"></div>".into(),
+            }),
+            cx,
+        );
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(
+            window.try_find("browser-picked-element-send").is_some(),
+            "ordinary page must offer Send to active pane button"
+        );
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_preview_feedback_open(&tab_id, window, cx);
+        app.browser_preview_feedback_send(&tab_id, window, cx);
+    });
+    settle(&mut vcx);
+
+    let inputs = wait_for_inputs(&mut vcx, &mut streams[0], "ordinary page element share");
+    let sent_text = String::from_utf8(inputs.concat()).expect("UTF-8 prompt");
+    assert!(sent_text.contains("#rcnt"), "{sent_text}");
+}
+
+#[gpui_kit::test]
+fn multi_element_picker_and_target_selector_switch_between_panes(cx: &mut TestAppContext) {
+    use lyrel_core::core::cli_agent::CLIAgent;
+
+    let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+    crate::daemon::protocol::DaemonMsg::Agent(Some(CLIAgent::OhMyPi))
+        .encode(&mut streams[0])
+        .unwrap();
+    crate::daemon::protocol::DaemonMsg::Agent(Some(CLIAgent::Pi))
+        .encode(&mut streams[1])
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app.update_in(&mut vcx, |app, window, cx| {
+        app.browser_running_agent_candidates(window, cx).len() < 2
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both agent panes must report running"
+        );
+        settle(&mut vcx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let tab_id = app.update_in(&mut vcx, |app, _, cx| {
+        app.open_web_page("https://example.test/multi", None, cx);
+        let tab_id = active_web(app).expect("page is front detail");
+        app.attach_test_browser_surface(&tab_id, cx);
+        tab_id
+    });
+    settle(&mut vcx);
+
+    // Pick two distinct elements, plus a duplicate selector that should update in place.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::ElementPicked(super::surface::PickedElement {
+                tag: "header".into(),
+                selector: "#top-nav".into(),
+                text_preview: "Navigation".into(),
+                rect: Some(super::surface::ElementRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1200.0,
+                    height: 56.0,
+                }),
+                styles: vec![],
+                outer_html: "<header id=\"top-nav\"></header>".into(),
+            }),
+            cx,
+        );
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::ElementPicked(super::surface::PickedElement {
+                tag: "button".into(),
+                selector: "button.cta".into(),
+                text_preview: "Buy".into(),
+                rect: Some(super::surface::ElementRect {
+                    x: 20.0,
+                    y: 80.0,
+                    width: 100.0,
+                    height: 36.0,
+                }),
+                styles: vec![],
+                outer_html: "<button class=\"cta\">Buy</button>".into(),
+            }),
+            cx,
+        );
+        app.on_browser_event(
+            &tab_id,
+            BrowserEvent::ElementPicked(super::surface::PickedElement {
+                tag: "button".into(),
+                selector: "button.cta".into(),
+                text_preview: "Buy Now".into(),
+                rect: None,
+                styles: vec![],
+                outer_html: "<button class=\"cta\">Buy Now</button>".into(),
+            }),
+            cx,
+        );
+    });
+    settle(&mut vcx);
+    assert_eq!(
+        app.read_with(&vcx, |app, _| app.right_panel.web_pages[&tab_id]
+            .picked_elements
+            .len()),
+        2,
+        "duplicate selector updates in place instead of duplicating"
+    );
+
+    // Running agent candidates list both agents with clean names, and NewAgent resolves cleanly.
+    let second_pane_id = app.update_in(&mut vcx, |app, window, cx| {
+        let candidates = app.browser_running_agent_candidates(window, cx);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].label, CLIAgent::OhMyPi.display_name());
+        assert_eq!(candidates[1].label, CLIAgent::Pi.display_name());
+
+        let tab = app.web_tab(&tab_id).unwrap();
+        app.browser_select_target(
+            &tab_id,
+            super::BrowserTargetChoice::NewAgent(CLIAgent::Kimi),
+            cx,
+        );
+        assert!(matches!(
+            app.resolve_browser_target(&tab, window, cx),
+            Some(super::ResolvedBrowserTarget::NewAgent {
+                agent: CLIAgent::Kimi,
+                ..
+            })
+        ));
+
+        let second = candidates[1].pane_id;
+        app.browser_select_target(&tab_id, super::BrowserTargetChoice::RunningPane(second), cx);
+        app.browser_preview_feedback_open(&tab_id, window, cx);
+        app.browser_preview_feedback_send(&tab_id, window, cx);
+        second
+    });
+    assert_eq!(second_pane_id, 2);
+    settle(&mut vcx);
+
+    let inputs = wait_for_inputs(&mut vcx, &mut streams[1], "switched agent pane share");
+    let sent_text = String::from_utf8(inputs.concat()).expect("UTF-8 prompt");
+    assert!(sent_text.contains("#top-nav"), "{sent_text}");
+    assert!(sent_text.contains("button.cta"), "{sent_text}");
+    assert!(sent_text.contains("Buy Now"), "{sent_text}");
+}

@@ -82,6 +82,9 @@ impl RootPlugin for CompositionFocus {
                 // back its original source; committed prefixes survive.
                 input.update(cx, |input, cx| input.unmark_text(window, cx));
             }
+            if focus.is_some() {
+                crate::ui::surface_coordinator::reclaim_native_window_focus(window);
+            }
             self.focus = focus;
         }
     }

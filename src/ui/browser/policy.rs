@@ -74,8 +74,8 @@ pub(crate) fn is_blank(address: &str) -> bool {
 
 /// Completes what the user typed into an absolute URL the surface can load.
 /// A bare host or host:port becomes `http://…`; an allowed absolute URL is
-/// returned as typed; anything else comes back `None` and the surface is not
-/// asked to navigate.
+/// returned as typed; an explicit denied scheme returns `None`; ordinary
+/// search text falls back to Bing search.
 pub(crate) fn complete_typed(input: &str) -> Option<String> {
     let typed = input.trim();
     if typed.is_empty() {
@@ -88,19 +88,66 @@ pub(crate) fn complete_typed(input: &str) -> Option<String> {
         Route::Load => Some(typed.to_string()),
         Route::Blank => Some("about:blank".to_string()),
         Route::Deny => {
-            // No scheme separator: complete it. A scheme the policy denies is
-            // completed the same way only when it parses as host:port-free
-            // input — it does not, so deny stands.
-            if typed.contains(SCHEME_SEP) {
+            // Explicit schemes rejected by policy (file://, ftp://, vscode://,
+            // javascript:, data:, etc.) stay denied rather than turning into a
+            // web search.
+            if typed.contains(SCHEME_SEP) || has_denied_colon_scheme(typed) {
                 return None;
             }
-            let host = typed.strip_prefix("//").unwrap_or(typed);
-            if host.is_empty() || host.contains(char::is_whitespace) {
-                return None;
+            let candidate = typed.strip_prefix("//").unwrap_or(typed);
+            if looks_like_url_host(candidate) {
+                return Some(format!("http://{candidate}"));
             }
-            Some(format!("http://{host}"))
+            Some(bing_search_url(typed))
         }
     }
+}
+
+fn has_denied_colon_scheme(typed: &str) -> bool {
+    let Some((scheme, _)) = typed.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "file"
+            | "ftp"
+            | "data"
+            | "javascript"
+            | "blob"
+            | "about"
+            | "mailto"
+            | "tel"
+            | "chrome"
+            | "edge"
+    )
+}
+
+fn looks_like_url_host(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = candidate.split(['/', '?', '#']).next().unwrap_or(candidate);
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with('[') {
+        return true;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+}
+
+fn bing_search_url(query: &str) -> String {
+    let mut url = url::Url::parse("https://www.bing.com/search").expect("valid static Bing URL");
+    url.query_pairs_mut().append_pair("q", query);
+    url.into()
 }
 
 #[cfg(test)]
@@ -164,6 +211,19 @@ mod tests {
         );
         assert_eq!(complete_typed(""), None);
         assert_eq!(complete_typed("file:///etc/passwd"), None);
-        assert_eq!(complete_typed("a b"), None);
+        assert_eq!(complete_typed("javascript:alert(1)"), None);
+        assert_eq!(complete_typed("data:text/html,hi"), None);
+        assert_eq!(
+            complete_typed("a b").as_deref(),
+            Some("https://www.bing.com/search?q=a+b")
+        );
+        assert_eq!(
+            complete_typed("rust gpui").as_deref(),
+            Some("https://www.bing.com/search?q=rust+gpui")
+        );
+        assert_eq!(
+            complete_typed("前端 调试").as_deref(),
+            Some("https://www.bing.com/search?q=%E5%89%8D%E7%AB%AF+%E8%B0%83%E8%AF%95")
+        );
     }
 }

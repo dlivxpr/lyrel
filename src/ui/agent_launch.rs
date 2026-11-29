@@ -463,6 +463,103 @@ impl LyrelApp {
         });
     }
 
+    /// Open a right split in the current tab for `agent`, start it there,
+    /// and deliver `prompt` once the agent is detected running in that pane.
+    pub(crate) fn launch_agent_with_prompt(
+        &mut self,
+        agent: CLIAgent,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active_tab) = self.tabs.get(self.tabs.active_index()) else {
+            return false;
+        };
+        let active_tab_id = active_tab.id();
+        let existing_panes: std::collections::HashSet<u64> = active_tab
+            .pane
+            .leaves()
+            .into_iter()
+            .filter_map(|slot| slot.terminal().map(|view| view.read(cx).pane_id))
+            .collect();
+
+        let command = agent.launch_command(&cx.global::<Config>().agent_launch);
+        let Some(slot) = self.split_slot(
+            Axis::Horizontal,
+            Some(SpawnAs::Shell(None)),
+            None,
+            window,
+            cx,
+        ) else {
+            log::warn!(
+                "no split pane opened for {}; not launching it",
+                agent.slug()
+            );
+            return false;
+        };
+        run_known_agent_when_ready(&slot, command, Some(agent), cx);
+        self.update_config(cx, |cfg| {
+            cfg.agent_frecency
+                .entry(agent.slug().to_string())
+                .or_default()
+                .last_used = unix_now();
+        });
+
+        let ready_view = slot.terminal().map(|view| view.downgrade());
+        cx.spawn(async move |this, cx| {
+            // Wait up to 20s for the split pane to land and the coding agent to start.
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let target = if let Some(weak) = ready_view.as_ref() {
+                    match weak.read_with(cx, |view, cx| {
+                        (
+                            view.agent() == Some(agent),
+                            view.agent_prompt_error(cx).is_some(),
+                        )
+                    }) {
+                        Ok((true, false)) => Some(weak.clone()),
+                        Ok((_, true)) | Err(_) => return,
+                        Ok((false, false)) => None,
+                    }
+                } else {
+                    match this.read_with(cx, |app, cx| {
+                        let tab = app.tabs.iter().find(|t| t.id() == active_tab_id)?;
+                        for slot in tab.pane.leaves() {
+                            let Some(view) = slot.terminal() else {
+                                continue;
+                            };
+                            let terminal = view.read(cx);
+                            if !existing_panes.contains(&terminal.pane_id)
+                                && terminal.agent() == Some(agent)
+                                && terminal.agent_prompt_error(cx).is_none()
+                            {
+                                return Some(view.downgrade());
+                            }
+                        }
+                        None
+                    }) {
+                        Ok(found) => found,
+                        Err(_) => return,
+                    }
+                };
+                if let Some(weak) = target {
+                    // Brief settle so the agent's TUI input is ready to receive paste.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(350))
+                        .await;
+                    let _ = weak.read_with(cx, |view, cx| {
+                        let _ = view.deliver_agent_prompt(&prompt, cx);
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
     /// Focus the matching pane or reopen the session on its owning host and
     /// source directory. Use the configured launch flags with the native scope.
     ///

@@ -56,8 +56,9 @@ pub(crate) use surface::{BrowserCommand, BrowserEvent, BrowserParentWindow, Brow
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Bounds, Context, Entity, Focusable as _, Pixels, Subscription, Window, div,
@@ -77,6 +78,15 @@ use lyrel_ui_base::host_ops::{HostId, SharedHost};
 /// The document header's close tile, the same notch the diff and GitHub
 /// headers' close buttons use.
 const CLOSE_TILE: f32 = crate::ui::tab_strip::RAIL_TILE;
+
+/// Standard zoom stops (percent) for `Ctrl/Cmd + = / - / 0`.
+const ZOOM_STEPS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+/// Maximum number of readonly console/network diagnostic entries retained per page.
+const MAX_DIAGNOSTICS: usize = 50;
+
+/// Maximum number of picked DOM elements retained simultaneously per page.
+const MAX_PICKED_ELEMENTS: usize = 6;
 
 /// One page's live runtime, keyed by its durable tab id in
 /// [`crate::ui::right_panel::RightPanelState::web_pages`]. Everything here is
@@ -134,6 +144,153 @@ pub(crate) struct WebPage {
     /// Dropping the page releases its mount token and shuts down the
     /// loopback listener when no mounts remain.
     pub(crate) html_mount: Option<html_preview::HtmlPreviewMount>,
+    /// Current zoom level in percent (50..=200; 100 = 1.0x).
+    pub(crate) zoom_pct: u16,
+    /// In-page find bar state, allocated on first open.
+    pub(crate) find: Option<PageFindState>,
+    /// Whether native element picker mode is currently active on this page.
+    pub(crate) picker_active: bool,
+    /// Picked DOM element snapshots for this page (supports multi-pick).
+    pub(crate) picked_elements: Vec<PickedElementEntry>,
+    /// User-chosen target (running agent pane or new agent session) for sending browser context.
+    pub(crate) selected_target: Option<BrowserTargetChoice>,
+    /// Bounded readonly console/exception/network diagnostics for this page.
+    pub(crate) diagnostics: PageDiagnostics,
+}
+
+/// User-selected destination for browser element/diagnostic feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserTargetChoice {
+    RunningPane(u64),
+    NewAgent(lyrel_core::core::cli_agent::CLIAgent),
+}
+
+/// One picked DOM element plus whether it is currently included in feedback.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PickedElementEntry {
+    pub(crate) element: surface::PickedElement,
+    pub(crate) included: bool,
+}
+
+/// One live running agent pane in the current workspace.
+#[derive(Clone)]
+pub(crate) struct BrowserTargetCandidate {
+    pub(crate) pane_id: u64,
+    pub(crate) view: Entity<TerminalView>,
+    pub(crate) label: String,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) is_active_context: bool,
+}
+
+/// Resolved destination for sending browser feedback.
+#[derive(Clone)]
+pub(crate) enum ResolvedBrowserTarget {
+    Running(BrowserTargetCandidate),
+    NewAgent {
+        agent: lyrel_core::core::cli_agent::CLIAgent,
+        label: String,
+    },
+}
+
+impl ResolvedBrowserTarget {
+    pub(crate) fn choice(&self) -> BrowserTargetChoice {
+        match self {
+            Self::Running(c) => BrowserTargetChoice::RunningPane(c.pane_id),
+            Self::NewAgent { agent, .. } => BrowserTargetChoice::NewAgent(*agent),
+        }
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Running(c) => &c.label,
+            Self::NewAgent { label, .. } => label,
+        }
+    }
+}
+
+/// In-page find bar state for one browser page.
+pub(crate) struct PageFindState {
+    pub(crate) input: Entity<InputState>,
+    pub(crate) open: bool,
+    pub(crate) active: usize,
+    pub(crate) total: usize,
+    pub(crate) match_case: bool,
+    _subscription: Subscription,
+}
+
+/// Filter tabs for the bottom diagnostics drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DiagnosticFilter {
+    #[default]
+    All,
+    Console,
+    Network,
+}
+
+/// Bounded readonly diagnostics collected for one page.
+#[derive(Default)]
+pub(crate) struct PageDiagnostics {
+    pub(crate) entries: std::collections::VecDeque<surface::PageDiagnosticEvent>,
+    pub(crate) error_count: usize,
+    pub(crate) warn_count: usize,
+    pub(crate) drawer_open: bool,
+    pub(crate) filter: DiagnosticFilter,
+}
+
+impl PageDiagnostics {
+    pub(crate) fn push(&mut self, entry: surface::PageDiagnosticEvent) {
+        if self.entries.len() >= MAX_DIAGNOSTICS
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            match evicted.kind {
+                surface::DiagnosticKind::ConsoleWarn => {
+                    self.warn_count = self.warn_count.saturating_sub(1);
+                }
+                surface::DiagnosticKind::ConsoleError
+                | surface::DiagnosticKind::Exception
+                | surface::DiagnosticKind::NetworkError => {
+                    self.error_count = self.error_count.saturating_sub(1);
+                }
+            }
+        }
+        match entry.kind {
+            surface::DiagnosticKind::ConsoleWarn => self.warn_count += 1,
+            surface::DiagnosticKind::ConsoleError
+            | surface::DiagnosticKind::Exception
+            | surface::DiagnosticKind::NetworkError => self.error_count += 1,
+        }
+        self.entries.push_back(entry);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.error_count = 0;
+        self.warn_count = 0;
+    }
+
+    pub(crate) fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn matches_filter(filter: DiagnosticFilter, kind: surface::DiagnosticKind) -> bool {
+        match filter {
+            DiagnosticFilter::All => true,
+            DiagnosticFilter::Console => matches!(
+                kind,
+                surface::DiagnosticKind::ConsoleError
+                    | surface::DiagnosticKind::ConsoleWarn
+                    | surface::DiagnosticKind::Exception
+            ),
+            DiagnosticFilter::Network => matches!(kind, surface::DiagnosticKind::NetworkError),
+        }
+    }
+}
+
+/// Which optional context item the user toggled in the agent feedback composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FeedbackAttachment {
+    Screenshot,
+    Diagnostics,
 }
 
 /// The live pane incarnation one preview may send to (#393).
@@ -171,6 +328,8 @@ pub(crate) struct PreviewFeedback {
     /// Set after a successful send; the next render clears the field with
     /// the `Window` this state was created with.
     clear_draft: bool,
+    pub(crate) include_screenshot: bool,
+    pub(crate) include_diagnostics: bool,
     pending_capture: Option<CaptureJob>,
     _subscription: Subscription,
 }
@@ -324,7 +483,32 @@ impl WebPage {
             preview: None,
             next_capture: 0,
             html_mount: None,
+            zoom_pct: 100,
+            find: None,
+            picker_active: false,
+            picked_elements: Vec::new(),
+            selected_target: None,
+            diagnostics: PageDiagnostics::default(),
         }
+    }
+
+    pub(crate) fn push_picked_element(&mut self, element: surface::PickedElement) {
+        if let Some(existing) = self
+            .picked_elements
+            .iter_mut()
+            .find(|entry| entry.element.selector == element.selector)
+        {
+            existing.element = element;
+            existing.included = true;
+            return;
+        }
+        if self.picked_elements.len() >= MAX_PICKED_ELEMENTS {
+            self.picked_elements.remove(0);
+        }
+        self.picked_elements.push(PickedElementEntry {
+            element,
+            included: true,
+        });
     }
 
     fn address<'a>(&'a self, tab: &'a WebTab) -> &'a str {
@@ -484,6 +668,9 @@ impl WebPage {
 pub(crate) struct BrowserChrome {
     pub(crate) input: Entity<InputState>,
     displayed: Option<(String, String)>,
+    /// Cached `offered_agents` list so `render_browser_document` never scans
+    /// `%PATH%` synchronously on every frame.
+    offered_agents: Option<Vec<lyrel_core::core::cli_agent::CLIAgent>>,
     _subscription: Subscription,
 }
 
@@ -498,6 +685,7 @@ impl BrowserChrome {
         Self {
             input,
             displayed: None,
+            offered_agents: None,
             _subscription: subscription,
         }
     }
@@ -508,7 +696,514 @@ impl LyrelApp {
         let chrome = self
             .browser_chrome
             .get_or_insert_with(|| BrowserChrome::new(window, cx));
-        window.focus(&chrome.input.read(cx).focus_handle(cx), cx);
+        crate::ui::surface_coordinator::reclaim_native_window_focus(window);
+        let focus = chrome.input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        chrome.input.update(cx, |input, cx| {
+            input.select_all(window, cx);
+        });
+    }
+
+    /// Cancels an in-progress address bar edit: restores the page's current URL
+    /// and hands keyboard focus back to the live page when one exists.
+    pub(crate) fn browser_address_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_browser_detail().map(str::to_string) else {
+            return;
+        };
+        let address = self
+            .web_tab(&tab_id)
+            .map(|tab| {
+                self.right_panel
+                    .web_pages
+                    .get(&tab_id)
+                    .map(|page| page.address(&tab).to_string())
+                    .unwrap_or_else(|| tab.address.clone())
+            })
+            .unwrap_or_default();
+        if let Some(chrome) = self.browser_chrome.as_mut() {
+            chrome.displayed = Some((tab_id.clone(), address.clone()));
+            chrome.input.update(cx, |input, cx| {
+                input.set_value(&address, window, cx);
+            });
+        }
+        if let Some(surface) = self
+            .right_panel
+            .web_pages
+            .get_mut(&tab_id)
+            .and_then(|page| page.surface.as_mut())
+        {
+            surface.focus();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_open_devtools(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(surface) = self
+            .right_panel
+            .web_pages
+            .get_mut(tab_id)
+            .and_then(|page| page.surface.as_mut())
+        {
+            let _ = surface.command(BrowserCommand::OpenDevTools);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_zoom_in(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let current = self
+            .right_panel
+            .web_pages
+            .get(tab_id)
+            .map(|page| page.zoom_pct)
+            .unwrap_or(100);
+        let next = ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > current)
+            .unwrap_or(*ZOOM_STEPS.last().unwrap());
+        self.browser_set_zoom(tab_id, next, cx);
+    }
+
+    pub(crate) fn browser_zoom_out(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let current = self
+            .right_panel
+            .web_pages
+            .get(tab_id)
+            .map(|page| page.zoom_pct)
+            .unwrap_or(100);
+        let next = ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current)
+            .unwrap_or(*ZOOM_STEPS.first().unwrap());
+        self.browser_set_zoom(tab_id, next, cx);
+    }
+
+    pub(crate) fn browser_zoom_reset(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.browser_set_zoom(tab_id, 100, cx);
+    }
+
+    pub(crate) fn browser_set_zoom(
+        &mut self,
+        tab_id: &str,
+        factor_pct: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = factor_pct.clamp(50, 200);
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.zoom_pct = clamped;
+            if let Some(surface) = page.surface.as_mut() {
+                let _ = surface.command(BrowserCommand::SetZoom {
+                    factor_pct: clamped,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_find_open(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = t(L10nKey::BrowserFindPlaceholder).to_string();
+        let tab = tab_id.to_string();
+        let page = self
+            .right_panel
+            .web_pages
+            .entry(tab_id.to_string())
+            .or_insert_with(WebPage::new);
+        if page.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                move |app, _input, event, _window, cx| match event {
+                    InputEvent::Change => {
+                        app.browser_find_step(&tab, true, cx);
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        app.browser_find_step(&tab, !shift, cx);
+                    }
+                    _ => {}
+                },
+            );
+            page.find = Some(PageFindState {
+                input,
+                open: true,
+                active: 0,
+                total: 0,
+                match_case: false,
+                _subscription: subscription,
+            });
+        }
+        let input = {
+            let find = page.find.as_mut().expect("find was just ensured");
+            find.open = true;
+            find.input.clone()
+        };
+        crate::ui::surface_coordinator::reclaim_native_window_focus(window);
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        input.update(cx, |state, cx| {
+            state.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn browser_find_step(
+        &mut self,
+        tab_id: &str,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((query, match_case)) = self
+            .right_panel
+            .web_pages
+            .get(tab_id)
+            .and_then(|page| page.find.as_ref())
+            .map(|find| (find.input.read(cx).value().to_string(), find.match_case))
+        else {
+            return;
+        };
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            if query.is_empty() {
+                if let Some(find) = page.find.as_mut() {
+                    find.active = 0;
+                    find.total = 0;
+                }
+                if let Some(surface) = page.surface.as_mut() {
+                    let _ = surface.command(BrowserCommand::StopFind);
+                }
+            } else if let Some(surface) = page.surface.as_mut() {
+                let _ = surface.command(BrowserCommand::Find {
+                    query,
+                    forward,
+                    match_case,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_find_close(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            if let Some(find) = page.find.as_mut() {
+                find.open = false;
+                find.active = 0;
+                find.total = 0;
+            }
+            if let Some(surface) = page.surface.as_mut() {
+                let _ = surface.command(BrowserCommand::StopFind);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_toggle_element_picker(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            let next = !page.picker_active;
+            page.picker_active = next;
+            if let Some(surface) = page.surface.as_mut() {
+                let _ = surface.command(BrowserCommand::SetElementPicker { active: next });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_cancel_element_picker(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.picker_active = false;
+            if let Some(surface) = page.surface.as_mut() {
+                let _ = surface.command(BrowserCommand::SetElementPicker { active: false });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_clear_picked_element(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.picked_elements.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_remove_picked_element(
+        &mut self,
+        tab_id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id)
+            && index < page.picked_elements.len()
+        {
+            page.picked_elements.remove(index);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_toggle_picked_element(
+        &mut self,
+        tab_id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self
+            .right_panel
+            .web_pages
+            .get_mut(tab_id)
+            .and_then(|page| page.picked_elements.get_mut(index))
+        {
+            entry.included = !entry.included;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_select_target(
+        &mut self,
+        tab_id: &str,
+        choice: BrowserTargetChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self
+            .right_panel
+            .web_pages
+            .entry(tab_id.to_string())
+            .or_insert_with(WebPage::new);
+        page.selected_target = Some(choice);
+        if let Some(feedback) = page.feedback.as_mut() {
+            feedback.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Lists all panes in the current workspace that are currently running a
+    /// detected coding agent, with human-readable labels.
+    pub(crate) fn browser_running_agent_candidates(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> Vec<BrowserTargetCandidate> {
+        let context_pane_id = self
+            .context_pane(window, cx)
+            .map(|view| view.read(cx).pane_id);
+        let mut seen = std::collections::HashSet::new();
+        let mut raw = Vec::new();
+        for tab in self.tabs.iter() {
+            let tab_title =
+                crate::ui::tab_strip::short_title(&tab.leaf_title(Some(window), cx), None);
+            for slot in tab.pane.leaves() {
+                let Some(view) = slot.terminal().cloned() else {
+                    continue;
+                };
+                let pane_id = view.read(cx).pane_id;
+                if !seen.insert(pane_id) {
+                    continue;
+                }
+                let terminal = view.read(cx);
+                let Some(agent) = terminal.agent() else {
+                    continue;
+                };
+                let base_label = agent.display_name().to_string();
+                let pane_title = terminal
+                    .stated_title()
+                    .map(|title| crate::ui::tab_strip::short_title(title, None))
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| tab_title.clone());
+                let subtitle =
+                    (!pane_title.is_empty() && pane_title != base_label).then_some(pane_title);
+                raw.push(BrowserTargetCandidate {
+                    pane_id,
+                    view,
+                    label: base_label,
+                    subtitle,
+                    is_active_context: context_pane_id == Some(pane_id),
+                });
+            }
+        }
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for item in &raw {
+            *counts.entry(item.label.clone()).or_insert(0) += 1;
+        }
+        for item in &mut raw {
+            if counts.get(&item.label).copied().unwrap_or(0) > 1 {
+                if let Some(sub) = item.subtitle.as_deref() {
+                    item.label = format!("{} · {sub}", item.label);
+                } else {
+                    item.label = format!("{} · #{}", item.label, item.pane_id);
+                }
+            }
+        }
+        raw
+    }
+
+    /// Returns cached launchable agents for the browser target picker without
+    /// scanning `%PATH%` on every render frame.
+    pub(crate) fn browser_cached_offered_agents(
+        &self,
+    ) -> Vec<lyrel_core::core::cli_agent::CLIAgent> {
+        self.browser_chrome
+            .as_ref()
+            .and_then(|chrome| chrome.offered_agents.clone())
+            .unwrap_or_default()
+    }
+
+    fn refresh_browser_offered_agents(&mut self, cx: &gpui_kit::App) {
+        let agents = self.offered_agents(cx);
+        if let Some(chrome) = self.browser_chrome.as_mut() {
+            chrome.offered_agents = Some(agents);
+        }
+    }
+
+    /// Resolves the default target for `tab`:
+    /// 1. User's explicit dropdown selection (`RunningPane` if live, or `NewAgent`)
+    /// 2. Active running agent in context pane
+    /// 3. First running agent in workspace
+    /// 4. First available agent to launch (`NewAgent`)
+    pub(crate) fn resolve_browser_target(
+        &self,
+        tab: &WebTab,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> Option<ResolvedBrowserTarget> {
+        let running = self.browser_running_agent_candidates(window, cx);
+        let offered = self.browser_cached_offered_agents();
+
+        if let Some(choice) = self
+            .right_panel
+            .web_pages
+            .get(&tab.id)
+            .and_then(|page| page.selected_target)
+        {
+            match choice {
+                BrowserTargetChoice::RunningPane(pane_id) => {
+                    if let Some(found) = running.iter().find(|c| c.pane_id == pane_id) {
+                        return Some(ResolvedBrowserTarget::Running(found.clone()));
+                    }
+                }
+                BrowserTargetChoice::NewAgent(agent) => {
+                    return Some(ResolvedBrowserTarget::NewAgent {
+                        agent,
+                        label: t_fmt(
+                            L10nKey::BrowserTargetNewAgentLabel,
+                            &[("agent", agent.display_name())],
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(source) = tab.source.as_ref()
+            && let Some(found) = running.iter().find(|c| c.pane_id == source.pane)
+        {
+            return Some(ResolvedBrowserTarget::Running(found.clone()));
+        }
+        if let Some(found) = running.iter().find(|c| c.is_active_context) {
+            return Some(ResolvedBrowserTarget::Running(found.clone()));
+        }
+        if let Some(found) = running.into_iter().next() {
+            return Some(ResolvedBrowserTarget::Running(found));
+        }
+        offered
+            .into_iter()
+            .next()
+            .map(|agent| ResolvedBrowserTarget::NewAgent {
+                agent,
+                label: t_fmt(
+                    L10nKey::BrowserTargetNewAgentLabel,
+                    &[("agent", agent.display_name())],
+                ),
+            })
+    }
+
+    pub(crate) fn browser_copy_picked_element(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(elements) = self.right_panel.web_pages.get(tab_id).map(|page| {
+            page.picked_elements
+                .iter()
+                .map(|entry| &entry.element)
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        if elements.is_empty() {
+            return;
+        }
+        let text = format_picked_elements_markdown(&elements);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
+    pub(crate) fn browser_toggle_diagnostics_drawer(
+        &mut self,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.diagnostics.drawer_open = !page.diagnostics.drawer_open;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_set_diagnostics_filter(
+        &mut self,
+        tab_id: &str,
+        filter: DiagnosticFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.diagnostics.filter = filter;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_clear_diagnostics(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+            page.diagnostics.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn browser_copy_diagnostics(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(page) = self.right_panel.web_pages.get(tab_id) else {
+            return;
+        };
+        let entries: Vec<_> = page
+            .diagnostics
+            .entries
+            .iter()
+            .filter(|entry| PageDiagnostics::matches_filter(page.diagnostics.filter, entry.kind))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let text = format_diagnostics_markdown(&entries);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
+    pub(crate) fn browser_preview_toggle_attachment(
+        &mut self,
+        tab_id: &str,
+        attachment: FeedbackAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(feedback) = self
+            .right_panel
+            .web_pages
+            .get_mut(tab_id)
+            .and_then(|page| page.feedback.as_mut())
+        {
+            match attachment {
+                FeedbackAttachment::Screenshot => {
+                    feedback.include_screenshot = !feedback.include_screenshot;
+                }
+                FeedbackAttachment::Diagnostics => {
+                    feedback.include_diagnostics = !feedback.include_diagnostics;
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Opens `address` as a web tab on this workspace and reveals its
@@ -1175,8 +1870,20 @@ impl LyrelApp {
         let Some(tab) = self.web_tab(tab_id) else {
             return;
         };
-        if tab.source.is_none() {
+        let has_source = tab.source.is_some();
+        let has_debug_context = self.right_panel.web_pages.get(tab_id).is_some_and(|page| {
+            !page.picked_elements.is_empty() || page.diagnostics.total_count() > 0
+        });
+        if !has_source && !has_debug_context {
             return;
+        }
+        // Populate offered agents once on user action rather than per render frame.
+        if self
+            .browser_chrome
+            .as_ref()
+            .is_some_and(|chrome| chrome.offered_agents.is_none())
+        {
+            self.refresh_browser_offered_agents(cx);
         }
         let placeholder = t(L10nKey::BrowserPreviewFeedbackPlaceholder).to_string();
         let submit_tab = tab_id.to_string();
@@ -1200,6 +1907,8 @@ impl LyrelApp {
                 error: None,
                 notice: None,
                 clear_draft: false,
+                include_screenshot: has_source,
+                include_diagnostics: true,
                 pending_capture: None,
                 _subscription: subscription,
             });
@@ -1212,6 +1921,7 @@ impl LyrelApp {
             }
             feedback.input.clone()
         };
+        crate::ui::surface_coordinator::reclaim_native_window_focus(window);
         window.focus(&input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1257,18 +1967,10 @@ impl LyrelApp {
     pub(crate) fn browser_preview_feedback_send(
         &mut self,
         tab_id: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.web_tab(tab_id) else {
-            return;
-        };
-        let Some(source) = tab.source.clone() else {
-            self.set_preview_feedback_error(
-                tab_id,
-                t(L10nKey::BrowserPreviewNoSource).to_string(),
-                cx,
-            );
             return;
         };
         if let Some(feedback) = self
@@ -1280,6 +1982,132 @@ impl LyrelApp {
         {
             return;
         }
+        let (feedback_text, include_screenshot, selected_target) = self
+            .right_panel
+            .web_pages
+            .get(tab_id)
+            .map(|page| {
+                let (notes, screenshot, diagnostics) = page
+                    .feedback
+                    .as_ref()
+                    .map(|feedback| {
+                        (
+                            feedback.input.read(cx).value().to_string(),
+                            feedback.include_screenshot,
+                            feedback.include_diagnostics,
+                        )
+                    })
+                    .unwrap_or((String::new(), tab.source.is_some(), true));
+                let picked: Vec<&surface::PickedElement> = page
+                    .picked_elements
+                    .iter()
+                    .filter(|entry| entry.included)
+                    .map(|entry| &entry.element)
+                    .collect();
+                let diag_entries: Vec<&surface::PageDiagnosticEvent> = if diagnostics {
+                    page.diagnostics.entries.iter().collect()
+                } else {
+                    Vec::new()
+                };
+                let composed = compose_preview_feedback_text(&notes, &picked, &diag_entries);
+                (composed, screenshot, page.selected_target)
+            })
+            .unwrap_or((String::new(), tab.source.is_some(), None));
+
+        let using_original_source = tab.source.as_ref().is_some_and(|source| {
+            selected_target.is_none()
+                || selected_target == Some(BrowserTargetChoice::RunningPane(source.pane))
+        });
+        if !using_original_source {
+            let Some(target) = self.resolve_browser_target(&tab, window, cx) else {
+                self.set_preview_feedback_error(
+                    tab_id,
+                    t(L10nKey::BrowserTargetUnavailable).to_string(),
+                    cx,
+                );
+                return;
+            };
+            let address = self
+                .right_panel
+                .web_pages
+                .get(tab_id)
+                .map(|page| page.address(&tab).to_string())
+                .unwrap_or_else(|| tab.address.clone());
+            let Some(prompt) = crate::core::agent_prompt::build_preview_feedback_prompt(
+                &feedback_text,
+                None,
+                &address,
+            ) else {
+                self.set_preview_feedback_error(
+                    tab_id,
+                    t(L10nKey::BrowserPreviewFeedbackPlaceholder).to_string(),
+                    cx,
+                );
+                return;
+            };
+            match target {
+                ResolvedBrowserTarget::Running(candidate) => {
+                    if let Some(error) = candidate.view.read(cx).agent_prompt_error(cx) {
+                        self.set_preview_feedback_error(
+                            tab_id,
+                            PreviewTargetError::from_agent_prompt(error).message(candidate.pane_id),
+                            cx,
+                        );
+                        return;
+                    }
+                    let outcome = candidate
+                        .view
+                        .read(cx)
+                        .deliver_agent_prompt(&prompt, cx)
+                        .map_err(|error| {
+                            PreviewTargetError::from_agent_prompt(error).message(candidate.pane_id)
+                        });
+                    if let Some(share) = self
+                        .right_panel
+                        .web_pages
+                        .get_mut(tab_id)
+                        .and_then(|page| page.feedback.as_mut())
+                    {
+                        match outcome {
+                            Ok(()) => {
+                                share.notice = Some(t_fmt(
+                                    L10nKey::BrowserPreviewSent,
+                                    &[("pane", &candidate.label)],
+                                ));
+                                share.error = None;
+                                share.clear_draft = true;
+                            }
+                            Err(reason) => {
+                                share.error = Some(reason);
+                            }
+                        }
+                    }
+                }
+                ResolvedBrowserTarget::NewAgent { agent, .. } => {
+                    let launched = self.launch_agent_with_prompt(agent, prompt, window, cx);
+                    if let Some(share) = self
+                        .right_panel
+                        .web_pages
+                        .get_mut(tab_id)
+                        .and_then(|page| page.feedback.as_mut())
+                    {
+                        if launched {
+                            share.notice = Some(t_fmt(
+                                L10nKey::BrowserTargetLaunchedAndSent,
+                                &[("agent", agent.display_name())],
+                            ));
+                            share.error = None;
+                            share.clear_draft = true;
+                        } else {
+                            share.error = Some(t(L10nKey::BrowserTargetUnavailable).to_string());
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let source = tab.source.clone().expect("using_original_source checked");
         let (view, host) = match self.preview_target(&tab, &source, cx) {
             Ok(target) => target,
             Err(error) => {
@@ -1292,13 +2120,52 @@ impl LyrelApp {
             host,
             source: source.clone(),
         };
-        let feedback_text = self
-            .right_panel
-            .web_pages
-            .get(tab_id)
-            .and_then(|page| page.feedback.as_ref())
-            .map(|feedback| feedback.input.read(cx).value().to_string())
-            .unwrap_or_default();
+
+        if !include_screenshot {
+            let address = self
+                .right_panel
+                .web_pages
+                .get(tab_id)
+                .map(|page| page.address(&tab).to_string())
+                .unwrap_or_else(|| tab.address.clone());
+            let prompt = crate::core::agent_prompt::build_preview_feedback_prompt(
+                &feedback_text,
+                None,
+                &address,
+            );
+            let outcome = match prompt {
+                Some(prompt) => view
+                    .read(cx)
+                    .deliver_agent_prompt(&prompt, cx)
+                    .map_err(|error| {
+                        PreviewTargetError::from_agent_prompt(error).message(source.pane)
+                    }),
+                None => Err(t(L10nKey::BrowserPreviewNoSource).to_string()),
+            };
+            if let Some(share) = self
+                .right_panel
+                .web_pages
+                .get_mut(tab_id)
+                .and_then(|page| page.feedback.as_mut())
+            {
+                match outcome {
+                    Ok(()) => {
+                        share.notice = Some(t_fmt(
+                            L10nKey::BrowserPreviewSent,
+                            &[("pane", &format!("%{}", source.pane))],
+                        ));
+                        share.error = None;
+                        share.clear_draft = true;
+                    }
+                    Err(reason) => {
+                        share.error = Some(reason);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
         let request = {
             let Some(page) = self.right_panel.web_pages.get_mut(tab_id) else {
                 return;
@@ -1313,7 +2180,7 @@ impl LyrelApp {
             feedback.notice = None;
             feedback.pending_capture = Some(CaptureJob {
                 request,
-                feedback: feedback_text.trim().to_string(),
+                feedback: feedback_text,
                 binding,
             });
             request
@@ -2509,6 +3376,12 @@ impl LyrelApp {
                     page.can_back = can_back;
                     page.can_forward = can_forward;
                     page.load_error = None;
+                    page.picker_active = false;
+                    page.diagnostics.clear();
+                    if let Some(find) = page.find.as_mut() {
+                        find.active = 0;
+                        find.total = 0;
+                    }
                     if !page.route_pending
                         && !matches!(
                             page.status,
@@ -2519,6 +3392,38 @@ impl LyrelApp {
                     {
                         page.status = PageStatus::Ready;
                     }
+                }
+            }
+            BrowserEvent::ZoomChanged { factor_pct } => {
+                if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+                    page.zoom_pct = factor_pct.clamp(50, 200);
+                }
+            }
+            BrowserEvent::FindResult { active, total } => {
+                if let Some(find) = self
+                    .right_panel
+                    .web_pages
+                    .get_mut(tab_id)
+                    .and_then(|page| page.find.as_mut())
+                {
+                    find.active = active;
+                    find.total = total;
+                }
+            }
+            BrowserEvent::Diagnostic(entry) => {
+                if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+                    page.diagnostics.push(entry);
+                }
+            }
+            BrowserEvent::ElementPicked(element) => {
+                if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+                    page.picker_active = false;
+                    page.push_picked_element(element);
+                }
+            }
+            BrowserEvent::ElementPickerCancelled => {
+                if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
+                    page.picker_active = false;
                 }
             }
             BrowserEvent::Captured { request, png } => {
@@ -3003,7 +3908,6 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        use gpui_kit::component::button::ButtonCustomVariant;
         let tab_id = self.active_browser_detail()?.to_string();
         let tab = self.web_tab(&tab_id)?;
         let toast_lane = if matches!(chrome, DocumentChrome::Fill)
@@ -3078,8 +3982,76 @@ impl LyrelApp {
                     feedback.pending,
                     feedback.error.clone(),
                     feedback.notice.clone(),
+                    feedback.include_screenshot,
+                    feedback.include_diagnostics,
                 )
             });
+        let (
+            zoom_pct,
+            find_view,
+            picker_active,
+            picked_elements,
+            diag_error_count,
+            diag_warn_count,
+            diag_total_count,
+            diag_drawer_open,
+            diag_filter,
+            diag_entries,
+        ) = self
+            .right_panel
+            .web_pages
+            .get(&tab.id)
+            .map(|page| {
+                let find_view = page
+                    .find
+                    .as_ref()
+                    .filter(|find| find.open)
+                    .map(|find| (find.input.clone(), find.active, find.total));
+                let entries = if page.diagnostics.drawer_open {
+                    page.diagnostics
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            PageDiagnostics::matches_filter(page.diagnostics.filter, entry.kind)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (
+                    page.zoom_pct,
+                    find_view,
+                    page.picker_active,
+                    page.picked_elements.clone(),
+                    page.diagnostics.error_count,
+                    page.diagnostics.warn_count,
+                    page.diagnostics.total_count(),
+                    page.diagnostics.drawer_open,
+                    page.diagnostics.filter,
+                    entries,
+                )
+            })
+            .unwrap_or((
+                100,
+                None,
+                false,
+                Vec::new(),
+                0,
+                0,
+                0,
+                false,
+                DiagnosticFilter::All,
+                Vec::new(),
+            ));
+        let selected_target = self
+            .right_panel
+            .web_pages
+            .get(&tab.id)
+            .and_then(|page| page.selected_target);
+        let running_agents = self.browser_running_agent_candidates(window, cx);
+        let offered_agents = self.browser_cached_offered_agents();
+        let resolved_target = self.resolve_browser_target(&tab, window, cx);
         let covered = self.native_surface_covered(window, cx);
 
         if self.browser_chrome.is_none() {
@@ -3131,6 +4103,165 @@ impl LyrelApp {
                 }))
         });
 
+        let zoom_pill = (zoom_pct != 100).then(|| {
+            let tab_id = tab.id.clone();
+            Button::new("browser-zoom-reset")
+                .label(format!("{zoom_pct}%"))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(cx.theme().background.opacity(0.75))
+                        .foreground(muted)
+                        .hover(cx.theme().foreground.opacity(0.08)),
+                )
+                .xsmall()
+                .flex_shrink_0()
+                .tooltip(t(L10nKey::BrowserZoomResetTip))
+                .accessibility_label(t(L10nKey::BrowserZoomReset))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.browser_zoom_reset(&tab_id, cx);
+                }))
+        });
+
+        let pick_button = {
+            let tab_id = tab.id.clone();
+            let active_fg = if picker_active {
+                cx.theme().primary
+            } else {
+                foreground
+            };
+            let active_bg = if picker_active {
+                cx.theme().primary.opacity(0.14)
+            } else {
+                cx.theme().transparent
+            };
+            Button::new("browser-pick-element")
+                .icon(Icon::empty().path("icons/crosshair.svg"))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(active_bg)
+                        .foreground(active_fg)
+                        .hover(cx.theme().foreground.opacity(0.08)),
+                )
+                .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                .w(px(24.))
+                .h(px(24.))
+                .tooltip(t(L10nKey::BrowserPickElement))
+                .accessibility_label(t(L10nKey::BrowserPickElement))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.browser_toggle_element_picker(&tab_id, cx);
+                }))
+        };
+
+        let diagnostics_button = {
+            let tab_id = tab.id.clone();
+            let has_errors = diag_error_count > 0;
+            let has_warns = !has_errors && diag_warn_count > 0;
+            let fg = if has_errors {
+                cx.theme().danger
+            } else if has_warns {
+                cx.theme().warning
+            } else if diag_drawer_open {
+                cx.theme().primary
+            } else {
+                foreground
+            };
+            let bg = if diag_drawer_open {
+                cx.theme().foreground.opacity(0.08)
+            } else {
+                cx.theme().transparent
+            };
+            let mut btn = Button::new("browser-diagnostics-toggle")
+                .icon(Icon::empty().path("icons/bug.svg"))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(bg)
+                        .foreground(fg)
+                        .hover(cx.theme().foreground.opacity(0.08)),
+                )
+                .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                .h(px(24.))
+                .tooltip(t(L10nKey::BrowserDiagnostics))
+                .accessibility_label(t(L10nKey::BrowserDiagnostics))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.browser_toggle_diagnostics_drawer(&tab_id, cx);
+                }));
+            if diag_total_count > 0 {
+                btn = btn.label(diag_total_count.to_string()).px_1();
+            } else {
+                btn = btn.w(px(24.));
+            }
+            btn
+        };
+
+        let more_button = {
+            let menu_app = cx.entity().downgrade();
+            let menu_tab = tab.id.clone();
+            Button::new("browser-more")
+                .icon(Icon::new(IconName::Ellipsis))
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(cx.theme().transparent)
+                        .foreground(foreground)
+                        .hover(cx.theme().foreground.opacity(0.06)),
+                )
+                .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                .w(px(24.))
+                .h(px(24.))
+                .tooltip(t(L10nKey::BrowserMore))
+                .accessibility_label(t(L10nKey::BrowserMore))
+                .dropdown_menu(move |menu, _window, _cx| {
+                    let app_devtools = menu_app.clone();
+                    let tab_devtools = menu_tab.clone();
+                    let app_find = menu_app.clone();
+                    let tab_find = menu_tab.clone();
+                    let app_zin = menu_app.clone();
+                    let tab_zin = menu_tab.clone();
+                    let app_zout = menu_app.clone();
+                    let tab_zout = menu_tab.clone();
+                    let app_zreset = menu_app.clone();
+                    let tab_zreset = menu_tab.clone();
+                    menu.min_w(px(180.))
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::BrowserOpenDevTools)).on_click(
+                                move |_, _, cx| {
+                                    let _ = app_devtools.update(cx, |app, cx| {
+                                        app.browser_open_devtools(&tab_devtools, cx);
+                                    });
+                                },
+                            ),
+                        )
+                        .item(PopupMenuItem::new(t(L10nKey::BrowserFind)).on_click(
+                            move |_, window, cx| {
+                                let _ = app_find.update(cx, |app, cx| {
+                                    app.browser_find_open(&tab_find, window, cx);
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new(t(L10nKey::BrowserZoomIn)).on_click(
+                            move |_, _, cx| {
+                                let _ = app_zin.update(cx, |app, cx| {
+                                    app.browser_zoom_in(&tab_zin, cx);
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new(t(L10nKey::BrowserZoomOut)).on_click(
+                            move |_, _, cx| {
+                                let _ = app_zout.update(cx, |app, cx| {
+                                    app.browser_zoom_out(&tab_zout, cx);
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new(t(L10nKey::BrowserZoomReset)).on_click(
+                            move |_, _, cx| {
+                                let _ = app_zreset.update(cx, |app, cx| {
+                                    app.browser_zoom_reset(&tab_zreset, cx);
+                                });
+                            },
+                        ))
+                })
+        };
+
         let toolbar = h_flex()
             .id("browser-chrome")
             .test_support()
@@ -3167,6 +4298,7 @@ impl LyrelApp {
                     .min_w_0()
                     .h(px(24.))
                     .px_2()
+                    .gap_1()
                     .rounded(px(6.))
                     .bg(cx.theme().muted)
                     .items_center()
@@ -3177,7 +4309,8 @@ impl LyrelApp {
                                 .xsmall()
                                 .cleanable(true),
                         ),
-                    ),
+                    )
+                    .children(zoom_pill),
             )
             .child(icon_button(
                 "browser-external",
@@ -3185,7 +4318,282 @@ impl LyrelApp {
                 L10nKey::BrowserOpenExternal,
                 true,
                 |this, tab_id, cx| this.browser_open_external(tab_id, cx),
-            ));
+            ))
+            .child(pick_button)
+            .child(diagnostics_button)
+            .child(more_button);
+
+        let find_row = find_view.map(|(find_input, active, total)| {
+            let prev_tab = tab.id.clone();
+            let next_tab = tab.id.clone();
+            let close_tab = tab.id.clone();
+            let has_query = !find_input.read(cx).value().is_empty();
+            let counter_label: gpui_kit::SharedString = if !has_query {
+                "".into()
+            } else if total == 0 {
+                t(L10nKey::BrowserFindNoMatches).into()
+            } else {
+                format!("{active}/{total}").into()
+            };
+            h_flex()
+                .id("browser-find-bar")
+                .test_support()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted)
+                        .items_center()
+                        .child(Icon::new(IconName::Search).size(px(12.)).text_color(muted))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&find_input)
+                                    .appearance(false)
+                                    .xsmall()
+                                    .cleanable(true),
+                            ),
+                        ),
+                )
+                .when(!counter_label.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("browser-find-count")
+                            .test_support()
+                            .flex_shrink_0()
+                            .px_1()
+                            .text_xs()
+                            .text_color(if total == 0 { cx.theme().danger } else { muted })
+                            .child(counter_label),
+                    )
+                })
+                .child(
+                    Button::new("browser-find-prev")
+                        .icon(Icon::new(IconName::ChevronUp))
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(cx.theme().transparent)
+                                .foreground(foreground)
+                                .hover(cx.theme().foreground.opacity(0.06)),
+                        )
+                        .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .disabled(!has_query)
+                        .tooltip(t(L10nKey::BrowserFindPrev))
+                        .accessibility_label(t(L10nKey::BrowserFindPrev))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.browser_find_step(&prev_tab, false, cx);
+                        })),
+                )
+                .child(
+                    Button::new("browser-find-next")
+                        .icon(Icon::new(IconName::ChevronDown))
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(cx.theme().transparent)
+                                .foreground(foreground)
+                                .hover(cx.theme().foreground.opacity(0.06)),
+                        )
+                        .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .disabled(!has_query)
+                        .tooltip(t(L10nKey::BrowserFindNext))
+                        .accessibility_label(t(L10nKey::BrowserFindNext))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.browser_find_step(&next_tab, true, cx);
+                        })),
+                )
+                .child(
+                    Button::new("browser-find-close")
+                        .icon(Icon::new(IconName::Close))
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(cx.theme().transparent)
+                                .foreground(muted)
+                                .hover(cx.theme().foreground.opacity(0.06)),
+                        )
+                        .with_size(px(13. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .tooltip(t(L10nKey::BrowserFindClose))
+                        .accessibility_label(t(L10nKey::BrowserFindClose))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.browser_find_close(&close_tab, cx);
+                        })),
+                )
+        });
+
+        let picker_banner = if picker_active {
+            let cancel_tab = tab.id.clone();
+            Some(
+                h_flex()
+                    .id("browser-picker-banner")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .bg(cx.theme().primary.opacity(0.10))
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(foreground)
+                            .child(t(L10nKey::BrowserPickElementHint)),
+                    )
+                    .child(
+                        Button::new("browser-picker-cancel")
+                            .label(t(L10nKey::BrowserPreviewCancel))
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.browser_cancel_element_picker(&cancel_tab, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else if !picked_elements.is_empty() && feedback_view.is_none() {
+            let pick_more_tab = tab.id.clone();
+            let send_tab = tab.id.clone();
+            let copy_tab = tab.id.clone();
+            let clear_tab = tab.id.clone();
+            let send_label: gpui_kit::SharedString = t(L10nKey::BrowserSendToAgent).into();
+            let chips = h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .children(picked_elements.iter().enumerate().map(|(ix, entry)| {
+                    let remove_tab = tab.id.clone();
+                    let label = picked_element_chip_label(&entry.element);
+                    h_flex()
+                        .id(("browser-picked-chip", ix))
+                        .items_center()
+                        .gap(px(2.))
+                        .pl(px(6.))
+                        .pr(px(2.))
+                        .h(px(20.))
+                        .rounded(px(5.))
+                        .bg(cx.theme().primary.opacity(0.12))
+                        .child(
+                            div()
+                                .max_w(px(220.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(label),
+                        )
+                        .child(
+                            Button::new(("browser-picked-chip-remove", ix))
+                                .icon(Icon::new(IconName::Close))
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(cx.theme().transparent)
+                                        .foreground(cx.theme().primary)
+                                        .hover(cx.theme().primary.opacity(0.16)),
+                                )
+                                .with_size(px(10. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.browser_remove_picked_element(&remove_tab, ix, cx);
+                                })),
+                        )
+                }))
+                .when(picked_elements.len() < MAX_PICKED_ELEMENTS, |row| {
+                    row.child(
+                        Button::new("browser-pick-more")
+                            .icon(Icon::new(IconName::Plus))
+                            .label(t(L10nKey::BrowserPickMore))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(cx.theme().transparent)
+                                    .foreground(muted)
+                                    .hover(cx.theme().foreground.opacity(0.06)),
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.browser_toggle_element_picker(&pick_more_tab, cx);
+                            })),
+                    )
+                });
+            Some(
+                h_flex()
+                    .id("browser-picked-element-bar")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(chips)
+                    .child(
+                        Button::new("browser-picked-element-send")
+                            .label(send_label)
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(cx.theme().primary.opacity(0.14))
+                                    .foreground(cx.theme().primary)
+                                    .hover(cx.theme().primary.opacity(0.22)),
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.browser_preview_feedback_open(&send_tab, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("browser-picked-element-copy")
+                            .icon(Icon::new(IconName::Copy))
+                            .label(t(L10nKey::BrowserDiagnosticsCopy))
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.browser_copy_picked_element(&copy_tab, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("browser-picked-element-clear")
+                            .icon(Icon::new(IconName::Close))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(cx.theme().transparent)
+                                    .foreground(muted)
+                                    .hover(cx.theme().foreground.opacity(0.06)),
+                            )
+                            .with_size(px(12. / crate::ui::window_chrome::BUTTON_ICON_SCALE))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.browser_clear_picked_element(&clear_tab, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         // The agent source row keeps the pane chip and the share affordance,
         // and only an agent preview has one: an ordinary page shows no row at
@@ -3252,92 +4660,478 @@ impl LyrelApp {
             .id("browser-surface-anchor")
             .test_support();
 
-        let feedback_row = feedback_view.map(|(feedback_input, pending, error, notice)| {
-            let tab_id = tab.id.clone();
-            let cancel_id = tab.id.clone();
-            let pane = tab
-                .source
-                .as_ref()
-                .map(|source| format!("%{}", source.pane))
-                .unwrap_or_default();
-            let send_label: gpui_kit::SharedString = if pending {
-                t(L10nKey::BrowserPreviewSending).to_string().into()
+        let feedback_row = feedback_view.map(
+            |(feedback_input, pending, error, notice, include_screenshot, include_diagnostics)| {
+                let tab_id = tab.id.clone();
+                let cancel_id = tab.id.clone();
+                let selected_choice = resolved_target.as_ref().map(ResolvedBrowserTarget::choice);
+                let using_original_source = tab.source.as_ref().is_some_and(|source| {
+                    selected_target.is_none()
+                        || selected_target == Some(BrowserTargetChoice::RunningPane(source.pane))
+                });
+                let target_button_label: gpui_kit::SharedString = resolved_target
+                    .as_ref()
+                    .map(|target| target.label().to_string())
+                    .unwrap_or_else(|| t(L10nKey::BrowserTargetRunningAgents).to_string())
+                    .into();
+                let send_label: gpui_kit::SharedString = if pending {
+                    t(L10nKey::BrowserPreviewSending).to_string().into()
+                } else {
+                    t(L10nKey::BrowserSendAction).into()
+                };
+                let target_dropdown = (!running_agents.is_empty() || !offered_agents.is_empty())
+                    .then(|| {
+                        let menu_app = cx.entity().downgrade();
+                        let menu_tab = tab.id.clone();
+                        let running_for_menu = running_agents.clone();
+                        let offered_for_menu = offered_agents.clone();
+                        Button::new("browser-target-picker")
+                            .label(target_button_label)
+                            .icon(Icon::new(IconName::ChevronDown))
+                            .small()
+                            .flex_shrink_0()
+                            .tooltip(t(L10nKey::BrowserTargetSelectTip))
+                            .dropdown_menu(move |mut menu, _window, _cx| {
+                                menu = menu.min_w(px(210.));
+                                menu = menu.label(t(L10nKey::BrowserTargetRunningAgents));
+                                if running_for_menu.is_empty() {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t(
+                                            L10nKey::BrowserTargetNoRunningAgents,
+                                        ))
+                                        .disabled(true),
+                                    );
+                                } else {
+                                    for item in &running_for_menu {
+                                        let app = menu_app.clone();
+                                        let tab = menu_tab.clone();
+                                        let pane_id = item.pane_id;
+                                        let checked = selected_choice
+                                            == Some(BrowserTargetChoice::RunningPane(pane_id));
+                                        let row_label = match item.subtitle.as_deref() {
+                                            Some(sub) => format!("{}  ·  {sub}", item.label),
+                                            None => item.label.clone(),
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(row_label)
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = app.update(cx, |app, cx| {
+                                                        app.browser_select_target(
+                                                            &tab,
+                                                            BrowserTargetChoice::RunningPane(
+                                                                pane_id,
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                if !offered_for_menu.is_empty() {
+                                    menu = menu.separator();
+                                    menu = menu.label(t(L10nKey::BrowserTargetNewAgentAndSend));
+                                    for agent in &offered_for_menu {
+                                        let app = menu_app.clone();
+                                        let tab = menu_tab.clone();
+                                        let agent = *agent;
+                                        let checked = selected_choice
+                                            == Some(BrowserTargetChoice::NewAgent(agent));
+                                        menu = menu.item(
+                                            PopupMenuItem::new(agent.display_name())
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = app.update(cx, |app, cx| {
+                                                        app.browser_select_target(
+                                                            &tab,
+                                                            BrowserTargetChoice::NewAgent(agent),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                menu
+                            })
+                    });
+                let context_chip =
+                    |id: &'static str,
+                     label: String,
+                     checked: bool,
+                     attachment: FeedbackAttachment| {
+                        let tab_id = tab.id.clone();
+                        let bg = if checked {
+                            cx.theme().primary.opacity(0.14)
+                        } else {
+                            cx.theme().muted
+                        };
+                        let fg = if checked { cx.theme().primary } else { muted };
+                        Button::new(id)
+                            .label(if checked {
+                                format!("✓ {label}")
+                            } else {
+                                label
+                            })
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(bg)
+                                    .foreground(fg)
+                                    .hover(cx.theme().foreground.opacity(0.08)),
+                            )
+                            .xsmall()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.browser_preview_toggle_attachment(&tab_id, attachment, cx);
+                            }))
+                    };
+                let context_row = h_flex()
+                    .id("browser-preview-context-chips")
+                    .test_support()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(using_original_source.then(|| {
+                        context_chip(
+                            "browser-preview-attach-screenshot",
+                            t(L10nKey::BrowserPreviewAttachScreenshot).to_string(),
+                            include_screenshot,
+                            FeedbackAttachment::Screenshot,
+                        )
+                    }))
+                    .children(picked_elements.iter().enumerate().map(|(ix, entry)| {
+                        let toggle_tab = tab.id.clone();
+                        let remove_tab = tab.id.clone();
+                        let checked = entry.included;
+                        let bg = if checked {
+                            cx.theme().primary.opacity(0.14)
+                        } else {
+                            cx.theme().muted
+                        };
+                        let fg = if checked { cx.theme().primary } else { muted };
+                        let chip_label = picked_element_chip_label(&entry.element);
+                        h_flex()
+                            .id(("browser-preview-attach-element", ix))
+                            .test_support()
+                            .items_center()
+                            .gap(px(2.))
+                            .pr(px(2.))
+                            .rounded(px(5.))
+                            .bg(bg)
+                            .child(
+                                Button::new(("browser-preview-attach-element-toggle", ix))
+                                    .label(if checked {
+                                        format!("✓ {chip_label}")
+                                    } else {
+                                        chip_label
+                                    })
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(cx.theme().transparent)
+                                            .foreground(fg)
+                                            .hover(cx.theme().foreground.opacity(0.08)),
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.browser_toggle_picked_element(&toggle_tab, ix, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("browser-preview-attach-element-remove", ix))
+                                    .icon(Icon::new(IconName::Close))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(cx.theme().transparent)
+                                            .foreground(fg)
+                                            .hover(cx.theme().foreground.opacity(0.08)),
+                                    )
+                                    .with_size(
+                                        px(10. / crate::ui::window_chrome::BUTTON_ICON_SCALE),
+                                    )
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.browser_remove_picked_element(&remove_tab, ix, cx);
+                                    })),
+                            )
+                    }))
+                    .children((diag_total_count > 0).then(|| {
+                        context_chip(
+                            "browser-preview-attach-diagnostics",
+                            t_fmt(
+                                L10nKey::BrowserPreviewAttachDiagnostics,
+                                &[("count", &diag_total_count.to_string())],
+                            ),
+                            include_diagnostics,
+                            FeedbackAttachment::Diagnostics,
+                        )
+                    }));
+                v_flex()
+                    .id("browser-preview-feedback")
+                    .test_support()
+                    .flex_none()
+                    .w_full()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(context_row)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .bg(cx.theme().muted)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&feedback_input)
+                                                .appearance(false)
+                                                .xsmall()
+                                                .cleanable(false),
+                                        ),
+                                    ),
+                            )
+                            .children(target_dropdown)
+                            .child(
+                                Button::new("browser-preview-send")
+                                    .label(send_label)
+                                    .primary()
+                                    .small()
+                                    .disabled(
+                                        pending
+                                            || (resolved_target.is_none() && tab.source.is_none()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.browser_preview_feedback_send(&tab_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("browser-preview-cancel")
+                                    .label(t(L10nKey::BrowserPreviewCancel))
+                                    .small()
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.browser_preview_feedback_cancel(&cancel_id, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(error, |col, error| {
+                        col.child(
+                            div()
+                                .id("browser-preview-feedback-error")
+                                .test_support()
+                                .max_w_full()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(error),
+                        )
+                    })
+                    .when_some(notice, |col, notice| {
+                        col.child(
+                            div()
+                                .id("browser-preview-feedback-notice")
+                                .test_support()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(notice),
+                        )
+                    })
+            },
+        );
+
+        let diagnostics_drawer = diag_drawer_open.then(|| {
+            let filter_btn = |id: &'static str, key: L10nKey, target: DiagnosticFilter| {
+                let tab_id = tab.id.clone();
+                let selected = diag_filter == target;
+                Button::new(id)
+                    .label(t(key))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(if selected {
+                                cx.theme().muted
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .foreground(if selected { foreground } else { muted })
+                            .hover(cx.theme().foreground.opacity(0.06)),
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.browser_set_diagnostics_filter(&tab_id, target, cx);
+                    }))
+            };
+            let clear_tab = tab.id.clone();
+            let copy_tab = tab.id.clone();
+            let close_tab = tab.id.clone();
+            let list = if diag_entries.is_empty() {
+                div()
+                    .id("browser-diagnostics-empty")
+                    .test_support()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t(L10nKey::BrowserDiagnosticsEmpty))
+                    .into_any_element()
             } else {
-                t_fmt(L10nKey::BrowserPreviewSend, &[("pane", &pane)]).into()
+                v_flex()
+                    .id("browser-diagnostics-list")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .children(diag_entries.into_iter().enumerate().map(|(ix, entry)| {
+                        let dot_color = match entry.kind {
+                            surface::DiagnosticKind::ConsoleWarn => cx.theme().warning,
+                            surface::DiagnosticKind::ConsoleError
+                            | surface::DiagnosticKind::Exception
+                            | surface::DiagnosticKind::NetworkError => cx.theme().danger,
+                        };
+                        v_flex()
+                            .id(("browser-diagnostic-row", ix))
+                            .w_full()
+                            .gap(px(2.))
+                            .py(px(2.))
+                            .border_b_1()
+                            .border_color(border.opacity(0.45))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(foreground)
+                                            .child(entry.message),
+                                    )
+                                    .when_some(entry.source, |row, source| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(180.))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(source),
+                                        )
+                                    }),
+                            )
+                            .when_some(entry.detail, |row, detail| {
+                                row.child(
+                                    div().pl(px(12.)).text_xs().text_color(muted).child(detail),
+                                )
+                            })
+                    }))
+                    .into_any_element()
             };
             v_flex()
-                .id("browser-preview-feedback")
+                .id("browser-diagnostics-drawer")
                 .test_support()
                 .flex_none()
                 .w_full()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .border_b_1()
+                .h(px(160.))
+                .border_t_1()
                 .border_color(border)
                 .child(
                     h_flex()
+                        .flex_none()
                         .w_full()
                         .items_center()
+                        .justify_between()
                         .gap_1()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(border)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(26.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .bg(cx.theme().muted)
-                                .flex()
+                            h_flex()
                                 .items_center()
+                                .gap_1()
+                                .child(filter_btn(
+                                    "browser-diag-filter-all",
+                                    L10nKey::BrowserDiagnosticsAll,
+                                    DiagnosticFilter::All,
+                                ))
+                                .child(filter_btn(
+                                    "browser-diag-filter-console",
+                                    L10nKey::BrowserDiagnosticsConsole,
+                                    DiagnosticFilter::Console,
+                                ))
+                                .child(filter_btn(
+                                    "browser-diag-filter-network",
+                                    L10nKey::BrowserDiagnosticsNetwork,
+                                    DiagnosticFilter::Network,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
                                 .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&feedback_input)
-                                            .appearance(false)
-                                            .xsmall()
-                                            .cleanable(false),
-                                    ),
+                                    Button::new("browser-diag-clear")
+                                        .label(t(L10nKey::BrowserDiagnosticsClear))
+                                        .xsmall()
+                                        .disabled(diag_total_count == 0)
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.browser_clear_diagnostics(&clear_tab, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("browser-diag-copy")
+                                        .label(t(L10nKey::BrowserDiagnosticsCopy))
+                                        .xsmall()
+                                        .disabled(diag_total_count == 0)
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.browser_copy_diagnostics(&copy_tab, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("browser-diag-close")
+                                        .icon(Icon::new(IconName::Close))
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(cx.theme().transparent)
+                                                .foreground(muted)
+                                                .hover(cx.theme().foreground.opacity(0.06)),
+                                        )
+                                        .with_size(px(
+                                            12. / crate::ui::window_chrome::BUTTON_ICON_SCALE
+                                        ))
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.browser_toggle_diagnostics_drawer(&close_tab, cx);
+                                        })),
                                 ),
-                        )
-                        .child(
-                            Button::new("browser-preview-send")
-                                .label(send_label)
-                                .small()
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.browser_preview_feedback_send(&tab_id, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("browser-preview-cancel")
-                                .label(t(L10nKey::BrowserPreviewCancel))
-                                .small()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.browser_preview_feedback_cancel(&cancel_id, cx);
-                                })),
                         ),
                 )
-                .when_some(error, |col, error| {
-                    col.child(
-                        div()
-                            .id("browser-preview-feedback-error")
-                            .test_support()
-                            .max_w_full()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(error),
-                    )
-                })
-                .when_some(notice, |col, notice| {
-                    col.child(
-                        div()
-                            .id("browser-preview-feedback-notice")
-                            .test_support()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(notice),
-                    )
-                })
+                .child(list)
         });
 
         let overlay = if covered
@@ -3454,14 +5248,92 @@ impl LyrelApp {
             .min_w_0()
             .min_h_0()
             .child(toolbar)
+            .children(find_row)
+            .children(picker_banner)
             .children(source_row)
             .children(feedback_row)
-            .child(viewport.mr(toast_lane).children(overlay));
+            .child(viewport.mr(toast_lane).children(overlay))
+            .children(diagnostics_drawer);
 
+        let key_tab_id = tab.id.clone();
         let shell = v_flex()
             .id("browser-detail-document")
             .test_support()
             .text_color(cx.theme().foreground)
+            .on_key_down(
+                cx.listener(move |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    let key = event.keystroke.key.as_str();
+                    let primary = mods.secondary(cx) && !mods.alt;
+                    if key == "f12"
+                        || (mods.secondary(cx) && mods.shift && key.eq_ignore_ascii_case("i"))
+                        || (cfg!(target_os = "macos")
+                            && mods.platform
+                            && mods.alt
+                            && key.eq_ignore_ascii_case("i"))
+                    {
+                        this.browser_open_devtools(&key_tab_id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !mods.shift && key.eq_ignore_ascii_case("l") {
+                        this.focus_browser_address(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !mods.shift && key.eq_ignore_ascii_case("f") {
+                        this.browser_find_open(&key_tab_id, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && mods.shift && key.eq_ignore_ascii_case("c") {
+                        this.browser_toggle_element_picker(&key_tab_id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !mods.shift && matches!(key, "=" | "+") {
+                        this.browser_zoom_in(&key_tab_id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !mods.shift && key == "-" {
+                        this.browser_zoom_out(&key_tab_id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !mods.shift && key == "0" {
+                        this.browser_zoom_reset(&key_tab_id, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key == "escape" {
+                        let picker = this
+                            .right_panel
+                            .web_pages
+                            .get(&key_tab_id)
+                            .is_some_and(|page| page.picker_active);
+                        let address_focused = this.browser_chrome.as_ref().is_some_and(|chrome| {
+                            chrome.input.read(cx).focus_handle(cx).is_focused(window)
+                        });
+                        let find_open = this
+                            .right_panel
+                            .web_pages
+                            .get(&key_tab_id)
+                            .and_then(|page| page.find.as_ref())
+                            .is_some_and(|find| find.open);
+                        if picker {
+                            this.browser_cancel_element_picker(&key_tab_id, cx);
+                            cx.stop_propagation();
+                        } else if address_focused {
+                            this.browser_address_cancel(window, cx);
+                            cx.stop_propagation();
+                        } else if find_open {
+                            this.browser_find_close(&key_tab_id, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                }),
+            )
             .child(header)
             .child(body);
         // The fill chrome covers the workspace, so it stops window
@@ -3484,6 +5356,90 @@ impl LyrelApp {
         };
         Some(shell.into_any_element())
     }
+}
+
+fn picked_element_chip_label(element: &surface::PickedElement) -> String {
+    match element.rect {
+        Some(rect) => format!(
+            "{} · {}×{}",
+            element.selector,
+            rect.width.round() as i64,
+            rect.height.round() as i64
+        ),
+        None => element.selector.clone(),
+    }
+}
+
+fn format_picked_element_markdown(element: &surface::PickedElement) -> String {
+    let mut out = format!("Selected element: `{}`", element.selector);
+    if let Some(rect) = element.rect {
+        out.push_str(&format!(
+            " ({}×{} at {},{})",
+            rect.width.round() as i64,
+            rect.height.round() as i64,
+            rect.x.round() as i64,
+            rect.y.round() as i64
+        ));
+    }
+    if !element.text_preview.is_empty() {
+        out.push_str(&format!("\nText: \"{}\"", element.text_preview));
+    }
+    if !element.styles.is_empty() {
+        let styles: Vec<String> = element
+            .styles
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        out.push_str(&format!("\nStyles: {}", styles.join("; ")));
+    }
+    if !element.outer_html.is_empty() {
+        out.push_str(&format!("\nHTML: `{}`", element.outer_html));
+    }
+    out
+}
+
+fn format_diagnostics_markdown(entries: &[&surface::PageDiagnosticEvent]) -> String {
+    let mut out = String::from("Page diagnostics:");
+    for entry in entries.iter().take(12) {
+        let tag = match entry.kind {
+            surface::DiagnosticKind::ConsoleError => "console.error",
+            surface::DiagnosticKind::ConsoleWarn => "console.warn",
+            surface::DiagnosticKind::Exception => "exception",
+            surface::DiagnosticKind::NetworkError => "network",
+        };
+        out.push_str(&format!("\n- [{tag}] {}", entry.message));
+        if let Some(source) = entry.source.as_deref() {
+            out.push_str(&format!(" ({source})"));
+        }
+    }
+    out
+}
+
+fn format_picked_elements_markdown(elements: &[&surface::PickedElement]) -> String {
+    elements
+        .iter()
+        .map(|element| format_picked_element_markdown(element))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn compose_preview_feedback_text(
+    notes: &str,
+    elements: &[&surface::PickedElement],
+    diagnostics: &[&surface::PageDiagnosticEvent],
+) -> String {
+    let mut sections = Vec::new();
+    let trimmed = notes.trim();
+    if !trimmed.is_empty() {
+        sections.push(trimmed.to_string());
+    }
+    if !elements.is_empty() {
+        sections.push(format_picked_elements_markdown(elements));
+    }
+    if !diagnostics.is_empty() {
+        sections.push(format_diagnostics_markdown(diagnostics));
+    }
+    sections.join("\n\n")
 }
 
 /// The loading or failure state shown over the page area.
