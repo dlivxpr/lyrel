@@ -242,6 +242,7 @@ fn mix_preset(from: &presets::Theme, to: &presets::Theme, t: f32) -> presets::Th
         blur: to.blur,
         image: to.image.clone(),
         ansi16,
+        syntax: to.syntax.clone(),
         path: to.path.clone(),
     }
 }
@@ -257,6 +258,7 @@ fn same_mix_inputs(a: &presets::Theme, b: &presets::Theme) -> bool {
         && a.caret == b.caret
         && a.selection == b.selection
         && a.ansi16 == b.ansi16
+        && a.syntax == b.syntax
         && a.dark == b.dark
 }
 

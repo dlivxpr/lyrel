@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::daemon::control::{
     ControlClient, ControlEvent, ControlHello, ControlHelloOk, ControlRequest, EventSink,
     GIT_STREAM_IDLE_TIMEOUT, KEEPALIVE_DEAD_AFTER, KEEPALIVE_IDLE_BEFORE_PING,
-    KEEPALIVE_PING_INTERVAL, LinkShutdown, ReplyOk,
+    KEEPALIVE_PING_INTERVAL, LinkShutdown, ReplyOk, STDIO_WINDOW_REFILL_THRESHOLD,
 };
 use crate::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, Meta, Output,
-    SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
+    SearchHit, SharedHost, ShellInventory, StdioProcessControl, StdioProcessEvent,
+    StdioProcessHandle, StdioProcessSpec, StdioStream, WatchHandle, WatchSub, guard_off_ui,
 };
 
 pub struct RemoteHost {
@@ -21,7 +22,9 @@ pub struct RemoteHost {
     separator: char,
     watches: Arc<WatchRegistry>,
     streams: Arc<GitStreamRegistry>,
+    stdio_processes: Arc<StdioProcessRegistry>,
     next_stream: AtomicU64,
+    next_stdio: AtomicU64,
 }
 
 impl RemoteHost {
@@ -74,6 +77,8 @@ impl RemoteHost {
         let sink_watches = Arc::clone(&watches);
         let streams: Arc<GitStreamRegistry> = Arc::new(GitStreamRegistry::default());
         let sink_streams = Arc::clone(&streams);
+        let stdio_processes: Arc<StdioProcessRegistry> = Arc::new(StdioProcessRegistry::default());
+        let sink_stdio = Arc::clone(&stdio_processes);
         let id = HostId::from_connection_key(connection_key);
         let sink: EventSink = Box::new(move |event| match event {
             ControlEvent::Watch { .. } | ControlEvent::WatchOverflow { .. } => {
@@ -82,18 +87,27 @@ impl RemoteHost {
             ControlEvent::GitChunk { .. } | ControlEvent::GitEnd { .. } => {
                 sink_streams.dispatch(event);
             }
+            ControlEvent::StdioOutput { .. } | ControlEvent::StdioExited { .. } => {
+                sink_stdio.dispatch(event);
+            }
             other => crate::daemon::control::observe_event(id, other),
         });
 
         let client = Arc::new(ControlClient::connect_with(r, w, shutdown, hello, sink)?);
         let separator = client.hello().separator;
         let down_streams = Arc::clone(&streams);
-        client.on_link_down(move || down_streams.close_all());
+        let down_stdio = Arc::clone(&stdio_processes);
+        client.on_link_down(move || {
+            down_streams.close_all();
+            down_stdio.close_all();
+        });
 
         let host = Arc::new(RemoteHost {
             id,
             streams,
+            stdio_processes,
             next_stream: AtomicU64::new(1),
+            next_stdio: AtomicU64::new(1),
             client: Arc::clone(&client),
             separator,
             watches,
@@ -1167,6 +1181,91 @@ impl Host for RemoteHost {
     fn is_connected(&self) -> bool {
         self.client.is_connected()
     }
+
+    fn supports_lsp_process(&self) -> bool {
+        self.peer()
+            .has_feature(crate::daemon::control::feature::LSP_PROCESS_V1)
+    }
+
+    fn resolve_executable(&self, program: &str) -> io::Result<Option<PathBuf>> {
+        guard_off_ui();
+        if !self.supports_lsp_process() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the lyrel-server on this host (build {}) does not support lsp-process-v1; update lyrel-server",
+                    self.peer().build
+                ),
+            ));
+        }
+        match self.call(ControlRequest::ResolveExecutable {
+            program: program.to_string(),
+        })? {
+            ReplyOk::OptPath(found) => Ok(found.map(PathBuf::from)),
+            other => Err(wrong_shape("an optional executable path", &other)),
+        }
+    }
+
+    fn spawn_stdio(&self, spec: StdioProcessSpec) -> io::Result<StdioProcessHandle> {
+        guard_off_ui();
+        if !self.supports_lsp_process() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the lyrel-server on this host (build {}) does not support lsp-process-v1; update lyrel-server",
+                    self.peer().build
+                ),
+            ));
+        }
+
+        let id = self.next_stdio.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = smol::channel::unbounded();
+        if !self.stdio_processes.insert(id, tx) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "control connection is down",
+            ));
+        }
+
+        let req = ControlRequest::StdioSpawn {
+            id,
+            program: spec.program,
+            args: spec.args,
+            cwd: spec.cwd.as_deref().map(wire_path),
+            env: spec.env,
+        };
+        let reply = match self.call(req) {
+            Ok(reply) => reply,
+            Err(err) => {
+                self.stdio_processes.remove(id);
+                return Err(err);
+            }
+        };
+        let (reply_id, pid) = match reply {
+            ReplyOk::StdioSpawned { id: reply_id, pid } => (reply_id, pid),
+            other => {
+                self.stdio_processes.remove(id);
+                return Err(wrong_shape("a spawned stdio process", &other));
+            }
+        };
+        if reply_id != id {
+            self.stdio_processes.remove(id);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("control peer answered StdioSpawn with id {reply_id} instead of {id}"),
+            ));
+        }
+
+        let control = Arc::new(RemoteStdioControl {
+            id,
+            pid,
+            client: Arc::clone(&self.client),
+            registry: Arc::clone(&self.stdio_processes),
+            closed: AtomicBool::new(false),
+            consumed: AtomicUsize::new(0),
+        });
+        Ok(StdioProcessHandle::new(rx, control))
+    }
 }
 
 impl RemoteHost {
@@ -1497,6 +1596,173 @@ impl Drop for RemoteWatch {
         if self.client.is_connected() {
             let _ = self.client.post(ControlRequest::WatchClose { id: self.id });
         }
+    }
+}
+
+#[derive(Default)]
+struct StdioProcessRegistry {
+    inner: Mutex<StdioProcessTable>,
+}
+
+#[derive(Default)]
+struct StdioProcessTable {
+    senders: HashMap<u64, smol::channel::Sender<StdioProcessEvent>>,
+    closed: bool,
+}
+
+impl StdioProcessRegistry {
+    fn insert(&self, id: u64, tx: smol::channel::Sender<StdioProcessEvent>) -> bool {
+        let Ok(mut table) = self.inner.lock() else {
+            return false;
+        };
+        if table.closed {
+            return false;
+        }
+        table.senders.insert(id, tx);
+        true
+    }
+
+    fn remove(&self, id: u64) {
+        if let Ok(mut table) = self.inner.lock() {
+            table.senders.remove(&id);
+        }
+    }
+
+    fn close_all(&self) {
+        let Ok(mut table) = self.inner.lock() else {
+            return;
+        };
+        table.closed = true;
+        for (_, tx) in table.senders.drain() {
+            let _ = tx.try_send(StdioProcessEvent::Exited { code: None });
+            tx.close();
+        }
+    }
+
+    /// Never blocks the `ControlClient` reader thread: outbound volume per
+    /// process is bounded on the server by `STDIO_INITIAL_WINDOW_BYTES`.
+    fn dispatch(&self, event: ControlEvent) {
+        let (id, msg, finished) = match event {
+            ControlEvent::StdioOutput { id, stream, bytes } => {
+                let ev = match stream {
+                    StdioStream::Stdout => StdioProcessEvent::Stdout(bytes),
+                    StdioStream::Stderr => StdioProcessEvent::Stderr(bytes),
+                };
+                (id, ev, false)
+            }
+            ControlEvent::StdioExited { id, code } => {
+                (id, StdioProcessEvent::Exited { code }, true)
+            }
+            _ => return,
+        };
+        let Ok(mut table) = self.inner.lock() else {
+            return;
+        };
+        if finished {
+            if let Some(tx) = table.senders.remove(&id) {
+                let _ = tx.try_send(msg);
+                tx.close();
+            }
+        } else if let Some(tx) = table.senders.get(&id)
+            && tx.try_send(msg).is_err()
+        {
+            table.senders.remove(&id);
+        }
+    }
+}
+
+struct RemoteStdioControl {
+    id: u64,
+    pid: Option<u32>,
+    client: Arc<ControlClient>,
+    registry: Arc<StdioProcessRegistry>,
+    closed: AtomicBool,
+    consumed: AtomicUsize,
+}
+
+impl StdioProcessControl for RemoteStdioControl {
+    fn write_stdin(&self, bytes: &[u8]) -> io::Result<()> {
+        guard_off_ui();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stdio process is closed",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let max_chunk = (crate::daemon::protocol::MAX_FRAME / 2).max(1);
+        for chunk in bytes.chunks(max_chunk) {
+            match self
+                .client
+                .call_with_blob(ControlRequest::StdioWrite { id: self.id }, chunk)?
+            {
+                ReplyOk::Unit => {}
+                other => return Err(wrong_shape("an acknowledgement", &other)),
+            }
+        }
+        Ok(())
+    }
+
+    fn close_stdin(&self) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) || !self.client.is_connected() {
+            return Ok(());
+        }
+        match self
+            .client
+            .call(ControlRequest::StdioCloseStdin { id: self.id })?
+        {
+            ReplyOk::Unit => Ok(()),
+            other => Err(wrong_shape("an acknowledgement", &other)),
+        }
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.registry.remove(self.id);
+        if self.client.is_connected() {
+            match self
+                .client
+                .call(ControlRequest::StdioClose { id: self.id })?
+            {
+                ReplyOk::Unit => {}
+                other => return Err(wrong_shape("an acknowledgement", &other)),
+            }
+        }
+        Ok(())
+    }
+
+    fn kill_async(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.registry.remove(self.id);
+        if self.client.is_connected() {
+            let _ = self.client.post(ControlRequest::StdioClose { id: self.id });
+        }
+    }
+
+    fn on_consumed(&self, bytes: usize) {
+        if bytes == 0 || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let prev = self.consumed.fetch_add(bytes, Ordering::AcqRel);
+        if prev.saturating_add(bytes) >= STDIO_WINDOW_REFILL_THRESHOLD as usize {
+            let grant = self.consumed.swap(0, Ordering::AcqRel);
+            if grant > 0 && !self.closed.load(Ordering::Acquire) && self.client.is_connected() {
+                let _ = self.client.post(ControlRequest::StdioCredit {
+                    id: self.id,
+                    bytes: grant.min(u32::MAX as usize) as u32,
+                });
+            }
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
 }
 
@@ -3542,5 +3808,124 @@ mod tests {
             crate::host::session_operations::SessionErrorKind::Unsupported
         );
         assert!(host.is_connected());
+    }
+
+    #[test]
+    fn lsp_process_v1_is_refused_before_send_when_the_peer_lacks_the_feature() {
+        let (host, seen) = host_with_peer_announcing('/', &[], |_| None);
+        assert!(!host.supports_lsp_process());
+
+        let resolve_err = host.resolve_executable("sh").unwrap_err();
+        assert_eq!(resolve_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            resolve_err.to_string().contains("update lyrel-server"),
+            "{resolve_err}"
+        );
+
+        let spawn_err = host
+            .spawn_stdio(StdioProcessSpec::new("sh"))
+            .err()
+            .expect("spawn_stdio must fail with Unsupported");
+        assert_eq!(spawn_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            spawn_err.to_string().contains("update lyrel-server"),
+            "{spawn_err}"
+        );
+
+        assert!(
+            seen.try_recv().is_err(),
+            "a peer without lsp-process-v1 must never receive stdio process wire requests"
+        );
+    }
+
+    fn loopback_server_host() -> (Arc<RemoteHost>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_host = crate::host::local::new();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = crate::host::server::serve(sock, server_host);
+        });
+        let client_sock = TcpStream::connect(addr).unwrap();
+        let hello = ControlHello::host_rpc("loopback-stdio-test", "localhost");
+        let host = RemoteHost::over_tcp(client_sock, "tcp:loopback-stdio", &hello).unwrap();
+        (host, server)
+    }
+
+    struct TempSandbox(tempfile::TempDir);
+
+    impl crate::host::conformance::Sandbox for TempSandbox {
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    #[test]
+    fn loopback_server_negotiates_v25_and_passes_stdio_conformance() {
+        let (host, server) = loopback_server_host();
+        assert_eq!(
+            host.peer().control_version,
+            crate::daemon::control::CONTROL_VERSION
+        );
+        assert_eq!(host.peer().control_version, 25);
+        assert!(
+            host.peer()
+                .has_feature(crate::daemon::control::feature::LSP_PROCESS_V1)
+        );
+        assert!(host.supports_lsp_process());
+
+        let sandbox = TempSandbox(tempfile::TempDir::new().unwrap());
+        crate::host::conformance::resolve_executable_finds_present_and_missing(&*host, &sandbox);
+        crate::host::conformance::stdio_roundtrips_stdin_stdout_stderr_and_exit(&*host, &sandbox);
+        crate::host::conformance::stdio_into_streams_bridges_io_and_stderr(&*host, &sandbox);
+        crate::host::conformance::stdio_backpressure_does_not_starve_rpc(&*host, &sandbox);
+        crate::host::conformance::stdio_close_terminates_and_reaps_child(&*host, &sandbox);
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_server_terminates_and_reaps_children_on_disconnect() {
+        let (host, server) = loopback_server_host();
+        let spec = if cfg!(windows) {
+            StdioProcessSpec::new("powershell.exe").args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+        } else {
+            StdioProcessSpec::new("sh").args(["-c", "sleep 30"])
+        };
+
+        let handle = host.spawn_stdio(spec).expect("spawn remote sleeper");
+        let pid = handle.pid().expect("remote sleeper pid");
+        assert!(
+            crate::host::conformance::process_is_alive_for_test(pid),
+            "remote sleeper {pid} should be running before disconnect"
+        );
+
+        // Drop the control link WITHOUT calling handle.close(): lyrel-server
+        // must terminate and reap the child when the connection ends.
+        host.client().close();
+        server.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::host::conformance::process_is_alive_for_test(pid) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !crate::host::conformance::process_is_alive_for_test(pid),
+            "remote child process {pid} leaked after control link disconnect"
+        );
+
+        // The client-side handle must also observe closure instead of hanging.
+        let event = handle.recv();
+        assert!(
+            matches!(event, None | Some(StdioProcessEvent::Exited { code: None })),
+            "expected EOF or Exited(None) after disconnect, got {event:?}"
+        );
     }
 }

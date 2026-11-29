@@ -1187,6 +1187,7 @@ mod tests {
             blur: false,
             image: None,
             ansi16: presets::builtins().remove(0).ansi16,
+            syntax: None,
             path: None,
         };
         vcx.update(|_, cx| {

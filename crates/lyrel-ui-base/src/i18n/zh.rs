@@ -628,6 +628,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::ToolbarOpen => "打开工具栏设置",
         L10nKey::SettingsNavTerminal => "终端",
+        L10nKey::SettingsNavEditor => "编辑器",
         L10nKey::SettingsNavInput => "键盘与鼠标",
         L10nKey::SettingsNavSsh => "SSH",
         L10nKey::SettingsNavAgents => "集成",
@@ -2387,6 +2388,109 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 语言服务器 诊断 错误 警告 补全 定义",
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "换行 自动换行 长行 wrap",
+        L10nKey::SettingsEditorGroupDisplay => "编辑与显示",
+        L10nKey::SettingsEditorGroupSaving => "保存",
+        L10nKey::SettingsEditorGroupSyntax => "语法高亮",
+        L10nKey::SettingsEditorGroupLsp => "语言服务器（LSP）",
+        L10nKey::SettingsEditorGroupServers => "服务器管理",
+        L10nKey::SettingsEditorAutoSave => "自动保存",
+        L10nKey::SettingsEditorAutoSaveDesc => {
+            "在短暂停顿后自动保存已修改的文件。跳过未命名缓冲区与磁盘冲突，且不触发保存时格式化。"
+        }
+        L10nKey::SettingsSearchEditorAutoSaveKeywords => "自动保存 保存 auto save editor_auto_save",
+        L10nKey::SettingsEditorFormatOnSave => "保存时格式化",
+        L10nKey::SettingsEditorFormatOnSaveDesc => {
+            "仅在手动保存时运行当前语言的格式化器（不会在自动保存时触发）。"
+        }
+        L10nKey::SettingsSearchEditorFormatOnSaveKeywords => {
+            "保存时格式化 格式化 format on save formatter editor_format_on_save"
+        }
+        L10nKey::SettingsEditorSemanticTokens => "语义高亮",
+        L10nKey::SettingsEditorSemanticTokensDesc => {
+            "在语言服务器运行时，将 LSP 语义标记叠加到语法高亮之上。"
+        }
+        L10nKey::SettingsEditorSemanticTokensCombined => "组合",
+        L10nKey::SettingsEditorSemanticTokensOff => "关闭",
+        L10nKey::SettingsSearchEditorSemanticTokensKeywords => {
+            "语义高亮 语义标记 语法高亮 semantic highlighting tokens lsp editor_semantic_tokens"
+        }
+        L10nKey::SettingsEditorDiffSyntaxHighlight => "Diff 语法高亮",
+        L10nKey::SettingsEditorDiffSyntaxHighlightDesc => {
+            "在 Git Diff 和内容感知 Diff 视图的代码行中应用语法高亮。"
+        }
+        L10nKey::SettingsSearchEditorDiffSyntaxHighlightKeywords => {
+            "diff 差异 语法高亮 代码着色 editor_diff_syntax_highlight"
+        }
+        L10nKey::SettingsEditorLspLocalMode => "本地语言服务器激活模式",
+        L10nKey::SettingsEditorLspLocalModeDesc => "本地工作区中语言服务器的默认激活策略。",
+        L10nKey::SettingsSearchEditorLspLocalModeKeywords => {
+            "本地 语言服务器激活模式 按需 自动 关闭 lsp local mode lsp_local_mode"
+        }
+        L10nKey::SettingsEditorLspRemoteMode => "远端语言服务器激活模式",
+        L10nKey::SettingsEditorLspRemoteModeDesc => {
+            "通过 SSH、WSL 或 stdio 连接远端工作区时语言服务器的默认激活策略。"
+        }
+        L10nKey::SettingsSearchEditorLspRemoteModeKeywords => {
+            "远端 ssh wsl 语言服务器激活模式 按需 自动 关闭 lsp remote mode lsp_remote_mode"
+        }
+        L10nKey::SettingsEditorLspModeOnDemand => "按需",
+        L10nKey::SettingsEditorLspModeAuto => "自动",
+        L10nKey::SettingsEditorLspModeOff => "关闭",
+        L10nKey::SettingsEditorLspIdleShutdown => "空闲关闭",
+        L10nKey::SettingsEditorLspIdleShutdownDesc => {
+            "最后一个打开的文件关闭后，语言服务器在空闲该时长后自动停止。"
+        }
+        L10nKey::SettingsEditorLspIdleNever => "从不",
+        L10nKey::SettingsEditorLspIdleSeconds => "{secs} 秒",
+        L10nKey::SettingsSearchEditorLspIdleShutdownKeywords => {
+            "空闲关闭 超时 内存 停止 lsp idle shutdown lsp_idle_shutdown_secs"
+        }
+        L10nKey::SettingsEditorLspLanguageServers => "按语言选择服务器",
+        L10nKey::SettingsEditorLspLanguageServersDesc => {
+            "为常见语言选择主语言服务器、可选附加服务器和首选格式化器。"
+        }
+        L10nKey::SettingsSearchEditorLspLanguageServersKeywords => {
+            "按语言 语言服务器 主服务器 附加 格式化器 rust python typescript pyright ruff vtsls eslint biome gopls clangd lsp_languages"
+        }
+        L10nKey::SettingsEditorLspPrimary => "主服务器",
+        L10nKey::SettingsEditorLspAdditional => "附加",
+        L10nKey::SettingsEditorLspFormatter => "格式化器",
+        L10nKey::SettingsEditorLspFormatterAuto => "自动（首个支持项）",
+        L10nKey::SettingsEditorLspNone => "无",
+        L10nKey::SettingsEditorServersDesc => {
+            "内置与自定义 stdio 语言服务器。可执行命令仅从全局 config.json 读取，绝不从代码仓库读取。"
+        }
+        L10nKey::SettingsSearchEditorServersKeywords => {
+            "服务器管理 自定义 内置 预设 命令 参数 环境变量 lsp_servers config.json"
+        }
+        L10nKey::SettingsEditorServerAdd => "添加服务器",
+        L10nKey::SettingsEditorServerEdit => "编辑",
+        L10nKey::SettingsEditorServerDelete => "删除",
+        L10nKey::SettingsEditorServerInstalled => "已安装",
+        L10nKey::SettingsEditorServerNotFound => "PATH 中未找到",
+        L10nKey::SettingsEditorServerBuiltin => "内置",
+        L10nKey::SettingsEditorServerCustom => "自定义",
+        L10nKey::SettingsEditorOpenConfigJson => "打开 config.json",
+        L10nKey::SettingsEditorOpenConfigJsonDesc => {
+            "在 Lyrel 编辑器中直接编辑高级编辑器与 LSP 配置。"
+        }
+        L10nKey::SettingsEditorServerDialogAddTitle => "添加语言服务器",
+        L10nKey::SettingsEditorServerDialogEditTitle => "编辑语言服务器",
+        L10nKey::SettingsEditorServerFieldId => "服务器 ID",
+        L10nKey::SettingsEditorServerFieldIdPlaceholder => "例如 my-lsp",
+        L10nKey::SettingsEditorServerFieldLanguages => "语言（逗号分隔）",
+        L10nKey::SettingsEditorServerFieldLanguagesPlaceholder => "例如 rust, toml",
+        L10nKey::SettingsEditorServerFieldCommand => "命令",
+        L10nKey::SettingsEditorServerFieldCommandPlaceholder => "例如 rust-analyzer",
+        L10nKey::SettingsEditorServerFieldArgs => "参数",
+        L10nKey::SettingsEditorServerFieldArgsPlaceholder => "例如 --stdio",
+        L10nKey::SettingsEditorServerFieldEnv => "环境变量（每行 KEY=VALUE）",
+        L10nKey::SettingsEditorServerFieldSettings => "设置 JSON（可选）",
+        L10nKey::SettingsEditorServerErrorIdRequired => "请填写服务器 ID。",
+        L10nKey::SettingsEditorServerErrorCommandRequired => "自定义服务器必须填写命令。",
+        L10nKey::SettingsEditorServerErrorInvalidArgs => "参数存在未闭合的引号。",
+        L10nKey::SettingsEditorServerErrorInvalidEnv => "环境变量每行需使用 KEY=VALUE 格式。",
+        L10nKey::SettingsEditorServerErrorInvalidJson => "设置必须是有效的 JSON。",
         L10nKey::EditorGoToLinePlaceholder => "行号，或 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "跳转到编辑器中的符号",
         L10nKey::EditorNavigateBack => "后退",
@@ -2416,16 +2520,46 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorIndentSpaces => "空格：{n}",
         L10nKey::EditorIndentTabs => "Tab 宽度：{n}",
         L10nKey::LspGoToDefinition => "转到定义",
+        L10nKey::LspGoToTypeDefinition => "转到类型定义",
+        L10nKey::LspGoToImplementation => "转到实现",
         L10nKey::LspQuickFix => "快速修复",
         L10nKey::LspFormatDocument => "格式化文档",
+        L10nKey::LspSignatureHelp => "触发参数提示",
+        L10nKey::LspToggleWorkspace => "切换工作区语言服务器",
+        L10nKey::EditorLanguageAutoDetect => "自动检测",
+        L10nKey::SettingsEditorServerDefault => "{name}（默认）",
         L10nKey::LspRenameSymbol => "重命名符号",
         L10nKey::LspRenameSymbolAction => "重命名符号",
         L10nKey::LspRenamePlaceholder => "{name} 的新名称",
         L10nKey::LspRenameFailed => "无法重命名 {name}",
+        L10nKey::LspRenameNotAllowed => "无法重命名光标处的符号",
+        L10nKey::SearchHeadingTypeDefinitions => "类型定义",
+        L10nKey::SearchHeadingImplementations => "实现",
         L10nKey::LspServerMissing => "未安装 {name}",
         L10nKey::LspServerStarting => "{name} 启动中…",
         L10nKey::LspServerDown => "{name} 已停止",
         L10nKey::LspProblemsTooltip => "{errors} 个错误，{warnings} 个警告",
+        L10nKey::LspCapsuleOff => "LSP: 已关闭",
+        L10nKey::LspCapsuleOffClickToStart => "LSP: 已关闭（点击启动）",
+        L10nKey::LspCapsuleUnsupported => "LSP: 不支持",
+        L10nKey::LspCapsuleUnsupportedHint => {
+            "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
+        }
+        L10nKey::LspCapsuleUpdateRemoteServer => "更新远端服务",
+        L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
+        L10nKey::LspCapsuleDisableWorkspace => "为此工作区停用 LSP",
+        L10nKey::LspCapsuleRestartServer => "重启 {name}",
+        L10nKey::LspCapsuleOpenSettings => "编辑器设置",
+        L10nKey::LspCapsuleStateRunning => "运行中",
+        L10nKey::LspCapsuleStateStarting => "启动中…",
+        L10nKey::LspCapsuleStateMissing => "未安装",
+        L10nKey::LspCapsuleStateDown => "已停止",
+        L10nKey::LspCapsuleStateOff => "已关闭",
+        L10nKey::LspCapsuleGlobalOff => "LSP 已在编辑器设置中禁用",
+        L10nKey::LspCapsuleMultiWindowConflict => "多窗口冲突",
+        L10nKey::LspCapsuleMultiWindowConflictHint => {
+            "多个窗口中存在不同的未保存修改；仅最近编辑的窗口会与 LSP 同步。"
+        }
         L10nKey::SearchTabLocations => "位置",
         L10nKey::SearchPlaceholderLocations => "筛选找到的位置…",
         L10nKey::SearchLocationsNone => "未找到任何位置",

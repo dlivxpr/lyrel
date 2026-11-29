@@ -1,38 +1,43 @@
-//! Where the code editor meets the language servers: the few calls
-//! `code_editor.rs` makes when its buffers change, the commands (go to
-//! definition, format, rename), and the status bar's word on the server.
+//! Where the code editor meets the language servers: buffer synchronization,
+//! LSP commands (go to definition, format, rename), and the clickable
+//! status-bar LSP capsule with its server/workspace popover menu.
 
-use lyrel_ui_base::notification_history::NotificationWindowExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::EditorState;
-use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, RopeExt as _, Sizable as _, h_flex};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, RopeExt as _, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, WeakEntity, Window, div, px};
+use gpui_kit::{Anchor, AnyElement, Context, Entity, WeakEntity, Window, div, px};
 use lsp_types::Position;
+use lyrel_core::core::lsp::LspActivationMode;
+use lyrel_core::host::SharedHost;
+use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
+use lyrel_ui_base::notification_history::NotificationWindowExt as _;
 
 use super::convert::{self, Encoding};
-use super::{Freshen, LspStatus, LspStore};
-use crate::code_editor::{
-    BarKind, BufferId, EditorPanelEvent, EditorPanelState, LocalFile, TabCode,
-};
-use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
+use super::{Freshen, LspCapability, LspStatus, LspStore, ServerEntryState};
+use crate::code_editor::{BarKind, BufferId, EditorPanelEvent, EditorPanelState, LspFile, TabCode};
 
-/// One buffer offered to the language servers.
+const OPEN_LOCATION_READ_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// One buffer offered to the language servers (local or remote).
 pub struct LspBuffer {
     pub id: BufferId,
+    pub host: SharedHost,
     pub input: Entity<EditorState>,
     pub popups: Entity<super::popups::EditorPopups>,
     pub path: PathBuf,
-    pub language: &'static str,
+    pub language: gpui_kit::SharedString,
     pub app: WeakEntity<EditorPanelState>,
 }
 
 impl EditorPanelState {
     fn lsp_enabled(cx: &gpui_kit::App) -> bool {
-        cx.global::<lyrel_ui_base::config::Config>().editor_lsp
+        cx.global::<lyrel_ui_base::config::Config>()
+            .editor_lsp_enabled()
     }
 
     /// The set of open buffers changed — one opened, closed, or was saved
@@ -40,10 +45,11 @@ impl EditorPanelState {
     pub fn lsp_sync_buffers(&self, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
         let buffers = if Self::lsp_enabled(cx) {
-            self.local_files()
+            self.lsp_files()
                 .into_iter()
                 .map(|f| LspBuffer {
                     id: f.id,
+                    host: f.host,
                     input: f.input,
                     popups: f.popups,
                     path: f.path,
@@ -73,32 +79,83 @@ impl EditorPanelState {
     }
 
     /// A buffer's text changed.
-    pub fn lsp_buffer_edited(&self, id: BufferId, cx: &mut Context<Self>) {
-        if let Some(f) = self.local_file(id) {
-            LspStore::edited(f.id, &f.path, cx);
+    pub fn lsp_buffer_edited(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        let edits = self.buffers.take_pending_lsp_edits(id);
+        if let Some(f) = self.lsp_file(id) {
+            LspStore::edited_with_edits(f.id, f.host.id(), &f.path, edits, cx);
             self.lsp_signature_help_after_edit(&f, cx);
         }
     }
 
     /// A buffer was written to disk.
     pub fn lsp_buffer_saved(&self, id: BufferId, cx: &mut Context<Self>) {
-        if let Some(f) = self.local_file(id) {
-            LspStore::saved(f.id, &f.path, cx);
+        if let Some(f) = self.lsp_file(id) {
+            LspStore::saved(f.id, f.host.id(), &f.path, cx);
         }
     }
 
-    /// The front file, if a server has it and the editor has the focus.
-    fn lsp_active(
+    /// Toggles workspace-level LSP opt-in for the active code buffer's
+    /// workspace (command palette / action equivalent of the status-bar
+    /// capsule's Enable/Disable item).
+    pub fn lsp_toggle_workspace(&mut self, code: &TabCode, cx: &mut Context<Self>) {
+        let Some(f) = self.active_lsp_file(code) else {
+            return;
+        };
+        let Some(snapshot) =
+            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)
+        else {
+            return;
+        };
+        if !snapshot.host_supported || snapshot.mode == LspActivationMode::Off {
+            return;
+        }
+        LspStore::set_workspace_enabled(
+            snapshot.host_id,
+            &snapshot.host_key,
+            &snapshot.workspace_root,
+            !snapshot.active,
+            cx,
+        );
+    }
+
+    /// When a buffer's workspace is in `on_demand` mode and not yet active,
+    /// opts the workspace in so explicit user LSP triggers (go to definition,
+    /// format document, signature help) start the language server.
+    pub(crate) fn lsp_opt_in_if_on_demand(&self, f: &LspFile, cx: &mut gpui_kit::App) {
+        let Some(snapshot) =
+            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)
+        else {
+            return;
+        };
+        if snapshot.host_supported
+            && snapshot.mode == LspActivationMode::OnDemand
+            && !snapshot.active
+        {
+            LspStore::set_workspace_enabled(
+                snapshot.host_id,
+                &snapshot.host_key,
+                &snapshot.workspace_root,
+                true,
+                cx,
+            );
+        }
+    }
+
+    /// The front file and its capable server context for `cap`.
+    fn lsp_active_for(
         &self,
         code: &TabCode,
+        cap: LspCapability,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(LocalFile, super::DocContext)> {
-        let f = self.active_local_file(code)?;
+    ) -> Option<(LspFile, super::DocContext)> {
+        let f = self.active_lsp_file(code)?;
         let text = f.input.read(cx).text().clone();
-        let doc = LspStore::context(
+        let doc = LspStore::context_for_capability(
+            f.host.id(),
             &f.path,
             f.id,
+            cap,
             Freshen::Text(&text),
             Some(window.window_handle()),
             cx,
@@ -121,10 +178,11 @@ impl EditorPanelState {
     }
 
     /// Opens `path` with the cursor on a server's `position` — through the
-    /// same open-at-line path a `file.rs:12:5` link takes, so navigation
-    /// history sees a definition jump like any other.
+    /// same open-at-line path a `file.rs:12:5` link takes. Reads unopened
+    /// files strictly via `host.read_file` off the UI thread.
     pub fn lsp_open_location(
         &mut self,
+        host: Option<SharedHost>,
         path: PathBuf,
         position: Position,
         encoding: Encoding,
@@ -132,23 +190,26 @@ impl EditorPanelState {
         cx: &mut Context<Self>,
     ) {
         // The open path counts columns in chars, from one.
-        let open_buffer = self
-            .local_files()
-            .into_iter()
-            .find(|f| f.path == path.as_path());
+        let open_buffer = self.lsp_files().into_iter().find(|f| {
+            f.path == path.as_path() && host.as_ref().is_none_or(|h| f.host.id() == h.id())
+        });
         if let Some(f) = open_buffer {
             let text = f.input.read(cx).text().clone();
             let character = convert::lsp_to_editor(&text, position, encoding).character;
             self.open_location_at(path, position.line + 1, character + 1, cx);
             return;
         }
-        // Not open: the column is converted against the file on disk.
+        // Not open: the column is converted against the file on `host` off the UI thread.
+        let read_host = host.unwrap_or_else(lyrel_core::host::local::new);
         let read_from = path.clone();
         let line = position.line as usize;
         cx.spawn_in(window, async move |editor, cx| {
             let character = cx
                 .background_spawn(async move {
-                    let text = std::fs::read_to_string(&read_from).ok()?;
+                    let bytes = read_host
+                        .read_file(&read_from, OPEN_LOCATION_READ_LIMIT)
+                        .ok()?;
+                    let text = String::from_utf8(bytes).ok()?;
                     let line = text.lines().nth(line)?;
                     let byte = convert::byte_of_column(line, position.character, encoding);
                     Some(line[..byte].chars().count() as u32)
@@ -169,17 +230,83 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((f, doc)) = self.lsp_active(code, window, cx) else {
+        self.lsp_go_to_locations(
+            code,
+            LspCapability::Definition,
+            L10nKey::SearchHeadingDefinitions,
+            "definition",
+            super::providers::definition_request,
+            window,
+            cx,
+        );
+    }
+
+    /// Go to Type Definition (`textDocument/typeDefinition`) of the symbol under the cursor.
+    pub fn lsp_go_to_type_definition(
+        &mut self,
+        code: &TabCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_go_to_locations(
+            code,
+            LspCapability::TypeDefinition,
+            L10nKey::SearchHeadingTypeDefinitions,
+            "typeDefinition",
+            super::providers::type_definition_request,
+            window,
+            cx,
+        );
+    }
+
+    /// Go to Implementation (`textDocument/implementation`) of the symbol under the cursor.
+    pub fn lsp_go_to_implementation(
+        &mut self,
+        code: &TabCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_go_to_locations(
+            code,
+            LspCapability::Implementation,
+            L10nKey::SearchHeadingImplementations,
+            "implementation",
+            super::providers::implementation_request,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lsp_go_to_locations<F, Fut>(
+        &mut self,
+        code: &TabCode,
+        cap: LspCapability,
+        heading: L10nKey,
+        label: &'static str,
+        make_request: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&super::DocContext, &gpui_kit::component::Rope, usize) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Vec<lsp_types::LocationLink>>> + 'static,
+    {
+        if let Some(f) = self.active_lsp_file(code) {
+            self.lsp_opt_in_if_on_demand(&f, cx);
+        }
+        let Some((f, doc)) = self.lsp_active_for(code, cap, window, cx) else {
             return;
         };
+        self.lsp_nav_task = None;
         let state = f.input.read(cx);
-        let request = super::providers::definition_request(&doc, state.text(), state.cursor());
-        let (encoding, root) = (doc.encoding, doc.root.clone());
-        cx.spawn_in(window, async move |editor, cx| {
+        let request = make_request(&doc, state.text(), state.cursor());
+        let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
+        let sep = host.separator();
+        self.lsp_nav_task = Some(cx.spawn_in(window, async move |editor, cx| {
             let links = match request.await {
                 Ok(links) => links,
                 Err(e) => {
-                    log::debug!("lsp: definition: {e:#}");
+                    log::debug!("lsp: {label}: {e:#}");
                     return;
                 }
             };
@@ -187,45 +314,42 @@ impl EditorPanelState {
                 .into_iter()
                 .filter_map(|l| {
                     Some((
-                        super::uri_to_path(&l.target_uri)?,
+                        super::uri_to_path_for_host(&l.target_uri, sep)?,
                         l.target_selection_range.start,
                     ))
                 })
                 .collect();
             let _ = editor.update_in(cx, |editor, window, cx| match places.as_slice() {
                 [] => {}
-                // One answer is followed straight away, through the same path
-                // a secondary-click takes.
-                [(path, position)] => {
-                    editor.lsp_open_location(path.clone(), *position, encoding, window, cx)
-                }
-                _ => editor.lsp_show_places(
-                    L10nKey::SearchHeadingDefinitions,
-                    places,
+                [(path, position)] => editor.lsp_open_location(
+                    Some(host),
+                    path.clone(),
+                    *position,
                     encoding,
-                    root,
                     window,
                     cx,
                 ),
+                _ => editor.lsp_show_places(host, heading, places, encoding, root, window, cx),
             });
-        })
-        .detach();
+        }));
     }
 
-    /// ⇧⌥F: the server's formatting of the whole file, applied as edits so
-    /// it undoes like one.
+    /// ⇧⌥F: the configured formatter server's formatting of the whole file,
+    /// applied as edits so it undoes like one.
     pub fn lsp_format_document(
         &mut self,
         code: &TabCode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((f, doc)) = self.lsp_active(code, window, cx) else {
+        if let Some(f) = self.active_lsp_file(code) {
+            self.lsp_opt_in_if_on_demand(&f, cx);
+        }
+        let Some((f, doc)) = self.lsp_active_for(code, LspCapability::Formatting, window, cx)
+        else {
             return;
         };
-        if doc.caps.document_formatting_provider.is_none() {
-            return;
-        }
+        self.lsp_format_task = None;
         let before = f.input.read(cx).text().clone();
         let request = doc.client.request::<lsp_types::request::Formatting>(
             lsp_types::DocumentFormattingParams {
@@ -242,7 +366,7 @@ impl EditorPanelState {
         );
         let input = f.input.clone();
         let encoding = doc.encoding;
-        cx.spawn_in(window, async move |_, cx| {
+        self.lsp_format_task = Some(cx.spawn_in(window, async move |_, cx| {
             let edits = match request.await {
                 Ok(Some(edits)) if !edits.is_empty() => edits,
                 Ok(_) => return,
@@ -253,8 +377,6 @@ impl EditorPanelState {
             };
             let _ = cx.update(|window, cx| {
                 input.update(cx, |state, cx| {
-                    // Typed over while the server worked: its edits describe
-                    // a text that is gone.
                     if *state.text() != before {
                         return;
                     }
@@ -262,37 +384,105 @@ impl EditorPanelState {
                     state.apply_lsp_edits(&edits, window, cx);
                 });
             });
-        })
-        .detach();
+        }));
     }
 
     /// F2: asks for a new name for the symbol under the cursor.
+    ///
+    /// When the server advertises `renameProvider.prepareProvider = true`,
+    /// validates the symbol via `textDocument/prepareRename` first, rejecting
+    /// with a notice if the server returns `null` or an error, or prefilling
+    /// the returned placeholder / range text.
     pub fn lsp_rename_start(
         &mut self,
         code: &TabCode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((f, doc)) = self.lsp_active(code, window, cx) else {
+        let Some((f, doc)) = self.lsp_active_for(code, LspCapability::Rename, window, cx) else {
             return;
         };
-        if doc.caps.rename_provider.is_none() {
-            return;
-        }
-        let state = f.input.read(cx);
-        let offset = state.cursor();
-        let Some(word) = state
-            .text()
+        let (text, offset) = {
+            let state = f.input.read(cx);
+            (state.text().clone(), state.cursor())
+        };
+        let fallback_word = text
             .word_range(offset)
-            .map(|r| state.text().slice(r).to_string())
-        else {
-            return;
-        };
-        if word.trim().is_empty() {
+            .map(|r| text.slice(r).to_string())
+            .filter(|w| !w.trim().is_empty());
+        let id = f.id;
+        let has_prepare = matches!(
+            &doc.caps.rename_provider,
+            Some(lsp_types::OneOf::Right(opts)) if opts.prepare_provider == Some(true)
+        );
+        self.lsp_rename_task = None;
+        if !has_prepare {
+            let Some(word) = fallback_word else {
+                return;
+            };
+            self.open_bar(BarKind::Rename { id, offset }, word, window, cx);
             return;
         }
-        let id = f.id;
-        self.open_bar(BarKind::Rename { id, offset }, word, window, cx);
+        let params = lsp_types::TextDocumentPositionParams::new(
+            lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+            convert::offset_to_lsp(&text, offset, doc.encoding),
+        );
+        let request = doc
+            .client
+            .request::<lsp_types::request::PrepareRenameRequest>(params);
+        let encoding = doc.encoding;
+        let input = f.input.clone();
+        self.lsp_rename_task = Some(cx.spawn_in(window, async move |editor, cx| {
+            let result = request.await;
+            let _ = editor.update_in(cx, |editor, window, cx| {
+                // Ignore stale prepareRename if the buffer changed while waiting.
+                if *input.read(cx).text() != text {
+                    return;
+                }
+                match result {
+                    Ok(Some(response)) => {
+                        let initial = match response {
+                            lsp_types::PrepareRenameResponse::Range(range) => {
+                                let start = convert::lsp_to_offset(&text, range.start, encoding);
+                                let end = convert::lsp_to_offset(&text, range.end, encoding);
+                                if start < end {
+                                    Some(text.slice(start..end).to_string())
+                                } else {
+                                    fallback_word
+                                }
+                            }
+                            lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
+                                placeholder,
+                                ..
+                            } => Some(placeholder),
+                            lsp_types::PrepareRenameResponse::DefaultBehavior {
+                                default_behavior: true,
+                            } => fallback_word,
+                            lsp_types::PrepareRenameResponse::DefaultBehavior {
+                                default_behavior: false,
+                            } => None,
+                        };
+                        if let Some(initial) = initial.filter(|s| !s.trim().is_empty()) {
+                            editor.open_bar(BarKind::Rename { id, offset }, initial, window, cx);
+                        } else {
+                            window.notify_app(t(L10nKey::LspRenameNotAllowed).to_owned(), cx);
+                        }
+                    }
+                    Ok(None) => {
+                        window.notify_app(t(L10nKey::LspRenameNotAllowed).to_owned(), cx);
+                    }
+                    Err(e) => {
+                        window.notify_app(
+                            lyrel_ui_base::host_ops::failure(
+                                t(L10nKey::LspRenameNotAllowed).to_owned(),
+                                &format!("{e:#}"),
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            });
+        }));
     }
 
     /// The rename prompt was answered.
@@ -304,22 +494,22 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.local_file(id) else {
+        let Some(f) = self.lsp_file(id) else {
             return;
         };
         let text = f.input.read(cx).text().clone();
-        let Some(doc) = LspStore::context(
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
             &f.path,
             f.id,
+            LspCapability::Rename,
             Freshen::Text(&text),
             Some(window.window_handle()),
             cx,
         ) else {
             return;
         };
-        // Every open buffer as the server sees it now; the answer is applied
-        // only if none of those it touches has changed by then.
-        let baseline = LspStore::snapshot(cx);
+        let baseline = LspStore::snapshot(f.host.id(), cx);
         let old_name = text
             .word_range(offset)
             .map(|r| text.slice(r).to_string())
@@ -335,11 +525,12 @@ impl EditorPanelState {
                 work_done_progress_params: Default::default(),
             });
         let encoding = doc.encoding;
+        let host = doc.host.clone();
         cx.spawn_in(window, async move |_, cx| {
             let result = request.await;
             let _ = cx.update(|window, cx| match result {
                 Ok(Some(edit)) => {
-                    super::apply_workspace_edit(edit, encoding, Some(baseline), cx);
+                    super::apply_workspace_edit(host, edit, encoding, Some(baseline), cx);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -362,24 +553,24 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_local_file(code).is_none() {
+        if self.active_lsp_file(code).is_none() {
             return;
         }
         window.dispatch_action(Box::new(gpui_kit::component::input::ToggleCodeActions), cx);
     }
 
     /// The language-server commands for the editor's right-click menu, once
-    /// the buffer's server is up.
+    /// the buffer has at least one running server.
     pub fn lsp_menu_items(&self, menu: PopupMenu, id: BufferId, cx: &gpui_kit::App) -> PopupMenu {
         use lyrel_ui_base::actions::{
-            EditorFindReferences, EditorFormatDocument, EditorGoToDefinition, EditorQuickFix,
-            EditorRenameSymbol,
+            EditorFindReferences, EditorFormatDocument, EditorGoToDefinition,
+            EditorGoToImplementation, EditorGoToTypeDefinition, EditorQuickFix, EditorRenameSymbol,
         };
-        let Some(f) = self.local_file(id) else {
+        let Some(f) = self.lsp_file(id) else {
             return menu;
         };
         if !matches!(
-            LspStore::status(&f.path, f.language, cx),
+            LspStore::status(f.host.id(), &f.path, f.language.as_ref(), cx),
             Some(LspStatus::Running { .. })
         ) {
             return menu;
@@ -388,6 +579,14 @@ impl EditorPanelState {
             .menu(
                 t(L10nKey::LspGoToDefinition),
                 Box::new(EditorGoToDefinition),
+            )
+            .menu(
+                t(L10nKey::LspGoToTypeDefinition),
+                Box::new(EditorGoToTypeDefinition),
+            )
+            .menu(
+                t(L10nKey::LspGoToImplementation),
+                Box::new(EditorGoToImplementation),
             )
             .menu(
                 t(L10nKey::LspFindReferences),
@@ -404,96 +603,180 @@ impl EditorPanelState {
             )
     }
 
-    /// The status bar's word on the front file's server: its problem counts
-    /// once it runs, or why there are none.
-    /// The language server's state for the status bar, and whether it is the
-    /// missing-server note, which leads the bar rather than joining the
-    /// readouts at its end.
+    /// Clickable status-bar LSP capsule showing aggregate state (off, indexing
+    /// progress, running servers + problem counts, down, missing, or
+    /// unsupported) and opening a lightweight popover menu with workspace
+    /// enable/disable, per-server restart, and navigation to Editor Settings.
     pub fn render_lsp_status(
         &self,
         code: &TabCode,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
-        if !Self::lsp_enabled(cx) {
-            return None;
-        }
-        let f = self.active_local_file(code)?;
-        let status = LspStore::status(&f.path, f.language, cx)?;
-        let muted = cx.theme().muted_foreground;
-        let element = match status {
-            LspStatus::Missing(name) => {
-                return Some((
-                    h_flex()
-                        .min_w_0()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(5.))
-                                .rounded_full()
-                                .bg(cx.theme().warning),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(t_fmt(L10nKey::LspServerMissing, &[("name", name)])),
-                        )
-                        .into_any_element(),
-                    true,
-                ));
+        let f = self.active_lsp_file(code)?;
+        let snapshot = LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)?;
+
+        let label = snapshot.capsule_label();
+        let dot_color = if !snapshot.host_supported {
+            cx.theme().warning
+        } else if !snapshot.active {
+            cx.theme().muted_foreground
+        } else if snapshot.multi_window_conflict {
+            cx.theme().warning
+        } else if snapshot
+            .servers
+            .iter()
+            .any(|s| s.state == ServerEntryState::Down)
+            && !snapshot
+                .servers
+                .iter()
+                .any(|s| s.state == ServerEntryState::Running)
+        {
+            cx.theme().danger
+        } else if snapshot
+            .servers
+            .iter()
+            .any(|s| s.progress.is_some() || s.state == ServerEntryState::Starting)
+        {
+            cx.theme().accent
+        } else if snapshot
+            .servers
+            .iter()
+            .any(|s| s.state == ServerEntryState::Running)
+        {
+            if snapshot.errors > 0 {
+                cx.theme().danger
+            } else if snapshot.warnings > 0 {
+                cx.theme().warning
+            } else {
+                cx.theme().success
             }
-            LspStatus::Starting(name) => div()
-                .flex_none()
-                .child(t_fmt(L10nKey::LspServerStarting, &[("name", &name)]))
-                .into_any_element(),
-            LspStatus::Down(name) => div()
-                .flex_none()
-                .child(t_fmt(L10nKey::LspServerDown, &[("name", &name)]))
-                .into_any_element(),
-            LspStatus::Running {
-                name,
-                errors,
-                warnings,
-            } => {
-                let tip = format!(
-                    "{name} — {}",
-                    t_fmt(
-                        L10nKey::LspProblemsTooltip,
-                        &[
-                            ("errors", &errors.to_string()),
-                            ("warnings", &warnings.to_string())
-                        ],
-                    )
-                );
-                let count = |icon: IconName, n: usize, color: gpui_kit::Hsla| {
-                    h_flex()
-                        .gap(px(3.))
-                        .items_center()
-                        .child(Icon::new(icon).xsmall().text_color(if n > 0 {
-                            color
-                        } else {
-                            muted
-                        }))
-                        .child(n.to_string())
-                };
+        } else {
+            cx.theme().warning
+        };
+
+        let editor_entity = cx.entity().downgrade();
+        let menu_snapshot = snapshot.clone();
+        let capsule = Button::new("lsp-status-capsule")
+            .ghost()
+            .xsmall()
+            .child(
                 h_flex()
-                    .id("lsp-status")
-                    .flex_none()
-                    .gap_2()
+                    .gap(px(5.))
                     .items_center()
                     .font_features(lyrel_ui_base::display::tabular_figures())
-                    .child(count(IconName::CircleX, errors, cx.theme().danger))
-                    .child(count(IconName::TriangleAlert, warnings, cx.theme().warning))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                    .into_any_element()
-            }
-        };
-        Some((element, false))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+                    .child(div().whitespace_nowrap().child(label)),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _window, _cx| {
+                if !menu_snapshot.host_supported {
+                    let editor = editor_entity.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::LspCapsuleUnsupportedHint))
+                                .disabled(true),
+                        )
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::LspCapsuleUpdateRemoteServer)).on_click(
+                                move |_, _window, cx| {
+                                    let _ = editor.update(cx, |_, cx| {
+                                        cx.emit(EditorPanelEvent::UpdateRemoteServer);
+                                    });
+                                },
+                            ),
+                        );
+                } else if menu_snapshot.mode == LspActivationMode::Off {
+                    menu = menu
+                        .item(PopupMenuItem::new(t(L10nKey::LspCapsuleGlobalOff)).disabled(true));
+                } else {
+                    if menu_snapshot.multi_window_conflict {
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new(t(L10nKey::LspCapsuleMultiWindowConflictHint))
+                                    .disabled(true),
+                            )
+                            .separator();
+                    }
+                    for srv in &menu_snapshot.servers {
+                        let status_text = if let Some(prog) = &srv.progress {
+                            match prog.percentage {
+                                Some(pct) => format!("{} ({pct}%)", prog.title),
+                                None => format!("{}…", prog.title),
+                            }
+                        } else {
+                            match srv.state {
+                                ServerEntryState::Running => {
+                                    t(L10nKey::LspCapsuleStateRunning).to_owned()
+                                }
+                                ServerEntryState::Starting => {
+                                    t(L10nKey::LspCapsuleStateStarting).to_owned()
+                                }
+                                ServerEntryState::Missing => {
+                                    t(L10nKey::LspCapsuleStateMissing).to_owned()
+                                }
+                                ServerEntryState::Down => {
+                                    t(L10nKey::LspCapsuleStateDown).to_owned()
+                                }
+                                ServerEntryState::Off => t(L10nKey::LspCapsuleStateOff).to_owned(),
+                                ServerEntryState::Unsupported => {
+                                    t(L10nKey::LspCapsuleUnsupported).to_owned()
+                                }
+                            }
+                        };
+                        let row_label = format!("{} — {status_text}", srv.display_name);
+                        menu = menu.item(PopupMenuItem::new(row_label).disabled(true));
+                        if matches!(
+                            srv.state,
+                            ServerEntryState::Running | ServerEntryState::Down
+                        ) {
+                            let key = srv.key.clone();
+                            let restart_label = t_fmt(
+                                L10nKey::LspCapsuleRestartServer,
+                                &[("name", &srv.display_name)],
+                            );
+                            menu = menu.item(PopupMenuItem::new(restart_label).on_click(
+                                move |_, _window, cx| {
+                                    LspStore::restart_server(&key, cx);
+                                },
+                            ));
+                        }
+                    }
+
+                    menu = menu.separator();
+                    let host_id = menu_snapshot.host_id;
+                    let host_key = menu_snapshot.host_key.clone();
+                    let workspace_root = menu_snapshot.workspace_root.clone();
+                    let next_enabled = !menu_snapshot.active;
+                    let toggle_label = if next_enabled {
+                        t(L10nKey::LspCapsuleEnableWorkspace)
+                    } else {
+                        t(L10nKey::LspCapsuleDisableWorkspace)
+                    };
+                    menu = menu.item(PopupMenuItem::new(toggle_label).on_click(
+                        move |_, _window, cx| {
+                            LspStore::set_workspace_enabled(
+                                host_id,
+                                &host_key,
+                                &workspace_root,
+                                next_enabled,
+                                cx,
+                            );
+                        },
+                    ));
+                }
+
+                let editor = editor_entity.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(t(L10nKey::LspCapsuleOpenSettings)).on_click(
+                        move |_, _window, cx| {
+                            let _ = editor.update(cx, |_, cx| {
+                                cx.emit(EditorPanelEvent::OpenEditorSettings);
+                            });
+                        },
+                    ),
+                )
+            })
+            .into_any_element();
+
+        Some((capsule, false))
     }
 }

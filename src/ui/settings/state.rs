@@ -129,6 +129,7 @@ impl SettingsWindow {
             link_file_command_input,
             http_proxy_input,
             theme: sections::theme_edit::ThemeEditing::default(),
+            editor: sections::editor::EditorSettingsState::default(),
             preset_preview: None,
             save_error: None,
             saved_config: cx.global::<Config>().clone(),
@@ -159,6 +160,7 @@ impl SettingsWindow {
             Some(handle) => window.focus(&handle, cx),
             None => window.focus(&focus_handle, cx),
         }
+        self.refresh_editor_server_binary_status(cx);
         self.rebuild_theme_editor(window, cx);
         self.ensure_agent_hooks_loaded(cx);
         self.skills_section_changed(self.last_settings_location.0, cx);

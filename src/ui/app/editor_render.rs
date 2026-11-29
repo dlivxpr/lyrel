@@ -845,6 +845,8 @@ impl LyrelApp {
             EditorQuickFix,
             EditorRenameSymbol,
             EditorFormatDocument,
+            EditorSignatureHelp,
+            EditorToggleWorkspaceLsp,
             EditorTransformUppercase,
             EditorTransformLowercase,
             EditorTransformTitleCase,

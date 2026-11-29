@@ -11,14 +11,13 @@
 //! on the main thread.
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
+use lyrel_core::host::{StdioProcessGuard, StdioProcessHandle};
 use serde_json::Value;
 
 use super::rpc::{self, FrameReader, Incoming, RequestId, ResponseError};
@@ -60,51 +59,28 @@ pub struct LspClient {
     /// Messages held back until the server has answered `initialize` and
     /// the client has sent `initialized`. `None` once the gate is open.
     gate: Mutex<Option<Vec<Vec<u8>>>>,
-    child: Mutex<Option<Child>>,
+    guard: Mutex<Option<StdioProcessGuard>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl LspClient {
-    /// Starts `program` in `root` and wires up its pipes.
-    pub fn spawn(
+    /// Connects to a host-managed stdio process handle (local or remote).
+    ///
+    /// Retains the [`StdioProcessGuard`] so dropping or stopping the client
+    /// terminates and reaps the process cleanly without blocking the UI thread.
+    pub fn from_stdio_handle(
         name: &str,
-        program: &Path,
-        args: &[&str],
-        root: &Path,
+        handle: StdioProcessHandle,
     ) -> anyhow::Result<(Arc<Self>, smol::channel::Receiver<ServerEvent>)> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW: a server is a pipe, not a console.
-            command.creation_flags(0x0800_0000);
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting {}", program.display()))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        if let Some(stderr) = child.stderr.take() {
-            let name = name.to_owned();
-            // A server that fills its stderr pipe with nobody reading blocks
-            // on the next write — and stops answering. Drained into the log.
-            std::thread::Builder::new()
-                .name("lyrel-lsp-stderr".into())
-                .spawn(move || {
-                    for line in BufReader::new(stderr).lines() {
-                        let Ok(line) = line else { break };
-                        log::debug!("lsp {name} stderr: {line}");
-                    }
-                })
-                .ok();
-        }
-        let (client, events) = Self::from_streams(name, stdout, stdin)?;
-        *client.child.lock().unwrap() = Some(child);
+        let log_name = name.to_owned();
+        let (reader, writer, guard) = handle.into_streams(move |bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                log::debug!("lsp {log_name} stderr: {line}");
+            }
+        });
+        let (client, events) = Self::from_streams(name, reader, writer)?;
+        *client.guard.lock().unwrap() = Some(guard);
         Ok((client, events))
     }
 
@@ -133,9 +109,11 @@ impl LspClient {
             })?;
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let exited = Arc::new(AtomicBool::new(false));
         let (events_tx, events) = smol::channel::unbounded();
         {
             let pending = pending.clone();
+            let exited = exited.clone();
             let name = name.to_owned();
             let mut reader = reader;
             std::thread::Builder::new()
@@ -182,6 +160,7 @@ impl LspClient {
                     // Every request still waiting will never be answered:
                     // dropping the senders fails them rather than leaving
                     // them hanging.
+                    exited.store(true, Ordering::SeqCst);
                     pending.lock().unwrap().take();
                     let _ = events_tx.send_blocking(ServerEvent::Exited);
                 })?;
@@ -193,7 +172,8 @@ impl LspClient {
                 pending,
                 out,
                 gate: Mutex::new(Some(Vec::new())),
-                child: Mutex::new(None),
+                guard: Mutex::new(None),
+                exited,
             }),
             events,
         ))
@@ -316,6 +296,17 @@ impl LspClient {
         async move { Ok(serde_json::from_value(answer.await?)?) }
     }
 
+    /// A typed request with a custom timeout.
+    pub fn request_within<R: lsp_types::request::Request>(
+        self: &Arc<Self>,
+        params: R::Params,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = anyhow::Result<R::Result>> + use<R> {
+        let params = serde_json::to_value(params).unwrap_or(Value::Null);
+        let answer = self.request_raw_within(R::METHOD, params, timeout);
+        async move { Ok(serde_json::from_value(answer.await?)?) }
+    }
+
     pub fn notify_raw(&self, method: &str, params: Value) {
         self.send(rpc::encode(&rpc::notification(method, params)), true);
     }
@@ -333,41 +324,42 @@ impl LspClient {
     /// Kills the process, if there is one and it is still running, and reaps
     /// it so it does not linger as a zombie.
     pub fn kill(&self) {
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
+        if let Some(guard) = self.guard.lock().unwrap().take() {
+            let _ = guard.kill();
         }
+    }
+
+    /// Requests asynchronous termination without blocking the calling thread.
+    /// Safe to invoke from the UI thread.
+    pub fn kill_async(&self) {
+        // Dropping `StdioProcessGuard` invokes `control.kill_async()`.
+        drop(self.guard.lock().unwrap().take());
     }
 
     /// Whether the process has already exited on its own.
     pub fn has_exited(&self) -> bool {
-        match self.child.lock().unwrap().as_mut() {
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => true,
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
         }
+        self.guard.lock().unwrap().is_none()
     }
 
     /// Reaps the process if it has exited, without killing it.
     pub fn reap_if_exited(&self) -> bool {
-        let mut slot = self.child.lock().unwrap();
-        let exited = match slot.as_mut() {
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => return true,
-        };
-        if exited {
-            slot.take();
+        if self.exited.load(Ordering::SeqCst) {
+            drop(self.guard.lock().unwrap().take());
+            return true;
         }
-        exited
+        self.guard.lock().unwrap().is_none()
     }
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
         // The last line of defence against a server outliving lyrel's
-        // interest in it. A clean shutdown has already reaped it.
-        self.kill();
+        // interest in it. Uses non-blocking termination so dropping on the
+        // UI thread never stalls rendering.
+        self.kill_async();
     }
 }
 

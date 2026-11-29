@@ -123,6 +123,11 @@ pub(crate) struct ContentFile {
     /// in the same order, so a row id's `hunk` is the item index.
     pub(crate) file: Arc<FileDiff>,
     pub(crate) diff: Arc<StructuralDiff>,
+    /// The already-fetched full old and new file texts, retained so content-aware
+    /// Diff syntax highlighting preserves full-file multi-line context (comments,
+    /// strings) without issuing extra Git fetches.
+    pub(crate) old_text: Arc<str>,
+    pub(crate) new_text: Arc<str>,
 }
 
 /// The content-aware state of one file in one overlay.
@@ -348,6 +353,8 @@ pub(crate) fn fetch_content(
     Ok(ContentFile {
         file: Arc::new(file),
         diff: Arc::new(diff),
+        old_text: Arc::from(old_text),
+        new_text: Arc::from(new_text),
     })
 }
 

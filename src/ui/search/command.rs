@@ -140,6 +140,7 @@ pub enum CommandKind {
     },
     /// The code editor's navigation, from the palette.
     EditorGoToSymbol,
+    EditorToggleWorkspaceLsp,
     EditorNavigateBack,
     EditorNavigateForward,
     EditorSplitRight,
@@ -324,6 +325,7 @@ impl CommandKind {
             EditorJoinLines => "editor-join-lines",
             EditorRemoveSurroundingBrackets => "editor-remove-brackets",
             EditorGoToSymbol => "editor-go-to-symbol",
+            EditorToggleWorkspaceLsp => "editor-toggle-workspace-lsp",
             EditorNavigateBack => "editor-go-back",
             EditorNavigateForward => "editor-go-forward",
             EditorSplitRight => "editor-split-right",
@@ -482,6 +484,7 @@ impl CommandKind {
             EditorJoinLines => "EditorJoinLines",
             EditorRemoveSurroundingBrackets => "EditorRemoveSurroundingBrackets",
             EditorGoToSymbol => "EditorGoToSymbol",
+            EditorToggleWorkspaceLsp => "EditorToggleWorkspaceLsp",
             EditorNavigateBack => "EditorNavigateBack",
             EditorNavigateForward => "EditorNavigateForward",
             EditorSplitRight => "EditorSplitRight",

@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gpui_kit::{App, Global, Hsla};
 use serde::Deserialize;
 
 use crate::palette::ActivePalette;
+pub use crate::syntax_palette::{SYNTAX_SLOTS, SyntaxFontStyle, SyntaxPalette, SyntaxTokenStyle};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fill {
@@ -42,6 +44,7 @@ pub struct Theme {
     pub blur: bool,
     pub image: Option<Image>,
     pub ansi16: [(u8, u8, u8); 16],
+    pub syntax: Option<BTreeMap<String, SyntaxTokenStyle>>,
     pub path: Option<PathBuf>,
 }
 
@@ -401,6 +404,26 @@ impl Theme {
     /// stand on the background. Chrome draws the same hues on the sidebar and
     /// popover fills too, so they go through the same floor the semantic inks
     /// do.
+    pub(crate) fn ansi_seed_pub(&self, index: usize) -> u32 {
+        self.ansi_seed(index)
+    }
+
+    pub(crate) fn clear_text_ink(&self, seed: u32) -> u32 {
+        self.clear_ink(seed, TEXT_FLOOR)
+    }
+
+    /// Derive the full 41-slot syntax highlighting palette from this theme's
+    /// ANSI palette, foreground, muted ink, and accent, with any optional
+    /// [`Theme::syntax`] overrides applied on top.
+    pub fn derive_syntax_palette(&self) -> SyntaxPalette {
+        crate::syntax_palette::derive_syntax_palette(self)
+    }
+
+    /// Build `gpui-kit`'s [`SyntaxColors`] from [`Theme::derive_syntax_palette`].
+    pub fn syntax_colors(&self) -> gpui_kit::component::highlighter::SyntaxColors {
+        self.derive_syntax_palette().to_syntax_colors()
+    }
+
     pub fn ansi_ink(&self, index: usize) -> u32 {
         self.clear_ink(self.ansi_seed(index), TEXT_FLOOR)
     }
@@ -531,6 +554,7 @@ impl Theme {
             blur: false,
             image: None,
             ansi16: b.ansi16,
+            syntax: None,
             path: None,
         }
     }
@@ -980,6 +1004,9 @@ pub fn to_yaml(t: &Theme) -> String {
     s.push_str("ansi:\n");
     s.push_str(&format!("  normal: [{}]\n", row(0..8)));
     s.push_str(&format!("  bright: [{}]\n", row(8..16)));
+    if let Some(syntax) = &t.syntax {
+        crate::syntax_palette::format_syntax_yaml(&mut s, syntax);
+    }
     s
 }
 
@@ -1126,6 +1153,8 @@ struct ThemeFile {
     #[serde(default)]
     background_image: Option<ImageFile>,
     ansi: AnsiFile,
+    #[serde(default)]
+    syntax: Option<BTreeMap<String, crate::syntax_palette::SyntaxTokenFile>>,
 }
 
 #[derive(Deserialize)]
@@ -1153,7 +1182,7 @@ fn default_image_opacity() -> f32 {
     0.3
 }
 
-fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
+pub(crate) fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let file: ThemeFile = yaml_serde::from_str(lyrel_protocol::core::config::strip_bom(&text))
         .map_err(|e| e.to_string())?;
@@ -1166,6 +1195,12 @@ fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
         ansi16[i] = parse_rgb(&file.ansi.normal[i])?;
         ansi16[i + 8] = parse_rgb(&file.ansi.bright[i])?;
     }
+
+    let syntax = file
+        .syntax
+        .map(crate::syntax_palette::parse_syntax_overrides)
+        .transpose()?
+        .filter(|m| !m.is_empty());
 
     Ok(Theme {
         id,
@@ -1183,6 +1218,7 @@ fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
             opacity: i.opacity.clamp(0.0, 1.0),
         }),
         ansi16,
+        syntax,
         path: Some(path.to_path_buf()),
     })
 }
@@ -1217,7 +1253,7 @@ fn expand_path(p: &str) -> PathBuf {
     themes_dir().map(|d| d.join(&path)).unwrap_or(path)
 }
 
-fn load_iterm_theme(path: &std::path::Path) -> Result<Theme, String> {
+pub(crate) fn load_iterm_theme(path: &std::path::Path) -> Result<Theme, String> {
     let value = plist::Value::from_file(path).map_err(|e| e.to_string())?;
     let dict = value
         .as_dictionary()
@@ -1273,8 +1309,13 @@ fn load_iterm_theme(path: &std::path::Path) -> Result<Theme, String> {
         blur: false,
         image: None,
         ansi16,
+        syntax: None,
         path: Some(path.to_path_buf()),
     })
+}
+
+pub(crate) fn parse_hex_pub(s: &str) -> Result<u32, String> {
+    parse_hex(s)
 }
 
 fn parse_hex(s: &str) -> Result<u32, String> {

@@ -4934,6 +4934,7 @@ impl LyrelApp {
                 );
             }
             EditorGoToSymbol => self.editor_go_to_symbol(window, cx),
+            EditorToggleWorkspaceLsp => self.lsp_toggle_workspace(cx),
             EditorNavigateBack => self.editor_navigate(false, window, cx),
             EditorNavigateForward => self.editor_navigate(true, window, cx),
             EditorFocusLeftGroup => {

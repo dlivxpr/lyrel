@@ -81,7 +81,6 @@ pub fn offset_to_lsp(rope: &Rope, offset: usize, enc: Encoding) -> Position {
 }
 
 /// A server position → a byte offset in the editor, clamped into the text.
-#[cfg(test)]
 pub fn lsp_to_offset(rope: &Rope, pos: Position, enc: Encoding) -> usize {
     let row = pos.line as usize;
     if row >= rope.lines_len() {
@@ -112,8 +111,47 @@ pub fn range_to_editor(rope: &Rope, range: lsp_types::Range, enc: Encoding) -> l
     )
 }
 
+/// Theme-derived colors for diagnostic indicators in the editor line-number gutter.
+#[derive(Clone, Copy, Debug)]
+pub struct DiagnosticGutterColors {
+    pub error: gpui_kit::Hsla,
+    pub warning: gpui_kit::Hsla,
+    pub info: gpui_kit::Hsla,
+    pub hint: gpui_kit::Hsla,
+}
+
+/// Formats `related_information` entries into concise note lines for display in
+/// diagnostic hover popups while leaving the primary headline intact.
+pub fn format_related_information(
+    related: &[lsp_types::DiagnosticRelatedInformation],
+) -> Option<String> {
+    if related.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = related
+        .iter()
+        .map(|info| {
+            let uri = info.location.uri.as_str();
+            let file = uri
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(uri);
+            let line = info.location.range.start.line + 1;
+            let msg = info.message.trim();
+            if msg.is_empty() {
+                format!("- {file}:{line}")
+            } else {
+                format!("- {file}:{line}: {msg}")
+            }
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
 /// A server's diagnostics with their ranges in editor columns, ready for
-/// `DiagnosticSet::extend`.
+/// `DiagnosticSet::extend`. Preserves `related_information` and appends
+/// formatted related-location notes to `message` so hover popups surface them.
 pub fn diagnostics_to_editor(
     rope: &Rope,
     diagnostics: &[lsp_types::Diagnostic],
@@ -121,9 +159,76 @@ pub fn diagnostics_to_editor(
 ) -> Vec<lsp_types::Diagnostic> {
     diagnostics
         .iter()
-        .map(|d| lsp_types::Diagnostic {
-            range: range_to_editor(rope, d.range, enc),
-            ..d.clone()
+        .map(|d| {
+            let mut message = d.message.clone();
+            if let Some(notes) = d
+                .related_information
+                .as_deref()
+                .and_then(format_related_information)
+            {
+                message.push_str("\n\nRelated:\n");
+                message.push_str(&notes);
+            }
+            lsp_types::Diagnostic {
+                range: range_to_editor(rope, d.range, enc),
+                message,
+                ..d.clone()
+            }
+        })
+        .collect()
+}
+
+/// Builds one [`gpui_kit::component::input::GutterDecoration`] per line that
+/// has at least one diagnostic, selecting the highest severity per line
+/// (`Error > Warning > Info > Hint`).
+pub fn diagnostic_gutter_decorations(
+    rope: &Rope,
+    diagnostics: &[lsp_types::Diagnostic],
+    colors: DiagnosticGutterColors,
+) -> Vec<gpui_kit::component::input::GutterDecoration> {
+    use lsp_types::DiagnosticSeverity;
+    use std::collections::BTreeMap;
+
+    let line_count = rope.lines_len();
+    if line_count == 0 || diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let rank = |sev: Option<DiagnosticSeverity>| -> u8 {
+        match sev {
+            None | Some(DiagnosticSeverity::ERROR) => 0,
+            Some(DiagnosticSeverity::WARNING) => 1,
+            Some(DiagnosticSeverity::INFORMATION) => 2,
+            Some(DiagnosticSeverity::HINT) => 3,
+            _ => 3,
+        }
+    };
+    let mut by_line: BTreeMap<usize, u8> = BTreeMap::new();
+    for diag in diagnostics {
+        let line = (diag.range.start.line as usize).min(line_count.saturating_sub(1));
+        let r = rank(diag.severity);
+        by_line
+            .entry(line)
+            .and_modify(|cur| *cur = (*cur).min(r))
+            .or_insert(r);
+    }
+    by_line
+        .into_iter()
+        .map(|(line, r)| {
+            let start = rope.line_start_offset(line);
+            let end = if line + 1 < line_count {
+                rope.line_start_offset(line + 1)
+                    .saturating_sub(1)
+                    .max(start)
+            } else {
+                rope.len().max(start)
+            };
+            let color = match r {
+                0 => colors.error,
+                1 => colors.warning,
+                2 => colors.info,
+                _ => colors.hint,
+            };
+            gpui_kit::component::input::GutterDecoration::new(start..end).with_color(color)
         })
         .collect()
 }
@@ -206,6 +311,48 @@ pub fn offsets_to_lsp_range(rope: &Rope, range: Range<usize>, enc: Encoding) -> 
         offset_to_lsp(rope, range.start, enc),
         offset_to_lsp(rope, range.end, enc),
     )
+}
+
+/// Convert a sequence of incremental `gpui-kit` [`InputEdit`]s (paired with the
+/// post-edit [`Rope`] snapshot after each edit, in application order) starting
+/// from `base` into LSP incremental [`lsp_types::TextDocumentContentChangeEvent`]s
+/// in the server's negotiated [`Encoding`].
+///
+/// Returns `None` if `edits` is empty, any edit's byte bounds are out of range,
+/// or the final post-edit rope does not match `expected_final`, signaling the
+/// caller to fall back to a full-document `didChange`.
+pub fn input_edits_to_lsp(
+    base: &Rope,
+    edits: &[(gpui_kit::component::input::InputEdit, Rope)],
+    expected_final: &Rope,
+    enc: Encoding,
+) -> Option<Vec<lsp_types::TextDocumentContentChangeEvent>> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut changes = Vec::with_capacity(edits.len());
+    let mut current = base;
+    for (edit, after) in edits {
+        if edit.start_byte > edit.old_end_byte
+            || edit.old_end_byte > current.len()
+            || edit.start_byte > edit.new_end_byte
+            || edit.new_end_byte > after.len()
+        {
+            return None;
+        }
+        let range = offsets_to_lsp_range(current, edit.start_byte..edit.old_end_byte, enc);
+        let text = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+        changes.push(lsp_types::TextDocumentContentChangeEvent {
+            range: Some(range),
+            range_length: None,
+            text,
+        });
+        current = after;
+    }
+    if current != expected_final {
+        return None;
+    }
+    Some(changes)
 }
 
 /// A completion's snippet as the plain text it would expand to with every
@@ -433,5 +580,116 @@ mod tests {
         assert_eq!(snippet_to_plain("cost: \\$5 ${TM_FILENAME}"), "cost: $5 ");
         assert_eq!(snippet_to_plain("a $ b"), "a $ b");
         assert_eq!(snippet_to_plain("x${1}y"), "xy");
+    }
+
+    #[test]
+    fn diagnostics_preserve_related_information_and_format_notes() {
+        let rope = Rope::from("let x: u32 = \"hi\";\n");
+        let related = vec![lsp_types::DiagnosticRelatedInformation {
+            location: lsp_types::Location {
+                uri: "file:///project/src/defs.rs".parse().unwrap(),
+                range: LspRange::new(pos(11, 4), pos(11, 8)),
+            },
+            message: "expected due to this type".into(),
+        }];
+        let diag = lsp_types::Diagnostic {
+            range: LspRange::new(pos(0, 13), pos(0, 17)),
+            severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+            message: "mismatched types".into(),
+            related_information: Some(related.clone()),
+            ..Default::default()
+        };
+        let mapped = diagnostics_to_editor(&rope, &[diag], Encoding::Utf16);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].related_information, Some(related));
+        assert!(mapped[0].message.starts_with("mismatched types"));
+        assert!(
+            mapped[0]
+                .message
+                .contains("- defs.rs:12: expected due to this type")
+        );
+    }
+
+    #[test]
+    fn diagnostic_gutter_decorations_pick_highest_severity_per_line() {
+        let rope = Rope::from("line 0\nline 1\nline 2\nline 3\n");
+        let colors = DiagnosticGutterColors {
+            error: gpui_kit::hsla(0.0, 0.8, 0.5, 1.0),
+            warning: gpui_kit::hsla(0.1, 0.8, 0.5, 1.0),
+            info: gpui_kit::hsla(0.6, 0.8, 0.5, 1.0),
+            hint: gpui_kit::hsla(0.0, 0.0, 0.5, 1.0),
+        };
+        let d = |line, sev| lsp_types::Diagnostic {
+            range: LspRange::new(pos(line, 0), pos(line, 3)),
+            severity: sev,
+            message: "m".into(),
+            ..Default::default()
+        };
+        let diags = vec![
+            d(0, Some(lsp_types::DiagnosticSeverity::WARNING)),
+            d(0, Some(lsp_types::DiagnosticSeverity::ERROR)),
+            d(1, Some(lsp_types::DiagnosticSeverity::HINT)),
+            d(1, Some(lsp_types::DiagnosticSeverity::WARNING)),
+            d(2, Some(lsp_types::DiagnosticSeverity::INFORMATION)),
+            d(3, Some(lsp_types::DiagnosticSeverity::HINT)),
+        ];
+        let decs = diagnostic_gutter_decorations(&rope, &diags, colors);
+        assert_eq!(decs.len(), 4);
+        assert_eq!(decs[0].color(), Some(colors.error));
+        assert_eq!(decs[1].color(), Some(colors.warning));
+        assert_eq!(decs[2].color(), Some(colors.info));
+        assert_eq!(decs[3].color(), Some(colors.hint));
+        assert_eq!(*decs[0].range(), 0..6);
+        assert_eq!(*decs[1].range(), 7..13);
+    }
+
+    #[test]
+    fn input_edits_convert_to_incremental_lsp_changes_across_encodings() {
+        use gpui_kit::component::input::InputEdit;
+
+        // "let 🎉x = 1;\n" -> replace "x" (bytes 8..9) with "yz" -> "let 🎉yz = 1;\n"
+        let base = Rope::from("let 🎉x = 1;\n");
+        let after1 = Rope::from("let 🎉yz = 1;\n");
+        let start = "let 🎉".len(); // 8 bytes, UTF-16 col 6, UTF-32 col 5
+        let edit1 = InputEdit {
+            start_byte: start,
+            old_end_byte: start + 1,
+            new_end_byte: start + 2,
+            start_position: base.offset_to_point(start),
+            old_end_position: base.offset_to_point(start + 1),
+            new_end_position: after1.offset_to_point(start + 2),
+        };
+        // Second edit in the same batch: insert "\n// end" at end of file.
+        let after2 = Rope::from("let 🎉yz = 1;\n// end");
+        let eof = after1.len();
+        let edit2 = InputEdit {
+            start_byte: eof,
+            old_end_byte: eof,
+            new_end_byte: after2.len(),
+            start_position: after1.offset_to_point(eof),
+            old_end_position: after1.offset_to_point(eof),
+            new_end_position: after2.offset_to_point(after2.len()),
+        };
+        let batch = vec![(edit1, after1.clone()), (edit2, after2.clone())];
+
+        let utf16 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf16).unwrap();
+        assert_eq!(utf16.len(), 2);
+        assert_eq!(utf16[0].range, Some(LspRange::new(pos(0, 6), pos(0, 7))));
+        assert_eq!(utf16[0].text, "yz");
+        assert_eq!(utf16[1].range, Some(LspRange::new(pos(1, 0), pos(1, 0))));
+        assert_eq!(utf16[1].text, "// end");
+
+        let utf8 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf8).unwrap();
+        assert_eq!(utf8[0].range, Some(LspRange::new(pos(0, 8), pos(0, 9))));
+
+        let utf32 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf32).unwrap();
+        assert_eq!(utf32[0].range, Some(LspRange::new(pos(0, 5), pos(0, 6))));
+
+        // Mismatched final text forces fallback (`None`).
+        assert!(
+            input_edits_to_lsp(&base, &batch, &Rope::from("different"), Encoding::Utf16).is_none()
+        );
+        // Empty batch forces fallback (`None`).
+        assert!(input_edits_to_lsp(&base, &[], &base, Encoding::Utf16).is_none());
     }
 }

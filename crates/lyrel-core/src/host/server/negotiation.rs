@@ -62,6 +62,9 @@ pub(super) fn handshake<R: Read>(
     if host.has_lyrel_usage() {
         features.push(feature::LYREL_USAGE.to_string());
     }
+    if host.supports_lsp_process() {
+        features.push(feature::LSP_PROCESS_V1.to_string());
+    }
     if host.agent_environment().is_ok() {
         features.push(feature::AGENT_ENVIRONMENT.to_string());
     }

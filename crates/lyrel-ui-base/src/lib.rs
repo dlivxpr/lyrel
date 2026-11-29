@@ -39,4 +39,5 @@ pub mod scm_snapshot;
 pub mod scrollbar;
 pub mod session;
 pub mod ssh_config;
+pub mod syntax_palette;
 pub mod web_preview;

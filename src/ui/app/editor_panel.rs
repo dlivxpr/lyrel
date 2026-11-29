@@ -878,6 +878,24 @@ impl LyrelApp {
         });
     }
 
+    pub(crate) fn lsp_go_to_type_definition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor.update(cx, |editor, cx| {
+            editor.lsp_go_to_type_definition(code, window, cx)
+        });
+    }
+
+    pub(crate) fn lsp_go_to_implementation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor.update(cx, |editor, cx| {
+            editor.lsp_go_to_implementation(code, window, cx)
+        });
+    }
+
     pub(crate) fn lsp_find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(code) = self.tab_code() else { return };
         self.editor.update(cx, |editor, cx| {
@@ -902,6 +920,23 @@ impl LyrelApp {
         let Some(code) = self.tab_code() else { return };
         self.editor
             .update(cx, |editor, cx| editor.lsp_code_actions(code, window, cx));
+    }
+
+    pub(crate) fn lsp_trigger_signature_help(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor.update(cx, |editor, cx| {
+            editor.lsp_trigger_signature_help(code, window, cx)
+        });
+    }
+
+    pub(crate) fn lsp_toggle_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor
+            .update(cx, |editor, cx| editor.lsp_toggle_workspace(code, cx));
     }
 
     pub(crate) fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1749,6 +1784,10 @@ impl LyrelApp {
                 }
             }
             EditorPanelEvent::RebuildWatcher => self.editor_rebuild_watcher(cx),
+            EditorPanelEvent::OpenEditorSettings => {
+                self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
+            }
+            EditorPanelEvent::UpdateRemoteServer => self.update_window_remote_server(window, cx),
         }
     }
 

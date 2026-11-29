@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::{Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Context, Window};
 use lsp_types::Position;
+use lyrel_core::host::{HostId, SharedHost};
 
 use super::convert::{self, Encoding};
-use super::{Freshen, LspStore};
+use super::{Freshen, LspCapability, LspStore};
 use crate::code_editor::{BufferId, EditorPanelEvent, EditorPanelState, TabCode};
 use lyrel_ui_base::i18n::L10nKey;
 
@@ -27,25 +28,31 @@ pub struct Found {
 
 /// The longest line text a row shows.
 const LINE_PREVIEW: usize = 160;
+const LOCATION_READ_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Converts server positions to [`Found`]s. Files open in the editor are
-/// measured against their buffer (`open`), the rest against the disk — so
-/// this runs off the main thread. Sorted by file, then position, duplicates
+/// Converts server positions to [`Found`]s on `host`. Files open in the editor
+/// are measured against their buffer (`open`), the rest via `host.read_file` —
+/// must run off the main thread. Sorted by file, then position, duplicates
 /// dropped.
-pub fn resolve(
+pub fn resolve_on_host(
+    host: &SharedHost,
     places: Vec<(PathBuf, Position)>,
     open: HashMap<PathBuf, Rope>,
     enc: Encoding,
 ) -> Vec<Found> {
-    let mut found: Vec<Found> = measure(places, &open, enc).into_iter().flatten().collect();
+    let mut found: Vec<Found> = measure_on_host(host, places, &open, enc)
+        .into_iter()
+        .flatten()
+        .collect();
     found.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
     found.dedup();
     found
 }
 
-/// [`resolve`] without the sorting: one answer per place, in order, `None`
-/// for a place past the end of its file.
-pub fn measure(
+/// [`resolve_on_host`] without the sorting: one answer per place, in order,
+/// `None` for a place past the end of its file.
+pub fn measure_on_host(
+    host: &SharedHost,
     places: Vec<(PathBuf, Position)>,
     open: &HashMap<PathBuf, Rope>,
     enc: Encoding,
@@ -62,8 +69,9 @@ pub fn measure(
                 None => read
                     .entry(path.clone())
                     .or_insert_with(|| {
-                        std::fs::read_to_string(&path)
+                        host.read_file(&path, LOCATION_READ_LIMIT)
                             .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
                             .map(|t| t.lines().map(str::to_owned).collect())
                     })
                     .as_ref()
@@ -83,31 +91,50 @@ pub fn measure(
         .collect()
 }
 
+/// Convenience wrapper for local-host callers and tests.
+pub fn resolve(
+    places: Vec<(PathBuf, Position)>,
+    open: HashMap<PathBuf, Rope>,
+    enc: Encoding,
+) -> Vec<Found> {
+    let host = lyrel_core::host::local::new();
+    resolve_on_host(&host, places, open, enc)
+}
+
 impl EditorPanelState {
-    /// The open local buffers' texts, for measuring places in them.
-    fn lsp_open_texts(&self, cx: &App) -> HashMap<PathBuf, Rope> {
-        self.local_files()
+    /// The open buffers' texts on `host_id`, for measuring places in them.
+    fn lsp_open_texts(&self, host_id: HostId, cx: &App) -> HashMap<PathBuf, Rope> {
+        self.lsp_files()
             .into_iter()
+            .filter(|f| f.host.id() == host_id)
             .map(|f| (f.path, f.input.read(cx).text().clone()))
             .collect()
     }
 
-    /// Whether the front file's server answers project-wide symbol queries —
-    /// what the shell's Symbols tab asks before it offers the query box.
+    /// Whether any attached server for the front file answers project-wide
+    /// symbol queries — what the shell's Symbols tab asks before offering the
+    /// query box.
     pub fn lsp_project_symbols_available(&self, code: &TabCode, cx: &mut App) -> bool {
-        let Some(f) = self.active_local_file(code) else {
+        let Some(f) = self.active_lsp_file(code) else {
             return false;
         };
-        let Some(doc) = LspStore::context(&f.path, f.id, Freshen::Skip, None, cx) else {
-            return false;
-        };
-        doc.caps.workspace_symbol_provider.is_some()
+        !LspStore::contexts_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            LspCapability::WorkspaceSymbol,
+            Freshen::Skip,
+            None,
+            cx,
+        )
+        .is_empty()
     }
 
     /// Shows what a server found: one place is gone to at once, several
     /// are listed for the shell to pick from.
     pub fn lsp_show_places(
         &mut self,
+        host: SharedHost,
         heading: L10nKey,
         places: Vec<(PathBuf, Position)>,
         encoding: Encoding,
@@ -118,10 +145,10 @@ impl EditorPanelState {
         if places.is_empty() {
             return;
         }
-        let open = self.lsp_open_texts(cx);
+        let open = self.lsp_open_texts(host.id(), cx);
         cx.spawn_in(window, async move |editor, cx| {
             let found = cx
-                .background_spawn(async move { resolve(places, open, encoding) })
+                .background_spawn(async move { resolve_on_host(&host, places, open, encoding) })
                 .await;
             let _ = editor.update(cx, |editor, cx| match found.as_slice() {
                 [] => {}
@@ -145,25 +172,25 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(f) = self.active_local_file(code) else {
+        let Some(f) = self.active_lsp_file(code) else {
             return;
         };
         let (text, offset) = {
             let state = f.input.read(cx);
             (state.text().clone(), state.cursor())
         };
-        let Some(doc) = LspStore::context(
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
             &f.path,
             f.id,
+            LspCapability::References,
             Freshen::Text(&text),
             Some(window.window_handle()),
             cx,
         ) else {
             return;
         };
-        if doc.caps.references_provider.is_none() {
-            return;
-        }
+        self.lsp_references_task = None;
         let request =
             doc.client
                 .request::<lsp_types::request::References>(lsp_types::ReferenceParams {
@@ -177,8 +204,9 @@ impl EditorPanelState {
                         include_declaration: true,
                     },
                 });
-        let (encoding, root) = (doc.encoding, doc.root.clone());
-        cx.spawn_in(window, async move |editor, cx| {
+        let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
+        let sep = host.separator();
+        self.lsp_references_task = Some(cx.spawn_in(window, async move |editor, cx| {
             let locations = match request.await {
                 Ok(locations) => locations.unwrap_or_default(),
                 Err(e) => {
@@ -188,10 +216,11 @@ impl EditorPanelState {
             };
             let places = locations
                 .into_iter()
-                .filter_map(|l| Some((super::uri_to_path(&l.uri)?, l.range.start)))
+                .filter_map(|l| Some((super::uri_to_path_for_host(&l.uri, sep)?, l.range.start)))
                 .collect();
             let _ = editor.update_in(cx, |editor, window, cx| {
                 editor.lsp_show_places(
+                    host,
                     L10nKey::SearchHeadingReferences,
                     places,
                     encoding,
@@ -200,15 +229,11 @@ impl EditorPanelState {
                     cx,
                 )
             });
-        })
-        .detach();
+        }));
     }
 
-    /// What the Symbols tab asks as its query changes: the front file's
-    /// language server, for symbols anywhere in the project. The answered
-    /// hits go to the shell as [`EditorPanelEvent::ShowWorkspaceSymbols`];
-    /// `None`-worthy states (no front file, no server) are the shell's
-    /// question, asked through [`Self::lsp_project_symbols_available`].
+    /// Aggregates `workspace/symbol` across all capable active servers for the
+    /// front file's workspace.
     pub fn lsp_workspace_query(
         &mut self,
         path: &Path,
@@ -217,10 +242,11 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        // The latest query wins: an answer to an older one is dropped.
-        static LATEST: AtomicU64 = AtomicU64::new(0);
-        let seq = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.lsp_workspace_symbol_seq = self.lsp_workspace_symbol_seq.wrapping_add(1);
+        let seq = self.lsp_workspace_symbol_seq;
+        // Drop any previous in-flight workspace-symbol request in this window
+        // so its `CancelOnDrop` immediately sends `$/cancelRequest`.
+        self.lsp_workspace_symbol_task = None;
         if query.trim().is_empty() {
             cx.emit(EditorPanelEvent::ShowWorkspaceSymbols {
                 root: PathBuf::new(),
@@ -228,63 +254,110 @@ impl EditorPanelState {
             });
             return;
         }
-        let Some(doc) = LspStore::context(path, requester, Freshen::Skip, None, cx) else {
+        let Some(f) = self.lsp_file(requester) else {
             return;
         };
-        let client = doc.client.clone();
-        let (encoding, root) = (doc.encoding, doc.root.clone());
-        let open = self.lsp_open_texts(cx);
+        let docs = LspStore::contexts_for_capability(
+            f.host.id(),
+            path,
+            requester,
+            LspCapability::WorkspaceSymbol,
+            Freshen::Skip,
+            None,
+            cx,
+        );
+        if docs.is_empty() {
+            return;
+        }
+        let host = docs[0].host.clone();
+        let root = docs[0].root.clone();
+        let open = self.lsp_open_texts(host.id(), cx);
         let front = path.to_path_buf();
-        cx.spawn_in(window, async move |editor, cx| {
-            // Typing fast asks once, for what was typed last.
+        let sep = host.separator();
+        self.lsp_workspace_symbol_task = Some(cx.spawn_in(window, async move |editor, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
-            if LATEST.load(Ordering::Relaxed) != seq {
+            let still_current = editor
+                .read_with(cx, |e, _| e.lsp_workspace_symbol_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
                 return;
             }
-            let answer = client
-                .request::<lsp_types::request::WorkspaceSymbolRequest>(
-                    lsp_types::WorkspaceSymbolParams {
-                        query,
-                        work_done_progress_params: Default::default(),
-                        partial_result_params: Default::default(),
-                    },
-                )
-                .await;
-            // The front file's own symbols are listed above these already.
-            let symbols = match answer {
-                Ok(Some(symbols)) => workspace_symbols(symbols)
-                    .into_iter()
-                    .filter(|s| s.path != front)
-                    .collect::<Vec<_>>(),
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    log::debug!("lsp: workspace/symbol: {e:#}");
-                    return;
+            // Dispatch `workspace/symbol` to every capable active server concurrently.
+            let pending: Vec<_> = docs
+                .into_iter()
+                .map(|doc| {
+                    let req = doc
+                        .client
+                        .request::<lsp_types::request::WorkspaceSymbolRequest>(
+                            lsp_types::WorkspaceSymbolParams {
+                                query: query.clone(),
+                                work_done_progress_params: Default::default(),
+                                partial_result_params: Default::default(),
+                            },
+                        );
+                    (doc.server_id, doc.encoding, req)
+                })
+                .collect();
+
+            let mut per_server_symbols: Vec<(Encoding, Vec<WorkspaceHit>)> = Vec::new();
+            for (server_id, encoding, req) in pending {
+                match req.await {
+                    Ok(Some(symbols)) => {
+                        let filtered: Vec<WorkspaceHit> = workspace_symbols_for_host(symbols, sep)
+                            .into_iter()
+                            .filter(|s| s.path != front)
+                            .collect();
+                        if !filtered.is_empty() {
+                            per_server_symbols.push((encoding, filtered));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::debug!("lsp {server_id}: workspace/symbol: {e:#}");
+                    }
                 }
-            };
+            }
             let hits = cx
                 .background_spawn(async move {
-                    let places = symbols
-                        .iter()
-                        .map(|s| (s.path.clone(), s.position))
-                        .collect();
-                    measure(places, &open, encoding)
-                        .into_iter()
-                        .zip(symbols)
-                        .filter_map(|(found, symbol)| Some((found?, symbol)))
-                        .collect::<Vec<_>>()
+                    let mut merged: Vec<(Found, WorkspaceHit)> = Vec::new();
+                    for (encoding, symbols) in per_server_symbols {
+                        let places = symbols
+                            .iter()
+                            .map(|s| (s.path.clone(), s.position))
+                            .collect();
+                        for (found, symbol) in measure_on_host(&host, places, &open, encoding)
+                            .into_iter()
+                            .zip(symbols)
+                        {
+                            if let Some(found) = found {
+                                let dup = merged.iter().any(|(f, s)| {
+                                    f.path == found.path
+                                        && f.line == found.line
+                                        && f.column == found.column
+                                        && s.name == symbol.name
+                                });
+                                if !dup {
+                                    merged.push((found, symbol));
+                                }
+                            }
+                        }
+                    }
+                    merged.truncate(MAX_WORKSPACE_SYMBOLS);
+                    merged
                 })
                 .await;
-            if LATEST.load(Ordering::Relaxed) != seq {
+            let still_current = editor
+                .read_with(cx, |e, _| e.lsp_workspace_symbol_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
                 return;
             }
             let _ = editor.update(cx, |_, cx| {
                 cx.emit(EditorPanelEvent::ShowWorkspaceSymbols { root, hits });
             });
-        })
-        .detach();
+        }));
     }
 }
 
@@ -301,17 +374,19 @@ pub struct WorkspaceHit {
     pub position: Position,
 }
 
-/// A `workspace/symbol` answer in either of its shapes. A symbol known only
-/// by its file (no range yet) lands on the file's first line.
+/// A `workspace/symbol` answer in either of its shapes, decoded for `separator`.
 #[allow(deprecated)]
-pub fn workspace_symbols(answer: lsp_types::WorkspaceSymbolResponse) -> Vec<WorkspaceHit> {
+pub fn workspace_symbols_for_host(
+    answer: lsp_types::WorkspaceSymbolResponse,
+    separator: char,
+) -> Vec<WorkspaceHit> {
     use lsp_types::{OneOf, WorkspaceSymbolResponse};
     let hits: Vec<WorkspaceHit> = match answer {
         WorkspaceSymbolResponse::Flat(symbols) => symbols
             .into_iter()
             .filter_map(|s| {
                 Some(WorkspaceHit {
-                    path: super::uri_to_path(&s.location.uri)?,
+                    path: super::uri_to_path_for_host(&s.location.uri, separator)?,
                     position: s.location.range.start,
                     name: s.name,
                     kind: s.kind,
@@ -327,7 +402,7 @@ pub fn workspace_symbols(answer: lsp_types::WorkspaceSymbolResponse) -> Vec<Work
                     OneOf::Right(l) => (l.uri, Position::default()),
                 };
                 Some(WorkspaceHit {
-                    path: super::uri_to_path(&uri)?,
+                    path: super::uri_to_path_for_host(&uri, separator)?,
                     position,
                     name: s.name,
                     kind: s.kind,
@@ -337,6 +412,10 @@ pub fn workspace_symbols(answer: lsp_types::WorkspaceSymbolResponse) -> Vec<Work
             .collect(),
     };
     hits.into_iter().take(MAX_WORKSPACE_SYMBOLS).collect()
+}
+
+pub fn workspace_symbols(answer: lsp_types::WorkspaceSymbolResponse) -> Vec<WorkspaceHit> {
+    workspace_symbols_for_host(answer, std::path::MAIN_SEPARATOR)
 }
 
 #[cfg(test)]

@@ -3,13 +3,13 @@
 //! inside the call. The server decides when the cursor has left it (it
 //! answers with nothing), and Escape puts the popover away.
 
-use gpui_kit::Context;
 use gpui_kit::component::RopeExt as _;
-use lsp_types::{Documentation, ParameterLabel, SignatureHelp};
+use gpui_kit::{AnyWindowHandle, Context, Window};
+use lsp_types::{Documentation, ParameterLabel, SignatureHelp, SignatureHelpTriggerKind};
 
 use super::convert::{self, Encoding};
-use super::{Freshen, LspStore};
-use crate::code_editor::{EditorPanelState, LocalFile};
+use super::{Freshen, LspCapability, LspStore};
+use crate::code_editor::{EditorPanelState, LspFile, TabCode};
 
 /// Characters that open signature help when the server names none.
 const DEFAULT_TRIGGERS: [&str; 2] = ["(", ","];
@@ -41,10 +41,22 @@ fn escape(text: &str) -> String {
 /// bold, then what the server says about that parameter and the function.
 pub fn markdown(help: &SignatureHelp) -> Option<String> {
     let index = help.active_signature.unwrap_or(0) as usize;
-    let signature = help
-        .signatures
-        .get(index)
-        .or_else(|| help.signatures.first())?;
+    markdown_for_index(help, index, true)
+}
+
+/// Renders a specific overload `index` of `help` as Markdown, optionally
+/// prefixing the inline `i/n` overload counter.
+pub fn markdown_for_index(
+    help: &SignatureHelp,
+    index: usize,
+    include_counter: bool,
+) -> Option<String> {
+    let clamped = if help.signatures.is_empty() {
+        return None;
+    } else {
+        index.min(help.signatures.len() - 1)
+    };
+    let signature = help.signatures.get(clamped)?;
     let label = signature.label.as_str();
     let active = signature.active_parameter.or(help.active_parameter);
     let span = active
@@ -63,8 +75,8 @@ pub fn markdown(help: &SignatureHelp) -> Option<String> {
             }
         });
     let mut out = String::new();
-    if help.signatures.len() > 1 {
-        out.push_str(&format!("{}/{}  ", index + 1, help.signatures.len()));
+    if include_counter && help.signatures.len() > 1 {
+        out.push_str(&format!("{}/{}  ", clamped + 1, help.signatures.len()));
     }
     match span {
         Some((start, end, _)) if start < end => {
@@ -94,9 +106,111 @@ pub fn markdown(help: &SignatureHelp) -> Option<String> {
 }
 
 impl EditorPanelState {
+    fn request_signature_help(
+        &self,
+        f: &LspFile,
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<String>,
+        is_retrigger: bool,
+        window_handle: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor) = {
+            let state = f.input.read(cx);
+            (state.text().clone(), state.cursor())
+        };
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            LspCapability::SignatureHelp,
+            Freshen::Text(&text),
+            window_handle,
+            cx,
+        ) else {
+            return;
+        };
+        let context = lsp_types::SignatureHelpContext {
+            trigger_kind,
+            trigger_character,
+            is_retrigger,
+            active_signature_help: None,
+        };
+        let input = f.input.clone();
+        let popup = f.popups.downgrade();
+        // Drop any previous in-flight signature-help task before issuing the
+        // new request so `$/cancelRequest` reaches the server first.
+        let sequence = f.popups.update(cx, |popup, _| popup.begin_signature());
+        let request = doc
+            .client
+            .request::<lsp_types::request::SignatureHelpRequest>(lsp_types::SignatureHelpParams {
+                context: Some(context),
+                text_document_position_params: lsp_types::TextDocumentPositionParams::new(
+                    lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+                    convert::offset_to_lsp(&text, cursor, doc.encoding),
+                ),
+                work_done_progress_params: Default::default(),
+            });
+        let task = cx.spawn(async move |_, cx| {
+            let shown = match request.await {
+                Ok(help) => help,
+                Err(e) => {
+                    log::debug!("lsp: signatureHelp: {e:#}");
+                    None
+                }
+            };
+            let _ = popup.update(cx, |popup, cx| {
+                // Escape, a caret move or a newer request invalidates this result.
+                if popup.signature_seq != sequence {
+                    return;
+                }
+                let state = input.read(cx);
+                if *state.text() != text || state.cursor() != cursor {
+                    return;
+                }
+                popup.show_signature_help(shown, cx);
+            });
+        });
+        f.popups
+            .update(cx, |popup, _| popup.set_signature_task(task));
+    }
+
+    /// Manual trigger (`Ctrl+Shift+Space` / `Cmd+Shift+Space`): invokes
+    /// signature help on demand at the cursor.
+    pub fn lsp_trigger_signature_help(
+        &self,
+        code: &TabCode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(f) = self.active_lsp_file(code) else {
+            return;
+        };
+        self.lsp_trigger_signature_help_for_file(&f, Some(window.window_handle()), cx);
+    }
+
+    /// Manual trigger for a specific [`LspFile`] buffer.
+    pub fn lsp_trigger_signature_help_for_file(
+        &self,
+        f: &LspFile,
+        window_handle: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp_opt_in_if_on_demand(f, cx);
+        let visible = f.popups.read(cx).signature_visible();
+        self.request_signature_help(
+            f,
+            SignatureHelpTriggerKind::INVOKED,
+            None,
+            visible,
+            window_handle,
+            cx,
+        );
+    }
+
     /// After an edit: opens signature help on a trigger character, and
     /// keeps an open one current.
-    pub fn lsp_signature_help_after_edit(&self, f: &LocalFile, cx: &mut Context<Self>) {
+    pub fn lsp_signature_help_after_edit(&self, f: &LspFile, cx: &mut Context<Self>) {
         let (text, cursor, visible) = {
             let state = f.input.read(cx);
             (
@@ -112,7 +226,15 @@ impl EditorPanelState {
         };
         // Looked at without sending the edit: most keystrokes stop here, and
         // the server hears about them on the usual debounce.
-        let Some(doc) = LspStore::context(&f.path, f.id, Freshen::Skip, None, cx) else {
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            LspCapability::SignatureHelp,
+            Freshen::Skip,
+            None,
+            cx,
+        ) else {
             return;
         };
         let Some(options) = doc.caps.signature_help_provider.as_ref() else {
@@ -126,54 +248,18 @@ impl EditorPanelState {
         if !is_trigger && !visible {
             return;
         }
-        let Some(doc) = LspStore::context(&f.path, f.id, Freshen::Text(&text), None, cx) else {
-            return;
-        };
-        let context = lsp_types::SignatureHelpContext {
-            trigger_kind: if is_trigger {
-                lsp_types::SignatureHelpTriggerKind::TRIGGER_CHARACTER
+        self.request_signature_help(
+            f,
+            if is_trigger {
+                SignatureHelpTriggerKind::TRIGGER_CHARACTER
             } else {
-                lsp_types::SignatureHelpTriggerKind::CONTENT_CHANGE
+                SignatureHelpTriggerKind::CONTENT_CHANGE
             },
-            trigger_character: is_trigger.then_some(typed),
-            is_retrigger: visible,
-            active_signature_help: None,
-        };
-        let request = doc
-            .client
-            .request::<lsp_types::request::SignatureHelpRequest>(lsp_types::SignatureHelpParams {
-                context: Some(context),
-                text_document_position_params: lsp_types::TextDocumentPositionParams::new(
-                    lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
-                    convert::offset_to_lsp(&text, cursor, doc.encoding),
-                ),
-                work_done_progress_params: Default::default(),
-            });
-        let input = f.input.clone();
-        let popup = f.popups.downgrade();
-        let sequence = f.popups.update(cx, |popup, _| popup.begin_signature());
-        cx.spawn(async move |_, cx| {
-            let shown = match request.await {
-                Ok(Some(help)) => markdown(&help),
-                Ok(None) => None,
-                Err(e) => {
-                    log::debug!("lsp: signatureHelp: {e:#}");
-                    None
-                }
-            };
-            let _ = popup.update(cx, |popup, cx| {
-                // Escape, a caret move or a newer request invalidates this result.
-                if popup.signature_seq != sequence {
-                    return;
-                }
-                let state = input.read(cx);
-                if *state.text() != text || state.cursor() != cursor {
-                    return;
-                }
-                popup.show_signature(shown, cx);
-            });
-        })
-        .detach();
+            is_trigger.then_some(typed),
+            visible,
+            None,
+            cx,
+        );
     }
 }
 

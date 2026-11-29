@@ -256,6 +256,31 @@ impl EditorBuffers {
             .any(|file| file.dirty && file.is_at(host, path))
     }
 
+    pub fn record_input_edits(
+        &mut self,
+        id: BufferId,
+        edits: &[(
+            gpui_kit::component::input::InputEdit,
+            gpui_kit::component::Rope,
+        )],
+    ) {
+        if let Some(file) = self.get_mut(id) {
+            file.pending_lsp_edits.extend_from_slice(edits);
+        }
+    }
+
+    pub fn take_pending_lsp_edits(
+        &mut self,
+        id: BufferId,
+    ) -> Vec<(
+        gpui_kit::component::input::InputEdit,
+        gpui_kit::component::Rope,
+    )> {
+        self.get_mut(id)
+            .map(|file| std::mem::take(&mut file.pending_lsp_edits))
+            .unwrap_or_default()
+    }
+
     pub fn note_edit(&mut self, id: BufferId, cx: &gpui_kit::App) {
         let Some(file) = self.get_mut(id) else { return };
         // A read-only image has no edits to compare: it is never unsaved, so
@@ -598,7 +623,12 @@ impl EditorBuffers {
                 mtime,
                 config,
             } => {
-                let language = language_for_path(&path);
+                let by_path = language_for_path(&path);
+                let language = if by_path != "text" {
+                    by_path
+                } else {
+                    super::detect_language_from_shebang(&text).unwrap_or("text")
+                };
                 let indent = config.indent(lyrel_document::text::detect_indent(&text, language));
                 (
                     self.create(
@@ -666,15 +696,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -723,15 +758,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -779,15 +819,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -831,15 +876,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -883,15 +933,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -914,10 +969,16 @@ impl EditorBuffers {
         access: Access<E>,
         edited: Edited<E>,
     ) -> BufferId {
+        let shebang_language = super::detect_language_from_shebang(&text);
         let language = if untitled.is_some() {
-            "text"
+            shebang_language.unwrap_or("text")
         } else {
-            language_for_path(&path)
+            let by_path = language_for_path(&path);
+            if by_path != "text" {
+                by_path
+            } else {
+                shebang_language.unwrap_or("text")
+            }
         };
         let cfg = cx.global::<lyrel_ui_base::config::Config>();
         let wrap = cfg.editor_soft_wrap;
@@ -1082,6 +1143,7 @@ impl EditorBuffers {
                     .soft_wrap(wrap)
                     .context_menu(false)
                     .default_value(text);
+                state.set_highlighter_factory(crate::highlighter::hybrid_highlighter_factory(), cx);
                 // Base's default bar only appears while scrolling. A document
                 // keeps its bars visible so a horizontally overflowing line —
                 // and the vertical position — stay discoverable at rest.
@@ -1102,6 +1164,15 @@ impl EditorBuffers {
             let observe = cx.observe(&input, |_, _, cx| cx.notify());
             (EditorInput::Code(input), Some(popups), sub, observe)
         };
+        let edits_sub = input.code().map(|code_input| {
+            cx.subscribe_in(
+                code_input,
+                window,
+                move |view, _, ev: &gpui_kit::component::input::InputEditsEvent, _, _cx| {
+                    access(view).record_input_edits(id, ev.edits());
+                },
+            )
+        });
         // `create` only builds text inputs; a picture goes through
         // `create_image`, so the text capability is always here.
         let saved = {
@@ -1132,15 +1203,20 @@ impl EditorBuffers {
             saving: false,
             save_pending: false,
             save_as_pending: None,
+            auto_save_seq: 0,
             reload_seq: 0,
             reload_request: 0,
             drawio_flush: None,
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language,
             gutter: gutter::BufferGutter::default(),
             popups,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: edits_sub,
             _observe: observe,
         });
         id
@@ -1646,8 +1722,7 @@ impl EditorBuffers {
             };
             file.reload_seq = file.reload_seq.wrapping_add(1);
             file.reload_request = file.reload_request.wrapping_add(1);
-            file.input
-                .set_highlighter(language_for_path(&file.path), cx);
+            file.input.set_highlighter(file.language().to_owned(), cx);
             let source_only = file
                 .path
                 .extension()

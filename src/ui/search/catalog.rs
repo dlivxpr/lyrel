@@ -89,6 +89,10 @@ impl ActionCatalog {
                         L10nKey::CmdEditorRemoveSurroundingBrackets,
                         CommandKind::EditorRemoveSurroundingBrackets,
                     ),
+                    Item::localized(
+                        L10nKey::LspToggleWorkspace,
+                        CommandKind::EditorToggleWorkspaceLsp,
+                    ),
                 ]
                 .into_iter()
                 .map(|item| item.in_group(CommandGroup::View)),
