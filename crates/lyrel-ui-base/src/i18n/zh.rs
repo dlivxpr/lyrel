@@ -2522,6 +2522,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspGoToDefinition => "转到定义",
         L10nKey::LspQuickFix => "快速修复",
         L10nKey::LspFormatDocument => "格式化文档",
+        L10nKey::LspSignatureHelp => "触发参数提示",
         L10nKey::LspRenameSymbol => "重命名符号",
         L10nKey::LspRenameSymbolAction => "重命名符号",
         L10nKey::LspRenamePlaceholder => "{name} 的新名称",

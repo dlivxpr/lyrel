@@ -427,8 +427,7 @@ impl EditorPanelState {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let f = self.active_lsp_file(code)?;
-        let snapshot =
-            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)?;
+        let snapshot = LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)?;
 
         let label = snapshot.capsule_label();
         let dot_color = if !snapshot.host_supported {

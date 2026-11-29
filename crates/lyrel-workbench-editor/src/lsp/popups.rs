@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::EntityInputHandler as _;
 use gpui_kit::Focusable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{CompletionProvider, EditorState, InputEvent};
 use gpui_kit::component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_kit::component::text::TextView;
@@ -14,11 +15,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Bounds, Context, Div, Element, ElementId, Entity,
-    GlobalElementId, InspectorElementId, LayoutId, Pixels, Stateful, Style, Subscription, Task,
-    WeakEntity, Window, anchored, deferred, div, point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Context, Div, Element, ElementId, Entity, FontWeight,
+    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, LayoutId, Pixels, SharedString,
+    Stateful, StrikethroughStyle, Style, StyledText, Subscription, Task, WeakEntity, Window,
+    anchored, deferred, div, point, px, size,
 };
-use lsp_types::{CompletionItem, CompletionResponse, CompletionTextEdit, TextEdit};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionItemTag, CompletionResponse, CompletionTextEdit,
+    TextEdit,
+};
 
 use super::providers::LspProvider;
 
@@ -30,6 +35,207 @@ pub fn init(cx: &mut App) {
     )]);
 }
 
+/// Minimum viewport width (in logical pixels) to render completion
+/// documentation side-by-side next to the candidate list.
+pub const COMPLETION_SIDE_BY_SIDE_MIN_WIDTH: f32 = 520.0;
+
+/// Semantic theme color role for a completion item kind badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionKindColor {
+    Accent,
+    Success,
+    Warning,
+    Info,
+    Muted,
+}
+
+/// Compact badge metadata for a completion candidate's [`CompletionItemKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompletionKindBadge {
+    pub glyph: &'static str,
+    pub color: CompletionKindColor,
+}
+
+/// Maps an LSP [`CompletionItemKind`] to a compact glyph and semantic color role.
+pub fn completion_kind_badge(kind: Option<CompletionItemKind>) -> CompletionKindBadge {
+    let badge = |glyph, color| CompletionKindBadge { glyph, color };
+    match kind {
+        Some(CompletionItemKind::FUNCTION) => badge("fn", CompletionKindColor::Accent),
+        Some(CompletionItemKind::METHOD) => badge("m", CompletionKindColor::Accent),
+        Some(CompletionItemKind::CONSTRUCTOR) => badge("ct", CompletionKindColor::Accent),
+        Some(CompletionItemKind::STRUCT) => badge("st", CompletionKindColor::Success),
+        Some(CompletionItemKind::CLASS) => badge("cl", CompletionKindColor::Success),
+        Some(CompletionItemKind::INTERFACE) => badge("in", CompletionKindColor::Success),
+        Some(CompletionItemKind::ENUM) => badge("en", CompletionKindColor::Success),
+        Some(CompletionItemKind::TYPE_PARAMETER) => badge("tp", CompletionKindColor::Success),
+        Some(CompletionItemKind::MODULE) => badge("md", CompletionKindColor::Success),
+        Some(CompletionItemKind::VARIABLE) => badge("vr", CompletionKindColor::Info),
+        Some(CompletionItemKind::FIELD) => badge("fd", CompletionKindColor::Info),
+        Some(CompletionItemKind::PROPERTY) => badge("pr", CompletionKindColor::Info),
+        Some(CompletionItemKind::ENUM_MEMBER) => badge("em", CompletionKindColor::Info),
+        Some(CompletionItemKind::CONSTANT) => badge("cn", CompletionKindColor::Info),
+        Some(CompletionItemKind::VALUE) => badge("vl", CompletionKindColor::Info),
+        Some(CompletionItemKind::UNIT) => badge("un", CompletionKindColor::Info),
+        Some(CompletionItemKind::KEYWORD) => badge("kw", CompletionKindColor::Warning),
+        Some(CompletionItemKind::OPERATOR) => badge("op", CompletionKindColor::Warning),
+        Some(CompletionItemKind::EVENT) => badge("ev", CompletionKindColor::Warning),
+        Some(CompletionItemKind::SNIPPET) => badge("sn", CompletionKindColor::Warning),
+        Some(CompletionItemKind::TEXT) => badge("tx", CompletionKindColor::Muted),
+        Some(CompletionItemKind::FILE) => badge("fl", CompletionKindColor::Muted),
+        Some(CompletionItemKind::FOLDER) => badge("dr", CompletionKindColor::Muted),
+        Some(CompletionItemKind::REFERENCE) => badge("rf", CompletionKindColor::Muted),
+        Some(CompletionItemKind::COLOR) => badge("co", CompletionKindColor::Muted),
+        _ => badge("·", CompletionKindColor::Muted),
+    }
+}
+
+/// Whether `item` is marked deprecated via `deprecated: Some(true)` or
+/// `CompletionItemTag::DEPRECATED`.
+#[allow(deprecated)]
+pub fn is_deprecated(item: &CompletionItem) -> bool {
+    item.deprecated == Some(true)
+        || item
+            .tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(&CompletionItemTag::DEPRECATED))
+}
+
+/// Computes merged UTF-8 byte ranges in `label` that match `query`
+/// (case-insensitive contiguous substring match preferred, falling back to
+/// greedy subsequence fuzzy match).
+pub fn match_positions(label: &str, query: &str) -> Vec<Range<usize>> {
+    if label.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    let query_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+    // Map each label character to its UTF-8 byte range and lowercased primary char.
+    let label_chars: Vec<(usize, usize, char)> = label
+        .char_indices()
+        .map(|(start, ch)| {
+            let lowered = ch.to_lowercase().next().unwrap_or(ch);
+            (start, start + ch.len_utf8(), lowered)
+        })
+        .collect();
+
+    // Prefer a contiguous case-insensitive match when available.
+    if query_chars.len() <= label_chars.len() {
+        for start_ix in 0..=(label_chars.len() - query_chars.len()) {
+            if label_chars[start_ix..start_ix + query_chars.len()]
+                .iter()
+                .zip(query_chars.iter())
+                .all(|((_, _, lc), qc)| lc == qc)
+            {
+                let start = label_chars[start_ix].0;
+                let end = label_chars[start_ix + query_chars.len() - 1].1;
+                return vec![start..end];
+            }
+        }
+    }
+
+    // Fall back to ordered fuzzy subsequence matching.
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut qi = 0;
+    for &(start, end, lc) in &label_chars {
+        if lc == query_chars[qi] {
+            if let Some(last) = ranges.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                ranges.push(start..end);
+            }
+            qi += 1;
+            if qi == query_chars.len() {
+                return ranges;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Layout mode for completion popup + documentation pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionLayoutMode {
+    SideBySide,
+    Stacked,
+}
+
+/// Chooses side-by-side documentation layout when viewport width permits,
+/// falling back to stacked layout on narrow viewports.
+pub fn completion_layout_mode(available_width: Pixels) -> CompletionLayoutMode {
+    if available_width >= px(COMPLETION_SIDE_BY_SIDE_MIN_WIDTH) {
+        CompletionLayoutMode::SideBySide
+    } else {
+        CompletionLayoutMode::Stacked
+    }
+}
+
+fn label_highlights(
+    label_len: usize,
+    matches: &[Range<usize>],
+    deprecated: bool,
+    accent: Hsla,
+    muted: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if !deprecated {
+        return matches
+            .iter()
+            .map(|r| {
+                (
+                    r.clone(),
+                    HighlightStyle {
+                        color: Some(accent),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+    }
+    let strike = Some(StrikethroughStyle {
+        thickness: px(1.),
+        color: None,
+    });
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for r in matches {
+        if r.start > cursor {
+            out.push((
+                cursor..r.start,
+                HighlightStyle {
+                    color: Some(muted),
+                    strikethrough: strike,
+                    ..Default::default()
+                },
+            ));
+        }
+        out.push((
+            r.clone(),
+            HighlightStyle {
+                color: Some(accent),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                strikethrough: strike,
+                ..Default::default()
+            },
+        ));
+        cursor = r.end;
+    }
+    if cursor < label_len {
+        out.push((
+            cursor..label_len,
+            HighlightStyle {
+                color: Some(muted),
+                strikethrough: strike,
+                ..Default::default()
+            },
+        ));
+    }
+    out
+}
+
 struct Candidate {
     item: CompletionItem,
     // Only raw server items may enter resolve_completion: its result already
@@ -39,6 +245,7 @@ struct Candidate {
 
 struct Candidates {
     items: Vec<Candidate>,
+    query: String,
     selected: Option<IndexPath>,
     selection_seq: u64,
 }
@@ -67,18 +274,62 @@ impl ListDelegate for Candidates {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let item = &self.items.get(ix.row)?.item;
+        let badge = completion_kind_badge(item.kind);
+        let badge_fg = match badge.color {
+            CompletionKindColor::Accent => cx.theme().accent,
+            CompletionKindColor::Success => cx.theme().success,
+            CompletionKindColor::Warning => cx.theme().warning,
+            CompletionKindColor::Info => cx.theme().info,
+            CompletionKindColor::Muted => cx.theme().muted_foreground,
+        };
+        let deprecated = is_deprecated(item);
+        let matches = match_positions(&item.label, &self.query);
+        let highlights = label_highlights(
+            item.label.len(),
+            &matches,
+            deprecated,
+            cx.theme().accent,
+            cx.theme().muted_foreground,
+        );
+        let styled_label = if highlights.is_empty() {
+            StyledText::new(SharedString::from(item.label.clone()))
+        } else {
+            StyledText::new(SharedString::from(item.label.clone())).with_highlights(highlights)
+        };
         Some(
-            ListItem::new(ix).child(h_flex().gap_3().child(item.label.clone()).when_some(
-                item.detail.clone(),
-                |row, detail| {
-                    row.child(
+            ListItem::new(ix).child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
                         div()
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail),
+                            .flex_none()
+                            .w(px(20.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .bg(badge_fg.opacity(0.14))
+                            .text_color(badge_fg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(badge.glyph),
                     )
-                },
-            )),
+                    .child(div().flex_none().child(styled_label))
+                    .when_some(item.detail.clone(), |row, detail| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        )
+                    }),
+            ),
         )
     }
 }
@@ -88,6 +339,12 @@ struct CompletionTarget {
     text: Rope,
     cursor: usize,
     start: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SignatureHelpState {
+    help: lsp_types::SignatureHelp,
+    active_index: usize,
 }
 
 pub struct EditorPopups {
@@ -103,7 +360,7 @@ pub struct EditorPopups {
     accept_pending: bool,
     suppressed_text: Option<Rope>,
     pub signature_seq: u64,
-    signature: Option<String>,
+    signature: Option<SignatureHelpState>,
     signature_pending: bool,
     observed_text: Rope,
     observed_cursor: usize,
@@ -116,6 +373,7 @@ impl EditorPopups {
             ListState::new(
                 Candidates {
                     items: Vec::new(),
+                    query: String::new(),
                     selected: None,
                     selection_seq: 0,
                 },
@@ -238,10 +496,48 @@ impl EditorPopups {
         self.signature_pending = true;
         self.signature_seq
     }
-    pub fn show_signature(&mut self, markdown: Option<String>, cx: &mut Context<Self>) {
+    pub fn show_signature_help(
+        &mut self,
+        help: Option<lsp_types::SignatureHelp>,
+        cx: &mut Context<Self>,
+    ) {
         self.signature_pending = false;
-        self.signature = markdown;
+        self.signature = help.filter(|h| !h.signatures.is_empty()).map(|help| {
+            let active_index = (help.active_signature.unwrap_or(0) as usize)
+                .min(help.signatures.len().saturating_sub(1));
+            SignatureHelpState { help, active_index }
+        });
         cx.notify();
+    }
+    /// Returns `(active_index, total_signatures)` when signature help is open.
+    pub fn active_signature_index(&self) -> Option<(usize, usize)> {
+        self.signature
+            .as_ref()
+            .map(|s| (s.active_index, s.help.signatures.len()))
+    }
+    /// Renders the currently selected signature overload as Markdown.
+    pub fn signature_markdown(&self) -> Option<String> {
+        self.signature
+            .as_ref()
+            .and_then(|s| super::signature::markdown_for_index(&s.help, s.active_index, true))
+    }
+    /// Cycles through overloaded signatures by `delta` (`+1` next, `-1` prev)
+    /// when signature help has multiple overloads and completion is not active.
+    pub fn cycle_signature(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.target.is_some() && !self.list.read(cx).delegate().items.is_empty() {
+            return false;
+        }
+        let Some(state) = self.signature.as_mut() else {
+            return false;
+        };
+        let len = state.help.signatures.len();
+        if len <= 1 {
+            return false;
+        }
+        state.active_index =
+            (state.active_index as isize + delta).rem_euclid(len as isize) as usize;
+        cx.notify();
+        true
     }
 
     fn dismiss_completions(&mut self, cx: &mut Context<Self>) {
@@ -301,6 +597,7 @@ impl EditorPopups {
         let text = state.text().clone();
         let cursor = state.cursor();
         let start = super::providers::completion_prefix_start(&text, cursor);
+        let query = text.slice(start..cursor).to_string();
         let target = CompletionTarget {
             text: text.clone(),
             cursor,
@@ -314,7 +611,9 @@ impl EditorPopups {
         self.highlight_seq += 1;
         self.accept_pending = false;
         self.list.update(cx, |list, cx| {
-            list.delegate_mut().items.clear();
+            let delegate = list.delegate_mut();
+            delegate.items.clear();
+            delegate.query = query.clone();
             list.set_selected_index(None, window, cx);
             cx.notify();
         });
@@ -577,10 +876,20 @@ impl EditorPopups {
         });
         let root = capture!(root, IndentInline, |popup: &mut Self, window, cx| popup
             .accept(window, cx));
-        let root = capture!(root, MoveUp, |popup: &mut Self, window, cx| popup
-            .navigate(false, window, cx));
-        let root = capture!(root, MoveDown, |popup: &mut Self, window, cx| popup
-            .navigate(true, window, cx));
+        let root = capture!(
+            root,
+            MoveUp,
+            |popup: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                popup.navigate(false, window, cx) || popup.cycle_signature(-1, cx)
+            }
+        );
+        let root = capture!(
+            root,
+            MoveDown,
+            |popup: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                popup.navigate(true, window, cx) || popup.cycle_signature(1, cx)
+            }
+        );
         let root = capture!(
             root,
             Escape,
@@ -672,48 +981,170 @@ impl Render for EditorPopups {
             return gpui_kit::Empty.into_any_element();
         }
         let completion = self.target.is_some() && !self.list.read(cx).delegate().items.is_empty();
-        let documentation = if completion {
+        let (selected_detail, documentation, sig_header) = if completion {
             let list = self.list.read(cx);
-            list.selected_index()
+            let item = list
+                .selected_index()
                 .and_then(|ix| list.delegate().items.get(ix.row))
-                .and_then(|candidate| candidate.item.documentation.as_ref())
+                .map(|candidate| &candidate.item);
+            let detail = item.and_then(|item| item.detail.clone());
+            let doc = item
+                .and_then(|item| item.documentation.as_ref())
                 .map(|doc| match doc {
                     lsp_types::Documentation::String(text) => text.clone(),
                     lsp_types::Documentation::MarkupContent(content) => content.value.clone(),
-                })
+                });
+            (detail, doc, None)
+        } else if let Some(sig) = &self.signature {
+            let total = sig.help.signatures.len();
+            let header = (total > 1).then_some((sig.active_index, total));
+            let doc = super::signature::markdown_for_index(&sig.help, sig.active_index, false);
+            (None, doc, header)
         } else {
-            self.signature.clone()
+            (None, None, None)
         };
         if !completion && documentation.is_none() {
             return gpui_kit::Empty.into_any_element();
         }
         let popup = cx.weak_entity();
-        let card = v_flex()
-            .id("editor-lsp-popup")
-            .occlude()
-            .w_80()
-            .max_h_80()
-            .overflow_hidden()
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .shadow_lg()
-            .when(completion, |card| {
-                card.child(List::new(&self.list).small().max_h_64())
-            })
-            .when_some(documentation, |card, text| {
-                card.child(
-                    div().p_2().child(
+        let layout_mode = completion_layout_mode(window.viewport_size().width);
+        let card = if completion {
+            let doc_pane = documentation.map(|text| {
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .when_some(selected_detail, |pane, detail| {
+                        pane.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .pb_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(detail),
+                        )
+                    })
+                    .child(
                         TextView::markdown("editor-lsp-documentation", text)
                             .style(lyrel_ui_base::display::markdown_style(cx)),
-                    ),
-                )
-            })
-            .on_mouse_down_out(move |_, _, cx| {
-                let _ = popup.update(cx, |popup, cx| popup.dismiss_all(cx));
+                    )
             });
+            match layout_mode {
+                CompletionLayoutMode::SideBySide => h_flex()
+                    .id("editor-lsp-popup")
+                    .occlude()
+                    .items_stretch()
+                    .max_h_80()
+                    .overflow_hidden()
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().popover_foreground)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .shadow_lg()
+                    .child(div().w_80().child(List::new(&self.list).small().max_h_80()))
+                    .when_some(doc_pane, |card, pane| {
+                        card.child(
+                            div()
+                                .w_72()
+                                .max_h_80()
+                                .overflow_hidden()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(pane),
+                        )
+                    }),
+                CompletionLayoutMode::Stacked => v_flex()
+                    .id("editor-lsp-popup")
+                    .occlude()
+                    .w_80()
+                    .max_h_80()
+                    .overflow_hidden()
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().popover_foreground)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .shadow_lg()
+                    .child(List::new(&self.list).small().max_h_64())
+                    .when_some(doc_pane, |card, pane| {
+                        card.child(
+                            div()
+                                .max_h_40()
+                                .overflow_hidden()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(pane),
+                        )
+                    }),
+            }
+        } else {
+            let prev_popup = popup.clone();
+            let next_popup = popup.clone();
+            v_flex()
+                .id("editor-lsp-popup")
+                .occlude()
+                .w_80()
+                .max_h_80()
+                .overflow_hidden()
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .shadow_lg()
+                .when_some(sig_header, |card, (active_index, total)| {
+                    card.child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .font_features(lyrel_ui_base::display::tabular_figures())
+                            .child(
+                                Button::new("editor-lsp-signature-prev")
+                                    .ghost()
+                                    .xsmall()
+                                    .child("‹")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = prev_popup.update(cx, |popup, cx| {
+                                            popup.cycle_signature(-1, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{}/{}", active_index + 1, total)),
+                            )
+                            .child(
+                                Button::new("editor-lsp-signature-next")
+                                    .ghost()
+                                    .xsmall()
+                                    .child("›")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = next_popup.update(cx, |popup, cx| {
+                                            popup.cycle_signature(1, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .when_some(documentation, |card, text| {
+                    card.child(
+                        div().p_2().child(
+                            TextView::markdown("editor-lsp-documentation", text)
+                                .style(lyrel_ui_base::display::markdown_style(cx)),
+                        ),
+                    )
+                })
+        }
+        .on_mouse_down_out(move |_, _, cx| {
+            let _ = popup.update(cx, |popup, cx| popup.dismiss_all(cx));
+        });
         deferred(PopupAtCaret {
             input: self.input.clone(),
             content: Some(card.into_any_element()),
@@ -999,6 +1430,7 @@ mod tests {
                     symbols_seq: 0,
                     diagnostics_by_server: std::collections::HashMap::new(),
                     problems: (0, 0),
+                    gutter_decorations: None,
                 },
             );
             super::super::providers::install(
@@ -1552,5 +1984,207 @@ mod tests {
             ..item
         };
         assert!(completion_edit(&text, 4..6, overlapping).is_none());
+    }
+
+    #[test]
+    fn completion_kind_badge_maps_semantic_kinds() {
+        assert_eq!(
+            completion_kind_badge(Some(CompletionItemKind::FUNCTION)),
+            CompletionKindBadge {
+                glyph: "fn",
+                color: CompletionKindColor::Accent,
+            }
+        );
+        assert_eq!(
+            completion_kind_badge(Some(CompletionItemKind::STRUCT)),
+            CompletionKindBadge {
+                glyph: "st",
+                color: CompletionKindColor::Success,
+            }
+        );
+        assert_eq!(
+            completion_kind_badge(Some(CompletionItemKind::VARIABLE)),
+            CompletionKindBadge {
+                glyph: "vr",
+                color: CompletionKindColor::Info,
+            }
+        );
+        assert_eq!(
+            completion_kind_badge(Some(CompletionItemKind::KEYWORD)),
+            CompletionKindBadge {
+                glyph: "kw",
+                color: CompletionKindColor::Warning,
+            }
+        );
+        assert_eq!(
+            completion_kind_badge(Some(CompletionItemKind::SNIPPET)),
+            CompletionKindBadge {
+                glyph: "sn",
+                color: CompletionKindColor::Warning,
+            }
+        );
+        assert_eq!(
+            completion_kind_badge(None),
+            CompletionKindBadge {
+                glyph: "·",
+                color: CompletionKindColor::Muted,
+            }
+        );
+    }
+
+    #[test]
+    fn match_positions_highlights_prefix_substring_fuzzy_and_utf8() {
+        assert!(match_positions("println", "").is_empty());
+        assert_eq!(match_positions("println", "pri"), vec![0..3]);
+        assert_eq!(match_positions("my_foo_bar", "FOO"), vec![3..6]);
+        // Fuzzy subsequence merges adjacent characters and keeps gaps separate.
+        assert_eq!(match_positions("split_off", "sof"), vec![0..1, 6..8]);
+        assert!(match_positions("alpha", "xyz").is_empty());
+        // UTF-8 safe byte boundaries.
+        let label = "中文_abc";
+        let ranges = match_positions(label, "文a");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&label[ranges[0].clone()], "文");
+        assert_eq!(&label[ranges[1].clone()], "a");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_detection_supports_flag_and_tags() {
+        let plain = CompletionItem {
+            label: "fresh".into(),
+            ..Default::default()
+        };
+        assert!(!is_deprecated(&plain));
+
+        let by_flag = CompletionItem {
+            label: "old_flag".into(),
+            deprecated: Some(true),
+            ..Default::default()
+        };
+        assert!(is_deprecated(&by_flag));
+
+        let by_tag = CompletionItem {
+            label: "old_tag".into(),
+            tags: Some(vec![CompletionItemTag::DEPRECATED]),
+            ..Default::default()
+        };
+        assert!(is_deprecated(&by_tag));
+    }
+
+    #[test]
+    fn completion_layout_switches_between_side_by_side_and_stacked() {
+        assert_eq!(
+            completion_layout_mode(px(520.)),
+            CompletionLayoutMode::SideBySide
+        );
+        assert_eq!(
+            completion_layout_mode(px(900.)),
+            CompletionLayoutMode::SideBySide
+        );
+        assert_eq!(
+            completion_layout_mode(px(519.5)),
+            CompletionLayoutMode::Stacked
+        );
+        assert_eq!(
+            completion_layout_mode(px(360.)),
+            CompletionLayoutMode::Stacked
+        );
+    }
+
+    #[test]
+    fn deprecated_label_highlights_cover_full_label_without_overlaps() {
+        let accent = gpui_kit::hsla(0.6, 0.8, 0.5, 1.0);
+        let muted = gpui_kit::hsla(0.0, 0.0, 0.5, 1.0);
+        let matches = match_positions("split_off", "sof");
+        let runs = label_highlights("split_off".len(), &matches, true, accent, muted);
+        assert_eq!(runs.first().unwrap().0.start, 0);
+        assert_eq!(runs.last().unwrap().0.end, "split_off".len());
+        for pair in runs.windows(2) {
+            assert_eq!(pair[0].0.end, pair[1].0.start);
+        }
+        assert!(runs.iter().all(|(_, s)| s.strikethrough.is_some()));
+        assert!(
+            runs.iter()
+                .any(|(r, s)| *r == (6..8) && s.color == Some(accent))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn signature_help_overload_cycling_wraps_forward_and_backward_with_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lsp_types::{SignatureHelp, SignatureInformation};
+
+        let s = popup_setup_with_text(cx, "foo(1);\n");
+        let help = SignatureHelp {
+            signatures: vec![
+                SignatureInformation {
+                    label: "fn foo(a: i32)".into(),
+                    documentation: None,
+                    parameters: None,
+                    active_parameter: None,
+                },
+                SignatureInformation {
+                    label: "fn foo(a: i32, b: i32)".into(),
+                    documentation: None,
+                    parameters: None,
+                    active_parameter: None,
+                },
+                SignatureInformation {
+                    label: "fn foo(a: &str)".into(),
+                    documentation: None,
+                    parameters: None,
+                    active_parameter: None,
+                },
+            ],
+            active_signature: Some(0),
+            active_parameter: Some(0),
+        };
+        cx.update(|cx| {
+            s.popup
+                .update(cx, |popup, cx| popup.show_signature_help(Some(help), cx));
+            assert_eq!(s.popup.read(cx).active_signature_index(), Some((0, 3)));
+            assert!(
+                s.popup
+                    .read(cx)
+                    .signature_markdown()
+                    .unwrap()
+                    .contains("1/3  fn foo(a: i32)")
+            );
+        });
+
+        // Down cycles 0 -> 1 -> 2 -> 0.
+        for expected in [1, 2, 0] {
+            cx.update_window(s.window.into(), |_, window, cx| window.press("down", cx))
+                .unwrap();
+            cx.update(|cx| {
+                assert_eq!(
+                    s.popup.read(cx).active_signature_index(),
+                    Some((expected, 3))
+                );
+            });
+        }
+
+        // Up cycles 0 -> 2 -> 1 -> 0.
+        for expected in [2, 1, 0] {
+            cx.update_window(s.window.into(), |_, window, cx| window.press("up", cx))
+                .unwrap();
+            cx.update(|cx| {
+                assert_eq!(
+                    s.popup.read(cx).active_signature_index(),
+                    Some((expected, 3))
+                );
+            });
+        }
+
+        // Escape dismisses signature help.
+        cx.update_window(s.window.into(), |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert_eq!(s.popup.read(cx).active_signature_index(), None);
+            assert!(!s.popup.read(cx).signature_visible());
+        });
     }
 }

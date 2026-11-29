@@ -425,6 +425,13 @@ impl LyrelApp {
             }
             this.lsp_find_references(window, cx)
         }))
+        .on_action(cx.listener(|this, _: &EditorSignatureHelp, window, cx| {
+            if !this.editor_has_focus(window, cx) {
+                cx.propagate();
+                return;
+            }
+            this.lsp_trigger_signature_help(window, cx)
+        }))
         .on_action(
             cx.listener(|this, _: &EditorNewFile, window, cx| this.editor_new_file(window, cx)),
         )

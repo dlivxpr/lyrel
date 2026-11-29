@@ -2798,6 +2798,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspGoToDefinition => "Go to Definition",
         L10nKey::LspQuickFix => "Quick Fix",
         L10nKey::LspFormatDocument => "Format Document",
+        L10nKey::LspSignatureHelp => "Trigger Signature Help",
         L10nKey::LspRenameSymbol => "Rename symbol",
         L10nKey::LspRenameSymbolAction => "Rename Symbol",
         L10nKey::LspRenamePlaceholder => "New name for {name}",
