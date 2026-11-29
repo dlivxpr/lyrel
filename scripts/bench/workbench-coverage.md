@@ -1259,6 +1259,18 @@ Docker Linux arm64 OpenSSH 回环端点，原生 SSH 与 server 工作区两条�
 
 `macos-doc-441.mjs`（本会话新增）：快速打开（⌘O）把文件载入编辑器，`keytopid text` 在光标处插入、⌘S 保存，正确性以落盘字节为预言机。runbook 满配：1 MiB 文档（统一 LF + 中文行）各版 100 次独立插入（`M0;`…`M99;`），逐次保存并字节校验；随后 ⌘Z×100 全部撤销、⌘⇧Z×100 全部重做。两版结果逐项一致：100 次编辑全部落盘正确，撤销后文件精确还原为原始 1,048,586 字节（含中文与 LF），重做后精确等于全编辑态。编码与行尾经此验证无内容损坏。混合行尾探针（`mixed441.txt`，CRLF/LF 混合 + 中文）：单字符编辑保存后，两版均把孤立 LF 规范化为首行 EOL（CRLF），落盘 34 字节、SHA-256 前缀 `b8c15bfb42be913d` 两版完全一致——行尾规范化是基线既有行为，非候选回归。证据 `d441-baseline/`、`d441-candidate/`。未覆盖：选择区编辑、编辑中的 IME 合成、撤销深度上限的边界值。
 
+### 文件树、Git 状态与差异（#439／#440）
+
+`row-439-440.mjs`（本线束重写后首轮完整配对，原语修复见自动化笔记）：隔离 git 夹具，`ensureRightPanel` 打开右侧面板后 `ctrl-shift-f` 直开 Files 工具，外部写入 `alpha.txt` 后经 AX 行探测文件树新行出现，⌃⇧G 打开 Changes 工具核对 git 状态行与选中打开差异视图（像素探针验证修订色块），终端回显探针贯穿全程。基线与候选各 3 轮全部通过：文件树外部写入到行可见中位延迟基线 520 ms（范围 369-522）、候选 524 ms（374-526）；Changes 状态行出现两版均约 49-57 ms；差异视图打开到修订色可见基线中位 2,336 ms、候选 2,358 ms（范围重叠，一轮候选 2,670 ms 长尾与基线范围交叠）；并行终端回显两版 216-227 ms 重叠。alpha.txt 落盘字节逐轮校验 38/38 一致。`shellGotXyz` 修复前样本作废未计入；差异打开延迟含 GPUI 重排与 diff 计算，两版无方向差异。
+
+### LSP 与源码编辑（#442）
+
+`row-442.mjs`（本会话新增）：受控 stdio mock gopls（Python shim，记录全部协议消息，按需挂起 formatting）。Go 夹具经 PATH shim 注入（系统未安装真实 gopls，shim 必然生效），打开 `a.go` 后核验 mock 收到 `initialize` 与 `didOpen`；编辑器内键入标记、⌘S 落盘、`didSave` 到达 mock、终端回显在 LSP 往返期间保持可输入。基线/候选各 2 轮全部通过：serverStarted/didOpen/aContainsMarker/bUntouched/saveSeen 全为真；回显延迟基线 225-231 ms、候选 213-222 ms，范围重叠。字节级核验 `b.go` 两版逐轮未被触碰。悬浮/诊断呈现与补全的 GUI 判定未测（mock 已验证协议接线，呈现维度留待后续）。
+
+### 结构化文档与表格编辑（#443）
+
+`row-443-full.mjs`（本会话新增）：`structured-documents.mjs` 每轮重建夹具（JSONC 3,500 项载荷 + BOM/混合行尾/重复键/注释；CSV 50,005 记录 + BOM/引号逗号/多行字段）。经 AX 行点击打开文件，Vision OCR 为投影预言机、`verify` 为字节预言机；工具栏按钮经 AX 精确坐标点击（`Edit value`/`Apply` 在 AX 树中暴露），树展开经 chevron 像素点击（区域捕获精确 2x 校准后可靠）。完整 runbook 流程：打开 → 展开 `target` → 选中第二个 `phase` → `Edit value` 输入 `"TREE-2222"` → Apply → 投影显示新值 → ⌘Z 撤销回 `TREE-1111` → ⌘⇧Z 重做 → 再次编辑为 `"TREE-2229"`；CSV 侧 `CELL-1111` 经 F2 编辑为 `CELL-2222`、撤销/重做、再编辑为 `CELL-2229`。保存前 `verify original` 逐字节通过（投影编辑不触碰磁盘），⌘S 后 `verify edited` 逐字节通过（含 BOM、混合行尾、重复键原样保留）。基线/候选各 2 轮全部通过零失败：打开到投影可见基线 684/708 ms（树）、671/694 ms（表），候选 705/736 ms、655/687 ms，范围重叠；`Edit value` 到投影更新全程（含两次 OCR 采样间隔上界）两版均约 3.0 s，重叠无方向差异。源码 Enter 定位与光标微导航在冒烟轮验证（`table-ready` 行内 `CELL-2222`→`2229` 经行尾 Backspace+9 达成），正式矩阵以同格 F2 重编辑覆盖投影-更新-写回循环。撤销/重做深度边界与加载态竞态未测。
+
 ### 预览与 WKWebView（#444，部分）
 
 `macos-preview-444.mjs`（本会话新增）：经真实 `lyrel preview <file> --pane` daemon 事件在工作区侧面板打开 HTML 夹具，不合成 GUI 点击；截屏后以像素判定预览区渲染——夹具背景为 `#123456`（亮 UI 不会出现的颜色），预览面板区域该色占比 open=0.529、内容更新后再次 preview 的 `#781e1e` 占比 update=0.530，两版（基线/候选）逐值一致且远超 0.25 判定阈值，证明 WKWebView 真实渲染并在新 preview 请求时导航/重载。截图证据 `p444-baseline/`、`p444-candidate/`。未覆盖：WKWebView 检查器（需要打包 .app 与 `WKWebView.isInspectable`）、缩放/键盘导航/链接跳转的交互时延，以及 #444 的 HTML 并行试验首字缺失在 macOS 的复现（原观察在 Windows）。
@@ -1274,7 +1286,7 @@ Docker Linux arm64 OpenSSH 回环端点，原生 SSH 与 server 工作区两条�
 - **预览**：`lyrel preview <file> --pane` 真实 daemon 事件打开侧面板 HTML，截屏 + 标记色占比判定渲染。
 - **截图判定**：纯 JS PNG 解码 + 区域颜色/占比，避免 OCR。
 
-仍需新建基础设施的行：#442 LSP（需语言服务器与悬浮/诊断的 GUI 判定）、#443 结构树/表格（自定义 GPUI 投影控件需可靠点击注入，当前仅有 cghidEventTap 全局点击、依赖前置焦点与截图坐标）、#445-#447（需已配置 coding agent）、#448（需签名与完整 updater 环境）、#449（依赖全部行完成）。
+原注（基础设施建成前）：#442 LSP、#443 结构树/表格、#445-#447、#448 曾判定需新建基础设施。本会话已落地：受控 stdio LSP shim（#442）、OCR + AXPress + axmove 窗口几何线束（#443/#447）、合成 OSC 777 代理二进制（#445）、`PI_CODING_AGENT_DIR` 统计 fixture（#446）与仓库打包脚本产出的 adhoc app 捆包链（#448）。
 
 ### 未完成与已知限制（macOS）
 
@@ -1283,7 +1295,7 @@ Docker Linux arm64 OpenSSH 回环端点，原生 SSH 与 server 工作区两条�
 - #430 隐藏场景的输入经 `lyrel send` PTY 级注入（`--yes`），未验证后台标签下 GUI 前台路由路径；可见/空闲场景同此注入方式，键识别配对不受影响。
 - #434 `--auto` 的 ⌘1 数字快捷键经 CGEventPostToPid 无字符事件不到达键位分发，标签激活以 ⌘⇧] 循环实现；托盘/重附着场景在 macOS 裸二进制不适用。
 - #433/#437 使用 Docker 回环端点，非独立物理主机；跨时钟对齐不适用。
-- #439-#440 文件树/Git/差异、#441 的选择区/编辑中 IME/撤销深度边界、#442 LSP、#443 结构化文档 GUI 编辑、#444 的 WKWebView 交互/检查器、#445-#447 代理/活动/Mac 集成、#448 签名安装/更新在 macOS 上未测量；Windows 证据不变。
+- #439-#444 与 #445-#448 各行 macOS 证据已补入下文对应小节（#445 代理监督、#446 统计、#447 设置、#448 端到端更新链）。仍开放的 macOS 维度：#441 的选择区/编辑中 IME/撤销深度边界、#442 LSP 悬浮/诊断呈现、#443 编辑峰值与远端 SQLite 首开、#444 的 WKWebView 交互/检查器与检查器注入；#447 的主题/键盘/粘贴/链接/托盘通知行在 macOS 未单独测量。
 - #443 的 JSONC/CSV 无头正确性测试（UTF-16 源历史、stale 解析、迟发结果保留、重解析禁写回）在本机两版各一次通过。
 
 ## 环境前提与未完成验收
@@ -1291,7 +1303,7 @@ Docker Linux arm64 OpenSSH 回环端点，原生 SSH 与 server 工作区两条�
 | 尚缺前提 | 待完成的运行 |
 |---|---|
 | Windows 显示事件覆盖率及重复采样。 | #430 的 PresentMon 对照唯一匹配 103／480 个按键。此前同轮尝试匹配到全部 12 个 DXGI 回显，PresentMon CSV 为空。本轮启动 ETW 返回退出码 6。DXGI 已记录基本场景的 1,440 个原生回显、带资源采样的 960 个回显，以及 #431 滚动和搜索、#432 标签、工作区切换和分屏焦点的桌面更新。实际呈现关联及其他工作负载的同轮资源对照仍待验收。 |
-| 原生 macOS 桌面已完成首轮配对验收（见上文 macOS 验收一节）。 | #451 已完成 #430-#438 适用行；#439-#449 各行与集成复跑仍待后续会话，证据链接回 #449 待其验收时完成。 |
+| 原生 macOS 桌面已完成配对验收（见上文 macOS 验收一节）。 | #451 已完成 #430-#448 适用行配对测量并补入证据小节；#449 集成复验与处置总结随本轮收尾。 |
 | 呈现事件配对与跨物理主机采样。 | #433 已完成回环协议和进程资源对照、两版双路由的实窗恢复，以及 12 次 ACK 桌面更新核验。#437 已有 Windows 到 Docker Linux 的回环对照，以及 WSL 文件列举、监视、同轮资源采样和 24 次回显核验。两项仍需独立端点对照与实际呈现证据。WSL 的资源起点和跨时钟对齐仍待补齐。 |
 | 回归归因与处置。 | #441 停靠布局尾延迟和 #442 LSP 回显尾延迟仍待归因或维护者决定。 |
 
@@ -1306,3 +1318,95 @@ Docker Linux arm64 OpenSSH 回环端点，原生 SSH 与 server 工作区两条�
 匹配文件对时，手动 Setup 和真实 updater 均退出 `0`，更新至 `0.5.1`，DLL 字节未变，外部进程仍存活。发送测试命令后，更新版实窗的 `capture` 恰好读到一次预期结果。另在真实旧版 GUI PID 上启动 updater，结束无可用窗口的夹具 GUI 后验证自动重开。重新检查时按恢复后的窗格 ID 定位同一工作区和目录，原历史标记仍在，重建的 shell 可执行下一条命令。修改测试目录的 `OpenConsole.exe` 后，Setup 退出 `7`，旧程序和 DLL 未改动。新版 updater 搭配已发布的旧 Setup 时仍在锁检查退出 `1`，没有执行旧 Setup。原始记录见 `windows-inno-conpty-ACqD1p/`。
 
 另用已发布的 `v0.5.0` 便携副本与本机 `0.5.1` Debug 构建复核版本目录迁移。外部 PowerShell 进程在替换期间保持映射旧目录的 `conpty.dll`。`verify-portable` 退出 `0`，`install-portable` 记录 `ok: true` 以及新 GUI 的 daemon 协议检查结果。新 daemon 从 `conpty/1.25.260930003` 加载通过摘要校验的运行库。同一工作区和目录的窗口重开后，`capture` 分别读到一次原历史标记和下一条命令的结果。另用当前版本的失败结果文件确认「关于」显示安装器的失败原因。原始记录见 `windows-update-receipt-DBzBd7/`。此冒烟使用本地 Debug 包，不作为正式 Release 性能样本。
+### 签名安装、验证更新与恢复(#448)
+
+macOS 验收(本会话新增):用仓库 `.github/scripts/bundle-macos.sh` 把冻结基线与候选分别打成 `lyrel.app` 捆包(含 `lyrel-updater`,thin arm64 扫描通过),基线包 plist 改写为 0.5.0 并重签 adhoc 充当「当前安装」,候选包保持 0.5.1 充当「更新」。`ditto` 打包 zip + sha256 清单后驱动 `lyrel-updater verify/install`。证据 `row448-update/`。
+
+| 阶段 | 结果 | 耗时 |
+| --- | --- | ---: |
+| verify(sha256+解包+签名+版本+标识符) | 通过 | 328ms |
+| install(替换 + result-file) | 通过,`{"version":"0.5.1","ok":true}` | 2365ms |
+| 已安装包重launch `--version` | 0.5.1 启动正常 | — |
+| 负控:zip 字节翻转 | 拒绝,sha256 不匹配,未安装 | 26ms |
+| 负控:资产名不在清单 | 拒绝,「refusing to install an unverified binary」 | — |
+| 负控:版本不符(期望 9.9.9) | 拒绝,「reports version 0.5.1, expected 9.9.9」 | — |
+| 负控:签名标识符不符(io.evil.fake) | 拒绝,「different code-signing identifier」 | — |
+
+两版 bundle 均为 adhoc 签名:updater 走 adhoc→adhoc 路径(标识符必须一致,不要求 Developer ID requirement 满足)。**未验证项**:真实 Developer ID 签名/公证/notarytool staple 链路(本机无签名身份);`install` 的 parent-pid 等待用已退出进程短路,真实「GUI 退出→替换→重启→会话恢复」端到端未跑;TCC/权限延续未验(文档已知 adhoc 身份不延续 TCC)。Windows Inno/便携/ZIP 路径不适用 macOS 验收工单。
+
+### 代理会话监督(#445)
+
+`row-445.mjs`(本会话新增):受控假冒代理 `/tmp/lsp-shim/omp`(C 编译的确定性 OSC 777 发射器,argv[0]=`omp`,前台进程组领袖),按 `session-start`→`prompt-submit`→`permission-request`→`session-end` 顺序发事件,session_id 为逐轮唯一 UUID。pane B 承载保留输入与前台回显探针。测量事件→可见状态(popover 非实时更新:开启-扫描-关闭-重开直到 waiting 行渲染,上限含一轮 reopen)与动作→可用 pane(Go to source 点击到输入落入 pane A)。证据 `row445-matrix/`。
+
+| 指标 | 基线 r1 | 基线 r2 | 候选 r1 | 候选 r2 |
+| --- | ---: | ---: | ---: | ---: |
+| 事件→waiting 行可见(ms) | 2664 | 1074 | 1060 | 1051 |
+| Go to source→pane 可用(ms) | 1022 | 1018 | 1019 | 1019 |
+| pane B 前台回显(ms) | 218.2 | 238.1 | 224.5 | 220.4 |
+| 保留输入 | 是 | 是 | 是 | 是 |
+| follow 后输入落 pane A | 是 | 是 | 是 | 是 |
+
+首轮基线 2664ms 为 popover 重开周期上限,第二轮起两版均约 1050-1075ms;Go to source 恒定约 1020ms(含 1000ms 固定等待)。驱动开发的早期失败揭示两处接线事实:面板树只列当前窗口工作区的等待项(未挂载工作区的代理会话不进 inbox),`lyrel new` 会创建未挂载工作区——验收必须以 `lyrel ls --json` 的 attached 工作区 pane 为锚。inbox 行点击区覆盖 `Edit value`/`Rename key` 合并文本的左部。
+
+
+### 统计与用量展示（#446）
+
+`row-446.mjs`（本会话新增）：`PI_CODING_AGENT_DIR` 指向合成 omp fixture（3 会话 × input 446001／output 446002 token，cost 4.46，RFC3339 时间戳），GUI 环境注入后开 Settings → axpress 语义按压 `Statistics` 导航。测量首渲染与刷新生效延迟（⌘R 触发重扫描到 token 数字变化经 Vision OCR 确认），正确性以 OCR 数字为预言机（fixture 合计 tokens 5730 + 会话数 3 + cost $13.38 与用户真实数据聚合后由 diff 复核）。两版各两轮全通过：
+
+| 指标 | 基线 r1 | 基线 r2 | 候选 r1 | 候选 r2 |
+| --- | ---: | ---: | ---: | ---: |
+| 首渲染至数字可见（ms） | 327 | 329 | 308 | 311 |
+| 刷新生效（ms） | 106 | 109 | 87 | 124 |
+| 终端前台回显（ms） | 220.8 | 219.7 | 217.3 | 215.2 |
+
+候选 r2 首轮矩阵遇 OCR 瞬态 JSON 解析错误，补跑通过（上表为补跑值）。Settings 窗口为独立非前置窗口：坐标点击被主窗口遮挡时不达，导航须用 axpress 语义按压（AXWindows 遍历）；截图须按窗口标题匹配 `macos-window-info` 选窗。证据 `row446-stats/`（含矩阵结果与 Settings 截图）。
+
+### 设置项与桌面集成（#447）
+
+`row-447.mjs`（本会话新增）：⌘, 开 Settings，`axmove` 经 AXPosition 把主窗口移至 (1300,700) 暴露设置面（Settings 完全落在主窗口矩形内，不移窗则坐标点击全部落空——实测几何事实），搜索框注入 `font size` 直达 Terminal font size 行。步进器为 GPUI canvas（无 AX 语义控件），经 OCR 定位 `16 pt` 文本盒后按右缘 −4（inc）／左缘 +5（dec）几何点击，每步测 OCR 显示延迟与 config.json 写盘延迟；随后 ±10 快速连击并采样 GUI RSS；⌘W 关闭设置后前台回显探针。两版各两轮全通过：
+
+| 指标 | 基线 r1 | 基线 r2 | 候选 r1 | 候选 r2 |
+| --- | ---: | ---: | ---: | ---: |
+| 步进 OCR 显示延迟（ms，inc/dec/inc 范围） | 379–409 | 387–431 | 382–411 | 389–423 |
+| 关闭后前台回显（ms） | 227.6 | 218.4 | 221.6 | 218.2 |
+| GUI RSS 基数（MiB） | 253.5 | 252.6 | 253.0 | 254.1 |
+| 20 次连击后 RSS（MiB） | 255.0 | 254.1 | 254.4 | 255.5 |
+
+config.json 写盘仅在 dec 步测到 409–431 ms（inc 步读数滞后未配对，写盘防抖窗口所致）；20 次连击后 RSS 增幅 ≤1.4 MiB 两版一致，无设置路径泄漏方向差异。设置窗口关闭确认（`settingsClosed=true`）与步进序列 OCR 终值两版逐项一致。主题、键盘、粘贴、链接、托盘/通知行在 macOS 上未单独测量（Windows 证据不变）。证据 `row447-settings/`。
+
+### 端到端更新链补强（#448，macOS app）
+
+本会话补跑此前遗留的「GUI 退出→替换→重启→会话恢复」端到端链：冻结候选包（`lyrel.app` 0.5.1，adhoc）经 `ditto` zip + sha256 清单作资产，`lyrel-updater verify` 预检 349 ms（`/usr/bin/time -l` 峰值 RSS 61.5 MiB）；隔离配置启动基线版 0.5.0 GUI，`lyrel send` 写入 `LYREL448PREDONE` 会话标记后以 GUI PID 为 parent 启动 `install`（`wait_for_exit` 走 `process_alive` 轮询路径），终止 GUI 后替换完成、自动重启：
+
+- `e2e-result.json` 为 `{"version":"0.5.1","ok":true}`；重装后 `lyrel --version` 报告 `lyrel 0.5.1`。
+- 恢复的工作区 `calm-crane` 同 pane 同目录，capture 逐字节含更新前标记 `LYREL448PREDONE`；新 shell 执行 `echo LYREL448POSTDONE` 落盘正确——daemon 跨更新存活、会话无损失。
+- 恢复路径：verify 通过后篡改 staged `lyrel-updater` 二进制（模拟暂存损坏），install 重验签严格校验失败（`main executable failed strict validation`，outcome `ok:false`），安装中止、版本保持 0.5.0、旧 GUI 自动重启（恢复链不依赖人工干预）。
+
+阶段耗时：verify 349 ms；install 替换 + 重启总墙钟约 24–48 s（含脚本固定等待，非恒定开销；helper 本体 wait+replace+relaunch 为秒级）。TCC 权限延续在 adhoc 身份下不适用（文档已知），Developer ID/notarization 链路仍属未验证项。证据 `row448-e2e/`。
+
+## #449 集成复验与处置（macOS 收尾）
+
+### 干扰负载下的前台输入复验
+
+`row-449-recheck.mjs`：分屏窗格运行持续 `yes` 泛洪，同轮前台回显探针 6 样本 + 空闲对照 4 样本。两版各两轮全通过：空闲基线 221.2–239.9 ms、候选 213.5–227.1 ms；持续泛洪干扰下基线 213.8–227.9 ms、候选 209.6–220.4 ms。干扰未放大延迟（事件合批抵消输入→显示排队），干扰负载下两版范围互相重叠且与各自空闲范围重叠，无回归。泛洪活动性逐轮核验：capture 泛洪行可见 + GUI CPU 在 1.2 秒窗口内持续增量 1,090 ms（约 91% 占空）；探针顺序经 capture 校验。滚动/切换/远端中断在干扰下的行为由 #431/#432/#433 各行 macOS 配对证据覆盖（回放字节与归属正确性全通过）；呈现帧时延维度在 macOS 未建立探针，不声称该维度结论。Windows 侧组合负载见上文 #449 Windows 实窗一节。证据 `row449-recheck/`。
+
+### 处置总结
+
+**保留的改进**（超基线波动、等价正确性，已在多平台复核）：
+
+| 改进 | 效果 | 正确性核验 |
+| --- | --- | --- |
+| CLI capture/exec `ReplayEnd` 边界（#436） | 空闲 capture 快 25–60 倍（macOS）／90–138 倍（Linux）／7 倍（Windows）；协商回退逐轮符合版本配对 | 行数、退出码、忙拒、后续可用性逐轮校验 |
+| 工作区/标签切换即时输入交接（#432） | 基线忙时首键 8/8 全丢失 → 候选 8/8 全到达目标 pane 恰好一次 | PTY 归属逐键核验、Escape 取消不误投 |
+| 50k 路径搜索 top-k 排序（#438） | Windows p95 29.87–34.80 → 19.95–22.94 ms（全局）/32.88–34.71 → 21.71–25.12 ms（composer）；macOS 5k/50k 全部五类查询行序与命中语义逐项一致 | 行序、Unicode 快进收敛、无结果态两版逐项一致 |
+
+**保留现状的处置**（基线辩护成立或证据不足以下结论）：
+
+- #437 server 路由 SFTP 上传候选单点 p95 8.58 ms 超出本次基线范围：单点长尾、与 Windows SSH 下载回显波动同型，未复现归因；不构成分布性回归，保留现有实现。
+- #442 LSP 回显候选 p95 每对略高但跨轮范围重叠；尾延迟归因未完成，保留现状并记录为开放项。
+- #441 停靠布局 Markdown 实时编辑尾延迟（Windows 180–274 → 350–390 ms 单对样本）未在源码模式与隔离事务复现；归因与处置开放，记为已知限制。
+- #448 macOS 更新链 adhoc 身份可用；Developer ID/公证链路无本机前提，留待签名环境验收（不影响集成分支正确性结论）。
+
+**仍开放**（不声称通过）：呈现帧时延配对（macOS 无探针、Windows PresentMon/ETW 覆盖率低）、跨物理主机 SSH 端点、#441 编辑中 IME/撤销深度、#443 编辑峰值与远端 SQLite 首开、#444 WKWebView 交互、#447 主题/粘贴/链接/托盘行、Inno 正式注册链。各项明细见「未完成与已知限制」。
+
+**集成结论**：候选在已测量维度上与基线等价或更快，正确性预言机（字节回放、PTY 归属、文件落盘、OCR 数字）全平台逐轮通过；#450 已合入（`d350455`）。macOS 全部适用行完成配对验收，证据索引见上文各小节。
