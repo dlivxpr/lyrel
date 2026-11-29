@@ -1104,7 +1104,7 @@ impl LyrelApp {
         let (path, requester) = self
             .editor
             .read(cx)
-            .active_local_file(code)
+            .active_lsp_file(code)
             .map(|f| (f.path().to_path_buf(), f.id()))?;
         Some(std::rc::Rc::new(
             move |query: &str, cx: &mut gpui_kit::App| {

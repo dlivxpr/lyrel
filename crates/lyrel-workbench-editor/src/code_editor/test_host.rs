@@ -1,7 +1,9 @@
 use super::*;
 use lyrel_core::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostRead, Meta, Output, SearchHit,
+    StdioProcessHandle, StdioProcessSpec,
 };
+use std::collections::HashMap;
 use std::io;
 use std::sync::{
     Mutex,
@@ -9,6 +11,9 @@ use std::sync::{
     mpsc,
 };
 use std::time::Duration;
+
+pub type StdioSpawner =
+    Arc<dyn Fn(StdioProcessSpec) -> io::Result<StdioProcessHandle> + Send + Sync>;
 
 /// Match the path spelling retained by `EditorBuffers::open`, even when the
 /// runner's temporary directory uses a symlink, junction or Windows 8.3 name.
@@ -61,6 +66,14 @@ pub struct FileHost {
     pub segments: Arc<AtomicUsize>,
     /// Versioned read sessions opened through this host.
     pub open_reads: AtomicUsize,
+    /// Whether this host advertises `lsp-process-v1`.
+    lsp_supported: AtomicBool,
+    /// Executable map for `Host::resolve_executable`.
+    executables: Mutex<HashMap<String, PathBuf>>,
+    /// Optional in-memory spawner for `Host::spawn_stdio`.
+    stdio_spawner: Mutex<Option<StdioSpawner>>,
+    /// Number of `Host::spawn_stdio` calls received by this host.
+    pub stdio_spawns: AtomicUsize,
 }
 
 impl FileHost {
@@ -77,7 +90,26 @@ impl FileHost {
             segment_gate: Arc::new(Mutex::new(None)),
             segments: Arc::new(AtomicUsize::new(0)),
             open_reads: AtomicUsize::new(0),
+            lsp_supported: AtomicBool::new(true),
+            executables: Mutex::new(HashMap::new()),
+            stdio_spawner: Mutex::new(None),
+            stdio_spawns: AtomicUsize::new(0),
         })
+    }
+
+    pub fn set_lsp_supported(&self, supported: bool) {
+        self.lsp_supported.store(supported, Ordering::SeqCst);
+    }
+
+    pub fn register_executable(&self, program: impl Into<String>, path: impl Into<PathBuf>) {
+        self.executables
+            .lock()
+            .unwrap()
+            .insert(program.into(), path.into());
+    }
+
+    pub fn set_stdio_spawner(&self, spawner: StdioSpawner) {
+        *self.stdio_spawner.lock().unwrap() = Some(spawner);
     }
 
     #[cfg(any(test, feature = "test-support", feature = "native-markdown-tests"))]
@@ -284,6 +316,35 @@ impl Host for FileHost {
     }
     fn sqlite_close(&self, view: u64) {
         self.inner.sqlite_close(view)
+    }
+    fn supports_lsp_process(&self) -> bool {
+        self.lsp_supported.load(Ordering::SeqCst)
+    }
+    fn resolve_executable(&self, program: &str) -> io::Result<Option<PathBuf>> {
+        if !self.supports_lsp_process() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "lsp-process-v1 unsupported",
+            ));
+        }
+        Ok(self.executables.lock().unwrap().get(program).cloned())
+    }
+    fn spawn_stdio(&self, spec: StdioProcessSpec) -> io::Result<StdioProcessHandle> {
+        if !self.supports_lsp_process() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "lsp-process-v1 unsupported",
+            ));
+        }
+        self.stdio_spawns.fetch_add(1, Ordering::SeqCst);
+        let spawner = self.stdio_spawner.lock().unwrap().clone();
+        match spawner {
+            Some(spawner) => spawner(spec),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no stdio spawner configured on FileHost",
+            )),
+        }
     }
 }
 

@@ -388,6 +388,19 @@ impl OpenFile {
         Some(LocalFile {
             id: self.id(),
             input: self.input.code()?.clone(),
+            path: self.path.clone(),
+        })
+    }
+
+    /// Any saved code buffer (local or remote), as the Host-backed LSP engine sees it.
+    pub fn lsp_file(&self) -> Option<LspFile> {
+        if self.untitled.is_some() {
+            return None;
+        }
+        Some(LspFile {
+            id: self.id(),
+            host: self.host.clone(),
+            input: self.input.code()?.clone(),
             popups: self.popups.as_ref()?.clone(),
             path: self.path.clone(),
             language: self.language(),
@@ -396,14 +409,45 @@ impl OpenFile {
     }
 }
 
-/// A saved file on this machine, as the language servers see it.
-pub struct LocalFile {
+/// A saved code buffer on any host (local or remote), as the language servers see it.
+#[derive(Clone)]
+pub struct LspFile {
     pub(crate) id: BufferId,
+    pub(crate) host: SharedHost,
     pub(crate) input: Entity<EditorState>,
     pub(crate) popups: Entity<crate::lsp::popups::EditorPopups>,
     pub(crate) path: PathBuf,
     pub(crate) language: &'static str,
     pub(crate) indent: Indent,
+}
+
+impl LspFile {
+    pub fn id(&self) -> BufferId {
+        self.id
+    }
+
+    pub fn host(&self) -> &SharedHost {
+        &self.host
+    }
+
+    pub fn host_id(&self) -> HostId {
+        self.host.id()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn language(&self) -> &'static str {
+        self.language
+    }
+}
+
+/// A saved file on this machine, as local-only callers see it.
+pub struct LocalFile {
+    pub(crate) id: BufferId,
+    pub(crate) input: Entity<EditorState>,
+    pub(crate) path: PathBuf,
 }
 
 impl LocalFile {
@@ -415,12 +459,10 @@ impl LocalFile {
         &self.path
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn input(&self) -> &Entity<EditorState> {
         &self.input
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn into_input(self) -> Entity<EditorState> {
         self.input
     }
@@ -643,6 +685,8 @@ pub enum EditorPanelEvent {
         root: PathBuf,
         hits: Vec<(crate::lsp::Found, crate::lsp::WorkspaceHit)>,
     },
+    /// Jump to the dedicated Editor (Settings) page (triggered from the LSP status capsule).
+    OpenEditorSettings,
 }
 
 #[derive(Clone, Copy)]
@@ -772,13 +816,22 @@ impl EditorPanelState {
         self.retire_prompts();
     }
 
-    /// Only saved, local files are visible to language servers.
+    /// Saved, local files.
     pub fn local_files(&self) -> Vec<LocalFile> {
         self.buffers.iter().filter_map(OpenFile::local).collect()
     }
 
     pub fn local_file(&self, id: BufferId) -> Option<LocalFile> {
         self.buffers.get(id).and_then(OpenFile::local)
+    }
+
+    /// All saved code buffers (local and remote) visible to the LSP engine.
+    pub fn lsp_files(&self) -> Vec<LspFile> {
+        self.buffers.iter().filter_map(OpenFile::lsp_file).collect()
+    }
+
+    pub fn lsp_file(&self, id: BufferId) -> Option<LspFile> {
+        self.buffers.get(id).and_then(OpenFile::lsp_file)
     }
 }
 
@@ -1330,6 +1383,10 @@ impl EditorPanelState {
 
     pub fn active_local_file(&self, code: &TabCode) -> Option<LocalFile> {
         self.active_file(code).and_then(OpenFile::local)
+    }
+
+    pub fn active_lsp_file(&self, code: &TabCode) -> Option<LspFile> {
+        self.active_file(code).and_then(OpenFile::lsp_file)
     }
 
     /// The host/path the front buffer of `code` lives at, for the status bar.

@@ -9,6 +9,7 @@
 //! The completion, hover and definition hooks run inside the buffer's own
 //! update, so they must not read the buffer: the text they need is handed in.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,9 +24,10 @@ use lsp_types::{
     CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, InsertTextFormat, LocationLink,
 };
+use lyrel_core::host::HostId;
 
 use super::convert::{self, Encoding};
-use super::{DocContext, Freshen, LspStore};
+use super::{DocContext, Freshen, LspCapability, LspStore};
 use crate::code_editor::BufferId;
 use crate::code_editor::EditorPanelState;
 
@@ -37,7 +39,12 @@ pub struct LspProvider {
     /// Every open buffer's text when the code-action menu was last filled:
     /// an action picked from it is applied only if what it edits is
     /// unchanged since.
-    actions_baseline: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, Rope>>>,
+    actions_baseline: std::cell::RefCell<Option<HashMap<PathBuf, Rope>>>,
+    /// Maps each displayed code-action title to `(server_id, original_title)`
+    /// so `perform_code_action` routes resolve/execute back to the originating
+    /// server in multi-server workspaces.
+    action_sources: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    host_id: HostId,
     path: PathBuf,
     /// The buffer this provider serves — always the document's owner.
     buffer: BufferId,
@@ -46,6 +53,7 @@ pub struct LspProvider {
 
 pub fn install(
     buffer: BufferId,
+    host_id: HostId,
     input: &Entity<EditorState>,
     popups: &Entity<super::popups::EditorPopups>,
     path: &Path,
@@ -54,6 +62,8 @@ pub fn install(
 ) {
     let provider = Rc::new(LspProvider {
         actions_baseline: Default::default(),
+        action_sources: Default::default(),
+        host_id,
         path: path.to_path_buf(),
         buffer,
         app,
@@ -89,24 +99,39 @@ pub fn uninstall(input: &Entity<EditorState>, cx: &mut App) {
 }
 
 impl LspProvider {
-    fn context(&self, sync: Freshen<'_>, window: &Window, cx: &mut App) -> Option<DocContext> {
-        LspStore::context(
+    fn context_for(
+        &self,
+        cap: LspCapability,
+        sync: Freshen<'_>,
+        window: &Window,
+        cx: &mut App,
+    ) -> Option<DocContext> {
+        LspStore::context_for_capability(
+            self.host_id,
             &self.path,
             self.buffer,
+            cap,
             sync,
             Some(window.window_handle()),
             cx,
         )
     }
+
     pub fn resolve_completion(
         &self,
         item: lsp_types::CompletionItem,
         text: &Rope,
         cx: &mut App,
     ) -> Task<Result<lsp_types::CompletionItem>> {
-        // Resolving asks nothing of the text, which the caller may be in the
-        // middle of changing: nothing is sent first.
-        let Some(doc) = LspStore::context(&self.path, self.buffer, Freshen::Skip, None, cx) else {
+        let Some(doc) = LspStore::context_for_capability(
+            self.host_id,
+            &self.path,
+            self.buffer,
+            LspCapability::Completion,
+            Freshen::Skip,
+            None,
+            cx,
+        ) else {
             return Task::ready(Err(anyhow::anyhow!(
                 "language server document is no longer available"
             )));
@@ -142,8 +167,15 @@ impl LspProvider {
         text: &Rope,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        let Some(doc) = LspStore::context(&self.path, self.buffer, Freshen::Text(text), None, cx)
-        else {
+        let Some(doc) = LspStore::context_for_capability(
+            self.host_id,
+            &self.path,
+            self.buffer,
+            LspCapability::Completion,
+            Freshen::Text(text),
+            None,
+            cx,
+        ) else {
             return Task::ready(Err(anyhow::anyhow!(
                 "language server document is no longer available"
             )));
@@ -172,16 +204,15 @@ impl CompletionProvider for LspProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let Some(doc) = self.context(Freshen::Text(text), window, cx) else {
+        let Some(doc) =
+            self.context_for(LspCapability::Completion, Freshen::Text(text), window, cx)
+        else {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         };
-        if doc.caps.completion_provider.is_none() {
-            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
-        }
         // Read the preceding scalar at the byte cursor, independently of the
         // server's negotiated position encoding.
         let before = text.chars_at(offset).reversed().next();
-        let triggers = LspStore::completion_triggers(&self.path, cx);
+        let triggers = LspStore::completion_triggers(self.host_id, &self.path, cx);
         let context = match before.map(String::from) {
             Some(c)
                 if trigger.trigger_kind == CompletionTriggerKind::TRIGGER_CHARACTER
@@ -227,7 +258,7 @@ impl CompletionProvider for LspProvider {
         if last.is_alphanumeric() || last == '_' {
             return true;
         }
-        LspStore::completion_triggers(&self.path, cx).contains(&last.to_string())
+        LspStore::completion_triggers(self.host_id, &self.path, cx).contains(&last.to_string())
     }
 }
 
@@ -388,12 +419,10 @@ impl HoverProvider for LspProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
-        let Some(doc) = self.context(Freshen::Text(text), window, cx) else {
+        let Some(doc) = self.context_for(LspCapability::Hover, Freshen::Text(text), window, cx)
+        else {
             return not_available();
         };
-        if doc.caps.hover_provider.is_none() {
-            return not_available();
-        }
         let params = lsp_types::HoverParams {
             text_document_position_params: lsp_types::TextDocumentPositionParams::new(
                 lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
@@ -460,7 +489,9 @@ impl DefinitionProvider for LspProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
-        let Some(doc) = self.context(Freshen::Text(text), window, cx) else {
+        let Some(doc) =
+            self.context_for(LspCapability::Definition, Freshen::Text(text), window, cx)
+        else {
             return not_available();
         };
         let request = definition_request(&doc, text, offset);
@@ -487,7 +518,19 @@ impl LspProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some(path) = super::uri_to_path(&params.uri) else {
+        let doc = LspStore::context(
+            self.host_id,
+            &self.path,
+            self.buffer,
+            Freshen::Skip,
+            None,
+            cx,
+        );
+        let separator = doc
+            .as_ref()
+            .map(|d| d.host.separator())
+            .unwrap_or(std::path::MAIN_SEPARATOR);
+        let Some(path) = super::uri_to_path_for_host(&params.uri, separator) else {
             // An `http:` target and the like: gpui-component opens it.
             return false;
         };
@@ -495,15 +538,16 @@ impl LspProvider {
             .selection
             .map(|range| range.start)
             .unwrap_or_default();
-        let encoding = LspStore::context(&self.path, self.buffer, Freshen::Skip, None, cx)
-            .map(|d| d.encoding)
-            .unwrap_or_default();
+        let (encoding, host) = match doc {
+            Some(d) => (d.encoding, Some(d.host)),
+            None => (Encoding::default(), None),
+        };
         let app = self.app.clone();
         // Deferred: this runs inside the buffer's update, and opening a file
         // — even this same one — updates buffers.
         window.defer(cx, move |window, cx| {
             let _ = app.update(cx, |app, cx| {
-                app.lsp_open_location(path, position, encoding, window, cx)
+                app.lsp_open_location(host, path, position, encoding, window, cx)
             });
         });
         true
@@ -562,67 +606,129 @@ impl CodeActionProvider for LspProvider {
         cx: &mut App,
     ) -> Task<Result<Vec<CodeAction>>> {
         let text = state.read(cx).text().clone();
-        let Some(doc) = self.context(Freshen::Text(&text), window, cx) else {
-            return not_available();
-        };
-        if doc.caps.code_action_provider.is_none() {
+        let docs = LspStore::contexts_for_capability(
+            self.host_id,
+            &self.path,
+            self.buffer,
+            LspCapability::CodeAction,
+            Freshen::Text(&text),
+            Some(window.window_handle()),
+            cx,
+        );
+        if docs.is_empty() {
             return not_available();
         }
-        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(cx));
-        let lsp_range = convert::offsets_to_lsp_range(&text, range, doc.encoding);
-        // The diagnostics the range touches, which is what turns a server's
-        // quick fixes on.
-        let diagnostics = doc
-            .diagnostics
-            .iter()
-            .filter(|d| {
-                d.range.start.line <= lsp_range.end.line && d.range.end.line >= lsp_range.start.line
-            })
-            .cloned()
-            .collect();
-        let params = lsp_types::CodeActionParams {
-            text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
-            range: lsp_range,
-            context: lsp_types::CodeActionContext {
-                diagnostics,
-                only: None,
-                trigger_kind: Some(lsp_types::CodeActionTriggerKind::INVOKED),
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        };
-        let request = doc
-            .client
-            .request::<lsp_types::request::CodeActionRequest>(params);
-        cx.background_spawn(async move {
-            Ok(request
-                .await?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| match a {
-                    CodeActionOrCommand::CodeAction(a) => a,
-                    CodeActionOrCommand::Command(command) => CodeAction {
-                        title: command.title.clone(),
-                        command: Some(command),
-                        ..Default::default()
-                    },
+        *self.actions_baseline.borrow_mut() = Some(LspStore::snapshot(self.host_id, cx));
+        self.action_sources.lock().unwrap().clear();
+
+        let multi = docs.len() > 1;
+        // Fire all server requests concurrently before awaiting.
+        let mut pending = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let lsp_range = convert::offsets_to_lsp_range(&text, range.clone(), doc.encoding);
+            let diagnostics = doc
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.range.start.line <= lsp_range.end.line
+                        && d.range.end.line >= lsp_range.start.line
                 })
-                .filter(|a| a.disabled.is_none())
-                .collect())
+                .cloned()
+                .collect();
+            let params = lsp_types::CodeActionParams {
+                text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+                range: lsp_range,
+                context: lsp_types::CodeActionContext {
+                    diagnostics,
+                    only: None,
+                    trigger_kind: Some(lsp_types::CodeActionTriggerKind::INVOKED),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            let req = doc
+                .client
+                .request::<lsp_types::request::CodeActionRequest>(params);
+            pending.push((doc.server_id, doc.server_name, req));
+        }
+
+        let sources_out = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let sources_bg = sources_out.clone();
+        let collected = cx.background_spawn(async move {
+            let mut merged = Vec::new();
+            for (server_id, server_name, req) in pending {
+                let items = match req.await {
+                    Ok(Some(items)) => items,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        log::debug!("lsp {server_id}: codeAction: {e:#}");
+                        continue;
+                    }
+                };
+                for item in items {
+                    let mut action = match item {
+                        CodeActionOrCommand::CodeAction(a) => a,
+                        CodeActionOrCommand::Command(command) => CodeAction {
+                            title: command.title.clone(),
+                            command: Some(command),
+                            ..Default::default()
+                        },
+                    };
+                    if action.disabled.is_some() {
+                        continue;
+                    }
+                    let original_title = action.title.clone();
+                    if multi && !action.title.contains(&server_name) {
+                        action.title = format!("{} ({})", action.title, server_name);
+                    }
+                    sources_bg
+                        .lock()
+                        .unwrap()
+                        .insert(action.title.clone(), (server_id.clone(), original_title));
+                    merged.push(action);
+                }
+            }
+            Ok(merged)
+        });
+        let shared = self.action_sources.clone();
+        cx.spawn(async move |_| {
+            let result = collected.await;
+            if result.is_ok() {
+                *shared.lock().unwrap() = std::mem::take(&mut *sources_out.lock().unwrap());
+            }
+            result
         })
     }
 
     fn perform_code_action(
         &self,
         _state: Entity<EditorState>,
-        action: CodeAction,
+        mut action: CodeAction,
         _push_to_history: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        // Inside the buffer's update: it cannot be read, and the actions on
-        // offer were computed against text that was already sent.
-        let Some(doc) = self.context(Freshen::Skip, window, cx) else {
+        let origin = self
+            .action_sources
+            .lock()
+            .unwrap()
+            .get(&action.title)
+            .cloned();
+        let doc = if let Some((server_id, original_title)) = origin {
+            action.title = original_title;
+            LspStore::context_for_server(
+                self.host_id,
+                &self.path,
+                self.buffer,
+                &server_id,
+                Freshen::Skip,
+                Some(window.window_handle()),
+                cx,
+            )
+        } else {
+            self.context_for(LspCapability::CodeAction, Freshen::Skip, window, cx)
+        };
+        let Some(doc) = doc else {
             return Task::ready(Ok(()));
         };
         let resolvable = matches!(
@@ -630,9 +736,6 @@ impl CodeActionProvider for LspProvider {
             Some(lsp_types::CodeActionProviderCapability::Options(o))
                 if o.resolve_provider == Some(true)
         );
-        // Taken when the menu was filled, which is also when an action that
-        // came with its edit was computed. Without one there is nothing to
-        // vouch for the open buffers, and an edit to any of them is refused.
         let baseline = self
             .actions_baseline
             .borrow_mut()
@@ -640,6 +743,7 @@ impl CodeActionProvider for LspProvider {
             .unwrap_or_default();
         let client = doc.client.clone();
         let encoding = doc.encoding;
+        let host = doc.host.clone();
         window.spawn(cx, async move |cx| {
             let action = if action.edit.is_none() && action.data.is_some() && resolvable {
                 client
@@ -651,15 +755,13 @@ impl CodeActionProvider for LspProvider {
             };
             if let Some(edit) = action.edit {
                 let applied = cx.update(|_, cx| {
-                    super::apply_workspace_edit(edit, encoding, Some(baseline), cx)
+                    super::apply_workspace_edit(host, edit, encoding, Some(baseline), cx)
                 })?;
                 if !applied {
-                    // Its command would act on the same stale ground.
                     return Ok(());
                 }
             }
             if let Some(command) = action.command {
-                // Whatever this changes comes back as `workspace/applyEdit`.
                 client
                     .request::<lsp_types::request::ExecuteCommand>(
                         lsp_types::ExecuteCommandParams {

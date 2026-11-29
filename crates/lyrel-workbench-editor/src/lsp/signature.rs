@@ -8,8 +8,8 @@ use gpui_kit::component::RopeExt as _;
 use lsp_types::{Documentation, ParameterLabel, SignatureHelp};
 
 use super::convert::{self, Encoding};
-use super::{Freshen, LspStore};
-use crate::code_editor::{EditorPanelState, LocalFile};
+use super::{Freshen, LspCapability, LspStore};
+use crate::code_editor::{EditorPanelState, LspFile};
 
 /// Characters that open signature help when the server names none.
 const DEFAULT_TRIGGERS: [&str; 2] = ["(", ","];
@@ -96,7 +96,7 @@ pub fn markdown(help: &SignatureHelp) -> Option<String> {
 impl EditorPanelState {
     /// After an edit: opens signature help on a trigger character, and
     /// keeps an open one current.
-    pub fn lsp_signature_help_after_edit(&self, f: &LocalFile, cx: &mut Context<Self>) {
+    pub fn lsp_signature_help_after_edit(&self, f: &LspFile, cx: &mut Context<Self>) {
         let (text, cursor, visible) = {
             let state = f.input.read(cx);
             (
@@ -112,7 +112,15 @@ impl EditorPanelState {
         };
         // Looked at without sending the edit: most keystrokes stop here, and
         // the server hears about them on the usual debounce.
-        let Some(doc) = LspStore::context(&f.path, f.id, Freshen::Skip, None, cx) else {
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            LspCapability::SignatureHelp,
+            Freshen::Skip,
+            None,
+            cx,
+        ) else {
             return;
         };
         let Some(options) = doc.caps.signature_help_provider.as_ref() else {
@@ -126,7 +134,15 @@ impl EditorPanelState {
         if !is_trigger && !visible {
             return;
         }
-        let Some(doc) = LspStore::context(&f.path, f.id, Freshen::Text(&text), None, cx) else {
+        let Some(doc) = LspStore::context_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            LspCapability::SignatureHelp,
+            Freshen::Text(&text),
+            None,
+            cx,
+        ) else {
             return;
         };
         let context = lsp_types::SignatureHelpContext {
