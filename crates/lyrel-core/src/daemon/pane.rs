@@ -1534,6 +1534,11 @@ impl DaemonPane {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
         }
+        let change = {
+            let mut st = self.state.lock().unwrap();
+            st.with_facts(|facts, emit| facts.note_user_input(bytes, emit))
+        };
+        change.publish(self.id, true, self.shutting_down.load(Ordering::SeqCst));
     }
 
     /// Complete one frontend-bound `q` with the controller's font answer. The

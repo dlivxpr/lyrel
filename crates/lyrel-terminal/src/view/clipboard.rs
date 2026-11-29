@@ -7,7 +7,7 @@
 use super::*;
 use crate::paste::{
     PasteUploads, clipboard_paths, local_path_for_pane, pasted_paths_text, remote_paste_spec,
-    stages_clipboard_image, write_clipboard_image,
+    should_await_remote_paste, stages_clipboard_image, write_clipboard_image,
 };
 use crate::prompt_input::bytes::paste_bytes;
 use gpui_kit::ClipboardEntry;
@@ -275,13 +275,22 @@ impl TerminalView {
     /// them: uploaded first when the pane runs on an SSH host, renamed for a
     /// WSL pane, and pasted as they are everywhere else.
     pub fn paste_local_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.paste_local_paths_with(paths, false, cx);
+    }
+
+    fn paste_local_paths_with(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        is_clipboard_image: bool,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
         // Every step of an upload is a blocking daemon round trip, which a
         // keystroke handler must not make, so a remote pane pastes from a
         // background task and this returns without touching the line.
-        if self.upload_for_remote(paths.clone(), cx) {
+        if self.upload_for_remote(paths.clone(), is_clipboard_image, cx) {
             return;
         }
         // The upload declined: a local pane, a WSL pane, which needs a rewrite
@@ -305,7 +314,7 @@ impl TerminalView {
         if self.composer_takes_files()
             && let Some(path) = write_clipboard_image(img)
         {
-            self.paste_local_paths(vec![path], cx);
+            self.paste_local_paths_with(vec![path], true, cx);
             return;
         }
         if self.paste_clipboard_image_as_path(img, cx) {
@@ -335,7 +344,7 @@ impl TerminalView {
         // A macOS pane only gets here when it is remote — a local one returned
         // above — so pasting a path is right on every platform, and staying
         // silent would be the very no-op this route exists to avoid.
-        self.paste_local_paths(vec![path], cx);
+        self.paste_local_paths_with(vec![path], true, cx);
         true
     }
 
@@ -344,20 +353,22 @@ impl TerminalView {
     /// over; `false` means a local, WSL, or spec-less pane the caller should
     /// paste the local paths for.
     ///
-    /// The paste lands as soon as the transfers start — Ctrl+V must not stall
-    /// on the wire — and each file appears at its path only once it is whole,
-    /// since the upload writes a temporary name and renames it into place. The
-    /// transfers are watched to the end, and a failure warns the user that the
-    /// path they were handed is dangling.
+    /// Clipboard images and small regular files wait for the upload to finish
+    /// (and rename into place + `chmod 0600`) before pasting, because coding
+    /// agents `stat()` pasted image paths immediately on bracketed paste. Large
+    /// files and directories paste as soon as the transfer starts so Ctrl+V
+    /// does not stall on the wire, and watch for failures in the background.
     fn upload_for_remote(
         &mut self,
         sources: Vec<std::path::PathBuf>,
+        is_clipboard_image: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(spec) = remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref())
         else {
             return false;
         };
+        let wait_before_paste = should_await_remote_paste(&sources, is_clipboard_image);
         let host = format!("{}@{}", spec.user, spec.host);
         let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
         let prepared = self.remote_paste.prepare(&route, &mut cx.to_async());
@@ -381,6 +392,17 @@ impl TerminalView {
                     return;
                 }
             };
+            if wait_before_paste {
+                let uploads = uploads.wait_all(route.clone(), cx).await;
+                let spelled = uploads.paths();
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.paste_paths(spelled, cx);
+                    for (local, reason) in uploads.failures() {
+                        view.warn_paste_upload_failed(local, &host, reason, window, cx);
+                    }
+                });
+                return;
+            }
             let spelled = uploads.paths();
             let pasted = this.update_in(cx, |view, window, cx| {
                 view.paste_paths(spelled, cx);

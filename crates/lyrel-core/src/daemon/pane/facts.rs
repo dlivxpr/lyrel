@@ -169,6 +169,44 @@ impl PaneFacts {
         self.change_since(Some(before))
     }
 
+    /// Clear a hookless (`!rich`) `Waiting` status once real user input is sent
+    /// to the pane. Opaque desktop notifications (OSC 9/99/777) on SSH remotes
+    /// without agent hooks have no follow-up hook to retire `Waiting`, so
+    /// leaving it set after the user responds keeps "needs input" stuck until
+    /// the agent exits.
+    pub(super) fn note_user_input(
+        &mut self,
+        bytes: &[u8],
+        emit: &mut dyn FnMut(DaemonMsg),
+    ) -> FactChange {
+        use crate::core::cli_agent::AgentStatus;
+
+        if !self
+            .agent_session
+            .as_ref()
+            .is_some_and(|s| !s.rich && s.status == AgentStatus::Waiting)
+        {
+            return FactChange(None);
+        }
+        if !contains_user_input(bytes) {
+            return FactChange(None);
+        }
+        let before = observed_facts(self);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        if let Some(sess) = &mut self.agent_session {
+            let previous = Some(sess.status);
+            sess.status = AgentStatus::Idle;
+            sess.message = None;
+            sess.note_transition(previous, now_ms);
+        }
+        emit(DaemonMsg::AgentStatus(
+            self.agent_session.clone().map(Box::new),
+        ));
+        self.change_since(Some(before))
+    }
+
     pub(super) fn take_durable_observer(&mut self) -> Option<crate::daemon::kimi::Observer> {
         if self.remote.is_none() && self.agent == Some(CLIAgent::Kimi) {
             self.kimi_observer.take()
@@ -716,6 +754,85 @@ fn stamp_launch_argv(
         emit(DaemonMsg::AgentStatus(
             st.agent_session.clone().map(Box::new),
         ));
+    }
+}
+
+/// Whether a `ClientMsg::Input` payload contains genuine user input rather than
+/// solely terminal emulator auto-replies (focus reports, cursor position
+/// reports, device attributes, mode reports, OSC/DCS/APC replies, or mouse
+/// tracking events).
+fn contains_user_input(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Some(rest) = strip_terminal_reply(bytes) else {
+            return true;
+        };
+        bytes = rest;
+    }
+    false
+}
+
+fn strip_terminal_reply(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"\x1b")?;
+    match *rest.first()? {
+        b'[' => {
+            let body = &rest[1..];
+            // Focus in / focus out reports: ESC [ I / ESC [ O
+            if let Some(after) = body.strip_prefix(b"I").or_else(|| body.strip_prefix(b"O")) {
+                return Some(after);
+            }
+            // X10 mouse report: ESC [ M <3 bytes>
+            if let Some(after) = body.strip_prefix(b"M") {
+                return after.get(3..);
+            }
+            // CSI parameter + intermediate bytes followed by a final byte (0x40..=0x7E)
+            let mut i = 0;
+            while i < body.len() && (0x20..=0x3F).contains(&body[i]) {
+                i += 1;
+            }
+            let final_byte = *body.get(i)?;
+            if !(0x40..=0x7E).contains(&final_byte) {
+                return None;
+            }
+            let params = &body[..i];
+            let after = &body[i + 1..];
+            let is_reply = match final_byte {
+                // CPR (ESC[row;colR or ESC[?row;colR)
+                b'R' => {
+                    let p = params.strip_prefix(b"?").unwrap_or(params);
+                    !p.is_empty() && p.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                }
+                // DA1 / DA2 / DA3 (ESC[?...c / ESC[>...c / ESC[=...c)
+                b'c' => matches!(params.first(), Some(b'?' | b'>' | b'=')),
+                // DECRPM mode report (ESC[...$y or ESC[?...$y)
+                b'y' => params.ends_with(b"$"),
+                // SGR mouse report (ESC[<btn;col;rowM / m)
+                b'M' | b'm' => params.starts_with(b"<"),
+                // Device status report (ESC[0n / ESC[3n)
+                b'n' => !params.is_empty() && params.iter().all(|b| b.is_ascii_digit()),
+                // Window / cell size report (ESC[4;...t / ESC[6;...t / ESC[8;...t)
+                b't' => {
+                    !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                }
+                _ => false,
+            };
+            is_reply.then_some(after)
+        }
+        // OSC / DCS / APC replies terminated by BEL or ST (ESC \)
+        b']' | b'P' | b'_' => {
+            let body = &rest[1..];
+            let mut i = 0;
+            while i < body.len() {
+                if body[i] == 0x07 {
+                    return Some(&body[i + 1..]);
+                }
+                if body[i] == 0x1b && body.get(i + 1) == Some(&b'\\') {
+                    return Some(&body[i + 2..]);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
     }
 }
 
