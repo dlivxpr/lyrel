@@ -242,6 +242,7 @@ async function hasOpenPullRequest(env, { branch, repository }, sha) {
 function isPreflightOnly(file) {
   return (
     /^docs\/.*\.(mdx?|json|css|html|svg|ico)$/.test(file) ||
+    /^scripts\/bench\/[^/]+\.md$/.test(file) ||
     /^[^/]+\.md$/.test(file) ||
     /^\.agent\//.test(file) ||
     /^\.github\/ISSUE_TEMPLATE\//.test(file) ||

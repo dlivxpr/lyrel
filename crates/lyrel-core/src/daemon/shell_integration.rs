@@ -2979,6 +2979,13 @@ builtin printf '\e]777;version;%s.%s\a' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1
             return;
         };
         let mut injection = setup(Some(&pwsh), &[], false).expect("powershell integration");
+        // This fixture starts a non-login shell. On macOS, pwsh still probes
+        // KERN_PROCARGS2 before loading the integration and can abort with EIO
+        // (PowerShell/PowerShell#20802). Skip that probe in the test child only.
+        #[cfg(target_os = "macos")]
+        injection
+            .env
+            .insert("__PWSH_LOGIN_CHECKED".into(), "1".into());
         // Keep profiles/history private and give .NET's PSReadLine history mutex
         // a live, owner-only runtime directory. CI can inherit a stale
         // XDG_RUNTIME_DIR; waiting for terminal modes cannot repair its ENOENT.

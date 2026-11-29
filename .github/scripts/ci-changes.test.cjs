@@ -386,6 +386,8 @@ for (const [name, files, expected] of [
   ['server source changes rebuild the headless deliverable and test consumers', { 'crates/lyrel-server/src/main.rs': 'fn main() {}' }, [true, true, true, false]],
   ['CLI changes do not rebuild the standalone server', { 'crates/lyrel-cli/src/main.rs': 'fn main() {}' }, [true, true, false, false]],
   ['pure documentation PRs retain only preflight', { 'docs/start.mdx': '# Guide', 'CHANGELOG.md': '# Changes' }, [false, false, false, false]],
+  ['benchmark documentation PRs retain only preflight', { 'scripts/bench/workbench-coverage.md': '# Coverage' }, [false, false, false, false]],
+  ['benchmark script changes still validate the test platforms', { 'scripts/bench/run_one.sh': 'exit 1' }, [true, true, false, false]],
   ['embedded license changes validate every test platform', { LICENSE: 'license' }, [true, true, false, false]],
   ['lockfile changes rebuild every Rust target', { 'Cargo.lock': '# lock' }, [true, true, true, false]],
   ['CLI manifests can alter workspace resolution and require all Rust targets', { 'crates/lyrel-cli/Cargo.toml': '[package]\nname = "lyrel-cli"' }, [true, true, true, false]],
@@ -521,9 +523,10 @@ test('an unrelated label never starts heavy validation', (t) => {
 
 test('main pushes keep the standalone server evidence even for preflight-only changes', (t) => {
   const repo = repository(t);
-  const after = repo.commit({ 'docs/start.mdx': '# New guide' });
+  const after = repo.commit({ 'scripts/bench/workbench-coverage.md': '# Coverage' });
   const result = repo.classify({ before: repo.before, after });
   assert.deepEqual(scopes(result), [false, false, true, false]);
+  assert.deepEqual(result.matrix.include, []);
   assert.equal(result.fail_fast, false);
   assert.equal(result.production, true);
   assert.equal(result.tier, 'full');
