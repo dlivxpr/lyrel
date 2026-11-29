@@ -22,6 +22,7 @@ mod output;
 mod pool;
 mod read_sessions;
 mod requests;
+mod stdio_processes;
 mod subscriptions;
 #[cfg(all(test, unix))]
 mod test_support;
@@ -37,6 +38,7 @@ use output::Sink;
 use pool::Pool;
 use read_sessions::ReadSessions;
 use requests::Requests;
+use stdio_processes::StdioProcesses;
 use subscriptions::{GitStreams, Watches};
 
 #[cfg(unix)]
@@ -143,6 +145,7 @@ struct Conn {
     watches: Watches,
     git_streams: GitStreams,
     read_sessions: ReadSessions,
+    stdio_processes: StdioProcesses,
     /// SQLite read views this connection opened. A view belongs to the
     /// connection that opened it: another peer's id is not addressable, and
     /// every one of these is closed when the link ends.

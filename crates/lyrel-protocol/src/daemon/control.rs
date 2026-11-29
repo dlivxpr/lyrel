@@ -98,7 +98,12 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// focus. The request is never broadcast: an unclaimed workspace, or one
 /// held by a link that did not ask for previews, has no target. `preview` is
 /// additive on the wire, while the request and event variants are not.
-pub const CONTROL_VERSION: u32 = 24;
+/// v25 adds controlled Host stdio child processes (ADR-0003) and the
+/// `lsp-process-v1` capability: `ResolveExecutable`, `StdioSpawn`,
+/// `StdioWrite`, `StdioCloseStdin`, `StdioCredit`, `StdioClose`,
+/// `ReplyOk::StdioSpawned`, and `ControlEvent::{StdioOutput, StdioExited}`.
+/// A peer without `lsp-process-v1` is never sent stdio process requests.
+pub const CONTROL_VERSION: u32 = 25;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -175,6 +180,25 @@ pub const GIT_STREAM_CHUNK_MAX: usize = crate::daemon::protocol::MAX_FRAME / 2;
 pub const GIT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const MAX_CONCURRENT_GIT_STREAMS: usize = 8;
+
+/// Maximum payload bytes carried in one [`ControlEvent::StdioOutput`] frame.
+/// Kept modest so high-volume stdio output yields the connection Sink between
+/// chunks and cannot starve concurrent file/Git control RPCs.
+pub const STDIO_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Initial per-process receive window (bytes) granted to the server for
+/// [`ControlEvent::StdioOutput`] frames. The server pauses reading from the
+/// child once this window is exhausted until the client posts
+/// [`ControlRequest::StdioCredit`].
+pub const STDIO_INITIAL_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Consumed-byte threshold at which [`RemoteHost`] posts a
+/// [`ControlRequest::StdioCredit`] frame to replenish the server's send window.
+pub const STDIO_WINDOW_REFILL_THRESHOLD: u32 = 128 * 1024;
+
+/// Maximum concurrent controlled stdio child processes one control connection
+/// may hold open on `lyrel-server`.
+pub const MAX_CONCURRENT_STDIO_PROCESSES: usize = 32;
 
 pub mod feature {
     pub const CONTROL: &str = "control";
@@ -253,6 +277,10 @@ pub mod feature {
     /// The peer accepts workspace HTML file paths in [`ControlRequest::PreviewOpen`]
     /// and delivers them to GUI links that negotiated `preview_html` (#424).
     pub const PREVIEW_HTML: &str = "preview-html-v1";
+    /// Controlled Host stdio child processes and executable lookup (ADR-0003, #457).
+    /// A peer without this feature is never sent `ResolveExecutable` or `Stdio*`
+    /// requests; the caller sees `Unsupported` instead.
+    pub const LSP_PROCESS_V1: &str = "lsp-process-v1";
 }
 
 pub use crate::host::{
@@ -408,6 +436,46 @@ pub enum ControlRequest {
         dirs: Vec<String>,
     },
     WatchClose {
+        id: u64,
+    },
+
+    /// Resolve an executable name or path on the owning Host. Gated on
+    /// [`feature::LSP_PROCESS_V1`].
+    ResolveExecutable {
+        program: String,
+    },
+    /// Spawn a controlled stdio child process on the owning Host. Gated on
+    /// [`feature::LSP_PROCESS_V1`]. The client assigns `id` so early output or
+    /// exit events arriving before the reply are never missed.
+    StdioSpawn {
+        id: u64,
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    /// Write the accompanying binary request blob to a running stdio child's
+    /// stdin. Gated on [`feature::LSP_PROCESS_V1`].
+    StdioWrite {
+        id: u64,
+    },
+    /// Close a running stdio child's stdin (sending EOF) without killing it.
+    /// Gated on [`feature::LSP_PROCESS_V1`].
+    StdioCloseStdin {
+        id: u64,
+    },
+    /// Replenish the server's outbound flow-control window for a stdio child
+    /// by `bytes`. Gated on [`feature::LSP_PROCESS_V1`].
+    StdioCredit {
+        id: u64,
+        bytes: u32,
+    },
+    /// Terminate and reap a stdio child process owned by this connection.
+    /// Gated on [`feature::LSP_PROCESS_V1`].
+    StdioClose {
         id: u64,
     },
 
@@ -728,10 +796,14 @@ impl ControlRequest {
             | WatchOpen { .. }
             | WatchSet { .. }
             | WatchClose { .. }
+            | ResolveExecutable { .. }
+            | StdioCloseStdin { .. }
+            | StdioCredit { .. }
             // A poll, on a two-second timer: waiting longer than the gap
             // between asks would only stack up requests behind a peer that has
             // stopped answering.
             | PaneProcs { .. } => Duration::from_secs(5),
+            StdioSpawn { .. } | StdioWrite { .. } | StdioClose { .. } => Duration::from_secs(10),
             // Planning is a walk plus one identity read. Termination signals a
             // verified batch and then waits on the same handles for it to take,
             // bounded by one deadline on the daemon side; this deadline sits
@@ -805,7 +877,10 @@ impl ControlRequest {
     }
 
     pub fn takes_blob(&self) -> bool {
-        matches!(self, ControlRequest::WriteFile { .. })
+        matches!(
+            self,
+            ControlRequest::WriteFile { .. } | ControlRequest::StdioWrite { .. }
+        )
     }
 
     pub fn returns_blob(&self) -> bool {
@@ -867,6 +942,11 @@ pub enum ReplyOk {
     ContentHits(ContentResults),
     Output(Output),
     WatchId(u64),
+    StdioSpawned {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
     Shells(ShellInventory),
     AgentSessions(Vec<crate::core::agent_history::PastSession>),
     SessionOperation(
@@ -1074,6 +1154,17 @@ pub enum ControlEvent {
         id: u64,
         code: Option<i32>,
         failed: bool,
+    },
+
+    StdioOutput {
+        id: u64,
+        stream: crate::host::StdioStream,
+        #[serde(with = "crate::host::b64")]
+        bytes: Vec<u8>,
+    },
+    StdioExited {
+        id: u64,
+        code: Option<i32>,
     },
 
     PaneExited {
@@ -3986,5 +4077,92 @@ mod tests {
         let e = client.call(ControlRequest::Ping).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
         assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn control_v25_lsp_process_wire_roundtrips() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(CONTROL_VERSION, 25);
+        assert_eq!(feature::LSP_PROCESS_V1, "lsp-process-v1");
+
+        let mut env = BTreeMap::new();
+        env.insert("RUST_LOG".into(), "info".into());
+        let spawn = ControlRequest::StdioSpawn {
+            id: 42,
+            program: "rust-analyzer".into(),
+            args: vec!["--stdio".into()],
+            cwd: Some("/workspace".into()),
+            env,
+        };
+        let write_req = ControlRequest::StdioWrite { id: 42 };
+        assert!(write_req.takes_blob());
+        assert!(!spawn.takes_blob());
+
+        let requests = vec![
+            ControlRequest::ResolveExecutable {
+                program: "rust-analyzer".into(),
+            },
+            spawn,
+            ControlRequest::StdioCloseStdin { id: 42 },
+            ControlRequest::StdioCredit {
+                id: 42,
+                bytes: STDIO_WINDOW_REFILL_THRESHOLD,
+            },
+            ControlRequest::StdioClose { id: 42 },
+        ];
+        for (idx, req) in requests.into_iter().enumerate() {
+            let msg = ControlClientMsg::Request {
+                req_id: idx as u64 + 1,
+                req: req.clone(),
+            };
+            let mut wire = Vec::new();
+            msg.encode(&mut wire).unwrap();
+            let decoded = ControlClientMsg::read(&mut &wire[..]).unwrap();
+            assert_eq!(decoded, msg);
+        }
+
+        let blob_msg = ControlClientMsg::RequestBlob {
+            req_id: 99,
+            req: write_req,
+            blob: b"\x00hello\xff".to_vec(),
+        };
+        let mut wire = Vec::new();
+        blob_msg.encode(&mut wire).unwrap();
+        assert_eq!(ControlClientMsg::read(&mut &wire[..]).unwrap(), blob_msg);
+
+        let replies = vec![
+            ControlServerMsg::Response {
+                req_id: 1,
+                reply: ControlReply::Ok(ReplyOk::OptPath(Some("/usr/bin/rust-analyzer".into()))),
+            },
+            ControlServerMsg::Response {
+                req_id: 2,
+                reply: ControlReply::Ok(ReplyOk::StdioSpawned {
+                    id: 42,
+                    pid: Some(12345),
+                }),
+            },
+            ControlServerMsg::Event(ControlEvent::StdioOutput {
+                id: 42,
+                stream: crate::host::StdioStream::Stdout,
+                bytes: b"\x00\x01stdout\xff".to_vec(),
+            }),
+            ControlServerMsg::Event(ControlEvent::StdioOutput {
+                id: 42,
+                stream: crate::host::StdioStream::Stderr,
+                bytes: b"stderr line\n".to_vec(),
+            }),
+            ControlServerMsg::Event(ControlEvent::StdioExited {
+                id: 42,
+                code: Some(0),
+            }),
+        ];
+        for msg in replies {
+            let mut wire = Vec::new();
+            msg.encode(&mut wire).unwrap();
+            let decoded = ControlServerMsg::read(&mut &wire[..]).unwrap();
+            assert_eq!(decoded, msg);
+        }
     }
 }

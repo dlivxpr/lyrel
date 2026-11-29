@@ -16,7 +16,13 @@ pub mod read;
 mod read_lease;
 pub mod session_operations;
 pub mod sqlite;
+pub mod stdio;
 pub mod transfer;
+
+pub use stdio::{
+    STDIO_EVENT_CHANNEL_CAP, StdioProcessControl, StdioProcessEvent, StdioProcessGuard,
+    StdioProcessHandle, StdioProcessSpec, StdioStdinWriter, StdioStdoutReader, StdioStream,
+};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -843,6 +849,36 @@ pub trait Host: Send + Sync + 'static {
 
     fn is_connected(&self) -> bool {
         true
+    }
+
+    /// Whether this Host supports controlled stdio child processes
+    /// ([`Host::resolve_executable`] and [`Host::spawn_stdio`]): `true` for
+    /// `LocalHost` and for a `RemoteHost` whose peer negotiated
+    /// [`crate::daemon::control::feature::LSP_PROCESS_V1`].
+    fn supports_lsp_process(&self) -> bool {
+        false
+    }
+
+    /// Resolve an executable name or path on this Host (searching `PATH` and
+    /// platform executable extensions such as `PATHEXT` on Windows). Returns
+    /// `Ok(None)` when not found.
+    fn resolve_executable(&self, _program: &str) -> io::Result<Option<PathBuf>> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support executable resolution",
+        ))
+    }
+
+    /// Spawn a controlled stdio child process on this Host with piped stdin,
+    /// stdout, and stderr. The returned handle terminates and reaps the child
+    /// on close or drop.
+    fn spawn_stdio(&self, _spec: StdioProcessSpec) -> io::Result<StdioProcessHandle> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support controlled stdio processes",
+        ))
     }
 
     /// What is running inside one of this host's panes, and what it is

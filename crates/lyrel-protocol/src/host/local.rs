@@ -719,6 +719,23 @@ impl Host for LocalHost {
         guard_off_ui();
         local_watch(dirs, Arc::clone(&self.gitignore))
     }
+
+    fn supports_lsp_process(&self) -> bool {
+        true
+    }
+
+    fn resolve_executable(&self, program: &str) -> io::Result<Option<PathBuf>> {
+        guard_off_ui();
+        crate::host::stdio::resolve_local_executable(program)
+    }
+
+    fn spawn_stdio(
+        &self,
+        spec: crate::host::StdioProcessSpec,
+    ) -> io::Result<crate::host::StdioProcessHandle> {
+        guard_off_ui();
+        crate::host::stdio::spawn_local_stdio(spec)
+    }
 }
 
 /// Writes `bytes` to `p` by filling a hidden sibling temp file and renaming it
