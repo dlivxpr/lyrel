@@ -9,6 +9,7 @@
 
 use std::rc::{Rc, Weak};
 
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, Styled, Window, px, rgb};
@@ -422,16 +423,40 @@ pub fn install_preset_theme(
     // Match the existing document surface; only this narrow column stops
     // showing the background image. Active-line and invisible ink stay
     // translucent.
+    let highlight = build_highlight_theme(theme);
+    t.highlight_theme = std::sync::Arc::new(highlight);
+    Theme::sync_base(cx);
+}
+
+/// Build the complete `gpui-kit` [`HighlightTheme`] for a Lyrel theme preset,
+/// combining editor chrome colors with the theme-derived (and optionally
+/// overridden) 41-slot [`gpui_kit::component::highlighter::SyntaxColors`].
+pub fn build_highlight_theme(theme: &presets::Theme) -> HighlightTheme {
+    let m = theme.neutrals();
+    let mode = if theme.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
     let ink: Hsla = rgb(m.foreground).into();
-    let mut highlight = (*t.highlight_theme).clone();
+    let sidebar_bg: Hsla = rgb(m.sidebar).into();
+    let base = if theme.dark {
+        HighlightTheme::default_dark()
+    } else {
+        HighlightTheme::default_light()
+    };
+    let mut highlight = (*base).clone();
+    highlight.name = theme.name.clone();
+    highlight.appearance = mode;
     highlight.style.editor_background = Some(gpui_kit::transparent_black());
-    highlight.style.editor_gutter_background = Some(t.sidebar);
+    highlight.style.editor_foreground = Some(ink);
+    highlight.style.editor_gutter_background = Some(sidebar_bg);
     highlight.style.editor_active_line = Some(ink.opacity(0.06));
     highlight.style.editor_line_number = Some(rgb(m.muted_foreground).into());
     highlight.style.editor_active_line_number = Some(ink);
     highlight.style.editor_invisible = Some(ink.opacity(0.25));
-    t.highlight_theme = std::sync::Arc::new(highlight);
-    Theme::sync_base(cx);
+    highlight.style.syntax = theme.syntax_colors();
+    highlight
 }
 
 /// Shared opaque floating surface. In-window GPUI layers cannot blur the
