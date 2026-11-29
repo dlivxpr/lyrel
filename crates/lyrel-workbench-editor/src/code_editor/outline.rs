@@ -508,19 +508,19 @@ pub fn outline_from_tree(language: &str, tree: &tree_sitter::Tree, text: &TextSn
 }
 
 pub struct OutlineParser {
-    language: &'static str,
+    language: gpui_kit::SharedString,
     parser: tree_sitter::Parser,
     tree: Option<tree_sitter::Tree>,
     source: TextSnapshot,
 }
 
 impl OutlineParser {
-    pub fn new(language: &'static str) -> Option<Self> {
+    pub fn new(language: &str) -> Option<Self> {
         let config = LanguageRegistry::singleton().language(language)?;
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(config.language.as_ref()?).ok()?;
         Some(Self {
-            language,
+            language: language.to_owned().into(),
             parser,
             tree: None,
             source: TextSnapshot::default(),
@@ -570,7 +570,7 @@ impl OutlineParser {
         self.source = text.clone();
         self.tree
             .as_ref()
-            .map(|tree| outline_from_tree(self.language, tree, text))
+            .map(|tree| outline_from_tree(&self.language, tree, text))
             .unwrap_or_default()
     }
 }

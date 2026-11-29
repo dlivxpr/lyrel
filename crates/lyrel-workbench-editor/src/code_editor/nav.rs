@@ -409,7 +409,7 @@ impl TabNav {
 }
 
 struct OutlineCache {
-    language: &'static str,
+    language: gpui_kit::SharedString,
     parser: Option<outline::OutlineParser>,
     text: Option<super::text::TextSnapshot>,
     outline: Arc<Outline>,
@@ -471,6 +471,10 @@ impl EditorNav {
         }
     }
 
+    pub(super) fn invalidate_outline(&mut self, id: BufferId) {
+        self.outlines.remove(&id);
+    }
+
     pub fn track_buffer(&mut self, id: BufferId, text: super::text::TextSnapshot) {
         self.text_seen.insert(id, text);
     }
@@ -517,7 +521,7 @@ pub struct BreadcrumbFacts {
     pub label: gpui_kit::SharedString,
     pub path: PathBuf,
     pub untitled: bool,
-    pub language: &'static str,
+    pub language: gpui_kit::SharedString,
     pub host: HostId,
     /// The caret in the text presentation the symbols chain from; `None`
     /// for a picture, which has no breadcrumb row at all.
@@ -712,11 +716,11 @@ impl EditorPanelState {
             return Some(provided.clone());
         }
         let f = self.buffers.get(id)?;
-        let language = f.language();
+        let language: gpui_kit::SharedString = f.language().to_owned().into();
         // Symbols are facts about text: a document without text has no outline.
         let text = f.input.text()?.read(cx).text().clone();
         let native_markdown = f.input.markdown().is_some();
-        if !outline::supports(language) {
+        if !outline::supports(&language) {
             return None;
         }
         if let Some(cache) = self.nav.outlines.get(&id) {
@@ -744,7 +748,7 @@ impl EditorPanelState {
         let mut parser = previous
             .as_mut()
             .and_then(|cache| cache.parser.take())
-            .or_else(|| outline::OutlineParser::new(language))?;
+            .or_else(|| outline::OutlineParser::new(&language))?;
         if native_markdown && !fresh {
             let (completed, stale) = previous
                 .map(|cache| (cache.text, cache.outline))
@@ -753,11 +757,12 @@ impl EditorPanelState {
                 let outline = Arc::new(parser.parse(&text));
                 (parser, text, outline)
             });
+            let task_language = language.clone();
             let task = cx.spawn(async move |editor, cx| {
                 let (parser, text, outline) = background.await;
                 let _ = editor.update(cx, |editor, cx| {
                     let current = editor.buffers.get(id).is_some_and(|file| {
-                        file.language() == language
+                        file.language() == task_language.as_ref()
                             && file
                                 .input
                                 .text()
@@ -767,7 +772,7 @@ impl EditorPanelState {
                         .nav
                         .outlines
                         .get_mut(&id)
-                        .filter(|cache| cache.language == language)
+                        .filter(|cache| cache.language == task_language)
                     else {
                         return;
                     };
@@ -1011,7 +1016,7 @@ impl EditorPanelState {
             label: f.label(),
             path: f.path.clone(),
             untitled: f.untitled.is_some(),
-            language: f.language(),
+            language: f.language().to_owned().into(),
             host: f.host.id(),
             caret,
         })

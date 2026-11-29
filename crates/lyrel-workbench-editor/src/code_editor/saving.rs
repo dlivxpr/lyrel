@@ -288,7 +288,7 @@ impl EditorPanelState {
                             file.untitled = None;
                             file.reload_seq = file.reload_seq.wrapping_add(1);
                             file.reload_request = file.reload_request.wrapping_add(1);
-                            file.input.set_highlighter(file.language(), cx);
+                            file.input.set_highlighter(file.language().to_owned(), cx);
                             let source_only = file
                                 .path
                                 .extension()

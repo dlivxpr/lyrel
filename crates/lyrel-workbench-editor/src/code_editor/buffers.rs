@@ -598,7 +598,12 @@ impl EditorBuffers {
                 mtime,
                 config,
             } => {
-                let language = language_for_path(&path);
+                let by_path = language_for_path(&path);
+                let language = if by_path != "text" {
+                    by_path
+                } else {
+                    super::detect_language_from_shebang(&text).unwrap_or("text")
+                };
                 let indent = config.indent(lyrel_document::text::detect_indent(&text, language));
                 (
                     self.create(
@@ -672,6 +677,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
             _sub: sub,
@@ -729,6 +736,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
             _sub: sub,
@@ -785,6 +794,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
             _sub: sub,
@@ -837,6 +848,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
             _sub: sub,
@@ -889,6 +902,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
             _sub: sub,
@@ -914,10 +929,16 @@ impl EditorBuffers {
         access: Access<E>,
         edited: Edited<E>,
     ) -> BufferId {
+        let shebang_language = super::detect_language_from_shebang(&text);
         let language = if untitled.is_some() {
-            "text"
+            shebang_language.unwrap_or("text")
         } else {
-            language_for_path(&path)
+            let by_path = language_for_path(&path);
+            if by_path != "text" {
+                by_path
+            } else {
+                shebang_language.unwrap_or("text")
+            }
         };
         let cfg = cx.global::<lyrel_ui_base::config::Config>();
         let wrap = cfg.editor_soft_wrap;
@@ -1082,6 +1103,7 @@ impl EditorBuffers {
                     .soft_wrap(wrap)
                     .context_menu(false)
                     .default_value(text);
+                state.set_highlighter_factory(crate::highlighter::hybrid_highlighter_factory(), cx);
                 // Base's default bar only appears while scrolling. A document
                 // keeps its bars visible so a horizontally overflowing line —
                 // and the vertical position — stay discoverable at rest.
@@ -1138,6 +1160,8 @@ impl EditorBuffers {
             drawio_flush_done: false,
             conflict: None,
             wrap,
+            language_override: None,
+            shebang_language,
             gutter: gutter::BufferGutter::default(),
             popups,
             _sub: sub,
@@ -1646,8 +1670,7 @@ impl EditorBuffers {
             };
             file.reload_seq = file.reload_seq.wrapping_add(1);
             file.reload_request = file.reload_request.wrapping_add(1);
-            file.input
-                .set_highlighter(language_for_path(&file.path), cx);
+            file.input.set_highlighter(file.language().to_owned(), cx);
             let source_only = file
                 .path
                 .extension()

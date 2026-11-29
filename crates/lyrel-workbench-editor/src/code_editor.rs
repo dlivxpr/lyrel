@@ -8,14 +8,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Position, TabSize,
 };
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _, PromptLevel,
-    SharedString, Subscription, Window, div, px, rems,
+    Anchor, AnyElement, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _,
+    PromptLevel, SharedString, Subscription, Window, div, px, rems,
 };
 use lyrel_core::core::machine::TabId;
 
@@ -272,6 +272,11 @@ pub struct OpenFile {
     pub drawio_flush_done: bool,
     pub conflict: Option<DiskConflict>,
     pub wrap: bool,
+    /// Per-buffer manual language override chosen from the status-bar picker.
+    pub language_override: Option<String>,
+    /// Language inferred from a leading `#!` shebang when opened, used as a
+    /// fallback when the filename/extension yields plain text.
+    pub shebang_language: Option<&'static str>,
     /// Git change markers — see `gutter`.
     pub gutter: gutter::BufferGutter,
     pub popups: Option<Entity<crate::lsp::popups::EditorPopups>>,
@@ -345,7 +350,10 @@ impl OpenFile {
         self.untitled.is_none() && self.host.id() == host && self.path == path
     }
 
-    pub fn language(&self) -> &'static str {
+    pub fn language(&self) -> &str {
+        if let Some(ref lang) = self.language_override {
+            return lang.as_str();
+        }
         if self.input.markdown().is_some() {
             return "markdown";
         }
@@ -376,9 +384,14 @@ impl OpenFile {
             };
         }
         if self.untitled.is_some() {
-            return "text";
+            return self.shebang_language.unwrap_or("text");
         }
-        language_for_path(&self.path)
+        let by_path = language_for_path(&self.path);
+        if by_path != "text" {
+            by_path
+        } else {
+            self.shebang_language.unwrap_or("text")
+        }
     }
 
     pub fn local(&self) -> Option<LocalFile> {
@@ -390,7 +403,7 @@ impl OpenFile {
             input: self.input.code()?.clone(),
             popups: self.popups.as_ref()?.clone(),
             path: self.path.clone(),
-            language: self.language(),
+            language: self.language().to_owned().into(),
             indent: self.indent,
         })
     }
@@ -402,7 +415,7 @@ pub struct LocalFile {
     pub(crate) input: Entity<EditorState>,
     pub(crate) popups: Entity<crate::lsp::popups::EditorPopups>,
     pub(crate) path: PathBuf,
-    pub(crate) language: &'static str,
+    pub(crate) language: SharedString,
     pub(crate) indent: Indent,
 }
 
@@ -895,9 +908,19 @@ pub fn language_for_path(path: &Path) -> &'static str {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lowered = name.to_ascii_lowercase();
         match lowered.as_str() {
-            "makefile" | "gnumakefile" => return "make",
+            "makefile" | "gnumakefile" | "justfile" => return "make",
             "cmakelists.txt" => return "cmake",
+            "dockerfile" | "containerfile" => return "dockerfile",
+            "gemfile" | "rakefile" | "podfile" | "vagrantfile" | "brewfile" => return "ruby",
+            "jenkinsfile" => return "groovy",
+            ".editorconfig" => return "ini",
             _ => {}
+        }
+        if lowered.starts_with("dockerfile.") || lowered.starts_with("containerfile.") {
+            return "dockerfile";
+        }
+        if lowered == ".env" || lowered.starts_with(".env.") {
+            return "ini";
         }
         if lowered.starts_with('.') && (lowered.contains("shrc") || lowered.ends_with("profile")) {
             return "bash";
@@ -924,15 +947,25 @@ pub fn language_for_path(path: &Path) -> &'static str {
         "html" | "htm" => "html",
         "svg" => "svg",
         "css" => "css",
+        "scss" => "scss",
+        "sass" => "sass",
+        "less" => "less",
+        "vue" => "vue",
         "md" | "markdown" | "mdx" => "markdown",
         "sh" | "bash" | "zsh" => "bash",
+        "fish" => "fish",
+        "ps1" | "psm1" | "psd1" => "powershell",
+        "bat" | "cmd" => "bat",
         "c" | "h" => "c",
         "cpp" | "cc" | "cxx" | "hpp" | "hh" => "cpp",
+        "m" | "mm" => "objc",
         "java" => "java",
         "kt" | "kts" => "kotlin",
         "lua" => "lua",
         "rb" => "ruby",
         "php" => "php",
+        "pl" | "pm" => "perl",
+        "r" => "r",
         "sql" => "sql",
         "swift" => "swift",
         "scala" => "scala",
@@ -940,64 +973,129 @@ pub fn language_for_path(path: &Path) -> &'static str {
         "proto" => "proto",
         "diff" | "patch" => "diff",
         "ex" | "exs" => "elixir",
+        "erl" | "hrl" => "erlang",
+        "hs" => "haskell",
+        "clj" | "cljs" | "cljc" | "edn" => "clojure",
+        "dart" => "dart",
+        "groovy" | "gradle" => "groovy",
         "erb" => "erb",
         "ejs" => "ejs",
         "svelte" => "svelte",
         "astro" => "astro",
         "graphql" | "gql" => "graphql",
         "cs" => "csharp",
-        "cmake" | "mk" => "cmake",
+        "fs" | "fsx" => "fsharp",
+        "ml" | "mli" => "ocaml",
+        "jl" => "julia",
+        "cmake" => "cmake",
+        "mk" => "make",
+        "dockerfile" | "containerfile" => "dockerfile",
+        "nix" => "nix",
+        "tf" | "tfvars" | "hcl" => "hcl",
+        "ini" | "cfg" | "conf" => "ini",
+        "wgsl" => "wgsl",
+        "tex" | "sty" | "cls" => "latex",
+        "bib" => "bibtex",
+        "vim" => "vim",
+        "awk" => "awk",
         _ => "text",
+    }
+}
+
+/// Detects a canonical language id from a leading `#!` shebang line (either a
+/// single line or full file text). Returns `None` if there is no recognized
+/// shebang.
+pub fn detect_language_from_shebang(first_line: &str) -> Option<&'static str> {
+    let line = first_line
+        .strip_prefix('\u{feff}')
+        .unwrap_or(first_line)
+        .lines()
+        .next()?
+        .trim_end_matches('\r');
+    let rest = line.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut parts = rest.split_whitespace();
+    let first = parts.next()?;
+    let cmd = first.rsplit('/').next().unwrap_or(first);
+    let interpreter = if cmd == "env" {
+        // Skip `env` flags (such as `-S`, `-i`, `-u VAR`) and `KEY=VALUE` assignments.
+        let mut chosen = None;
+        for token in parts {
+            if token.starts_with('-') || token.contains('=') {
+                continue;
+            }
+            chosen = Some(token.rsplit('/').next().unwrap_or(token));
+            break;
+        }
+        chosen?
+    } else {
+        cmd
+    };
+
+    let lowered = interpreter.to_ascii_lowercase();
+    // Strip trailing `.exe` on Windows-style shebangs.
+    let lowered = lowered.strip_suffix(".exe").unwrap_or(&lowered);
+
+    if lowered == "python" || lowered.starts_with("python2") || lowered.starts_with("python3") {
+        return Some("python");
+    }
+    if lowered == "ruby"
+        || lowered.starts_with("ruby")
+            && lowered[4..].chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return Some("ruby");
+    }
+    if lowered == "perl"
+        || lowered.starts_with("perl")
+            && lowered[4..].chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return Some("perl");
+    }
+    if lowered == "php"
+        || lowered.starts_with("php")
+            && lowered[3..].chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return Some("php");
+    }
+    if lowered == "lua"
+        || lowered == "luajit"
+        || lowered.starts_with("lua")
+            && lowered[3..].chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return Some("lua");
+    }
+
+    match lowered {
+        "bash" | "sh" | "zsh" | "ksh" | "dash" | "ash" => Some("bash"),
+        "fish" => Some("fish"),
+        "node" | "nodejs" | "deno" | "bun" => Some("javascript"),
+        "ts-node" | "tsx" => Some("typescript"),
+        "pwsh" | "powershell" => Some("powershell"),
+        "awk" | "gawk" | "mawk" | "nawk" => Some("awk"),
+        "nix-shell" => Some("nix"),
+        "rscript" => Some("r"),
+        "elixir" => Some("elixir"),
+        "groovy" => Some("groovy"),
+        "make" | "gmake" => Some("make"),
+        "julia" => Some("julia"),
+        _ => None,
     }
 }
 
 /// What the status bar calls a language id from [`language_for_path`].
 /// `None` for plain text, which the bar leaves unsaid.
 pub fn language_label(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "rust" => "Rust",
-        "go" => "Go",
-        "python" => "Python",
-        "javascript" => "JavaScript",
-        "typescript" => "TypeScript",
-        "tsx" => "TypeScript JSX",
-        "json" => "JSON",
-        "jsonc" => "JSONC",
-        "jsonl" => "JSONL",
-        "xml" => "XML",
-        "toml" => "TOML",
-        "yaml" => "YAML",
-        "csv" => "CSV",
-        "tsv" => "TSV",
-        "html" => "HTML",
-        "svg" => "SVG",
-        "css" => "CSS",
-        "markdown" => "Markdown",
-        "bash" => "Shell",
-        "c" => "C",
-        "cpp" => "C++",
-        "java" => "Java",
-        "kotlin" => "Kotlin",
-        "lua" => "Lua",
-        "ruby" => "Ruby",
-        "php" => "PHP",
-        "sql" => "SQL",
-        "swift" => "Swift",
-        "scala" => "Scala",
-        "zig" => "Zig",
-        "proto" => "Protocol Buffers",
-        "diff" => "Diff",
-        "elixir" => "Elixir",
-        "erb" => "ERB",
-        "ejs" => "EJS",
-        "svelte" => "Svelte",
-        "astro" => "Astro",
-        "graphql" => "GraphQL",
-        "csharp" => "C#",
-        "cmake" => "CMake",
-        "make" => "Makefile",
-        _ => return None,
-    })
+    let canonical = crate::highlighter::canonical_language_name(id);
+    if canonical == "text" {
+        return None;
+    }
+    crate::highlighter::supported_languages()
+        .iter()
+        .find(|opt| opt.id == canonical)
+        .map(|opt| opt.label)
 }
 
 /// How many frames a jump-to-line may wait for the editor to be laid out.
@@ -2580,7 +2678,16 @@ impl EditorPanelState {
             .filter(|_| text)
             .and_then(|f| f.format(cx))
             .map(|format| format.encoding_label().into());
-        let language: Option<&'static str> = active.and_then(|f| language_label(f.language()));
+        let code_language_picker: Option<(BufferId, String, SharedString, bool)> =
+            active.filter(|f| f.input.code().is_some()).map(|f| {
+                let id = f.language().to_owned();
+                let label = crate::highlighter::language_display_label(&id)
+                    .unwrap_or_else(|| SharedString::new_static("Plain Text"));
+                (f.id, id, label, f.language_override.is_some())
+            });
+        let static_language: Option<SharedString> = active
+            .filter(|f| f.input.code().is_none())
+            .and_then(|f| crate::highlighter::language_display_label(f.language()));
 
         let item = |id: &'static str, label: SharedString| {
             Button::new(id).ghost().xsmall().flex_none().label(label)
@@ -3266,8 +3373,94 @@ impl EditorPanelState {
                         .child(zoom),
                 )
             })
-            .when_some(language, |this, l| this.child(div().flex_none().child(l)))
+            .when_some(
+                code_language_picker,
+                |this, (buf_id, current_lang, label, has_override)| {
+                    let editor = cx.entity().downgrade();
+                    this.child(
+                        Button::new("status-language")
+                            .ghost()
+                            .xsmall()
+                            .flex_none()
+                            .label(label)
+                            .dropdown_menu_with_anchor(
+                                Anchor::BottomRight,
+                                move |mut menu, _window, _cx| {
+                                    menu = menu.scrollable(true).max_h(px(320.)).min_w(px(180.));
+                                    if has_override {
+                                        let editor = editor.clone();
+                                        menu = menu
+                                            .item(PopupMenuItem::new("Auto Detect").on_click(
+                                                move |_, _, cx| {
+                                                    let _ = editor.update(cx, |this, cx| {
+                                                        this.set_buffer_language(buf_id, None, cx);
+                                                    });
+                                                },
+                                            ))
+                                            .separator();
+                                    }
+                                    for opt in crate::highlighter::supported_languages() {
+                                        let editor = editor.clone();
+                                        let lang_id = opt.id;
+                                        let checked = current_lang == lang_id;
+                                        menu = menu.item(
+                                            PopupMenuItem::new(opt.label)
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = editor.update(cx, |this, cx| {
+                                                        this.set_buffer_language(
+                                                            buf_id,
+                                                            Some(lang_id.to_owned()),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                },
+                            ),
+                    )
+                },
+            )
+            .when_some(static_language, |this, l| {
+                this.child(div().flex_none().child(l))
+            })
             .into_any_element()
+    }
+
+    /// Manually overrides (or clears, with `None`) the highlighting language
+    /// for `id` without changing its file path or untitled identity.
+    pub fn set_buffer_language(
+        &mut self,
+        id: BufferId,
+        language: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = self.buffers.get_mut(id) else {
+            return false;
+        };
+        file.language_override =
+            language.map(|lang| crate::highlighter::canonical_language_name(&lang));
+        let effective = file.language().to_owned();
+        file.input.set_highlighter(effective, cx);
+        self.nav.invalidate_outline(id);
+        cx.notify();
+        true
+    }
+
+    /// Manually overrides (or clears, with `None`) the highlighting language
+    /// for the active buffer in `code` without changing its file path.
+    pub fn set_active_language(
+        &mut self,
+        code: &TabCode,
+        language: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.active_file(code).map(|f| f.id) else {
+            return false;
+        };
+        self.set_buffer_language(id, language, cx)
     }
 }
 
@@ -3344,7 +3537,24 @@ mod tests {
             ("x.jsx", "javascript"),
             ("x.yml", "yaml"),
             ("Makefile", "make"),
+            ("GNUmakefile", "make"),
+            ("rules.mk", "make"),
             ("CMakeLists.txt", "cmake"),
+            ("build.cmake", "cmake"),
+            ("Dockerfile", "dockerfile"),
+            ("Dockerfile.prod", "dockerfile"),
+            ("Containerfile", "dockerfile"),
+            ("app.dockerfile", "dockerfile"),
+            ("App.vue", "vue"),
+            ("styles.scss", "scss"),
+            ("styles.less", "less"),
+            ("deploy.ps1", "powershell"),
+            ("config.fish", "fish"),
+            ("flake.nix", "nix"),
+            ("main.tf", "hcl"),
+            ("vars.hcl", "hcl"),
+            ("settings.ini", "ini"),
+            ("shader.wgsl", "wgsl"),
             (".zshrc", "bash"),
             ("notes.md", "markdown"),
             ("notes.mdx", "markdown"),
@@ -3355,6 +3565,167 @@ mod tests {
         ] {
             assert_eq!(language_for_path(Path::new(path)), lang, "path {path}");
         }
+        assert_eq!(language_label("make"), Some("Makefile"));
+        assert_eq!(language_label("cmake"), Some("CMake"));
+        assert_eq!(language_label("dockerfile"), Some("Dockerfile"));
+        assert_eq!(language_label("powershell"), Some("PowerShell"));
+        assert_eq!(language_label("text"), None);
+    }
+
+    #[test]
+    fn shebang_detection_recognizes_extensionless_scripts() {
+        for (input, expected) in [
+            ("#!/usr/bin/env python3\nprint('hi')\n", Some("python")),
+            ("#!/usr/bin/python3.12\n", Some("python")),
+            ("#!/bin/bash\necho hi\n", Some("bash")),
+            ("#!/bin/sh\n", Some("bash")),
+            ("#!/usr/bin/env zsh\n", Some("bash")),
+            ("#!/usr/bin/env fish\n", Some("fish")),
+            ("#!/usr/bin/env node\nconsole.log(1)\n", Some("javascript")),
+            ("#!/usr/bin/env -S deno run\n", Some("javascript")),
+            ("#!/usr/bin/env pwsh\nWrite-Host hi\n", Some("powershell")),
+            ("#!/usr/bin/env ruby\nputs 1\n", Some("ruby")),
+            ("#!/usr/bin/perl\n", Some("perl")),
+            ("#!/usr/bin/env lua\n", Some("lua")),
+            ("\u{feff}#!/usr/bin/env python3\n", Some("python")),
+            ("print('no shebang')\n", None),
+            ("# just a comment\n", None),
+            ("#!\n", None),
+        ] {
+            assert_eq!(
+                detect_language_from_shebang(input),
+                expected,
+                "shebang input: {input:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn gpui_editor_applies_shebang_mk_and_manual_language_override(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+
+        struct TestView {
+            _panel: Entity<EditorPanelState>,
+        }
+        impl gpui_kit::Render for TestView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let host: SharedHost = lyrel_core::host::local::new();
+        let window = cx.add_window(|window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = EditorPanelState::new(window, cx);
+                let indent = lyrel_document::text::detect_indent("", "text");
+
+                // 1. Extensionless script with Python shebang -> auto-detects `"python"`.
+                let py_id = panel.buffers.create(
+                    host.clone(),
+                    PathBuf::from("/tmp/deploy_tool"),
+                    None,
+                    BufferKind::Text,
+                    "#!/usr/bin/env python3\ndef main():\n    return 42\n".to_string(),
+                    TextFormat::default(),
+                    EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                let py_file = panel.buffers.get(py_id).expect("shebang buffer");
+                assert_eq!(py_file.language(), "python");
+                assert_eq!(
+                    py_file
+                        .input
+                        .code()
+                        .expect("code input")
+                        .read(cx)
+                        .language_name()
+                        .as_ref(),
+                    "python"
+                );
+
+                // 2. `.mk` file -> `"make"` (`Makefile`), NOT `"cmake"`.
+                let mk_id = panel.buffers.create(
+                    host.clone(),
+                    PathBuf::from("/tmp/rules.mk"),
+                    None,
+                    BufferKind::Text,
+                    "all:\n\techo hello\n".to_string(),
+                    TextFormat::default(),
+                    EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                let mk_file = panel.buffers.get(mk_id).expect("mk buffer");
+                assert_eq!(mk_file.language(), "make");
+                assert_eq!(language_label(mk_file.language()), Some("Makefile"));
+
+                // 3. Untitled buffer starts as `"text"`, then manual override switches
+                //    it to `"dockerfile"` (TextMate fallback) and `"rust"` (Tree-sitter)
+                //    without changing its untitled identity or path.
+                let untitled_id = panel.buffers.create(
+                    host.clone(),
+                    PathBuf::new(),
+                    Some(1),
+                    BufferKind::Text,
+                    "FROM rust:1.85\nRUN cargo build\n".to_string(),
+                    TextFormat::default(),
+                    EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                assert_eq!(panel.buffers.get(untitled_id).unwrap().language(), "text");
+                assert!(panel.set_buffer_language(untitled_id, Some("dockerfile".to_string()), cx));
+                {
+                    let f = panel.buffers.get(untitled_id).unwrap();
+                    assert_eq!(f.language(), "dockerfile");
+                    assert!(f.is_untitled());
+                    assert!(f.path.as_os_str().is_empty());
+                    assert_eq!(
+                        f.input.code().unwrap().read(cx).language_name().as_ref(),
+                        "dockerfile"
+                    );
+                }
+                assert!(panel.set_buffer_language(untitled_id, Some("rust".to_string()), cx));
+                {
+                    let f = panel.buffers.get(untitled_id).unwrap();
+                    assert_eq!(f.language(), "rust");
+                    assert!(f.is_untitled());
+                    assert_eq!(
+                        f.input.code().unwrap().read(cx).language_name().as_ref(),
+                        "rust"
+                    );
+                }
+                // Clearing the override restores auto-detection (`"text"` for untitled).
+                assert!(panel.set_buffer_language(untitled_id, None, cx));
+                assert_eq!(panel.buffers.get(untitled_id).unwrap().language(), "text");
+
+                panel
+            });
+            TestView { _panel: panel }
+        });
+        let _ = window;
     }
 
     #[test]

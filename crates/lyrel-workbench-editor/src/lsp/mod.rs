@@ -513,7 +513,7 @@ impl LspStore {
     // ---- Documents ----
 
     fn open_doc(&mut self, app_id: EntityId, buffer: LspBuffer, cx: &mut App) {
-        let Some(spec) = servers::spec_for_language(buffer.language) else {
+        let Some(spec) = servers::spec_for_language(&buffer.language) else {
             return;
         };
         let Some(uri) = path_to_uri(&buffer.path) else {
@@ -535,7 +535,7 @@ impl LspStore {
         let text = buffer.input.read(cx).text().clone();
         let doc = Doc {
             uri,
-            language_id: servers::language_id(&buffer.path, buffer.language),
+            language_id: servers::language_id(&buffer.path, &buffer.language),
             server: key.clone(),
             version: 0,
             owner: buffer.input.downgrade(),
