@@ -95,18 +95,86 @@ impl PasteUploads {
             .into_iter()
             .filter_map(|upload| upload.started.ok().map(|started| (upload.local, started)))
     }
+
+    /// Wait for every started upload to finish (rename into place and `chmod 0600`)
+    /// before the caller pastes the remote paths. Any upload that fails in flight
+    /// is downgraded to an `Err` so `paths()` falls back to the local path instead
+    /// of handing the agent a dangling remote path, and `failures()` reports it.
+    pub async fn wait_all(mut self, route: SftpRoute, cx: &mut AsyncApp) -> Self {
+        for index in 0..self.uploads.len() {
+            let outcome = match &self.uploads[index].started {
+                Ok(started) => Some(started.watch(route.clone(), cx).await),
+                Err(_) => None,
+            };
+            if let Some(outcome) = outcome {
+                self.record_watch_outcome(index, outcome);
+            }
+        }
+        self
+    }
+
+    fn record_watch_outcome(&mut self, index: usize, outcome: Result<(), String>) {
+        if let Err(reason) = outcome {
+            self.uploads[index].started = Err(reason);
+        }
+    }
+}
+
+/// Upper bound for awaiting regular-file uploads before pasting their remote
+/// paths. Clipboard screenshots are always awaited regardless of size so coding
+/// agents (which `stat()` pasted image paths immediately on bracketed paste)
+/// never race the SFTP temp-file rename; small dropped/copied files follow the
+/// same rule, while directories and large transfers keep pasting immediately.
+const AWAIT_PASTE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+pub fn should_await_remote_paste(sources: &[PathBuf], is_clipboard_image: bool) -> bool {
+    if is_clipboard_image {
+        return true;
+    }
+    if sources.is_empty() {
+        return false;
+    }
+    let mut total: u64 = 0;
+    for path in sources {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        total = total.saturating_add(meta.len());
+        if total > AWAIT_PASTE_MAX_BYTES {
+            return false;
+        }
+    }
+    true
 }
 
 impl StartedUpload {
+    fn poll_delay(poll_ix: usize) -> std::time::Duration {
+        const INITIAL: [std::time::Duration; 5] = [
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(300),
+        ];
+        const STEADY: std::time::Duration = std::time::Duration::from_millis(500);
+        INITIAL.get(poll_ix).copied().unwrap_or(STEADY)
+    }
+
     /// 即使 SFTP 面板关闭也观察完成；只限制无进展时长，不限制文件总传输时间。
     pub async fn watch(&self, route: SftpRoute, cx: &mut AsyncApp) -> Result<(), String> {
         use lyrel_core::daemon::protocol::{SftpJobState, SftpOp};
-        const POLL: std::time::Duration = std::time::Duration::from_millis(500);
         const STALLED_POLLS: usize = 600;
         let mut last_done = 0;
         let mut still = 0;
+        let mut poll_ix = 0;
         while still < STALLED_POLLS {
-            cx.background_executor().timer(POLL).await;
+            cx.background_executor()
+                .timer(Self::poll_delay(poll_ix))
+                .await;
+            poll_ix = poll_ix.saturating_add(1);
             let listed = {
                 let route = route.clone();
                 cx.background_spawn(async move { SftpClient::transfer_list(&route) })
@@ -820,5 +888,77 @@ mod tests {
         assert_eq!(uploads.paths(), ["/local/missing.txt"]);
         assert_eq!(uploads.failures().count(), 1);
         assert_eq!(uploads.into_started().count(), 0);
+    }
+
+    #[test]
+    fn clipboard_images_and_small_files_await_upload_before_paste_while_dirs_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("shot.png");
+        std::fs::write(&small, b"png-bytes").unwrap();
+        let subdir = dir.path().join("folder");
+        std::fs::create_dir(&subdir).unwrap();
+
+        assert!(
+            should_await_remote_paste(std::slice::from_ref(&small), true),
+            "clipboard images must always await upload completion before pasting"
+        );
+        assert!(
+            should_await_remote_paste(std::slice::from_ref(&small), false),
+            "small regular files should await upload completion before pasting"
+        );
+        assert!(
+            !should_await_remote_paste(std::slice::from_ref(&subdir), false),
+            "directories must keep pasting immediately without blocking"
+        );
+        assert!(
+            !should_await_remote_paste(&[], false),
+            "empty source list has nothing to await"
+        );
+    }
+
+    #[test]
+    fn failed_awaited_upload_falls_back_to_local_path_and_reports_failure() {
+        let mut uploads = PasteUploads {
+            uploads: vec![
+                PasteUpload {
+                    local: PathBuf::from("/local/ok.png"),
+                    started: Ok(StartedUpload {
+                        remote: "/home/me/.cache/lyrel/clipboard/paste-a/ok.png".into(),
+                        job: 1,
+                        is_dir: false,
+                    }),
+                },
+                PasteUpload {
+                    local: PathBuf::from("/local/broken.png"),
+                    started: Ok(StartedUpload {
+                        remote: "/home/me/.cache/lyrel/clipboard/paste-a/broken.png".into(),
+                        job: 2,
+                        is_dir: false,
+                    }),
+                },
+            ],
+        };
+        uploads.record_watch_outcome(0, Ok(()));
+        uploads.record_watch_outcome(1, Err("sftp connection reset".into()));
+        assert_eq!(
+            uploads.paths(),
+            [
+                "/home/me/.cache/lyrel/clipboard/paste-a/ok.png",
+                "/local/broken.png",
+            ]
+        );
+        assert_eq!(
+            uploads.failures().collect::<Vec<_>>(),
+            [(Path::new("/local/broken.png"), "sftp connection reset")]
+        );
+    }
+
+    #[test]
+    fn started_upload_watch_polls_quickly_before_settling_at_steady_interval() {
+        use std::time::Duration;
+        assert_eq!(StartedUpload::poll_delay(0), Duration::from_millis(20));
+        assert_eq!(StartedUpload::poll_delay(1), Duration::from_millis(40));
+        assert_eq!(StartedUpload::poll_delay(5), Duration::from_millis(500));
+        assert_eq!(StartedUpload::poll_delay(99), Duration::from_millis(500));
     }
 }

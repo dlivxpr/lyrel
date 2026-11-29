@@ -871,3 +871,113 @@ fn omp_session_title_updates_from_session_file_and_clears_stale_osc_on_resume() 
         Some("Resumed session B")
     );
 }
+
+#[test]
+fn user_input_clears_hookless_agent_waiting_status() {
+    use crate::core::cli_agent::{AgentStatus, CLIAgent};
+
+    let (tx, rx) = mpsc::channel();
+    let pane = DaemonPane::spawn(
+        1,
+        PaneSpawnSpec {
+            cwd: Some(PathBuf::from("/")),
+            size: ws(80, 24),
+            shell: Some(ShellSpec {
+                program: "sh".into(),
+                args: vec!["-c".into(), "exec cat".into()],
+                args_are_lyrel_defaults: false,
+            }),
+        },
+        None,
+        None,
+        None,
+        false,
+        || {},
+    )
+    .expect("spawn pane");
+    pane.attach(tx);
+    // Drain initial attach replay.
+    while rx.try_recv().is_ok() {}
+
+    // Simulate a hookless agent (e.g. Claude Code on an SSH remote without hooks)
+    // emitting an opaque OSC 9 notification, which marks it Waiting.
+    {
+        let mut st = pane.state.lock().unwrap();
+        st.facts.agent = Some(CLIAgent::OhMyPi);
+        let mut sniffer = OscSniffer::new();
+        st.with_facts(|facts, emit| {
+            apply_signals(
+                facts,
+                sniffer.feed(b"\x1b]9;Claude Code finished\x07"),
+                emit,
+            )
+        });
+        let sess = st.facts.agent_session.as_ref().expect("hookless session");
+        assert_eq!(sess.status, AgentStatus::Waiting);
+        assert!(!sess.rich);
+    }
+    while rx.try_recv().is_ok() {}
+
+    // Terminal focus reports / query replies are not user responses and must not clear Waiting.
+    pane.write_input(b"\x1b[I");
+    pane.write_input(b"\x1b[O");
+    pane.write_input(b"\x1b[1;1R");
+    pane.write_input(b"\x1b[?62;1c");
+    {
+        let st = pane.state.lock().unwrap();
+        assert_eq!(
+            st.facts.agent_session.as_ref().map(|s| s.status),
+            Some(AgentStatus::Waiting),
+            "terminal focus/query replies must not dismiss hookless Waiting"
+        );
+    }
+
+    // Real user input must clear hookless Waiting and notify subscribers.
+    pane.write_input(b"continue\r");
+    let mut emitted_status = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let DaemonMsg::AgentStatus(s) = msg {
+            emitted_status = Some(s);
+        }
+    }
+    let final_session = pane.state.lock().unwrap().facts.agent_session.clone();
+    pane.kill();
+
+    let final_session = final_session.expect("session state remains present");
+    assert_eq!(
+        final_session.status,
+        AgentStatus::Idle,
+        "user input must clear hookless Waiting status"
+    );
+    assert_eq!(final_session.message, None);
+    assert!(
+        matches!(
+            emitted_status,
+            Some(Some(ref s)) if s.status == AgentStatus::Idle && s.message.is_none()
+        ),
+        "subscribers must receive the cleared AgentStatus, got {emitted_status:?}"
+    );
+}
+
+#[test]
+fn user_input_does_not_override_rich_hook_waiting_status() {
+    use crate::core::cli_agent::{AgentStatus, CLIAgent, parse_agent_event_body};
+
+    let mut st = test_state(true);
+    st.facts.agent = Some(CLIAgent::OhMyPi);
+    let ev = parse_agent_event_body(
+        br#"{"agent":"omp","event":"permission-request","request":{"id":"req-1","kind":"permission"}}"#,
+    )
+    .unwrap();
+    st.with_facts(|facts, emit| apply_agent_signals(facts, vec![ev], None, emit));
+    let sess = st.facts.agent_session.as_ref().expect("rich session");
+    assert!(sess.rich);
+    assert_eq!(sess.status, AgentStatus::Waiting);
+
+    st.with_facts(|facts, emit| facts.note_user_input(b"y\r", emit));
+    assert_eq!(
+        st.facts.agent_session.as_ref().map(|s| s.status),
+        Some(AgentStatus::Waiting),
+        "authoritative rich hook Waiting must not be cleared by raw PTY input"
+    );
+}
