@@ -354,7 +354,7 @@ impl LyrelApp {
             }
         };
         let file = (!untitled).then(|| path.clone());
-        let supported = !untitled && outline::supports(language);
+        let supported = !untitled && outline::supports(&language);
         let chain: Vec<(SymbolKind, String)> = match supported {
             true => self
                 .editor

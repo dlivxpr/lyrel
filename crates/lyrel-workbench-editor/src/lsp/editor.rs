@@ -26,7 +26,7 @@ pub struct LspBuffer {
     pub input: Entity<EditorState>,
     pub popups: Entity<super::popups::EditorPopups>,
     pub path: PathBuf,
-    pub language: &'static str,
+    pub language: gpui_kit::SharedString,
     pub app: WeakEntity<EditorPanelState>,
 }
 
@@ -379,7 +379,7 @@ impl EditorPanelState {
             return menu;
         };
         if !matches!(
-            LspStore::status(&f.path, f.language, cx),
+            LspStore::status(&f.path, &f.language, cx),
             Some(LspStatus::Running { .. })
         ) {
             return menu;
@@ -418,7 +418,7 @@ impl EditorPanelState {
             return None;
         }
         let f = self.active_local_file(code)?;
-        let status = LspStore::status(&f.path, f.language, cx)?;
+        let status = LspStore::status(&f.path, &f.language, cx)?;
         let muted = cx.theme().muted_foreground;
         let element = match status {
             LspStatus::Missing(name) => {

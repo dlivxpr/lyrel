@@ -316,8 +316,13 @@ impl EditorInput {
             Self::Drawio(_) => {}
         }
     }
-    pub fn set_highlighter(&self, language: &'static str, cx: &mut gpui_kit::App) {
+    pub fn set_highlighter(
+        &self,
+        language: impl Into<gpui_kit::SharedString>,
+        cx: &mut gpui_kit::App,
+    ) {
         if let Some(input) = self.code() {
+            let language = language.into();
             input.update(cx, |state, cx| state.set_highlighter(language, cx));
         }
     }
