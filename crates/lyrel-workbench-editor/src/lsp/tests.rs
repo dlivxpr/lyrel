@@ -2072,6 +2072,8 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
 #[gpui_kit::test]
 fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext) {
     use crate::code_editor::{EditorPanelState, TabCode};
+    use gpui_kit::component::Root;
+    use lyrel_ui_base::notification_history::{history, install};
     lyrel_ui_base::config::pin_test_config_dir();
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -2082,6 +2084,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
     });
 
     let dir = canonical_tempdir();
+    cx.update(|cx| install(cx, dir.path().join("notifications.json")));
     let root = dir.path().join("prep_rename");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"pr\"\n").unwrap();
@@ -2093,7 +2096,10 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
     host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
     let spawned = install_spawner(&host);
 
-    let window = cx.add_window(|_, _| EmptyView);
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|_| EmptyView);
+        Root::new(view, window, cx)
+    });
     let (panel, code) = window
         .update(cx, |_, window, cx| {
             let panel = cx.new(|cx| EditorPanelState::new(window, cx));
@@ -2191,7 +2197,14 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
         }
     };
     srv.respond_ok(req2["id"].clone(), Value::Null);
-    cx.run_until_parked();
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            history(cx)
+                .read(cx)
+                .records()
+                .any(|record| record.message() == t(L10nKey::LspRenameNotAllowed))
+        })
+    });
     assert!(
         !cx.update(|cx| panel.read(cx).has_bar()),
         "null prepareRename must reject rename without opening bar"

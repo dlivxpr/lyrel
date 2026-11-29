@@ -2221,34 +2221,33 @@ impl LspStore {
             None
         };
         cx.spawn(async move |cx| {
-            let outcome = cx
-                .background_spawn(async move {
-                    if !host.supports_lsp_process() {
-                        return DiscoveryOutcome::Unsupported;
-                    }
-                    let mut server_roots = Vec::with_capacity(specs.len());
-                    for spec in specs {
-                        let root = servers::find_root_on_host(
-                            host.as_ref(),
-                            &path,
-                            &spec,
-                            home.as_deref(),
-                        );
-                        server_roots.push((spec, root));
-                    }
-                    let workspace_root = server_roots
+            let Some(outcome) = lyrel_ui_base::host_ops::off_thread(move || {
+                if !host.supports_lsp_process() {
+                    return DiscoveryOutcome::Unsupported;
+                }
+                let mut server_roots = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    let root =
+                        servers::find_root_on_host(host.as_ref(), &path, &spec, home.as_deref());
+                    server_roots.push((spec, root));
+                }
+                let workspace_root =
+                    server_roots
                         .first()
                         .map(|(_, r)| r.clone())
                         .unwrap_or_else(|| {
                             servers::host_parent(&path, host.separator())
                                 .unwrap_or_else(|| path.clone())
                         });
-                    DiscoveryOutcome::Ready {
-                        workspace_root,
-                        server_roots,
-                    }
-                })
-                .await;
+                DiscoveryOutcome::Ready {
+                    workspace_root,
+                    server_roots,
+                }
+            })
+            .await
+            else {
+                return;
+            };
             cx.update(|cx| {
                 LspStore::update(cx, |store, cx| {
                     store.finish_discovery(&doc_key, discovery_seq, outcome, cx)
