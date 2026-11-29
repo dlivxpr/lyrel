@@ -81,7 +81,6 @@ pub fn offset_to_lsp(rope: &Rope, offset: usize, enc: Encoding) -> Position {
 }
 
 /// A server position → a byte offset in the editor, clamped into the text.
-#[cfg(test)]
 pub fn lsp_to_offset(rope: &Rope, pos: Position, enc: Encoding) -> usize {
     let row = pos.line as usize;
     if row >= rope.lines_len() {

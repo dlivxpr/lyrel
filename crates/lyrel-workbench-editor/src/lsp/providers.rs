@@ -16,15 +16,21 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use gpui_kit::component::input::{
-    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
+    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider,
 };
 use gpui_kit::component::{Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Entity, SharedString, Task, WeakEntity, Window};
 use lsp_types::{
-    CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse, CompletionTextEdit,
-    CompletionTriggerKind, InsertTextFormat, LocationLink,
+    CodeAction, CodeActionOrCommand, ColorInformation, CompletionContext, CompletionResponse,
+    CompletionTextEdit, CompletionTriggerKind, InsertTextFormat, LocationLink, SemanticToken,
+    SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensRangeResult, SemanticTokensResult,
+    SemanticTokensServerCapabilities,
 };
+use lyrel_core::core::lsp::SemanticTokensMode;
 use lyrel_core::host::HostId;
+use lyrel_ui_base::syntax_palette::SYNTAX_SLOTS;
 
 use super::convert::{self, Encoding};
 use super::{DocContext, Freshen, LspCapability, LspStore};
@@ -35,6 +41,23 @@ use crate::code_editor::EditorPanelState;
 /// candidate beyond the first page of an unfiltered response is not discarded.
 const MAX_COMPLETIONS: usize = 300;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodedSemanticToken {
+    line: u32,
+    start_char: u32,
+    length_chars: u32,
+    theme_slot: u32,
+    modifiers: u32,
+}
+
+#[derive(Clone)]
+struct CachedFullSemanticTokens {
+    server_id: String,
+    version: i32,
+    epoch: u64,
+    tokens: Vec<DecodedSemanticToken>,
+}
+
 pub struct LspProvider {
     /// Every open buffer's text when the code-action menu was last filled:
     /// an action picked from it is applied only if what it edits is
@@ -44,6 +67,9 @@ pub struct LspProvider {
     /// so `perform_code_action` routes resolve/execute back to the originating
     /// server in multi-server workspaces.
     action_sources: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    /// Cached decoded full-document semantic tokens for servers that only
+    /// support `textDocument/semanticTokens/full`.
+    full_semantic_cache: std::sync::Arc<std::sync::Mutex<Option<CachedFullSemanticTokens>>>,
     host_id: HostId,
     path: PathBuf,
     /// The buffer this provider serves — always the document's owner.
@@ -63,6 +89,7 @@ pub fn install(
     let provider = Rc::new(LspProvider {
         actions_baseline: Default::default(),
         action_sources: Default::default(),
+        full_semantic_cache: Default::default(),
         host_id,
         path: path.to_path_buf(),
         buffer,
@@ -77,23 +104,20 @@ pub fn install(
         lsp.completion_provider = None;
         lsp.hover_provider = Some(provider.clone());
         lsp.definition_provider = Some(provider.clone());
+        lsp.semantic_tokens_provider = Some(provider.clone());
+        lsp.document_color_provider = Some(provider.clone());
         let definition = provider.clone();
         lsp.show_document = Some(Rc::new(move |params, window, cx| {
             definition.open_document(params, window, cx)
         }));
         lsp.code_action_providers = vec![provider];
-        cx.notify();
+        state.refresh(cx);
     });
 }
 
 pub fn uninstall(input: &Entity<EditorState>, cx: &mut App) {
     input.update(cx, |state, cx| {
-        let lsp = state.lsp_mut();
-        lsp.completion_provider = None;
-        lsp.hover_provider = None;
-        lsp.definition_provider = None;
-        lsp.show_document = None;
-        lsp.code_action_providers.clear();
+        *state.lsp_mut() = gpui_kit::component::input::Lsp::default();
         cx.notify();
     });
 }
@@ -561,6 +585,56 @@ pub fn definition_request(
     text: &Rope,
     offset: usize,
 ) -> impl std::future::Future<Output = Result<Vec<LocationLink>>> + use<> {
+    goto_request::<lsp_types::request::GotoDefinition>(
+        doc,
+        doc.caps.definition_provider.is_some(),
+        text,
+        offset,
+    )
+}
+
+/// `textDocument/typeDefinition` at `offset`, answered as location links
+/// whatever shape the server replied in.
+pub fn type_definition_request(
+    doc: &DocContext,
+    text: &Rope,
+    offset: usize,
+) -> impl std::future::Future<Output = Result<Vec<LocationLink>>> + use<> {
+    goto_request::<lsp_types::request::GotoTypeDefinition>(
+        doc,
+        doc.caps.type_definition_provider.is_some(),
+        text,
+        offset,
+    )
+}
+
+/// `textDocument/implementation` at `offset`, answered as location links
+/// whatever shape the server replied in.
+pub fn implementation_request(
+    doc: &DocContext,
+    text: &Rope,
+    offset: usize,
+) -> impl std::future::Future<Output = Result<Vec<LocationLink>>> + use<> {
+    goto_request::<lsp_types::request::GotoImplementation>(
+        doc,
+        doc.caps.implementation_provider.is_some(),
+        text,
+        offset,
+    )
+}
+
+fn goto_request<R>(
+    doc: &DocContext,
+    supported: bool,
+    text: &Rope,
+    offset: usize,
+) -> impl std::future::Future<Output = Result<Vec<LocationLink>>> + use<R>
+where
+    R: lsp_types::request::Request<
+            Params = lsp_types::GotoDefinitionParams,
+            Result = Option<lsp_types::GotoDefinitionResponse>,
+        >,
+{
     let params = lsp_types::GotoDefinitionParams {
         text_document_position_params: lsp_types::TextDocumentPositionParams::new(
             lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
@@ -569,15 +643,12 @@ pub fn definition_request(
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
     };
-    let supported = doc.caps.definition_provider.is_some();
-    let request = doc
-        .client
-        .request::<lsp_types::request::GotoDefinition>(params);
+    let request = doc.client.request::<R>(params);
     async move {
         if !supported {
             return Ok(Vec::new());
         }
-        use lsp_types::GotoDefinitionResponse as R;
+        use lsp_types::GotoDefinitionResponse as Rsp;
         let to_link = |l: lsp_types::Location| LocationLink {
             origin_selection_range: None,
             target_uri: l.uri,
@@ -585,10 +656,302 @@ pub fn definition_request(
             target_selection_range: l.range,
         };
         Ok(match request.await? {
-            Some(R::Scalar(l)) => vec![to_link(l)],
-            Some(R::Array(ls)) => ls.into_iter().map(to_link).collect(),
-            Some(R::Link(links)) => links,
+            Some(Rsp::Scalar(l)) => vec![to_link(l)],
+            Some(Rsp::Array(ls)) => ls.into_iter().map(to_link).collect(),
+            Some(Rsp::Link(links)) => links,
             None => Vec::new(),
+        })
+    }
+}
+
+/// Map an LSP semantic token type name onto one of `gpui-kit`'s 41
+/// `SyntaxColors` slot names (derived from every Lyrel theme).
+pub fn map_lsp_semantic_token_type(server_type: &str) -> Option<&'static str> {
+    let mapped = match server_type {
+        "namespace" | "type" | "class" | "interface" | "struct" | "typeParameter"
+        | "builtinType" => "type",
+        "enum" => "enum",
+        "enumMember" => "variant",
+        "parameter" | "selfKeyword" | "selfTypeKeyword" => "variable.special",
+        "variable" => "variable",
+        "property" => "property",
+        "event" | "function" | "method" => "function",
+        "macro" => "preproc",
+        "keyword" | "modifier" => "keyword",
+        "comment" => "comment",
+        "string" => "string",
+        "number" => "number",
+        "regexp" => "string.regex",
+        "operator" => "operator",
+        "decorator" | "attribute" => "attribute",
+        "lifetime" | "label" => "label",
+        "boolean" => "boolean",
+        "constant" | "const" => "constant",
+        "constructor" => "constructor",
+        "punctuation" => "punctuation",
+        "escapeSequence" => "string.escape",
+        "formatSpecifier" => "string.special",
+        other => return SYNTAX_SLOTS.iter().copied().find(|slot| *slot == other),
+    };
+    Some(mapped)
+}
+
+fn theme_slot_index(slot: &str) -> Option<u32> {
+    SYNTAX_SLOTS
+        .iter()
+        .position(|s| *s == slot)
+        .map(|i| i as u32)
+}
+
+fn semantic_tokens_options(caps: &lsp_types::ServerCapabilities) -> Option<&SemanticTokensOptions> {
+    match caps.semantic_tokens_provider.as_ref()? {
+        SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => Some(opts),
+        SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(reg) => {
+            Some(&reg.semantic_tokens_options)
+        }
+    }
+}
+
+fn decode_and_remap_semantic_tokens(
+    raw: &[SemanticToken],
+    server_legend: &[SemanticTokenType],
+    text: &Rope,
+    encoding: Encoding,
+) -> Vec<DecodedSemanticToken> {
+    let slot_for_server_index: Vec<Option<u32>> = server_legend
+        .iter()
+        .map(|ty| map_lsp_semantic_token_type(ty.as_str()).and_then(theme_slot_index))
+        .collect();
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut line: u32 = 0;
+    let mut col: u32 = 0;
+    for tok in raw {
+        if tok.delta_line > 0 {
+            line = line.saturating_add(tok.delta_line);
+            col = tok.delta_start;
+        } else {
+            col = col.saturating_add(tok.delta_start);
+        }
+        let Some(Some(theme_slot)) = slot_for_server_index.get(tok.token_type as usize) else {
+            continue;
+        };
+        let start = convert::lsp_to_editor(text, lsp_types::Position::new(line, col), encoding);
+        let end = convert::lsp_to_editor(
+            text,
+            lsp_types::Position::new(line, col.saturating_add(tok.length)),
+            encoding,
+        );
+        let length_chars = end.character.saturating_sub(start.character);
+        if length_chars == 0 {
+            continue;
+        }
+        out.push(DecodedSemanticToken {
+            line: start.line,
+            start_char: start.character,
+            length_chars,
+            theme_slot: *theme_slot,
+            modifiers: tok.token_modifiers_bitset,
+        });
+    }
+    out
+}
+
+fn encode_semantic_tokens_for_range(
+    tokens: &[DecodedSemanticToken],
+    text: &Rope,
+    range: Range<usize>,
+) -> SemanticTokens {
+    let start_pos = text.offset_to_position(range.start.min(text.len()));
+    let end_pos = text.offset_to_position(range.end.min(text.len()));
+
+    let mut data = Vec::new();
+    let mut prev_line: u32 = 0;
+    let mut prev_start: u32 = 0;
+    for tok in tokens {
+        let tok_start = lsp_types::Position::new(tok.line, tok.start_char);
+        let tok_end =
+            lsp_types::Position::new(tok.line, tok.start_char.saturating_add(tok.length_chars));
+        if tok_end <= start_pos || tok_start >= end_pos {
+            continue;
+        }
+        let delta_line = tok.line.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            tok.start_char.saturating_sub(prev_start)
+        } else {
+            tok.start_char
+        };
+        prev_line = tok.line;
+        prev_start = tok.start_char;
+        data.push(SemanticToken {
+            delta_line,
+            delta_start,
+            length: tok.length_chars,
+            token_type: tok.theme_slot,
+            token_modifiers_bitset: tok.modifiers,
+        });
+    }
+    SemanticTokens {
+        result_id: None,
+        data,
+    }
+}
+
+impl DocumentRangeSemanticTokensProvider for LspProvider {
+    fn legend(&self) -> SemanticTokensLegend {
+        SemanticTokensLegend {
+            token_types: SYNTAX_SLOTS
+                .iter()
+                .map(|slot| SemanticTokenType::new(slot))
+                .collect(),
+            token_modifiers: Vec::new(),
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .map(|c| c.editor_semantic_tokens != SemanticTokensMode::Off)
+            .unwrap_or(true);
+        if !enabled {
+            *self.full_semantic_cache.lock().unwrap() = None;
+            return Task::ready(Ok(SemanticTokens::default()));
+        }
+
+        let Some(doc) = self.context_for(
+            LspCapability::SemanticTokens,
+            Freshen::Text(text),
+            window,
+            cx,
+        ) else {
+            return Task::ready(Ok(SemanticTokens::default()));
+        };
+        let Some(opts) = semantic_tokens_options(&doc.caps) else {
+            return Task::ready(Ok(SemanticTokens::default()));
+        };
+        let supports_range = opts.range == Some(true);
+        let supports_full = matches!(
+            opts.full,
+            Some(SemanticTokensFullOptions::Bool(true) | SemanticTokensFullOptions::Delta { .. })
+        );
+        let server_legend = opts.legend.token_types.clone();
+
+        if supports_range {
+            let lsp_range = convert::offsets_to_lsp_range(text, range.clone(), doc.encoding);
+            let params = lsp_types::SemanticTokensRangeParams {
+                text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+                range: lsp_range,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            let request = doc
+                .client
+                .request::<lsp_types::request::SemanticTokensRangeRequest>(params);
+            let text = text.clone();
+            let encoding = doc.encoding;
+            return cx.background_spawn(async move {
+                let raw = match request.await? {
+                    Some(SemanticTokensRangeResult::Tokens(t)) => t.data,
+                    Some(SemanticTokensRangeResult::Partial(p)) => p.data,
+                    None => Vec::new(),
+                };
+                let decoded =
+                    decode_and_remap_semantic_tokens(&raw, &server_legend, &text, encoding);
+                Ok(encode_semantic_tokens_for_range(&decoded, &text, range))
+            });
+        }
+
+        if !supports_full {
+            return Task::ready(Ok(SemanticTokens::default()));
+        }
+
+        // Reuse cached full-document semantic tokens when server, document version,
+        // and refresh epoch all match.
+        {
+            let guard = self.full_semantic_cache.lock().unwrap();
+            if let Some(cached) = guard.as_ref()
+                && cached.server_id == doc.server_id
+                && cached.version == doc.version
+                && cached.epoch == doc.semantic_tokens_epoch
+            {
+                return Task::ready(Ok(encode_semantic_tokens_for_range(
+                    &cached.tokens,
+                    text,
+                    range,
+                )));
+            }
+        }
+
+        let params = lsp_types::SemanticTokensParams {
+            text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        let request = doc
+            .client
+            .request::<lsp_types::request::SemanticTokensFullRequest>(params);
+        let text = text.clone();
+        let encoding = doc.encoding;
+        let cache = self.full_semantic_cache.clone();
+        let server_id = doc.server_id.clone();
+        let version = doc.version;
+        let epoch = doc.semantic_tokens_epoch;
+        cx.background_spawn(async move {
+            let raw = match request.await? {
+                Some(SemanticTokensResult::Tokens(t)) => t.data,
+                Some(SemanticTokensResult::Partial(p)) => p.data,
+                None => Vec::new(),
+            };
+            let decoded = decode_and_remap_semantic_tokens(&raw, &server_legend, &text, encoding);
+            let encoded = encode_semantic_tokens_for_range(&decoded, &text, range);
+            *cache.lock().unwrap() = Some(CachedFullSemanticTokens {
+                server_id,
+                version,
+                epoch,
+                tokens: decoded,
+            });
+            Ok(encoded)
+        })
+    }
+}
+
+impl DocumentColorProvider for LspProvider {
+    fn document_colors(
+        &self,
+        text: &Rope,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<ColorInformation>>> {
+        let Some(doc) = self.context_for(
+            LspCapability::DocumentColor,
+            Freshen::Text(text),
+            window,
+            cx,
+        ) else {
+            return not_available();
+        };
+        let params = lsp_types::DocumentColorParams {
+            text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        let request = doc
+            .client
+            .request::<lsp_types::request::DocumentColor>(params);
+        let text = text.clone();
+        let encoding = doc.encoding;
+        cx.background_spawn(async move {
+            let mut colors = request.await?;
+            for info in &mut colors {
+                info.range = convert::range_to_editor(&text, info.range, encoding);
+            }
+            Ok(colors)
         })
     }
 }

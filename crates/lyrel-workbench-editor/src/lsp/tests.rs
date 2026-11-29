@@ -314,7 +314,7 @@ fn make_buffer(
         input: input.clone(),
         popups: popups.clone(),
         path,
-        language,
+        language: language.into(),
         app: WeakEntity::new_invalid(),
     };
     (window, input, popups, buf)
@@ -1098,6 +1098,10 @@ mod harness {
                     dirty: false,
                     change_seq: 0,
                     symbols_seq: 0,
+                    highlights: None,
+                    last_cursor: None,
+                    highlight_seq: 0,
+                    _cursor_observe: None,
                     diagnostics_by_server: HashMap::new(),
                     problems: (0, 0),
                 },
@@ -1260,4 +1264,1152 @@ fn turning_lsp_back_on_offers_every_window_again(cx: &mut gpui_kit::TestAppConte
     set(cx, true);
     assert_eq!(asked.get(), 2);
     assert_eq!(cx.update(|cx| cx.global::<LspStore>().windows.len()), 1);
+}
+
+// ---- #463: Semantic Tokens & Document Colors Tests ----
+
+fn await_task<T: 'static>(cx: &mut TestAppContext, task: gpui_kit::Task<T>) -> T {
+    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let out = slot.clone();
+    cx.spawn(async move |_| {
+        let val = task.await;
+        *out.lock().unwrap() = Some(val);
+    })
+    .detach();
+    pump_until(cx, |_| slot.lock().unwrap().is_some());
+    slot.lock().unwrap().take().unwrap()
+}
+
+#[gpui_kit::test]
+fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
+    use lsp_types::{
+        SemanticToken, SemanticTokenType, SemanticTokensLegend, SemanticTokensOptions,
+        SemanticTokensServerCapabilities,
+    };
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.editor_semantic_tokens = SemanticTokensMode::Combined;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("sem_range");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"sr\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let source = "fn greet() -> Foo {}\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (window, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", source);
+    let app_id = EntityId::from(4631u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+
+    let init = srv.handshake(ServerCapabilities {
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend {
+                    token_types: vec![
+                        SemanticTokenType::new("function"),
+                        SemanticTokenType::new("class"),
+                        SemanticTokenType::new("regexp"),
+                        SemanticTokenType::new("decorator"),
+                    ],
+                    token_modifiers: vec![],
+                },
+                range: Some(true),
+                full: None,
+                work_done_progress_options: Default::default(),
+            },
+        )),
+        ..Default::default()
+    });
+    // Verify client advertises semanticTokens, colorProvider, typeDefinition, implementation,
+    // documentHighlight, and prepareRename support.
+    let td_caps = &init["params"]["capabilities"]["textDocument"];
+    assert_eq!(td_caps["semanticTokens"]["requests"]["range"], true);
+    assert!(td_caps["colorProvider"].is_object());
+    assert_eq!(td_caps["typeDefinition"]["linkSupport"], true);
+    assert_eq!(td_caps["implementation"]["linkSupport"], true);
+    assert!(td_caps["documentHighlight"].is_object());
+    assert_eq!(td_caps["rename"]["prepareSupport"], true);
+    assert_eq!(
+        init["params"]["capabilities"]["workspace"]["semanticTokens"]["refreshSupport"],
+        true
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // Fetch semantic tokens via the installed DocumentRangeSemanticTokensProvider.
+    let provider = cx.update(|cx| {
+        input
+            .read(cx)
+            .lsp()
+            .semantic_tokens_provider
+            .clone()
+            .expect("semantic_tokens_provider installed")
+    });
+    let legend = provider.legend();
+    let text = Rope::from(source);
+    let task = window
+        .update(cx, |_, window, cx| {
+            provider.semantic_tokens(&text, 0..text.len(), window, cx)
+        })
+        .unwrap();
+
+    // Drain notifications until textDocument/semanticTokens/range arrives.
+    let req = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/semanticTokens/range" {
+            break msg;
+        }
+    };
+    // Return two tokens: "greet" as server type 0 ("function"), "Foo" as server type 1 ("class" -> "type").
+    srv.respond_ok(
+        req["id"].clone(),
+        json!({
+            "data": [
+                0, 3, 5, 0, 0,
+                0, 11, 3, 1, 0
+            ]
+        }),
+    );
+
+    let tokens = await_task(cx, task).unwrap();
+    assert_eq!(tokens.data.len(), 2);
+    assert_eq!(
+        legend.token_types[tokens.data[0].token_type as usize].as_str(),
+        "function"
+    );
+    assert_eq!(
+        legend.token_types[tokens.data[1].token_type as usize].as_str(),
+        "type"
+    );
+    assert_eq!(
+        tokens.data[0],
+        SemanticToken {
+            delta_line: 0,
+            delta_start: 3,
+            length: 5,
+            token_type: tokens.data[0].token_type,
+            token_modifiers_bitset: 0,
+        }
+    );
+
+    // Toggle editor_semantic_tokens to Off -> returns empty immediately with no RPC.
+    cx.update(|cx| {
+        cx.update_global::<lyrel_ui_base::config::Config, _>(|cfg, _| {
+            cfg.editor_semantic_tokens = SemanticTokensMode::Off;
+        });
+    });
+    cx.run_until_parked();
+
+    let off_task = window
+        .update(cx, |_, window, cx| {
+            provider.semantic_tokens(&text, 0..text.len(), window, cx)
+        })
+        .unwrap();
+    let off_tokens = await_task(cx, off_task).unwrap();
+    assert!(
+        off_tokens.data.is_empty(),
+        "semantic tokens must clear immediately when mode is Off"
+    );
+    while let Some(msg) = srv.try_next() {
+        assert_ne!(
+            msg["method"], "textDocument/semanticTokens/range",
+            "no semanticTokens request should be sent when Off"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext) {
+    use lsp_types::{
+        SemanticTokenType, SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions,
+        SemanticTokensServerCapabilities,
+    };
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.editor_semantic_tokens = SemanticTokensMode::Combined;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("sem_full");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"sf\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let source = "fn alpha() {}\nfn beta() {}\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (window, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", source);
+    let app_id = EntityId::from(4632u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend {
+                    token_types: vec![SemanticTokenType::new("function")],
+                    token_modifiers: vec![],
+                },
+                range: None,
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                work_done_progress_options: Default::default(),
+            },
+        )),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    let provider = cx.update(|cx| {
+        input
+            .read(cx)
+            .lsp()
+            .semantic_tokens_provider
+            .clone()
+            .expect("semantic_tokens_provider installed")
+    });
+    let text = Rope::from(source);
+    let line0_end = "fn alpha() {}\n".len();
+
+    // First request for line 0 triggers textDocument/semanticTokens/full.
+    let task1 = window
+        .update(cx, |_, window, cx| {
+            provider.semantic_tokens(&text, 0..line0_end, window, cx)
+        })
+        .unwrap();
+    let req1 = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/semanticTokens/full" {
+            break msg;
+        }
+    };
+    srv.respond_ok(
+        req1["id"].clone(),
+        json!({
+            "data": [
+                0, 3, 5, 0, 0,
+                1, 3, 4, 0, 0
+            ]
+        }),
+    );
+    let line0_tokens = await_task(cx, task1).unwrap();
+    assert_eq!(line0_tokens.data.len(), 1);
+    assert_eq!(line0_tokens.data[0].delta_line, 0);
+    assert_eq!(line0_tokens.data[0].delta_start, 3);
+    assert_eq!(line0_tokens.data[0].length, 5);
+
+    // Second request for line 1 hits cache — zero RPCs sent.
+    let task2 = window
+        .update(cx, |_, window, cx| {
+            provider.semantic_tokens(&text, line0_end..text.len(), window, cx)
+        })
+        .unwrap();
+    let line1_tokens = await_task(cx, task2).unwrap();
+    assert_eq!(line1_tokens.data.len(), 1);
+    assert_eq!(line1_tokens.data[0].delta_line, 1);
+    assert_eq!(line1_tokens.data[0].delta_start, 3);
+    assert_eq!(line1_tokens.data[0].length, 4);
+    while let Some(msg) = srv.try_next() {
+        assert_ne!(msg["method"], "textDocument/semanticTokens/full");
+    }
+
+    // Server sends workspace/semanticTokens/refresh -> cache is invalidated.
+    srv.send(json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "workspace/semanticTokens/refresh",
+        "params": null
+    }));
+    let reply = loop {
+        cx.run_until_parked();
+        if let Some(msg) = srv.try_next() {
+            if msg["id"] == 99 {
+                break msg;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(reply["result"], Value::Null);
+
+    // Next request fetches fresh tokens from server.
+    let task3 = window
+        .update(cx, |_, window, cx| {
+            provider.semantic_tokens(&text, 0..text.len(), window, cx)
+        })
+        .unwrap();
+    let req3 = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/semanticTokens/full" {
+            break msg;
+        }
+    };
+    srv.respond_ok(req3["id"].clone(), json!({ "data": [0, 3, 5, 0, 0] }));
+    let refreshed = await_task(cx, task3).unwrap();
+    assert_eq!(refreshed.data.len(), 1);
+}
+
+#[gpui_kit::test]
+fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("doc_color");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"dc\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    // Leading emoji takes 2 UTF-16 code units, 1 editor char.
+    let source = "/* 🎨 */ #ff0080\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (window, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", source);
+    let app_id = EntityId::from(4633u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    let provider = cx.update(|cx| {
+        input
+            .read(cx)
+            .lsp()
+            .document_color_provider
+            .clone()
+            .expect("document_color_provider installed")
+    });
+    let text = Rope::from(source);
+    let task = window
+        .update(cx, |_, window, cx| {
+            provider.document_colors(&text, window, cx)
+        })
+        .unwrap();
+
+    let req = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/documentColor" {
+            break msg;
+        }
+    };
+    // "/* 🎨 */ " is 10 UTF-16 units ("/* " = 3, "🎨" = 2, " */ " = 4 -> 9 UTF-16 units; 8 chars).
+    // "#ff0080" is UTF-16 cols 9..16 -> editor char cols 8..15.
+    srv.respond_ok(
+        req["id"].clone(),
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 9 },
+                "end": { "line": 0, "character": 16 }
+            },
+            "color": { "red": 1.0, "green": 0.0, "blue": 0.5, "alpha": 1.0 }
+        }]),
+    );
+
+    let colors = await_task(cx, task).unwrap();
+    assert_eq!(colors.len(), 1);
+    assert_eq!(colors[0].range.start, Position::new(0, 8));
+    assert_eq!(colors[0].range.end, Position::new(0, 15));
+    assert!((colors[0].color.red - 1.0).abs() < 1e-6);
+    assert!((colors[0].color.blue - 0.5).abs() < 1e-6);
+}
+
+// ---- #463: Navigation (Type Definition, Implementation), prepareRename & Document Highlight ----
+
+#[gpui_kit::test]
+fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppContext) {
+    use crate::code_editor::{EditorPanelEvent, EditorPanelState, TabCode};
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("nav_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"np\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let types_file = root.join("src").join("types.rs");
+    let impl_file = root.join("src").join("impls.rs");
+    let source = "fn use_it(x: Foo) {}\n";
+    std::fs::write(&file, source).unwrap();
+    std::fs::write(&types_file, "pub struct Foo;\n").unwrap();
+    std::fs::write(&impl_file, "impl Trait for Foo {}\n").unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let opened_locations: Arc<Mutex<Vec<(PathBuf, u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_clone = opened_locations.clone();
+
+    let window = cx.add_window(|_, _| EmptyView);
+    let (panel, code) = window
+        .update(cx, |_, window, cx| {
+            let panel = cx.new(|cx| EditorPanelState::new(window, cx));
+            cx.subscribe(&panel, move |_, _, ev: &EditorPanelEvent, _| {
+                if let EditorPanelEvent::OpenLocationAt { path, line, column } = ev {
+                    opened_clone
+                        .lock()
+                        .unwrap()
+                        .push((path.clone(), *line, *column));
+                }
+            })
+            .detach();
+            let mut code = TabCode::default();
+            let shared_host: SharedHost = host.clone();
+            let path = file.clone();
+            let indent = lyrel_document::text::detect_indent(source, "rust");
+            panel.update(cx, |panel, cx| {
+                let id = panel.buffers.create(
+                    shared_host,
+                    path,
+                    None,
+                    crate::code_editor::BufferKind::Text,
+                    source.to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                code.files.push(id);
+                code.active = 0;
+                panel.lsp_sync_buffers(cx);
+            });
+            (panel, code)
+        })
+        .unwrap();
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
+        implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 1. Go to Type Definition
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.lsp_go_to_type_definition(&code, window, cx);
+            });
+        })
+        .unwrap();
+    let req_td = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/typeDefinition" {
+            break msg;
+        }
+    };
+    let types_uri = path_to_uri(&types_file).unwrap();
+    srv.respond_ok(
+        req_td["id"].clone(),
+        json!({
+            "uri": types_uri.as_str(),
+            "range": {
+                "start": { "line": 0, "character": 11 },
+                "end": { "line": 0, "character": 14 }
+            }
+        }),
+    );
+    pump_until(cx, |_| opened_locations.lock().unwrap().len() == 1);
+    assert_eq!(
+        opened_locations.lock().unwrap()[0],
+        (types_file.clone(), 1, 12)
+    );
+
+    // 2. Go to Implementation
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.lsp_go_to_implementation(&code, window, cx);
+            });
+        })
+        .unwrap();
+    let req_impl = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/implementation" {
+            break msg;
+        }
+    };
+    let impl_uri = path_to_uri(&impl_file).unwrap();
+    srv.respond_ok(
+        req_impl["id"].clone(),
+        json!({
+            "uri": impl_uri.as_str(),
+            "range": {
+                "start": { "line": 0, "character": 5 },
+                "end": { "line": 0, "character": 10 }
+            }
+        }),
+    );
+    pump_until(cx, |_| opened_locations.lock().unwrap().len() == 2);
+    assert_eq!(
+        opened_locations.lock().unwrap()[1],
+        (impl_file.clone(), 1, 6)
+    );
+}
+
+#[gpui_kit::test]
+fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext) {
+    use crate::code_editor::{EditorPanelState, TabCode};
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("prep_rename");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"pr\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let source = "fn greet() {}\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let window = cx.add_window(|_, _| EmptyView);
+    let (panel, code) = window
+        .update(cx, |_, window, cx| {
+            let panel = cx.new(|cx| EditorPanelState::new(window, cx));
+            let mut code = TabCode::default();
+            let shared_host: SharedHost = host.clone();
+            let path = file.clone();
+            let indent = lyrel_document::text::detect_indent(source, "rust");
+            panel.update(cx, |panel, cx| {
+                let id = panel.buffers.create(
+                    shared_host,
+                    path,
+                    None,
+                    crate::code_editor::BufferKind::Text,
+                    source.to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                code.files.push(id);
+                code.active = 0;
+                panel.lsp_sync_buffers(cx);
+            });
+            (panel, code)
+        })
+        .unwrap();
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 1. Valid prepareRename with placeholder -> opens rename bar prefilled with placeholder.
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.lsp_rename_start(&code, window, cx);
+            });
+        })
+        .unwrap();
+    let req1 = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/prepareRename" {
+            break msg;
+        }
+    };
+    srv.respond_ok(
+        req1["id"].clone(),
+        json!({
+            "range": {
+                "start": { "line": 0, "character": 3 },
+                "end": { "line": 0, "character": 8 }
+            },
+            "placeholder": "greet_placeholder"
+        }),
+    );
+    pump_until(cx, |cx| cx.update(|cx| panel.read(cx).has_bar()));
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).bar_input_value(cx)),
+        Some("greet_placeholder".to_owned())
+    );
+
+    // 2. Dismiss bar and trigger prepareRename returning null -> rejected, bar stays closed.
+    cx.update(|cx| panel.update(cx, |panel, _| panel.dismiss_bar()));
+    assert!(!cx.update(|cx| panel.read(cx).has_bar()));
+
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.lsp_rename_start(&code, window, cx);
+            });
+        })
+        .unwrap();
+    let req2 = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/prepareRename" {
+            break msg;
+        }
+    };
+    srv.respond_ok(req2["id"].clone(), Value::Null);
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|cx| panel.read(cx).has_bar()),
+        "null prepareRename must reject rename without opening bar"
+    );
+}
+
+#[gpui_kit::test]
+fn document_highlight_decorates_matching_symbol_occurrences_and_clears(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("doc_hl");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"dh\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let source = "let foo = 1;\nlet bar = foo + 2;\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (window, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", source);
+    let app_id = EntityId::from(4634u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        document_highlight_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // Move cursor onto `foo` (col 4).
+    window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(0, 4), window, cx);
+            });
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(HIGHLIGHT_DEBOUNCE + Duration::from_millis(20));
+
+    let req1 = loop {
+        cx.run_until_parked();
+        if let Some(msg) = srv.try_next() {
+            if msg["method"] == "textDocument/documentHighlight" {
+                break msg;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    srv.respond_ok(
+        req1["id"].clone(),
+        json!([
+            {
+                "range": {
+                    "start": { "line": 0, "character": 4 },
+                    "end": { "line": 0, "character": 7 }
+                },
+                "kind": 3
+            },
+            {
+                "range": {
+                    "start": { "line": 1, "character": 10 },
+                    "end": { "line": 1, "character": 13 }
+                },
+                "kind": 2
+            }
+        ]),
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| LspStore::document_highlight_ranges(HostId::LOCAL, &file, cx).len() == 2)
+    });
+    let ranges = cx.update(|cx| LspStore::document_highlight_ranges(HostId::LOCAL, &file, cx));
+    assert_eq!(ranges, vec![4..7, 23..26]);
+
+    // Move cursor to whitespace -> server returns null -> highlights clear.
+    window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(0, 0), window, cx);
+            });
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(HIGHLIGHT_DEBOUNCE + Duration::from_millis(20));
+
+    let req2 = loop {
+        cx.run_until_parked();
+        if let Some(msg) = srv.try_next() {
+            if msg["method"] == "textDocument/documentHighlight" {
+                break msg;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    srv.respond_ok(req2["id"].clone(), Value::Null);
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| LspStore::document_highlight_ranges(HostId::LOCAL, &file, cx).is_empty())
+    });
+}
+
+// ---- #463: Auto Save & Explicit-Only Format on Save Tests ----
+
+#[gpui_kit::test]
+fn auto_save_saves_persisted_file_skips_untitled_and_skips_disk_conflict(cx: &mut TestAppContext) {
+    use crate::code_editor::{BufferKind, DiskConflict, EditorPanelState};
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.editor_auto_save = true;
+        cfg.lsp_local_mode = LspActivationMode::Off;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let persisted_path = dir.path().join("persisted.rs");
+    let conflict_path = dir.path().join("conflict.rs");
+    std::fs::write(&persisted_path, "fn old() {}\n").unwrap();
+    std::fs::write(&conflict_path, "fn disk_version() {}\n").unwrap();
+
+    let host: SharedHost = FileHost::new(HostId::LOCAL);
+    let persisted_mtime = host.stat(&persisted_path).unwrap().mtime;
+    let conflict_mtime = host.stat(&conflict_path).unwrap().mtime;
+
+    let window = cx.add_window(|_, _| EmptyView);
+    let (panel, persisted_id, untitled_id, conflict_id) = window
+        .update(cx, |_, window, cx| {
+            let panel = cx.new(|cx| {
+                let mut p = EditorPanelState::new(window, cx);
+                p.set_auto_save_delay(Duration::from_millis(40));
+                p
+            });
+            let indent = lyrel_document::text::detect_indent("", "rust");
+            let (p_id, u_id, c_id) = panel.update(cx, |panel, cx| {
+                let p_id = panel.buffers.create(
+                    host.clone(),
+                    persisted_path.clone(),
+                    None,
+                    BufferKind::Text,
+                    "fn old() {}\n".to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    persisted_mtime,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |p: &mut EditorPanelState, id, cx| {
+                        p.schedule_auto_save(id, cx);
+                    },
+                );
+                let u_id = panel.buffers.create(
+                    host.clone(),
+                    PathBuf::new(),
+                    Some(1),
+                    BufferKind::Text,
+                    "scratch\n".to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |p: &mut EditorPanelState, id, cx| {
+                        p.schedule_auto_save(id, cx);
+                    },
+                );
+                let c_id = panel.buffers.create(
+                    host.clone(),
+                    conflict_path.clone(),
+                    None,
+                    BufferKind::Text,
+                    "fn disk_version() {}\n".to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    conflict_mtime,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |p: &mut EditorPanelState, id, cx| {
+                        p.schedule_auto_save(id, cx);
+                    },
+                );
+                // Mark conflict.rs as having an unresolved external disk conflict.
+                panel.buffers.get_mut(c_id).unwrap().conflict =
+                    Some(DiskConflict::Changed(conflict_mtime));
+                (p_id, u_id, c_id)
+            });
+            (panel, p_id, u_id, c_id)
+        })
+        .unwrap();
+
+    // Edit all three buffers (user edits emit InputEvent::Change -> note_edit + schedule_auto_save).
+    window
+        .update(cx, |_, window, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            let (p_in, u_in, c_in) = {
+                let p = panel.read(cx);
+                (
+                    p.buffers
+                        .get(persisted_id)
+                        .unwrap()
+                        .input
+                        .code()
+                        .unwrap()
+                        .clone(),
+                    p.buffers
+                        .get(untitled_id)
+                        .unwrap()
+                        .input
+                        .code()
+                        .unwrap()
+                        .clone(),
+                    p.buffers
+                        .get(conflict_id)
+                        .unwrap()
+                        .input
+                        .code()
+                        .unwrap()
+                        .clone(),
+                )
+            };
+            p_in.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "fn updated() {}\n", window, cx);
+            });
+            u_in.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "scratch edited\n", window, cx);
+            });
+            c_in.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "fn local_edit() {}\n", window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(persisted_id).unwrap().dirty));
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(untitled_id).unwrap().dirty));
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(conflict_id).unwrap().dirty));
+
+    // Advance past auto-save delay.
+    cx.executor().advance_clock(Duration::from_millis(80));
+    pump_until(cx, |cx| {
+        cx.update(|cx| !panel.read(cx).buffers.get(persisted_id).unwrap().dirty)
+    });
+
+    // 1. Persisted buffer auto-saved cleanly.
+    assert_eq!(
+        std::fs::read_to_string(&persisted_path).unwrap(),
+        "fn updated() {}\n"
+    );
+    // 2. Untitled buffer was NEVER auto-saved and opened no bar.
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(untitled_id).unwrap().dirty));
+    assert!(!cx.update(|cx| panel.read(cx).has_bar()));
+    // 3. Conflicted buffer was NEVER auto-saved and disk content is intact.
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(conflict_id).unwrap().dirty));
+    assert_eq!(
+        std::fs::read_to_string(&conflict_path).unwrap(),
+        "fn disk_version() {}\n"
+    );
+}
+
+#[gpui_kit::test]
+fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
+    cx: &mut TestAppContext,
+) {
+    use crate::code_editor::{BufferKind, EditorPanelState};
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.editor_auto_save = true;
+        cfg.editor_format_on_save = true;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("fmt_save");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"fs\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    std::fs::write(&file, "fn a(){}\n").unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+    let mtime = host.stat(&file).unwrap().mtime;
+
+    let window = cx.add_window(|_, _| EmptyView);
+    let (panel, buf_id) = window
+        .update(cx, |_, window, cx| {
+            let panel = cx.new(|cx| {
+                let mut p = EditorPanelState::new(window, cx);
+                p.set_auto_save_delay(Duration::from_millis(40));
+                p.set_format_on_save_timeout(Duration::from_millis(80));
+                p
+            });
+            let indent = lyrel_document::text::detect_indent("fn a(){}\n", "rust");
+            let id = panel.update(cx, |panel, cx| {
+                let id = panel.buffers.create(
+                    host.clone(),
+                    file.clone(),
+                    None,
+                    BufferKind::Text,
+                    "fn a(){}\n".to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    mtime,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |p: &mut EditorPanelState, id, cx| {
+                        p.schedule_auto_save(id, cx);
+                    },
+                );
+                panel.lsp_sync_buffers(cx);
+                id
+            });
+            (panel, id)
+        })
+        .unwrap();
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        document_formatting_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    let input = cx.update(|cx| {
+        panel
+            .read(cx)
+            .buffers
+            .get(buf_id)
+            .unwrap()
+            .input
+            .code()
+            .unwrap()
+            .clone()
+    });
+
+    // 1. Auto save MUST NOT invoke textDocument/formatting.
+    window
+        .update(cx, |_, window, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            input.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "fn b(){}\n", window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| panel.read(cx).buffers.get(buf_id).unwrap().dirty));
+    cx.executor().advance_clock(Duration::from_millis(80));
+    pump_until(cx, |cx| {
+        cx.update(|cx| !panel.read(cx).buffers.get(buf_id).unwrap().dirty)
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn b(){}\n");
+    while let Some(msg) = srv.try_next() {
+        assert_ne!(
+            msg["method"], "textDocument/formatting",
+            "Auto save must NEVER trigger textDocument/formatting"
+        );
+    }
+
+    // 2. Explicit save (Cmd+S / Ctrl+S) invokes textDocument/formatting and writes formatted output.
+    window
+        .update(cx, |_, window, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            input.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "fn c(){}\n", window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.save(buf_id, false, &root, window, cx);
+            });
+        })
+        .unwrap();
+    let fmt_req = loop {
+        cx.run_until_parked();
+        if let Some(msg) = srv.try_next() {
+            if msg["method"] == "textDocument/formatting" {
+                break msg;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    srv.respond_ok(
+        fmt_req["id"].clone(),
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 8 }
+            },
+            "newText": "fn c() {}"
+        }]),
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| !panel.read(cx).buffers.get(buf_id).unwrap().dirty)
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn c() {}\n");
+
+    // 3. Explicit save when formatter times out falls back gracefully and saves unformatted.
+    window
+        .update(cx, |_, window, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            input.update(cx, |s, cx| {
+                let len = s.text().len();
+                s.replace_text_in_range(Some(0..len), "fn d(){}\n", window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.save(buf_id, false, &root, window, cx);
+            });
+        })
+        .unwrap();
+    let _timeout_req = loop {
+        cx.run_until_parked();
+        if let Some(msg) = srv.try_next() {
+            if msg["method"] == "textDocument/formatting" {
+                break msg;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Intentionally do NOT respond — wait for bounded timeout (80ms) to expire.
+    // Note: LspClient::request_inner uses `smol::Timer::after(timeout)` (real wall clock),
+    // so pump_until waits ~80ms real time for the fallback write.
+    pump_until(cx, |cx| {
+        cx.update(|cx| !panel.read(cx).buffers.get(buf_id).unwrap().dirty)
+    });
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn d(){}\n",
+        "timed-out format on save must fall back to saving unformatted"
+    );
 }

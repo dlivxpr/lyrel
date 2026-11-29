@@ -165,6 +165,12 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     // editor binds it to the same code-action menu itself.
     let input = Some("Input");
     bindings.push(load_binding("f12", EditorGoToDefinition, input, cx));
+    bindings.push(load_binding(
+        "secondary-f12",
+        EditorGoToImplementation,
+        input,
+        cx,
+    ));
     bindings.push(load_binding("f2", EditorRenameSymbol, input, cx));
     bindings.push(load_binding("shift-alt-f", EditorFormatDocument, input, cx));
     bindings.push(load_binding("shift-f12", EditorFindReferences, input, cx));
@@ -1020,6 +1026,8 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         // function key would take it from the shell — and bound instead in
         // the editor's own context by `fixed_bindings`.
         ("EditorGoToDefinition", ""),
+        ("EditorGoToTypeDefinition", ""),
+        ("EditorGoToImplementation", ""),
         ("EditorQuickFix", ""),
         ("EditorRenameSymbol", ""),
         ("EditorFormatDocument", ""),
@@ -1377,6 +1385,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "EditorGoToDefinition" => (
             CommandGroup::Terminal,
             t(L10nKey::LspGoToDefinition).to_string(),
+        ),
+        "EditorGoToTypeDefinition" => (
+            CommandGroup::Terminal,
+            t(L10nKey::LspGoToTypeDefinition).to_string(),
+        ),
+        "EditorGoToImplementation" => (
+            CommandGroup::Terminal,
+            t(L10nKey::LspGoToImplementation).to_string(),
         ),
         "EditorQuickFix" => (CommandGroup::Terminal, t(L10nKey::LspQuickFix).to_string()),
         "EditorRenameSymbol" => (
@@ -2290,6 +2306,8 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "EditorNewFile" => load_binding(keystroke, EditorNewFile, None, cx),
         "EditorNewMarkdownFile" => load_binding(keystroke, EditorNewMarkdownFile, None, cx),
         "EditorGoToDefinition" => load_binding(keystroke, EditorGoToDefinition, None, cx),
+        "EditorGoToTypeDefinition" => load_binding(keystroke, EditorGoToTypeDefinition, None, cx),
+        "EditorGoToImplementation" => load_binding(keystroke, EditorGoToImplementation, None, cx),
         "EditorQuickFix" => load_binding(keystroke, EditorQuickFix, None, cx),
         "EditorRenameSymbol" => load_binding(keystroke, EditorRenameSymbol, None, cx),
         "EditorFormatDocument" => load_binding(keystroke, EditorFormatDocument, None, cx),

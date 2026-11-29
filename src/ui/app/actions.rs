@@ -397,6 +397,24 @@ impl LyrelApp {
             }
             this.lsp_go_to_definition(window, cx)
         }))
+        .on_action(
+            cx.listener(|this, _: &EditorGoToTypeDefinition, window, cx| {
+                if !this.editor_has_focus(window, cx) {
+                    cx.propagate();
+                    return;
+                }
+                this.lsp_go_to_type_definition(window, cx)
+            }),
+        )
+        .on_action(
+            cx.listener(|this, _: &EditorGoToImplementation, window, cx| {
+                if !this.editor_has_focus(window, cx) {
+                    cx.propagate();
+                    return;
+                }
+                this.lsp_go_to_implementation(window, cx)
+            }),
+        )
         .on_action(cx.listener(|this, _: &EditorQuickFix, window, cx| {
             if !this.editor_has_focus(window, cx) {
                 cx.propagate();

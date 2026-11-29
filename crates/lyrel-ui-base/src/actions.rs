@@ -156,6 +156,8 @@ actions!(
         EditorNewFile,
         EditorNewMarkdownFile,
         EditorGoToDefinition,
+        EditorGoToTypeDefinition,
+        EditorGoToImplementation,
         EditorQuickFix,
         EditorRenameSymbol,
         EditorFormatDocument,
