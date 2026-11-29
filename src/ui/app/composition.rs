@@ -620,6 +620,24 @@ impl LyrelApp {
             .flex_col()
             .bg(window_bg)
             .text_color(cx.theme().foreground)
+            .capture_any_mouse_down(|_, window, _| {
+                crate::ui::surface_coordinator::reclaim_native_window_focus(window);
+            })
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape"
+                        && let Some(tab_id) = this.active_browser_detail().map(str::to_string)
+                        && this
+                            .right_panel
+                            .web_pages
+                            .get(&tab_id)
+                            .is_some_and(|page| page.picker_active)
+                    {
+                        this.browser_cancel_element_picker(&tab_id, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .when(self.workspace_input.is_some(), |root| {
                 root.capture_key_down(cx.listener(Self::capture_workspace_key_down))

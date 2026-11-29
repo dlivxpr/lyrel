@@ -176,6 +176,19 @@ impl Host {
             BrowserCommand::Reload => {
                 unsafe { self.webview.reload() };
             }
+            BrowserCommand::OpenDevTools => {
+                // WKWebView exposes Web Inspector via Safari Develop / context menu
+                // when inspectable; there is no programmatic open window API.
+            }
+            BrowserCommand::SetZoom { factor_pct } => {
+                let factor = f64::from(factor_pct.clamp(50, 200)) / 100.0;
+                unsafe { self.webview.setPageZoom(factor) };
+            }
+            BrowserCommand::Find { .. }
+            | BrowserCommand::StopFind
+            | BrowserCommand::SetElementPicker { .. } => {
+                // Native WKWebView find / isolated WKContentWorld picker follow-up.
+            }
             BrowserCommand::Navigate { url } => load(&self.webview, &url)?,
             BrowserCommand::SetRouteGuard { guard } => {
                 self.shared.borrow_mut().guard = guard;

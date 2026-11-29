@@ -34,6 +34,45 @@ pub(super) fn is_still_frame_request(request: u64) -> bool {
     request & STILL_FRAME_REQUEST != 0
 }
 
+/// Severity/category of one diagnostic entry reported by a browser page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    ConsoleError,
+    ConsoleWarn,
+    Exception,
+    NetworkError,
+}
+
+/// One readonly console error/warning, uncaught exception, or failed network
+/// request observed on the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDiagnosticEvent {
+    pub kind: DiagnosticKind,
+    pub message: String,
+    pub source: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Bounding rectangle of a picked DOM element in CSS viewport pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Readonly snapshot of a DOM element chosen with the browser element picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickedElement {
+    pub tag: String,
+    pub selector: String,
+    pub text_preview: String,
+    pub rect: Option<ElementRect>,
+    pub styles: Vec<(String, String)>,
+    pub outer_html: String,
+}
+
 /// One native event the browsing surface reports to the panel.
 #[derive(Clone, Debug, PartialEq)]
 // The platform arms are built only by the native hosts; automated builds
@@ -54,6 +93,21 @@ pub enum BrowserEvent {
     TitleChanged {
         title: String,
     },
+    /// The page zoom percentage changed (50..=200, where 100 is 1.0x).
+    ZoomChanged {
+        factor_pct: u16,
+    },
+    /// The active match and total match count for the current in-page find.
+    FindResult {
+        active: usize,
+        total: usize,
+    },
+    /// One readonly console/exception/network diagnostic from the page.
+    Diagnostic(PageDiagnosticEvent),
+    /// The user picked an element while element picker mode was active.
+    ElementPicked(PickedElement),
+    /// Element picker mode ended without selecting an element.
+    ElementPickerCancelled,
     /// The visible page was captured as PNG for a cover or an explicit share.
     /// `request` identifies the exact capture.
     Captured {
@@ -104,6 +158,24 @@ pub enum BrowserCommand {
     Back,
     Forward,
     Reload,
+    /// Open native developer tools for this page when the platform supports it.
+    OpenDevTools,
+    /// Set page zoom percentage (clamped to 50..=200; 100 = 1.0x).
+    SetZoom {
+        factor_pct: u16,
+    },
+    /// Find text within the active document and step forward or backward.
+    Find {
+        query: String,
+        forward: bool,
+        match_case: bool,
+    },
+    /// Clear active in-page find highlights.
+    StopFind,
+    /// Toggle native element picker mode.
+    SetElementPicker {
+        active: bool,
+    },
     /// Navigate the top level. `url` is `about:blank` or an http(s) URL the
     /// policy has already cleared.
     Navigate {
