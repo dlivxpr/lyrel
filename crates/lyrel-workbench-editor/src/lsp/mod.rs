@@ -35,7 +35,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{EditorState, GutterDecorationCollection};
+use gpui_kit::component::input::{
+    EditorState, GutterDecorationCollection, RangeDecoration, RangeDecorationCollection,
+    RangeDecorationStyle,
+};
 use gpui_kit::component::{ActiveTheme as _, Rope};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Entity, EntityId, Global,
@@ -43,7 +46,7 @@ use gpui_kit::{
 };
 use lsp_types::{ServerCapabilities, TextDocumentSyncKind, Uri};
 use lyrel_core::core::config::Config as CoreConfig;
-use lyrel_core::core::lsp::LspActivationMode;
+use lyrel_core::core::lsp::{LspActivationMode, SemanticTokensMode};
 use lyrel_core::host::{HostId, SharedHost, StdioProcessSpec};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -66,6 +69,10 @@ const CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How long typing must pause before the outline is asked for again. Longer
 /// than [`CHANGE_DEBOUNCE`]: nobody reads the breadcrumbs mid-word.
 const SYMBOLS_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// How long the cursor must rest before `textDocument/documentHighlight` is
+/// requested for matching symbol occurrences.
+const HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Crashes allowed within [`CRASH_WINDOW`] before a server is left down.
 const MAX_CRASHES: usize = 3;
@@ -322,6 +329,11 @@ struct Doc {
     dirty: bool,
     change_seq: u64,
     symbols_seq: u64,
+    /// Document-highlight range decorations managed on `owner`.
+    highlights: Option<RangeDecorationCollection>,
+    last_cursor: Option<usize>,
+    highlight_seq: u64,
+    _cursor_observe: Option<Subscription>,
     /// Per-server diagnostic buckets (keyed by `server_id`) with each server's
     /// negotiated position encoding and source-labeled diagnostics.
     diagnostics_by_server: HashMap<String, (Encoding, Vec<lsp_types::Diagnostic>)>,
@@ -400,6 +412,10 @@ pub struct DocContext {
     pub diagnostics: Vec<lsp_types::Diagnostic>,
     /// The project root this server was started on.
     pub root: PathBuf,
+    /// Document version last sent to attached servers.
+    pub version: i32,
+    /// Monotonic epoch bumped on `workspace/semanticTokens/refresh` or mode changes.
+    pub semantic_tokens_epoch: u64,
 }
 
 #[derive(Default)]
@@ -414,6 +430,11 @@ pub struct LspStore {
     windows: HashMap<EntityId, Resync>,
     /// Last seen activation modes to detect global config changes.
     last_modes: (LspActivationMode, LspActivationMode),
+    /// Last seen semantic tokens mode to detect setting toggles.
+    last_semantic_tokens_mode: SemanticTokensMode,
+    /// Monotonic counter bumped on `workspace/semanticTokens/refresh` or
+    /// `editor_semantic_tokens` changes so cached full-document tokens refresh.
+    semantic_tokens_epoch: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -588,21 +609,35 @@ impl LspStore {
         }
         let quit = cx.on_app_quit(LspStore::on_quit);
         let config = cx.observe_global::<lyrel_ui_base::config::Config>(|cx| {
-            let modes = {
+            let (modes, semantic_mode) = {
                 let cfg = cx.global::<lyrel_ui_base::config::Config>();
-                (cfg.lsp_local_mode, cfg.lsp_remote_mode)
+                (
+                    (cfg.lsp_local_mode, cfg.lsp_remote_mode),
+                    cfg.editor_semantic_tokens,
+                )
             };
             if cx.try_global::<LspStore>().is_none() {
                 return;
             }
-            cx.update_global::<LspStore, _>(|store, cx| store.on_config_changed(modes, cx));
+            cx.update_global::<LspStore, _>(|store, cx| {
+                store.on_config_changed(modes, semantic_mode, cx)
+            });
         });
-        let last_modes = cx
+        let (last_modes, last_semantic_tokens_mode) = cx
             .try_global::<lyrel_ui_base::config::Config>()
-            .map(|c| (c.lsp_local_mode, c.lsp_remote_mode))
-            .unwrap_or((LspActivationMode::OnDemand, LspActivationMode::OnDemand));
+            .map(|c| {
+                (
+                    (c.lsp_local_mode, c.lsp_remote_mode),
+                    c.editor_semantic_tokens,
+                )
+            })
+            .unwrap_or((
+                (LspActivationMode::OnDemand, LspActivationMode::OnDemand),
+                SemanticTokensMode::Combined,
+            ));
         cx.set_global(LspStore {
             last_modes,
+            last_semantic_tokens_mode,
             _subscriptions: vec![quit, config],
             ..Default::default()
         });
@@ -623,8 +658,14 @@ impl LspStore {
         });
     }
 
-    fn on_config_changed(&mut self, modes: (LspActivationMode, LspActivationMode), cx: &mut App) {
+    fn on_config_changed(
+        &mut self,
+        modes: (LspActivationMode, LspActivationMode),
+        semantic_mode: SemanticTokensMode,
+        cx: &mut App,
+    ) {
         let prev = std::mem::replace(&mut self.last_modes, modes);
+        let prev_semantic = std::mem::replace(&mut self.last_semantic_tokens_mode, semantic_mode);
         let was_enabled = prev.0 != LspActivationMode::Off || prev.1 != LspActivationMode::Off;
         let now_enabled = modes.0 != LspActivationMode::Off || modes.1 != LspActivationMode::Off;
 
@@ -637,6 +678,20 @@ impl LspStore {
 
         // Reconcile existing docs against updated modes / opt-ins.
         self.reconcile_docs_with_config(cx);
+
+        if prev_semantic != semantic_mode {
+            self.semantic_tokens_epoch = self.semantic_tokens_epoch.wrapping_add(1);
+            let inputs: Vec<Entity<EditorState>> = self
+                .docs
+                .values()
+                .filter_map(|d| d.owner.upgrade())
+                .collect();
+            for input in inputs {
+                input.update(cx, |state, cx| {
+                    state.refresh(cx);
+                });
+            }
+        }
 
         // If LSP just transitioned from completely Off to enabled, ask every
         // window to re-offer its buffers (deferred to avoid re-entrant borrows).
@@ -1323,6 +1378,8 @@ impl LspStore {
             caps: server.caps.clone(),
             diagnostics: doc.diagnostics_for_server(&key.server_id),
             root: key.root.clone(),
+            version: doc.version,
+            semantic_tokens_epoch: self.semantic_tokens_epoch,
         })
     }
 
@@ -1365,9 +1422,19 @@ impl LspStore {
             .get(buffer.language.as_ref())
             .and_then(|l| l.formatter.clone());
         let text = buffer.input.read(cx).text().clone();
+        let initial_cursor = buffer.input.read(cx).cursor();
+        let highlights = buffer.input.update(cx, |state, cx| {
+            state.create_range_decorations_collection(Vec::new(), cx)
+        });
         let host = buffer.host.clone();
-        let host_key = default_host_key(host.id());
+        let host_id = host.id();
+        let host_key = default_host_key(host_id);
         let owner_id = buffer.id;
+        let observe_path = buffer.path.clone();
+        let cursor_observe = cx.observe(&buffer.input, move |input, cx| {
+            let cursor = input.read(cx).cursor();
+            LspStore::cursor_moved(owner_id, host_id, &observe_path, cursor, cx);
+        });
         let doc = Doc {
             host: host.clone(),
             host_key,
@@ -1389,6 +1456,10 @@ impl LspStore {
             dirty: false,
             change_seq: 0,
             symbols_seq: 0,
+            highlights: Some(highlights),
+            last_cursor: Some(initial_cursor),
+            highlight_seq: 0,
+            _cursor_observe: Some(cursor_observe),
             diagnostics_by_server: HashMap::new(),
             problems: (0, 0),
             gutter_decorations: None,
@@ -1550,11 +1621,12 @@ impl LspStore {
     }
 
     fn detach_doc_servers(&mut self, doc_key: &DocKey, stop_now: bool, cx: &mut App) {
-        let Some((uri, server_keys, owner, app, owner_id, gutter_decorations)) =
+        let Some((uri, server_keys, owner, app, owner_id, gutter_decorations, highlights)) =
             self.docs.get_mut(doc_key).map(|d| {
                 let keys = std::mem::take(&mut d.servers);
                 d.diagnostics_by_server.clear();
                 d.problems = (0, 0);
+                d.highlight_seq = d.highlight_seq.wrapping_add(1);
                 (
                     d.uri.clone(),
                     keys,
@@ -1562,6 +1634,7 @@ impl LspStore {
                     d.app.clone(),
                     d.owner_id,
                     d.gutter_decorations.take(),
+                    d.highlights.clone(),
                 )
             })
         else {
@@ -1569,6 +1642,9 @@ impl LspStore {
         };
         if let Some(col) = gutter_decorations {
             col.dispose(cx);
+        }
+        if let Some(highlights) = highlights {
+            highlights.clear(cx);
         }
         if let Some(input) = owner {
             clear_diagnostics(&input, cx);
@@ -1648,6 +1724,9 @@ impl LspStore {
         };
         if let Some(col) = doc.gutter_decorations {
             col.dispose(cx);
+        }
+        if let Some(highlights) = doc.highlights {
+            highlights.dispose(cx);
         }
         if let Some(popups) = doc.popups.upgrade() {
             popups.update(cx, |popups, cx| popups.set_provider(None, cx));
@@ -1788,6 +1867,158 @@ impl LspStore {
             });
         })
         .detach();
+    }
+
+    /// Called whenever the owning buffer's `EditorState` notifies; debounces
+    /// `textDocument/documentHighlight` when the cursor moved.
+    fn cursor_moved(owner_id: BufferId, host_id: HostId, path: &Path, cursor: usize, cx: &mut App) {
+        if cx.try_global::<LspStore>().is_none() {
+            return;
+        }
+        let doc_key = DocKey::new(host_id, path.to_path_buf());
+        Self::update(cx, |store, cx| {
+            let Some(doc) = store
+                .docs
+                .get_mut(&doc_key)
+                .filter(|d| d.owner_id == owner_id)
+            else {
+                return;
+            };
+            if doc.last_cursor == Some(cursor) {
+                return;
+            }
+            doc.last_cursor = Some(cursor);
+            store.schedule_document_highlight(&doc_key, cx);
+        });
+    }
+
+    /// Debounces `textDocument/documentHighlight` for the symbol under the
+    /// cursor and updates the document's [`RangeDecorationCollection`].
+    fn schedule_document_highlight(&mut self, doc_key: &DocKey, cx: &mut App) {
+        let Some((owner_id, Some(highlights), has_provider, seq)) =
+            self.docs.get_mut(doc_key).map(|d| {
+                d.highlight_seq = d.highlight_seq.wrapping_add(1);
+                let has_provider = d.servers.iter().any(|k| {
+                    self.servers.get(k).is_some_and(|s| {
+                        s.phase == Phase::Running
+                            && server_supports_capability(&s.caps, LspCapability::DocumentHighlight)
+                    })
+                });
+                (
+                    d.owner_id,
+                    d.highlights.clone(),
+                    has_provider,
+                    d.highlight_seq,
+                )
+            })
+        else {
+            return;
+        };
+        if !has_provider {
+            highlights.clear(cx);
+            return;
+        }
+        let doc_key = doc_key.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(HIGHLIGHT_DEBOUNCE).await;
+            let req = cx.update(|cx| {
+                let (input, text, cursor) = {
+                    let store = cx.try_global::<LspStore>()?;
+                    let doc = store.docs.get(&doc_key)?;
+                    if doc.highlight_seq != seq || doc.owner_id != owner_id {
+                        return None;
+                    }
+                    let input = doc.owner.upgrade()?;
+                    let state = input.read(cx);
+                    (input.clone(), state.text().clone(), state.cursor())
+                };
+                let ctx = LspStore::context_for_capability(
+                    doc_key.host,
+                    &doc_key.path,
+                    owner_id,
+                    LspCapability::DocumentHighlight,
+                    Freshen::Text(&text),
+                    None,
+                    cx,
+                )?;
+                let params = lsp_types::DocumentHighlightParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams::new(
+                        lsp_types::TextDocumentIdentifier::new(ctx.uri.clone()),
+                        convert::offset_to_lsp(&text, cursor, ctx.encoding),
+                    ),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                let future = ctx
+                    .client
+                    .request::<lsp_types::request::DocumentHighlightRequest>(params);
+                Some((input, text, ctx.encoding, future))
+            });
+            let Some((input, text, encoding, future)) = req else {
+                return;
+            };
+            let result = future.await;
+            cx.update(|cx| {
+                let still_current = cx
+                    .try_global::<LspStore>()
+                    .and_then(|s| s.docs.get(&doc_key))
+                    .is_some_and(|d| d.highlight_seq == seq && d.owner_id == owner_id)
+                    && *input.read(cx).text() == text;
+                if !still_current {
+                    return;
+                }
+                match result {
+                    Ok(Some(items)) if !items.is_empty() => {
+                        let accent = cx.theme().accent;
+                        let decorations: Vec<RangeDecoration> = items
+                            .into_iter()
+                            .filter_map(|item| {
+                                let start =
+                                    convert::lsp_to_offset(&text, item.range.start, encoding);
+                                let end = convert::lsp_to_offset(&text, item.range.end, encoding);
+                                if start >= end {
+                                    return None;
+                                }
+                                let color = match item.kind {
+                                    Some(lsp_types::DocumentHighlightKind::WRITE) => {
+                                        accent.opacity(0.26)
+                                    }
+                                    _ => accent.opacity(0.15),
+                                };
+                                Some(
+                                    RangeDecoration::new(start..end)
+                                        .with_style(RangeDecorationStyle::Fill)
+                                        .with_color(color),
+                                )
+                            })
+                            .collect();
+                        highlights.set(decorations, cx);
+                    }
+                    _ => {
+                        highlights.clear(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub fn document_highlight_ranges(
+        host_id: HostId,
+        path: &Path,
+        cx: &App,
+    ) -> Vec<std::ops::Range<usize>> {
+        let Some(store) = cx.try_global::<LspStore>() else {
+            return Vec::new();
+        };
+        let doc_key = DocKey::new(host_id, path.to_path_buf());
+        store
+            .docs
+            .get(&doc_key)
+            .and_then(|d| d.highlights.as_ref())
+            .map(|h| h.get_ranges(cx))
+            .unwrap_or_default()
     }
 
     // ---- Servers ----
@@ -2036,8 +2267,14 @@ impl LspStore {
                     .filter(|(_, d)| d.servers.contains(key))
                     .map(|(k, _)| k.clone())
                     .collect();
-                for doc_key in doc_keys {
-                    self.refresh_symbols(&doc_key, cx);
+                for doc_key in &doc_keys {
+                    self.refresh_symbols(doc_key, cx);
+                    self.schedule_document_highlight(doc_key, cx);
+                }
+                for doc_key in &doc_keys {
+                    if let Some(input) = self.docs.get(doc_key).and_then(|d| d.owner.upgrade()) {
+                        input.update(cx, |state, cx| state.refresh(cx));
+                    }
                 }
             }
             Err(e) => {
@@ -2106,12 +2343,24 @@ impl LspStore {
                             .unwrap_or_default();
                         Ok(Value::Array(items))
                     }
+                    "workspace/semanticTokens/refresh" => {
+                        self.semantic_tokens_epoch = self.semantic_tokens_epoch.wrapping_add(1);
+                        let inputs: Vec<Entity<EditorState>> = self
+                            .docs
+                            .values()
+                            .filter(|d| d.servers.contains(key))
+                            .filter_map(|d| d.owner.upgrade())
+                            .collect();
+                        for input in inputs {
+                            input.update(cx, |state, cx| state.refresh(cx));
+                        }
+                        Ok(Value::Null)
+                    }
                     "client/registerCapability"
                     | "client/unregisterCapability"
                     | "window/workDoneProgress/create"
                     | "window/showMessageRequest"
                     | "workspace/diagnostic/refresh"
-                    | "workspace/semanticTokens/refresh"
                     | "workspace/inlayHint/refresh"
                     | "workspace/codeLens/refresh" => Ok(Value::Null),
                     "workspace/workspaceFolders" => Ok(json!([{
@@ -2335,6 +2584,19 @@ impl LspStore {
         if let Some(client) = server.client.take() {
             client.kill_async();
         }
+        // Clear document highlights on any document that relied on this server.
+        let affected_highlights: Vec<RangeDecorationCollection> = self
+            .docs
+            .values_mut()
+            .filter(|d| d.servers.contains(key))
+            .filter_map(|d| {
+                d.highlight_seq = d.highlight_seq.wrapping_add(1);
+                d.highlights.clone()
+            })
+            .collect();
+        for collection in affected_highlights {
+            collection.clear(cx);
+        }
         if server.phase == Phase::Stopping {
             self.servers.remove(key);
             return;
@@ -2550,6 +2812,7 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                 "workspaceEdit": { "documentChanges": true },
                 "configuration": true,
                 "workspaceFolders": true,
+                "semanticTokens": { "refreshSupport": true },
             },
             "textDocument": {
                 "synchronization": { "didSave": true, "willSave": false, "dynamicRegistration": false },
@@ -2576,6 +2839,30 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                 },
                 "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                 "definition": { "linkSupport": true },
+                "typeDefinition": { "linkSupport": true },
+                "implementation": { "linkSupport": true },
+                "documentHighlight": { "dynamicRegistration": false },
+                "colorProvider": { "dynamicRegistration": false },
+                "semanticTokens": {
+                    "dynamicRegistration": false,
+                    "requests": {
+                        "range": true,
+                        "full": { "delta": false },
+                    },
+                    "tokenTypes": [
+                        "namespace", "type", "class", "enum", "interface", "struct",
+                        "typeParameter", "parameter", "variable", "property", "enumMember",
+                        "event", "function", "method", "macro", "keyword", "modifier",
+                        "comment", "string", "number", "regexp", "operator", "decorator",
+                    ],
+                    "tokenModifiers": [
+                        "declaration", "definition", "readonly", "static", "deprecated",
+                        "abstract", "async", "modification", "documentation", "defaultLibrary",
+                    ],
+                    "formats": ["relative"],
+                    "overlappingTokenSupport": false,
+                    "multilineTokenSupport": false,
+                },
                 "codeAction": {
                     "codeActionLiteralSupport": {
                         "codeActionKind": {
@@ -2590,7 +2877,7 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                     "resolveSupport": { "properties": ["edit"] },
                 },
                 "formatting": { "dynamicRegistration": false },
-                "rename": { "prepareSupport": false },
+                "rename": { "prepareSupport": true },
                 "publishDiagnostics": { "versionSupport": true, "relatedInformation": true },
             },
             "window": { "workDoneProgress": true },

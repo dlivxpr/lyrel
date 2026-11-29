@@ -1,6 +1,13 @@
 use super::*;
 
 mod fidelity;
+
+/// Idle delay after an edit before Auto save writes a dirty persisted buffer.
+pub const AUTO_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Maximum time explicit Format on save waits for `textDocument/formatting`
+/// before falling back to writing the unformatted buffer.
+pub const FORMAT_ON_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// A captured workbench intent. The editor never resolves it from current focus.
 #[derive(Clone, Debug)]
 pub enum AfterUnsaved {
@@ -116,6 +123,68 @@ impl EditorPanelState {
         self.dismiss_bar();
     }
 
+    /// Schedules a debounced Auto save for `id` when `cfg.editor_auto_save` is
+    /// enabled. Never touches untitled buffers, buffers with unresolved disk
+    /// conflicts, or read-only views, and never triggers Format on save.
+    pub fn schedule_auto_save(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        let enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .is_some_and(|c| c.editor_auto_save);
+        if !enabled {
+            return;
+        }
+        let Some(file) = self.buffers.get_mut(id) else {
+            return;
+        };
+        if !file.dirty
+            || !file.input.is_savable()
+            || file.untitled.is_some()
+            || file.conflict.is_some()
+        {
+            return;
+        }
+        file.auto_save_seq = file.auto_save_seq.wrapping_add(1);
+        let seq = file.auto_save_seq;
+        let delay = self.auto_save_delay;
+        let window = self.window;
+        cx.spawn(async move |editor, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = editor.update(cx, |editor, cx| {
+                    editor.run_auto_save(id, seq, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn run_auto_save(
+        &mut self,
+        id: BufferId,
+        seq: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .is_some_and(|c| c.editor_auto_save);
+        if !enabled {
+            return;
+        }
+        let eligible = self.buffers.get(id).is_some_and(|file| {
+            file.auto_save_seq == seq
+                && file.dirty
+                && file.input.is_savable()
+                && file.untitled.is_none()
+                && file.conflict.is_none()
+                && !file.saving
+        });
+        if !eligible {
+            return;
+        }
+        self.save_internal(id, false, None, false, Path::new(""), window, cx);
+    }
+
     pub fn save(
         &mut self,
         id: BufferId,
@@ -132,6 +201,20 @@ impl EditorPanelState {
         id: BufferId,
         force: bool,
         save_as: Option<PathBuf>,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_internal(id, force, save_as, true, root, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_internal(
+        &mut self,
+        id: BufferId,
+        force: bool,
+        save_as: Option<PathBuf>,
+        explicit: bool,
         root: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -160,7 +243,120 @@ impl EditorPanelState {
             return;
         }
         if file.untitled.is_some() && save_as.is_none() {
-            self.save_as(id, root, window, cx);
+            if explicit {
+                self.save_as(id, root, window, cx);
+            }
+            return;
+        }
+
+        // Format on save runs strictly on explicit saves (Cmd+S / Ctrl+S),
+        // never on Auto save, with a bounded timeout and graceful fallback.
+        let format_on_save = explicit
+            && cx
+                .try_global::<lyrel_ui_base::config::Config>()
+                .is_some_and(|c| c.editor_format_on_save);
+        if format_on_save
+            && let Some(input) = self.buffers.get(id).and_then(|f| f.input.code().cloned())
+        {
+            let (host_id, path, indent) = {
+                let f = self.buffers.get(id).unwrap();
+                (f.host.id(), f.path.clone(), f.indent)
+            };
+            let before = input.read(cx).text().clone();
+            if let Some(doc) = crate::lsp::LspStore::context_for_capability(
+                host_id,
+                &path,
+                id,
+                crate::lsp::LspCapability::Formatting,
+                crate::lsp::Freshen::Text(&before),
+                Some(window.window_handle()),
+                cx,
+            ) {
+                let Some(identity) = self.save_identity(id, cx) else {
+                    return;
+                };
+                self.buffers.get_mut(id).unwrap().saving = true;
+                let timeout = self.format_on_save_timeout;
+                let request = doc.client.request_within::<lsp_types::request::Formatting>(
+                    lsp_types::DocumentFormattingParams {
+                        text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+                        options: lsp_types::FormattingOptions {
+                            tab_size: indent.size as u32,
+                            insert_spaces: !indent.hard_tabs,
+                            trim_trailing_whitespace: Some(true),
+                            insert_final_newline: Some(true),
+                            ..Default::default()
+                        },
+                        work_done_progress_params: Default::default(),
+                    },
+                    timeout,
+                );
+                let encoding = doc.encoding;
+                let root = root.to_path_buf();
+                cx.spawn_in(window, async move |editor, cx| {
+                    let result = request.await;
+                    let _ = editor.update_in(cx, |editor, window, cx| {
+                        let valid = editor.buffers.get(id).is_some_and(|file| {
+                            file.host.id() == identity.host
+                                && file.path == identity.path
+                                && file.untitled == identity.untitled
+                                && document_identity(file, cx) == identity.document
+                        });
+                        if let Some(file) = editor.buffers.get_mut(id) {
+                            file.saving = false;
+                        }
+                        if !valid {
+                            editor.saves_failed(id);
+                            cx.notify();
+                            return;
+                        }
+                        match result {
+                            Ok(Some(edits)) if !edits.is_empty() => {
+                                input.update(cx, |state, cx| {
+                                    if *state.text() == before {
+                                        let edits = crate::lsp::convert::edits_to_editor(
+                                            &before, &edits, encoding,
+                                        );
+                                        state.apply_lsp_edits(&edits, window, cx);
+                                    }
+                                });
+                                editor.buffers.note_edit(id, cx);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log::info!("lsp: format on save fell back to unformatted: {e:#}");
+                            }
+                        }
+                        editor.save_write_now(id, force, save_as, explicit, &root, window, cx);
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+        }
+
+        self.save_write_now(id, force, save_as, explicit, root, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_write_now(
+        &mut self,
+        id: BufferId,
+        force: bool,
+        save_as: Option<PathBuf>,
+        explicit: bool,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.buffers.get_mut(id) else {
+            return;
+        };
+        if file.untitled.is_some() && save_as.is_none() {
+            if explicit {
+                self.save_as(id, root, window, cx);
+            }
             return;
         }
         // A diagram save must write the engine's live model, not the last
@@ -331,7 +527,9 @@ impl EditorPanelState {
                     SaveOutcome::Conflict(observed) => {
                         file.conflict = Some(DiskConflict::Changed(observed));
                         editor.saves_failed(id);
-                        editor.ask_overwrite(id, window, cx);
+                        if explicit {
+                            editor.ask_overwrite(id, window, cx);
+                        }
                     }
                     SaveOutcome::Failed(error) => {
                         let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &file.label())]);
@@ -626,6 +824,11 @@ impl EditorPanelState {
 
     pub fn has_bar(&self) -> bool {
         self.bar.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn bar_input_value(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.bar.as_ref().map(|b| b.input_value(cx))
     }
 
     pub fn bar_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {

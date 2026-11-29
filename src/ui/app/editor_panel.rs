@@ -878,6 +878,24 @@ impl LyrelApp {
         });
     }
 
+    pub(crate) fn lsp_go_to_type_definition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor.update(cx, |editor, cx| {
+            editor.lsp_go_to_type_definition(code, window, cx)
+        });
+    }
+
+    pub(crate) fn lsp_go_to_implementation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor.update(cx, |editor, cx| {
+            editor.lsp_go_to_implementation(code, window, cx)
+        });
+    }
+
     pub(crate) fn lsp_find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(code) = self.tab_code() else { return };
         self.editor.update(cx, |editor, cx| {

@@ -344,6 +344,17 @@ impl LspClient {
         async move { Ok(serde_json::from_value(answer.await?)?) }
     }
 
+    /// A typed request with a custom timeout.
+    pub fn request_within<R: lsp_types::request::Request>(
+        self: &Arc<Self>,
+        params: R::Params,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = anyhow::Result<R::Result>> + use<R> {
+        let params = serde_json::to_value(params).unwrap_or(Value::Null);
+        let answer = self.request_raw_within(R::METHOD, params, timeout);
+        async move { Ok(serde_json::from_value(answer.await?)?) }
+    }
+
     pub fn notify_raw(&self, method: &str, params: Value) {
         self.send(rpc::encode(&rpc::notification(method, params)), true);
     }

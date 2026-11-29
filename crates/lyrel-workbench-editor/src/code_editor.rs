@@ -262,6 +262,7 @@ pub struct OpenFile {
     pub saving: bool,
     pub save_pending: bool,
     pub save_as_pending: Option<PathBuf>,
+    pub auto_save_seq: u64,
     pub reload_seq: u64,
     pub reload_request: u64,
     /// A save deferred until the engine confirms its latest serialization
@@ -741,6 +742,9 @@ pub struct EditorPanelState {
     /// frame after its last file closes knows whether to take the focus over
     /// — and a tab switched to does not take it from its own terminal.
     pub had_focus: Option<TabId>,
+    window: gpui_kit::AnyWindowHandle,
+    auto_save_delay: std::time::Duration,
+    format_on_save_timeout: std::time::Duration,
 }
 
 impl EditorPanelState {
@@ -760,11 +764,25 @@ impl EditorPanelState {
             strip_keyboard: cx.focus_handle().tab_stop(true),
             empty_focus: cx.focus_handle(),
             had_focus: None,
+            window: window.window_handle(),
+            auto_save_delay: saving::AUTO_SAVE_DELAY,
+            format_on_save_timeout: saving::FORMAT_ON_SAVE_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_auto_save_delay(&mut self, delay: std::time::Duration) {
+        self.auto_save_delay = delay;
+    }
+
+    #[cfg(test)]
+    pub fn set_format_on_save_timeout(&mut self, timeout: std::time::Duration) {
+        self.format_on_save_timeout = timeout;
     }
 
     fn buffer_edited(&mut self, id: BufferId, cx: &mut Context<Self>) {
         self.buffer_changed(id, cx);
+        self.schedule_auto_save(id, cx);
     }
 
     /// Re-derives everything an edit of any kind touches inside the panel —
