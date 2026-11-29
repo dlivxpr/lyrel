@@ -112,8 +112,47 @@ pub fn range_to_editor(rope: &Rope, range: lsp_types::Range, enc: Encoding) -> l
     )
 }
 
+/// Theme-derived colors for diagnostic indicators in the editor line-number gutter.
+#[derive(Clone, Copy, Debug)]
+pub struct DiagnosticGutterColors {
+    pub error: gpui_kit::Hsla,
+    pub warning: gpui_kit::Hsla,
+    pub info: gpui_kit::Hsla,
+    pub hint: gpui_kit::Hsla,
+}
+
+/// Formats `related_information` entries into concise note lines for display in
+/// diagnostic hover popups while leaving the primary headline intact.
+pub fn format_related_information(
+    related: &[lsp_types::DiagnosticRelatedInformation],
+) -> Option<String> {
+    if related.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = related
+        .iter()
+        .map(|info| {
+            let uri = info.location.uri.as_str();
+            let file = uri
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(uri);
+            let line = info.location.range.start.line + 1;
+            let msg = info.message.trim();
+            if msg.is_empty() {
+                format!("- {file}:{line}")
+            } else {
+                format!("- {file}:{line}: {msg}")
+            }
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
 /// A server's diagnostics with their ranges in editor columns, ready for
-/// `DiagnosticSet::extend`.
+/// `DiagnosticSet::extend`. Preserves `related_information` and appends
+/// formatted related-location notes to `message` so hover popups surface them.
 pub fn diagnostics_to_editor(
     rope: &Rope,
     diagnostics: &[lsp_types::Diagnostic],
@@ -121,9 +160,76 @@ pub fn diagnostics_to_editor(
 ) -> Vec<lsp_types::Diagnostic> {
     diagnostics
         .iter()
-        .map(|d| lsp_types::Diagnostic {
-            range: range_to_editor(rope, d.range, enc),
-            ..d.clone()
+        .map(|d| {
+            let mut message = d.message.clone();
+            if let Some(notes) = d
+                .related_information
+                .as_deref()
+                .and_then(format_related_information)
+            {
+                message.push_str("\n\nRelated:\n");
+                message.push_str(&notes);
+            }
+            lsp_types::Diagnostic {
+                range: range_to_editor(rope, d.range, enc),
+                message,
+                ..d.clone()
+            }
+        })
+        .collect()
+}
+
+/// Builds one [`gpui_kit::component::input::GutterDecoration`] per line that
+/// has at least one diagnostic, selecting the highest severity per line
+/// (`Error > Warning > Info > Hint`).
+pub fn diagnostic_gutter_decorations(
+    rope: &Rope,
+    diagnostics: &[lsp_types::Diagnostic],
+    colors: DiagnosticGutterColors,
+) -> Vec<gpui_kit::component::input::GutterDecoration> {
+    use lsp_types::DiagnosticSeverity;
+    use std::collections::BTreeMap;
+
+    let line_count = rope.lines_len();
+    if line_count == 0 || diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let rank = |sev: Option<DiagnosticSeverity>| -> u8 {
+        match sev {
+            None | Some(DiagnosticSeverity::ERROR) => 0,
+            Some(DiagnosticSeverity::WARNING) => 1,
+            Some(DiagnosticSeverity::INFORMATION) => 2,
+            Some(DiagnosticSeverity::HINT) => 3,
+            _ => 3,
+        }
+    };
+    let mut by_line: BTreeMap<usize, u8> = BTreeMap::new();
+    for diag in diagnostics {
+        let line = (diag.range.start.line as usize).min(line_count.saturating_sub(1));
+        let r = rank(diag.severity);
+        by_line
+            .entry(line)
+            .and_modify(|cur| *cur = (*cur).min(r))
+            .or_insert(r);
+    }
+    by_line
+        .into_iter()
+        .map(|(line, r)| {
+            let start = rope.line_start_offset(line);
+            let end = if line + 1 < line_count {
+                rope.line_start_offset(line + 1)
+                    .saturating_sub(1)
+                    .max(start)
+            } else {
+                rope.len().max(start)
+            };
+            let color = match r {
+                0 => colors.error,
+                1 => colors.warning,
+                2 => colors.info,
+                _ => colors.hint,
+            };
+            gpui_kit::component::input::GutterDecoration::new(start..end).with_color(color)
         })
         .collect()
 }
@@ -433,5 +539,66 @@ mod tests {
         assert_eq!(snippet_to_plain("cost: \\$5 ${TM_FILENAME}"), "cost: $5 ");
         assert_eq!(snippet_to_plain("a $ b"), "a $ b");
         assert_eq!(snippet_to_plain("x${1}y"), "xy");
+    }
+
+    #[test]
+    fn diagnostics_preserve_related_information_and_format_notes() {
+        let rope = Rope::from("let x: u32 = \"hi\";\n");
+        let related = vec![lsp_types::DiagnosticRelatedInformation {
+            location: lsp_types::Location {
+                uri: "file:///project/src/defs.rs".parse().unwrap(),
+                range: LspRange::new(pos(11, 4), pos(11, 8)),
+            },
+            message: "expected due to this type".into(),
+        }];
+        let diag = lsp_types::Diagnostic {
+            range: LspRange::new(pos(0, 13), pos(0, 17)),
+            severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+            message: "mismatched types".into(),
+            related_information: Some(related.clone()),
+            ..Default::default()
+        };
+        let mapped = diagnostics_to_editor(&rope, &[diag], Encoding::Utf16);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].related_information, Some(related));
+        assert!(mapped[0].message.starts_with("mismatched types"));
+        assert!(
+            mapped[0]
+                .message
+                .contains("- defs.rs:12: expected due to this type")
+        );
+    }
+
+    #[test]
+    fn diagnostic_gutter_decorations_pick_highest_severity_per_line() {
+        let rope = Rope::from("line 0\nline 1\nline 2\nline 3\n");
+        let colors = DiagnosticGutterColors {
+            error: gpui_kit::hsla(0.0, 0.8, 0.5, 1.0),
+            warning: gpui_kit::hsla(0.1, 0.8, 0.5, 1.0),
+            info: gpui_kit::hsla(0.6, 0.8, 0.5, 1.0),
+            hint: gpui_kit::hsla(0.0, 0.0, 0.5, 1.0),
+        };
+        let d = |line, sev| lsp_types::Diagnostic {
+            range: LspRange::new(pos(line, 0), pos(line, 3)),
+            severity: sev,
+            message: "m".into(),
+            ..Default::default()
+        };
+        let diags = vec![
+            d(0, Some(lsp_types::DiagnosticSeverity::WARNING)),
+            d(0, Some(lsp_types::DiagnosticSeverity::ERROR)),
+            d(1, Some(lsp_types::DiagnosticSeverity::HINT)),
+            d(1, Some(lsp_types::DiagnosticSeverity::WARNING)),
+            d(2, Some(lsp_types::DiagnosticSeverity::INFORMATION)),
+            d(3, Some(lsp_types::DiagnosticSeverity::HINT)),
+        ];
+        let decs = diagnostic_gutter_decorations(&rope, &diags, colors);
+        assert_eq!(decs.len(), 4);
+        assert_eq!(decs[0].color(), Some(colors.error));
+        assert_eq!(decs[1].color(), Some(colors.warning));
+        assert_eq!(decs[2].color(), Some(colors.info));
+        assert_eq!(decs[3].color(), Some(colors.hint));
+        assert_eq!(*decs[0].range(), 0..6);
+        assert_eq!(*decs[1].range(), 7..13);
     }
 }

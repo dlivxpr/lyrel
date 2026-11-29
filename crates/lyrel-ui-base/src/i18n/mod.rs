@@ -2114,6 +2114,7 @@ l10n_keys! {
     LspGoToDefinition,
     LspQuickFix,
     LspFormatDocument,
+    LspSignatureHelp,
     LspRenameSymbol,
     LspRenameSymbolAction,
     LspRenamePlaceholder,

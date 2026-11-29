@@ -314,7 +314,7 @@ fn make_buffer(
         input: input.clone(),
         popups: popups.clone(),
         path,
-        language,
+        language: language.into(),
         app: WeakEntity::new_invalid(),
     };
     (window, input, popups, buf)
@@ -1100,6 +1100,7 @@ mod harness {
                     symbols_seq: 0,
                     diagnostics_by_server: HashMap::new(),
                     problems: (0, 0),
+                    gutter_decorations: None,
                 },
             );
         });
@@ -1260,4 +1261,241 @@ fn turning_lsp_back_on_offers_every_window_again(cx: &mut gpui_kit::TestAppConte
     set(cx, true);
     assert_eq!(asked.get(), 2);
     assert_eq!(cx.update(|cx| cx.global::<LspStore>().windows.len()), 1);
+}
+
+#[gpui_kit::test]
+fn gutter_diagnostic_indicators_and_related_information_sync_with_publish_diagnostics(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_remote_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    // Verify initialize_params advertises relatedInformation capability.
+    let cfg = lyrel_core::core::config::Config::default();
+    let spec = servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
+    let init = initialize_params(Path::new("/repo"), '/', &spec);
+    assert_eq!(
+        init["capabilities"]["textDocument"]["publishDiagnostics"]["relatedInformation"],
+        json!(true)
+    );
+
+    let backing = canonical_tempdir();
+    std::fs::create_dir_all(backing.path().join("repo/src")).unwrap();
+    std::fs::write(
+        backing.path().join("repo/Cargo.toml"),
+        "[package]\nname = \"g\"\n",
+    )
+    .unwrap();
+    let content = "fn a() {}\nfn b() {}\nfn c() {}\n";
+    std::fs::write(backing.path().join("repo/src/lib.rs"), content).unwrap();
+
+    let host = FileHost::mapped(HostId(55), backing.path());
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let file = PathBuf::from("/repo/src/lib.rs");
+    let (_win, _input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", content);
+    let app_id = EntityId::from(77u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities::default());
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId(55), &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // Publish diagnostics on line 0 (warning + error) and line 2 (info) with relatedInformation.
+    srv.notify(
+        "textDocument/publishDiagnostics",
+        json!({
+            "uri": "file:///repo/src/lib.rs",
+            "diagnostics": [
+                {
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } },
+                    "severity": 2,
+                    "message": "minor warning"
+                },
+                {
+                    "range": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 4 } },
+                    "severity": 1,
+                    "message": "type mismatch",
+                    "relatedInformation": [{
+                        "location": {
+                            "uri": "file:///repo/src/defs.rs",
+                            "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 4, "character": 5 } }
+                        },
+                        "message": "defined here"
+                    }]
+                },
+                {
+                    "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 2 } },
+                    "severity": 3,
+                    "message": "info note"
+                }
+            ]
+        }),
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| LspStore::gutter_decoration_ranges(HostId(55), &file, cx).len() == 2)
+    });
+
+    cx.update(|cx| {
+        let ranges = LspStore::gutter_decoration_ranges(HostId(55), &file, cx);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0], 0..9);
+        assert_eq!(ranges[1], 20..29);
+
+        let snap = LspStore::diagnostics_snapshot(cx);
+        let (_, diags) = snap.iter().find(|(p, _)| *p == file).unwrap();
+        let err = diags
+            .iter()
+            .find(|d| d.severity == Some(lsp_types::DiagnosticSeverity::ERROR))
+            .unwrap();
+        assert_eq!(err.related_information.as_ref().map(Vec::len), Some(1));
+        assert!(err.message.contains("- defs.rs:5: defined here"));
+    });
+
+    // Clearing diagnostics removes the gutter decorations.
+    srv.notify(
+        "textDocument/publishDiagnostics",
+        json!({
+            "uri": "file:///repo/src/lib.rs",
+            "diagnostics": []
+        }),
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| LspStore::gutter_decoration_ranges(HostId(55), &file, cx).is_empty())
+    });
+}
+
+#[gpui_kit::test]
+fn manual_signature_help_trigger_sends_invoked_request_and_opens_overloads(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_remote_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let backing = canonical_tempdir();
+    std::fs::create_dir_all(backing.path().join("repo/src")).unwrap();
+    std::fs::write(
+        backing.path().join("repo/Cargo.toml"),
+        "[package]\nname = \"s\"\n",
+    )
+    .unwrap();
+    let content = "fn main() { foo(1); }\n";
+    std::fs::write(backing.path().join("repo/src/lib.rs"), content).unwrap();
+
+    let host = FileHost::mapped(HostId(56), backing.path());
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let file = PathBuf::from("/repo/src/lib.rs");
+    let (win, input, popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", content);
+    let panel = win
+        .update(cx, |_, window, cx| {
+            cx.new(|cx| crate::code_editor::EditorPanelState::new(window, cx))
+        })
+        .unwrap();
+    let lsp_file = crate::code_editor::LspFile {
+        id: buf.id,
+        host: host.clone(),
+        input: input.clone(),
+        popups: popups.clone(),
+        path: file.clone(),
+        language: "rust".into(),
+        indent: lyrel_document::text::Indent {
+            hard_tabs: false,
+            size: 4,
+        },
+    };
+
+    let app_id = EntityId::from(78u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId(56), &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // Place cursor inside `foo(1)` and let the popup observer sync, then trigger signature help manually.
+    let cursor = content.find('1').unwrap();
+    cx.update(|cx| {
+        input.update(cx, |state, cx| {
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.lsp_trigger_signature_help_for_file(&lsp_file, Some(win.into()), cx);
+        });
+    });
+
+    let req = loop {
+        let msg = srv.next();
+        if msg["method"] == "textDocument/signatureHelp" {
+            break msg;
+        }
+    };
+    assert_eq!(req["params"]["context"]["triggerKind"], json!(1));
+    srv.respond_ok(
+        req["id"].clone(),
+        json!({
+            "signatures": [
+                { "label": "fn foo(x: i32)" },
+                { "label": "fn foo(x: i32, y: i32)" }
+            ],
+            "activeSignature": 0,
+            "activeParameter": 0
+        }),
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| popups.read(cx).active_signature_index() == Some((0, 2)))
+    });
+
+    // Cycle overloads forward and backward via API.
+    cx.update(|cx| {
+        popups.update(cx, |p, cx| assert!(p.cycle_signature(1, cx)));
+        assert_eq!(popups.read(cx).active_signature_index(), Some((1, 2)));
+        assert!(
+            popups
+                .read(cx)
+                .signature_markdown()
+                .unwrap()
+                .contains("2/2  fn foo(x: i32, y: i32)")
+        );
+        popups.update(cx, |p, cx| assert!(p.cycle_signature(1, cx)));
+        assert_eq!(popups.read(cx).active_signature_index(), Some((0, 2)));
+        popups.update(cx, |p, cx| assert!(p.cycle_signature(-1, cx)));
+        assert_eq!(popups.read(cx).active_signature_index(), Some((1, 2)));
+    });
 }

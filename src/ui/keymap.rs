@@ -168,6 +168,12 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     bindings.push(load_binding("f2", EditorRenameSymbol, input, cx));
     bindings.push(load_binding("shift-alt-f", EditorFormatDocument, input, cx));
     bindings.push(load_binding("shift-f12", EditorFindReferences, input, cx));
+    bindings.push(load_binding(
+        per_platform("cmd-shift-space", "ctrl-shift-space"),
+        EditorSignatureHelp,
+        input,
+        cx,
+    ));
     // The gutter's change markers, on VS Code's chords. Only in an `Input`:
     // a function key bound for the whole window would never reach the shell,
     // and the handlers let the key through when the code editor is not the
@@ -1023,6 +1029,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("EditorQuickFix", ""),
         ("EditorRenameSymbol", ""),
         ("EditorFormatDocument", ""),
+        ("EditorSignatureHelp", ""),
         // The editor's text commands. Unbound: none of them has a chord in
         // VS Code either, except Join Lines, whose ⌃J is a fixed `CodeEditor`
         // binding on macOS (in the terminal it is a line feed).
@@ -1386,6 +1393,10 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "EditorFormatDocument" => (
             CommandGroup::Terminal,
             t(L10nKey::LspFormatDocument).to_string(),
+        ),
+        "EditorSignatureHelp" => (
+            CommandGroup::Terminal,
+            t(L10nKey::LspSignatureHelp).to_string(),
         ),
         "EditorTransformUppercase" => (
             CommandGroup::Terminal,
@@ -2293,6 +2304,7 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "EditorQuickFix" => load_binding(keystroke, EditorQuickFix, None, cx),
         "EditorRenameSymbol" => load_binding(keystroke, EditorRenameSymbol, None, cx),
         "EditorFormatDocument" => load_binding(keystroke, EditorFormatDocument, None, cx),
+        "EditorSignatureHelp" => load_binding(keystroke, EditorSignatureHelp, None, cx),
         "EditorTransformUppercase" => load_binding(keystroke, EditorTransformUppercase, None, cx),
         "EditorTransformLowercase" => load_binding(keystroke, EditorTransformLowercase, None, cx),
         "EditorTransformTitleCase" => load_binding(keystroke, EditorTransformTitleCase, None, cx),

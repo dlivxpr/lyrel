@@ -35,8 +35,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Rope;
-use gpui_kit::component::input::EditorState;
+use gpui_kit::component::input::{EditorState, GutterDecorationCollection};
+use gpui_kit::component::{ActiveTheme as _, Rope};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Entity, EntityId, Global,
     Subscription, WeakEntity,
@@ -327,6 +327,8 @@ struct Doc {
     diagnostics_by_server: HashMap<String, (Encoding, Vec<lsp_types::Diagnostic>)>,
     /// Merged problem counts `(errors, warnings)` across all server buckets.
     problems: (usize, usize),
+    /// Gutter severity markers synchronized with this document's diagnostics.
+    gutter_decorations: Option<GutterDecorationCollection>,
 }
 
 impl Doc {
@@ -777,6 +779,7 @@ impl LspStore {
                 })
                 .map(|(dk, _)| dk.clone())
                 .collect();
+            let mut to_dispose = Vec::new();
             for dk in &attached_docs {
                 if let Some(doc) = store.docs.get_mut(dk) {
                     if !doc.servers.contains(key) {
@@ -784,7 +787,15 @@ impl LspStore {
                     }
                     doc.diagnostics_by_server.remove(&key.server_id);
                     doc.recompute_problems();
+                    if doc.diagnostics_by_server.is_empty()
+                        && let Some(col) = doc.gutter_decorations.take()
+                    {
+                        to_dispose.push(col);
+                    }
                 }
+            }
+            for col in to_dispose {
+                col.dispose(cx);
             }
             store.ensure_server_started(key.clone(), spec, host, true, true, cx);
             store.notify_docs_of(key, cx);
@@ -1042,6 +1053,25 @@ impl LspStore {
             .iter()
             .find(|s| s.state == ServerEntryState::Missing)
             .map(|m| LspStatus::Missing(m.display_name.clone()))
+    }
+
+    /// Byte ranges currently marked by diagnostic gutter decorations for
+    /// `(host_id, path)`. Empty when no diagnostics are active.
+    pub fn gutter_decoration_ranges(
+        host_id: HostId,
+        path: &Path,
+        cx: &App,
+    ) -> Vec<std::ops::Range<usize>> {
+        let Some(store) = cx.try_global::<LspStore>() else {
+            return Vec::new();
+        };
+        let key = DocKey::new(host_id, path.to_path_buf());
+        store
+            .docs
+            .get(&key)
+            .and_then(|doc| doc.gutter_decorations.as_ref())
+            .map(|col| col.get_ranges(cx))
+            .unwrap_or_default()
     }
 
     /// Every open document's merged diagnostics, for the editor's Problems list:
@@ -1361,6 +1391,7 @@ impl LspStore {
             symbols_seq: 0,
             diagnostics_by_server: HashMap::new(),
             problems: (0, 0),
+            gutter_decorations: None,
         };
         self.docs.insert(doc_key.clone(), doc);
         providers::install(
@@ -1519,20 +1550,26 @@ impl LspStore {
     }
 
     fn detach_doc_servers(&mut self, doc_key: &DocKey, stop_now: bool, cx: &mut App) {
-        let Some((uri, server_keys, owner, app, owner_id)) = self.docs.get_mut(doc_key).map(|d| {
-            let keys = std::mem::take(&mut d.servers);
-            d.diagnostics_by_server.clear();
-            d.problems = (0, 0);
-            (
-                d.uri.clone(),
-                keys,
-                d.owner.upgrade(),
-                d.app.clone(),
-                d.owner_id,
-            )
-        }) else {
+        let Some((uri, server_keys, owner, app, owner_id, gutter_decorations)) =
+            self.docs.get_mut(doc_key).map(|d| {
+                let keys = std::mem::take(&mut d.servers);
+                d.diagnostics_by_server.clear();
+                d.problems = (0, 0);
+                (
+                    d.uri.clone(),
+                    keys,
+                    d.owner.upgrade(),
+                    d.app.clone(),
+                    d.owner_id,
+                    d.gutter_decorations.take(),
+                )
+            })
+        else {
             return;
         };
+        if let Some(col) = gutter_decorations {
+            col.dispose(cx);
+        }
         if let Some(input) = owner {
             clear_diagnostics(&input, cx);
         }
@@ -1609,6 +1646,9 @@ impl LspStore {
         let Some(doc) = self.docs.remove(doc_key) else {
             return;
         };
+        if let Some(col) = doc.gutter_decorations {
+            col.dispose(cx);
+        }
         if let Some(popups) = doc.popups.upgrade() {
             popups.update(cx, |popups, cx| popups.set_provider(None, cx));
         }
@@ -2195,7 +2235,10 @@ impl LspStore {
                 let dk = DocKey::new(key.host, p);
                 self.docs.contains_key(&dk).then_some(dk)
             });
-        let Some(doc) = doc_key.and_then(|dk| self.docs.get_mut(&dk)) else {
+        let Some(doc_key) = doc_key else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(&doc_key) else {
             return;
         };
         // Attribute every diagnostic to its originating server when the server
@@ -2217,19 +2260,68 @@ impl LspStore {
         let all_buckets: Vec<(Encoding, Vec<lsp_types::Diagnostic>)> =
             doc.diagnostics_by_server.values().cloned().collect();
         let app = doc.app.clone();
-        input.update(cx, |state, cx| {
+        let existing_gutter = doc.gutter_decorations.clone();
+        let gutter_colors = convert::DiagnosticGutterColors {
+            error: cx.theme().danger,
+            warning: cx.theme().warning,
+            info: cx.theme().accent,
+            hint: cx.theme().muted_foreground,
+        };
+        enum GutterAction {
+            Unchanged,
+            Create(GutterDecorationCollection),
+            Update(Vec<gpui_kit::component::input::GutterDecoration>),
+            Clear,
+        }
+        let gutter_action = input.update(cx, |state, cx| {
             let text = state.text().clone();
+            let mut action = GutterAction::Unchanged;
             if !stale && sent.as_ref() == Some(&text) {
+                let mut all_mapped = Vec::new();
+                for (enc, diags) in &all_buckets {
+                    all_mapped.extend(convert::diagnostics_to_editor(&text, diags, *enc));
+                }
                 if let Some(set) = state.diagnostics_mut() {
                     set.reset(&text);
-                    for (enc, diags) in &all_buckets {
-                        let mapped = convert::diagnostics_to_editor(&text, diags, *enc);
-                        set.extend(mapped);
+                    set.extend(all_mapped.clone());
+                }
+                let decorations =
+                    convert::diagnostic_gutter_decorations(&text, &all_mapped, gutter_colors);
+                if decorations.is_empty() {
+                    if existing_gutter.is_some() {
+                        action = GutterAction::Clear;
                     }
+                } else if existing_gutter.is_some() {
+                    action = GutterAction::Update(decorations);
+                } else {
+                    let col = state.create_gutter_decorations_collection(decorations, cx);
+                    action = GutterAction::Create(col);
                 }
             }
             cx.notify();
+            action
         });
+        match gutter_action {
+            GutterAction::Unchanged => {}
+            GutterAction::Create(col) => {
+                if let Some(doc) = self.docs.get_mut(&doc_key) {
+                    doc.gutter_decorations = Some(col);
+                }
+            }
+            GutterAction::Update(decorations) => {
+                if let Some(col) = existing_gutter {
+                    col.set(decorations, cx);
+                }
+            }
+            GutterAction::Clear => {
+                if let Some(doc) = self.docs.get_mut(&doc_key) {
+                    doc.gutter_decorations = None;
+                }
+                if let Some(col) = existing_gutter {
+                    col.dispose(cx);
+                }
+            }
+        }
         cx.defer(move |cx| {
             let _ = app.update(cx, |_, cx| cx.notify());
         });
@@ -2464,6 +2556,8 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                 "completion": {
                     "completionItem": {
                         "snippetSupport": false,
+                        "deprecatedSupport": true,
+                        "tagSupport": { "valueSet": [1] },
                         "documentationFormat": ["markdown", "plaintext"],
                         "insertReplaceSupport": false,
                         "resolveSupport": {
@@ -2497,7 +2591,7 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                 },
                 "formatting": { "dynamicRegistration": false },
                 "rename": { "prepareSupport": false },
-                "publishDiagnostics": { "versionSupport": true, "relatedInformation": false },
+                "publishDiagnostics": { "versionSupport": true, "relatedInformation": true },
             },
             "window": { "workDoneProgress": true },
         },
