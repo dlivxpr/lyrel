@@ -2142,6 +2142,8 @@ l10n_keys! {
     LspCapsuleStateDown,
     LspCapsuleStateOff,
     LspCapsuleGlobalOff,
+    LspCapsuleMultiWindowConflict,
+    LspCapsuleMultiWindowConflictHint,
     SearchTabLocations,
     SearchPlaceholderLocations,
     SearchLocationsNone,

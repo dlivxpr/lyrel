@@ -190,6 +190,7 @@ impl EditorPanelState {
         ) else {
             return;
         };
+        self.lsp_references_task = None;
         let request =
             doc.client
                 .request::<lsp_types::request::References>(lsp_types::ReferenceParams {
@@ -205,7 +206,7 @@ impl EditorPanelState {
                 });
         let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
         let sep = host.separator();
-        cx.spawn_in(window, async move |editor, cx| {
+        self.lsp_references_task = Some(cx.spawn_in(window, async move |editor, cx| {
             let locations = match request.await {
                 Ok(locations) => locations.unwrap_or_default(),
                 Err(e) => {
@@ -228,8 +229,7 @@ impl EditorPanelState {
                     cx,
                 )
             });
-        })
-        .detach();
+        }));
     }
 
     /// Aggregates `workspace/symbol` across all capable active servers for the
@@ -242,9 +242,11 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LATEST: AtomicU64 = AtomicU64::new(0);
-        let seq = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.lsp_workspace_symbol_seq = self.lsp_workspace_symbol_seq.wrapping_add(1);
+        let seq = self.lsp_workspace_symbol_seq;
+        // Drop any previous in-flight workspace-symbol request in this window
+        // so its `CancelOnDrop` immediately sends `$/cancelRequest`.
+        self.lsp_workspace_symbol_task = None;
         if query.trim().is_empty() {
             cx.emit(EditorPanelEvent::ShowWorkspaceSymbols {
                 root: PathBuf::new(),
@@ -272,11 +274,14 @@ impl EditorPanelState {
         let open = self.lsp_open_texts(host.id(), cx);
         let front = path.to_path_buf();
         let sep = host.separator();
-        cx.spawn_in(window, async move |editor, cx| {
+        self.lsp_workspace_symbol_task = Some(cx.spawn_in(window, async move |editor, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(150))
                 .await;
-            if LATEST.load(Ordering::Relaxed) != seq {
+            let still_current = editor
+                .read_with(cx, |e, _| e.lsp_workspace_symbol_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
                 return;
             }
             // Dispatch `workspace/symbol` to every capable active server concurrently.
@@ -343,14 +348,16 @@ impl EditorPanelState {
                     merged
                 })
                 .await;
-            if LATEST.load(Ordering::Relaxed) != seq {
+            let still_current = editor
+                .read_with(cx, |e, _| e.lsp_workspace_symbol_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
                 return;
             }
             let _ = editor.update(cx, |_, cx| {
                 cx.emit(EditorPanelEvent::ShowWorkspaceSymbols { root, hits });
             });
-        })
-        .detach();
+        }));
     }
 }
 

@@ -2828,6 +2828,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspCapsuleStateDown => "Stopped",
         L10nKey::LspCapsuleStateOff => "Off",
         L10nKey::LspCapsuleGlobalOff => "LSP is disabled in Editor Settings",
+        L10nKey::LspCapsuleMultiWindowConflict => "Diverged",
+        L10nKey::LspCapsuleMultiWindowConflictHint => {
+            "Unsaved edits in multiple windows have diverged; only the most recently edited window syncs with LSP."
+        }
         L10nKey::SearchTabLocations => "Locations",
         L10nKey::SearchPlaceholderLocations => "Filter the places found…",
         L10nKey::SearchLocationsNone => "Nothing found",

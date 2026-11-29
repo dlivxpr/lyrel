@@ -2552,6 +2552,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspCapsuleStateDown => "已停止",
         L10nKey::LspCapsuleStateOff => "已关闭",
         L10nKey::LspCapsuleGlobalOff => "LSP 已在编辑器设置中禁用",
+        L10nKey::LspCapsuleMultiWindowConflict => "多窗口冲突",
+        L10nKey::LspCapsuleMultiWindowConflictHint => {
+            "多个窗口中存在不同的未保存修改；仅最近编辑的窗口会与 LSP 同步。"
+        }
         L10nKey::SearchTabLocations => "位置",
         L10nKey::SearchPlaceholderLocations => "筛选找到的位置…",
         L10nKey::SearchLocationsNone => "未找到任何位置",

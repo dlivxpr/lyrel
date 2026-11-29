@@ -1171,7 +1171,7 @@ impl LyrelApp {
             // answer to "what does this repository look like" may have moved,
             // and working out which paths imply which parts of the answer
             // would be a second, worse copy of what `git status` already does.
-            while events.recv().await.is_ok() {
+            while let Ok(batch) = events.recv().await {
                 if !app
                     .update(cx, |app, cx| {
                         let data = cx.global::<ScmData>();
@@ -1179,6 +1179,16 @@ impl LyrelApp {
                             || !data.is_subscribed(host, &root)
                         {
                             return false;
+                        }
+                        if let Some(shared_host) =
+                            lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host)
+                        {
+                            lyrel_workbench_editor::lsp::LspStore::notify_watched_paths(
+                                host,
+                                shared_host,
+                                batch,
+                                cx,
+                            );
                         }
                         app.scm_invalidate(host, &root, cx);
                         true
