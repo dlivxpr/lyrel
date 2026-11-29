@@ -392,9 +392,36 @@ impl SettingsWindow {
             L10nKey::SettingsEditorGitGutter => {
                 self.set_editor_git_gutter(defaults.editor_git_gutter, cx)
             }
-            L10nKey::SettingsEditorLsp => self.set_editor_lsp(defaults.editor_lsp, cx),
             L10nKey::SettingsEditorSoftWrap => {
                 self.set_editor_soft_wrap(defaults.editor_soft_wrap, cx)
+            }
+            L10nKey::SettingsEditorAutoSave => {
+                self.set_editor_auto_save(defaults.editor_auto_save, cx)
+            }
+            L10nKey::SettingsEditorFormatOnSave => {
+                self.set_editor_format_on_save(defaults.editor_format_on_save, cx)
+            }
+            L10nKey::SettingsEditorSemanticTokens => {
+                self.set_editor_semantic_tokens(defaults.editor_semantic_tokens, cx)
+            }
+            L10nKey::SettingsEditorDiffSyntaxHighlight => {
+                self.set_editor_diff_syntax_highlight(defaults.editor_diff_syntax_highlight, cx)
+            }
+            L10nKey::SettingsEditorLspLocalMode => {
+                self.set_lsp_local_mode(defaults.lsp_local_mode, cx)
+            }
+            L10nKey::SettingsEditorLspRemoteMode => {
+                self.set_lsp_remote_mode(defaults.lsp_remote_mode, cx)
+            }
+            L10nKey::SettingsEditorLspIdleShutdown => {
+                self.set_lsp_idle_shutdown_secs(defaults.lsp_idle_shutdown_secs, cx)
+            }
+            L10nKey::SettingsEditorLspLanguageServers => {
+                self.update_config(cx, |cfg| cfg.lsp_languages = defaults.lsp_languages.clone());
+            }
+            L10nKey::SettingsEditorGroupServers => {
+                self.update_config(cx, |cfg| cfg.lsp_servers = defaults.lsp_servers.clone());
+                self.refresh_editor_server_binary_status(cx);
             }
             L10nKey::SettingsNotifyOnCommandFinish => {
                 self.set_notify_mode(defaults.notify_on_command_finish, cx)

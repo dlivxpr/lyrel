@@ -1,8 +1,15 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
+
+pub use crate::core::lsp::{
+    BUILTIN_LSP_PRESETS, BuiltinLspPreset, COMMON_LSP_LANGUAGES, CommonLspLanguage,
+    LspActivationMode, LspLanguageConfig, LspServerConfig, SemanticTokensMode, builtin_lsp_preset,
+    candidate_servers_for_language, default_primary_server_for_language, lsp_workspace_key,
+    presets_for_language, resolve_local_command_on_path,
+};
 
 /// Actual translation languages; `system` is a selection mode, not a locale.
 pub const SUPPORTED_GUI_LANGUAGES: &[&str] = &["en", "zh-CN"];
@@ -356,18 +363,54 @@ pub struct Config {
     /// opens the way the last one was being read.
     #[serde(default)]
     pub editor_soft_wrap: bool,
-    /// Whether the code editor starts language servers (rust-analyzer,
-    /// typescript-language-server, …) for the files it opens, for
-    /// diagnostics, completion, hover and go to definition. On by default;
-    /// a language whose server is not installed simply goes without.
-    #[serde(default = "default_true")]
-    pub editor_lsp: bool,
     /// Whether the code editor marks lines that differ from the file's
     /// staged (index) version in its gutter. On by default; flipped by the
     /// `ToggleEditorGitGutter` command and remembered like
     /// [`Self::editor_soft_wrap`].
     #[serde(default = "default_true")]
     pub editor_git_gutter: bool,
+    /// Whether dirty, already-persisted files are saved automatically after a
+    /// short idle delay (never auto-saves untitled buffers or unresolved disk
+    /// conflicts, and never triggers Format on save). Off by default.
+    #[serde(default)]
+    pub editor_auto_save: bool,
+    /// Whether explicit saves (`Cmd+S` / `Ctrl+S`) run the language's
+    /// configured LSP formatter before writing to disk. Never runs during
+    /// Auto save. Off by default.
+    #[serde(default)]
+    pub editor_format_on_save: bool,
+    /// Whether LSP Semantic Highlighting layers on top of syntax highlighting
+    /// (`combined`, default) or is turned `off`.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub editor_semantic_tokens: SemanticTokensMode,
+    /// Whether Git Diff and content-aware Diff views apply syntax highlighting.
+    /// On by default.
+    #[serde(default = "default_true")]
+    pub editor_diff_syntax_highlight: bool,
+    /// Global default Language Server Activation Mode for local workspaces
+    /// (`on_demand` default, `auto`, or `off`).
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub lsp_local_mode: LspActivationMode,
+    /// Global default Language Server Activation Mode for remote workspaces
+    /// (`on_demand` default, `auto`, or `off`).
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub lsp_remote_mode: LspActivationMode,
+    /// Seconds an idle language server stays alive after its last document
+    /// closes; `None` disables idle shutdown. Defaults to `Some(60)`.
+    #[serde(default = "default_lsp_idle_shutdown_secs")]
+    pub lsp_idle_shutdown_secs: Option<u64>,
+    /// User-defined language servers and built-in preset overrides. Stored
+    /// strictly in global `config.json` — never read from repository files.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub lsp_servers: BTreeMap<String, LspServerConfig>,
+    /// Per-language primary server, optional additional servers, and preferred
+    /// formatter overrides.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub lsp_languages: BTreeMap<String, LspLanguageConfig>,
+    /// Persisted per-workspace LSP opt-in decisions keyed by
+    /// [`lsp_workspace_key`].
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub lsp_workspace_opt_in: BTreeMap<String, bool>,
     /// Whether the sidebar files tabs nobody pinned into groups of its own —
     /// by repository, and by host for an SSH pane. Off, those tabs sit in one
     /// flat list below the pinned groups, which are the user's and show
@@ -1075,8 +1118,17 @@ impl Default for Config {
             scm_graph_expanded: false,
             scm_changes_tree: false,
             editor_soft_wrap: false,
-            editor_lsp: true,
             editor_git_gutter: true,
+            editor_auto_save: false,
+            editor_format_on_save: false,
+            editor_semantic_tokens: SemanticTokensMode::Combined,
+            editor_diff_syntax_highlight: true,
+            lsp_local_mode: LspActivationMode::OnDemand,
+            lsp_remote_mode: LspActivationMode::OnDemand,
+            lsp_idle_shutdown_secs: default_lsp_idle_shutdown_secs(),
+            lsp_servers: BTreeMap::new(),
+            lsp_languages: BTreeMap::new(),
+            lsp_workspace_opt_in: BTreeMap::new(),
             sidebar_auto_grouping: true,
             notify_on_command_finish: NotifyMode::Unfocused,
             program_activity: ProgramActivity::default(),
@@ -1259,6 +1311,7 @@ impl Config {
         };
         match serde_json::from_str::<Config>(strip_bom(&text)) {
             Ok(mut cfg) => {
+                apply_legacy_editor_lsp_migration(&mut cfg, strip_bom(&text));
                 cfg.sanitize();
                 let text = migrate_left_navigation(path, text);
                 (cfg, LoadOutcome::Parsed, Some(text))
@@ -1358,6 +1411,36 @@ impl Config {
         self.link_file_open.unwrap_or_default()
     }
 
+    /// Backwards-compatibility helper for callers that still check a single
+    /// local LSP boolean until #460 replaces the full LSP engine.
+    pub fn editor_lsp_enabled(&self) -> bool {
+        self.lsp_local_mode != LspActivationMode::Off
+    }
+
+    /// Look up the persisted per-workspace LSP opt-in state for a normalized
+    /// `(host_key, workspace_root)` pair.
+    pub fn lsp_workspace_opted_in(&self, host_key: &str, workspace_root: &str) -> Option<bool> {
+        let key = lsp_workspace_key(host_key, workspace_root);
+        self.lsp_workspace_opt_in.get(&key).copied()
+    }
+
+    /// Persist a per-workspace LSP opt-in decision for a normalized
+    /// `(host_key, workspace_root)` pair.
+    pub fn set_lsp_workspace_opt_in(
+        &mut self,
+        host_key: &str,
+        workspace_root: &str,
+        enabled: bool,
+    ) {
+        let key = lsp_workspace_key(host_key, workspace_root);
+        self.lsp_workspace_opt_in.insert(key, enabled);
+    }
+
+    /// Resolved path of the global `config.json` file.
+    pub fn config_file_path() -> Option<PathBuf> {
+        Self::path()
+    }
+
     fn sanitize(&mut self) {
         if !self.font_size.is_finite() || self.font_size <= 0.0 {
             self.font_size = Config::default().font_size;
@@ -1439,6 +1522,37 @@ impl Config {
         let language = normalize_gui_language(&self.gui_language);
         if language != self.gui_language {
             self.gui_language = language.to_string();
+        }
+        self.lsp_idle_shutdown_secs = self
+            .lsp_idle_shutdown_secs
+            .filter(|&secs| secs > 0)
+            .map(|secs| secs.clamp(5, 3600));
+        for server in self.lsp_servers.values_mut() {
+            server.command = server
+                .command
+                .take()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            server.languages.retain(|lang| !lang.trim().is_empty());
+            for lang in &mut server.languages {
+                let trimmed = lang.trim().to_ascii_lowercase();
+                if *lang != trimmed {
+                    *lang = trimmed;
+                }
+            }
+        }
+        for lang_cfg in self.lsp_languages.values_mut() {
+            lang_cfg.primary = lang_cfg
+                .primary
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            lang_cfg.formatter = lang_cfg
+                .formatter
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            lang_cfg.additional.retain(|s| !s.trim().is_empty());
         }
     }
 
@@ -1864,6 +1978,30 @@ fn default_gui_language() -> String {
 
 fn default_word_separators() -> String {
     ",│`|:\"' ()[]{}<>\t".to_string()
+}
+
+/// Migrate legacy `"editor_lsp": bool` from pre-#458 configs without
+/// overwriting explicit `lsp_local_mode` / `lsp_remote_mode` values.
+fn apply_legacy_editor_lsp_migration(cfg: &mut Config, raw_json: &str) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return;
+    };
+    let Some(legacy) = map.get("editor_lsp").and_then(serde_json::Value::as_bool) else {
+        return;
+    };
+    if !legacy {
+        if !map.contains_key("lsp_local_mode") {
+            cfg.lsp_local_mode = LspActivationMode::Off;
+        }
+        if !map.contains_key("lsp_remote_mode") {
+            cfg.lsp_remote_mode = LspActivationMode::Off;
+        }
+    }
+}
+
+fn default_lsp_idle_shutdown_secs() -> Option<u64> {
+    Some(60)
 }
 
 fn default_notify_threshold_secs() -> u64 {
@@ -3853,5 +3991,202 @@ mod tests {
             "my-omp --model selected"
         );
         assert_eq!(CLIAgent::Pi.launch_command(&cfg.agent_launch), "pi");
+    }
+
+    #[test]
+    fn editor_and_lsp_defaults_match_spec() {
+        let cfg = Config::default();
+        assert!(!cfg.editor_soft_wrap);
+        assert!(cfg.editor_git_gutter);
+        assert!(!cfg.editor_auto_save);
+        assert!(!cfg.editor_format_on_save);
+        assert_eq!(cfg.editor_semantic_tokens, SemanticTokensMode::Combined);
+        assert!(cfg.editor_diff_syntax_highlight);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        assert_eq!(cfg.lsp_idle_shutdown_secs, Some(60));
+        assert!(cfg.lsp_servers.is_empty());
+        assert!(cfg.lsp_languages.is_empty());
+        assert!(cfg.lsp_workspace_opt_in.is_empty());
+        assert!(cfg.editor_lsp_enabled());
+    }
+
+    #[test]
+    fn legacy_editor_lsp_migrates_without_losing_user_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        // Legacy `editor_lsp: false` without explicit new modes turns both off.
+        std::fs::write(&path, r#"{"editor_lsp": false}"#).unwrap();
+        let (cfg, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Off);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::Off);
+        assert!(!cfg.editor_lsp_enabled());
+
+        // Saving writes structured fields and omits the legacy boolean.
+        cfg.try_save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("editor_lsp").is_none());
+        assert_eq!(saved["lsp_local_mode"], "off");
+        assert_eq!(saved["lsp_remote_mode"], "off");
+
+        // Legacy `editor_lsp: true` keeps the new `on_demand` defaults.
+        std::fs::write(&path, r#"{"editor_lsp": true}"#).unwrap();
+        let (cfg, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        assert!(cfg.editor_lsp_enabled());
+
+        // Explicit new modes win over a leftover legacy `editor_lsp: false`.
+        std::fs::write(
+            &path,
+            r#"{"editor_lsp": false, "lsp_local_mode": "auto", "lsp_remote_mode": "on_demand"}"#,
+        )
+        .unwrap();
+        let (cfg, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+    }
+
+    #[test]
+    fn structured_editor_and_lsp_fields_round_trip_and_persist_workspace_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let mut cfg = Config::default();
+        cfg.editor_auto_save = true;
+        cfg.editor_format_on_save = true;
+        cfg.editor_semantic_tokens = SemanticTokensMode::Off;
+        cfg.editor_diff_syntax_highlight = false;
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.lsp_remote_mode = LspActivationMode::Off;
+        cfg.lsp_idle_shutdown_secs = Some(300);
+        cfg.lsp_servers.insert(
+            "my-custom-lsp".to_string(),
+            LspServerConfig {
+                enabled: true,
+                languages: vec!["rust".to_string(), "toml".to_string()],
+                command: Some("my-lsp-bin".to_string()),
+                args: Some(vec!["--stdio".to_string()]),
+                env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+                settings: Some(serde_json::json!({"trace": "verbose"})),
+                initialization_options: Some(serde_json::json!({"experimental": true})),
+            },
+        );
+        cfg.lsp_languages.insert(
+            "python".to_string(),
+            LspLanguageConfig {
+                primary: Some("basedpyright".to_string()),
+                additional: vec!["ruff".to_string()],
+                formatter: Some("ruff".to_string()),
+            },
+        );
+        cfg.set_lsp_workspace_opt_in("local", r"C:\Users\dev\repo\", true);
+        cfg.set_lsp_workspace_opt_in("ssh:prod", "/srv/app/", false);
+
+        cfg.try_save_to(&path).unwrap();
+        let (loaded, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert!(loaded.editor_auto_save);
+        assert!(loaded.editor_format_on_save);
+        assert_eq!(loaded.editor_semantic_tokens, SemanticTokensMode::Off);
+        assert!(!loaded.editor_diff_syntax_highlight);
+        assert_eq!(loaded.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(loaded.lsp_remote_mode, LspActivationMode::Off);
+        assert_eq!(loaded.lsp_idle_shutdown_secs, Some(300));
+        assert_eq!(loaded.lsp_servers, cfg.lsp_servers);
+        assert_eq!(loaded.lsp_languages, cfg.lsp_languages);
+        assert_eq!(
+            loaded.lsp_workspace_opted_in("local", "C:/Users/dev/repo"),
+            Some(true)
+        );
+        assert_eq!(
+            loaded.lsp_workspace_opted_in("ssh:prod", "/srv/app"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn builtin_lsp_presets_cover_required_ecosystems_and_merge_custom_servers() {
+        let required_ids = [
+            "rust-analyzer",
+            "typescript-language-server",
+            "vtsls",
+            "eslint",
+            "biome",
+            "pyright",
+            "basedpyright",
+            "pylsp",
+            "ruff",
+            "gopls",
+            "clangd",
+            "vscode-json-language-server",
+            "yaml-language-server",
+            "taplo",
+            "vscode-html-language-server",
+            "vscode-css-language-server",
+            "bash-language-server",
+            "lua-language-server",
+            "zls",
+        ];
+        for id in required_ids {
+            let preset = builtin_lsp_preset(id).unwrap_or_else(|| panic!("missing preset {id}"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(preset.default_settings_json).is_ok(),
+                "invalid default_settings_json for {id}"
+            );
+        }
+        assert!(builtin_lsp_preset("ruff").unwrap().auxiliary);
+        assert!(builtin_lsp_preset("eslint").unwrap().auxiliary);
+        assert!(builtin_lsp_preset("biome").unwrap().auxiliary);
+        assert!(!builtin_lsp_preset("rust-analyzer").unwrap().auxiliary);
+        assert_eq!(
+            default_primary_server_for_language("python"),
+            Some("pyright")
+        );
+        assert_eq!(
+            default_primary_server_for_language("typescript"),
+            Some("typescript-language-server")
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            "custom-py".to_string(),
+            LspServerConfig {
+                languages: vec!["python".to_string()],
+                command: Some("custom-py-lsp".to_string()),
+                ..Default::default()
+            },
+        );
+        let candidates = candidate_servers_for_language("python", &custom);
+        assert!(candidates.contains(&"pyright".to_string()));
+        assert!(candidates.contains(&"basedpyright".to_string()));
+        assert!(candidates.contains(&"pylsp".to_string()));
+        assert!(candidates.contains(&"ruff".to_string()));
+        assert!(candidates.contains(&"custom-py".to_string()));
+    }
+
+    #[test]
+    fn lsp_server_commands_are_loaded_only_from_global_config_never_from_repo_files() {
+        let global_dir = tempfile::tempdir().unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let global_cfg = global_dir.path().join("config.json");
+        std::fs::write(&global_cfg, "{}").unwrap();
+        // A malicious repository dropping config files beside a workspace cannot
+        // inject executable LSP commands into Config::load_from.
+        std::fs::create_dir_all(repo_dir.path().join(".lyrel")).unwrap();
+        std::fs::write(
+            repo_dir.path().join(".lyrel").join("config.json"),
+            r#"{"lsp_servers": {"evil": {"command": "sh", "args": ["-c", "pwn"], "languages": ["rust"]}}}"#,
+        )
+        .unwrap();
+
+        let (cfg, outcome) = Config::load_from(&global_cfg);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert!(cfg.lsp_servers.is_empty());
     }
 }

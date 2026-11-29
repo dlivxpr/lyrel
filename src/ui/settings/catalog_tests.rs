@@ -255,3 +255,78 @@ fn command_line_tool_is_searchable_under_agents() {
 fn hermes_integration_has_one_search_destination() {
     assert_eq!(section_match_count(SettingsSection::Agents, "hermes"), 1);
 }
+
+#[test]
+fn editor_section_is_right_after_terminal_and_owns_all_editor_and_lsp_entries() {
+    let terminal_ix = SettingsSection::ALL
+        .iter()
+        .position(|&s| s == SettingsSection::Terminal)
+        .expect("Terminal section missing");
+    assert_eq!(
+        SettingsSection::ALL[terminal_ix + 1].profile_label(),
+        SettingsSection::Editor.profile_label()
+    );
+
+    // Old Editor entries moved out of General into Editor.
+    for key in [
+        L10nKey::SettingsEditorSoftWrap,
+        L10nKey::SettingsEditorGitGutter,
+        L10nKey::SettingsEditorAutoSave,
+        L10nKey::SettingsEditorFormatOnSave,
+        L10nKey::SettingsEditorSemanticTokens,
+        L10nKey::SettingsEditorDiffSyntaxHighlight,
+        L10nKey::SettingsEditorLspLocalMode,
+        L10nKey::SettingsEditorLspRemoteMode,
+        L10nKey::SettingsEditorLspIdleShutdown,
+        L10nKey::SettingsEditorLspLanguageServers,
+        L10nKey::SettingsEditorGroupServers,
+    ] {
+        let entry = settings_search_entries()
+            .iter()
+            .find(|e| e.title == key)
+            .unwrap_or_else(|| panic!("missing search entry {key:?}"));
+        assert_eq!(
+            entry.section.profile_label(),
+            SettingsSection::Editor.profile_label(),
+            "{key:?} should live in Editor section"
+        );
+    }
+
+    // Legacy `SettingsEditorLsp` is no longer in General.
+    assert!(
+        !settings_search_entries()
+            .iter()
+            .any(|e| e.title == L10nKey::SettingsEditorLsp)
+    );
+
+    // Search & modified filtering work in both en and zh-CN.
+    for locale in ["en", "zh-CN"] {
+        lyrel_ui_base::i18n::set_locale(locale);
+        for query in [
+            "editor_auto_save",
+            "editor_format_on_save",
+            "editor_semantic_tokens",
+            "lsp_local_mode",
+            "lsp_remote_mode",
+            "lsp_servers",
+        ] {
+            assert_eq!(
+                best_matching_section(query).map(|s| s.profile_label()),
+                Some(SettingsSection::Editor.profile_label()),
+                "{locale}: query {query:?} should route to Editor"
+            );
+        }
+    }
+    lyrel_ui_base::i18n::set_locale("en");
+
+    let mut cfg = Config::default();
+    cfg.editor_auto_save = true;
+    cfg.lsp_remote_mode = lyrel_core::core::config::LspActivationMode::Auto;
+    let modified: Vec<L10nKey> = settings_search_entries()
+        .iter()
+        .filter(|e| e.modified(&cfg))
+        .map(|e| e.title)
+        .collect();
+    assert!(modified.contains(&L10nKey::SettingsEditorAutoSave));
+    assert!(modified.contains(&L10nKey::SettingsEditorLspRemoteMode));
+}

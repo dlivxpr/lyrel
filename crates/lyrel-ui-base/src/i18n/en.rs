@@ -693,6 +693,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::ToolbarOpen => "Open toolbar settings",
         L10nKey::SettingsNavTerminal => "Terminal",
+        L10nKey::SettingsNavEditor => "Editor",
         L10nKey::SettingsNavInput => "Keyboard & Mouse",
         L10nKey::SettingsNavSsh => "SSH",
         L10nKey::SettingsNavAgents => "Integrations",
@@ -2655,6 +2656,117 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "lsp language server diagnostics errors warnings completion rust-analyzer definition"
         }
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "wrap soft wrap long lines editor",
+        L10nKey::SettingsEditorGroupDisplay => "Editing & Display",
+        L10nKey::SettingsEditorGroupSaving => "Saving",
+        L10nKey::SettingsEditorGroupSyntax => "Syntax Highlighting",
+        L10nKey::SettingsEditorGroupLsp => "Language Servers (LSP)",
+        L10nKey::SettingsEditorGroupServers => "Server Management",
+        L10nKey::SettingsEditorAutoSave => "Auto save",
+        L10nKey::SettingsEditorAutoSaveDesc => {
+            "Save modified files automatically after a short pause. Skips untitled buffers, disk conflicts, and Format on save."
+        }
+        L10nKey::SettingsSearchEditorAutoSaveKeywords => {
+            "auto save autosave editor_auto_save saving file"
+        }
+        L10nKey::SettingsEditorFormatOnSave => "Format on save",
+        L10nKey::SettingsEditorFormatOnSaveDesc => {
+            "Run the active language's formatter on explicit save only (never during Auto save)."
+        }
+        L10nKey::SettingsSearchEditorFormatOnSaveKeywords => {
+            "format on save formatter lsp editor_format_on_save"
+        }
+        L10nKey::SettingsEditorSemanticTokens => "Semantic Highlighting",
+        L10nKey::SettingsEditorSemanticTokensDesc => {
+            "Layer LSP semantic tokens on top of syntax highlighting when a language server is active."
+        }
+        L10nKey::SettingsEditorSemanticTokensCombined => "Combined",
+        L10nKey::SettingsEditorSemanticTokensOff => "Off",
+        L10nKey::SettingsSearchEditorSemanticTokensKeywords => {
+            "semantic highlighting tokens syntax colors lsp editor_semantic_tokens"
+        }
+        L10nKey::SettingsEditorDiffSyntaxHighlight => "Diff syntax highlighting",
+        L10nKey::SettingsEditorDiffSyntaxHighlightDesc => {
+            "Apply syntax highlighting to code lines in Git Diff and content-aware Diff views."
+        }
+        L10nKey::SettingsSearchEditorDiffSyntaxHighlightKeywords => {
+            "diff syntax highlighting code colors editor_diff_syntax_highlight"
+        }
+        L10nKey::SettingsEditorLspLocalMode => "Local Language Server Activation Mode",
+        L10nKey::SettingsEditorLspLocalModeDesc => {
+            "Default activation policy for language servers in local workspaces."
+        }
+        L10nKey::SettingsSearchEditorLspLocalModeKeywords => {
+            "lsp local activation mode on demand auto off language server lsp_local_mode"
+        }
+        L10nKey::SettingsEditorLspRemoteMode => "Remote Language Server Activation Mode",
+        L10nKey::SettingsEditorLspRemoteModeDesc => {
+            "Default activation policy for language servers over SSH, WSL, or stdio remotes."
+        }
+        L10nKey::SettingsSearchEditorLspRemoteModeKeywords => {
+            "lsp remote ssh wsl activation mode on demand auto off language server lsp_remote_mode"
+        }
+        L10nKey::SettingsEditorLspModeOnDemand => "On demand",
+        L10nKey::SettingsEditorLspModeAuto => "Auto",
+        L10nKey::SettingsEditorLspModeOff => "Off",
+        L10nKey::SettingsEditorLspIdleShutdown => "Idle shutdown",
+        L10nKey::SettingsEditorLspIdleShutdownDesc => {
+            "Stop a language server after its last open file has been closed for this long."
+        }
+        L10nKey::SettingsEditorLspIdleNever => "Never",
+        L10nKey::SettingsEditorLspIdleSeconds => "{secs} s",
+        L10nKey::SettingsSearchEditorLspIdleShutdownKeywords => {
+            "lsp idle shutdown timeout memory stop lsp_idle_shutdown_secs"
+        }
+        L10nKey::SettingsEditorLspLanguageServers => "Per-language servers",
+        L10nKey::SettingsEditorLspLanguageServersDesc => {
+            "Choose the primary server, optional additional servers, and preferred formatter for common languages."
+        }
+        L10nKey::SettingsSearchEditorLspLanguageServersKeywords => {
+            "lsp language server primary additional formatter rust python typescript pyright ruff vtsls eslint biome gopls clangd lsp_languages"
+        }
+        L10nKey::SettingsEditorLspPrimary => "Primary",
+        L10nKey::SettingsEditorLspAdditional => "Additional",
+        L10nKey::SettingsEditorLspFormatter => "Formatter",
+        L10nKey::SettingsEditorLspFormatterAuto => "Auto (first capable)",
+        L10nKey::SettingsEditorLspNone => "None",
+        L10nKey::SettingsEditorServersDesc => {
+            "Built-in and custom stdio language servers. Commands are read strictly from global config.json, never from repositories."
+        }
+        L10nKey::SettingsSearchEditorServersKeywords => {
+            "lsp server management custom builtin presets command args env lsp_servers config.json"
+        }
+        L10nKey::SettingsEditorServerAdd => "Add server",
+        L10nKey::SettingsEditorServerEdit => "Edit",
+        L10nKey::SettingsEditorServerDelete => "Delete",
+        L10nKey::SettingsEditorServerInstalled => "Installed",
+        L10nKey::SettingsEditorServerNotFound => "Not found on PATH",
+        L10nKey::SettingsEditorServerBuiltin => "Built-in",
+        L10nKey::SettingsEditorServerCustom => "Custom",
+        L10nKey::SettingsEditorOpenConfigJson => "Open config.json",
+        L10nKey::SettingsEditorOpenConfigJsonDesc => {
+            "Edit advanced Editor and LSP settings directly in Lyrel's editor."
+        }
+        L10nKey::SettingsEditorServerDialogAddTitle => "Add Language Server",
+        L10nKey::SettingsEditorServerDialogEditTitle => "Edit Language Server",
+        L10nKey::SettingsEditorServerFieldId => "Server ID",
+        L10nKey::SettingsEditorServerFieldIdPlaceholder => "e.g. my-lsp",
+        L10nKey::SettingsEditorServerFieldLanguages => "Languages (comma-separated)",
+        L10nKey::SettingsEditorServerFieldLanguagesPlaceholder => "e.g. rust, toml",
+        L10nKey::SettingsEditorServerFieldCommand => "Command",
+        L10nKey::SettingsEditorServerFieldCommandPlaceholder => "e.g. rust-analyzer",
+        L10nKey::SettingsEditorServerFieldArgs => "Arguments",
+        L10nKey::SettingsEditorServerFieldArgsPlaceholder => "e.g. --stdio",
+        L10nKey::SettingsEditorServerFieldEnv => "Environment (KEY=VALUE per line)",
+        L10nKey::SettingsEditorServerFieldSettings => "Settings JSON (optional)",
+        L10nKey::SettingsEditorServerErrorIdRequired => "Server ID is required.",
+        L10nKey::SettingsEditorServerErrorCommandRequired => {
+            "Command is required for custom servers."
+        }
+        L10nKey::SettingsEditorServerErrorInvalidArgs => "Arguments have an unclosed quote.",
+        L10nKey::SettingsEditorServerErrorInvalidEnv => {
+            "Environment lines must use KEY=VALUE format."
+        }
+        L10nKey::SettingsEditorServerErrorInvalidJson => "Settings must be valid JSON.",
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor",
         L10nKey::EditorNavigateBack => "Go Back",

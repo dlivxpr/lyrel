@@ -222,7 +222,9 @@ impl LspStore {
         }
         let quit = cx.on_app_quit(LspStore::on_quit);
         let config = cx.observe_global::<lyrel_ui_base::config::Config>(|cx| {
-            let enabled = cx.global::<lyrel_ui_base::config::Config>().editor_lsp;
+            let enabled = cx
+                .global::<lyrel_ui_base::config::Config>()
+                .editor_lsp_enabled();
             if cx.try_global::<LspStore>().is_none() {
                 return;
             }
@@ -230,7 +232,7 @@ impl LspStore {
         });
         let enabled = cx
             .try_global::<lyrel_ui_base::config::Config>()
-            .is_some_and(|c| c.editor_lsp);
+            .is_some_and(|c| c.editor_lsp_enabled());
         cx.set_global(LspStore {
             enabled,
             _subscriptions: vec![quit, config],

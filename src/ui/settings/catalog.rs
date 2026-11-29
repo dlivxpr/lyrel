@@ -371,19 +371,59 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             keywords: SettingsSearchSidebarGroupingKeywords,
         },
         SearchEntry {
-            section: General,
+            section: Editor,
+            title: SettingsEditorSoftWrap,
+            keywords: SettingsSearchEditorSoftWrapKeywords,
+        },
+        SearchEntry {
+            section: Editor,
             title: SettingsEditorGitGutter,
             keywords: SettingsSearchEditorGitGutterKeywords,
         },
         SearchEntry {
-            section: General,
-            title: SettingsEditorLsp,
-            keywords: SettingsSearchEditorLspKeywords,
+            section: Editor,
+            title: SettingsEditorAutoSave,
+            keywords: SettingsSearchEditorAutoSaveKeywords,
         },
         SearchEntry {
-            section: General,
-            title: SettingsEditorSoftWrap,
-            keywords: SettingsSearchEditorSoftWrapKeywords,
+            section: Editor,
+            title: SettingsEditorFormatOnSave,
+            keywords: SettingsSearchEditorFormatOnSaveKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorSemanticTokens,
+            keywords: SettingsSearchEditorSemanticTokensKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorDiffSyntaxHighlight,
+            keywords: SettingsSearchEditorDiffSyntaxHighlightKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorLspLocalMode,
+            keywords: SettingsSearchEditorLspLocalModeKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorLspRemoteMode,
+            keywords: SettingsSearchEditorLspRemoteModeKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorLspIdleShutdown,
+            keywords: SettingsSearchEditorLspIdleShutdownKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorLspLanguageServers,
+            keywords: SettingsSearchEditorLspLanguageServersKeywords,
+        },
+        SearchEntry {
+            section: Editor,
+            title: SettingsEditorGroupServers,
+            keywords: SettingsSearchEditorServersKeywords,
         },
         SearchEntry {
             section: General,
@@ -476,8 +516,16 @@ impl SearchEntry {
             L10nKey::SettingsConfirmClose => "confirm_close",
             L10nKey::SettingsSidebarGrouping => "sidebar_auto_grouping",
             L10nKey::SettingsEditorGitGutter => "editor_git_gutter",
-            L10nKey::SettingsEditorLsp => "editor_lsp",
             L10nKey::SettingsEditorSoftWrap => "editor_soft_wrap",
+            L10nKey::SettingsEditorAutoSave => "editor_auto_save",
+            L10nKey::SettingsEditorFormatOnSave => "editor_format_on_save",
+            L10nKey::SettingsEditorSemanticTokens => "editor_semantic_tokens",
+            L10nKey::SettingsEditorDiffSyntaxHighlight => "editor_diff_syntax_highlight",
+            L10nKey::SettingsEditorLspLocalMode => "lsp_local_mode",
+            L10nKey::SettingsEditorLspRemoteMode => "lsp_remote_mode",
+            L10nKey::SettingsEditorLspIdleShutdown => "lsp_idle_shutdown_secs",
+            L10nKey::SettingsEditorLspLanguageServers => "lsp_languages",
+            L10nKey::SettingsEditorGroupServers => "lsp_servers",
             L10nKey::SettingsNotifyOnCommandFinish => "notify_on_command_finish",
             L10nKey::SettingsNotifyThreshold => "notify_threshold_secs",
             L10nKey::SettingsCommandDesktop => "terminal_notifications",
@@ -596,8 +644,20 @@ impl SearchEntry {
             L10nKey::SettingsConfirmClose => t(L10nKey::SettingsConfirmCloseDesc),
             L10nKey::SettingsSidebarGrouping => t(L10nKey::SettingsSidebarGroupingDesc),
             L10nKey::SettingsEditorGitGutter => t(L10nKey::SettingsEditorGitGutterDesc),
-            L10nKey::SettingsEditorLsp => t(L10nKey::SettingsEditorLspDesc),
             L10nKey::SettingsEditorSoftWrap => t(L10nKey::SettingsEditorSoftWrapDesc),
+            L10nKey::SettingsEditorAutoSave => t(L10nKey::SettingsEditorAutoSaveDesc),
+            L10nKey::SettingsEditorFormatOnSave => t(L10nKey::SettingsEditorFormatOnSaveDesc),
+            L10nKey::SettingsEditorSemanticTokens => t(L10nKey::SettingsEditorSemanticTokensDesc),
+            L10nKey::SettingsEditorDiffSyntaxHighlight => {
+                t(L10nKey::SettingsEditorDiffSyntaxHighlightDesc)
+            }
+            L10nKey::SettingsEditorLspLocalMode => t(L10nKey::SettingsEditorLspLocalModeDesc),
+            L10nKey::SettingsEditorLspRemoteMode => t(L10nKey::SettingsEditorLspRemoteModeDesc),
+            L10nKey::SettingsEditorLspIdleShutdown => t(L10nKey::SettingsEditorLspIdleShutdownDesc),
+            L10nKey::SettingsEditorLspLanguageServers => {
+                t(L10nKey::SettingsEditorLspLanguageServersDesc)
+            }
+            L10nKey::SettingsEditorGroupServers => t(L10nKey::SettingsEditorServersDesc),
             L10nKey::SettingsNotifyOnCommandFinish => t(L10nKey::SettingsNotifyOnCommandFinishDesc),
             L10nKey::SettingsNotifyThreshold => t(L10nKey::SettingsNotifyThresholdDesc),
             L10nKey::SettingsCommandDesktop => t(L10nKey::SettingsCommandDesktopDesc),
@@ -653,8 +713,26 @@ impl SearchEntry {
                 cfg.sidebar_auto_grouping != defaults.sidebar_auto_grouping
             }
             L10nKey::SettingsEditorGitGutter => cfg.editor_git_gutter != defaults.editor_git_gutter,
-            L10nKey::SettingsEditorLsp => cfg.editor_lsp != defaults.editor_lsp,
             L10nKey::SettingsEditorSoftWrap => cfg.editor_soft_wrap != defaults.editor_soft_wrap,
+            L10nKey::SettingsEditorAutoSave => cfg.editor_auto_save != defaults.editor_auto_save,
+            L10nKey::SettingsEditorFormatOnSave => {
+                cfg.editor_format_on_save != defaults.editor_format_on_save
+            }
+            L10nKey::SettingsEditorSemanticTokens => {
+                cfg.editor_semantic_tokens != defaults.editor_semantic_tokens
+            }
+            L10nKey::SettingsEditorDiffSyntaxHighlight => {
+                cfg.editor_diff_syntax_highlight != defaults.editor_diff_syntax_highlight
+            }
+            L10nKey::SettingsEditorLspLocalMode => cfg.lsp_local_mode != defaults.lsp_local_mode,
+            L10nKey::SettingsEditorLspRemoteMode => cfg.lsp_remote_mode != defaults.lsp_remote_mode,
+            L10nKey::SettingsEditorLspIdleShutdown => {
+                cfg.lsp_idle_shutdown_secs != defaults.lsp_idle_shutdown_secs
+            }
+            L10nKey::SettingsEditorLspLanguageServers => {
+                cfg.lsp_languages != defaults.lsp_languages
+            }
+            L10nKey::SettingsEditorGroupServers => cfg.lsp_servers != defaults.lsp_servers,
             L10nKey::SettingsNotifyOnCommandFinish => {
                 cfg.notify_on_command_finish != defaults.notify_on_command_finish
             }

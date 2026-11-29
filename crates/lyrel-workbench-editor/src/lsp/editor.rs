@@ -32,7 +32,8 @@ pub struct LspBuffer {
 
 impl EditorPanelState {
     fn lsp_enabled(cx: &gpui_kit::App) -> bool {
-        cx.global::<lyrel_ui_base::config::Config>().editor_lsp
+        cx.global::<lyrel_ui_base::config::Config>()
+            .editor_lsp_enabled()
     }
 
     /// The set of open buffers changed — one opened, closed, or was saved

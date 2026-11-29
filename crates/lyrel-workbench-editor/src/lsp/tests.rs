@@ -522,7 +522,13 @@ fn turning_lsp_back_on_offers_every_window_again(cx: &mut gpui_kit::TestAppConte
     });
     let set = |cx: &mut gpui_kit::TestAppContext, on: bool| {
         cx.update(|cx| {
-            cx.update_global::<lyrel_ui_base::config::Config, _>(|c, _| c.editor_lsp = on)
+            cx.update_global::<lyrel_ui_base::config::Config, _>(|c, _| {
+                c.lsp_local_mode = if on {
+                    lyrel_core::core::config::LspActivationMode::OnDemand
+                } else {
+                    lyrel_core::core::config::LspActivationMode::Off
+                };
+            })
         });
         cx.run_until_parked();
     };
