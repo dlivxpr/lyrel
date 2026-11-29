@@ -12,6 +12,7 @@ use super::attachments::ConnectionIdentity;
 use super::dispatch::read_loop;
 use super::output::Sink;
 use super::read_sessions::ReadSessions;
+use super::stdio_processes::StdioProcesses;
 use super::subscriptions::subscribe_machine;
 use super::{Conn, GitStreams, Pool, Requests, Services, Watches, negotiation};
 
@@ -83,6 +84,7 @@ where
         watches: Watches::new(),
         git_streams: GitStreams::new(),
         read_sessions: ReadSessions::default(),
+        stdio_processes: StdioProcesses::default(),
         sqlite_views: Mutex::new(HashSet::new()),
         pool: Pool::new(),
         machine: services.machine.clone(),
@@ -123,6 +125,7 @@ where
     conn.pool.close();
     conn.watches.clear();
     conn.read_sessions.clear();
+    conn.stdio_processes.clear();
     conn.close_sqlite_views();
     conn.identity.release_all(conn.machine.as_deref());
     // Every exit path converges here, including EOF and protocol errors.

@@ -94,6 +94,11 @@ macro_rules! for_each_host_case {
             is_connected_is_true_when_healthy,
             id_is_stable_across_calls,
             separator_matches_hello,
+            resolve_executable_finds_present_and_missing,
+            stdio_roundtrips_stdin_stdout_stderr_and_exit,
+            stdio_into_streams_bridges_io_and_stderr,
+            stdio_backpressure_does_not_starve_rpc,
+            stdio_close_terminates_and_reaps_child,
         }
     };
 }
@@ -1976,6 +1981,243 @@ pub fn sqlite_filters_sorts_and_reads_values_in_bounded_chunks(h: &dyn Host, sb:
         .unwrap();
     assert!(matches!(id, SqliteValue::Integer { .. }), "{id:?}");
     h.sqlite_close(opened.view);
+}
+
+fn platform_shell_spec(unix_cmd: &str, windows_ps: &str) -> super::StdioProcessSpec {
+    #[cfg(windows)]
+    {
+        let _ = unix_cmd;
+        super::StdioProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows_ps,
+        ])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_ps;
+        super::StdioProcessSpec::new("sh").args(["-c", unix_cmd])
+    }
+}
+
+pub fn process_is_alive_for_test(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: Win32 OpenProcess + GetExitCodeProcess + CloseHandle on a pid.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+}
+
+pub fn resolve_executable_finds_present_and_missing(h: &dyn Host, _sandbox: &dyn Sandbox) {
+    assert!(
+        h.supports_lsp_process(),
+        "conformance hosts must support lsp-process-v1"
+    );
+
+    let known = if cfg!(windows) { "cmd" } else { "sh" };
+    let found = h
+        .resolve_executable(known)
+        .expect("resolve_executable should succeed")
+        .unwrap_or_else(|| panic!("expected `{known}` to resolve on PATH"));
+    assert!(
+        h.exists(&found),
+        "resolved path {} must exist on host",
+        found.display()
+    );
+
+    let missing = h
+        .resolve_executable("lyrel-definitely-missing-executable-457")
+        .expect("missing executable is Ok(None), not Err");
+    assert_eq!(missing, None);
+
+    let empty = h
+        .resolve_executable("   ")
+        .expect("empty executable name is Ok(None)");
+    assert_eq!(empty, None);
+}
+
+pub fn stdio_roundtrips_stdin_stdout_stderr_and_exit(h: &dyn Host, sandbox: &dyn Sandbox) {
+    let spec = platform_shell_spec(
+        "IFS= read -r line; printf 'out:%s:%s\\n' \"$line\" \"$LYREL_STDIO_TEST\"; printf 'err:boom\\n' >&2; exit 7",
+        "$line = [Console]::In.ReadLine(); [Console]::Out.Write('out:' + $line + ':' + $env:LYREL_STDIO_TEST + [char]10); [Console]::Error.Write('err:boom' + [char]10); exit 7",
+    )
+    .cwd(sandbox.path())
+    .env("LYREL_STDIO_TEST", "env-ok");
+
+    let handle = h.spawn_stdio(spec).expect("spawn_stdio should succeed");
+    assert!(handle.pid().is_some(), "spawned process should report pid");
+
+    handle
+        .write_stdin(b"ping-457\n")
+        .expect("write_stdin should succeed");
+    handle.close_stdin().expect("close_stdin should succeed");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = None;
+    let mut saw_exit = false;
+    while let Some(event) = handle.recv() {
+        match event {
+            super::StdioProcessEvent::Stdout(bytes) => stdout.extend_from_slice(&bytes),
+            super::StdioProcessEvent::Stderr(bytes) => stderr.extend_from_slice(&bytes),
+            super::StdioProcessEvent::Exited { code } => {
+                saw_exit = true;
+                exit_code = code;
+                break;
+            }
+        }
+    }
+
+    assert!(saw_exit, "expected Exited event");
+    assert_eq!(exit_code, Some(7));
+    let out_str = String::from_utf8_lossy(&stdout);
+    let err_str = String::from_utf8_lossy(&stderr);
+    assert!(
+        out_str.contains("out:ping-457:env-ok"),
+        "unexpected stdout: {out_str:?}"
+    );
+    assert!(
+        err_str.contains("err:boom"),
+        "unexpected stderr: {err_str:?}"
+    );
+}
+
+pub fn stdio_into_streams_bridges_io_and_stderr(h: &dyn Host, sandbox: &dyn Sandbox) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    let spec = platform_shell_spec(
+        "IFS= read -r line; printf 'stream:%s\\n' \"$line\"; printf 'stderr-msg\\n' >&2",
+        "$line = [Console]::In.ReadLine(); [Console]::Out.Write('stream:' + $line + [char]10); [Console]::Error.Write('stderr-msg' + [char]10)",
+    )
+    .cwd(sandbox.path());
+
+    let handle = h.spawn_stdio(spec).expect("spawn_stdio should succeed");
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_capture = Arc::clone(&stderr_buf);
+    let (mut reader, mut writer, _guard) = handle.into_streams(move |bytes| {
+        stderr_capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(&bytes);
+    });
+
+    writer.write_all(b"hello-lsp\n").unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+
+    let mut out = String::new();
+    reader.read_to_string(&mut out).unwrap();
+    assert!(
+        out.contains("stream:hello-lsp"),
+        "unexpected stdout from into_streams: {out:?}"
+    );
+
+    let err =
+        String::from_utf8_lossy(&stderr_buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    assert!(
+        err.contains("stderr-msg"),
+        "unexpected stderr from into_streams: {err:?}"
+    );
+}
+
+pub fn stdio_backpressure_does_not_starve_rpc(h: &dyn Host, sandbox: &dyn Sandbox) {
+    // Emit ~1 MiB of stdout (4x the 256 KiB remote flow-control window) so
+    // backpressure engages on the server and multiple StdioCredit refills are
+    // exercised while concurrent file RPCs share the same Host/control link.
+    let target_bytes: usize = 1024 * 1024;
+    let probe_file = h.join(sandbox.path(), "rpc-probe.txt");
+    write(h, &probe_file, "rpc-alive");
+
+    let spec = platform_shell_spec(
+        "dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'A'",
+        "$chunk = 'A' * 4096; for ($i = 0; $i -lt 256; $i++) { [Console]::Out.Write($chunk) }",
+    )
+    .cwd(sandbox.path());
+
+    let handle = h.spawn_stdio(spec).expect("spawn_stdio should succeed");
+
+    // Pause reading briefly so the child fills the initial backpressure window,
+    // then verify concurrent stat + read_file RPCs complete quickly.
+    std::thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    for _ in 0..8 {
+        let meta = h
+            .stat(&probe_file)
+            .expect("stat must not starve under heavy stdio output");
+        assert_eq!(meta.len, 9);
+        let bytes = h
+            .read_file(&probe_file, 1024)
+            .expect("read_file must not starve under heavy stdio output");
+        assert_eq!(bytes, b"rpc-alive");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "concurrent file RPCs took too long under stdio load: {:?}",
+        started.elapsed()
+    );
+
+    // Now drain the entire 1 MiB stream and verify zero byte loss.
+    let mut total = 0usize;
+    let mut saw_exit = false;
+    while let Some(event) = handle.recv() {
+        match event {
+            super::StdioProcessEvent::Stdout(bytes) => {
+                assert!(
+                    bytes.iter().all(|&b| b == b'A'),
+                    "corrupted byte in high-volume stdio stream"
+                );
+                total += bytes.len();
+            }
+            super::StdioProcessEvent::Stderr(_) => {}
+            super::StdioProcessEvent::Exited { code } => {
+                assert_eq!(code, Some(0));
+                saw_exit = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_exit, "expected Exited after high-volume stream");
+    assert_eq!(
+        total, target_bytes,
+        "expected full {target_bytes} bytes with credit refills, got {total}"
+    );
+}
+
+pub fn stdio_close_terminates_and_reaps_child(h: &dyn Host, sandbox: &dyn Sandbox) {
+    let spec = platform_shell_spec("sleep 30", "Start-Sleep -Seconds 30").cwd(sandbox.path());
+    let handle = h.spawn_stdio(spec).expect("spawn_stdio should succeed");
+    let pid = handle.pid().expect("spawned sleeper should report pid");
+
+    handle.close().expect("explicit close should succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_is_alive_for_test(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !process_is_alive_for_test(pid),
+        "child process {pid} survived explicit close()"
+    );
 }
 
 #[cfg(test)]

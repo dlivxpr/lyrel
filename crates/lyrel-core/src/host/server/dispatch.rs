@@ -328,6 +328,45 @@ fn run_request(
             (ReplyOk::Unit, Vec::new())
         }
 
+        ControlRequest::ResolveExecutable { program } => {
+            let found = h
+                .resolve_executable(&program)?
+                .map(|path| path.to_string_lossy().into_owned());
+            (ReplyOk::OptPath(found), Vec::new())
+        }
+        ControlRequest::StdioSpawn {
+            id,
+            program,
+            args,
+            cwd,
+            env,
+        } => {
+            let spec = crate::host::StdioProcessSpec {
+                program,
+                args,
+                cwd: cwd.map(|c| p(&c)),
+                env,
+            };
+            let (id, pid) = conn.stdio_processes.spawn(h, &conn.sink, id, spec)?;
+            (ReplyOk::StdioSpawned { id, pid }, Vec::new())
+        }
+        ControlRequest::StdioWrite { id } => {
+            conn.stdio_processes.write_stdin(id, &blob)?;
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::StdioCloseStdin { id } => {
+            conn.stdio_processes.close_stdin(id)?;
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::StdioCredit { id, bytes } => {
+            conn.stdio_processes.credit(id, bytes);
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::StdioClose { id } => {
+            conn.stdio_processes.close(id);
+            (ReplyOk::Unit, Vec::new())
+        }
+
         ControlRequest::WorkspaceAttach { id } => (
             ReplyOk::Attached {
                 took_over_from: conn.identity.attach(conn.machine.as_deref(), &id, false)?,
