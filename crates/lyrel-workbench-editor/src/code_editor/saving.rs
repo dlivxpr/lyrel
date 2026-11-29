@@ -60,6 +60,12 @@ struct SaveIdentity {
     document: gpui_kit::EntityId,
 }
 
+struct SaveOptions {
+    force: bool,
+    save_as: Option<PathBuf>,
+    explicit: bool,
+}
+
 fn document_identity(file: &OpenFile, cx: &gpui_kit::App) -> gpui_kit::EntityId {
     match &file.input {
         EditorInput::Code(input) => input.entity_id(),
@@ -182,7 +188,17 @@ impl EditorPanelState {
         if !eligible {
             return;
         }
-        self.save_internal(id, false, None, false, Path::new(""), window, cx);
+        self.save_internal(
+            id,
+            SaveOptions {
+                force: false,
+                save_as: None,
+                explicit: false,
+            },
+            Path::new(""),
+            window,
+            cx,
+        );
     }
 
     pub fn save(
@@ -205,16 +221,23 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_internal(id, force, save_as, true, root, window, cx);
+        self.save_internal(
+            id,
+            SaveOptions {
+                force,
+                save_as,
+                explicit: true,
+            },
+            root,
+            window,
+            cx,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn save_internal(
         &mut self,
         id: BufferId,
-        force: bool,
-        save_as: Option<PathBuf>,
-        explicit: bool,
+        opts: SaveOptions,
         root: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -235,15 +258,15 @@ impl EditorPanelState {
             return;
         };
         if file.saving {
-            if let Some(target) = save_as {
+            if let Some(target) = opts.save_as {
                 file.save_as_pending = Some(target);
             } else {
                 file.save_pending = true;
             }
             return;
         }
-        if file.untitled.is_some() && save_as.is_none() {
-            if explicit {
+        if file.untitled.is_some() && opts.save_as.is_none() {
+            if opts.explicit {
                 self.save_as(id, root, window, cx);
             }
             return;
@@ -251,7 +274,7 @@ impl EditorPanelState {
 
         // Format on save runs strictly on explicit saves (Cmd+S / Ctrl+S),
         // never on Auto save, with a bounded timeout and graceful fallback.
-        let format_on_save = explicit
+        let format_on_save = opts.explicit
             && cx
                 .try_global::<lyrel_ui_base::config::Config>()
                 .is_some_and(|c| c.editor_format_on_save);
@@ -327,7 +350,7 @@ impl EditorPanelState {
                                 log::info!("lsp: format on save fell back to unformatted: {e:#}");
                             }
                         }
-                        editor.save_write_now(id, force, save_as, explicit, &root, window, cx);
+                        editor.save_write_now(id, opts, &root, window, cx);
                     });
                 })
                 .detach();
@@ -336,20 +359,22 @@ impl EditorPanelState {
             }
         }
 
-        self.save_write_now(id, force, save_as, explicit, root, window, cx);
+        self.save_write_now(id, opts, root, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn save_write_now(
         &mut self,
         id: BufferId,
-        force: bool,
-        save_as: Option<PathBuf>,
-        explicit: bool,
+        opts: SaveOptions,
         root: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let SaveOptions {
+            force,
+            save_as,
+            explicit,
+        } = opts;
         let Some(file) = self.buffers.get_mut(id) else {
             return;
         };

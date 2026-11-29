@@ -2525,6 +2525,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspQuickFix => "快速修复",
         L10nKey::LspFormatDocument => "格式化文档",
         L10nKey::LspSignatureHelp => "触发参数提示",
+        L10nKey::LspToggleWorkspace => "切换工作区语言服务器",
+        L10nKey::EditorLanguageAutoDetect => "自动检测",
+        L10nKey::SettingsEditorServerDefault => "{name}（默认）",
         L10nKey::LspRenameSymbol => "重命名符号",
         L10nKey::LspRenameSymbolAction => "重命名符号",
         L10nKey::LspRenamePlaceholder => "{name} 的新名称",
@@ -2542,10 +2545,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspCapsuleUnsupportedHint => {
             "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
         }
+        L10nKey::LspCapsuleUpdateRemoteServer => "更新远端服务",
         L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
         L10nKey::LspCapsuleDisableWorkspace => "为此工作区停用 LSP",
         L10nKey::LspCapsuleRestartServer => "重启 {name}",
-        L10nKey::LspCapsuleOpenSettings => "编辑器设置…",
+        L10nKey::LspCapsuleOpenSettings => "编辑器设置",
         L10nKey::LspCapsuleStateRunning => "运行中",
         L10nKey::LspCapsuleStateStarting => "启动中…",
         L10nKey::LspCapsuleStateMissing => "未安装",

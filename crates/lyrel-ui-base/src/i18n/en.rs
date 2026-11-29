@@ -2801,6 +2801,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspQuickFix => "Quick Fix",
         L10nKey::LspFormatDocument => "Format Document",
         L10nKey::LspSignatureHelp => "Trigger Signature Help",
+        L10nKey::LspToggleWorkspace => "Toggle Workspace Language Server",
+        L10nKey::EditorLanguageAutoDetect => "Auto Detect",
+        L10nKey::SettingsEditorServerDefault => "{name} (default)",
         L10nKey::LspRenameSymbol => "Rename symbol",
         L10nKey::LspRenameSymbolAction => "Rename Symbol",
         L10nKey::LspRenamePlaceholder => "New name for {name}",
@@ -2818,10 +2821,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspCapsuleUnsupportedHint => {
             "Remote server lacks lsp-process-v1; update lyrel-server to enable remote LSP"
         }
+        L10nKey::LspCapsuleUpdateRemoteServer => "Update Remote Server",
         L10nKey::LspCapsuleEnableWorkspace => "Enable LSP for this workspace",
         L10nKey::LspCapsuleDisableWorkspace => "Disable LSP for this workspace",
         L10nKey::LspCapsuleRestartServer => "Restart {name}",
-        L10nKey::LspCapsuleOpenSettings => "Editor Settings…",
+        L10nKey::LspCapsuleOpenSettings => "Editor Settings",
         L10nKey::LspCapsuleStateRunning => "Running",
         L10nKey::LspCapsuleStateStarting => "Starting…",
         L10nKey::LspCapsuleStateMissing => "Not installed",

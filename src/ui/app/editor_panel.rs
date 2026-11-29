@@ -933,6 +933,12 @@ impl LyrelApp {
         });
     }
 
+    pub(crate) fn lsp_toggle_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(code) = self.tab_code() else { return };
+        self.editor
+            .update(cx, |editor, cx| editor.lsp_toggle_workspace(code, cx));
+    }
+
     pub(crate) fn editor_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 行号是文本的位置。图片文档没有行可去，快捷键在这里就是空操作，
         // 而不是弹出一个永远落不到任何地方的行号框。
@@ -1781,6 +1787,7 @@ impl LyrelApp {
             EditorPanelEvent::OpenEditorSettings => {
                 self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
             }
+            EditorPanelEvent::UpdateRemoteServer => self.update_window_remote_server(window, cx),
         }
     }
 

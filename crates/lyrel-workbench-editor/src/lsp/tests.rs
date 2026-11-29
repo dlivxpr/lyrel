@@ -1082,6 +1082,7 @@ mod harness {
                     host: host.clone(),
                     host_key: "local".into(),
                     uri: path_to_uri(&path).unwrap(),
+                    language: "rust".to_owned(),
                     language_id: "rust",
                     workspace_root: Some(root),
                     host_supported: true,
@@ -1101,6 +1102,7 @@ mod harness {
                         highlights: None,
                         last_cursor: None,
                         highlight_seq: 0,
+                        highlight_task: None,
                         _cursor_observe: None,
                     }],
                     writer: Some((owner.entity_id(), owner_id)),
@@ -1292,7 +1294,7 @@ fn gutter_diagnostic_indicators_and_related_information_sync_with_publish_diagno
     // Verify initialize_params advertises relatedInformation capability.
     let cfg = lyrel_core::core::config::Config::default();
     let spec = servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
-    let init = initialize_params(Path::new("/repo"), '/', &spec);
+    let init = initialize_params(Path::new("/repo"), '/', &spec, true);
     assert_eq!(
         init["capabilities"]["textDocument"]["publishDiagnostics"]["relatedInformation"],
         json!(true)
@@ -3388,4 +3390,274 @@ fn multi_window_document_sharing_broadcasts_diagnostics_promotes_writer_and_warn
             cx
         ));
     });
+}
+
+fn init_review_test_env(
+    cx: &mut TestAppContext,
+    configure: impl FnOnce(&mut lyrel_ui_base::config::Config),
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        configure(&mut cfg);
+        cx.set_global(cfg);
+    });
+}
+
+#[gpui_kit::test]
+fn remote_initialize_sends_null_process_id_and_local_sends_numeric_pid(cx: &mut TestAppContext) {
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.lsp_remote_mode = LspActivationMode::Auto;
+    });
+
+    // Local workspace
+    let local_dir = canonical_tempdir();
+    let local_root = local_dir.path().to_path_buf();
+    std::fs::write(local_root.join("Cargo.toml"), "[package]\nname = \"l\"\n").unwrap();
+    let local_file = local_root.join("main.rs");
+    std::fs::write(&local_file, "fn main() {}\n").unwrap();
+    let local_host = FileHost::new(HostId::LOCAL);
+    local_host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let local_spawned = install_spawner(&local_host);
+
+    // Simulated remote workspace (HostId(42))
+    let remote_backing = canonical_tempdir();
+    std::fs::create_dir_all(remote_backing.path().join("repo/src")).unwrap();
+    std::fs::write(
+        remote_backing.path().join("repo/Cargo.toml"),
+        "[package]\nname = \"r\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        remote_backing.path().join("repo/src/lib.rs"),
+        "fn remote() {}\n",
+    )
+    .unwrap();
+    let remote_host = FileHost::mapped(HostId(42), remote_backing.path());
+    remote_host.register_executable("rust-analyzer", "/remote/bin/rust-analyzer");
+    let remote_spawned = install_spawner(&remote_host);
+    let remote_file = PathBuf::from("/repo/src/lib.rs");
+
+    let (_w1, _i1, _p1, local_buf) = make_buffer(
+        cx,
+        local_host.clone(),
+        local_file.clone(),
+        "rust",
+        "fn main() {}\n",
+    );
+    let (_w2, _i2, _p2, remote_buf) = make_buffer(
+        cx,
+        remote_host.clone(),
+        remote_file.clone(),
+        "rust",
+        "fn remote() {}\n",
+    );
+
+    let app_id = EntityId::from(901u64);
+    cx.update(|cx| {
+        LspStore::sync_window(app_id, vec![local_buf, remote_buf], cx);
+    });
+
+    pump_until(cx, |_| {
+        local_spawned.lock().unwrap().len() == 1 && remote_spawned.lock().unwrap().len() == 1
+    });
+
+    let (_, mut local_srv) = local_spawned.lock().unwrap().remove(0);
+    let local_init = local_srv.next();
+    assert_eq!(local_init["method"], "initialize");
+    assert_eq!(
+        local_init["params"]["processId"],
+        json!(std::process::id()),
+        "local initialize must send the client's numeric PID"
+    );
+
+    let (_, mut remote_srv) = remote_spawned.lock().unwrap().remove(0);
+    let remote_init = remote_srv.next();
+    assert_eq!(remote_init["method"], "initialize");
+    assert!(
+        remote_init["params"]["processId"].is_null(),
+        "remote initialize must send processId: null, got: {}",
+        remote_init["params"]["processId"]
+    );
+}
+
+#[gpui_kit::test]
+fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppContext) {
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    let file = root.join("app.py");
+    std::fs::write(&file, "x=1\n").unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("pyright-langserver", "/usr/bin/pyright-langserver");
+    host.register_executable("ruff", "/usr/bin/ruff");
+    let spawned = install_spawner(&host);
+
+    let (_w, _input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "python", "x=1\n");
+    let buf_id = buf.id;
+    let app_id = EntityId::from(902u64);
+    cx.update(|cx| {
+        LspStore::sync_window(app_id, vec![buf], cx);
+    });
+
+    // Initially only pyright is configured for python.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (spec1, mut pyright_srv) = spawned.lock().unwrap().remove(0);
+    assert!(spec1.program.contains("pyright"));
+    pyright_srv.handshake(ServerCapabilities {
+        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+        ..Default::default()
+    });
+    let _ = wait_for_method(cx, &mut pyright_srv, "textDocument/didOpen");
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::context_for_capability(
+                HostId::LOCAL,
+                &file,
+                buf_id,
+                LspCapability::Formatting,
+                Freshen::Skip,
+                None,
+                cx,
+            )
+            .is_some_and(|ctx| ctx.server_id == "pyright")
+        })
+    });
+
+    // Live config update: add `ruff` as additional server and explicit formatter.
+    cx.update(|cx| {
+        cx.update_global::<lyrel_ui_base::config::Config, _>(|cfg, _| {
+            cfg.lsp_languages.insert(
+                "python".to_owned(),
+                lyrel_core::core::lsp::LspLanguageConfig {
+                    primary: Some("pyright".to_owned()),
+                    additional: vec!["ruff".to_owned()],
+                    formatter: Some("ruff".to_owned()),
+                },
+            );
+        });
+    });
+
+    // `ruff` should spawn live and receive `didOpen` for the already-open file.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (spec2, mut ruff_srv) = spawned.lock().unwrap().remove(0);
+    assert!(spec2.program.contains("ruff"));
+    ruff_srv.handshake(ServerCapabilities {
+        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+        ..Default::default()
+    });
+    let _ = wait_for_method(cx, &mut ruff_srv, "textDocument/didOpen");
+
+    // Formatting capability now routes to `ruff` live.
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::context_for_capability(
+                HostId::LOCAL,
+                &file,
+                buf_id,
+                LspCapability::Formatting,
+                Freshen::Skip,
+                None,
+                cx,
+            )
+            .is_some_and(|ctx| ctx.server_id == "ruff")
+        })
+    });
+
+    // Live config update: remove `ruff` from `lsp_languages`.
+    cx.update(|cx| {
+        cx.update_global::<lyrel_ui_base::config::Config, _>(|cfg, _| {
+            cfg.lsp_languages.remove("python");
+        });
+    });
+    let _ = wait_for_method(cx, &mut ruff_srv, "textDocument/didClose");
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::context_for_capability(
+                HostId::LOCAL,
+                &file,
+                buf_id,
+                LspCapability::Formatting,
+                Freshen::Skip,
+                None,
+                cx,
+            )
+            .is_some_and(|ctx| ctx.server_id == "pyright")
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppContext) {
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"hl\"\n").unwrap();
+    let file = root.join("main.rs");
+    let source = "let foo = 1;\nlet bar = foo + 1;\n";
+    std::fs::write(&file, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (window, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", source);
+    let app_id = EntityId::from(903u64);
+    cx.update(|cx| {
+        LspStore::sync_window(app_id, vec![buf], cx);
+    });
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // Move cursor to `foo` and let debounce fire so request #1 is in flight (unanswered).
+    window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(0, 4), window, cx);
+            });
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(HIGHLIGHT_DEBOUNCE + Duration::from_millis(20));
+
+    let req1 = wait_for_method(cx, &mut srv, "textDocument/documentHighlight");
+    let req1_id = req1["id"].clone();
+
+    // Immediately move cursor to `bar` before request #1 is answered -> drops task #1 -> $/cancelRequest.
+    window
+        .update(cx, |_, window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(1, 4), window, cx);
+            });
+        })
+        .unwrap();
+
+    let cancel = wait_for_method(cx, &mut srv, "$/cancelRequest");
+    assert_eq!(
+        cancel["params"]["id"], req1_id,
+        "superseding documentHighlight must cancel the previous in-flight request"
+    );
 }

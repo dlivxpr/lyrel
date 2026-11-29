@@ -451,6 +451,11 @@ impl LyrelApp {
             this.lsp_trigger_signature_help(window, cx)
         }))
         .on_action(
+            cx.listener(|this, _: &EditorToggleWorkspaceLsp, _window, cx| {
+                this.lsp_toggle_workspace(cx)
+            }),
+        )
+        .on_action(
             cx.listener(|this, _: &EditorNewFile, window, cx| this.editor_new_file(window, cx)),
         )
         .on_action(cx.listener(|this, _: &EditorNewMarkdownFile, window, cx| {

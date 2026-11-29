@@ -47,7 +47,9 @@ use gpui_kit::{
 };
 use lsp_types::{ServerCapabilities, TextDocumentSyncKind, Uri};
 use lyrel_core::core::config::Config as CoreConfig;
-use lyrel_core::core::lsp::{LspActivationMode, SemanticTokensMode};
+use lyrel_core::core::lsp::{
+    LspActivationMode, LspLanguageConfig, LspServerConfig, SemanticTokensMode,
+};
 use lyrel_core::host::{HostId, SharedHost, StdioProcessSpec};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -330,6 +332,9 @@ struct DocSubscriber {
     highlights: Option<RangeDecorationCollection>,
     last_cursor: Option<usize>,
     highlight_seq: u64,
+    /// Retained handle for the in-flight `textDocument/documentHighlight` task
+    /// so rapid cursor movement cancels the previous request via `$/cancelRequest`.
+    highlight_task: Option<gpui_kit::Task<()>>,
     _cursor_observe: Option<Subscription>,
 }
 
@@ -337,6 +342,9 @@ struct Doc {
     host: SharedHost,
     host_key: String,
     uri: Uri,
+    /// Editor language identifier (e.g. `"rust"`, `"python"`, `"typescript"`),
+    /// used to re-evaluate `lsp_servers` and `lsp_languages` on live config changes.
+    language: String,
     language_id: &'static str,
     /// Workspace root used for opt-in persistence (discovered off the UI thread).
     workspace_root: Option<PathBuf>,
@@ -535,6 +543,12 @@ pub struct LspStore {
     last_modes: (LspActivationMode, LspActivationMode),
     /// Last seen semantic tokens mode to detect setting toggles.
     last_semantic_tokens_mode: SemanticTokensMode,
+    /// Last seen server overrides/definitions to detect live config changes.
+    last_lsp_servers: BTreeMap<String, LspServerConfig>,
+    /// Last seen per-language server routing preferences.
+    last_lsp_languages: BTreeMap<String, LspLanguageConfig>,
+    /// Last seen idle shutdown timeout.
+    last_idle_shutdown_secs: Option<u64>,
     /// Monotonic counter bumped on `workspace/semanticTokens/refresh` or
     /// `editor_semantic_tokens` changes so cached full-document tokens refresh.
     semantic_tokens_epoch: u64,
@@ -708,6 +722,38 @@ enum SpawnOutcome {
     },
 }
 
+struct LspConfigSnapshot {
+    modes: (LspActivationMode, LspActivationMode),
+    semantic_mode: SemanticTokensMode,
+    lsp_servers: BTreeMap<String, LspServerConfig>,
+    lsp_languages: BTreeMap<String, LspLanguageConfig>,
+    idle_shutdown_secs: Option<u64>,
+}
+
+impl LspConfigSnapshot {
+    fn from_config(cfg: &CoreConfig) -> Self {
+        Self {
+            modes: (cfg.lsp_local_mode, cfg.lsp_remote_mode),
+            semantic_mode: cfg.editor_semantic_tokens,
+            lsp_servers: cfg.lsp_servers.clone(),
+            lsp_languages: cfg.lsp_languages.clone(),
+            idle_shutdown_secs: cfg.lsp_idle_shutdown_secs,
+        }
+    }
+}
+
+impl Default for LspConfigSnapshot {
+    fn default() -> Self {
+        Self {
+            modes: (LspActivationMode::OnDemand, LspActivationMode::OnDemand),
+            semantic_mode: SemanticTokensMode::Combined,
+            lsp_servers: BTreeMap::new(),
+            lsp_languages: BTreeMap::new(),
+            idle_shutdown_secs: None,
+        }
+    }
+}
+
 impl LspStore {
     fn ensure(cx: &mut App) {
         if cx.try_global::<LspStore>().is_some() {
@@ -715,35 +761,23 @@ impl LspStore {
         }
         let quit = cx.on_app_quit(LspStore::on_quit);
         let config = cx.observe_global::<lyrel_ui_base::config::Config>(|cx| {
-            let (modes, semantic_mode) = {
-                let cfg = cx.global::<lyrel_ui_base::config::Config>();
-                (
-                    (cfg.lsp_local_mode, cfg.lsp_remote_mode),
-                    cfg.editor_semantic_tokens,
-                )
-            };
+            let snap =
+                LspConfigSnapshot::from_config(&cx.global::<lyrel_ui_base::config::Config>().0);
             if cx.try_global::<LspStore>().is_none() {
                 return;
             }
-            cx.update_global::<LspStore, _>(|store, cx| {
-                store.on_config_changed(modes, semantic_mode, cx)
-            });
+            cx.update_global::<LspStore, _>(|store, cx| store.on_config_changed(snap, cx));
         });
-        let (last_modes, last_semantic_tokens_mode) = cx
+        let snap = cx
             .try_global::<lyrel_ui_base::config::Config>()
-            .map(|c| {
-                (
-                    (c.lsp_local_mode, c.lsp_remote_mode),
-                    c.editor_semantic_tokens,
-                )
-            })
-            .unwrap_or((
-                (LspActivationMode::OnDemand, LspActivationMode::OnDemand),
-                SemanticTokensMode::Combined,
-            ));
+            .map(|c| LspConfigSnapshot::from_config(&c.0))
+            .unwrap_or_default();
         cx.set_global(LspStore {
-            last_modes,
-            last_semantic_tokens_mode,
+            last_modes: snap.modes,
+            last_semantic_tokens_mode: snap.semantic_mode,
+            last_lsp_servers: snap.lsp_servers,
+            last_lsp_languages: snap.lsp_languages,
+            last_idle_shutdown_secs: snap.idle_shutdown_secs,
             _subscriptions: vec![quit, config],
             ..Default::default()
         });
@@ -764,16 +798,22 @@ impl LspStore {
         });
     }
 
-    fn on_config_changed(
-        &mut self,
-        modes: (LspActivationMode, LspActivationMode),
-        semantic_mode: SemanticTokensMode,
-        cx: &mut App,
-    ) {
-        let prev = std::mem::replace(&mut self.last_modes, modes);
-        let prev_semantic = std::mem::replace(&mut self.last_semantic_tokens_mode, semantic_mode);
+    fn on_config_changed(&mut self, snap: LspConfigSnapshot, cx: &mut App) {
+        let prev = std::mem::replace(&mut self.last_modes, snap.modes);
+        let prev_semantic =
+            std::mem::replace(&mut self.last_semantic_tokens_mode, snap.semantic_mode);
+        let prev_servers = std::mem::replace(&mut self.last_lsp_servers, snap.lsp_servers);
+        let prev_languages = std::mem::replace(&mut self.last_lsp_languages, snap.lsp_languages);
+        let prev_idle =
+            std::mem::replace(&mut self.last_idle_shutdown_secs, snap.idle_shutdown_secs);
+
+        let servers_or_langs_changed =
+            prev_servers != self.last_lsp_servers || prev_languages != self.last_lsp_languages;
+        let idle_changed = prev_idle != self.last_idle_shutdown_secs;
+
         let was_enabled = prev.0 != LspActivationMode::Off || prev.1 != LspActivationMode::Off;
-        let now_enabled = modes.0 != LspActivationMode::Off || modes.1 != LspActivationMode::Off;
+        let now_enabled =
+            snap.modes.0 != LspActivationMode::Off || snap.modes.1 != LspActivationMode::Off;
 
         if !now_enabled {
             if !self.docs.is_empty() || !self.servers.is_empty() {
@@ -782,10 +822,26 @@ impl LspStore {
             return;
         }
 
-        // Reconcile existing docs against updated modes / opt-ins.
-        self.reconcile_docs_with_config(cx);
+        // Reconcile existing docs against updated modes, opt-ins, server
+        // definitions, and per-language routing/formatter preferences.
+        self.reconcile_docs_with_config(servers_or_langs_changed, cx);
 
-        if prev_semantic != semantic_mode {
+        if idle_changed {
+            let idle_keys: Vec<ServerKey> = self
+                .servers
+                .keys()
+                .filter(|k| !self.docs.values().any(|d| d.servers.contains(k)))
+                .cloned()
+                .collect();
+            for key in idle_keys {
+                if let Some(server) = self.servers.get_mut(&key) {
+                    server.idle_seq += 1;
+                }
+                self.schedule_idle_shutdown(&key, cx);
+            }
+        }
+
+        if prev_semantic != snap.semantic_mode {
             self.semantic_tokens_epoch = self.semantic_tokens_epoch.wrapping_add(1);
             let inputs: Vec<Entity<EditorState>> = self
                 .docs
@@ -799,9 +855,11 @@ impl LspStore {
             }
         }
 
-        // If LSP just transitioned from completely Off to enabled, ask every
-        // window to re-offer its buffers (deferred to avoid re-entrant borrows).
-        if !was_enabled && now_enabled {
+        // If LSP just transitioned from completely Off to enabled, or server /
+        // language mappings changed (e.g. a server was newly added for an
+        // already-open buffer's language), ask every window to re-offer its
+        // buffers (deferred to avoid re-entrant borrows).
+        if (!was_enabled && now_enabled) || servers_or_langs_changed {
             let windows: Vec<(EntityId, Resync)> = self
                 .windows
                 .iter()
@@ -822,21 +880,23 @@ impl LspStore {
         }
     }
 
-    fn reconcile_docs_with_config(&mut self, cx: &mut App) {
+    fn reconcile_docs_with_config(&mut self, servers_or_langs_changed: bool, cx: &mut App) {
         let cfg = cx
             .try_global::<lyrel_ui_base::config::Config>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let keys: Vec<DocKey> = self.docs.keys().cloned().collect();
         for doc_key in keys {
-            let Some((host_id, host_key, workspace_root, supported, has_servers)) =
+            let Some((host, host_key, workspace_root, supported, language, uri, old_servers)) =
                 self.docs.get(&doc_key).map(|d| {
                     (
-                        d.host.id(),
+                        d.host.clone(),
                         d.host_key.clone(),
                         d.workspace_root.clone(),
                         d.host_supported,
-                        !d.servers.is_empty(),
+                        d.language.clone(),
+                        d.uri.clone(),
+                        d.servers.clone(),
                     )
                 })
             else {
@@ -848,12 +908,202 @@ impl LspStore {
             if !supported {
                 continue;
             }
-            let active = should_activate_workspace(host_id, &host_key, &workspace_root, &cfg);
-            if active && !has_servers {
-                self.attach_doc_servers(&doc_key, cx);
-            } else if !active && has_servers {
-                self.detach_doc_servers(&doc_key, true, cx);
+            let active = should_activate_workspace(host.id(), &host_key, &workspace_root, &cfg);
+            if !servers_or_langs_changed {
+                let has_servers = !old_servers.is_empty();
+                if active && !has_servers {
+                    self.attach_doc_servers(&doc_key, cx);
+                } else if !active && has_servers {
+                    self.detach_doc_servers(&doc_key, true, cx);
+                }
+                continue;
             }
+
+            let new_specs = servers::effective_servers_for_language(&language, &cfg);
+            let new_formatter = cfg
+                .lsp_languages
+                .get(&language)
+                .and_then(|l| l.formatter.clone());
+            let desired: Vec<(ServerKey, EffectiveServerSpec)> = {
+                let existing_roots: HashMap<String, PathBuf> = self
+                    .docs
+                    .get(&doc_key)
+                    .map(|d| {
+                        d.discovered_servers
+                            .iter()
+                            .map(|(s, r)| (s.id.clone(), r.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                new_specs
+                    .into_iter()
+                    .map(|spec| {
+                        let root = existing_roots
+                            .get(&spec.id)
+                            .cloned()
+                            .unwrap_or_else(|| workspace_root.clone());
+                        let key = ServerKey::new(host.id(), spec.id.clone(), root);
+                        (key, spec)
+                    })
+                    .collect()
+            };
+
+            if let Some(doc) = self.docs.get_mut(&doc_key) {
+                doc.formatter_server_id = new_formatter;
+                doc.discovered_servers = desired
+                    .iter()
+                    .map(|(k, s)| (s.clone(), k.root.clone()))
+                    .collect();
+            }
+
+            if !active {
+                if !old_servers.is_empty() {
+                    self.detach_doc_servers(&doc_key, true, cx);
+                } else if let Some(doc) = self.docs.get(&doc_key) {
+                    doc.notify_all_subscribers(cx);
+                }
+                continue;
+            }
+
+            let desired_keys: Vec<ServerKey> = desired.iter().map(|(k, _)| k.clone()).collect();
+            let removed_keys: Vec<ServerKey> = old_servers
+                .iter()
+                .filter(|k| !desired_keys.contains(k))
+                .cloned()
+                .collect();
+
+            let mut diagnostics_changed = false;
+            if let Some(doc) = self.docs.get_mut(&doc_key) {
+                doc.servers = desired_keys.clone();
+                for removed in &removed_keys {
+                    if doc
+                        .diagnostics_by_server
+                        .remove(&removed.server_id)
+                        .is_some()
+                    {
+                        diagnostics_changed = true;
+                    }
+                }
+                if diagnostics_changed {
+                    doc.recompute_problems();
+                }
+            }
+
+            for removed in &removed_keys {
+                self.notify_server_doc_closed(removed, &uri, true, cx);
+            }
+
+            let text = self
+                .docs
+                .get(&doc_key)
+                .and_then(|d| d.writer_text(cx).or_else(|| d.sent.clone()));
+            for (key, spec) in desired {
+                let was_attached = old_servers.contains(&key);
+                let spec_changed = self.servers.get(&key).is_some_and(|s| s.spec != spec);
+                if spec_changed {
+                    let only_settings_changed = self.servers.get(&key).is_some_and(|s| {
+                        s.spec.command == spec.command
+                            && s.spec.args == spec.args
+                            && s.spec.env == spec.env
+                            && s.spec.initialization_options == spec.initialization_options
+                    });
+                    if only_settings_changed {
+                        if let Some(server) = self.servers.get_mut(&key) {
+                            let settings = spec.settings.clone();
+                            server.spec = spec;
+                            if let Some(client) = &server.client {
+                                client.notify::<lsp_types::notification::DidChangeConfiguration>(
+                                    lsp_types::DidChangeConfigurationParams { settings },
+                                );
+                            }
+                        }
+                    } else {
+                        self.shutdown_server(&key, cx);
+                        self.ensure_server_started(key.clone(), spec, host.clone(), true, true, cx);
+                    }
+                } else {
+                    self.ensure_server_started(key.clone(), spec, host.clone(), false, false, cx);
+                }
+                if !was_attached
+                    && let Some(text) = &text
+                    && let Some(server) = self.servers.get_mut(&key)
+                {
+                    server.idle_seq += 1;
+                    if let Some(client) = &server.client
+                        && let Some(doc) = self.docs.get(&doc_key)
+                    {
+                        send_did_open(client, doc, text);
+                    }
+                }
+            }
+
+            if diagnostics_changed {
+                let Some((sent, buckets, targets)) = self.docs.get(&doc_key).map(|d| {
+                    let buckets: Vec<(Encoding, Vec<lsp_types::Diagnostic>)> =
+                        d.diagnostics_by_server.values().cloned().collect();
+                    let targets: Vec<(BufferId, Entity<EditorState>)> = d
+                        .subscribers
+                        .iter()
+                        .filter_map(|s| Some((s.buffer_id, s.input.upgrade()?)))
+                        .collect();
+                    (d.sent.clone(), buckets, targets)
+                }) else {
+                    continue;
+                };
+                let gutter_colors = convert::DiagnosticGutterColors {
+                    error: cx.theme().danger,
+                    warning: cx.theme().warning,
+                    info: cx.theme().accent,
+                    hint: cx.theme().muted_foreground,
+                };
+                let mut old_gutters = Vec::new();
+                for (buffer_id, input) in targets {
+                    let new_gutter = input.update(cx, |state, cx| {
+                        let text = state.text().clone();
+                        let mut created = None;
+                        if sent.as_ref() == Some(&text) {
+                            let mut all_mapped = Vec::new();
+                            for (enc, diags) in &buckets {
+                                all_mapped
+                                    .extend(convert::diagnostics_to_editor(&text, diags, *enc));
+                            }
+                            if let Some(set) = state.diagnostics_mut() {
+                                set.reset(&text);
+                                set.extend(all_mapped.clone());
+                            }
+                            let decorations = convert::diagnostic_gutter_decorations(
+                                &text,
+                                &all_mapped,
+                                gutter_colors,
+                            );
+                            if !decorations.is_empty() {
+                                created = Some(
+                                    state.create_gutter_decorations_collection(decorations, cx),
+                                );
+                            }
+                        }
+                        cx.notify();
+                        created
+                    });
+                    if let Some(sub) = self
+                        .docs
+                        .get_mut(&doc_key)
+                        .and_then(|d| d.subscriber_mut(buffer_id))
+                        && let Some(prev) =
+                            std::mem::replace(&mut sub.gutter_decorations, new_gutter)
+                    {
+                        old_gutters.push(prev);
+                    }
+                }
+                for col in old_gutters {
+                    col.dispose(cx);
+                }
+            }
+
+            if let Some(doc) = self.docs.get(&doc_key) {
+                doc.notify_all_subscribers(cx);
+            }
+            self.refresh_symbols(&doc_key, cx);
         }
     }
 
@@ -1810,6 +2060,7 @@ impl LspStore {
             highlights: Some(highlights),
             last_cursor: Some(initial_cursor),
             highlight_seq: 0,
+            highlight_task: None,
             _cursor_observe: Some(cursor_observe),
         });
         if doc.writer.is_none() {
@@ -1913,6 +2164,7 @@ impl LspStore {
             host: host.clone(),
             host_key,
             uri,
+            language: buffer.language.to_string(),
             language_id: servers::language_id(&buffer.path, buffer.language.as_ref()),
             workspace_root: None,
             host_supported: true,
@@ -1932,6 +2184,7 @@ impl LspStore {
                 highlights: Some(highlights),
                 last_cursor: Some(initial_cursor),
                 highlight_seq: 0,
+                highlight_task: None,
                 _cursor_observe: Some(cursor_observe),
             }],
             writer: Some((app_id, buffer.id)),
@@ -2096,6 +2349,7 @@ impl LspStore {
                 .iter_mut()
                 .map(|s| {
                     s.highlight_seq = s.highlight_seq.wrapping_add(1);
+                    s.highlight_task = None;
                     (
                         s.input.upgrade(),
                         s.app.clone(),
@@ -2155,6 +2409,10 @@ impl LspStore {
             self.shutdown_server(key, cx);
             return;
         }
+        self.schedule_idle_shutdown(key, cx);
+    }
+
+    fn schedule_idle_shutdown(&mut self, key: &ServerKey, cx: &mut App) {
         let idle_secs = cx
             .try_global::<lyrel_ui_base::config::Config>()
             .and_then(|c| c.lsp_idle_shutdown_secs);
@@ -2403,6 +2661,7 @@ impl LspStore {
                 .filter(|s| target_buffer.is_none_or(|b| b == s.buffer_id))
                 .filter_map(|s| {
                     s.highlight_seq = s.highlight_seq.wrapping_add(1);
+                    s.highlight_task = None;
                     Some((s.buffer_id, s.highlights.clone()?, s.highlight_seq))
                 })
                 .collect();
@@ -2417,13 +2676,13 @@ impl LspStore {
             return;
         }
         for (buffer_id, highlights, seq) in targets {
-            let doc_key = doc_key.clone();
-            cx.spawn(async move |cx| {
+            let spawn_doc_key = doc_key.clone();
+            let task = cx.spawn(async move |cx| {
                 cx.background_executor().timer(HIGHLIGHT_DEBOUNCE).await;
                 let req = cx.update(|cx| {
                     let (input, text, cursor) = {
                         let store = cx.try_global::<LspStore>()?;
-                        let doc = store.docs.get(&doc_key)?;
+                        let doc = store.docs.get(&spawn_doc_key)?;
                         let sub = doc.subscriber(buffer_id)?;
                         if sub.highlight_seq != seq {
                             return None;
@@ -2433,8 +2692,8 @@ impl LspStore {
                         (input.clone(), state.text().clone(), state.cursor())
                     };
                     let ctx = LspStore::context_for_capability(
-                        doc_key.host,
-                        &doc_key.path,
+                        spawn_doc_key.host,
+                        &spawn_doc_key.path,
                         buffer_id,
                         LspCapability::DocumentHighlight,
                         Freshen::Text(&text),
@@ -2461,7 +2720,7 @@ impl LspStore {
                 cx.update(|cx| {
                     let still_current = cx
                         .try_global::<LspStore>()
-                        .and_then(|s| s.docs.get(&doc_key))
+                        .and_then(|s| s.docs.get(&spawn_doc_key))
                         .and_then(|d| d.subscriber(buffer_id))
                         .is_some_and(|s| s.highlight_seq == seq)
                         && *input.read(cx).text() == text;
@@ -2501,8 +2760,14 @@ impl LspStore {
                         }
                     }
                 });
-            })
-            .detach();
+            });
+            if let Some(sub) = self
+                .docs
+                .get_mut(doc_key)
+                .and_then(|d| d.subscriber_mut(buffer_id))
+            {
+                sub.highlight_task = Some(task);
+            }
         }
     }
 
@@ -2669,7 +2934,8 @@ impl LspStore {
         );
 
         let sep = server.host.separator();
-        let init = client.initialize(initialize_params(&key.root, sep, &server.spec));
+        let is_local = server.host.id().is_local();
+        let init = client.initialize(initialize_params(&key.root, sep, &server.spec, is_local));
         let init_task = {
             let key = key.clone();
             cx.spawn(async move |cx| {
@@ -3158,6 +3424,7 @@ impl LspStore {
             .flat_map(|d| {
                 d.subscribers.iter_mut().filter_map(|s| {
                     s.highlight_seq = s.highlight_seq.wrapping_add(1);
+                    s.highlight_task = None;
                     s.highlights.clone()
                 })
             })
@@ -3394,10 +3661,20 @@ fn folder_name(root: &Path) -> String {
 }
 
 /// What lyrel tells a server it can do.
-fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -> Value {
+fn initialize_params(
+    root: &Path,
+    separator: char,
+    spec: &EffectiveServerSpec,
+    is_local: bool,
+) -> Value {
     let uri = path_to_uri_for_host(root, separator).map(|u| u.as_str().to_owned());
+    let process_id = if is_local {
+        json!(std::process::id())
+    } else {
+        Value::Null
+    };
     json!({
-        "processId": std::process::id(),
+        "processId": process_id,
         "clientInfo": { "name": "lyrel", "version": env!("CARGO_PKG_VERSION") },
         "rootUri": uri,
         "rootPath": root.display().to_string(),

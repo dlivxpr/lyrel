@@ -454,7 +454,7 @@ impl SettingsWindow {
         let mut primary_ids: Vec<Option<String>> = vec![None];
         let mut primary_labels: Vec<String> = vec![
             default_primary
-                .map(|id| format!("{id} (default)"))
+                .map(|id| t_fmt(L10nKey::SettingsEditorServerDefault, &[("name", id)]))
                 .unwrap_or_else(|| t(L10nKey::SettingsEditorLspNone).to_string()),
         ];
         for id in &candidates {

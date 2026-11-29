@@ -1038,6 +1038,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("EditorRenameSymbol", ""),
         ("EditorFormatDocument", ""),
         ("EditorSignatureHelp", ""),
+        ("EditorToggleWorkspaceLsp", ""),
         // The editor's text commands. Unbound: none of them has a chord in
         // VS Code either, except Join Lines, whose ⌃J is a fixed `CodeEditor`
         // binding on macOS (in the terminal it is a line feed).
@@ -1413,6 +1414,10 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "EditorSignatureHelp" => (
             CommandGroup::Terminal,
             t(L10nKey::LspSignatureHelp).to_string(),
+        ),
+        "EditorToggleWorkspaceLsp" => (
+            CommandGroup::Terminal,
+            t(L10nKey::LspToggleWorkspace).to_string(),
         ),
         "EditorTransformUppercase" => (
             CommandGroup::Terminal,
@@ -2323,6 +2328,7 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "EditorRenameSymbol" => load_binding(keystroke, EditorRenameSymbol, None, cx),
         "EditorFormatDocument" => load_binding(keystroke, EditorFormatDocument, None, cx),
         "EditorSignatureHelp" => load_binding(keystroke, EditorSignatureHelp, None, cx),
+        "EditorToggleWorkspaceLsp" => load_binding(keystroke, EditorToggleWorkspaceLsp, None, cx),
         "EditorTransformUppercase" => load_binding(keystroke, EditorTransformUppercase, None, cx),
         "EditorTransformLowercase" => load_binding(keystroke, EditorTransformLowercase, None, cx),
         "EditorTransformTitleCase" => load_binding(keystroke, EditorTransformTitleCase, None, cx),

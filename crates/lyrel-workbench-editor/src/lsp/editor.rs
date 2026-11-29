@@ -94,6 +94,53 @@ impl EditorPanelState {
         }
     }
 
+    /// Toggles workspace-level LSP opt-in for the active code buffer's
+    /// workspace (command palette / action equivalent of the status-bar
+    /// capsule's Enable/Disable item).
+    pub fn lsp_toggle_workspace(&mut self, code: &TabCode, cx: &mut Context<Self>) {
+        let Some(f) = self.active_lsp_file(code) else {
+            return;
+        };
+        let Some(snapshot) =
+            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)
+        else {
+            return;
+        };
+        if !snapshot.host_supported || snapshot.mode == LspActivationMode::Off {
+            return;
+        }
+        LspStore::set_workspace_enabled(
+            snapshot.host_id,
+            &snapshot.host_key,
+            &snapshot.workspace_root,
+            !snapshot.active,
+            cx,
+        );
+    }
+
+    /// When a buffer's workspace is in `on_demand` mode and not yet active,
+    /// opts the workspace in so explicit user LSP triggers (go to definition,
+    /// format document, signature help) start the language server.
+    pub(crate) fn lsp_opt_in_if_on_demand(&self, f: &LspFile, cx: &mut gpui_kit::App) {
+        let Some(snapshot) =
+            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)
+        else {
+            return;
+        };
+        if snapshot.host_supported
+            && snapshot.mode == LspActivationMode::OnDemand
+            && !snapshot.active
+        {
+            LspStore::set_workspace_enabled(
+                snapshot.host_id,
+                &snapshot.host_key,
+                &snapshot.workspace_root,
+                true,
+                cx,
+            );
+        }
+    }
+
     /// The front file and its capable server context for `cap`.
     fn lsp_active_for(
         &self,
@@ -244,6 +291,9 @@ impl EditorPanelState {
         F: FnOnce(&super::DocContext, &gpui_kit::component::Rope, usize) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Vec<lsp_types::LocationLink>>> + 'static,
     {
+        if let Some(f) = self.active_lsp_file(code) {
+            self.lsp_opt_in_if_on_demand(&f, cx);
+        }
         let Some((f, doc)) = self.lsp_active_for(code, cap, window, cx) else {
             return;
         };
@@ -292,6 +342,9 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(f) = self.active_lsp_file(code) {
+            self.lsp_opt_in_if_on_demand(&f, cx);
+        }
         let Some((f, doc)) = self.lsp_active_for(code, LspCapability::Formatting, window, cx)
         else {
             return;
@@ -362,6 +415,7 @@ impl EditorPanelState {
             &doc.caps.rename_provider,
             Some(lsp_types::OneOf::Right(opts)) if opts.prepare_provider == Some(true)
         );
+        self.lsp_rename_task = None;
         if !has_prepare {
             let Some(word) = fallback_word else {
                 return;
@@ -378,7 +432,7 @@ impl EditorPanelState {
             .request::<lsp_types::request::PrepareRenameRequest>(params);
         let encoding = doc.encoding;
         let input = f.input.clone();
-        cx.spawn_in(window, async move |editor, cx| {
+        self.lsp_rename_task = Some(cx.spawn_in(window, async move |editor, cx| {
             let result = request.await;
             let _ = editor.update_in(cx, |editor, window, cx| {
                 // Ignore stale prepareRename if the buffer changed while waiting.
@@ -428,8 +482,7 @@ impl EditorPanelState {
                     }
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// The rename prompt was answered.
@@ -616,9 +669,21 @@ impl EditorPanelState {
             )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _window, _cx| {
                 if !menu_snapshot.host_supported {
-                    menu = menu.item(
-                        PopupMenuItem::new(t(L10nKey::LspCapsuleUnsupportedHint)).disabled(true),
-                    );
+                    let editor = editor_entity.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::LspCapsuleUnsupportedHint))
+                                .disabled(true),
+                        )
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::LspCapsuleUpdateRemoteServer)).on_click(
+                                move |_, _window, cx| {
+                                    let _ = editor.update(cx, |_, cx| {
+                                        cx.emit(EditorPanelEvent::UpdateRemoteServer);
+                                    });
+                                },
+                            ),
+                        );
                 } else if menu_snapshot.mode == LspActivationMode::Off {
                     menu = menu
                         .item(PopupMenuItem::new(t(L10nKey::LspCapsuleGlobalOff)).disabled(true));

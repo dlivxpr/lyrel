@@ -11,14 +11,12 @@
 //! on the main thread.
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use lyrel_core::host::{StdioProcessGuard, StdioProcessHandle};
 use serde_json::Value;
 
@@ -61,7 +59,6 @@ pub struct LspClient {
     /// Messages held back until the server has answered `initialize` and
     /// the client has sent `initialized`. `None` once the gate is open.
     gate: Mutex<Option<Vec<Vec<u8>>>>,
-    child: Mutex<Option<Child>>,
     guard: Mutex<Option<StdioProcessGuard>>,
     exited: Arc<AtomicBool>,
 }
@@ -84,50 +81,6 @@ impl LspClient {
         });
         let (client, events) = Self::from_streams(name, reader, writer)?;
         *client.guard.lock().unwrap() = Some(guard);
-        Ok((client, events))
-    }
-
-    /// Starts `program` in `root` and wires up its pipes.
-    pub fn spawn(
-        name: &str,
-        program: &Path,
-        args: &[&str],
-        root: &Path,
-    ) -> anyhow::Result<(Arc<Self>, smol::channel::Receiver<ServerEvent>)> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW: a server is a pipe, not a console.
-            command.creation_flags(0x0800_0000);
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting {}", program.display()))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        if let Some(stderr) = child.stderr.take() {
-            let name = name.to_owned();
-            // A server that fills its stderr pipe with nobody reading blocks
-            // on the next write — and stops answering. Drained into the log.
-            std::thread::Builder::new()
-                .name("lyrel-lsp-stderr".into())
-                .spawn(move || {
-                    for line in BufReader::new(stderr).lines() {
-                        let Ok(line) = line else { break };
-                        log::debug!("lsp {name} stderr: {line}");
-                    }
-                })
-                .ok();
-        }
-        let (client, events) = Self::from_streams(name, stdout, stdin)?;
-        *client.child.lock().unwrap() = Some(child);
         Ok((client, events))
     }
 
@@ -219,7 +172,6 @@ impl LspClient {
                 pending,
                 out,
                 gate: Mutex::new(Some(Vec::new())),
-                child: Mutex::new(None),
                 guard: Mutex::new(None),
                 exited,
             }),
@@ -375,12 +327,6 @@ impl LspClient {
         if let Some(guard) = self.guard.lock().unwrap().take() {
             let _ = guard.kill();
         }
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
     }
 
     /// Requests asynchronous termination without blocking the calling thread.
@@ -388,17 +334,6 @@ impl LspClient {
     pub fn kill_async(&self) {
         // Dropping `StdioProcessGuard` invokes `control.kill_async()`.
         drop(self.guard.lock().unwrap().take());
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            std::thread::Builder::new()
-                .name("lyrel-lsp-reap".into())
-                .spawn(move || {
-                    if matches!(child.try_wait(), Ok(None)) {
-                        let _ = child.kill();
-                    }
-                    let _ = child.wait();
-                })
-                .ok();
-        }
     }
 
     /// Whether the process has already exited on its own.
@@ -406,39 +341,16 @@ impl LspClient {
         if self.exited.load(Ordering::SeqCst) {
             return true;
         }
-        if self.guard.lock().unwrap().is_some() {
-            return false;
-        }
-        match self.child.lock().unwrap().as_mut() {
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => true,
-        }
+        self.guard.lock().unwrap().is_none()
     }
 
     /// Reaps the process if it has exited, without killing it.
     pub fn reap_if_exited(&self) -> bool {
         if self.exited.load(Ordering::SeqCst) {
             drop(self.guard.lock().unwrap().take());
-            let mut slot = self.child.lock().unwrap();
-            if let Some(child) = slot.as_mut()
-                && !matches!(child.try_wait(), Ok(None))
-            {
-                slot.take();
-            }
             return true;
         }
-        if self.guard.lock().unwrap().is_some() {
-            return false;
-        }
-        let mut slot = self.child.lock().unwrap();
-        let exited = match slot.as_mut() {
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
-            None => return true,
-        };
-        if exited {
-            slot.take();
-        }
-        exited
+        self.guard.lock().unwrap().is_none()
     }
 }
 

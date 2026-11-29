@@ -708,6 +708,9 @@ pub enum EditorPanelEvent {
     },
     /// Jump to the dedicated Editor (Settings) page (triggered from the LSP status capsule).
     OpenEditorSettings,
+    /// Trigger the remote `lyrel-server` update flow when the connected remote
+    /// host does not support `lsp-process-v1`.
+    UpdateRemoteServer,
 }
 
 #[derive(Clone, Copy)]
@@ -757,6 +760,7 @@ pub struct EditorPanelState {
     pub(crate) lsp_nav_task: Option<gpui_kit::Task<()>>,
     pub(crate) lsp_references_task: Option<gpui_kit::Task<()>>,
     pub(crate) lsp_format_task: Option<gpui_kit::Task<()>>,
+    pub(crate) lsp_rename_task: Option<gpui_kit::Task<()>>,
     /// Per-panel sequence counter & task handle for `workspace/symbol` so
     /// concurrent queries in two windows never cancel or overwrite each other.
     pub(crate) lsp_workspace_symbol_seq: u64,
@@ -786,6 +790,7 @@ impl EditorPanelState {
             lsp_nav_task: None,
             lsp_references_task: None,
             lsp_format_task: None,
+            lsp_rename_task: None,
             lsp_workspace_symbol_seq: 0,
             lsp_workspace_symbol_task: None,
         }
@@ -3486,13 +3491,16 @@ impl EditorPanelState {
                                     if has_override {
                                         let editor = editor.clone();
                                         menu = menu
-                                            .item(PopupMenuItem::new("Auto Detect").on_click(
-                                                move |_, _, cx| {
+                                            .item(
+                                                PopupMenuItem::new(t(
+                                                    L10nKey::EditorLanguageAutoDetect,
+                                                ))
+                                                .on_click(move |_, _, cx| {
                                                     let _ = editor.update(cx, |this, cx| {
                                                         this.set_buffer_language(buf_id, None, cx);
                                                     });
-                                                },
-                                            ))
+                                                }),
+                                            )
                                             .separator();
                                     }
                                     for opt in crate::highlighter::supported_languages() {

@@ -196,6 +196,7 @@ impl EditorPanelState {
         window_handle: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
+        self.lsp_opt_in_if_on_demand(f, cx);
         let visible = f.popups.read(cx).signature_visible();
         self.request_signature_help(
             f,
