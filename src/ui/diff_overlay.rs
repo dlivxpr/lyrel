@@ -101,6 +101,11 @@ pub(crate) struct DiffOverlayState {
     /// [`crate::ui::diff_list`]. Rebuilt only when [`RowsKey`] changes.
     pub(crate) rows: Rc<Vec<DiffRow>>,
     rows_key: Option<RowsKey>,
+    /// Per-overlay syntax-highlight cache for standard Git diffs and
+    /// content-aware diffs; lazily populated per visible file and invalidated
+    /// on theme or snapshot changes.
+    pub(crate) highlight_cache:
+        Rc<std::cell::RefCell<crate::ui::diff_highlight::DiffHighlightCache>>,
     measurement: Option<DiffMeasurement>,
     /// The [`ScmData`](crate::ui::scm::data::ScmData) epoch this patch was
     /// read at, for the two sources that can go stale.
@@ -230,6 +235,9 @@ impl LyrelApp {
                 .with_uniform_item_height(DIFF_LINE_H),
             rows: Rc::new(Vec::new()),
             rows_key: None,
+            highlight_cache: Rc::new(std::cell::RefCell::new(
+                crate::ui::diff_highlight::DiffHighlightCache::default(),
+            )),
             measurement: None,
             epoch: None,
         });
@@ -709,6 +717,7 @@ impl LyrelApp {
             // replaced. Bumping the epoch also fences late landings from
             // reads still out.
             overlay.content.clear();
+            overlay.highlight_cache.borrow_mut().clear();
             overlay.content_epoch = overlay.content_epoch.wrapping_add(1);
             // The rows it was drawn against are gone. A range that survived
             // would keep its coordinates and quietly cover other code.
@@ -1323,6 +1332,7 @@ impl LyrelApp {
             };
             if retired {
                 overlay.content.clear();
+                overlay.highlight_cache.borrow_mut().clear();
                 overlay.content_epoch = overlay.content_epoch.wrapping_add(1);
                 invalidated = true;
             }
@@ -1735,11 +1745,14 @@ impl LyrelApp {
             sel: overlay.selection.clone().map(Rc::new),
             selecting: overlay.selecting,
         };
+        let highlight_ctx = Rc::new(overlay.highlight_context(cx));
         let body = gpui_kit::list(list.clone(), move |ix, _window, cx| {
             #[cfg(all(test, unix))]
             row_probe::record();
             match rows.get(ix) {
-                Some(row) => diff_row_element(row, ix, &drag, &font, &snap, &app, cx),
+                Some(row) => {
+                    diff_row_element(row, ix, &drag, &highlight_ctx, &font, &snap, &app, cx)
+                }
                 // The list is spliced in step with `rows`, so this is
                 // unreachable — and an empty row is a better answer to a bug
                 // than an index panic in a paint.
@@ -2018,11 +2031,121 @@ fn hunk_rule(cx: &gpui_kit::App) -> Hsla {
     hairline(cx)
 }
 
+impl DiffOverlayState {
+    fn highlight_context(&self, cx: &gpui_kit::App) -> DiffHighlightContext {
+        DiffHighlightContext {
+            enabled: cx
+                .try_global::<Config>()
+                .map(|cfg| cfg.editor_diff_syntax_highlight)
+                .unwrap_or(true),
+            theme: cx.theme().highlight_theme.clone(),
+            cache: Rc::clone(&self.highlight_cache),
+            preview: self
+                .preview
+                .as_ref()
+                .and_then(|(_, file)| file.as_ref().map(Arc::clone)),
+            content: self.content.clone(),
+        }
+    }
+}
+
+struct DiffHighlightContext {
+    enabled: bool,
+    theme: Arc<gpui_kit::component::highlighter::HighlightTheme>,
+    cache: Rc<std::cell::RefCell<crate::ui::diff_highlight::DiffHighlightCache>>,
+    preview: Option<Arc<FileDiff>>,
+    content: HashMap<String, ContentState>,
+}
+
+enum RowHighlights {
+    None,
+    Standard(Arc<crate::ui::diff_highlight::FileDiffHighlights>),
+    Content(Arc<crate::ui::diff_highlight::ContentDiffHighlights>),
+}
+
+impl DiffHighlightContext {
+    fn for_standard(&self, snap: &Arc<DiffSnapshot>, at: &RowAt) -> RowHighlights {
+        if !self.enabled {
+            return RowHighlights::None;
+        }
+        let file = self
+            .preview
+            .as_deref()
+            .filter(|f| f.path == at.path.as_ref())
+            .or_else(|| snap.files.iter().find(|f| f.path == at.path.as_ref()));
+        let Some(file) = file else {
+            return RowHighlights::None;
+        };
+        let snap_ptr = Arc::as_ptr(snap) as usize;
+        let preview_ptr = self.preview.as_ref().map(|p| Arc::as_ptr(p) as usize);
+        let hl = self
+            .cache
+            .borrow_mut()
+            .standard_file(file, snap_ptr, preview_ptr, &self.theme);
+        RowHighlights::Standard(hl)
+    }
+
+    fn for_content(&self, at: &RowAt) -> RowHighlights {
+        if !self.enabled {
+            return RowHighlights::None;
+        }
+        let Some(ContentState::Ready(cf)) = self.content.get(at.path.as_ref()) else {
+            return RowHighlights::None;
+        };
+        let hl = self
+            .cache
+            .borrow_mut()
+            .content_file(at.path.as_ref(), cf, &self.theme);
+        RowHighlights::Content(hl)
+    }
+}
+
+impl RowHighlights {
+    fn split_cell(
+        &self,
+        hunk: usize,
+        cell: &SplitCell,
+        side: Side,
+    ) -> &[crate::ui::diff_highlight::HighlightRun] {
+        match self {
+            RowHighlights::None => &[],
+            RowHighlights::Standard(hl) => hl.line_runs(hunk, cell.line, side),
+            RowHighlights::Content(hl) => hl.line_runs(cell.no, side),
+        }
+    }
+
+    fn unified_row(
+        &self,
+        hunk: usize,
+        row: &UnifiedRow,
+    ) -> &[crate::ui::diff_highlight::HighlightRun] {
+        match self {
+            RowHighlights::None => &[],
+            RowHighlights::Standard(hl) => {
+                let side = match row.kind {
+                    LineKind::Removed => Side::Old,
+                    LineKind::Added | LineKind::Context => Side::New,
+                };
+                hl.line_runs(hunk, row.line, side)
+            }
+            RowHighlights::Content(hl) => {
+                let (no, side) = match row.kind {
+                    LineKind::Removed => (row.old, Side::Old),
+                    LineKind::Added | LineKind::Context => (row.new, Side::New),
+                };
+                hl.line_runs(no, side)
+            }
+        }
+    }
+}
+
 /// One row, inset the way every row in the list is.
+#[allow(clippy::too_many_arguments)]
 fn diff_row_element(
     row: &DiffRow,
     ix: usize,
     drag: &Drag,
+    highlight_ctx: &DiffHighlightContext,
     font: &SharedString,
     snap: &Arc<DiffSnapshot>,
     app: &gpui_kit::WeakEntity<LyrelApp>,
@@ -2052,37 +2175,49 @@ fn diff_row_element(
         // The lines run the full width of the list. A diff is read as a
         // column of code, and code that is inset from both sides reads as a
         // quotation of itself.
-        DiffRow::Split { row, at } => copy_menu(
-            diff_split_row(row, at, drag, font, app, cx),
-            ix,
-            at,
-            drag,
-            app,
-        ),
-        DiffRow::Unified { row, at } => copy_menu(
-            diff_unified_row(row, at, drag, font, app, cx),
-            ix,
-            at,
-            drag,
-            app,
-        ),
+        DiffRow::Split { row, at } => {
+            let hl = highlight_ctx.for_standard(snap, at);
+            copy_menu(
+                diff_split_row(row, at, drag, &hl, font, app, cx),
+                ix,
+                at,
+                drag,
+                app,
+            )
+        }
+        DiffRow::Unified { row, at } => {
+            let hl = highlight_ctx.for_standard(snap, at);
+            copy_menu(
+                diff_unified_row(row, at, drag, &hl, font, app, cx),
+                ix,
+                at,
+                drag,
+                app,
+            )
+        }
         // Content-aware block lines are the same grids the line views draw;
         // only the surrounding block chrome is new. Selection and copy work
         // through the same row ids and the synthesized patch file.
-        DiffRow::ContentSplit { row, at } => copy_menu(
-            diff_split_row(row, at, drag, font, app, cx),
-            ix,
-            at,
-            drag,
-            app,
-        ),
-        DiffRow::ContentUnified { row, at } => copy_menu(
-            diff_unified_row(row, at, drag, font, app, cx),
-            ix,
-            at,
-            drag,
-            app,
-        ),
+        DiffRow::ContentSplit { row, at } => {
+            let hl = highlight_ctx.for_content(at);
+            copy_menu(
+                diff_split_row(row, at, drag, &hl, font, app, cx),
+                ix,
+                at,
+                drag,
+                app,
+            )
+        }
+        DiffRow::ContentUnified { row, at } => {
+            let hl = highlight_ctx.for_content(at);
+            copy_menu(
+                diff_unified_row(row, at, drag, &hl, font, app, cx),
+                ix,
+                at,
+                drag,
+                app,
+            )
+        }
         DiffRow::ContentBlock(head) => padded(content_block_row(head, font, app, cx)),
         DiffRow::ContentAnchor(head) => padded(content_anchor_row(head, font, app, cx)),
         DiffRow::ContentElided { count } => padded(note_row(
@@ -2611,6 +2746,7 @@ fn diff_split_row(
     row: &SplitRow,
     at: &RowAt,
     drag: &Drag,
+    highlights: &RowHighlights,
     font: &SharedString,
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
@@ -2626,6 +2762,7 @@ fn diff_split_row(
             Side::Old,
             at,
             drag,
+            highlights,
             app,
             cx,
         ))
@@ -2635,6 +2772,7 @@ fn diff_split_row(
             Side::New,
             at,
             drag,
+            highlights,
             app,
             cx,
         ))
@@ -2645,6 +2783,7 @@ fn diff_split_cell(
     side: Side,
     at: &RowAt,
     drag: &Drag,
+    highlights: &RowHighlights,
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
 ) -> AnyElement {
@@ -2675,6 +2814,11 @@ fn diff_split_cell(
         true => Some(cx.theme().selection),
         false => tint,
     };
+    let prefix_bytes = marker.len() + 1;
+    let rendered = format!("{marker} {}", cell.text);
+    let runs = highlights.split_cell(at.id.hunk, cell, side);
+    let styled_text =
+        crate::ui::diff_highlight::build_styled_diff_text(rendered, runs, prefix_bytes);
     diff_row_drag(base, at, Some(side), drag, app)
         .when_some(fill, |row, bg| row.bg(bg))
         .child(
@@ -2686,13 +2830,7 @@ fn diff_split_cell(
                 .text_color(cx.theme().muted_foreground)
                 .child(cell.no.map(|n| n.to_string()).unwrap_or_default()),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(format!("{marker} {}", cell.text)),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(styled_text))
         .into_any_element()
 }
 
@@ -2713,6 +2851,7 @@ fn diff_unified_row(
     row: &UnifiedRow,
     at: &RowAt,
     drag: &Drag,
+    highlights: &RowHighlights,
     font: &SharedString,
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
@@ -2735,6 +2874,8 @@ fn diff_unified_row(
         true => Some(cx.theme().selection),
         false => tint,
     };
+    let runs = highlights.unified_row(at.id.hunk, row);
+    let styled_text = crate::ui::diff_highlight::build_styled_diff_text(row.text.clone(), runs, 0);
     diff_row_drag(h_flex(), at, None, drag, app)
         .w_full()
         .h(DIFF_LINE_H)
@@ -2762,7 +2903,7 @@ fn diff_unified_row(
                 .text_color(marker_color)
                 .child(unified_marker(row.kind)),
         )
-        .child(div().flex_1().min_w_0().truncate().child(row.text.clone()))
+        .child(div().flex_1().min_w_0().truncate().child(styled_text))
 }
 
 /// Which layout the overlay draws. One setting for the window, not one per
@@ -4575,6 +4716,9 @@ mod selection_gpui_tests {
                     .with_uniform_item_height(DIFF_LINE_H),
                 rows: Rc::new(Vec::new()),
                 rows_key: None,
+                highlight_cache: Rc::new(std::cell::RefCell::new(
+                    crate::ui::diff_highlight::DiffHighlightCache::default(),
+                )),
                 measurement: None,
                 epoch: None,
             });
@@ -6554,5 +6698,565 @@ mod content_view_tests {
             ),
             "a dead link must not present a stale version: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod highlight_gpui_tests {
+    use super::*;
+    use crate::ui::app::{render_probe, test_window};
+    use crate::ui::diff_highlight::{MAX_HIGHLIGHT_LINE_BYTES, offset_runs_for_prefix};
+    use crate::ui::pane::{Pane, PaneSlot};
+    use crate::ui::pending_pane::{PendingPane, PendingSpawn};
+    use crate::ui::scm::diff::{DiffLine, Hunk};
+    use gpui_kit::component::input::HighlightStyleResolver as _;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use lyrel_ui_base::host_ops::HostId;
+
+    fn harness_with_tab(cx: &mut TestAppContext) -> (Entity<LyrelApp>, VisualTestContext) {
+        let (app, mut vcx) = test_window::harness(cx);
+        app.update_in(&mut vcx, |app, _, cx| {
+            let pending = cx.new(|cx| {
+                PendingPane::new(
+                    "test-highlight",
+                    PendingSpawn {
+                        workspace: None,
+                        working_directory: None,
+                        restore_pane: None,
+                        shell: None,
+                        agent: None,
+                        agent_session_id: None,
+                        agent_launch_argv: None,
+                        agent_session_scope: None,
+                        agent_title: None,
+                        run_on_land: None,
+                        owner: None,
+                        font_size: 14.0,
+                    },
+                    cx,
+                )
+            });
+            app.tabs
+                .push(crate::ui::tab::Tab::new(Pane::leaf(PaneSlot::Connecting(
+                    pending,
+                ))));
+            app.tabs.select(0);
+        });
+        (app, vcx)
+    }
+
+    fn frame(app: &Entity<LyrelApp>, vcx: &mut VisualTestContext) {
+        render_probe::arm(10_000);
+        app.update_in(vcx, |_, _, cx| cx.notify());
+        vcx.background_executor.run_until_parked();
+    }
+
+    fn sample_rust_snapshot() -> Arc<DiffSnapshot> {
+        Arc::new(DiffSnapshot {
+            root: PathBuf::from("/virtual-patch"),
+            source: DiffSource::Patch {
+                id: "syntax-highlight-test".into(),
+                label: None,
+            },
+            branch: "main".into(),
+            files: vec![FileDiff {
+                path: "src/example.rs".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                added: 2,
+                removed: 1,
+                binary: false,
+                truncated: None,
+                hunks: vec![Hunk {
+                    header: "@@ -1,3 +1,4 @@".into(),
+                    lines: vec![
+                        DiffLine {
+                            kind: LineKind::Context,
+                            old_no: Some(1),
+                            new_no: Some(1),
+                            text: "fn compute() -> i32 {".into(),
+                        },
+                        DiffLine {
+                            kind: LineKind::Removed,
+                            old_no: Some(2),
+                            new_no: None,
+                            text: "\tlet old_val = 1;".into(),
+                        },
+                        DiffLine {
+                            kind: LineKind::Added,
+                            old_no: None,
+                            new_no: Some(2),
+                            text: "\tlet new_val = 2;".into(),
+                        },
+                        DiffLine {
+                            kind: LineKind::Added,
+                            old_no: None,
+                            new_no: Some(3),
+                            text: "\tnew_val".into(),
+                        },
+                        DiffLine {
+                            kind: LineKind::Context,
+                            old_no: Some(3),
+                            new_no: Some(4),
+                            text: "}".into(),
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn standard_diff_split_and_unified_highlight_with_tabs_and_markers(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness_with_tab(cx);
+        let snap = sample_rust_snapshot();
+
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Split;
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = true;
+            app.update(cx, |this, cx| {
+                this.open_supplied_diff(
+                    HostId::LOCAL,
+                    Arc::clone(&snap),
+                    Some("src/example.rs".into()),
+                    window,
+                    cx,
+                );
+                let active = this.tabs.active_index();
+                this.tabs[active]
+                    .diff_overlay
+                    .as_mut()
+                    .unwrap()
+                    .expanded
+                    .insert("src/example.rs".into(), true);
+            });
+        });
+        frame(&app, &mut vcx);
+
+        // Verify Split mode highlights both old (Unicode `− `) and new (ASCII `+ `) tabbed lines.
+        vcx.update(|_, cx| {
+            let keyword_color = cx
+                .theme()
+                .highlight_theme
+                .style("keyword")
+                .and_then(|s| s.color);
+            let app_ref = app.read(cx);
+            let overlay = app_ref.tabs[app_ref.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let hctx = overlay.highlight_context(cx);
+
+            let (split_row, at) = overlay
+                .rows
+                .iter()
+                .find_map(|r| match r {
+                    DiffRow::Split { row, at }
+                        if row.left.as_ref().is_some_and(|c| c.changed)
+                            && row.right.as_ref().is_some_and(|c| c.changed) =>
+                    {
+                        Some((row, at))
+                    }
+                    _ => None,
+                })
+                .expect("changed split row");
+
+            let hl = hctx.for_standard(&snap, at);
+            let left = split_row.left.as_ref().unwrap();
+            let left_runs = hl.split_cell(at.id.hunk, left, Side::Old);
+            let left_rendered = format!("− {}", left.text);
+            let left_shifted = offset_runs_for_prefix(left_runs, "−".len() + 1, &left_rendered);
+            assert!(
+                left_shifted
+                    .iter()
+                    .any(|(r, s)| &left_rendered[r.clone()] == "let" && s.color == keyword_color),
+                "expected split removed cell to align `let` after Unicode `− ` + tab expansion"
+            );
+
+            let right = split_row.right.as_ref().unwrap();
+            let right_runs = hl.split_cell(at.id.hunk, right, Side::New);
+            let right_rendered = format!("+ {}", right.text);
+            let right_shifted = offset_runs_for_prefix(right_runs, "+".len() + 1, &right_rendered);
+            assert!(
+                right_shifted
+                    .iter()
+                    .any(|(r, s)| &right_rendered[r.clone()] == "let" && s.color == keyword_color),
+                "expected split added cell to align `let` after ASCII `+ ` + tab expansion"
+            );
+        });
+
+        // Switch to Unified mode and verify unified rows highlight accurately.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Unified;
+        });
+        frame(&app, &mut vcx);
+
+        vcx.update(|_, cx| {
+            let keyword_color = cx
+                .theme()
+                .highlight_theme
+                .style("keyword")
+                .and_then(|s| s.color);
+            let app_ref = app.read(cx);
+            let overlay = app_ref.tabs[app_ref.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let hctx = overlay.highlight_context(cx);
+
+            let (unified, at) = overlay
+                .rows
+                .iter()
+                .find_map(|r| match r {
+                    DiffRow::Unified { row, at } if row.kind == LineKind::Added => Some((row, at)),
+                    _ => None,
+                })
+                .expect("added unified row");
+
+            let hl = hctx.for_standard(&snap, at);
+            let runs = hl.unified_row(at.id.hunk, unified);
+            assert!(
+                runs.iter()
+                    .any(|(r, s)| &unified.text[r.clone()] == "let" && s.color == keyword_color),
+                "expected unified added row to highlight `let` with tab expansion"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn content_aware_diff_highlights_old_and_new_lines_with_active_theme(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness_with_tab(cx);
+        let old_src = "/* header\n   comment */\nfn alpha() -> i32 {\n    let a = 1;\n    a\n}\n";
+        let new_src = "/* header\n   comment */\nfn alpha() -> i32 {\n    let a = 2;\n    a\n}\n";
+
+        let structural = lyrel_content_diff::structural_diff(
+            lyrel_content_diff::language_for_path("src/alpha.rs").unwrap(),
+            old_src,
+            new_src,
+        )
+        .expect("structural diff parses Rust");
+        let file = FileDiff {
+            path: "src/alpha.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            added: 1,
+            removed: 1,
+            binary: false,
+            truncated: None,
+            hunks: vec![Hunk {
+                header: "@@ -3,4 +3,4 @@".into(),
+                lines: vec![
+                    DiffLine {
+                        kind: LineKind::Context,
+                        old_no: Some(3),
+                        new_no: Some(3),
+                        text: "fn alpha() -> i32 {".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Removed,
+                        old_no: Some(4),
+                        new_no: None,
+                        text: "    let a = 1;".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Added,
+                        old_no: None,
+                        new_no: Some(4),
+                        text: "    let a = 2;".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Context,
+                        old_no: Some(5),
+                        new_no: Some(5),
+                        text: "    a".into(),
+                    },
+                ],
+            }],
+        };
+        let content_file = Arc::new(ContentFile {
+            file: Arc::new(file.clone()),
+            diff: Arc::new(structural),
+            old_text: Arc::from(old_src),
+            new_text: Arc::from(new_src),
+        });
+        let snap = Arc::new(DiffSnapshot {
+            root: PathBuf::from("/virtual-content"),
+            source: DiffSource::Head,
+            branch: "main".into(),
+            files: vec![file],
+            ..Default::default()
+        });
+
+        vcx.update(|_window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Content;
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = true;
+            app.update(cx, |this, cx| {
+                let active = this.tabs.active_index();
+                let mut expanded = HashMap::new();
+                expanded.insert("src/alpha.rs".into(), true);
+                let mut content = HashMap::new();
+                content.insert(
+                    "src/alpha.rs".into(),
+                    ContentState::Ready(Arc::clone(&content_file)),
+                );
+                this.tabs[active].diff_overlay = Some(DiffOverlayState {
+                    host_id: HostId::LOCAL,
+                    cwd: PathBuf::from("/virtual-content"),
+                    source: DiffSource::Head,
+                    focus_handle: cx.focus_handle(),
+                    load: DiffLoad::Ready(Arc::clone(&snap)),
+                    loading: false,
+                    expanded,
+                    focus: Some("src/alpha.rs".into()),
+                    preview: None,
+                    preview_loading: None,
+                    selection: None,
+                    selecting: false,
+                    content,
+                    content_epoch: 0,
+                    content_host: lyrel_ui_base::host_registry::HostRegistry::lookup(
+                        cx,
+                        HostId::LOCAL,
+                    )
+                    .as_ref()
+                    .map(Arc::downgrade),
+                    list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(256.))
+                        .with_uniform_item_height(DIFF_LINE_H),
+                    rows: Rc::new(Vec::new()),
+                    rows_key: None,
+                    highlight_cache: Rc::new(std::cell::RefCell::new(
+                        crate::ui::diff_highlight::DiffHighlightCache::default(),
+                    )),
+                    measurement: None,
+                    epoch: None,
+                });
+                this.tabs[active].reveal_diff();
+            });
+        });
+        frame(&app, &mut vcx);
+
+        vcx.update(|_, cx| {
+            let keyword_color = cx
+                .theme()
+                .highlight_theme
+                .style("keyword")
+                .and_then(|s| s.color);
+            let app_ref = app.read(cx);
+            let overlay = app_ref.tabs[app_ref.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let hctx = overlay.highlight_context(cx);
+
+            let (split_row, at) = overlay
+                .rows
+                .iter()
+                .find_map(|r| match r {
+                    DiffRow::ContentSplit { row, at }
+                        if row.left.as_ref().is_some_and(|c| c.changed)
+                            && row.right.as_ref().is_some_and(|c| c.changed) =>
+                    {
+                        Some((row, at))
+                    }
+                    _ => None,
+                })
+                .expect("changed content split row");
+
+            let hl = hctx.for_content(at);
+            let left = split_row.left.as_ref().unwrap();
+            let right = split_row.right.as_ref().unwrap();
+            let left_runs = hl.split_cell(at.id.hunk, left, Side::Old);
+            let right_runs = hl.split_cell(at.id.hunk, right, Side::New);
+
+            assert!(
+                left_runs
+                    .iter()
+                    .any(|(r, s)| &left.text[r.clone()] == "let" && s.color == keyword_color),
+                "expected content-aware old line to highlight `let` with active theme color"
+            );
+            assert!(
+                right_runs
+                    .iter()
+                    .any(|(r, s)| &right.text[r.clone()] == "let" && s.color == keyword_color),
+                "expected content-aware new line to highlight `let` with active theme color"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn toggling_diff_syntax_highlight_setting_switches_highlighting_on_and_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx) = harness_with_tab(cx);
+        let snap = sample_rust_snapshot();
+
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Split;
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = true;
+            app.update(cx, |this, cx| {
+                this.open_supplied_diff(
+                    HostId::LOCAL,
+                    Arc::clone(&snap),
+                    Some("src/example.rs".into()),
+                    window,
+                    cx,
+                );
+                let active = this.tabs.active_index();
+                this.tabs[active]
+                    .diff_overlay
+                    .as_mut()
+                    .unwrap()
+                    .expanded
+                    .insert("src/example.rs".into(), true);
+            });
+        });
+        frame(&app, &mut vcx);
+
+        let highlighted_count = |vcx: &mut VisualTestContext| -> usize {
+            vcx.update(|_, cx| {
+                let app_ref = app.read(cx);
+                let overlay = app_ref.tabs[app_ref.tabs.active_index()]
+                    .diff_overlay
+                    .as_ref()
+                    .unwrap();
+                let hctx = overlay.highlight_context(cx);
+                overlay
+                    .rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        DiffRow::Split { row, at } => {
+                            let hl = hctx.for_standard(&snap, at);
+                            let right = row.right.as_ref()?;
+                            Some(hl.split_cell(at.id.hunk, right, Side::New).len())
+                        }
+                        _ => None,
+                    })
+                    .sum()
+            })
+        };
+
+        assert!(
+            highlighted_count(&mut vcx) > 0,
+            "diff highlighting should produce spans when enabled"
+        );
+
+        // Turn OFF.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = false;
+        });
+        frame(&app, &mut vcx);
+        assert_eq!(
+            highlighted_count(&mut vcx),
+            0,
+            "diff highlighting must produce zero spans when disabled"
+        );
+
+        // Turn back ON.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = true;
+        });
+        frame(&app, &mut vcx);
+        assert!(
+            highlighted_count(&mut vcx) > 0,
+            "diff highlighting should resume cleanly when re-enabled"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn circuit_breaker_degrades_minified_line_to_plain_text_in_overlay(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness_with_tab(cx);
+        let minified = format!(
+            "const bundle = \"{}\";",
+            "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 128)
+        );
+        let snap = Arc::new(DiffSnapshot {
+            root: PathBuf::from("/virtual-minified"),
+            source: DiffSource::Patch {
+                id: "minified-test".into(),
+                label: None,
+            },
+            branch: "main".into(),
+            files: vec![FileDiff {
+                path: "dist/app.js".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                added: 2,
+                removed: 0,
+                binary: false,
+                truncated: None,
+                hunks: vec![Hunk {
+                    header: "@@ -0,0 +1,2 @@".into(),
+                    lines: vec![
+                        DiffLine {
+                            kind: LineKind::Added,
+                            old_no: None,
+                            new_no: Some(1),
+                            text: "const ok = 1;".into(),
+                        },
+                        DiffLine {
+                            kind: LineKind::Added,
+                            old_no: None,
+                            new_no: Some(2),
+                            text: minified,
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        });
+
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().diff_view = DiffViewMode::Unified;
+            cx.global_mut::<Config>().editor_diff_syntax_highlight = true;
+            app.update(cx, |this, cx| {
+                this.open_supplied_diff(
+                    HostId::LOCAL,
+                    Arc::clone(&snap),
+                    Some("dist/app.js".into()),
+                    window,
+                    cx,
+                );
+                let active = this.tabs.active_index();
+                this.tabs[active]
+                    .diff_overlay
+                    .as_mut()
+                    .unwrap()
+                    .expanded
+                    .insert("dist/app.js".into(), true);
+            });
+        });
+        frame(&app, &mut vcx);
+
+        vcx.update(|_, cx| {
+            let app_ref = app.read(cx);
+            let overlay = app_ref.tabs[app_ref.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let hctx = overlay.highlight_context(cx);
+
+            let unified_rows: Vec<(&UnifiedRow, &RowAt)> = overlay
+                .rows
+                .iter()
+                .filter_map(|r| match r {
+                    DiffRow::Unified { row, at } => Some((row, at)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(unified_rows.len(), 2);
+
+            let hl = hctx.for_standard(&snap, unified_rows[0].1);
+            assert!(
+                !hl.unified_row(unified_rows[0].1.id.hunk, unified_rows[0].0)
+                    .is_empty(),
+                "normal JS line should still highlight"
+            );
+            assert!(
+                hl.unified_row(unified_rows[1].1.id.hunk, unified_rows[1].0)
+                    .is_empty(),
+                "ultra-long minified line must degrade to plain text"
+            );
+        });
     }
 }
