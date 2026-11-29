@@ -62,6 +62,16 @@ impl LyrelApp {
                 self.file_tree_apply_fs_events(*host, paths, cx);
                 let changed: Vec<PathBuf> = paths.iter().cloned().collect();
                 self.reload_html_previews_for_paths(*host, &changed, cx);
+                if let Some(shared_host) =
+                    lyrel_ui_base::host_registry::HostRegistry::lookup(cx, *host)
+                {
+                    lyrel_workbench_editor::lsp::LspStore::notify_watched_paths(
+                        *host,
+                        shared_host,
+                        changed,
+                        cx,
+                    );
+                }
             }
             FileTreeEvent::CdHere { dir } => self.file_tree_cd(dir, window, cx),
             FileTreeEvent::AttachToAgent { path } => self.attach_path_to_agent(path, "", cx),

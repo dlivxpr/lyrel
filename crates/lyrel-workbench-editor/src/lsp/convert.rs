@@ -208,6 +208,48 @@ pub fn offsets_to_lsp_range(rope: &Rope, range: Range<usize>, enc: Encoding) -> 
     )
 }
 
+/// Convert a sequence of incremental `gpui-kit` [`InputEdit`]s (paired with the
+/// post-edit [`Rope`] snapshot after each edit, in application order) starting
+/// from `base` into LSP incremental [`lsp_types::TextDocumentContentChangeEvent`]s
+/// in the server's negotiated [`Encoding`].
+///
+/// Returns `None` if `edits` is empty, any edit's byte bounds are out of range,
+/// or the final post-edit rope does not match `expected_final`, signaling the
+/// caller to fall back to a full-document `didChange`.
+pub fn input_edits_to_lsp(
+    base: &Rope,
+    edits: &[(gpui_kit::component::input::InputEdit, Rope)],
+    expected_final: &Rope,
+    enc: Encoding,
+) -> Option<Vec<lsp_types::TextDocumentContentChangeEvent>> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut changes = Vec::with_capacity(edits.len());
+    let mut current = base;
+    for (edit, after) in edits {
+        if edit.start_byte > edit.old_end_byte
+            || edit.old_end_byte > current.len()
+            || edit.start_byte > edit.new_end_byte
+            || edit.new_end_byte > after.len()
+        {
+            return None;
+        }
+        let range = offsets_to_lsp_range(current, edit.start_byte..edit.old_end_byte, enc);
+        let text = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+        changes.push(lsp_types::TextDocumentContentChangeEvent {
+            range: Some(range),
+            range_length: None,
+            text,
+        });
+        current = after;
+    }
+    if current != expected_final {
+        return None;
+    }
+    Some(changes)
+}
+
 /// A completion's snippet as the plain text it would expand to with every
 /// placeholder left at its default. The editor has no snippet engine; this
 /// is what it inserts instead of `${1:x}` litter.
@@ -433,5 +475,55 @@ mod tests {
         assert_eq!(snippet_to_plain("cost: \\$5 ${TM_FILENAME}"), "cost: $5 ");
         assert_eq!(snippet_to_plain("a $ b"), "a $ b");
         assert_eq!(snippet_to_plain("x${1}y"), "xy");
+    }
+
+    #[test]
+    fn input_edits_convert_to_incremental_lsp_changes_across_encodings() {
+        use gpui_kit::component::input::InputEdit;
+
+        // "let 🎉x = 1;\n" -> replace "x" (bytes 8..9) with "yz" -> "let 🎉yz = 1;\n"
+        let base = Rope::from("let 🎉x = 1;\n");
+        let after1 = Rope::from("let 🎉yz = 1;\n");
+        let start = "let 🎉".len(); // 8 bytes, UTF-16 col 6, UTF-32 col 5
+        let edit1 = InputEdit {
+            start_byte: start,
+            old_end_byte: start + 1,
+            new_end_byte: start + 2,
+            start_position: base.offset_to_point(start),
+            old_end_position: base.offset_to_point(start + 1),
+            new_end_position: after1.offset_to_point(start + 2),
+        };
+        // Second edit in the same batch: insert "\n// end" at end of file.
+        let after2 = Rope::from("let 🎉yz = 1;\n// end");
+        let eof = after1.len();
+        let edit2 = InputEdit {
+            start_byte: eof,
+            old_end_byte: eof,
+            new_end_byte: after2.len(),
+            start_position: after1.offset_to_point(eof),
+            old_end_position: after1.offset_to_point(eof),
+            new_end_position: after2.offset_to_point(after2.len()),
+        };
+        let batch = vec![(edit1, after1.clone()), (edit2, after2.clone())];
+
+        let utf16 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf16).unwrap();
+        assert_eq!(utf16.len(), 2);
+        assert_eq!(utf16[0].range, Some(LspRange::new(pos(0, 6), pos(0, 7))));
+        assert_eq!(utf16[0].text, "yz");
+        assert_eq!(utf16[1].range, Some(LspRange::new(pos(1, 0), pos(1, 0))));
+        assert_eq!(utf16[1].text, "// end");
+
+        let utf8 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf8).unwrap();
+        assert_eq!(utf8[0].range, Some(LspRange::new(pos(0, 8), pos(0, 9))));
+
+        let utf32 = input_edits_to_lsp(&base, &batch, &after2, Encoding::Utf32).unwrap();
+        assert_eq!(utf32[0].range, Some(LspRange::new(pos(0, 5), pos(0, 6))));
+
+        // Mismatched final text forces fallback (`None`).
+        assert!(
+            input_edits_to_lsp(&base, &batch, &Rope::from("different"), Encoding::Utf16).is_none()
+        );
+        // Empty batch forces fallback (`None`).
+        assert!(input_edits_to_lsp(&base, &[], &base, Encoding::Utf16).is_none());
     }
 }

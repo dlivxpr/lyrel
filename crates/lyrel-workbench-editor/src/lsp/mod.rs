@@ -28,6 +28,7 @@ pub mod rpc;
 pub mod servers;
 pub mod signature;
 pub mod symbols;
+pub mod watch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::Rope;
-use gpui_kit::component::input::EditorState;
+use gpui_kit::component::input::{EditorState, InputEdit};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Entity, EntityId, Global,
     Subscription, WeakEntity,
@@ -53,6 +54,7 @@ pub use self::client::{LspClient, ServerEvent};
 use self::convert::Encoding;
 use self::rpc::ResponseError;
 use self::servers::EffectiveServerSpec;
+pub use self::watch::{WatchedFileChangeKind, WatchedFileEvent};
 use crate::code_editor::BufferId;
 
 pub use self::editor::LspBuffer;
@@ -66,6 +68,10 @@ const CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How long typing must pause before the outline is asked for again. Longer
 /// than [`CHANGE_DEBOUNCE`]: nobody reads the breadcrumbs mid-word.
 const SYMBOLS_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// How long external file-watcher events are coalesced before forwarding
+/// `workspace/didChangeWatchedFiles` to active servers on that host.
+const WATCHED_FILES_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Crashes allowed within [`CRASH_WINDOW`] before a server is left down.
 const MAX_CRASHES: usize = 3;
@@ -195,6 +201,8 @@ pub struct WorkspaceLspSnapshot {
     pub host_supported: bool,
     pub errors: usize,
     pub warnings: usize,
+    /// True when two or more windows hold diverging unsaved edits for this file.
+    pub multi_window_conflict: bool,
     pub servers: Vec<ServerStatusEntry>,
 }
 
@@ -210,6 +218,11 @@ impl WorkspaceLspSnapshot {
         if !self.active {
             return t(L10nKey::LspCapsuleOffClickToStart).to_owned();
         }
+        let conflict_suffix = if self.multi_window_conflict {
+            format!(" · {}", t(L10nKey::LspCapsuleMultiWindowConflict))
+        } else {
+            String::new()
+        };
         if let Some(indexing) = self.servers.iter().find(|s| s.progress.is_some())
             && let Some(prog) = &indexing.progress
         {
@@ -217,7 +230,7 @@ impl WorkspaceLspSnapshot {
                 Some(pct) => format!("{} {pct}%", prog.title),
                 None => format!("{}…", prog.title),
             };
-            return format!("{} · {detail}", indexing.display_name);
+            return format!("{} · {detail}{conflict_suffix}", indexing.display_name);
         }
         let running: Vec<&ServerStatusEntry> = self
             .servers
@@ -231,7 +244,10 @@ impl WorkspaceLspSnapshot {
             } else {
                 first.display_name.clone()
             };
-            return format!("{name} · {}E {}W", self.errors, self.warnings);
+            return format!(
+                "{name} · {}E {}W{conflict_suffix}",
+                self.errors, self.warnings
+            );
         }
         if let Some(starting) = self
             .servers
@@ -288,7 +304,19 @@ struct Server {
     crashes: Vec<Instant>,
     idle_seq: u64,
     progress: BTreeMap<String, ServerProgressInfo>,
+    /// Dynamically registered `workspace/didChangeWatchedFiles` watchers keyed
+    /// by registration `id`.
+    watched_file_registrations: HashMap<String, Vec<watch::RegisteredWatcher>>,
     _tasks: Vec<gpui_kit::Task<()>>,
+}
+
+struct DocSubscriber {
+    app_id: EntityId,
+    buffer_id: BufferId,
+    input: WeakEntity<EditorState>,
+    popups: WeakEntity<popups::EditorPopups>,
+    app: WeakEntity<crate::code_editor::EditorPanelState>,
+    window: Option<AnyWindowHandle>,
 }
 
 struct Doc {
@@ -307,21 +335,30 @@ struct Doc {
     /// Optional explicit formatter server id from `LspLanguageConfig::formatter`.
     formatter_server_id: Option<String>,
     version: i32,
-    owner: WeakEntity<EditorState>,
-    popups: WeakEntity<popups::EditorPopups>,
-    owner_id: BufferId,
-    /// The window-level editor (`EditorPanelState`) that holds the owning buffer.
-    app_id: EntityId,
-    app: WeakEntity<crate::code_editor::EditorPanelState>,
-    /// Where the owning buffer is drawn, once known — edits the server asks
-    /// for are applied through it.
-    window: Option<AnyWindowHandle>,
+    /// Generation bumped on open/reopen to ignore stale discovery results.
+    discovery_seq: u64,
+    /// All open buffers across windows viewing this `(HostId, path)`.
+    subscribers: Vec<DocSubscriber>,
+    /// The `(app_id, buffer_id)` currently acting as the active sync writer.
+    writer: Option<(EntityId, BufferId)>,
+    /// Last saved/opened baseline text used to detect simultaneous diverging
+    /// unsaved edits across multiple windows.
+    baseline: Rope,
+    /// True when two or more subscribing buffers hold diverging unsaved edits.
+    diverged: bool,
     /// The text the servers last heard.
     sent: Option<Rope>,
+    /// Pending incremental edits from the current writer since `sent`.
+    pending_edits: Vec<(InputEdit, Rope)>,
+    /// Forces a full-document `didChange` on the next flush (e.g., writer switch).
+    needs_full_sync: bool,
     /// An edit the servers have not heard about yet.
     dirty: bool,
     change_seq: u64,
     symbols_seq: u64,
+    /// Retained handle for the in-flight `textDocument/documentSymbol` request
+    /// so a newer refresh cancels the previous one via `$/cancelRequest`.
+    symbols_task: Option<gpui_kit::Task<()>>,
     /// Per-server diagnostic buckets (keyed by `server_id`) with each server's
     /// negotiated position encoding and source-labeled diagnostics.
     diagnostics_by_server: HashMap<String, (Encoding, Vec<lsp_types::Diagnostic>)>,
@@ -330,6 +367,72 @@ struct Doc {
 }
 
 impl Doc {
+    fn has_subscriber(&self, buffer_id: BufferId) -> bool {
+        self.subscribers.iter().any(|s| s.buffer_id == buffer_id)
+    }
+
+    fn subscriber(&self, buffer_id: BufferId) -> Option<&DocSubscriber> {
+        self.subscribers.iter().find(|s| s.buffer_id == buffer_id)
+    }
+
+    fn subscriber_mut(&mut self, buffer_id: BufferId) -> Option<&mut DocSubscriber> {
+        self.subscribers
+            .iter_mut()
+            .find(|s| s.buffer_id == buffer_id)
+    }
+
+    fn active_writer(&self) -> Option<&DocSubscriber> {
+        if let Some((app_id, buf_id)) = self.writer
+            && let Some(sub) = self.subscribers.iter().find(|s| {
+                s.app_id == app_id && s.buffer_id == buf_id && s.input.upgrade().is_some()
+            })
+        {
+            return Some(sub);
+        }
+        self.subscribers
+            .iter()
+            .find(|s| s.input.upgrade().is_some())
+    }
+
+    fn writer_text(&self, cx: &App) -> Option<Rope> {
+        self.active_writer()
+            .and_then(|s| s.input.upgrade())
+            .map(|input| input.read(cx).text().clone())
+    }
+
+    fn recompute_divergence(&mut self, cx: &App) -> bool {
+        let unsaved: Vec<Rope> = self
+            .subscribers
+            .iter()
+            .filter_map(|s| s.input.upgrade().map(|i| i.read(cx).text().clone()))
+            .filter(|t| *t != self.baseline)
+            .collect();
+        let diverged = unsaved.len() >= 2 && unsaved.iter().skip(1).any(|t| *t != unsaved[0]);
+        let changed = self.diverged != diverged;
+        self.diverged = diverged;
+        changed
+    }
+
+    fn notify_all_subscribers(&self, cx: &mut App) {
+        let mut seen_apps = HashSet::new();
+        let mut apps = Vec::new();
+        for sub in &self.subscribers {
+            if let Some(input) = sub.input.upgrade() {
+                input.update(cx, |_, cx| cx.notify());
+            }
+            if seen_apps.insert(sub.app_id) {
+                apps.push(sub.app.clone());
+            }
+        }
+        if !apps.is_empty() {
+            cx.defer(move |cx| {
+                for app in apps {
+                    let _ = app.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
+    }
+
     fn recompute_problems(&mut self) {
         let mut errors = 0;
         let mut warnings = 0;
@@ -412,6 +515,9 @@ pub struct LspStore {
     windows: HashMap<EntityId, Resync>,
     /// Last seen activation modes to detect global config changes.
     last_modes: (LspActivationMode, LspActivationMode),
+    /// Debounced pending watched-file events per host.
+    watched_pending: HashMap<HostId, Vec<WatchedFileEvent>>,
+    watched_seq: HashMap<HostId, u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -791,78 +897,145 @@ impl LspStore {
         });
     }
 
-    /// Brings the documents one window's editor owns in line with the
-    /// buffers it has: opens the new ones, closes the ones that went away or
-    /// moved, and leaves the rest alone. Cheap when nothing changed.
+    /// Brings the documents one window's editor subscribes to in line with the
+    /// buffers it has: opens or subscribes to new ones, unsubscribes (and
+    /// closes when the last window leaves) ones that went away or moved, and
+    /// leaves the rest alone. Cheap when nothing changed.
     pub fn sync_window(app_id: EntityId, buffers: Vec<LspBuffer>, cx: &mut App) {
         if buffers.is_empty() && cx.try_global::<LspStore>().is_none() {
             return;
         }
         Self::update(cx, |store, cx| {
-            let stale: Vec<DocKey> = store
-                .docs
-                .iter()
-                .filter(|(key, doc)| {
-                    doc.owner.upgrade().is_none()
-                        || (doc.app_id == app_id
-                            && !buffers.iter().any(|b| {
-                                b.id == doc.owner_id
-                                    && b.host.id() == key.host
-                                    && b.path == key.path
-                            }))
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in stale {
+            let mut empty_docs: Vec<DocKey> = Vec::new();
+            let mut removed_subs: Vec<DocSubscriber> = Vec::new();
+            let mut writer_switched: Vec<DocKey> = Vec::new();
+
+            for (key, doc) in &mut store.docs {
+                let mut kept = Vec::with_capacity(doc.subscribers.len());
+                let mut removed_any = false;
+                for sub in std::mem::take(&mut doc.subscribers) {
+                    let alive = sub.input.upgrade().is_some();
+                    let still_in_window = sub.app_id != app_id
+                        || buffers.iter().any(|b| {
+                            b.id == sub.buffer_id && b.host.id() == key.host && b.path == key.path
+                        });
+                    if alive && still_in_window {
+                        kept.push(sub);
+                    } else {
+                        removed_any = true;
+                        removed_subs.push(sub);
+                    }
+                }
+                doc.subscribers = kept;
+                if doc.subscribers.is_empty() {
+                    empty_docs.push(key.clone());
+                } else if removed_any {
+                    let writer_alive = doc.writer.is_some_and(|(w_app, w_buf)| {
+                        doc.subscribers
+                            .iter()
+                            .any(|s| s.app_id == w_app && s.buffer_id == w_buf)
+                    });
+                    if !writer_alive {
+                        doc.writer = doc.subscribers.first().map(|s| (s.app_id, s.buffer_id));
+                        doc.pending_edits.clear();
+                        doc.needs_full_sync = true;
+                        writer_switched.push(key.clone());
+                    }
+                    if doc.recompute_divergence(cx) {
+                        doc.notify_all_subscribers(cx);
+                    }
+                }
+            }
+
+            for sub in removed_subs {
+                cleanup_subscriber(&sub, cx);
+            }
+            for key in empty_docs {
                 store.close_doc(&key, cx);
             }
+            for key in writer_switched {
+                store.flush_from_writer(&key, cx);
+            }
+
             for buffer in buffers {
                 let doc_key = DocKey::new(buffer.host.id(), buffer.path.clone());
-                if !store.docs.contains_key(&doc_key) {
+                if store.docs.contains_key(&doc_key) {
+                    store.subscribe_doc(&doc_key, app_id, buffer, cx);
+                } else {
                     store.open_doc(app_id, buffer, cx);
                 }
             }
         });
     }
 
-    /// A buffer's text changed. Attached servers hear about it after a pause,
-    /// or before the next request, whichever comes first.
+    /// A buffer's text changed without incremental `InputEdit` metadata (falls
+    /// back to full-document `didChange` on flush).
     pub fn edited(input_id: BufferId, host_id: HostId, path: &Path, cx: &mut App) {
-        let Some(store) = try_store_mut(cx) else {
+        Self::edited_with_edits(input_id, host_id, path, Vec::new(), cx);
+    }
+
+    /// A buffer's text changed with incremental `gpui-kit` [`InputEdit`]
+    /// batches. Promotes the editing window's buffer to the document's active
+    /// sync writer and schedules debounced `didChange` + outline refresh.
+    pub fn edited_with_edits(
+        input_id: BufferId,
+        host_id: HostId,
+        path: &Path,
+        edits: Vec<(InputEdit, Rope)>,
+        cx: &mut App,
+    ) {
+        if cx.try_global::<LspStore>().is_none() {
             return;
-        };
+        }
         let doc_key = DocKey::new(host_id, path.to_path_buf());
-        let Some(doc) = store
-            .docs
-            .get_mut(&doc_key)
-            .filter(|d| d.owner_id == input_id)
-        else {
-            return;
-        };
-        doc.dirty = true;
-        doc.change_seq += 1;
-        let seq = doc.change_seq;
-        let current = move |cx: &App, key: &DocKey| {
-            cx.try_global::<LspStore>()
-                .and_then(|s| s.docs.get(key))
-                .is_some_and(|d| d.change_seq == seq)
-        };
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(CHANGE_DEBOUNCE).await;
-            if !cx.update(|cx| current(cx, &doc_key)) {
+        Self::update(cx, |store, cx| {
+            let Some(doc) = store.docs.get_mut(&doc_key) else {
                 return;
+            };
+            let Some(app_id) = doc.subscriber(input_id).map(|s| s.app_id) else {
+                return;
+            };
+            let target_writer = (app_id, input_id);
+            if doc.writer != Some(target_writer) {
+                doc.writer = Some(target_writer);
+                doc.pending_edits.clear();
+                doc.needs_full_sync = true;
+            } else if !edits.is_empty() && !doc.needs_full_sync {
+                doc.pending_edits.extend(edits);
+            } else {
+                doc.pending_edits.clear();
+                doc.needs_full_sync = true;
             }
-            cx.update(|cx| Self::update(cx, |store, cx| store.flush_from_owner(&doc_key, cx)));
-            cx.background_executor()
-                .timer(SYMBOLS_DEBOUNCE.saturating_sub(CHANGE_DEBOUNCE))
-                .await;
-            cx.update(|cx| {
-                if current(cx, &doc_key) {
-                    Self::update(cx, |store, cx| store.refresh_symbols(&doc_key, cx));
+            doc.dirty = true;
+            doc.change_seq += 1;
+            let seq = doc.change_seq;
+            let divergence_changed = doc.recompute_divergence(cx);
+            if divergence_changed {
+                doc.notify_all_subscribers(cx);
+            }
+            let current = move |cx: &App, key: &DocKey| {
+                cx.try_global::<LspStore>()
+                    .and_then(|s| s.docs.get(key))
+                    .is_some_and(|d| d.change_seq == seq)
+            };
+            let doc_key = doc_key.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(CHANGE_DEBOUNCE).await;
+                if !cx.update(|cx| current(cx, &doc_key)) {
+                    return;
                 }
-            });
-        })
-        .detach();
+                cx.update(|cx| Self::update(cx, |store, cx| store.flush_from_writer(&doc_key, cx)));
+                cx.background_executor()
+                    .timer(SYMBOLS_DEBOUNCE.saturating_sub(CHANGE_DEBOUNCE))
+                    .await;
+                cx.update(|cx| {
+                    if current(cx, &doc_key) {
+                        Self::update(cx, |store, cx| store.refresh_symbols(&doc_key, cx));
+                    }
+                });
+            })
+            .detach();
+        });
     }
 
     /// A buffer was written to disk.
@@ -872,17 +1045,31 @@ impl LspStore {
         }
         let doc_key = DocKey::new(host_id, path.to_path_buf());
         Self::update(cx, |store, cx| {
-            if !store
+            let Some(app_id) = store
                 .docs
                 .get(&doc_key)
-                .is_some_and(|d| d.owner_id == input_id)
-            {
-                return;
-            }
-            store.flush_from_owner(&doc_key, cx);
-            let Some(doc) = store.docs.get(&doc_key) else {
+                .and_then(|d| d.subscriber(input_id))
+                .map(|s| s.app_id)
+            else {
                 return;
             };
+            if let Some(doc) = store.docs.get_mut(&doc_key)
+                && doc.writer != Some((app_id, input_id))
+            {
+                doc.writer = Some((app_id, input_id));
+                doc.pending_edits.clear();
+                doc.needs_full_sync = true;
+            }
+            store.flush_from_writer(&doc_key, cx);
+            let Some(doc) = store.docs.get_mut(&doc_key) else {
+                return;
+            };
+            if let Some(sent) = doc.sent.clone() {
+                doc.baseline = sent;
+            }
+            if doc.recompute_divergence(cx) {
+                doc.notify_all_subscribers(cx);
+            }
             let uri = doc.uri.clone();
             let sent = doc.sent.clone();
             let server_keys = doc.servers.clone();
@@ -912,6 +1099,157 @@ impl LspStore {
                 );
             }
         });
+    }
+
+    /// Whether two or more windows currently hold diverging unsaved edits for
+    /// `(host_id, path)`.
+    pub fn has_multi_window_conflict(host_id: HostId, path: &Path, cx: &App) -> bool {
+        cx.try_global::<LspStore>()
+            .and_then(|s| s.docs.get(&DocKey::new(host_id, path.to_path_buf())))
+            .is_some_and(|d| d.diverged)
+    }
+
+    /// Forward typed file-watcher events (`Created` / `Changed` / `Deleted`) on
+    /// `host_id` to active language servers via `workspace/didChangeWatchedFiles`
+    /// after debouncing and filtering noisy paths.
+    pub fn notify_watched_files(host_id: HostId, events: Vec<WatchedFileEvent>, cx: &mut App) {
+        if events.is_empty() || cx.try_global::<LspStore>().is_none() {
+            return;
+        }
+        let filtered: Vec<WatchedFileEvent> = events
+            .into_iter()
+            .filter(|ev| !watch::should_ignore_watched_path(&ev.path))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        Self::update(cx, |store, cx| {
+            let has_running = store
+                .servers
+                .iter()
+                .any(|(k, s)| k.host == host_id && s.phase == Phase::Running);
+            if !has_running {
+                return;
+            }
+            let pending = store.watched_pending.entry(host_id).or_default();
+            for ev in filtered {
+                if let Some(existing) = pending.iter_mut().find(|e| e.path == ev.path) {
+                    existing.kind = ev.kind;
+                } else {
+                    pending.push(ev);
+                }
+            }
+            let seq = store.watched_seq.entry(host_id).or_insert(0);
+            *seq = seq.wrapping_add(1);
+            let expected = *seq;
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(WATCHED_FILES_DEBOUNCE).await;
+                cx.update(|cx| {
+                    let Some(store) = try_store_mut(cx) else {
+                        return;
+                    };
+                    if store.watched_seq.get(&host_id).copied() == Some(expected) {
+                        store.flush_watched_files(host_id);
+                    }
+                });
+            })
+            .detach();
+        });
+    }
+
+    /// Classify raw watched paths from `Host::watch` off the UI thread (using
+    /// `host.stat`) and forward them to active language servers on `host_id`.
+    pub fn notify_watched_paths(
+        host_id: HostId,
+        host: SharedHost,
+        paths: Vec<PathBuf>,
+        cx: &mut App,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let has_running = cx.try_global::<LspStore>().is_some_and(|s| {
+            s.servers
+                .iter()
+                .any(|(k, srv)| k.host == host_id && srv.phase == Phase::Running)
+        });
+        if !has_running {
+            return;
+        }
+        let filtered: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !watch::should_ignore_watched_path(p))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            let events = cx
+                .background_spawn(async move {
+                    let mut out = Vec::with_capacity(filtered.len());
+                    for path in filtered {
+                        let kind = match host.stat(&path) {
+                            Ok(_) => WatchedFileChangeKind::Changed,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                WatchedFileChangeKind::Deleted
+                            }
+                            Err(_) => WatchedFileChangeKind::Changed,
+                        };
+                        out.push(WatchedFileEvent { path, kind });
+                    }
+                    out
+                })
+                .await;
+            cx.update(|cx| {
+                Self::notify_watched_files(host_id, events, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn flush_watched_files(&mut self, host_id: HostId) {
+        let Some(events) = self.watched_pending.remove(&host_id) else {
+            return;
+        };
+        if events.is_empty() {
+            return;
+        }
+        for (key, server) in &self.servers {
+            if key.host != host_id || server.phase != Phase::Running {
+                continue;
+            }
+            let Some(client) = server.client.as_ref() else {
+                continue;
+            };
+            let sep = server.host.separator();
+            let has_registrations = !server.watched_file_registrations.is_empty();
+            let mut changes: Vec<lsp_types::FileEvent> = Vec::new();
+            for ev in &events {
+                let matched = if has_registrations {
+                    server
+                        .watched_file_registrations
+                        .values()
+                        .flatten()
+                        .any(|w| w.matches(&ev.path, ev.kind, &key.root, sep))
+                } else {
+                    watch::path_under_root(&ev.path, &key.root, sep)
+                };
+                if !matched {
+                    continue;
+                }
+                if let Some(uri) = path_to_uri_for_host(&ev.path, sep) {
+                    changes.push(lsp_types::FileEvent {
+                        uri,
+                        typ: ev.kind.to_lsp(),
+                    });
+                }
+            }
+            if !changes.is_empty() {
+                client.notify::<lsp_types::notification::DidChangeWatchedFiles>(
+                    lsp_types::DidChangeWatchedFilesParams { changes },
+                );
+            }
+        }
     }
 
     /// Rich workspace/server snapshot for the clickable status-bar LSP capsule.
@@ -948,6 +1286,7 @@ impl LspStore {
         let active = host_supported
             && should_activate_workspace(host_id, &host_key, &workspace_root, &cfg.0);
         let (errors, warnings) = doc.map(|d| d.problems).unwrap_or((0, 0));
+        let multi_window_conflict = doc.is_some_and(|d| d.diverged);
 
         let server_entries: Vec<ServerStatusEntry> = specs
             .into_iter()
@@ -1001,6 +1340,7 @@ impl LspStore {
             host_supported,
             errors,
             warnings,
+            multi_window_conflict,
             servers: server_entries,
         })
     }
@@ -1159,17 +1499,11 @@ impl LspStore {
         cx.try_global::<LspStore>()?;
         let doc_key = DocKey::new(host_id, path.to_path_buf());
         Self::update(cx, |store, _| {
-            if store.docs.get(&doc_key)?.owner_id != requester {
+            if !store.docs.get(&doc_key)?.has_subscriber(requester) {
                 return None;
             }
-            match sync {
-                Freshen::Text(text) => store.flush_text(&doc_key, text),
-                Freshen::Skip => {}
-            }
-            let doc = store.docs.get_mut(&doc_key)?;
-            if window.is_some() {
-                doc.window = window;
-            }
+            store.freshen_for_requester(&doc_key, requester, sync, window);
+            let doc = store.docs.get(&doc_key)?;
             let key = doc
                 .servers
                 .iter()
@@ -1177,6 +1511,45 @@ impl LspStore {
                 .clone();
             store.build_doc_context(&doc_key, &key)
         })
+    }
+
+    fn freshen_for_requester(
+        &mut self,
+        doc_key: &DocKey,
+        requester: BufferId,
+        sync: Freshen<'_>,
+        window: Option<AnyWindowHandle>,
+    ) {
+        let should_flush = {
+            let Some(doc) = self.docs.get_mut(doc_key) else {
+                return;
+            };
+            let Some(sub) = doc.subscriber_mut(requester) else {
+                return;
+            };
+            if window.is_some() {
+                sub.window = window;
+            }
+            let req_key = (sub.app_id, sub.buffer_id);
+            match sync {
+                Freshen::Skip => false,
+                Freshen::Text(_) => {
+                    if doc.writer.is_none() {
+                        doc.writer = Some(req_key);
+                        true
+                    } else if doc.writer == Some(req_key) {
+                        true
+                    } else {
+                        // Do not clobber the active writer's text on a passive
+                        // read when two windows have diverged.
+                        !doc.diverged
+                    }
+                }
+            }
+        };
+        if should_flush && let Freshen::Text(text) = sync {
+            self.flush_text(doc_key, text);
+        }
     }
 
     fn context_for(
@@ -1187,17 +1560,11 @@ impl LspStore {
         sync: Freshen<'_>,
         window: Option<AnyWindowHandle>,
     ) -> Option<DocContext> {
-        if self.docs.get(doc_key)?.owner_id != requester {
+        if !self.docs.get(doc_key)?.has_subscriber(requester) {
             return None;
         }
-        match sync {
-            Freshen::Text(text) => self.flush_text(doc_key, text),
-            Freshen::Skip => {}
-        }
-        let doc = self.docs.get_mut(doc_key)?;
-        if window.is_some() {
-            doc.window = window;
-        }
+        self.freshen_for_requester(doc_key, requester, sync, window);
+        let doc = self.docs.get(doc_key)?;
         let server_keys = doc.servers.clone();
         let formatter_override = doc.formatter_server_id.clone();
 
@@ -1242,20 +1609,14 @@ impl LspStore {
         if !self
             .docs
             .get(doc_key)
-            .is_some_and(|d| d.owner_id == requester)
+            .is_some_and(|d| d.has_subscriber(requester))
         {
             return Vec::new();
         }
-        match sync {
-            Freshen::Text(text) => self.flush_text(doc_key, text),
-            Freshen::Skip => {}
-        }
-        let Some(doc) = self.docs.get_mut(doc_key) else {
+        self.freshen_for_requester(doc_key, requester, sync, window);
+        let Some(doc) = self.docs.get(doc_key) else {
             return Vec::new();
         };
-        if window.is_some() {
-            doc.window = window;
-        }
         let server_keys = doc.servers.clone();
         let mut out = Vec::new();
         for key in &server_keys {
@@ -1317,6 +1678,72 @@ impl LspStore {
 
     // ---- Documents ----
 
+    fn subscribe_doc(
+        &mut self,
+        doc_key: &DocKey,
+        app_id: EntityId,
+        buffer: LspBuffer,
+        cx: &mut App,
+    ) {
+        let Some(doc) = self.docs.get_mut(doc_key) else {
+            return;
+        };
+        if doc
+            .subscribers
+            .iter()
+            .any(|s| s.app_id == app_id && s.buffer_id == buffer.id)
+        {
+            return;
+        }
+        doc.subscribers.push(DocSubscriber {
+            app_id,
+            buffer_id: buffer.id,
+            input: buffer.input.downgrade(),
+            popups: buffer.popups.downgrade(),
+            app: buffer.app.clone(),
+            window: None,
+        });
+        if doc.writer.is_none() {
+            doc.writer = Some((app_id, buffer.id));
+        }
+        let sent = doc.sent.clone();
+        let all_buckets: Vec<(Encoding, Vec<lsp_types::Diagnostic>)> =
+            doc.diagnostics_by_server.values().cloned().collect();
+        let has_servers = !doc.servers.is_empty();
+        let divergence_changed = doc.recompute_divergence(cx);
+        providers::install(
+            buffer.id,
+            buffer.host.id(),
+            &buffer.input,
+            &buffer.popups,
+            &buffer.path,
+            buffer.app.clone(),
+            cx,
+        );
+        // Immediately mirror existing diagnostics to the newly subscribed window.
+        if !all_buckets.is_empty() {
+            buffer.input.update(cx, |state, cx| {
+                let text = state.text().clone();
+                if sent.as_ref() == Some(&text)
+                    && let Some(set) = state.diagnostics_mut()
+                {
+                    set.reset(&text);
+                    for (enc, diags) in &all_buckets {
+                        let mapped = convert::diagnostics_to_editor(&text, diags, *enc);
+                        set.extend(mapped);
+                    }
+                }
+                cx.notify();
+            });
+        }
+        if divergence_changed && let Some(doc) = self.docs.get(doc_key) {
+            doc.notify_all_subscribers(cx);
+        }
+        if has_servers {
+            self.refresh_symbols(doc_key, cx);
+        }
+    }
+
     fn open_doc(&mut self, app_id: EntityId, buffer: LspBuffer, cx: &mut App) {
         let cfg = cx
             .try_global::<lyrel_ui_base::config::Config>()
@@ -1337,7 +1764,8 @@ impl LspStore {
         let text = buffer.input.read(cx).text().clone();
         let host = buffer.host.clone();
         let host_key = default_host_key(host.id());
-        let owner_id = buffer.id;
+        self.next_generation += 1;
+        let discovery_seq = self.next_generation;
         let doc = Doc {
             host: host.clone(),
             host_key,
@@ -1349,16 +1777,25 @@ impl LspStore {
             servers: Vec::new(),
             formatter_server_id,
             version: 0,
-            owner: buffer.input.downgrade(),
-            popups: buffer.popups.downgrade(),
-            owner_id,
-            app_id,
-            app: buffer.app.clone(),
-            window: None,
+            discovery_seq,
+            subscribers: vec![DocSubscriber {
+                app_id,
+                buffer_id: buffer.id,
+                input: buffer.input.downgrade(),
+                popups: buffer.popups.downgrade(),
+                app: buffer.app.clone(),
+                window: None,
+            }],
+            writer: Some((app_id, buffer.id)),
+            baseline: text.clone(),
+            diverged: false,
             sent: Some(text),
+            pending_edits: Vec::new(),
+            needs_full_sync: false,
             dirty: false,
             change_seq: 0,
             symbols_seq: 0,
+            symbols_task: None,
             diagnostics_by_server: HashMap::new(),
             problems: (0, 0),
         };
@@ -1413,7 +1850,7 @@ impl LspStore {
                 .await;
             cx.update(|cx| {
                 LspStore::update(cx, |store, cx| {
-                    store.finish_discovery(&doc_key, owner_id, outcome, cx)
+                    store.finish_discovery(&doc_key, discovery_seq, outcome, cx)
                 })
             });
         })
@@ -1423,28 +1860,21 @@ impl LspStore {
     fn finish_discovery(
         &mut self,
         doc_key: &DocKey,
-        owner_id: BufferId,
+        discovery_seq: u64,
         outcome: DiscoveryOutcome,
         cx: &mut App,
     ) {
         let Some(doc) = self
             .docs
             .get_mut(doc_key)
-            .filter(|d| d.owner_id == owner_id)
+            .filter(|d| d.discovery_seq == discovery_seq)
         else {
             return;
         };
         match outcome {
             DiscoveryOutcome::Unsupported => {
                 doc.host_supported = false;
-                let owner = doc.owner.upgrade();
-                let app = doc.app.clone();
-                if let Some(input) = owner {
-                    input.update(cx, |_, cx| cx.notify());
-                }
-                cx.defer(move |cx| {
-                    let _ = app.update(cx, |_, cx| cx.notify());
-                });
+                doc.notify_all_subscribers(cx);
             }
             DiscoveryOutcome::Ready {
                 workspace_root,
@@ -1462,17 +1892,8 @@ impl LspStore {
                 let active = should_activate_workspace(host_id, &host_key, &workspace_root, &cfg);
                 if active {
                     self.attach_doc_servers(doc_key, cx);
-                } else {
-                    let owner = self.docs.get(doc_key).and_then(|d| d.owner.upgrade());
-                    let app = self.docs.get(doc_key).map(|d| d.app.clone());
-                    if let Some(input) = owner {
-                        input.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(app) = app {
-                        cx.defer(move |cx| {
-                            let _ = app.update(cx, |_, cx| cx.notify());
-                        });
-                    }
+                } else if let Some(doc) = self.docs.get(doc_key) {
+                    doc.notify_all_subscribers(cx);
                 }
             }
         }
@@ -1480,11 +1901,7 @@ impl LspStore {
 
     fn attach_doc_servers(&mut self, doc_key: &DocKey, cx: &mut App) {
         let Some((host, discovered, text)) = self.docs.get(doc_key).and_then(|d| {
-            let text = d
-                .owner
-                .upgrade()
-                .map(|input| input.read(cx).text().clone())
-                .or_else(|| d.sent.clone())?;
+            let text = d.writer_text(cx).or_else(|| d.sent.clone())?;
             Some((d.host.clone(), d.discovered_servers.clone(), text))
         }) else {
             return;
@@ -1502,6 +1919,8 @@ impl LspStore {
             doc.servers = attached_keys.clone();
             doc.version = 0;
             doc.dirty = false;
+            doc.pending_edits.clear();
+            doc.needs_full_sync = false;
             doc.sent = Some(text.clone());
         }
         for key in &attached_keys {
@@ -1519,29 +1938,31 @@ impl LspStore {
     }
 
     fn detach_doc_servers(&mut self, doc_key: &DocKey, stop_now: bool, cx: &mut App) {
-        let Some((uri, server_keys, owner, app, owner_id)) = self.docs.get_mut(doc_key).map(|d| {
+        let Some((uri, server_keys, subs)) = self.docs.get_mut(doc_key).map(|d| {
             let keys = std::mem::take(&mut d.servers);
             d.diagnostics_by_server.clear();
             d.problems = (0, 0);
-            (
-                d.uri.clone(),
-                keys,
-                d.owner.upgrade(),
-                d.app.clone(),
-                d.owner_id,
-            )
+            d.symbols_task = None;
+            let subs: Vec<_> = d
+                .subscribers
+                .iter()
+                .map(|s| (s.input.upgrade(), s.app.clone(), s.buffer_id))
+                .collect();
+            (d.uri.clone(), keys, subs)
         }) else {
             return;
         };
-        if let Some(input) = owner {
-            clear_diagnostics(&input, cx);
-        }
-        cx.defer(move |cx| {
-            let _ = app.update(cx, |editor, cx| {
-                editor.set_document_symbols(owner_id, None, cx);
-                cx.notify();
+        for (input, app, buffer_id) in subs {
+            if let Some(input) = input {
+                clear_diagnostics(&input, cx);
+            }
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |editor, cx| {
+                    editor.set_document_symbols(buffer_id, None, cx);
+                    cx.notify();
+                });
             });
-        });
+        }
         for key in server_keys {
             self.notify_server_doc_closed(&key, &uri, stop_now, cx);
         }
@@ -1609,19 +2030,9 @@ impl LspStore {
         let Some(doc) = self.docs.remove(doc_key) else {
             return;
         };
-        if let Some(popups) = doc.popups.upgrade() {
-            popups.update(cx, |popups, cx| popups.set_provider(None, cx));
+        for sub in &doc.subscribers {
+            cleanup_subscriber(sub, cx);
         }
-        if let Some(input) = doc.owner.upgrade() {
-            providers::uninstall(&input, cx);
-            clear_diagnostics(&input, cx);
-        }
-        let (app, buffer) = (doc.app.clone(), doc.owner_id);
-        cx.defer(move |cx| {
-            let _ = app.update(cx, |editor, cx| {
-                editor.set_document_symbols(buffer, None, cx)
-            });
-        });
         for key in doc.servers {
             self.notify_server_doc_closed(&key, &doc.uri, false, cx);
         }
@@ -1638,25 +2049,26 @@ impl LspStore {
         }
     }
 
-    fn flush_from_owner(&mut self, doc_key: &DocKey, cx: &mut App) {
-        let Some(text) = self
-            .docs
-            .get(doc_key)
-            .and_then(|d| d.owner.upgrade())
-            .map(|input| input.read(cx).text().clone())
-        else {
+    fn flush_from_writer(&mut self, doc_key: &DocKey, cx: &mut App) {
+        let Some(text) = self.docs.get(doc_key).and_then(|d| d.writer_text(cx)) else {
             return;
         };
         self.flush_text(doc_key, &text);
     }
 
-    /// Sends `text` as the document's new content to all attached servers.
+    /// Sends `text` as the document's new content to all attached servers,
+    /// using incremental `didChange` ranges for servers that negotiate
+    /// [`TextDocumentSyncKind::INCREMENTAL`] and falling back to full-document
+    /// sync when required or when incremental edits are unavailable.
     fn flush_text(&mut self, doc_key: &DocKey, text: &Rope) {
         let Some(doc) = self.docs.get_mut(doc_key) else {
             return;
         };
         doc.dirty = false;
-        if doc.sent.as_ref() == Some(text) {
+        let prev_sent = doc.sent.clone();
+        let pending_edits = std::mem::take(&mut doc.pending_edits);
+        let force_full = std::mem::take(&mut doc.needs_full_sync);
+        if prev_sent.as_ref() == Some(text) {
             return;
         }
         doc.version += 1;
@@ -1664,19 +2076,38 @@ impl LspStore {
         let uri = doc.uri.clone();
         let version = doc.version;
         let server_keys = doc.servers.clone();
-        let text_str = text.to_string();
+        let mut full_text_cache: Option<String> = None;
         for key in server_keys {
             let Some(server) = self.servers.get(&key) else {
                 continue;
             };
-            let wants_changes = !matches!(
-                &server.caps.text_document_sync,
-                Some(lsp_types::TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::NONE
-                ))
-            );
-            let (Some(client), true) = (&server.client, wants_changes) else {
+            let sync_kind = server_sync_kind(&server.caps);
+            if sync_kind == Some(TextDocumentSyncKind::NONE) {
                 continue;
+            }
+            let Some(client) = server.client.as_ref() else {
+                continue;
+            };
+            let incremental_changes = if !force_full
+                && sync_kind == Some(TextDocumentSyncKind::INCREMENTAL)
+                && let Some(base) = prev_sent.as_ref()
+            {
+                convert::input_edits_to_lsp(base, &pending_edits, text, server.encoding)
+            } else {
+                None
+            };
+            let content_changes = match incremental_changes {
+                Some(changes) => changes,
+                None => {
+                    let full = full_text_cache
+                        .get_or_insert_with(|| text.to_string())
+                        .clone();
+                    vec![lsp_types::TextDocumentContentChangeEvent {
+                        range: None,
+                        range_length: None,
+                        text: full,
+                    }]
+                }
             };
             client.notify::<lsp_types::notification::DidChangeTextDocument>(
                 lsp_types::DidChangeTextDocumentParams {
@@ -1684,18 +2115,16 @@ impl LspStore {
                         uri.clone(),
                         version,
                     ),
-                    content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
-                        range: None,
-                        range_length: None,
-                        text: text_str.clone(),
-                    }],
+                    content_changes,
                 },
             );
         }
     }
 
     /// Asks the primary document-symbol-capable server for the document's
-    /// outline, and hands it to the editor if the text has not moved on.
+    /// outline, and hands it to every subscribing window if the text has not
+    /// moved on. Drops any previous in-flight outline request so
+    /// `$/cancelRequest` is sent immediately.
     fn refresh_symbols(&mut self, doc_key: &DocKey, cx: &mut App) {
         let Some(doc) = self.docs.get_mut(doc_key) else {
             return;
@@ -1714,8 +2143,9 @@ impl LspStore {
             return;
         };
         doc.symbols_seq += 1;
+        // Cancel any previous in-flight outline request before issuing the new one.
+        doc.symbols_task = None;
         let (seq, version) = (doc.symbols_seq, doc.version);
-        let (app, buffer) = (doc.app.clone(), doc.owner_id);
         let request = client.request::<lsp_types::request::DocumentSymbolRequest>(
             lsp_types::DocumentSymbolParams {
                 text_document: lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
@@ -1723,8 +2153,8 @@ impl LspStore {
                 partial_result_params: Default::default(),
             },
         );
-        let doc_key = doc_key.clone();
-        cx.spawn(async move |cx| {
+        let doc_key_owned = doc_key.clone();
+        let task = cx.spawn(async move |cx| {
             let response = match request.await {
                 Ok(Some(response)) => response,
                 Ok(None) => return,
@@ -1735,19 +2165,29 @@ impl LspStore {
             };
             let outline = symbols::outline(response, &text, encoding);
             cx.update(|cx| {
-                let current = cx
+                let targets: Option<
+                    Vec<(WeakEntity<crate::code_editor::EditorPanelState>, BufferId)>,
+                > = cx
                     .try_global::<LspStore>()
-                    .and_then(|s| s.docs.get(&doc_key))
-                    .is_some_and(|d| d.symbols_seq == seq && d.version == version && !d.dirty);
-                if current {
-                    let outline = (!outline.is_empty()).then_some(outline);
-                    let _ = app.update(cx, |editor, cx| {
-                        editor.set_document_symbols(buffer, outline, cx)
+                    .and_then(|s| s.docs.get(&doc_key_owned))
+                    .filter(|d| d.symbols_seq == seq && d.version == version && !d.dirty)
+                    .map(|d| {
+                        d.subscribers
+                            .iter()
+                            .map(|sub| (sub.app.clone(), sub.buffer_id))
+                            .collect()
                     });
+                if let Some(targets) = targets {
+                    let outline = (!outline.is_empty()).then_some(outline);
+                    for (app, buffer) in targets {
+                        let _ = app.update(cx, |editor, cx| {
+                            editor.set_document_symbols(buffer, outline.clone(), cx)
+                        });
+                    }
                 }
             });
-        })
-        .detach();
+        });
+        doc.symbols_task = Some(task);
     }
 
     // ---- Servers ----
@@ -1838,6 +2278,7 @@ impl LspStore {
                 crashes,
                 idle_seq: 0,
                 progress: BTreeMap::new(),
+                watched_file_registrations: HashMap::new(),
                 _tasks: vec![spawn_task],
             },
         );
@@ -1929,11 +2370,7 @@ impl LspStore {
             .values()
             .filter(|d| d.servers.contains(key))
             .filter_map(|d| {
-                let text = d
-                    .owner
-                    .upgrade()
-                    .map(|input| input.read(cx).text().clone())
-                    .or_else(|| d.sent.clone())?;
+                let text = d.writer_text(cx).or_else(|| d.sent.clone())?;
                 Some((d.uri.clone(), d.language_id.to_owned(), d.version, text))
             })
             .collect();
@@ -2066,9 +2503,42 @@ impl LspStore {
                             .unwrap_or_default();
                         Ok(Value::Array(items))
                     }
-                    "client/registerCapability"
-                    | "client/unregisterCapability"
-                    | "window/workDoneProgress/create"
+                    "client/registerCapability" => {
+                        if let Ok(reg_params) =
+                            serde_json::from_value::<lsp_types::RegistrationParams>(params)
+                            && let Some(server) = self.servers.get_mut(key)
+                        {
+                            let sep = host.separator();
+                            for reg in reg_params.registrations {
+                                if reg.method == "workspace/didChangeWatchedFiles"
+                                    && let Some(opts) = reg.register_options
+                                    && let Ok(parsed) = serde_json::from_value::<
+                                        lsp_types::DidChangeWatchedFilesRegistrationOptions,
+                                    >(opts)
+                                {
+                                    let watchers = parsed
+                                        .watchers
+                                        .into_iter()
+                                        .map(|w| watch::RegisteredWatcher::from_lsp(w, sep))
+                                        .collect();
+                                    server.watched_file_registrations.insert(reg.id, watchers);
+                                }
+                            }
+                        }
+                        Ok(Value::Null)
+                    }
+                    "client/unregisterCapability" => {
+                        if let Ok(unreg_params) =
+                            serde_json::from_value::<lsp_types::UnregistrationParams>(params)
+                            && let Some(server) = self.servers.get_mut(key)
+                        {
+                            for unreg in unreg_params.unregisterations {
+                                server.watched_file_registrations.remove(&unreg.id);
+                            }
+                        }
+                        Ok(Value::Null)
+                    }
+                    "window/workDoneProgress/create"
                     | "window/showMessageRequest"
                     | "workspace/diagnostic/refresh"
                     | "workspace/semanticTokens/refresh"
@@ -2210,29 +2680,43 @@ impl LspStore {
         doc.recompute_problems();
 
         let stale = doc.dirty || params.version.is_some_and(|v| v != doc.version);
-        let Some(input) = doc.owner.upgrade() else {
-            return;
-        };
         let sent = doc.sent.clone();
         let all_buckets: Vec<(Encoding, Vec<lsp_types::Diagnostic>)> =
             doc.diagnostics_by_server.values().cloned().collect();
-        let app = doc.app.clone();
-        input.update(cx, |state, cx| {
-            let text = state.text().clone();
-            if !stale && sent.as_ref() == Some(&text) {
-                if let Some(set) = state.diagnostics_mut() {
-                    set.reset(&text);
-                    for (enc, diags) in &all_buckets {
-                        let mapped = convert::diagnostics_to_editor(&text, diags, *enc);
-                        set.extend(mapped);
+        let mut seen_apps = HashSet::new();
+        let mut apps = Vec::new();
+        let inputs: Vec<Entity<EditorState>> = doc
+            .subscribers
+            .iter()
+            .filter_map(|sub| {
+                if seen_apps.insert(sub.app_id) {
+                    apps.push(sub.app.clone());
+                }
+                sub.input.upgrade()
+            })
+            .collect();
+        for input in inputs {
+            input.update(cx, |state, cx| {
+                let text = state.text().clone();
+                if !stale && sent.as_ref() == Some(&text) {
+                    if let Some(set) = state.diagnostics_mut() {
+                        set.reset(&text);
+                        for (enc, diags) in &all_buckets {
+                            let mapped = convert::diagnostics_to_editor(&text, diags, *enc);
+                            set.extend(mapped);
+                        }
                     }
                 }
-            }
-            cx.notify();
-        });
-        cx.defer(move |cx| {
-            let _ = app.update(cx, |_, cx| cx.notify());
-        });
+                cx.notify();
+            });
+        }
+        if !apps.is_empty() {
+            cx.defer(move |cx| {
+                for app in apps {
+                    let _ = app.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
     }
 
     fn server_exited(&mut self, key: &ServerKey, cx: &mut App) {
@@ -2375,23 +2859,23 @@ impl LspStore {
     fn notify_docs_of(&self, key: &ServerKey, cx: &mut App) {
         let mut apps: Vec<WeakEntity<crate::code_editor::EditorPanelState>> = Vec::new();
         let mut seen_apps: HashSet<EntityId> = HashSet::new();
-        let inputs: Vec<Entity<EditorState>> = self
-            .docs
-            .values()
-            .filter(|d| {
-                d.servers.contains(key)
-                    || (d.host.id() == key.host
-                        && d.discovered_servers
-                            .iter()
-                            .any(|(s, r)| s.id == key.server_id && r == &key.root))
-            })
-            .filter_map(|d| {
-                if seen_apps.insert(d.app_id) {
-                    apps.push(d.app.clone());
+        let mut inputs: Vec<Entity<EditorState>> = Vec::new();
+        for doc in self.docs.values().filter(|d| {
+            d.servers.contains(key)
+                || (d.host.id() == key.host
+                    && d.discovered_servers
+                        .iter()
+                        .any(|(s, r)| s.id == key.server_id && r == &key.root))
+        }) {
+            for sub in &doc.subscribers {
+                if seen_apps.insert(sub.app_id) {
+                    apps.push(sub.app.clone());
                 }
-                d.owner.upgrade()
-            })
-            .collect();
+                if let Some(input) = sub.input.upgrade() {
+                    inputs.push(input);
+                }
+            }
+        }
         for input in inputs {
             input.update(cx, |_, cx| cx.notify());
         }
@@ -2403,6 +2887,30 @@ impl LspStore {
             });
         }
     }
+}
+
+fn server_sync_kind(caps: &ServerCapabilities) -> Option<TextDocumentSyncKind> {
+    match &caps.text_document_sync {
+        Some(lsp_types::TextDocumentSyncCapability::Kind(k)) => Some(*k),
+        Some(lsp_types::TextDocumentSyncCapability::Options(o)) => o.change,
+        None => None,
+    }
+}
+
+fn cleanup_subscriber(sub: &DocSubscriber, cx: &mut App) {
+    if let Some(popups) = sub.popups.upgrade() {
+        popups.update(cx, |popups, cx| popups.set_provider(None, cx));
+    }
+    if let Some(input) = sub.input.upgrade() {
+        providers::uninstall(&input, cx);
+        clear_diagnostics(&input, cx);
+    }
+    let (app, buffer) = (sub.app.clone(), sub.buffer_id);
+    cx.defer(move |cx| {
+        let _ = app.update(cx, |editor, cx| {
+            editor.set_document_symbols(buffer, None, cx)
+        });
+    });
 }
 
 fn progress_token_string(token: &Value) -> String {
@@ -2458,6 +2966,10 @@ fn initialize_params(root: &Path, separator: char, spec: &EffectiveServerSpec) -
                 "workspaceEdit": { "documentChanges": true },
                 "configuration": true,
                 "workspaceFolders": true,
+                "didChangeWatchedFiles": {
+                    "dynamicRegistration": true,
+                    "relativePatternSupport": true,
+                },
             },
             "textDocument": {
                 "synchronization": { "didSave": true, "willSave": false, "dynamicRegistration": false },
@@ -2563,12 +3075,7 @@ impl LspStore {
             .docs
             .iter()
             .filter(|(k, _)| k.host == host_id)
-            .filter_map(|(key, doc)| {
-                Some((
-                    key.path.clone(),
-                    doc.owner.upgrade()?.read(cx).text().clone(),
-                ))
-            })
+            .filter_map(|(key, doc)| Some((key.path.clone(), doc.writer_text(cx)?)))
             .collect()
     }
 
@@ -2586,7 +3093,7 @@ impl LspStore {
             .collect();
         let open = |path: &PathBuf| {
             let doc = self.docs.get(&DocKey::new(host_id, path.clone()))?;
-            Some((doc, doc.owner.upgrade()?))
+            Some((doc, doc.active_writer()?.input.upgrade()?))
         };
         let now: HashMap<PathBuf, Rope> = targets
             .iter()
@@ -2627,8 +3134,9 @@ fn spawn_apply(
             let target = cx.update(|cx| {
                 let store = cx.try_global::<LspStore>()?;
                 let doc = store.docs.get(&doc_key)?;
-                let input = doc.owner.upgrade()?;
-                let window = doc
+                let writer = doc.active_writer()?;
+                let input = writer.input.upgrade()?;
+                let window = writer
                     .window
                     .or_else(|| cx.active_window())
                     .or_else(|| cx.windows().first().copied())?;

@@ -79,9 +79,10 @@ impl EditorPanelState {
     }
 
     /// A buffer's text changed.
-    pub fn lsp_buffer_edited(&self, id: BufferId, cx: &mut Context<Self>) {
+    pub fn lsp_buffer_edited(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        let edits = self.buffers.take_pending_lsp_edits(id);
         if let Some(f) = self.lsp_file(id) {
-            LspStore::edited(f.id, f.host.id(), &f.path, cx);
+            LspStore::edited_with_edits(f.id, f.host.id(), &f.path, edits, cx);
             self.lsp_signature_help_after_edit(&f, cx);
         }
     }
@@ -186,11 +187,12 @@ impl EditorPanelState {
         else {
             return;
         };
+        self.lsp_nav_task = None;
         let state = f.input.read(cx);
         let request = super::providers::definition_request(&doc, state.text(), state.cursor());
         let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
         let sep = host.separator();
-        cx.spawn_in(window, async move |editor, cx| {
+        self.lsp_nav_task = Some(cx.spawn_in(window, async move |editor, cx| {
             let links = match request.await {
                 Ok(links) => links,
                 Err(e) => {
@@ -227,8 +229,7 @@ impl EditorPanelState {
                     cx,
                 ),
             });
-        })
-        .detach();
+        }));
     }
 
     /// ⇧⌥F: the configured formatter server's formatting of the whole file,
@@ -243,6 +244,7 @@ impl EditorPanelState {
         else {
             return;
         };
+        self.lsp_format_task = None;
         let before = f.input.read(cx).text().clone();
         let request = doc.client.request::<lsp_types::request::Formatting>(
             lsp_types::DocumentFormattingParams {
@@ -259,7 +261,7 @@ impl EditorPanelState {
         );
         let input = f.input.clone();
         let encoding = doc.encoding;
-        cx.spawn_in(window, async move |_, cx| {
+        self.lsp_format_task = Some(cx.spawn_in(window, async move |_, cx| {
             let edits = match request.await {
                 Ok(Some(edits)) if !edits.is_empty() => edits,
                 Ok(_) => return,
@@ -277,8 +279,7 @@ impl EditorPanelState {
                     state.apply_lsp_edits(&edits, window, cx);
                 });
             });
-        })
-        .detach();
+        }));
     }
 
     /// F2: asks for a new name for the symbol under the cursor.
@@ -427,14 +428,15 @@ impl EditorPanelState {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let f = self.active_lsp_file(code)?;
-        let snapshot =
-            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)?;
+        let snapshot = LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)?;
 
         let label = snapshot.capsule_label();
         let dot_color = if !snapshot.host_supported {
             cx.theme().warning
         } else if !snapshot.active {
             cx.theme().muted_foreground
+        } else if snapshot.multi_window_conflict {
+            cx.theme().warning
         } else if snapshot
             .servers
             .iter()
@@ -489,6 +491,14 @@ impl EditorPanelState {
                     menu = menu
                         .item(PopupMenuItem::new(t(L10nKey::LspCapsuleGlobalOff)).disabled(true));
                 } else {
+                    if menu_snapshot.multi_window_conflict {
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new(t(L10nKey::LspCapsuleMultiWindowConflictHint))
+                                    .disabled(true),
+                            )
+                            .separator();
+                    }
                     for srv in &menu_snapshot.servers {
                         let status_text = if let Some(prog) = &srv.progress {
                             match prog.percentage {

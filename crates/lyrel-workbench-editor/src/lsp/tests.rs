@@ -314,7 +314,7 @@ fn make_buffer(
         input: input.clone(),
         popups: popups.clone(),
         path,
-        language,
+        language: language.into(),
         app: WeakEntity::new_invalid(),
     };
     (window, input, popups, buf)
@@ -1072,6 +1072,7 @@ mod harness {
                     crashes: Vec::new(),
                     idle_seq: 0,
                     progress: BTreeMap::new(),
+                    watched_file_registrations: HashMap::new(),
                     _tasks: Vec::new(),
                 },
             );
@@ -1088,16 +1089,25 @@ mod harness {
                     servers: vec![key],
                     formatter_server_id: None,
                     version: 0,
-                    owner: owner.downgrade(),
-                    popups: WeakEntity::new_invalid(),
-                    owner_id,
-                    app_id: owner.entity_id(),
-                    app: WeakEntity::new_invalid(),
-                    window: Some(window.into()),
+                    discovery_seq: 1,
+                    subscribers: vec![DocSubscriber {
+                        app_id: owner.entity_id(),
+                        buffer_id: owner_id,
+                        input: owner.downgrade(),
+                        popups: WeakEntity::new_invalid(),
+                        app: WeakEntity::new_invalid(),
+                        window: Some(window.into()),
+                    }],
+                    writer: Some((owner.entity_id(), owner_id)),
+                    baseline: text.clone(),
+                    diverged: false,
                     sent: Some(text),
+                    pending_edits: Vec::new(),
+                    needs_full_sync: false,
                     dirty: false,
                     change_seq: 0,
                     symbols_seq: 0,
+                    symbols_task: None,
                     diagnostics_by_server: HashMap::new(),
                     problems: (0, 0),
                 },
@@ -1260,4 +1270,732 @@ fn turning_lsp_back_on_offers_every_window_again(cx: &mut gpui_kit::TestAppConte
     set(cx, true);
     assert_eq!(asked.get(), 2);
     assert_eq!(cx.update(|cx| cx.global::<LspStore>().windows.len()), 1);
+}
+
+// ---- End-to-End Tests (#462) ----
+
+fn wait_for_method(
+    cx: &mut TestAppContext,
+    server: &mut InMemoryFakeServer,
+    method: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    loop {
+        cx.run_until_parked();
+        while let Some(msg) = server.try_next() {
+            if msg["method"] == method {
+                return msg;
+            }
+            seen.push(msg["method"].as_str().unwrap_or("<resp>").to_owned());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for LSP message `{method}`; saw: {seen:?}"
+        );
+        cx.executor().advance_clock(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_cancel_and_next(
+    cx: &mut TestAppContext,
+    server: &mut InMemoryFakeServer,
+    expected_cancel_id: &Value,
+    expected_method: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_cancel = false;
+    let mut next_req: Option<Value> = None;
+    let mut seen = Vec::new();
+    loop {
+        cx.run_until_parked();
+        while let Some(msg) = server.try_next() {
+            if msg["method"] == "$/cancelRequest" && &msg["params"]["id"] == expected_cancel_id {
+                saw_cancel = true;
+            } else if msg["method"] == expected_method && next_req.is_none() {
+                next_req = Some(msg);
+            } else {
+                seen.push(msg["method"].as_str().unwrap_or("<resp>").to_owned());
+            }
+        }
+        if saw_cancel && let Some(req) = next_req {
+            return req;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for `$/cancelRequest` (id={expected_cancel_id}) and `{expected_method}`; saw_cancel={saw_cancel}, has_next={}, other={seen:?}",
+            next_req.is_some()
+        );
+        cx.executor().advance_clock(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui_kit::test]
+fn incremental_did_change_sends_ranges_when_supported_and_falls_back_to_full(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        // Attach two servers to Python: pyright (INCREMENTAL) + ruff (FULL).
+        cfg.lsp_languages.insert(
+            "python".into(),
+            LspLanguageConfig {
+                primary: Some("pyright".into()),
+                additional: vec!["ruff".into()],
+                formatter: None,
+            },
+        );
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("pyproj");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+    let file = root.join("app.py");
+    let initial = "def greet():\n    return \"hello\"\n";
+    std::fs::write(&file, initial).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("pyright-langserver", "/bin/pyright-langserver");
+    host.register_executable("ruff", "/bin/ruff");
+    let spawned = install_spawner(&host);
+
+    let (win, input, _popups, buf) = make_buffer(cx, host.clone(), file.clone(), "python", initial);
+    let buf_id = buf.id;
+    // Subscribe to real `gpui-kit` `InputEditsEvent` just like `EditorBuffers`.
+    let edits_path = file.clone();
+    let _edits_sub = cx.update(|cx| {
+        cx.subscribe(
+            &input,
+            move |_, ev: &gpui_kit::component::input::InputEditsEvent, cx| {
+                LspStore::edited_with_edits(
+                    buf_id,
+                    HostId::LOCAL,
+                    &edits_path,
+                    ev.edits().to_vec(),
+                    cx,
+                );
+            },
+        )
+    });
+
+    let app_id = EntityId::from(46201u64);
+    cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 2);
+
+    let mut servers_map: HashMap<String, InMemoryFakeServer> = spawned
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|(spec, srv)| (spec.program, srv))
+        .collect();
+    let mut inc_srv = servers_map.remove("/bin/pyright-langserver").unwrap();
+    let mut full_srv = servers_map.remove("/bin/ruff").unwrap();
+
+    inc_srv.handshake(ServerCapabilities {
+        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+            TextDocumentSyncKind::INCREMENTAL,
+        )),
+        ..Default::default()
+    });
+    full_srv.handshake(ServerCapabilities {
+        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+            TextDocumentSyncKind::FULL,
+        )),
+        ..Default::default()
+    });
+
+    wait_for_method(cx, &mut inc_srv, "textDocument/didOpen");
+    wait_for_method(cx, &mut full_srv, "textDocument/didOpen");
+
+    // Apply a single-word edit via `EditorState::insert` at the end of line 0.
+    win.update(cx, |_, window, cx| {
+        input.update(cx, |state, cx| {
+            let offset = "def greet".len();
+            state.set_cursor_position(
+                gpui_kit::component::input::Position::new(0, offset as u32),
+                window,
+                cx,
+            );
+            state.insert("_world", window, cx);
+        });
+    })
+    .unwrap();
+
+    // Incremental server receives a ranged edit containing only `_world`.
+    let inc_change = wait_for_method(cx, &mut inc_srv, "textDocument/didChange");
+    let inc_changes = inc_change["params"]["contentChanges"].as_array().unwrap();
+    assert_eq!(inc_changes.len(), 1);
+    assert!(
+        inc_changes[0]["range"].is_object(),
+        "incremental server must receive a ranged change: {inc_change}"
+    );
+    assert_eq!(inc_changes[0]["text"], "_world");
+    assert_eq!(inc_changes[0]["range"]["start"]["line"], 0);
+    assert_eq!(inc_changes[0]["range"]["start"]["character"], 9);
+    assert_eq!(inc_changes[0]["range"]["end"]["line"], 0);
+    assert_eq!(inc_changes[0]["range"]["end"]["character"], 9);
+
+    // Full-sync server receives the full file text with no `range`.
+    let full_change = wait_for_method(cx, &mut full_srv, "textDocument/didChange");
+    let full_changes = full_change["params"]["contentChanges"].as_array().unwrap();
+    assert_eq!(full_changes.len(), 1);
+    assert!(
+        full_changes[0].get("range").is_none() || full_changes[0]["range"].is_null(),
+        "full-sync server must not receive a range: {full_change}"
+    );
+    assert_eq!(
+        full_changes[0]["text"],
+        "def greet_world():\n    return \"hello\"\n"
+    );
+}
+
+#[gpui_kit::test]
+fn superseded_requests_send_cancel_request_and_two_windows_isolate_workspace_symbols(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("cancel_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+    let file_a = root.join("src").join("lib.rs");
+    let file_b = root.join("src").join("other.rs");
+    std::fs::write(&file_a, "fn alpha() { foo(1, 2); }\n").unwrap();
+    std::fs::write(&file_b, "pub fn beta() {}\n").unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    // Build two independent `EditorPanelState` windows viewing `file_a`.
+    let make_panel = |cx: &mut TestAppContext| {
+        let win = cx.add_window(|_, _| EmptyView);
+        let (panel, buf_id) = win
+            .update(cx, |_, window, cx| {
+                let mut created_id = BufferId::new();
+                let panel = cx.new(|cx| {
+                    let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                    let indent = lyrel_document::text::detect_indent("", "rust");
+                    created_id = panel.buffers.create(
+                        host.clone(),
+                        file_a.clone(),
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        "fn alpha() { foo(1, 2); }\n".to_string(),
+                        lyrel_document::text::TextFormat::default(),
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    panel.lsp_sync_buffers(cx);
+                    panel
+                });
+                (panel, created_id)
+            })
+            .unwrap();
+        let mut code = crate::code_editor::TabCode::new();
+        code.files.push(buf_id);
+        (win, panel, code, buf_id)
+    };
+
+    let (win1, panel1, code1, buf1) = make_panel(cx);
+    let (win2, panel2, _code2, buf2) = make_panel(cx);
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        document_symbol_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            ..Default::default()
+        }),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+
+    // 1. Outline (`textDocument/documentSymbol`) cancellation on supersede.
+    let sym1 = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
+    let sym1_id = sym1["id"].clone();
+    cx.update(|cx| {
+        LspStore::update(cx, |store, cx| {
+            store.refresh_symbols(&DocKey::new(HostId::LOCAL, file_a.clone()), cx);
+        });
+    });
+    let sym2 = wait_for_cancel_and_next(cx, &mut srv, &sym1_id, "textDocument/documentSymbol");
+    srv.respond_ok(sym2["id"].clone(), json!([]));
+
+    // 2. Signature help cancellation on supersede.
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            let f = editor.lsp_file(buf1).unwrap();
+            f.input.update(cx, |state, cx| {
+                let off = "fn alpha() { foo(".len();
+                state.set_cursor_position(
+                    gpui_kit::component::input::Position::new(0, off as u32),
+                    window,
+                    cx,
+                );
+            });
+            editor.lsp_signature_help_after_edit(&f, cx);
+        });
+    })
+    .unwrap();
+    let sig1 = wait_for_method(cx, &mut srv, "textDocument/signatureHelp");
+    let sig1_id = sig1["id"].clone();
+    win1.update(cx, |_, _window, cx| {
+        panel1.update(cx, |editor, cx| {
+            let f = editor.lsp_file(buf1).unwrap();
+            editor.lsp_signature_help_after_edit(&f, cx);
+        });
+    })
+    .unwrap();
+    let sig2 = wait_for_cancel_and_next(cx, &mut srv, &sig1_id, "textDocument/signatureHelp");
+    srv.respond_ok(sig2["id"].clone(), Value::Null);
+
+    // 3. Go to definition cancellation on supersede.
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_go_to_definition(&code1, window, cx);
+        });
+    })
+    .unwrap();
+    let def1 = wait_for_method(cx, &mut srv, "textDocument/definition");
+    let def1_id = def1["id"].clone();
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_go_to_definition(&code1, window, cx);
+        });
+    })
+    .unwrap();
+    let def2 = wait_for_cancel_and_next(cx, &mut srv, &def1_id, "textDocument/definition");
+    srv.respond_ok(def2["id"].clone(), json!([]));
+
+    // 4. Find references cancellation on supersede.
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_find_references(&code1, window, cx);
+        });
+    })
+    .unwrap();
+    let ref1 = wait_for_method(cx, &mut srv, "textDocument/references");
+    let ref1_id = ref1["id"].clone();
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_find_references(&code1, window, cx);
+        });
+    })
+    .unwrap();
+    let ref2 = wait_for_cancel_and_next(cx, &mut srv, &ref1_id, "textDocument/references");
+    srv.respond_ok(ref2["id"].clone(), json!([]));
+
+    // 5. Workspace symbol cancellation within ONE panel on supersede.
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_workspace_query(&file_a, buf1, "first".into(), window, cx);
+        });
+    })
+    .unwrap();
+    let ws1 = wait_for_method(cx, &mut srv, "workspace/symbol");
+    let ws1_id = ws1["id"].clone();
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_workspace_query(&file_a, buf1, "second".into(), window, cx);
+        });
+    })
+    .unwrap();
+    let ws2 = wait_for_cancel_and_next(cx, &mut srv, &ws1_id, "workspace/symbol");
+    let ws2_id = ws2["id"].clone();
+    srv.respond_ok(ws2_id.clone(), json!([]));
+    // Drain step 5's completion before starting step 6.
+    for _ in 0..5 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while srv.try_next().is_some() {}
+
+    // 6. Concurrent workspace-symbol queries across TWO windows do NOT cancel each other.
+    let hits1: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let _sub1 = {
+        let hits1 = hits1.clone();
+        cx.update(|cx| {
+            cx.subscribe(
+                &panel1,
+                move |_, ev: &crate::code_editor::EditorPanelEvent, _| {
+                    if let crate::code_editor::EditorPanelEvent::ShowWorkspaceSymbols {
+                        hits, ..
+                    } = ev
+                    {
+                        *hits1.lock().unwrap() = hits.iter().map(|(_, s)| s.name.clone()).collect();
+                    }
+                },
+            )
+        })
+    };
+    let _sub2 = {
+        let hits2 = hits2.clone();
+        cx.update(|cx| {
+            cx.subscribe(
+                &panel2,
+                move |_, ev: &crate::code_editor::EditorPanelEvent, _| {
+                    if let crate::code_editor::EditorPanelEvent::ShowWorkspaceSymbols {
+                        hits, ..
+                    } = ev
+                    {
+                        *hits2.lock().unwrap() = hits.iter().map(|(_, s)| s.name.clone()).collect();
+                    }
+                },
+            )
+        })
+    };
+
+    win1.update(cx, |_, window, cx| {
+        panel1.update(cx, |editor, cx| {
+            editor.lsp_workspace_query(&file_a, buf1, "win_one".into(), window, cx);
+        });
+    })
+    .unwrap();
+    win2.update(cx, |_, window, cx| {
+        panel2.update(cx, |editor, cx| {
+            editor.lsp_workspace_query(&file_a, buf2, "win_two".into(), window, cx);
+        });
+    })
+    .unwrap();
+
+    let mut received_queries: HashMap<String, Value> = HashMap::new();
+    let mut cancelled_ids: Vec<Value> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while received_queries.len() < 2 {
+        cx.run_until_parked();
+        while let Some(msg) = srv.try_next() {
+            if msg["method"] == "$/cancelRequest" {
+                cancelled_ids.push(msg["params"]["id"].clone());
+            } else if msg["method"] == "workspace/symbol" {
+                let q = msg["params"]["query"].as_str().unwrap().to_owned();
+                received_queries.insert(q, msg["id"].clone());
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        cx.executor().advance_clock(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !cancelled_ids.contains(&received_queries["win_one"])
+            && !cancelled_ids.contains(&received_queries["win_two"]),
+        "concurrent workspace/symbol queries in two windows must not cancel each other: cancelled={cancelled_ids:?}"
+    );
+
+    let other_uri = path_to_uri(&file_b).unwrap();
+    let sym_json = |name: &str| {
+        json!([{
+            "name": name,
+            "kind": 12,
+            "location": {
+                "uri": other_uri.as_str(),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } }
+            }
+        }])
+    };
+    srv.respond_ok(received_queries["win_one"].clone(), sym_json("sym_for_one"));
+    srv.respond_ok(received_queries["win_two"].clone(), sym_json("sym_for_two"));
+
+    pump_until(cx, |_| {
+        !hits1.lock().unwrap().is_empty() && !hits2.lock().unwrap().is_empty()
+    });
+    assert_eq!(*hits1.lock().unwrap(), vec!["sym_for_one"]);
+    assert_eq!(*hits2.lock().unwrap(), vec!["sym_for_two"]);
+}
+
+#[gpui_kit::test]
+fn watched_file_events_forward_create_change_delete_and_branch_switch_while_filtering_noise(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("watch_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"w\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (_w, _i, _p, buf) = make_buffer(cx, host.clone(), file.clone(), "rust", "fn main() {}\n");
+    cx.update(|cx| LspStore::sync_window(EntityId::from(46202u64), vec![buf], cx));
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    let init = srv.handshake(ServerCapabilities::default());
+    assert_eq!(
+        init["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"],
+        json!(true),
+        "initialize must advertise workspace.didChangeWatchedFiles.dynamicRegistration"
+    );
+    wait_for_method(cx, &mut srv, "textDocument/didOpen");
+
+    // Forward external create, modify, delete, branch switch (.git/HEAD), and noisy .git/objects.
+    let created = root.join("src").join("new_mod.rs");
+    let modified = root.join("Cargo.toml");
+    let deleted = root.join("src").join("old_mod.rs");
+    let git_head = root.join(".git").join("HEAD");
+    let git_noise = root.join(".git").join("objects").join("ab").join("cdef");
+    cx.update(|cx| {
+        LspStore::notify_watched_files(
+            HostId::LOCAL,
+            vec![
+                WatchedFileEvent {
+                    path: created.clone(),
+                    kind: WatchedFileChangeKind::Created,
+                },
+                WatchedFileEvent {
+                    path: modified.clone(),
+                    kind: WatchedFileChangeKind::Changed,
+                },
+                WatchedFileEvent {
+                    path: deleted.clone(),
+                    kind: WatchedFileChangeKind::Deleted,
+                },
+                WatchedFileEvent {
+                    path: git_head.clone(),
+                    kind: WatchedFileChangeKind::Changed,
+                },
+                WatchedFileEvent {
+                    path: git_noise.clone(),
+                    kind: WatchedFileChangeKind::Created,
+                },
+            ],
+            cx,
+        );
+    });
+
+    let notif = wait_for_method(cx, &mut srv, "workspace/didChangeWatchedFiles");
+    let changes = notif["params"]["changes"].as_array().unwrap();
+    assert_eq!(
+        changes.len(),
+        4,
+        "noisy .git/objects must be filtered out: {notif}"
+    );
+    let by_uri: HashMap<String, i64> = changes
+        .iter()
+        .map(|c| {
+            (
+                c["uri"].as_str().unwrap().to_owned(),
+                c["type"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_uri.get(path_to_uri(&created).unwrap().as_str()),
+        Some(&1)
+    );
+    assert_eq!(
+        by_uri.get(path_to_uri(&modified).unwrap().as_str()),
+        Some(&2)
+    );
+    assert_eq!(
+        by_uri.get(path_to_uri(&deleted).unwrap().as_str()),
+        Some(&3)
+    );
+    assert_eq!(
+        by_uri.get(path_to_uri(&git_head).unwrap().as_str()),
+        Some(&2)
+    );
+    assert!(!by_uri.contains_key(path_to_uri(&git_noise).unwrap().as_str()));
+}
+
+#[gpui_kit::test]
+fn multi_window_document_sharing_broadcasts_diagnostics_promotes_writer_and_warns_on_divergence(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("multiwin_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"mw\"\n").unwrap();
+    let file = root.join("src").join("lib.rs");
+    let baseline = "fn shared() {}\n";
+    std::fs::write(&file, baseline).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (w1, input1, _p1, buf1) = make_buffer(cx, host.clone(), file.clone(), "rust", baseline);
+    let (w2, input2, _p2, buf2) = make_buffer(cx, host.clone(), file.clone(), "rust", baseline);
+    let buf1_id = buf1.id;
+    let buf2_id = buf2.id;
+    let app1 = EntityId::from(46211u64);
+    let app2 = EntityId::from(46212u64);
+
+    // Open the same file in both windows.
+    cx.update(|cx| {
+        LspStore::sync_window(app1, vec![buf1], cx);
+        LspStore::sync_window(app2, vec![buf2], cx);
+    });
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+    wait_for_method(cx, &mut srv, "textDocument/didOpen");
+
+    // 1. Diagnostics broadcast to BOTH windows.
+    let file_uri = path_to_uri(&file).unwrap();
+    srv.notify(
+        "textDocument/publishDiagnostics",
+        json!({
+            "uri": file_uri.as_str(),
+            "diagnostics": [{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 2 } },
+                "severity": 1,
+                "message": "shared error"
+            }]
+        }),
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            let c1 = input1.read(cx).diagnostics().map(|d| d.len()).unwrap_or(0);
+            let c2 = input2.read(cx).diagnostics().map(|d| d.len()).unwrap_or(0);
+            c1 == 1 && c2 == 1
+        })
+    });
+
+    // 2. Read queries (hover, definition) succeed for BOTH windows.
+    cx.update(|cx| {
+        assert!(
+            LspStore::context_for_capability(
+                HostId::LOCAL,
+                &file,
+                buf1_id,
+                LspCapability::Hover,
+                Freshen::Skip,
+                None,
+                cx,
+            )
+            .is_some()
+        );
+        assert!(
+            LspStore::context_for_capability(
+                HostId::LOCAL,
+                &file,
+                buf2_id,
+                LspCapability::Definition,
+                Freshen::Skip,
+                None,
+                cx,
+            )
+            .is_some()
+        );
+        assert!(!LspStore::has_multi_window_conflict(
+            HostId::LOCAL,
+            &file,
+            cx
+        ));
+    });
+
+    // 3. Editing in Window 2 promotes Window 2 to writer and syncs cleanly without conflict.
+    w2.update(cx, |_, window, cx| {
+        input2.update(cx, |state, cx| {
+            state.set_value("fn edited_in_w2() {}\n", window, cx);
+        });
+    })
+    .unwrap();
+    cx.update(|cx| LspStore::edited(buf2_id, HostId::LOCAL, &file, cx));
+
+    let change_w2 = wait_for_method(cx, &mut srv, "textDocument/didChange");
+    assert_eq!(
+        change_w2["params"]["contentChanges"][0]["text"],
+        "fn edited_in_w2() {}\n"
+    );
+    cx.update(|cx| {
+        assert!(
+            !LspStore::has_multi_window_conflict(HostId::LOCAL, &file, cx),
+            "only Window 2 has unsaved edits; no divergence yet"
+        );
+    });
+
+    // 4. Simultaneously editing Window 1 with diverging unsaved text surfaces conflict indicator.
+    w1.update(cx, |_, window, cx| {
+        input1.update(cx, |state, cx| {
+            state.set_value("fn edited_in_w1() {}\n", window, cx);
+        });
+    })
+    .unwrap();
+    cx.update(|cx| LspStore::edited(buf1_id, HostId::LOCAL, &file, cx));
+
+    cx.update(|cx| {
+        assert!(LspStore::has_multi_window_conflict(
+            HostId::LOCAL,
+            &file,
+            cx
+        ));
+        let snap = LspStore::workspace_snapshot(HostId::LOCAL, &file, "rust", cx).unwrap();
+        assert!(snap.multi_window_conflict);
+        assert!(
+            snap.capsule_label().contains("Diverged"),
+            "capsule label should indicate divergence: {}",
+            snap.capsule_label()
+        );
+    });
+    let change_w1 = wait_for_method(cx, &mut srv, "textDocument/didChange");
+    assert_eq!(
+        change_w1["params"]["contentChanges"][0]["text"],
+        "fn edited_in_w1() {}\n"
+    );
+
+    // 5. Reverting Window 2 back to baseline clears the conflict indicator.
+    w2.update(cx, |_, window, cx| {
+        input2.update(cx, |state, cx| {
+            state.set_value(baseline, window, cx);
+        });
+    })
+    .unwrap();
+    cx.update(|cx| LspStore::edited(buf2_id, HostId::LOCAL, &file, cx));
+    cx.update(|cx| {
+        assert!(!LspStore::has_multi_window_conflict(
+            HostId::LOCAL,
+            &file,
+            cx
+        ));
+    });
 }

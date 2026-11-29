@@ -105,6 +105,7 @@ pub struct EditorPopups {
     pub signature_seq: u64,
     signature: Option<String>,
     signature_pending: bool,
+    signature_task: Option<Task<()>>,
     observed_text: Rope,
     observed_cursor: usize,
     _subscriptions: Vec<Subscription>,
@@ -187,6 +188,7 @@ impl EditorPopups {
                         this.signature_seq += 1;
                         this.signature = None;
                         this.signature_pending = false;
+                        this.signature_task = None;
                     }
                     // Change may request against this same snapshot before the
                     // observer runs. Only invalidate a genuinely different target.
@@ -219,6 +221,7 @@ impl EditorPopups {
             signature_seq: 0,
             signature: None,
             signature_pending: false,
+            signature_task: None,
             observed_text: input.read(cx).text().clone(),
             observed_cursor: input.read(cx).cursor(),
             _subscriptions: subscriptions,
@@ -236,7 +239,11 @@ impl EditorPopups {
     pub fn begin_signature(&mut self) -> u64 {
         self.signature_seq += 1;
         self.signature_pending = true;
+        self.signature_task = None;
         self.signature_seq
+    }
+    pub fn set_signature_task(&mut self, task: Task<()>) {
+        self.signature_task = Some(task);
     }
     pub fn show_signature(&mut self, markdown: Option<String>, cx: &mut Context<Self>) {
         self.signature_pending = false;
@@ -258,6 +265,7 @@ impl EditorPopups {
         self.signature_seq += 1;
         self.signature = None;
         self.signature_pending = false;
+        self.signature_task = None;
         self.dismiss_completions(cx);
     }
     fn dismiss_top(&mut self, cx: &mut Context<Self>) -> bool {
@@ -268,6 +276,7 @@ impl EditorPopups {
             self.signature_seq += 1;
             self.signature = None;
             self.signature_pending = false;
+            self.signature_task = None;
             cx.notify();
             true
         } else {
@@ -971,6 +980,7 @@ mod tests {
                     crashes: Vec::new(),
                     idle_seq: 0,
                     progress: std::collections::BTreeMap::new(),
+                    watched_file_registrations: std::collections::HashMap::new(),
                     _tasks: Vec::new(),
                 },
             );
@@ -987,16 +997,25 @@ mod tests {
                     servers: vec![key],
                     formatter_server_id: None,
                     version: 0,
-                    owner: input.downgrade(),
-                    popups: popup.downgrade(),
-                    owner_id: buffer,
-                    app_id: input.entity_id(),
-                    app: WeakEntity::new_invalid(),
-                    window: Some(window.into()),
+                    discovery_seq: 1,
+                    subscribers: vec![super::super::DocSubscriber {
+                        app_id: input.entity_id(),
+                        buffer_id: buffer,
+                        input: input.downgrade(),
+                        popups: popup.downgrade(),
+                        app: WeakEntity::new_invalid(),
+                        window: Some(window.into()),
+                    }],
+                    writer: Some((input.entity_id(), buffer)),
+                    baseline: text.clone(),
+                    diverged: false,
                     sent: Some(text),
+                    pending_edits: Vec::new(),
+                    needs_full_sync: false,
                     dirty: false,
                     change_seq: 0,
                     symbols_seq: 0,
+                    symbols_task: None,
                     diagnostics_by_server: std::collections::HashMap::new(),
                     problems: (0, 0),
                 },

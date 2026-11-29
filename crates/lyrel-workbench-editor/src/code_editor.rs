@@ -280,9 +280,16 @@ pub struct OpenFile {
     /// Git change markers — see `gutter`.
     pub gutter: gutter::BufferGutter,
     pub popups: Option<Entity<crate::lsp::popups::EditorPopups>>,
+    /// Incremental `InputEdit` batches captured from `gpui-kit`'s
+    /// `InputEditsEvent` until drained into `LspStore`.
+    pub pending_lsp_edits: Vec<(
+        gpui_kit::component::input::InputEdit,
+        gpui_kit::component::Rope,
+    )>,
     // Held so the subscriptions outlive the file; constructed only by the
     // crate's own buffer factories (`code_editor::buffers`).
     _sub: Subscription,
+    _edits_sub: Option<Subscription>,
     _observe: Subscription,
 }
 
@@ -741,6 +748,15 @@ pub struct EditorPanelState {
     /// frame after its last file closes knows whether to take the focus over
     /// — and a tab switched to does not take it from its own terminal.
     pub had_focus: Option<TabId>,
+    /// Retained task handles for cancellable per-panel LSP requests so issuing
+    /// a newer query drops the previous task and sends `$/cancelRequest`.
+    pub(crate) lsp_nav_task: Option<gpui_kit::Task<()>>,
+    pub(crate) lsp_references_task: Option<gpui_kit::Task<()>>,
+    pub(crate) lsp_format_task: Option<gpui_kit::Task<()>>,
+    /// Per-panel sequence counter & task handle for `workspace/symbol` so
+    /// concurrent queries in two windows never cancel or overwrite each other.
+    pub(crate) lsp_workspace_symbol_seq: u64,
+    pub(crate) lsp_workspace_symbol_task: Option<gpui_kit::Task<()>>,
 }
 
 impl EditorPanelState {
@@ -760,6 +776,11 @@ impl EditorPanelState {
             strip_keyboard: cx.focus_handle().tab_stop(true),
             empty_focus: cx.focus_handle(),
             had_focus: None,
+            lsp_nav_task: None,
+            lsp_references_task: None,
+            lsp_format_task: None,
+            lsp_workspace_symbol_seq: 0,
+            lsp_workspace_symbol_task: None,
         }
     }
 

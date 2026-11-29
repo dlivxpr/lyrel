@@ -155,6 +155,11 @@ impl EditorPanelState {
             is_retrigger: visible,
             active_signature_help: None,
         };
+        let input = f.input.clone();
+        let popup = f.popups.downgrade();
+        // Drop any previous in-flight signature-help task before issuing the
+        // new request so `$/cancelRequest` reaches the server first.
+        let sequence = f.popups.update(cx, |popup, _| popup.begin_signature());
         let request = doc
             .client
             .request::<lsp_types::request::SignatureHelpRequest>(lsp_types::SignatureHelpParams {
@@ -165,10 +170,7 @@ impl EditorPanelState {
                 ),
                 work_done_progress_params: Default::default(),
             });
-        let input = f.input.clone();
-        let popup = f.popups.downgrade();
-        let sequence = f.popups.update(cx, |popup, _| popup.begin_signature());
-        cx.spawn(async move |_, cx| {
+        let task = cx.spawn(async move |_, cx| {
             let shown = match request.await {
                 Ok(Some(help)) => markdown(&help),
                 Ok(None) => None,
@@ -188,8 +190,9 @@ impl EditorPanelState {
                 }
                 popup.show_signature(shown, cx);
             });
-        })
-        .detach();
+        });
+        f.popups
+            .update(cx, |popup, _| popup.set_signature_task(task));
     }
 }
 

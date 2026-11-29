@@ -256,6 +256,31 @@ impl EditorBuffers {
             .any(|file| file.dirty && file.is_at(host, path))
     }
 
+    pub fn record_input_edits(
+        &mut self,
+        id: BufferId,
+        edits: &[(
+            gpui_kit::component::input::InputEdit,
+            gpui_kit::component::Rope,
+        )],
+    ) {
+        if let Some(file) = self.get_mut(id) {
+            file.pending_lsp_edits.extend_from_slice(edits);
+        }
+    }
+
+    pub fn take_pending_lsp_edits(
+        &mut self,
+        id: BufferId,
+    ) -> Vec<(
+        gpui_kit::component::input::InputEdit,
+        gpui_kit::component::Rope,
+    )> {
+        self.get_mut(id)
+            .map(|file| std::mem::take(&mut file.pending_lsp_edits))
+            .unwrap_or_default()
+    }
+
     pub fn note_edit(&mut self, id: BufferId, cx: &gpui_kit::App) {
         let Some(file) = self.get_mut(id) else { return };
         // A read-only image has no edits to compare: it is never unsaved, so
@@ -681,7 +706,9 @@ impl EditorBuffers {
             shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -740,7 +767,9 @@ impl EditorBuffers {
             shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -798,7 +827,9 @@ impl EditorBuffers {
             shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -852,7 +883,9 @@ impl EditorBuffers {
             shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -906,7 +939,9 @@ impl EditorBuffers {
             shebang_language: None,
             gutter: gutter::BufferGutter::default(),
             popups: None,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: None,
             _observe: observe,
         });
         id
@@ -1124,6 +1159,15 @@ impl EditorBuffers {
             let observe = cx.observe(&input, |_, _, cx| cx.notify());
             (EditorInput::Code(input), Some(popups), sub, observe)
         };
+        let edits_sub = input.code().map(|code_input| {
+            cx.subscribe_in(
+                code_input,
+                window,
+                move |view, _, ev: &gpui_kit::component::input::InputEditsEvent, _, _cx| {
+                    access(view).record_input_edits(id, ev.edits());
+                },
+            )
+        });
         // `create` only builds text inputs; a picture goes through
         // `create_image`, so the text capability is always here.
         let saved = {
@@ -1164,7 +1208,9 @@ impl EditorBuffers {
             shebang_language,
             gutter: gutter::BufferGutter::default(),
             popups,
+            pending_lsp_edits: Vec::new(),
             _sub: sub,
+            _edits_sub: edits_sub,
             _observe: observe,
         });
         id
