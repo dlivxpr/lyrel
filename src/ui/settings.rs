@@ -247,6 +247,7 @@ pub(crate) enum SettingsSection {
     Appearance,
     Toolbar,
     Terminal,
+    Editor,
     KeyboardMouse,
     Ssh,
     Agents,
@@ -259,11 +260,12 @@ pub(crate) enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 12] = [
+    pub(crate) const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Toolbar,
         SettingsSection::Terminal,
+        SettingsSection::Editor,
         SettingsSection::KeyboardMouse,
         SettingsSection::Ssh,
         SettingsSection::Agents,
@@ -287,6 +289,7 @@ impl SettingsSection {
             Self::Appearance => L10nKey::SettingsNavAppearance,
             Self::Toolbar => L10nKey::SettingsNavToolbar,
             Self::Terminal => L10nKey::SettingsNavTerminal,
+            Self::Editor => L10nKey::SettingsNavEditor,
             Self::KeyboardMouse => L10nKey::SettingsNavInput,
             Self::Ssh => L10nKey::SettingsNavSsh,
             Self::Agents => L10nKey::SettingsNavAgents,
@@ -305,6 +308,7 @@ impl SettingsSection {
             Self::Appearance => "icons/settings/appearance.svg",
             Self::Toolbar => "icons/panel-left.svg",
             Self::Terminal => "icons/settings/terminal.svg",
+            Self::Editor => "icons/file.svg",
             Self::KeyboardMouse | Self::Keybindings => "icons/settings/keyboard.svg",
             Self::Ssh => "icons/settings/ssh.svg",
             Self::Agents => "icons/settings/integrations.svg",
@@ -322,6 +326,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "settings:appearance",
             SettingsSection::Toolbar => "settings:toolbar",
             SettingsSection::Terminal => "settings:terminal",
+            SettingsSection::Editor => "settings:editor",
             SettingsSection::KeyboardMouse => "settings:keyboard-mouse",
             SettingsSection::Ssh => "settings:ssh",
             SettingsSection::Agents => "settings:agents",
@@ -380,6 +385,7 @@ pub(crate) struct SettingsState {
     pub(crate) link_file_command_input: Entity<InputState>,
     pub(crate) http_proxy_input: Entity<InputState>,
     pub(crate) theme: sections::theme_edit::ThemeEditing,
+    pub(crate) editor: sections::editor::EditorSettingsState,
     /// Lease for a transient preset preview, separate from the persisted configuration.
     pub(crate) preset_preview: Option<std::rc::Rc<String>>,
     /// The one popover open on the page — a dropdown, a theme list, a row's

@@ -782,6 +782,7 @@ impl SettingsWindow {
                 SettingsSection::Appearance => self.render_settings_appearance(cx),
                 SettingsSection::Toolbar => self.render_settings_toolbar(cx),
                 SettingsSection::Terminal => self.render_settings_terminal(cx),
+                SettingsSection::Editor => self.render_settings_editor(cx),
                 SettingsSection::KeyboardMouse => self.render_settings_input(cx),
                 SettingsSection::Ssh => self.render_settings_ssh(cx),
                 SettingsSection::Agents => self.render_settings_agents(cx),
@@ -975,6 +976,10 @@ impl SettingsWindow {
                     cx.stop_propagation();
                     return;
                 }
+                if this.cancel_editor_server_dialog(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 // No overlay owns the key any more: the navigation hands the
                 // page back its content focus before Escape can close it.
                 if this.settings_navigation_owns_focus(window, cx) {
@@ -1033,6 +1038,9 @@ impl SettingsWindow {
                             this.close_settings_checked(window, cx)
                         })),
                 )
+            })
+            .when(!searching && section == SettingsSection::Editor, |root| {
+                root.children(self.render_editor_server_dialog(cx))
             })
             .when(!searching && section == SettingsSection::Skills, |root| {
                 root.children(self.render_skills_overlay(cx))
@@ -1468,6 +1476,9 @@ impl SettingsWindow {
                 }
                 SettingsSection::Terminal => {
                     self.render_settings_terminal(cx);
+                }
+                SettingsSection::Editor => {
+                    self.render_settings_editor(cx);
                 }
                 SettingsSection::KeyboardMouse => {
                     self.render_settings_input(cx);

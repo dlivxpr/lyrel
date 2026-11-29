@@ -8,8 +8,12 @@ use super::*;
 
 mod about;
 mod appearance;
+pub(crate) mod editor;
 mod general;
 mod input;
 mod terminal;
 pub(crate) mod theme_edit;
 pub(crate) mod theme_picker;
+
+#[cfg(test)]
+mod editor_tests;
