@@ -395,6 +395,14 @@ pub fn run_daemon() -> anyhow::Result<()> {
     result
 }
 
+/// Windows headless-server entry point. Only this binary accepts the flat
+/// Windows SSH server distribution layout.
+#[cfg(windows)]
+pub fn run_windows_server_daemon() -> anyhow::Result<()> {
+    crate::daemon::conpty::select_server_runtime()?;
+    run_daemon()
+}
+
 /// A GUI-launched macOS process commonly inherits a 256-descriptor soft
 /// limit. Each pane and desktop/phone connection owns several descriptors;
 /// around fifty tabs can leave accept() enough room for a socket but not
@@ -680,31 +688,6 @@ pub fn control_services() -> crate::host::server::Services {
     }
 }
 
-/// Say which pseudoconsole this daemon's panes will run on.
-///
-/// `portable-pty` loads a sideloaded `conpty.dll` if one sits beside the
-/// running executable — and lyrel requires that pinned one: `daemon::conpty`
-/// verifies the set before a pane starts and refuses the in-box conhost, so a
-/// missing file here means panes that will not start, never a silent
-/// fallback. The choice still belongs in the log: the pane error says what to
-/// restore, and this line says it before the first pane has to ask.
-#[cfg(windows)]
-fn report_conpty_host() {
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("conpty.dll")));
-    match bundled {
-        Some(path) if path.is_file() => {
-            log::info!("panes use the bundled ConPTY at {}", path.display())
-        }
-        _ => log::warn!(
-            "no conpty.dll beside this executable; panes will refuse to start until the pinned \
-             ConPTY set (conpty.dll, OpenConsole.exe, LICENSE-ConPTY.txt) from the matching lyrel \
-             release is restored next to this executable"
-        ),
-    }
-}
-
 /// `alone` says this process holds the single-server seat. It decides how the
 /// endpoint left by whoever was here before may be dealt with — see
 /// [`transport::clear_endpoint_before_bind`].
@@ -715,9 +698,6 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
 
     let listener = transport::bind()?;
     log::info!("daemon listening on {}", transport::endpoint_display());
-
-    #[cfg(windows)]
-    report_conpty_host();
 
     crate::daemon::pidfile::write_current();
 
@@ -962,6 +942,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 | ClientMsg::SpawnNativeSsh { .. }
                 | ClientMsg::Attach { .. }
                 | ClientMsg::Observe { .. }
+                | ClientMsg::ObserveWithReplayEnd { .. }
         )
     {
         let mut w = &write_stream;
@@ -1154,15 +1135,22 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
         // the controller. The replay tells the observer the pane's real size;
         // the field stays on the wire so a future observer-side viewport does
         // not need another message kind.
-        ClientMsg::Observe { pane_id, size: _ } => match registry.get(pane_id) {
+        request @ (ClientMsg::Observe { pane_id, size: _ }
+        | ClientMsg::ObserveWithReplayEnd { pane_id }) => match registry.get(pane_id) {
             Some(pane) => {
-                let Some(_graphics_lease) = GraphicsCapacityLease::reserve(
-                    &pane,
-                    graphics_capacity.unwrap(),
-                    &write_stream,
-                )?
-                else {
-                    return Ok(());
+                let replay_end = matches!(request, ClientMsg::ObserveWithReplayEnd { .. });
+                let graphics_lease = if replay_end {
+                    None
+                } else {
+                    let Some(lease) = GraphicsCapacityLease::reserve(
+                        &pane,
+                        graphics_capacity.unwrap(),
+                        &write_stream,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    Some(lease)
                 };
                 stream_observer(
                     pane,
@@ -1171,12 +1159,16 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     registry,
                     PublishOptions {
                         allow_remote_clipboard_write: false,
-                        graphics_endpoint: graphics_offers.then_some(_graphics_lease.endpoint()),
+                        graphics_endpoint: graphics_lease
+                            .as_ref()
+                            .filter(|_| graphics_offers)
+                            .map(GraphicsCapacityLease::endpoint),
                         pane_colors,
                         glyph_state,
                         glyph_render: false,
                         program_status,
                     },
+                    replay_end,
                 )
             }
             None => {
@@ -1705,6 +1697,7 @@ fn stream_observer(
     write_stream: Stream,
     registry: Arc<Registry>,
     options: PublishOptions,
+    replay_end: bool,
 ) -> anyhow::Result<()> {
     let PublishOptions {
         graphics_endpoint,
@@ -1741,12 +1734,15 @@ fn stream_observer(
     // on a connection nothing will ever be sent down again.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::subscriptions::OutputGate::new());
-    let observer_id = pane.observe_with_colors_glyphs_and_program(
+    let observer_id = pane.observe_with_features(
         tx,
         gate.clone(),
-        pane_colors,
-        glyph_state,
-        program_status,
+        crate::daemon::pane::ObserveFeatures {
+            pane_colors,
+            glyph_state,
+            program_status,
+            replay_end,
+        },
     );
     let writer = spawn_writer(rx, write_stream, gate);
 

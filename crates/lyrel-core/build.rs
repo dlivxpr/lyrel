@@ -1,4 +1,5 @@
 #[cfg(windows)]
+#[allow(dead_code)] // The build script verifies prepared inputs, not installed paths.
 #[path = "src/conpty_files.rs"]
 mod conpty_files;
 

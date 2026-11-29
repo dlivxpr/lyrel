@@ -34,7 +34,13 @@ lyrel 的独立初版版本／标签为 `0.1.0`／`v0.1.0`，发行源仅为
   </Step>
   <Step title="安装并重新启动">
     用户选择安装后，专用 `lyrel-updater` 会检查包版本及安装布局；macOS 还检查代码签名要求。
-    失败信息会保留，重新启动失败时恢复原有安装。用户可以丢弃暂存包或取消下载。
+    关于页会保留可重试的更新失败和安装器明确报告的失败。手动安装同版或更新版本会清除旧版本的重试提示。
+    便携替换中断时，关于页单独显示可恢复的备份。用户可以丢弃暂存包或取消下载。
+    Windows 安装会停止 Lyrel daemon。重开后从已保存的布局创建 shell，原窗格中的进程会结束。
+    macOS 保留既有 daemon。新 GUI 会用自己的协议核对本机 daemon，并向更新器报告 GUI 版本及检查结果。
+    诊断写入 `update.log`。启动失败时，支持回滚的布局会恢复原安装。窗口仍在运行时，检查超时会保留现有安装和会话。
+    过期的检查和下载结果不会覆盖用户更新后的状态。
+
 
     “稍后”只推迟提示，不会永久忽略该版本。下次启动时安装也需要用户明确选择；需要提升
     权限的安装不能作为无人值守的下次启动更新。
@@ -83,9 +89,19 @@ lyrel 的独立初版版本／标签为 `0.1.0`／`v0.1.0`，发行源仅为
     `{E57DD2B4-E65D-4F13-9E2E-8D929125780A}`，不识别旧产品的安装注册。
     Windows 不能替换正在运行的 daemon 镜像，因此更新会先停止本产品服务，并在用户确认前说明影响。
     所有用户安装可能要求 UAC 提权；无法安全识别或替换的布局保留手动安装入口。
-    便携 ZIP 必须包含固定版本、匹配架构的 `conpty.dll`、`OpenConsole.exe` 和
-    `LICENSE-ConPTY.txt`；updater 在移动原安装文件前校验三者摘要。缺失或不匹配时
-    拒绝安装，请重新下载匹配的完整发行包，不要用系统宿主或其他版本文件补齐。
+    Windows 桌面包将配对运行库和 MIT 通知安装到 `conpty/<ConPTY 包版本>/`。
+    摘要匹配时复用已有目录，运行库换版则写入新目录。安装完成后，lyrel 会将旧式布局
+    中位于程序根目录的 DLL 改名，避免其他应用经 `PATH` 加载它。仍在使用的旧文件
+    会在释放后清理。若同版本目录损坏，更新会停止，请关闭 lyrel 后重新安装完整发行包。
+
+    旧 Inno 更新器可能因根目录 DLL 被占用而无法启动新版 Setup。这种情况下，下载
+    完整新版 Setup、校验发行 SHA-256 并手动安装一次。旧便携更新器无法读取新版 ZIP
+    布局。请校验新版 ZIP 后解压到新目录。如使用便携数据目录，先退出旧 lyrel 并停止
+    其服务器，再将 `data/` 复制到新目录。使用默认配置目录时无需迁移配置。
+
+    新便携更新器使用经整个发行 ZIP 校验的目标清单核对配对摘要、架构和文件版本，
+    并在替换程序文件前准备目标运行库。重启后的 GUI 会报告自己的版本及本机 daemon 的协议兼容性。
+    回滚时保留原程序可用的运行库版本。
 
     便携包最多包含 4096 个 ZIP 条目；目录元数据、每个条目的压缩与展开大小，以及
     所有条目累计展开大小均不得超过 1 GiB。更新器在解析完整目录前核对声明和实际
@@ -124,6 +140,55 @@ macOS 更新选择 ZIP，Windows 按安装形态选择 Setup 或便携 ZIP；不
 已发布且非 draft／prerelease 的新版本、相应平台包和真实校验和；平台安装、UAC、macOS
 签名／公证和失败恢复需在授权的隔离环境分别验收。当前没有这些在线发行前提，不能宣称
 Windows、macOS 均已完成安装或更新；Linux 仅保留 server／CLI，不纳入桌面更新验收。
+
+### 用本地资产复测安装、更新和恢复
+
+使用预留的桌面测试登录会话和来自两个已知提交的 Release 分发包，记为 `OLD` 和 `NEW`（`NEW` 的版本更高）。
+保留每个版本生成的 `checksums.txt`，在首次执行包内程序前，按精确资产名独立比对 SHA-256。
+Windows 的离线 ConPTY 准备命令为 `pwsh scripts/prepare-conpty.ps1 -Offline`，其余打包步骤见
+[手动打包与验证](/getting-started/installation#在专用工作树中手动打包)。macOS 使用已经签名、签名要求匹配的本地包。
+
+1. 每个样本创建独立的运行目录，准备 `config/`、`work/`、`tmp/` 和证据目录。GUI、updater 和 CLI
+   共享绝对路径 `LYREL_CONFIG_DIR=<运行目录>/config`，避免连接日常 daemon。先写入 `config.json`，
+   设置 `install_cli_on_path: false`、`check_for_updates: false`、`auto_download_updates: false`、
+   `restore_session: true`、`show_tray_icon: false` 和 `notify_on_command_finish: "never"`。
+   用无真实凭据或智能体配置的测试登录会话。Windows 在运行目录放置 `CACHEDIR.TAG`，触发启动时的开始菜单写入跳过逻辑。
+   测试进程树的 `TEMP`、`TMP` 指向 `tmp/`，隔离旧暂存目录扫描。
+2. 在 Windows 解包 `OLD` 的便携 ZIP 到运行目录下的空子目录。macOS 将 `OLD` 的 DMG 用 `hdiutil attach -readonly -nobrowse`
+   挂载到私有目录，用 `ditto` 复制 `lyrel.app` 后卸载镜像。使用已安装副本的绝对路径启动 GUI。
+   用包内 CLI 的 `lyrel --version` 及 Windows GUI/updater 的 PE `ProductVersion` 或 macOS 的
+   `CFBundleShortVersionString` / `CFBundleVersion` 核对版本。
+3. 用 `lyrel new --open <work> --json` 创建并显示夹具工作区，保存 `lyrel ws tree <id> --json`。
+   保留这个工作区的窗口作为重开目标。在该窗格执行产生短唯一行的 shell 命令并记录目录和 shell PID（支持的 shell）。
+   确认初始标记已显示并被 `lyrel capture %<pane> --plain --scrollback` 读到。
+   恢复样本和更新样本分别从新的 `OLD` 副本及相同夹具内容开始。
+4. 从 `OLD` 副本复制 updater 到私有暂存目录。`stage` 为预先创建的全新目录，macOS 上放在 `lyrel.app` 同卷的同级目录。
+   通过下表的真实 helper 执行 `NEW` 预检，要求退出码为 `0`。`pid` 是夹具 GUI 的 PID。
+   Windows 先启动安装 helper，再正常退出夹具 GUI，由 helper 等待 `pid`。macOS 从外部启动的 helper 不持有 GUI 的父子关系，
+   所以先正常退出夹具 GUI 并确认其已退出，再执行安装命令。由 helper 自行重开窗口。
+   给每阶段设定一致的超时。Windows 用进程句柄等待 GUI subsystem helper 的退出并读取退出码。
+   日志和 outcome 放在 `stage` 外的证据目录，避免 updater 清理时移除。`asset` 为 `zip` 的裸文件名，`version` 为 `NEW` 的版本。
+5. 恢复样本使用相同的成功预检。安装阶段将 `checksums` 替换为一份私有副本，仅把 `NEW` 对应条目的摘要改成错误值。
+   期望 helper 重新校验失败并自行重开 `OLD`，退出码非零，outcome 的 `ok` 为 `false` 且 `detail` 指明摘要不匹配。
+   更新成功样本应得到退出码 `0`、`ok: true` 和 `NEW`。这条恢复场景覆盖替换前拒绝后的重开。
+6. 在自动重开的窗口中比对工作区、窗格布局、目录和此前的标记，再向当前窗格输入另一条命令，等待新的结果行显示。
+   例如，Windows 可将夹具 shell 配置为 `{"program":"cmd.exe","args":["/D"]}`，并输入 `for %I in (OK) do @echo LYREL448_7621%I`。
+   macOS 可输入 `printf '%s%s\n' LYREL448_7621 OK`。两者都核对完整的独立结果行 `LYREL448_7621OK`，排除输入回显。
+   用 `ws tree` 重新解析窗格并留存 capture 作为补充证据。Windows 成功替换会停止 daemon，验收是原布局和历史恢复到一个新 shell。
+   macOS 的兼容更新及替换前失败恢复应保留原有 shell。样本结束后关闭夹具 GUI，以同一配置执行 `lyrel server stop`，
+   保留证据，并清理本次样本创建的目录。
+
+下表参数按位置传递，路径含空格时作为单个参数。替换命令均追加 `--config-dir <config> --result-file <outcome.json>`。
+
+| 平台 | 预检 | 替换 |
+| --- | --- | --- |
+| Windows 便携 | `lyrel-updater.exe verify-portable <zip> <checksums> <asset> <version> <stage>` | `lyrel-updater.exe install-portable <pid> <zip> <checksums> <asset> <install-dir> <version> <log> <stage>` |
+| macOS | `lyrel-updater verify <lyrel.app> <zip> <checksums> <asset> <stage> <version>` | `lyrel-updater install <pid> <lyrel.app> <zip> <checksums> <asset> <stage> <version> <log>` |
+
+计时点分别为开始验证／安装包、首次显示可用 shell、开始预检、启动替换 helper、helper 退出、重开窗口显示新命令的结果。
+在同一预留硬件上交替运行基线和候选，记录各阶段时长、样本数、运行间波动，以及 GUI、daemon、updater 和相关子进程的 CPU 时间和内存峰值。
+按需记录 GUI GPU 指标。保留两个版本的提交、资产摘要、实际命令、系统与硬件、安装版本、outcome 及窗口证据，分开记录构建和打包耗时。
+该流程覆盖离线的便携安装和应用包复制。Inno 注册、权限提示、线上发布发现和替换后的回滚需另有对应场景和证据。
 
 <a id="the-background-server-is-still-running-build"></a>
 ## 后台 server 仍在运行旧版本

@@ -40,8 +40,7 @@ pub fn write_outcome(path: &Path, outcome: &UpdateOutcome) -> std::io::Result<()
 
 /// `None` when no updater ran (the common case — the file only exists between
 /// an install attempt and the next GUI launch). A file that exists but cannot
-/// be read or parsed is an error: something did run, and "the result is
-/// unreadable" is itself a result worth surfacing.
+/// be read or parsed is an error with no reliable target version.
 pub fn read_outcome(path: &Path) -> std::io::Result<Option<UpdateOutcome>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,

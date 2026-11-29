@@ -358,14 +358,14 @@ pwsh scripts/cargo-windows.ps1 build --locked --release --target x86_64-pc-windo
 & ./.github/scripts/verify-windows-package.ps1 x86_64
 ```
 
-脚本输出安装器和 ZIP；ZIP 根目录直接
-包含 `lyrel-app.exe`、`lyrel.exe`、`lyrel-updater.exe`、便携标记、`completions/`、
-ConPTY 配对文件与许可，及必须存在的 `server/`；Inno 使用相同 payload，替换为安装标记。
+脚本输出安装器和 ZIP。ZIP 根目录包含 `lyrel-app.exe`、`lyrel.exe`、`lyrel-updater.exe`、
+便携标记、`completions/`、`ConPTY-manifest.json` 和 `server/`。ConPTY 配对文件及其
+MIT 通知位于 `conpty/<ConPTY 包版本>/`。Inno 使用同一文件布局及安装专用标记。
 包检查不执行安装器，也不证明真实系统注册或卸载已经成功。Windows 包仍为未签名。
 
 打包脚本消费的 ConPTY 与开发构建相同，来自 `scripts/prepare-conpty.ps1`
 准备的目录（`LYREL_CONPTY_DIR` 或仓库默认 `.conpty/`），不是仓库内副本；
-构建、打包及 daemon 首次创建 pane 前均核验固定文件摘要；缺失、损坏、架构或版本不匹配时明确停止。恢复旁加载文件后需重启 daemon。
+构建、打包及 daemon 首次创建 pane 前均核验固定文件摘要。缺失、损坏、架构或版本不匹配时明确停止。恢复私有运行库后需重启 daemon。
 
 ### macOS
 

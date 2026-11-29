@@ -12,6 +12,16 @@ use sha2::{Digest, Sha256};
 const MANIFEST: &str = include_str!("../../../assets/windows/conpty/manifest.json");
 pub const PREPARE_HINT: &str = "run `pwsh scripts/prepare-conpty.ps1` for a source build, or restore the matching lyrel package";
 
+/// The private runtime directory for this build's desktop ConPTY pin.
+pub fn runtime_directory(install_dir: &Path) -> std::path::PathBuf {
+    let manifest: serde_json::Value =
+        serde_json::from_str(MANIFEST).expect("pinned ConPTY manifest");
+    let version = manifest["packageVersion"]
+        .as_str()
+        .expect("pinned ConPTY package version");
+    install_dir.join("conpty").join(version)
+}
+
 pub fn architecture(arch: &str) -> Option<&'static str> {
     match arch {
         "x86_64" => Some("x64"),

@@ -1206,6 +1206,8 @@ l10n_keys! {
     SettingsUpdateDismiss,
     SettingsUpdateDownloadManually,
     SettingsUpdateFailedTitle,
+    SettingsUpdateInterrupted,
+    SettingsUpdateInterruptedDetail,
     SettingsUpdateReady,
     SettingsUpdateReadyNextLaunch,
     SettingsUpdateInstallNow,

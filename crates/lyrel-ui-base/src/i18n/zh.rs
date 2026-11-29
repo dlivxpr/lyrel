@@ -1351,6 +1351,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsUpdateDismiss => "知道了",
         L10nKey::SettingsUpdateDownloadManually => "手动下载",
         L10nKey::SettingsUpdateFailedTitle => "更新到 {version} 失败。",
+        L10nKey::SettingsUpdateInterrupted => "有一次更新中断",
+        L10nKey::SettingsUpdateInterruptedDetail => {
+            "安装目录可能混有不同版本的文件。请从 {backups} 恢复文件或重新安装 lyrel，再删除备份。"
+        }
         L10nKey::SettingsUpdateReady => "{version} 已下载并校验完成，可以安装。",
         L10nKey::SettingsUpdateReadyNextLaunch => "下次启动 lyrel 时会自动装上。",
         L10nKey::SettingsUpdateInstallNow => "安装并重启",

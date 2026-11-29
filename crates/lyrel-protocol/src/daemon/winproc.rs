@@ -258,7 +258,7 @@ pub fn reap_descendants_of(root: u32, timeout: std::time::Duration) {
 /// `dir`. These are the processes that keep Windows from replacing the files
 /// there: a stale daemon, or ConPTY hosts orphaned by a daemon that never got
 /// to shut down.
-pub fn processes_running_from(dir: &std::path::Path) -> Vec<u32> {
+pub(crate) fn processes_running_from(dir: &std::path::Path, reap_conpty_hosts: bool) -> Vec<u32> {
     let own = std::process::id();
     // Image paths come back in long, resolved form, so a `dir` spelled
     // through a junction, a subst drive, or an 8.3 short name would never
@@ -275,6 +275,7 @@ pub fn processes_running_from(dir: &std::path::Path) -> Vec<u32> {
     snapshot()
         .iter()
         .filter(|p| p.pid != own && p.pid > 4)
+        .filter(|p| reap_conpty_hosts || !p.name.eq_ignore_ascii_case("OpenConsole.exe"))
         .filter(|p| {
             image_path(p.pid).is_some_and(|image| {
                 path_is_under(&image, dir)

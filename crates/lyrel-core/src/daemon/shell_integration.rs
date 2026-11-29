@@ -2422,6 +2422,8 @@ mod tests {
         // pass its inherited ignore-Ctrl+C bit on to the shell and its agent.
         #[cfg(windows)]
         crate::daemon::winproc::allow_ctrl_c_in_children();
+        #[cfg(windows)]
+        crate::daemon::conpty::ensure_prepared().expect("load the pinned ConPTY");
 
         let pty = native_pty_system()
             .openpty(PtySize {

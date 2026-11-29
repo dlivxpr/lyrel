@@ -890,6 +890,7 @@ mod tests {
                 "the probe must not be in this process's own block"
             );
 
+            crate::daemon::conpty::ensure_prepared().expect("load the pinned ConPTY");
             let pair = native_pty_system()
                 .openpty(PtySize {
                     rows: 24,

@@ -184,6 +184,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Ioctl",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_SystemInformation",
     "Win32_System_Console",
@@ -198,8 +199,7 @@ windows-sys = { version = "0.61.2", features = [
 # (`daemon::install::proxy`).
 winreg = { version = "0.56.0", optional = true }
 
-# The core is shared by GUI, server, CLI and test binaries. Its build script
-# stages the fixed official ConPTY beside every Windows executable.
+# The build script verifies the prepared Windows ConPTY inputs without staging them.
 [target.'cfg(windows)'.build-dependencies]
 serde_json.workspace = true
 sha2 = "0.11.1"

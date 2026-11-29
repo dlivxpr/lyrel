@@ -92,7 +92,11 @@ fn main() -> ExitCode {
 }
 
 fn run_daemon() -> ExitCode {
-    if let Err(e) = lyrel_core::daemon::server::run_daemon() {
+    #[cfg(windows)]
+    let result = lyrel_core::daemon::server::run_windows_server_daemon();
+    #[cfg(not(windows))]
+    let result = lyrel_core::daemon::server::run_daemon();
+    if let Err(e) = result {
         eprintln!("lyrel-server: daemon exited with error: {e}");
         return ExitCode::FAILURE;
     }
