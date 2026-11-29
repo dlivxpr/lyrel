@@ -1749,6 +1749,9 @@ impl LyrelApp {
                 }
             }
             EditorPanelEvent::RebuildWatcher => self.editor_rebuild_watcher(cx),
+            EditorPanelEvent::OpenEditorSettings => {
+                self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
+            }
         }
     }
 

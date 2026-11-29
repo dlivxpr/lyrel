@@ -14,11 +14,12 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
+use lyrel_core::host::{StdioProcessGuard, StdioProcessHandle};
 use serde_json::Value;
 
 use super::rpc::{self, FrameReader, Incoming, RequestId, ResponseError};
@@ -61,9 +62,31 @@ pub struct LspClient {
     /// the client has sent `initialized`. `None` once the gate is open.
     gate: Mutex<Option<Vec<Vec<u8>>>>,
     child: Mutex<Option<Child>>,
+    guard: Mutex<Option<StdioProcessGuard>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl LspClient {
+    /// Connects to a host-managed stdio process handle (local or remote).
+    ///
+    /// Retains the [`StdioProcessGuard`] so dropping or stopping the client
+    /// terminates and reaps the process cleanly without blocking the UI thread.
+    pub fn from_stdio_handle(
+        name: &str,
+        handle: StdioProcessHandle,
+    ) -> anyhow::Result<(Arc<Self>, smol::channel::Receiver<ServerEvent>)> {
+        let log_name = name.to_owned();
+        let (reader, writer, guard) = handle.into_streams(move |bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                log::debug!("lsp {log_name} stderr: {line}");
+            }
+        });
+        let (client, events) = Self::from_streams(name, reader, writer)?;
+        *client.guard.lock().unwrap() = Some(guard);
+        Ok((client, events))
+    }
+
     /// Starts `program` in `root` and wires up its pipes.
     pub fn spawn(
         name: &str,
@@ -133,9 +156,11 @@ impl LspClient {
             })?;
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let exited = Arc::new(AtomicBool::new(false));
         let (events_tx, events) = smol::channel::unbounded();
         {
             let pending = pending.clone();
+            let exited = exited.clone();
             let name = name.to_owned();
             let mut reader = reader;
             std::thread::Builder::new()
@@ -182,6 +207,7 @@ impl LspClient {
                     // Every request still waiting will never be answered:
                     // dropping the senders fails them rather than leaving
                     // them hanging.
+                    exited.store(true, Ordering::SeqCst);
                     pending.lock().unwrap().take();
                     let _ = events_tx.send_blocking(ServerEvent::Exited);
                 })?;
@@ -194,6 +220,8 @@ impl LspClient {
                 out,
                 gate: Mutex::new(Some(Vec::new())),
                 child: Mutex::new(None),
+                guard: Mutex::new(None),
+                exited,
             }),
             events,
         ))
@@ -333,6 +361,9 @@ impl LspClient {
     /// Kills the process, if there is one and it is still running, and reaps
     /// it so it does not linger as a zombie.
     pub fn kill(&self) {
+        if let Some(guard) = self.guard.lock().unwrap().take() {
+            let _ = guard.kill();
+        }
         if let Some(mut child) = self.child.lock().unwrap().take() {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
@@ -341,8 +372,32 @@ impl LspClient {
         }
     }
 
+    /// Requests asynchronous termination without blocking the calling thread.
+    /// Safe to invoke from the UI thread.
+    pub fn kill_async(&self) {
+        // Dropping `StdioProcessGuard` invokes `control.kill_async()`.
+        drop(self.guard.lock().unwrap().take());
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            std::thread::Builder::new()
+                .name("lyrel-lsp-reap".into())
+                .spawn(move || {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                })
+                .ok();
+        }
+    }
+
     /// Whether the process has already exited on its own.
     pub fn has_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.guard.lock().unwrap().is_some() {
+            return false;
+        }
         match self.child.lock().unwrap().as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
             None => true,
@@ -351,6 +406,19 @@ impl LspClient {
 
     /// Reaps the process if it has exited, without killing it.
     pub fn reap_if_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) {
+            drop(self.guard.lock().unwrap().take());
+            let mut slot = self.child.lock().unwrap();
+            if let Some(child) = slot.as_mut()
+                && !matches!(child.try_wait(), Ok(None))
+            {
+                slot.take();
+            }
+            return true;
+        }
+        if self.guard.lock().unwrap().is_some() {
+            return false;
+        }
         let mut slot = self.child.lock().unwrap();
         let exited = match slot.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
@@ -366,8 +434,9 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         // The last line of defence against a server outliving lyrel's
-        // interest in it. A clean shutdown has already reaped it.
-        self.kill();
+        // interest in it. Uses non-blocking termination so dropping on the
+        // UI thread never stalls rendering.
+        self.kill_async();
     }
 }
 

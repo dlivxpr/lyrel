@@ -2806,6 +2806,22 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspServerStarting => "{name} starting…",
         L10nKey::LspServerDown => "{name} stopped",
         L10nKey::LspProblemsTooltip => "{errors} errors, {warnings} warnings",
+        L10nKey::LspCapsuleOff => "LSP: Off",
+        L10nKey::LspCapsuleOffClickToStart => "LSP: Off (Click to start)",
+        L10nKey::LspCapsuleUnsupported => "LSP: Unsupported",
+        L10nKey::LspCapsuleUnsupportedHint => {
+            "Remote server lacks lsp-process-v1; update lyrel-server to enable remote LSP"
+        }
+        L10nKey::LspCapsuleEnableWorkspace => "Enable LSP for this workspace",
+        L10nKey::LspCapsuleDisableWorkspace => "Disable LSP for this workspace",
+        L10nKey::LspCapsuleRestartServer => "Restart {name}",
+        L10nKey::LspCapsuleOpenSettings => "Editor Settings…",
+        L10nKey::LspCapsuleStateRunning => "Running",
+        L10nKey::LspCapsuleStateStarting => "Starting…",
+        L10nKey::LspCapsuleStateMissing => "Not installed",
+        L10nKey::LspCapsuleStateDown => "Stopped",
+        L10nKey::LspCapsuleStateOff => "Off",
+        L10nKey::LspCapsuleGlobalOff => "LSP is disabled in Editor Settings",
         L10nKey::SearchTabLocations => "Locations",
         L10nKey::SearchPlaceholderLocations => "Filter the places found…",
         L10nKey::SearchLocationsNone => "Nothing found",

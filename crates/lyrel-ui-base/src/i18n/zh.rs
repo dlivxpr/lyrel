@@ -2530,6 +2530,22 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspServerStarting => "{name} 启动中…",
         L10nKey::LspServerDown => "{name} 已停止",
         L10nKey::LspProblemsTooltip => "{errors} 个错误，{warnings} 个警告",
+        L10nKey::LspCapsuleOff => "LSP: 已关闭",
+        L10nKey::LspCapsuleOffClickToStart => "LSP: 已关闭（点击启动）",
+        L10nKey::LspCapsuleUnsupported => "LSP: 不支持",
+        L10nKey::LspCapsuleUnsupportedHint => {
+            "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
+        }
+        L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
+        L10nKey::LspCapsuleDisableWorkspace => "为此工作区停用 LSP",
+        L10nKey::LspCapsuleRestartServer => "重启 {name}",
+        L10nKey::LspCapsuleOpenSettings => "编辑器设置…",
+        L10nKey::LspCapsuleStateRunning => "运行中",
+        L10nKey::LspCapsuleStateStarting => "启动中…",
+        L10nKey::LspCapsuleStateMissing => "未安装",
+        L10nKey::LspCapsuleStateDown => "已停止",
+        L10nKey::LspCapsuleStateOff => "已关闭",
+        L10nKey::LspCapsuleGlobalOff => "LSP 已在编辑器设置中禁用",
         L10nKey::SearchTabLocations => "位置",
         L10nKey::SearchPlaceholderLocations => "筛选找到的位置…",
         L10nKey::SearchLocationsNone => "未找到任何位置",

@@ -1,108 +1,228 @@
-//! Which language server serves which files, where to find it, and which
-//! directory it should treat as the project.
+//! Which language servers serve which files, where to find them on a [`Host`],
+//! and which directory each server should treat as the project root.
 //!
-//! [`SERVERS`] is the whole registry: one row per server. Adding a language
-//! is adding a row — its editor language names, the commands to try in order
-//! (the first one found on `PATH` wins), and the files that mark a project's
-//! root.
+//! Effective server specifications are derived exclusively from the built-in
+//! preset catalog (`BUILTIN_LSP_PRESETS`) combined with the user's global
+//! `Config` (`lsp_servers` and `lsp_languages`). Repository files are **never**
+//! read for executable commands, arguments, or environment variables.
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
-pub struct ServerSpec {
-    /// Shown to people, and the key a server is known by.
-    pub name: &'static str,
-    /// The editor's language names (`code_editor::language_for_path`) this
-    /// server handles.
-    pub languages: &'static [&'static str],
-    /// Programs to try, in order, with their arguments.
-    pub commands: &'static [(&'static str, &'static [&'static str])],
-    /// Files or directories whose presence marks a project root, nearest
-    /// first. See [`find_root`] for how they are weighed.
-    pub root_markers: &'static [&'static str],
-    /// Markers that, when found further up, win over a nearer one — a Cargo
-    /// or Go workspace above the crate or module the file is in.
-    pub outer_markers: &'static [&'static str],
-    /// The settings lyrel gives the server, as JSON keyed by configuration
-    /// section — what `workspace/configuration` answers from.
-    pub settings: &'static str,
-    /// The section, if any, that also goes as `initializationOptions`: some
-    /// servers read their settings only from there.
-    pub init_section: Option<&'static str>,
+use lyrel_core::core::config::Config;
+use lyrel_core::core::lsp::{
+    BUILTIN_LSP_PRESETS, BuiltinLspPreset, LspServerConfig, builtin_lsp_preset,
+    default_primary_server_for_language,
+};
+use lyrel_core::host::Host;
+
+/// Markers every server falls back on when its own are nowhere to be found.
+const FALLBACK_MARKERS: &[&str] = &[".git", ".hg", ".jj"];
+
+/// Upper bound on a root-marker file read (e.g. `Cargo.toml` checked for
+/// `[workspace]`).
+const MARKER_READ_LIMIT: u64 = 128 * 1024;
+
+/// Effective runtime specification for one language server, merged from a
+/// built-in preset (if any) and the user's global `Config::lsp_servers`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveServerSpec {
+    /// Stable server identifier (e.g. `"rust-analyzer"`, `"pyright"`, `"ruff"`,
+    /// or a user-defined custom server id).
+    pub id: String,
+    /// Human-readable label shown in the status bar and popover menu.
+    pub display_name: String,
+    /// Executable program name or path resolved on the target [`Host`].
+    pub command: String,
+    /// Arguments passed to `command`.
+    pub args: Vec<String>,
+    /// Extra environment variables passed to `command`.
+    pub env: BTreeMap<String, String>,
+    /// Editor language ids this server handles.
+    pub languages: Vec<String>,
+    /// Files or directories whose presence marks a project root, nearest first.
+    pub root_markers: Vec<String>,
+    /// Outer workspace markers that win over a nearer `root_markers` entry.
+    pub outer_markers: Vec<String>,
+    /// Settings object answered for `workspace/configuration` and sent via
+    /// `workspace/didChangeConfiguration`.
+    pub settings: serde_json::Value,
+    /// Value sent as `initializationOptions` in `initialize`.
+    pub initialization_options: serde_json::Value,
 }
 
-pub const SERVERS: &[ServerSpec] = &[
-    ServerSpec {
-        name: "rust-analyzer",
-        languages: &["rust"],
-        commands: &[("rust-analyzer", &[])],
-        root_markers: &["Cargo.toml"],
-        outer_markers: &["Cargo.toml#workspace"],
-        // `cargo check` on save is where rust-analyzer's type errors and
-        // lints come from; without it only its own syntax-level
-        // diagnostics arrive.
-        settings: r#"{ "rust-analyzer": { "checkOnSave": true, "check": { "command": "check" } } }"#,
-        init_section: Some("rust-analyzer"),
-    },
-    ServerSpec {
-        name: "typescript-language-server",
-        languages: &["typescript", "tsx", "javascript"],
-        commands: &[("typescript-language-server", &["--stdio"])],
-        root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
-        outer_markers: &[],
-        settings: "{}",
-        init_section: None,
-    },
-    ServerSpec {
-        name: "pyright",
-        languages: &["python"],
-        commands: &[
-            ("pyright-langserver", &["--stdio"]),
-            ("basedpyright-langserver", &["--stdio"]),
-            ("pylsp", &[]),
-        ],
-        root_markers: &[
-            "pyproject.toml",
-            "pyrightconfig.json",
-            "setup.py",
-            "setup.cfg",
-            "requirements.txt",
-        ],
-        outer_markers: &[],
-        settings: r#"{ "python": { "analysis": { "autoSearchPaths": true, "useLibraryCodeForTypes": true } } }"#,
-        init_section: None,
-    },
-    ServerSpec {
-        name: "gopls",
-        languages: &["go"],
-        commands: &[("gopls", &[])],
-        root_markers: &["go.mod"],
-        outer_markers: &["go.work"],
-        settings: r#"{ "gopls": {} }"#,
-        init_section: Some("gopls"),
-    },
-    ServerSpec {
-        name: "clangd",
-        languages: &["c", "cpp"],
-        commands: &[("clangd", &[])],
-        root_markers: &["compile_commands.json", "compile_flags.txt", ".clangd"],
-        outer_markers: &[],
-        settings: "{}",
-        init_section: None,
-    },
-];
-
-impl ServerSpec {
-    pub fn settings(&self) -> serde_json::Value {
-        serde_json::from_str(self.settings).unwrap_or_else(|_| serde_json::json!({}))
+impl EffectiveServerSpec {
+    pub fn from_preset(
+        preset: &BuiltinLspPreset,
+        override_cfg: Option<&LspServerConfig>,
+    ) -> Option<Self> {
+        if override_cfg.is_some_and(|c| !c.enabled) {
+            return None;
+        }
+        let command = override_cfg
+            .and_then(|c| c.command.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(preset.command)
+            .to_owned();
+        if command.is_empty() {
+            return None;
+        }
+        let args = override_cfg
+            .and_then(|c| c.args.clone())
+            .unwrap_or_else(|| {
+                preset
+                    .default_args
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
+        let env = override_cfg.map(|c| c.env.clone()).unwrap_or_default();
+        let languages = override_cfg
+            .filter(|c| !c.languages.is_empty())
+            .map(|c| c.languages.clone())
+            .unwrap_or_else(|| preset.languages.iter().map(|s| (*s).to_owned()).collect());
+        let default_settings: serde_json::Value =
+            serde_json::from_str(preset.default_settings_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+        let settings = override_cfg
+            .and_then(|c| c.settings.clone())
+            .unwrap_or(default_settings);
+        let initialization_options = override_cfg
+            .and_then(|c| c.initialization_options.clone())
+            .unwrap_or_else(|| match preset.init_section {
+                Some(section) => configuration_item(&settings, Some(section)),
+                None => serde_json::Value::Null,
+            });
+        Some(Self {
+            id: preset.id.to_owned(),
+            display_name: preset.display_name.to_owned(),
+            command,
+            args,
+            env,
+            languages,
+            root_markers: preset
+                .root_markers
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            outer_markers: preset
+                .outer_markers
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            settings,
+            initialization_options,
+        })
     }
 
-    pub fn initialization_options(&self) -> serde_json::Value {
-        match self.init_section {
-            Some(section) => configuration_item(&self.settings(), Some(section)),
-            None => serde_json::Value::Null,
+    pub fn from_custom(id: &str, cfg: &LspServerConfig) -> Option<Self> {
+        if !cfg.enabled {
+            return None;
+        }
+        let command = cfg.command.as_deref()?.trim();
+        if command.is_empty() {
+            return None;
+        }
+        let settings = cfg
+            .settings
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let initialization_options = cfg
+            .initialization_options
+            .clone()
+            .unwrap_or(serde_json::Value::Null);
+        Some(Self {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            command: command.to_owned(),
+            args: cfg.args.clone().unwrap_or_default(),
+            env: cfg.env.clone(),
+            languages: cfg.languages.clone(),
+            root_markers: Vec::new(),
+            outer_markers: Vec::new(),
+            settings,
+            initialization_options,
+        })
+    }
+}
+
+/// Resolve a single server id against built-in presets and global `Config`.
+/// Returns `None` when disabled, unknown, or missing a command.
+pub fn effective_server_spec(id: &str, cfg: &Config) -> Option<EffectiveServerSpec> {
+    let override_cfg = cfg.lsp_servers.get(id);
+    if let Some(preset) = builtin_lsp_preset(id) {
+        EffectiveServerSpec::from_preset(preset, override_cfg)
+    } else {
+        override_cfg.and_then(|c| EffectiveServerSpec::from_custom(id, c))
+    }
+}
+
+/// The ordered list of enabled language servers configured for `language`.
+///
+/// Order:
+/// 1. Configured `lsp_languages[language].primary`, or the built-in default
+///    primary server for `language` (falling back to the first enabled custom
+///    server declaring `language` when no built-in primary exists).
+/// 2. Configured `lsp_languages[language].additional` in declared order.
+/// 3. Configured `lsp_languages[language].formatter` if not already included.
+pub fn effective_servers_for_language(language: &str, cfg: &Config) -> Vec<EffectiveServerSpec> {
+    let lang_cfg = cfg.lsp_languages.get(language);
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_id = |id: String| {
+        if !id.is_empty() && seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    };
+
+    if let Some(primary) = lang_cfg.and_then(|l| l.primary.as_deref()) {
+        push_id(primary.to_owned());
+    } else if let Some(default_primary) = default_primary_server_for_language(language) {
+        push_id(default_primary.to_owned());
+    } else {
+        // Check if a built-in preset was overridden to cover this language,
+        // or a user-defined custom server covers it.
+        if let Some(id) = first_custom_or_overridden_server(language, cfg) {
+            push_id(id);
         }
     }
+
+    if let Some(lang_cfg) = lang_cfg {
+        for extra in &lang_cfg.additional {
+            push_id(extra.clone());
+        }
+        if let Some(formatter) = lang_cfg.formatter.as_deref() {
+            push_id(formatter.to_owned());
+        }
+    }
+
+    ids.into_iter()
+        .filter_map(|id| effective_server_spec(&id, cfg))
+        .collect()
+}
+
+fn first_custom_or_overridden_server(language: &str, cfg: &Config) -> Option<String> {
+    for preset in BUILTIN_LSP_PRESETS {
+        if let Some(override_cfg) = cfg.lsp_servers.get(preset.id)
+            && override_cfg.enabled
+            && override_cfg.languages.iter().any(|l| l == language)
+        {
+            return Some(preset.id.to_owned());
+        }
+    }
+    for (id, server_cfg) in &cfg.lsp_servers {
+        if builtin_lsp_preset(id).is_some() {
+            continue;
+        }
+        if server_cfg.enabled && server_cfg.languages.iter().any(|l| l == language) {
+            return Some(id.clone());
+        }
+    }
+    None
 }
 
 /// One item of a `workspace/configuration` answer: the part of `settings`
@@ -123,13 +243,6 @@ pub fn configuration_item(
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Markers every server falls back on when its own are nowhere to be found.
-const FALLBACK_MARKERS: &[&str] = &[".git", ".hg", ".jj"];
-
-pub fn spec_for_language(language: &str) -> Option<&'static ServerSpec> {
-    SERVERS.iter().find(|s| s.languages.contains(&language))
-}
-
 /// The `languageId` a server expects in `didOpen`, which is finer-grained
 /// than the editor's highlighting language: JSX and TSX are their own ids.
 pub fn language_id(path: &Path, language: &str) -> &'static str {
@@ -148,95 +261,173 @@ pub fn language_id(path: &Path, language: &str) -> &'static str {
         ("go", _) => "go",
         ("c", _) => "c",
         ("cpp", _) => "cpp",
+        ("json", _) => "json",
+        ("yaml", _) => "yaml",
+        ("toml", _) => "toml",
+        ("html", _) => "html",
+        ("css", _) => "css",
+        ("bash" | "sh" | "shell", _) => "shellscript",
+        ("lua", _) => "lua",
+        ("zig", _) => "zig",
         _ => "plaintext",
     }
 }
 
-/// The first of `spec`'s commands that exists on `path` (a `PATH`-style
-/// list), as a full path to run and its arguments.
-///
-/// lyrel fills its own `PATH` in from the login shell at startup
-/// (`enrich_path_from_login_shell` in `main.rs`), so a GUI launched from the
-/// Dock still finds what `~/.cargo/bin` or `nvm` put on the terminal's.
-pub fn resolve(spec: &ServerSpec, path: &OsStr) -> Option<(PathBuf, &'static [&'static str])> {
-    spec.commands
-        .iter()
-        .find_map(|(program, args)| Some((find_program(program, path)?, *args)))
+/// Resolve `spec.command` on `host` (must be called off the UI thread).
+pub fn resolve_on_host(host: &dyn Host, spec: &EffectiveServerSpec) -> io::Result<Option<PathBuf>> {
+    host.resolve_executable(&spec.command)
 }
 
-fn find_program(program: &str, path: &OsStr) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ""]
+/// Host-separator-aware parent directory computation.
+///
+/// Necessary because a Windows desktop client may hold Unix remote paths
+/// (`/home/user/repo/src/lib.rs`) whose separator is `'/'`, and vice versa.
+pub fn host_parent(path: &Path, separator: char) -> Option<PathBuf> {
+    if separator == std::path::MAIN_SEPARATOR {
+        return path.parent().map(Path::to_path_buf);
+    }
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(separator);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx = trimmed.rfind(separator)?;
+    if idx == 0 {
+        return Some(PathBuf::from(separator.to_string()));
+    }
+    let prefix = &trimmed[..idx];
+    // Preserve Windows drive roots like `C:\` when parsed on Unix.
+    if separator == '\\' && prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+        return Some(PathBuf::from(format!("{prefix}\\")));
+    }
+    Some(PathBuf::from(prefix))
+}
+
+/// Host-separator-aware path join.
+pub fn host_join(dir: &Path, child: &str, separator: char) -> PathBuf {
+    if separator == std::path::MAIN_SEPARATOR {
+        return dir.join(child);
+    }
+    let base = dir.to_string_lossy();
+    if base.ends_with(separator) {
+        PathBuf::from(format!("{base}{child}"))
     } else {
-        &[""]
-    };
-    std::env::split_paths(path).find_map(|dir| {
-        exts.iter()
-            .map(|ext| dir.join(format!("{program}{ext}")))
-            .find(|candidate| is_executable(candidate))
-    })
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
+        PathBuf::from(format!("{base}{separator}{child}"))
     }
 }
 
-/// The directory a server should open as the project that contains `file`.
+/// Ancestors of `dir` (inclusive), walking up using `separator`.
+fn host_ancestors(dir: &Path, separator: char) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut current = Some(dir.to_path_buf());
+    while let Some(p) = current {
+        let next = host_parent(&p, separator);
+        let is_root = next.as_deref() == Some(p.as_path()) || next.is_none();
+        out.push(p);
+        if is_root {
+            break;
+        }
+        current = next;
+    }
+    out
+}
+
+fn is_host_fs_root(path: &Path, separator: char) -> bool {
+    let s = path.to_string_lossy();
+    if separator == '/' {
+        s == "/"
+    } else {
+        let trimmed = s.trim_end_matches(['\\', '/']);
+        trimmed.is_empty()
+            || (trimmed.len() == 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':')
+    }
+}
+
+fn path_starts_with(path: &Path, prefix: &Path, separator: char) -> bool {
+    if separator == std::path::MAIN_SEPARATOR {
+        return path.starts_with(prefix);
+    }
+    let p = path.to_string_lossy();
+    let pre = prefix.to_string_lossy();
+    let pre_trimmed = pre.trim_end_matches(separator);
+    if pre_trimmed.is_empty() {
+        return p.starts_with(separator);
+    }
+    p == pre_trimmed || p.starts_with(pre_trimmed) && p[pre_trimmed.len()..].starts_with(separator)
+}
+
+/// The directory a server should open as the project that contains `file`,
+/// discovered strictly through [`Host`] operations (must run off the UI thread).
 ///
-/// The nearest ancestor holding one of the server's own markers wins; above
-/// it, the furthest ancestor holding an outer marker wins over that (a
-/// `Cargo.toml` with a `[workspace]` above a member crate's). Without any
-/// marker a version-control root will do, and without that the file's own
-/// directory. The home directory and the filesystem root are never chosen:
-/// pointing a server at either makes it index everything a person owns.
-pub fn find_root(file: &Path, spec: &ServerSpec, home: Option<&Path>) -> PathBuf {
-    let dir = file.parent().unwrap_or(file).to_path_buf();
-    let too_broad = |p: &Path| p.parent().is_none() || home.is_some_and(|h| h == p);
-    let ancestors: Vec<&Path> = dir.ancestors().filter(|p| !too_broad(p)).collect();
+/// The nearest ancestor holding one of `spec.root_markers` wins; above it,
+/// the furthest ancestor holding an `spec.outer_markers` entry wins over that
+/// (e.g. a `Cargo.toml` with `[workspace]` above a member crate). Without any
+/// marker, a version-control root (`.git`, `.hg`, `.jj`) is chosen, and
+/// without that the file's own directory. The home directory and the
+/// filesystem root are never chosen.
+pub fn find_root_on_host(
+    host: &dyn Host,
+    file: &Path,
+    spec: &EffectiveServerSpec,
+    home: Option<&Path>,
+) -> PathBuf {
+    let sep = host.separator();
+    let dir = host_parent(file, sep).unwrap_or_else(|| file.to_path_buf());
+    let too_broad = |p: &Path| is_host_fs_root(p, sep) || home.is_some_and(|h| h == p);
+    let ancestors: Vec<PathBuf> = host_ancestors(&dir, sep)
+        .into_iter()
+        .filter(|p| !too_broad(p))
+        .collect();
 
-    let nearest = ancestors
-        .iter()
-        .find(|p| spec.root_markers.iter().any(|m| has_marker(p, m)));
-    let outer = ancestors
-        .iter()
-        .rev()
-        .find(|p| spec.outer_markers.iter().any(|m| has_marker(p, m)));
+    let nearest = ancestors.iter().find(|p| {
+        spec.root_markers
+            .iter()
+            .any(|m| has_marker_on_host(host, p, m, sep))
+    });
+    let outer = ancestors.iter().rev().find(|p| {
+        spec.outer_markers
+            .iter()
+            .any(|m| has_marker_on_host(host, p, m, sep))
+    });
     let chosen = match (nearest, outer) {
         // Only an outer marker that actually encloses the nearest root counts.
-        (Some(near), Some(out)) if near.starts_with(out) => Some(out),
+        (Some(near), Some(out)) if path_starts_with(near, out, sep) => Some(out),
         (Some(near), _) => Some(near),
         (None, Some(out)) => Some(out),
-        (None, None) => ancestors
-            .iter()
-            .find(|p| FALLBACK_MARKERS.iter().any(|m| p.join(m).exists())),
+        (None, None) => ancestors.iter().find(|p| {
+            FALLBACK_MARKERS
+                .iter()
+                .any(|m| host.exists(&host_join(p, m, sep)))
+        }),
     };
-    chosen.map(|p| p.to_path_buf()).unwrap_or(dir)
+    chosen.cloned().unwrap_or(dir)
 }
 
-/// `name` exists in `dir`. `Cargo.toml#workspace` asks for a `Cargo.toml`
-/// with a `[workspace]` table in it.
-fn has_marker(dir: &Path, marker: &str) -> bool {
+/// `name` exists in `dir` on `host`. `Cargo.toml#workspace` asks for a
+/// `Cargo.toml` with a `[workspace]` table in it.
+fn has_marker_on_host(host: &dyn Host, dir: &Path, marker: &str, separator: char) -> bool {
     match marker.split_once('#') {
-        Some((file, table)) => std::fs::read_to_string(dir.join(file))
-            .is_ok_and(|text| text.lines().any(|line| line.trim() == format!("[{table}]"))),
-        None => dir.join(marker).exists(),
+        Some((file, table)) => {
+            let needle = format!("[{table}]");
+            host.read_file(&host_join(dir, file, separator), MARKER_READ_LIMIT)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .is_some_and(|text| text.lines().any(|line| line.trim() == needle))
+        }
+        None => host.exists(&host_join(dir, marker, separator)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyrel_core::core::lsp::LspLanguageConfig;
+
+    fn local_host() -> lyrel_core::host::SharedHost {
+        lyrel_core::host::local::new()
+    }
 
     fn tree(files: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::TempDir::new().unwrap();
@@ -257,8 +448,12 @@ mod tests {
         dir
     }
 
-    fn rust() -> &'static ServerSpec {
-        spec_for_language("rust").unwrap()
+    fn default_spec(lang: &str) -> EffectiveServerSpec {
+        let cfg = Config::default();
+        effective_servers_for_language(lang, &cfg)
+            .into_iter()
+            .next()
+            .unwrap()
     }
 
     #[test]
@@ -268,14 +463,26 @@ mod tests {
             "ws/crates/a/Cargo.toml",
             "ws/crates/a/src/lib.rs",
         ]);
-        let root = find_root(&t.path().join("ws/crates/a/src/lib.rs"), rust(), None);
+        let host = local_host();
+        let root = find_root_on_host(
+            host.as_ref(),
+            &t.path().join("ws/crates/a/src/lib.rs"),
+            &default_spec("rust"),
+            None,
+        );
         assert_eq!(root, t.path().join("ws"));
     }
 
     #[test]
     fn a_crate_outside_any_workspace_is_its_own_root() {
         let t = tree(&["solo/Cargo.toml", "solo/src/main.rs"]);
-        let root = find_root(&t.path().join("solo/src/main.rs"), rust(), None);
+        let host = local_host();
+        let root = find_root_on_host(
+            host.as_ref(),
+            &t.path().join("solo/src/main.rs"),
+            &default_spec("rust"),
+            None,
+        );
         assert_eq!(root, t.path().join("solo"));
     }
 
@@ -286,17 +493,27 @@ mod tests {
             "repo/web/package.json",
             "repo/web/src/a.ts",
         ]);
-        let ts = spec_for_language("typescript").unwrap();
-        let root = find_root(&t.path().join("repo/web/src/a.ts"), ts, None);
+        let host = local_host();
+        let root = find_root_on_host(
+            host.as_ref(),
+            &t.path().join("repo/web/src/a.ts"),
+            &default_spec("typescript"),
+            None,
+        );
         assert_eq!(root, t.path().join("repo/web"));
     }
 
     #[test]
     fn a_go_work_above_the_module_wins() {
         let t = tree(&["w/go.work", "w/svc/go.mod", "w/svc/main.go"]);
-        let go = spec_for_language("go").unwrap();
+        let host = local_host();
         assert_eq!(
-            find_root(&t.path().join("w/svc/main.go"), go, None),
+            find_root_on_host(
+                host.as_ref(),
+                &t.path().join("w/svc/main.go"),
+                &default_spec("go"),
+                None
+            ),
             t.path().join("w")
         );
     }
@@ -304,13 +521,14 @@ mod tests {
     #[test]
     fn without_markers_the_repository_and_then_the_folder_are_used() {
         let t = tree(&["repo/.git/", "repo/tools/x.py", "loose/y.py"]);
-        let py = spec_for_language("python").unwrap();
+        let host = local_host();
+        let py = default_spec("python");
         assert_eq!(
-            find_root(&t.path().join("repo/tools/x.py"), py, None),
+            find_root_on_host(host.as_ref(), &t.path().join("repo/tools/x.py"), &py, None),
             t.path().join("repo")
         );
         assert_eq!(
-            find_root(&t.path().join("loose/y.py"), py, None),
+            find_root_on_host(host.as_ref(), &t.path().join("loose/y.py"), &py, None),
             t.path().join("loose")
         );
     }
@@ -319,15 +537,16 @@ mod tests {
     fn home_is_never_a_root_even_with_a_dotfiles_repository() {
         let t = tree(&["home/.git/", "home/notes/n.py"]);
         let home = t.path().join("home");
-        let py = spec_for_language("python").unwrap();
+        let host = local_host();
+        let py = default_spec("python");
         assert_eq!(
-            find_root(&home.join("notes/n.py"), py, Some(&home)),
+            find_root_on_host(host.as_ref(), &home.join("notes/n.py"), &py, Some(&home)),
             home.join("notes")
         );
     }
 
     #[test]
-    fn language_ids_distinguish_jsx_and_tsx() {
+    fn language_ids_cover_common_languages_and_jsx_tsx() {
         assert_eq!(
             language_id(Path::new("a.jsx"), "javascript"),
             "javascriptreact"
@@ -335,57 +554,80 @@ mod tests {
         assert_eq!(language_id(Path::new("a.js"), "javascript"), "javascript");
         assert_eq!(language_id(Path::new("a.tsx"), "tsx"), "typescriptreact");
         assert_eq!(language_id(Path::new("a.rs"), "rust"), "rust");
+        assert_eq!(language_id(Path::new("a.sh"), "bash"), "shellscript");
+        assert_eq!(language_id(Path::new("a.zig"), "zig"), "zig");
+        assert_eq!(language_id(Path::new("a.lua"), "lua"), "lua");
     }
 
     #[test]
     fn configuration_answers_by_section_and_never_with_null() {
-        let ra = rust().settings();
+        let ra = default_spec("rust");
         assert_eq!(
-            configuration_item(&ra, Some("rust-analyzer"))["checkOnSave"],
+            configuration_item(&ra.settings, Some("rust-analyzer"))["checkOnSave"],
             serde_json::json!(true)
         );
         assert_eq!(
-            configuration_item(&ra, Some("rust-analyzer.check.command")),
+            configuration_item(&ra.settings, Some("rust-analyzer.check.command")),
             serde_json::json!("check")
         );
         assert_eq!(
-            configuration_item(&ra, Some("editor")),
+            configuration_item(&ra.settings, Some("editor")),
             serde_json::json!({})
         );
-        assert_eq!(configuration_item(&ra, None), ra);
+        assert_eq!(configuration_item(&ra.settings, None), ra.settings);
         assert_eq!(
-            rust().initialization_options()["checkOnSave"],
+            ra.initialization_options["checkOnSave"],
             serde_json::json!(true)
         );
-        for spec in SERVERS {
-            assert!(spec.settings().is_object(), "{} settings parse", spec.name);
+        let cfg = Config::default();
+        for preset in BUILTIN_LSP_PRESETS {
+            let spec = effective_server_spec(preset.id, &cfg).unwrap();
+            assert!(spec.settings.is_object(), "{} settings parse", spec.id);
         }
     }
 
     #[test]
-    fn every_language_has_at_most_one_server() {
-        let mut seen = std::collections::HashSet::new();
-        for spec in SERVERS {
-            for lang in spec.languages {
-                assert!(seen.insert(*lang), "{lang} is served twice");
-            }
-        }
-    }
+    fn effective_servers_respect_primary_additional_formatter_and_disabled() {
+        let mut cfg = Config::default();
+        cfg.lsp_languages.insert(
+            "python".into(),
+            LspLanguageConfig {
+                primary: Some("basedpyright".into()),
+                additional: vec!["ruff".into()],
+                formatter: Some("ruff".into()),
+            },
+        );
+        let specs = effective_servers_for_language("python", &cfg);
+        let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["basedpyright", "ruff"]);
 
-    #[cfg(unix)]
-    #[test]
-    fn the_first_command_found_on_path_is_used() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().unwrap();
-        let pylsp = dir.path().join("pylsp");
-        std::fs::write(&pylsp, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&pylsp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Not executable: not a candidate.
-        std::fs::write(dir.path().join("pyright-langserver"), "").unwrap();
-        let py = spec_for_language("python").unwrap();
-        let (program, args) = resolve(py, dir.path().as_os_str()).unwrap();
-        assert_eq!(program, pylsp);
-        assert!(args.is_empty());
-        assert!(resolve(rust(), dir.path().as_os_str()).is_none());
+        // Disabling ruff removes it from effective specs.
+        cfg.lsp_servers.insert(
+            "ruff".into(),
+            LspServerConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let specs = effective_servers_for_language("python", &cfg);
+        let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["basedpyright"]);
+
+        // Custom server for a language without built-in preset.
+        cfg.lsp_servers.insert(
+            "nixd".into(),
+            LspServerConfig {
+                enabled: true,
+                languages: vec!["nix".into()],
+                command: Some("nixd".into()),
+                args: Some(vec!["--inlay-hints=false".into()]),
+                ..Default::default()
+            },
+        );
+        let specs = effective_servers_for_language("nix", &cfg);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].id, "nixd");
+        assert_eq!(specs[0].command, "nixd");
+        assert_eq!(specs[0].args, vec!["--inlay-hints=false"]);
     }
 }

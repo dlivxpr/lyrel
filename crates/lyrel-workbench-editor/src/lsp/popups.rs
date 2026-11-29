@@ -937,10 +937,14 @@ mod tests {
         client.finish_initialization();
         let root = super::super::test_path("/tmp/lyrel-popup-test");
         let path = root.join("lib.rs");
-        let key = ServerKey {
-            name: "rust-analyzer",
-            root,
-        };
+        let host = lyrel_core::host::local::new();
+        let key = ServerKey::new(
+            lyrel_core::host::HostId::LOCAL,
+            "rust-analyzer",
+            root.clone(),
+        );
+        let cfg = lyrel_core::core::config::Config::default();
+        let spec = super::super::servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
         let buffer = crate::code_editor::BufferId::new();
         cx.update(|cx| {
             LspStore::ensure(cx);
@@ -949,7 +953,8 @@ mod tests {
             store.servers.insert(
                 key.clone(),
                 Server {
-                    spec: super::super::servers::spec_for_language("rust").unwrap(),
+                    spec,
+                    host: host.clone(),
                     label: "popup-test".into(),
                     generation: 1,
                     phase: Phase::Running,
@@ -965,15 +970,22 @@ mod tests {
                     encoding: Encoding::Utf16,
                     crashes: Vec::new(),
                     idle_seq: 0,
+                    progress: std::collections::BTreeMap::new(),
                     _tasks: Vec::new(),
                 },
             );
             store.docs.insert(
-                path.clone(),
+                super::super::DocKey::new(lyrel_core::host::HostId::LOCAL, path.clone()),
                 Doc {
+                    host,
+                    host_key: "local".into(),
                     uri: super::super::path_to_uri(&path).unwrap(),
                     language_id: "rust",
-                    server: key,
+                    workspace_root: Some(root),
+                    host_supported: true,
+                    discovered_servers: Vec::new(),
+                    servers: vec![key],
+                    formatter_server_id: None,
                     version: 0,
                     owner: input.downgrade(),
                     popups: popup.downgrade(),
@@ -985,12 +997,13 @@ mod tests {
                     dirty: false,
                     change_seq: 0,
                     symbols_seq: 0,
-                    diagnostics: Vec::new(),
+                    diagnostics_by_server: std::collections::HashMap::new(),
                     problems: (0, 0),
                 },
             );
             super::super::providers::install(
                 buffer,
+                lyrel_core::host::HostId::LOCAL,
                 &input,
                 &popup,
                 &path,
