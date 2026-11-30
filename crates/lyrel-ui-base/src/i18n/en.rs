@@ -3268,8 +3268,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffContentUnknownBinary => "Binary file · No supported preview",
         L10nKey::DiffContentTextBytes => "Text comparison is limited to 2 MiB per version.",
         L10nKey::DiffPictureByteLimit => "Binary comparison is limited to 16 MiB per version.",
-        L10nKey::DiffPictureSafetyLimit => "This image exceeds the comparison dimension or memory limit.",
-        L10nKey::DiffPictureCacheLimit => "Too many large previews are open. Close a preview, then reopen this file.",
+        L10nKey::DiffPictureSafetyLimit => {
+            "This image exceeds the comparison dimension or memory limit."
+        }
+        L10nKey::DiffPictureCacheLimit => {
+            "Too many large previews are open. Close a preview, then reopen this file."
+        }
         L10nKey::DiffPictureDecodeFailed => "Could not decode this image.",
         L10nKey::DiffPictureIncompatible => "Only one version is a supported raster image.",
         L10nKey::DiffPictureSideBySide => "Side by side",
@@ -3277,7 +3281,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffPictureBefore => "Before",
         L10nKey::DiffPictureAfter => "After",
         L10nKey::DiffPictureSideMetadata => "{side} · {format} · {width} × {height} px",
-        L10nKey::DiffPictureStats => "{visible} visible changes · {changed} changed of {total} pixels",
+        L10nKey::DiffPictureStats => {
+            "{visible} visible changes · {changed} changed of {total} pixels"
+        }
         L10nKey::DiffPictureComparisonSize => "Comparison size: {width} × {height} px",
         L10nKey::DiffPictureHeatmapLegend => "Brighter pixels show larger differences.",
         L10nKey::DiffPictureNoPixelChanges => "No pixel differences",

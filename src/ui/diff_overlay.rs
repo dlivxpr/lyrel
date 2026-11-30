@@ -31,8 +31,8 @@ use crate::ui::app::LyrelApp;
 #[cfg(test)]
 use crate::ui::content_diff::ContentFile;
 use crate::ui::content_diff::{
-    ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult, ContentState,
-    fetch_content, plan_for,
+    ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult,
+    ContentState, fetch_content, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
 use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
@@ -6178,7 +6178,9 @@ mod content_view_tests {
             app.tabs[app.tabs.active_index()]
                 .diff_overlay
                 .as_ref()
-                .is_some_and(|overlay| !overlay.loading && matches!(overlay.load, DiffLoad::Ready(_)))
+                .is_some_and(|overlay| {
+                    !overlay.loading && matches!(overlay.load, DiffLoad::Ready(_))
+                })
         });
         frame(&app, &mut vcx);
         let before = rows(&app, &mut vcx);

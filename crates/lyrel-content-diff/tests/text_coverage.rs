@@ -103,7 +103,10 @@ fn assert_structural_change(grammar: &str, old: &str) {
         panic!("{grammar}: {:?}", diff.operations)
     };
     let field = old.find("120").unwrap();
-    assert!(a.range.start < field + 3 && a.range.end > field, "{grammar}");
+    assert!(
+        a.range.start < field + 3 && a.range.end > field,
+        "{grammar}"
+    );
     let mut reconstructed = old.to_owned();
     reconstructed.replace_range(a.range.start..a.range.end, &new[b.range.start..b.range.end]);
     assert_eq!(reconstructed, new, "{grammar}");

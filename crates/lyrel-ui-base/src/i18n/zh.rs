@@ -2918,7 +2918,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContentTextBytes => "文本对比的每个版本上限为 2 MiB。",
         L10nKey::DiffPictureByteLimit => "二进制对比的每个版本上限为 16 MiB。",
         L10nKey::DiffPictureSafetyLimit => "图片超出了对比的尺寸或内存上限。",
-        L10nKey::DiffPictureCacheLimit => "打开的大尺寸预览过多。请收起一个预览，再重新打开此文件。",
+        L10nKey::DiffPictureCacheLimit => {
+            "打开的大尺寸预览过多。请收起一个预览，再重新打开此文件。"
+        }
         L10nKey::DiffPictureDecodeFailed => "无法解码这张图片。",
         L10nKey::DiffPictureIncompatible => "只有一个版本是支持的位图。",
         L10nKey::DiffPictureSideBySide => "并排对比",
