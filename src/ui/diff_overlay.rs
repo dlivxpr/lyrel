@@ -1624,6 +1624,19 @@ impl LyrelApp {
             ContentCompletion::Deliver => {
                 let state = match result {
                     Ok(ContentResult::Code(file)) => ContentState::Ready(Arc::new(file)),
+                    Ok(ContentResult::Svg(code, visual)) => ContentState::Svg {
+                        code: Arc::new(code),
+                        visual: visual
+                            .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
+                            .map_err(|reason| match reason {
+                                SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
+                                SvgVisualFailure::ExternalReference => {
+                                    L10nKey::DiffSvgExternalReference
+                                }
+                                SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
+                            }),
+                        show_visual: false,
+                    },
                     Ok(ContentResult::Picture(picture)) => {
                         let picture = Arc::new(picture);
                         ContentState::Picture(cx.new(|_| PictureInspection::new(picture)))
@@ -1645,7 +1658,8 @@ impl LyrelApp {
                     if overlay.content_epoch != key.epoch {
                         continue;
                     }
-                    let state = if let Some(bytes) = state.preview_bytes(cx) {
+                    let mut state = state.clone();
+                    if let Some(bytes) = state.preview_bytes(cx) {
                         if overlay.expanded.get(&key.path) == Some(&false) {
                             overlay.content.remove(&key.path);
                             touched = true;
@@ -1654,17 +1668,18 @@ impl LyrelApp {
                         const PREVIEW_BYTES: usize = 192 * 1024 * 1024;
                         let retained: usize = overlay
                             .content
-                            .values()
-                            .filter_map(|s| s.preview_bytes(cx))
+                            .iter()
+                            .filter(|(path, _)| *path != &key.path)
+                            .filter_map(|(_, state)| state.preview_bytes(cx))
                             .sum();
                         if retained + bytes > PREVIEW_BYTES {
-                            ContentState::Failed(ContentFailure::PictureCacheLimit)
-                        } else {
-                            state.clone()
+                            if let ContentState::Svg { visual, .. } = &mut state {
+                                *visual = Err(L10nKey::DiffPictureCacheLimit);
+                            } else {
+                                state = ContentState::Failed(ContentFailure::PictureCacheLimit);
+                            }
                         }
-                    } else {
-                        state.clone()
-                    };
+                    }
                     overlay.content.insert(key.path.clone(), state);
                     touched = true;
                 }
@@ -1760,20 +1775,19 @@ impl LyrelApp {
                 .or_else(|| snap.files.iter().find(|f| f.path == path))
         };
         let drawn = |selection: &DiffSelection| match (mode, overlay.content.get(&selection.path)) {
-            (DiffViewMode::Content, Some(ContentState::Ready(content)))
-                if is_code_row(selection.anchor) =>
-            {
-                Some(code_mode(
-                    &content.code,
-                    file(&selection.path)
-                        .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
-                ))
-            }
+            (DiffViewMode::Content, Some(state)) if state.code().is_some() => state
+                .active_code()
+                .filter(|_| is_code_row(selection.anchor))
+                .map(|content| {
+                    code_mode(
+                        &content.code,
+                        file(&selection.path)
+                            .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
+                    )
+                }),
             (
                 DiffViewMode::Content,
-                Some(
-                    ContentState::Ready(_) | ContentState::Picture(_) | ContentState::Container(_),
-                ),
+                Some(ContentState::Picture(_) | ContentState::Container(_)),
             ) => None,
             (_, _) if is_code_row(selection.anchor) => None,
             (DiffViewMode::Content, Some(ContentState::Failed(ContentFailure::PatchOnly))) => {
@@ -2653,6 +2667,10 @@ fn diff_file_header(
                                     Some(
                                         ContentState::Picture(_)
                                             | ContentState::Container(_)
+                                            | ContentState::Svg {
+                                                visual: Ok(_) | Err(L10nKey::DiffPictureCacheLimit),
+                                                ..
+                                            }
                                             | ContentState::Failed(
                                                 ContentFailure::PictureCacheLimit
                                             )

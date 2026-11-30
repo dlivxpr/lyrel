@@ -158,6 +158,11 @@ pub(crate) enum ContentState {
     Ready(Arc<ContentFile>),
     Picture(gpui_kit::Entity<PictureInspection>),
     Container(gpui_kit::Entity<ContainerInspection>),
+    Svg {
+        code: Arc<ContentFile>,
+        visual: Result<gpui_kit::Entity<PictureInspection>, L10nKey>,
+        show_visual: bool,
+    },
     Failed(ContentFailure),
 }
 
@@ -170,7 +175,13 @@ impl ContentState {
     }
 
     pub(super) fn active_code(&self) -> Option<&Arc<ContentFile>> {
-        if matches!(self, Self::Svg { show_visual: true, .. }) {
+        if matches!(
+            self,
+            Self::Svg {
+                show_visual: true,
+                ..
+            }
+        ) {
             return None;
         }
         self.code()
@@ -178,7 +189,11 @@ impl ContentState {
 
     pub(super) fn picture(&self) -> Option<&gpui_kit::Entity<PictureInspection>> {
         match self {
-            Self::Picture(picture) | Self::Svg { visual: Ok(picture), .. } => Some(picture),
+            Self::Picture(picture)
+            | Self::Svg {
+                visual: Ok(picture),
+                ..
+            } => Some(picture),
             _ => None,
         }
     }
@@ -212,7 +227,11 @@ impl PartialEq for ContentState {
 impl ContentState {
     pub(super) fn preview_bytes(&self, cx: &gpui_kit::App) -> Option<usize> {
         match self {
-            Self::Picture(inspection) => Some(inspection.read(cx).bytes()),
+            Self::Picture(inspection)
+            | Self::Svg {
+                visual: Ok(inspection),
+                ..
+            } => Some(inspection.read(cx).bytes()),
             Self::Container(inspection) => Some(inspection.read(cx).bytes()),
             _ => None,
         }
@@ -444,11 +463,13 @@ pub(super) fn fetch_content(
     if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {
         return Err(ContentFailure::TextByteLimit);
     }
-    let source = compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes)
-        .map_err(|error| match error {
-            ContentError::Unsupported => ContentFailure::Unsupported,
-            ContentError::Binary => ContentFailure::Binary,
-            ContentError::OverBudget(_) => ContentFailure::OverBudget,
+    let source =
+        compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(|error| {
+            match error {
+                ContentError::Unsupported => ContentFailure::Unsupported,
+                ContentError::Binary => ContentFailure::Binary,
+                ContentError::OverBudget(_) => ContentFailure::OverBudget,
+            }
         })?;
     let file = |code| ContentFile {
         code: CodeDiff::from_decoded(code),

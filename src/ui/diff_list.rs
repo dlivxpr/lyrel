@@ -120,6 +120,7 @@ pub(crate) enum DiffRow {
     /// standing in for the structural view.
     ContentStatus(L10nKey),
     ContentPicture(SharedString),
+    ContentSvgSwitcher(SharedString),
     ContentContainer(SharedString),
 }
 
@@ -247,6 +248,7 @@ pub(crate) fn content_preview_rows(
             rows.extend(content_rows(path, &cf.code, inner, expanded_context));
         }
         ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
+        ContentState::Svg { .. } => rows.extend(svg_rows(path, state, inner, expanded_context)),
         ContentState::Container(_) => rows.push(DiffRow::ContentContainer(path.to_string().into())),
         ContentState::Failed(reason) => {
             rows.push(DiffRow::ContentStatus(reason.message()));
@@ -370,6 +372,9 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
             expanded_context,
         ),
         Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
+        Some(state @ ContentState::Svg { .. }) => {
+            svg_rows(&file.path, state, file_mode(file, inner), expanded_context)
+        }
         Some(ContentState::Container(_)) => {
             vec![DiffRow::ContentContainer(file.path.clone().into())]
         }
@@ -710,6 +715,7 @@ mod tests {
                 DiffRow::ContentUnified { .. } => "content-unified",
                 DiffRow::ContentStatus(_) => "content-status",
                 DiffRow::ContentPicture(_) => "content-picture",
+                DiffRow::ContentSvgSwitcher(_) => "content-svg-switcher",
                 DiffRow::ContentContainer(_) => "content-container",
             })
             .collect()

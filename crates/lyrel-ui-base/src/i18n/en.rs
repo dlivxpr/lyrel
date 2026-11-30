@@ -3270,7 +3270,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffSvgCode => "Code",
         L10nKey::DiffSvgVisual => "Visual",
         L10nKey::DiffSvgVisualUnavailable => "Could not render this SVG. Showing its source code.",
-        L10nKey::DiffSvgExternalReference => "SVG preview blocked a resource reference. Showing its source code.",
+        L10nKey::DiffSvgExternalReference => {
+            "SVG preview blocked a resource reference. Showing its source code."
+        }
         L10nKey::DiffPictureByteLimit => "Binary comparison is limited to 16 MiB per version.",
         L10nKey::DiffPictureSafetyLimit => {
             "This image exceeds the comparison dimension or memory limit."
