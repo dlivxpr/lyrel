@@ -34,7 +34,7 @@ pub(super) fn non_text_hint(file: &FileDiff) -> bool {
         };
         [
             "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "pdf", "zip",
-            "jar", "epub", "docx", "xlsx", "pptx", "tar", "ttf", "otf", "woff", "woff2",
+            "jar", "epub", "docx", "xlsx", "pptx", "tar", "tgz", "ttf", "otf", "woff", "woff2",
         ]
         .iter()
         .any(|suffix| extension.eq_ignore_ascii_case(suffix))
@@ -444,19 +444,6 @@ impl ReadBudget {
             _ => ContentFailure::ReadFailed,
         }
     }
-}
-
-/// Larger Host reads are a path hint only; the bytes select the inspector.
-pub(super) fn archive_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(stem, ext)| {
-        ["zip", "epub", "docx", "xlsx", "pptx", "jar", "tar", "tgz"]
-            .iter()
-            .any(|known| ext.eq_ignore_ascii_case(known))
-            || ext.eq_ignore_ascii_case("gz")
-                && stem
-                    .rsplit_once('.')
-                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("tar"))
-    })
 }
 
 /// Fetch, decode, parse and match one file. Runs on the Host executor.

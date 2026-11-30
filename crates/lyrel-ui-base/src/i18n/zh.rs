@@ -2941,6 +2941,22 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContainerPdfPageLimit => "已对比前 200 页，其余页面已跳过。",
         L10nKey::DiffContainerPdfRenderLimit => "PDF 超出渲染上限，部分页面无法预览。",
         L10nKey::DiffContainerPdfPageUnavailable => "部分 PDF 页面无法渲染。",
+        L10nKey::DiffArchiveSummary => "归档 · 变更：{changed} · 未变更：{unchanged}",
+        L10nKey::DiffArchiveBinary => "成员大小 · 变更前：{before} · 变更后：{after}",
+        L10nKey::DiffArchiveByteSize => "{bytes} B",
+        L10nKey::DiffArchiveOpenNested => "查看嵌套归档",
+        L10nKey::DiffArchiveBack => "返回上一级归档",
+        L10nKey::DiffArchiveIncompatible => "只有一侧是受支持的归档。",
+        L10nKey::DiffArchiveInvalid => "归档已损坏或采用了不支持的布局。",
+        L10nKey::DiffArchiveUnsafePath => "归档中存在不安全的成员路径，无法对比其中的成员。",
+        L10nKey::DiffArchiveUnsupportedEntry => "归档中存在链接、特殊条目或不支持的存储设置。",
+        L10nKey::DiffArchiveDuplicatePath => "归档中存在重复的成员路径。",
+        L10nKey::DiffArchiveMemberLimit => "有成员的解压后大小超过了 16 MiB 上限。",
+        L10nKey::DiffArchiveCountLimit => "一个版本中的归档及其嵌套归档总条目数超过了 2,000。",
+        L10nKey::DiffArchiveBytesLimit => "一个版本中的归档及其嵌套归档解压后的总量超过了 64 MiB。",
+        L10nKey::DiffArchiveDepthLimit => "最多可查看四层归档，含最外层。",
+        L10nKey::DiffArchivePreviewLimit => "归档已达到预览总量上限，无法预览此成员。",
+        L10nKey::DiffArchiveEdited => "已编辑",
         L10nKey::DiffContainerFontSummary => {
             "变更字形：{changed} · 未变更：{unchanged} · 变更元数据表：{metadata}"
         }

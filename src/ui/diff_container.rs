@@ -64,6 +64,7 @@ impl ContainerPresentation {
             .members
             .into_iter()
             .map(|member| {
+                let id: SharedString = member.id.into();
                 let font_glyph = container.kind == ContainerKind::Font
                     && matches!(
                         member.content,
@@ -81,7 +82,9 @@ impl ContainerPresentation {
                         } else {
                             picture.after().or(picture.before())
                         };
-                        if let Some(side) = thumbnail_side {
+                        if let Some(side) =
+                            thumbnail_side.filter(|_| container.kind != ContainerKind::Archive)
+                        {
                             let source = ImageBuffer::<image::Rgba<u8>, _>::from_raw(
                                 width,
                                 height,
@@ -444,10 +447,10 @@ impl Render for ContainerInspection {
                 ],
             ),
             kind => t_fmt(
-                if kind == ContainerKind::Pdf {
-                    L10nKey::DiffContainerPdfSummary
-                } else {
-                    L10nKey::DiffContainerSummary
+                match kind {
+                    ContainerKind::Pdf => L10nKey::DiffContainerPdfSummary,
+                    ContainerKind::Archive => L10nKey::DiffArchiveSummary,
+                    _ => L10nKey::DiffContainerSummary,
                 },
                 &[("changed", &changed.to_string()), ("unchanged", &unchanged)],
             ),
@@ -666,6 +669,9 @@ pub(super) fn notice_key(notice: ContentNotice, kind: ContainerKind) -> L10nKey 
         ContentNotice::IncompatibleSides if kind == ContainerKind::Pdf => {
             L10nKey::DiffContainerPdfIncompatible
         }
+        ContentNotice::IncompatibleSides if kind == ContainerKind::Archive => {
+            L10nKey::DiffArchiveIncompatible
+        }
         ContentNotice::IncompatibleSides if kind == ContainerKind::Font => {
             L10nKey::DiffContainerFontIncompatible
         }
@@ -675,6 +681,15 @@ pub(super) fn notice_key(notice: ContentNotice, kind: ContainerKind) -> L10nKey 
         ContentNotice::PdfPageLimit => L10nKey::DiffContainerPdfPageLimit,
         ContentNotice::PdfRenderLimit => L10nKey::DiffContainerPdfRenderLimit,
         ContentNotice::PdfPageUnavailable => L10nKey::DiffContainerPdfPageUnavailable,
+        ContentNotice::ArchiveInvalid => L10nKey::DiffArchiveInvalid,
+        ContentNotice::ArchiveUnsafePath => L10nKey::DiffArchiveUnsafePath,
+        ContentNotice::ArchiveUnsupportedEntry => L10nKey::DiffArchiveUnsupportedEntry,
+        ContentNotice::ArchiveDuplicatePath => L10nKey::DiffArchiveDuplicatePath,
+        ContentNotice::ArchiveMemberLimit => L10nKey::DiffArchiveMemberLimit,
+        ContentNotice::ArchiveCountLimit => L10nKey::DiffArchiveCountLimit,
+        ContentNotice::ArchiveBytesLimit => L10nKey::DiffArchiveBytesLimit,
+        ContentNotice::ArchiveDepthLimit => L10nKey::DiffArchiveDepthLimit,
+        ContentNotice::ArchivePreviewLimit => L10nKey::DiffArchivePreviewLimit,
         ContentNotice::FontInvalid => L10nKey::DiffContainerFontInvalid,
         ContentNotice::FontGlyphLimit => L10nKey::DiffContainerFontGlyphLimit,
         ContentNotice::FontGlyphUnavailable => L10nKey::DiffContainerFontGlyphUnavailable,

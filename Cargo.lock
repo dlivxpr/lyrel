@@ -6467,6 +6467,7 @@ dependencies = [
  "serde_json",
  "similar 3.2.1",
  "skrifa 0.44.0",
+ "tar",
  "tempfile",
  "tiny-skia 0.12.0",
  "tree-sitter",
@@ -6506,6 +6507,7 @@ dependencies = [
  "tree-sitter-zig",
  "ttf-parser",
  "wuff",
+ "zip",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use ttf_parser::{Face, Tag};
 
-use crate::{PaintingPreset, structured_diff};
+use crate::structured_diff_presets;
 
 use super::super::{ContentCode, ContentDiff, ContentMember, ContentNotice, MemberStatus};
 
@@ -56,8 +56,10 @@ pub(super) fn push(members: &mut Vec<ContentMember>, table: &str, old: String, n
     } else {
         MemberStatus::Modified
     };
-    let content = match structured_diff("", &old, &new, PaintingPreset::Full) {
-        Ok(diff) => ContentDiff::Code(Box::new(ContentCode::new(old, new, diff))),
+    let content = match structured_diff_presets("text", &old, &new) {
+        Ok([minimal, full]) => {
+            ContentDiff::Code(Box::new(ContentCode::new(old, new, minimal, full)))
+        }
         Err(_) => ContentDiff::Notice(ContentNotice::OverBudget),
     };
     members.push(ContentMember::new(table.to_owned(), status, content));

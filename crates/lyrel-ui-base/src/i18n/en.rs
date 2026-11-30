@@ -3304,6 +3304,34 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "The PDF exceeded the rendering limit. Some page previews are unavailable."
         }
         L10nKey::DiffContainerPdfPageUnavailable => "Some PDF pages could not be rendered.",
+        L10nKey::DiffArchiveSummary => "Archive · Changed: {changed} · Unchanged: {unchanged}",
+        L10nKey::DiffArchiveBinary => "Member size · Before: {before} · After: {after}",
+        L10nKey::DiffArchiveByteSize => "{bytes} B",
+        L10nKey::DiffArchiveOpenNested => "Inspect nested archive",
+        L10nKey::DiffArchiveBack => "Back to parent archive",
+        L10nKey::DiffArchiveIncompatible => "Only one version is a supported archive.",
+        L10nKey::DiffArchiveInvalid => "The archive is damaged or has an unsupported layout.",
+        L10nKey::DiffArchiveUnsafePath => {
+            "The archive has an unsafe member path. Its members were not compared."
+        }
+        L10nKey::DiffArchiveUnsupportedEntry => {
+            "The archive has links, special entries, or unsupported storage settings."
+        }
+        L10nKey::DiffArchiveDuplicatePath => "The archive contains duplicate member paths.",
+        L10nKey::DiffArchiveMemberLimit => "A member exceeds the 16 MiB uncompressed limit.",
+        L10nKey::DiffArchiveCountLimit => {
+            "The archive and its nested archives exceed 2,000 entries per version."
+        }
+        L10nKey::DiffArchiveBytesLimit => {
+            "The archive and its nested archives exceed the 64 MiB uncompressed limit per version."
+        }
+        L10nKey::DiffArchiveDepthLimit => {
+            "Only four archive levels can be inspected, including the outer archive."
+        }
+        L10nKey::DiffArchivePreviewLimit => {
+            "The archive reached its shared preview limit. This member cannot be previewed."
+        }
+        L10nKey::DiffArchiveEdited => "Edited",
         L10nKey::DiffContainerFontSummary => {
             "Changed glyphs: {changed} · Unchanged: {unchanged} · Changed metadata tables: {metadata}"
         }

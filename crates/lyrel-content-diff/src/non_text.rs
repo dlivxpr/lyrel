@@ -1,5 +1,6 @@
 //! Versioned, recursive content comparison for desktop consumers.
 
+mod archive;
 mod font;
 mod pdf;
 
@@ -71,6 +72,15 @@ pub enum ContentNotice {
     PdfPageLimit,
     PdfRenderLimit,
     PdfPageUnavailable,
+    ArchiveInvalid,
+    ArchiveUnsafePath,
+    ArchiveUnsupportedEntry,
+    ArchiveDuplicatePath,
+    ArchiveMemberLimit,
+    ArchiveCountLimit,
+    ArchiveBytesLimit,
+    ArchiveDepthLimit,
+    ArchivePreviewLimit,
     FontInvalid,
     FontGlyphLimit,
     FontGlyphUnavailable,
@@ -128,6 +138,7 @@ pub enum ContainerKind {
     #[default]
     Members,
     Pdf,
+    Archive,
     Font,
 }
 
@@ -179,6 +190,10 @@ pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
             before, after,
         ))));
     }
+    compare_pictures(before, after)
+}
+
+fn compare_pictures(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
     let result = compare_animations(before, after).and_then(|animation| match animation {
         Some(animation) => Ok(Some(ContentDiff::Animation(Box::new(animation)))),
         None => compare_rasters(before, after)
