@@ -30,7 +30,7 @@ impl DecodedCodeText {
 /// codec sees the overlapping UTF-16 LE prefix.
 pub fn decode_code_text(mut bytes: Vec<u8>) -> Result<DecodedCodeText, ContentError> {
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(ContentError::OverBudget("1 MiB"));
+        return Err(ContentError::OverBudget("2 MiB"));
     }
     if let Some(body) = bytes.strip_prefix(UTF32_LE_BOM) {
         return decode_utf32(body, u32::from_le_bytes, "UTF-32 LE");

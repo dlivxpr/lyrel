@@ -198,6 +198,16 @@ pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
     compare_pictures(before, after)
 }
 
+/// Magic-byte check without decoding: would these bytes route to a non-text
+/// comparison? Lets a caller that read with a text budget decide whether a
+/// larger non-text read is warranted.
+pub fn routes_non_text(bytes: &[u8]) -> bool {
+    archive::detect(bytes).is_some()
+        || pdf::is_pdf(bytes)
+        || font::is_font(bytes)
+        || crate::picture::raster_format(bytes).is_some()
+}
+
 fn compare_pictures(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
     let result = compare_animations(before, after).and_then(|animation| match animation {
         Some(animation) => Ok(Some(ContentDiff::Animation(Box::new(animation)))),

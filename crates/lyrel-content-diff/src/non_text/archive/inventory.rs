@@ -70,13 +70,13 @@ impl Budget {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Format {
+pub(in crate::non_text) enum Format {
     Zip,
     Tar,
     TarGzip,
 }
 
-pub(super) fn detect(bytes: &[u8]) -> Option<Format> {
+pub(in crate::non_text) fn detect(bytes: &[u8]) -> Option<Format> {
     if matches!(bytes, [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..]) {
         Some(Format::Zip)
     } else if bytes.starts_with(&[0x1f, 0x8b, 8]) {

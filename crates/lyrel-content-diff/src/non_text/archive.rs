@@ -10,7 +10,8 @@ use super::{
 };
 use crate::svg::SourceDiff;
 use crate::{ChangeMagnitude, ContentError};
-use inventory::{Budget, Format, detect, read};
+pub(super) use inventory::detect;
+use inventory::{Budget, Format, read};
 
 const MAX_DEPTH: u8 = 4;
 const PREVIEW_WORK_BYTES: usize = 128 * 1024 * 1024;
