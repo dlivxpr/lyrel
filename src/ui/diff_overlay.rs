@@ -34,7 +34,7 @@ use crate::ui::app::LyrelApp;
 use crate::ui::content_diff::ContentFile;
 use crate::ui::content_diff::{
     ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult,
-    ContentState, fetch_content, plan_for,
+    ContentState, fetch_content, non_text_hint, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
 use crate::ui::diff_container::ContainerInspection;
@@ -1468,14 +1468,11 @@ impl LyrelApp {
             if focused.is_none() && idx >= MAX_RENDERED_FILES {
                 break;
             }
+            let non_text = non_text_hint(file);
             let expanded = if focused == Some(idx) {
                 overlay.expanded.get(&file.path).copied().unwrap_or(true)
             } else {
-                crate::ui::diff_list::file_expanded(
-                    file,
-                    &overlay.expanded,
-                    oversized || file.binary,
-                )
+                crate::ui::diff_list::file_expanded(file, &overlay.expanded, oversized || non_text)
             };
             if !expanded || overlay.content.contains_key(&file.path) {
                 continue;
@@ -1485,7 +1482,7 @@ impl LyrelApp {
                 None
             } else {
                 plan_for(&overlay.source, &old_path, &file.path).map(|mut plan| {
-                    plan.allow_non_text_budget = file.binary;
+                    plan.allow_non_text_budget = non_text;
                     plan
                 })
             };
@@ -6379,6 +6376,64 @@ mod content_view_tests {
             .is_some_and(|overlay| {
                 matches!(overlay.content.get(path), Some(ContentState::Picture(_)))
             })
+    }
+
+    #[gpui_kit::test]
+    fn pdf_container_is_lazy_and_reads_past_the_text_limit(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_document::pdf::fixtures::comparison_document;
+
+        let (_temp, root) = empty_repo();
+        let path = "document.PdF";
+        write_file(&root, ".gitattributes", "document.PdF diff\n");
+        let write_pdf = |color| {
+            let mut pdf = comparison_document(&[color], 96);
+            let trailer = b"startxref\n";
+            let offset = pdf
+                .windows(trailer.len())
+                .rposition(|bytes| bytes == trailer)
+                .unwrap();
+            // Padding after the xref table keeps the file valid without changing its offsets.
+            pdf.splice(
+                offset..offset,
+                std::iter::repeat_n(b' ', crate::ui::content_diff::TEXT_BYTES),
+            );
+            std::fs::write(root.join(path), pdf).unwrap();
+        };
+        write_pdf([1, 0, 0]);
+        commit_all(&root, "before");
+        write_pdf([0, 0, 1]);
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, None, &[]);
+        pump_until(&app, &mut vcx, |app| {
+            app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .is_some_and(|overlay| {
+                    !overlay.loading && matches!(overlay.load, DiffLoad::Ready(_))
+                })
+        });
+        frame(&app, &mut vcx);
+        let collapsed = rows(&app, &mut vcx);
+        let head = file_head(&collapsed, path);
+        assert!(!head.binary && !head.expanded);
+        app.update_in(&mut vcx, |app, _, _| {
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            assert!(!overlay.content.contains_key(path));
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(("diff-file-header", head.index), cx);
+        });
+        pump_until(&app, &mut vcx, |app| has_container(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("diff-picture-after").visible());
+        });
     }
 
     #[gpui_kit::test]

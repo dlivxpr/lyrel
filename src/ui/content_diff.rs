@@ -22,7 +22,30 @@ use lyrel_ui_base::i18n::L10nKey;
 use crate::ui::diff_code::CodeDiff;
 use crate::ui::diff_container::{ContainerInspection, ContainerPresentation};
 use crate::ui::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
-use crate::ui::scm::diff::{DiffSource, FileStatus};
+use crate::ui::scm::diff::{DiffSource, FileDiff, FileStatus};
+
+/// A snapshot can mark valid PDF or SVG as text. Use supported suffixes
+/// alongside Git's binary flag for initial collapse and read admission only.
+pub(super) fn non_text_hint(file: &FileDiff) -> bool {
+    fn asset_path(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            return false;
+        };
+        [
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "pdf", "zip",
+            "jar", "epub", "docx", "xlsx", "pptx", "tar", "ttf", "otf", "woff", "woff2",
+        ]
+        .iter()
+        .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+            || (extension.eq_ignore_ascii_case("gz")
+                && stem
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("tar")))
+    }
+
+    file.binary || asset_path(&file.path) || file.old_path.as_deref().is_some_and(asset_path)
+}
 
 /// One version of the file on the owning Host.
 ///
@@ -49,7 +72,7 @@ pub(crate) struct FetchPlan {
     pub(crate) new_path: String,
     pub(crate) old: VersionSpec,
     pub(crate) new: VersionSpec,
-    /// Git's binary flag is a request-sizing hint, never a format decision.
+    /// Request-sizing hint only. Format selection always examines bytes.
     pub(crate) allow_non_text_budget: bool,
 }
 
