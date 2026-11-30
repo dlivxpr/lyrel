@@ -1,25 +1,32 @@
-//! 共享结构化文档编排：一份共享逐行保真源码，加上按 revision 派生的无损
-//! 结构投影。
+//! 共享结构化文档编排：一份共享 [`EditorState`] 代码编辑缓冲，加上按 revision
+//! 派生的无损结构投影。
 //!
-//! JSON／JSONC／JSONL、TOML（以及后续的 YAML／XML）的文档侧只有三件事是
-//! 真共享的：订阅共享 [`Document`]、把解析放到 UI 线程外单飞执行、只安装与
-//! 当前 revision／generation 匹配的结果。格式自己的解析与投影模型由
+//! JSON／JSONC／JSONL、TOML、YAML 与 XML 的文档侧只有三件事是真共享的：
+//! 订阅共享 [`EditorState`]、把解析放到 UI 线程外单飞执行、只安装与当前
+//! revision／generation 匹配的结果。格式自己的解析与投影模型由
 //! [`StructuredDocumentFormat`] 提供；这里不持有任何格式的节点语义，也不
 //! 复制第二份可变内容。
 //!
 //! 解析输入有界、每份文档最多一个 worker 与一次在途解析；解析失败或超预算
 //! 时源码仍然可编辑。结构视图的展开、选择、源码定位和完整值属于每个
-//! presentation（见 `structured_view`）；文件自己只持有 Document、格式壳与
-//! 最新的投影。
+//! presentation（见 `structured_view`）；文件自己只持有共享 `EditorState`、
+//! 逐行行尾追踪、格式壳与最新的投影。
 
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{Context, Entity, Subscription, Task};
+use gpui_kit::component::input::{EditorState, InputEditsEvent, InputEvent};
+use gpui_kit::{App, Context, Entity, EntityId, Subscription, Task, Window};
 use lyrel_document::state::CancelToken;
+use lyrel_document::text::{EncodeError, TextFormat};
 use lyrel_document::tree::Treelike;
 use lyrel_document::{ProjectionResult, ProjectionState};
-use lyrel_markdown_editor::{Document, DocumentEvent};
+
+use super::source_buffer::LineEndingTrack;
+use crate::lsp::popups::EditorPopups;
 
 /// 合并连续输入；每份文档最多一个 worker 与一次在途解析。
 const PARSE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -38,13 +45,20 @@ pub trait StructuredDocumentFormat: Clone + Send + 'static {
     fn parse(&self, text: &str, cancel: &CancelToken) -> Result<Self::Projection, Self::Failure>;
 }
 
-/// 一份结构化文件的内容：共享 Document、格式壳与按最新 revision 安装的投影。
+/// 一份结构化文件的内容：共享 `EditorState`、逐行行尾/编码元数据、格式壳与
+/// 按最新 revision 安装的投影。
 pub struct StructuredDocument<F: StructuredDocumentFormat> {
-    document: Entity<Document>,
+    editor: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
+    track: LineEndingTrack,
+    revision: u64,
     format: F,
     state: ProjectionState<F::Projection, F::Failure>,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<EntityId>>>,
     _worker: Option<Task<()>>,
-    _document: Subscription,
+    _editor: Subscription,
+    _edits: Subscription,
 }
 
 impl<F: StructuredDocumentFormat> Drop for StructuredDocument<F> {
@@ -54,24 +68,100 @@ impl<F: StructuredDocumentFormat> Drop for StructuredDocument<F> {
 }
 
 impl<F: StructuredDocumentFormat> StructuredDocument<F> {
-    pub fn new(document: Entity<Document>, format: F, cx: &mut Context<Self>) -> Self {
-        let watch = cx.subscribe(&document, |this, _, _: &DocumentEvent, cx| {
-            this.invalidate(cx)
+    pub(crate) fn new(
+        editor: Entity<EditorState>,
+        popups: Entity<EditorPopups>,
+        track: LineEndingTrack,
+        format: F,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let watch_editor = cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.revision = this.revision.wrapping_add(1);
+                this.invalidate(cx);
+            }
+        });
+        let watch_edits = cx.subscribe(&editor, |this, _, ev: &InputEditsEvent, _cx| {
+            this.track.apply_input_edits(ev.edits());
         });
         let mut this = Self {
-            document,
+            editor,
+            popups,
+            track,
+            revision: 0,
             format,
             state: ProjectionState::new(),
+            source_mode_count: Rc::new(Cell::new(0)),
+            hidden_mount_owner: Rc::new(Cell::new(None)),
             _worker: None,
-            _document: watch,
+            _editor: watch_editor,
+            _edits: watch_edits,
         };
         this.invalidate(cx);
         this
     }
 
-    /// 共享的逐行保真源码；保存、撤销、reload 与关闭都走既有工作台生命周期。
-    pub fn document(&self) -> &Entity<Document> {
-        &self.document
+    pub(crate) fn source_mode_count(&self) -> Rc<Cell<usize>> {
+        self.source_mode_count.clone()
+    }
+
+    pub(crate) fn hidden_mount_owner(&self) -> Rc<Cell<Option<EntityId>>> {
+        self.hidden_mount_owner.clone()
+    }
+
+    /// 共享的代码编辑器缓冲；保存、撤销、LSP、语法高亮与折叠共用此实体。
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    pub(crate) fn popups(&self) -> &Entity<EditorPopups> {
+        &self.popups
+    }
+
+    /// 单调递增的文本变更修订号；用于过期投影守卫与保存/重载租约。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn text_format(&self) -> TextFormat {
+        self.track.format()
+    }
+
+    pub fn set_text_format(&mut self, format: TextFormat, cx: &mut Context<Self>) {
+        self.track.set_format(format);
+        cx.notify();
+    }
+
+    pub fn representation_fingerprint(&self) -> u64 {
+        self.track.representation_fingerprint()
+    }
+
+    pub fn encode(&self, cx: &App) -> Result<Vec<u8>, EncodeError> {
+        let text = self.editor.read(cx).text().to_string();
+        self.track.encode(&text)
+    }
+
+    pub(crate) fn prepare_replacements(
+        &mut self,
+        pre_edit_text: &str,
+        replacements: &[(Range<usize>, String)],
+    ) {
+        self.track.prepare_replacements(pre_edit_text, replacements);
+    }
+
+    pub fn reload(
+        &mut self,
+        raw_text: String,
+        format: TextFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lf_text = self.track.reset(raw_text, format);
+        self.editor.update(cx, |state, cx| {
+            state.set_value(lf_text, window, cx);
+        });
+        self.revision = self.revision.wrapping_add(1);
+        self.invalidate(cx);
     }
 
     /// 这份文档的格式壳（JSON 家族带具体 `JsonFormat`，TOML 等为单位壳）。
@@ -119,17 +209,12 @@ impl<F: StructuredDocumentFormat> StructuredDocument<F> {
                             cx.notify();
                             return None;
                         };
-                        let document = this.document.read(cx);
-                        Some((
-                            document.snapshot(),
-                            document.revision(),
-                            this.format.clone(),
-                            job,
-                        ))
+                        let text = this.editor.read(cx).text().to_string();
+                        Some((text, this.revision, this.format.clone(), job))
                     })
                     .ok()
                     .flatten();
-                let Some((snapshot, revision, format, job)) = job else {
+                let Some((text, revision, format, job)) = job else {
                     break;
                 };
                 let generation = job.generation();
@@ -144,7 +229,7 @@ impl<F: StructuredDocumentFormat> StructuredDocument<F> {
                     if let Some(gate) = gate {
                         gate.block();
                     }
-                    Some(format.parse(snapshot.text(), &cancel))
+                    Some(format.parse(&text, &cancel))
                 })
                 .await
                 .flatten();
@@ -155,7 +240,7 @@ impl<F: StructuredDocumentFormat> StructuredDocument<F> {
                 };
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        let current = this.document.read(cx).revision();
+                        let current = this.revision;
                         let keep_going = this.state.install(generation, revision, current, result);
                         cx.notify();
                         keep_going
@@ -172,8 +257,8 @@ impl<F: StructuredDocumentFormat> StructuredDocument<F> {
 /// 解析的确定性单元测试门闩，不编译进产品或独立 native 消费者。
 ///
 /// 一个门闩只暂停下一次 worker 解析：发送端释放它，`entered` 报告 worker
-/// 已到达。JSON／TOML（以及后续的 YAML／XML）共用同一线程本地槽，因为同一
-/// 测试线程上任意时刻只有一个解析会被暂停。
+/// 已到达。JSON／TOML／YAML／XML 共用同一线程本地槽，因为同一测试线程上
+/// 任意时刻只有一个解析会被暂停。
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::sync::{

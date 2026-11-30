@@ -3687,3 +3687,167 @@ fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppCo
         "superseding documentHighlight must cancel the previous in-flight request"
     );
 }
+
+#[gpui_kit::test]
+fn structured_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("structured_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let jsonc_bytes = b"\xef\xbb\xbf{\r\n  // keep comment\r\n  \"a\": 1,\n  \"b\": {\r\n    \"c\": 2\r\n  }\r\n}\n";
+    let jsonc_path = root.join("config.jsonc");
+    std::fs::write(&jsonc_path, jsonc_bytes).unwrap();
+
+    let yaml_bytes = b"\xef\xbb\xbfname: alpha\r\nnested:\n  count: 1\r\n";
+    let yaml_path = root.join("config.yaml");
+    std::fs::write(&yaml_path, yaml_bytes).unwrap();
+
+    let toml_bytes = b"\xef\xbb\xbf[pkg]\r\nname = \"lyrel\"\nversion = \"1\"\r\n";
+    let toml_path = root.join("config.toml");
+    std::fs::write(&toml_path, toml_bytes).unwrap();
+
+    let xml_bytes = b"\xef\xbb\xbf<?xml version=\"1.0\"?>\r\n<root>\n  <item>1</item>\r\n</root>\n";
+    let xml_path = root.join("config.xml");
+    std::fs::write(&xml_path, xml_bytes).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable(
+        "vscode-json-language-server",
+        "/bin/vscode-json-language-server",
+    );
+    let spawned = install_spawner(&host);
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, json_id, yaml_id, toml_id, xml_id) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, bytes, lang) in [
+                    (&jsonc_path, jsonc_bytes.as_slice(), "jsonc"),
+                    (&yaml_path, yaml_bytes.as_slice(), "yaml"),
+                    (&toml_path, toml_bytes.as_slice(), "toml"),
+                    (&xml_path, xml_bytes.as_slice(), "xml"),
+                ] {
+                    let decoded = lyrel_document::text::decode_source(bytes).unwrap().unwrap();
+                    let indent = lyrel_document::text::detect_indent(&decoded.text, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path.clone(),
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        decoded.text,
+                        decoded.format,
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, ids[0], ids[1], ids[2], ids[3])
+        })
+        .unwrap();
+
+    // 1. All four structured views open in Structure mode and expose lsp_file immediately.
+    win.update(cx, |_, _window, cx| {
+        let p = panel.read(cx);
+        let jf = p.buffers.get(json_id).unwrap();
+        assert_eq!(
+            jf.input.json().unwrap().read(cx).mode(),
+            crate::code_editor::json_document::JsonMode::Structure
+        );
+        assert!(p.lsp_file(json_id).is_some());
+        assert!(p.lsp_file(yaml_id).is_some());
+        assert!(p.lsp_file(toml_id).is_some());
+        assert!(p.lsp_file(xml_id).is_some());
+
+        // Untouched lossless encoding preserves BOM and mixed CRLF/LF for all 4.
+        for (id, expected) in [
+            (json_id, jsonc_bytes.as_slice()),
+            (yaml_id, yaml_bytes.as_slice()),
+            (toml_id, toml_bytes.as_slice()),
+            (xml_id, xml_bytes.as_slice()),
+        ] {
+            let file = p.buffers.get(id).unwrap();
+            let encoded = file.input.structured_encode(cx).unwrap().unwrap();
+            assert_eq!(encoded, expected);
+        }
+    })
+    .unwrap();
+
+    // 2. LSP server attaches immediately on open (while still in Structure mode) and
+    //    diagnostics stay live in both Structure and Source modes.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities::default());
+    let did_open = wait_for_method(cx, &mut srv, "textDocument/didOpen");
+    let opened_uri = did_open["params"]["textDocument"]["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    srv.notify(
+        "textDocument/publishDiagnostics",
+        json!({
+            "uri": opened_uri,
+            "diagnostics": [{
+                "range": { "start": { "line": 2, "character": 2 }, "end": { "line": 2, "character": 5 } },
+                "severity": 1,
+                "message": "duplicate key"
+            }]
+        }),
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::diagnostics_snapshot(cx)
+                .iter()
+                .any(|(p, ds)| p == &jsonc_path && ds.len() == 1)
+        })
+    });
+
+    // 3. Switch JSONC to Source mode: diagnostics remain live.
+    win.update(cx, |_, window, cx| {
+        let view = panel
+            .read(cx)
+            .buffers
+            .get(json_id)
+            .unwrap()
+            .input
+            .json()
+            .unwrap()
+            .clone();
+        view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            view.read(cx).mode(),
+            crate::code_editor::json_document::JsonMode::Source
+        );
+        assert!(
+            LspStore::diagnostics_snapshot(cx)
+                .iter()
+                .any(|(p, ds)| p == &jsonc_path && ds.len() == 1)
+        );
+    })
+    .unwrap();
+
+    // 4. Verify hybrid highlighter factory supports all structured languages.
+    let factory = crate::highlighter::hybrid_highlighter_factory();
+    for lang in ["json", "jsonc", "jsonl", "yaml", "toml", "xml"] {
+        assert!(
+            factory(lang).is_some(),
+            "hybrid highlighter must support structured language `{lang}`"
+        );
+    }
+}

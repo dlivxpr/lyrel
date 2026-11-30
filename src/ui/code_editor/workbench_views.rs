@@ -886,8 +886,8 @@ mod integrated_acceptance {
                 }),
                 "json" | "jsonc" | "jsonl" | "ndjson" | "yaml" | "yml" | "toml" | "xml" => {
                     file.input
-                        .source_document(cx)
-                        .is_some_and(|document| !document.read(cx).source().is_empty())
+                        .code_editor(cx)
+                        .is_some_and(|editor| editor.read(cx).text().len() > 0)
                         && (file
                             .input
                             .json()
@@ -982,6 +982,9 @@ mod integrated_acceptance {
                     view.read(cx).document().read(cx).failure()
                 );
             }
+            if let Some(editor) = file.input.code_editor(cx) {
+                return format!("{name}: code len {}", editor.read(cx).text().len());
+            }
             if let Some(document) = file.input.source_document(cx) {
                 return format!("{name}: source len {}", document.read(cx).source().len());
             }
@@ -1025,11 +1028,11 @@ mod integrated_acceptance {
             let name = file.path.file_name().unwrap().to_string_lossy().to_string();
             let source = || {
                 file.input
-                    .source_document(cx)
-                    .expect("source-authority document")
+                    .text()
+                    .expect("text document")
                     .read(cx)
-                    .source()
-                    .to_owned()
+                    .text()
+                    .to_string()
             };
             match name.as_str() {
                 "photo.png" | "mixed.png" => {
@@ -1760,7 +1763,9 @@ mod integrated_acceptance {
         let json_source = json_view.read_with(&cx, |view, _| view.source().clone());
         let text = json_source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        json_source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        json_source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             json_source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))

@@ -14,7 +14,6 @@ use crate::ui::app::test_window::harness_with_tabs;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext, size};
 use lyrel_document::toml::projection;
-use lyrel_markdown_editor::Document;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,12 +70,12 @@ fn toml_view(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<TomlView>
     })
 }
 
-fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<Document> {
-    toml_view(app, cx).read_with(cx, |view, cx| view.document().read(cx).document().clone())
+fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<TomlDocument> {
+    toml_view(app, cx).read_with(cx, |view, _| view.document().clone())
 }
 
 fn source_text(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    source_document(app, cx).read_with(cx, |document, _| document.source().to_owned())
+    toml_view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn is_ready(view: &Entity<TomlView>, cx: &VisualTestContext) -> bool {
@@ -202,9 +201,11 @@ fn type_source(
     app.update_in(cx, |app, window, cx| {
         app.focus_editor(window, cx);
         let source = view.read(cx).source().clone();
-        source.update(cx, |source, cx| source.select_range(range, cx));
+        source.update(cx, |source, cx| {
+            source.set_selected_range(range, cx);
+            source.replace(text.to_owned(), window, cx);
+        });
     });
-    cx.update(|window, cx| window.input(text, cx));
     settle(cx);
 }
 
@@ -584,7 +585,7 @@ fn mapped_host_structure_occurrences_source_edit_and_exact_save(tcx: &mut TestAp
         Some("+2_048")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         edited
     );
 }
@@ -795,7 +796,7 @@ fn table_aot_inline_and_key_commands_preserve_interleaved_bytes(tcx: &mut TestAp
     save(&app, &mut cx);
     assert_eq!(std::fs::read(&path).unwrap(), expected);
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 
@@ -1166,7 +1167,8 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
                 .is_some_and(|file| file.path == target && !file.dirty && !file.saving)
         })
     });
-    let saved = source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+    let saved =
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(std::fs::read(&original).unwrap(), ORIGINAL);
 
@@ -1315,7 +1317,7 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
         Some("\"still-open\"")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         still_open
     );
 }
@@ -1369,7 +1371,7 @@ fn tree_edits_save_through_the_real_native_ssh_route(tcx: &mut TestAppContext) {
     );
     assert_eq!(bytes, expected);
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }

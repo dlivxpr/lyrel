@@ -13,7 +13,6 @@ use crate::ui::app::test_window::harness_with_tabs;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext, size};
 use lyrel_document::json::projection;
-use lyrel_markdown_editor::Document;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,12 +68,12 @@ fn json_view(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<JsonView>
     })
 }
 
-fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<Document> {
-    json_view(app, cx).read_with(cx, |view, cx| view.document().read(cx).document().clone())
+fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<JsonDocument> {
+    json_view(app, cx).read_with(cx, |view, _| view.document().clone())
 }
 
 fn source_text(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    source_document(app, cx).read_with(cx, |document, _| document.source().to_owned())
+    json_view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn is_ready(view: &Entity<JsonView>, cx: &VisualTestContext) -> bool {
@@ -192,9 +191,11 @@ fn type_source(
     app.update_in(cx, |app, window, cx| {
         app.focus_editor(window, cx);
         let source = view.read(cx).source().clone();
-        source.update(cx, |source, cx| source.select_range(range, cx));
+        source.update(cx, |source, cx| {
+            source.set_selected_range(range, cx);
+            source.replace(text.to_owned(), window, cx);
+        });
     });
-    cx.update(|window, cx| window.input(text, cx));
     settle(cx);
 }
 
@@ -455,7 +456,7 @@ fn mapped_host_structure_occurrences_source_edit_and_exact_save(tcx: &mut TestAp
     let (_, reopened) = open_ready(&app, &mut cx, host, &path);
     assert!(row_value(&reopened, &mut cx, "$[\"name\"]").as_deref() == Some("\"edited\""));
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         edited
     );
 }
@@ -648,7 +649,7 @@ fn tree_focused_undo_redo_reverses_the_tree_command_and_saves_exact_bytes(
     let edited_text = source_text(&app, &cx);
     assert!(edited_text.contains("\"tree-edited\""));
     assert_eq!(
-        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_owned()),
+        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_string()),
         edited_text,
         "the other presentation's source follows the tree command"
     );
@@ -669,7 +670,7 @@ fn tree_focused_undo_redo_reverses_the_tree_command_and_saves_exact_bytes(
     );
     assert_eq!(source_text(&app, &cx), original_text);
     assert_eq!(
-        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_owned()),
+        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_string()),
         original_text,
         "one undo restores the whole source the other presentation shows"
     );
@@ -687,7 +688,7 @@ fn tree_focused_undo_redo_reverses_the_tree_command_and_saves_exact_bytes(
     );
     assert_eq!(source_text(&app, &cx), edited_text);
     assert_eq!(
-        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_owned()),
+        other.read_with(&cx, |view, cx| view.source().read(cx).text().to_string()),
         edited_text
     );
     assert_eq!(
@@ -1119,7 +1120,7 @@ fn tree_value_edit_targets_the_selected_duplicate_and_saves_exact_bytes(tcx: &mu
         Some("\"tree-edited\"")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }
@@ -1200,7 +1201,7 @@ fn add_rename_and_remove_keep_jsonc_comments_and_empty_containers(tcx: &mut Test
     save(&app, &mut cx);
     assert_eq!(
         std::fs::read(&path).unwrap(),
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap())
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap())
     );
 }
 
@@ -1235,7 +1236,8 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
                 .is_some_and(|file| file.path == target && !file.dirty && !file.saving)
         })
     });
-    let saved = source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+    let saved =
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(std::fs::read(&original).unwrap(), EDITABLE);
 
@@ -1354,7 +1356,7 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
         Some("\"still-open\"")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         still_open
     );
 }
@@ -1762,7 +1764,7 @@ fn jsonl_records_edit_values_keys_arrays_and_add_remove_lines(tcx: &mut TestAppC
         Some("43")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }
@@ -1806,7 +1808,8 @@ fn jsonl_record_edits_share_history_save_as_conflict_and_cancelled_close(tcx: &m
                 .is_some_and(|file| file.path == target && !file.dirty && !file.saving)
         })
     });
-    let saved = source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+    let saved =
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
 
@@ -1930,7 +1933,7 @@ fn jsonl_record_edits_share_history_save_as_conflict_and_cancelled_close(tcx: &m
         Some("\"关闭\"")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         closed
     );
 }
@@ -2150,7 +2153,7 @@ fn tree_edits_save_through_the_real_native_ssh_route(tcx: &mut TestAppContext) {
     );
     assert_eq!(bytes, expected);
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }
@@ -2211,7 +2214,7 @@ fn jsonl_record_edits_save_through_the_real_native_ssh_route(tcx: &mut TestAppCo
     );
     assert_eq!(bytes, expected);
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }
