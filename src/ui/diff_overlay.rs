@@ -1625,6 +1625,9 @@ impl LyrelApp {
                     Ok(ContentResult::Animation(animation)) => {
                         ContentState::Picture(cx.new(|_| PictureInspection::animated(animation)))
                     }
+                    Ok(ContentResult::Container(container)) => ContentState::Container(
+                        cx.new(|cx| ContainerInspection::new(container, cx)),
+                    ),
                     Err(reason) => ContentState::Failed(reason),
                 };
                 for tab in self.tabs.iter_mut() {
@@ -6331,6 +6334,12 @@ mod content_view_tests {
             );
             window.click("diff-picture-difference", cx);
             assert!(window.find("diff-picture-heatmap").visible());
+            window.click("diff-picture-changed-areas", cx);
+            assert!(window.find("diff-picture-region-position").visible());
+            window.click("diff-picture-blend", cx);
+            assert!(window.find("diff-picture-blend-canvas").visible());
+            window.click("diff-picture-swipe", cx);
+            assert!(window.find("diff-picture-swipe-canvas").visible());
             window.within("diff-container-members").click("2", cx);
             assert_eq!(
                 window.within("diff-container-members").find("2").checked(),
@@ -6376,7 +6385,9 @@ mod content_view_tests {
                 );
                 assert!(window.try_find("diff-container-members").is_none());
             });
-            app.update_in(&mut vcx, |app, window, cx| app.close_diff_overlay(window, cx));
+            app.update_in(&mut vcx, |app, window, cx| {
+                app.close_diff_overlay(window, cx)
+            });
         }
     }
 

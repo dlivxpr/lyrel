@@ -218,7 +218,7 @@ impl CodeDiff {
                 });
             }
         }
-        Ok(Self {
+        Self {
             old,
             new,
             pairs,
@@ -227,6 +227,7 @@ impl CodeDiff {
             magnitude: full.magnitude,
         }
     }
+
     fn source(&self, side: Side) -> &Source {
         match side {
             Side::Old => &self.old,

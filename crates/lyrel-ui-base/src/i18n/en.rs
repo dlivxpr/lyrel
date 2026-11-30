@@ -3284,11 +3284,19 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffContainerAdded => "Added",
         L10nKey::DiffContainerDeleted => "Removed",
         L10nKey::DiffContainerModified => "Modified",
-        L10nKey::DiffContainerPdfLocked => "A PDF version requires a password. Unlock it before comparing.",
-        L10nKey::DiffContainerPdfInvalid => "A PDF version is damaged or uses an unsupported format.",
+        L10nKey::DiffContainerPdfLocked => {
+            "A PDF version requires a password. Unlock it before comparing."
+        }
+        L10nKey::DiffContainerPdfInvalid => {
+            "A PDF version is damaged or uses an unsupported format."
+        }
         L10nKey::DiffContainerPdfIncompatible => "Only one version is a PDF.",
-        L10nKey::DiffContainerPdfPageLimit => "Compared the first 200 pages. Remaining pages were skipped.",
-        L10nKey::DiffContainerPdfRenderLimit => "The PDF exceeded the rendering limit. Some page previews are unavailable.",
+        L10nKey::DiffContainerPdfPageLimit => {
+            "Compared the first 200 pages. Remaining pages were skipped."
+        }
+        L10nKey::DiffContainerPdfRenderLimit => {
+            "The PDF exceeded the rendering limit. Some page previews are unavailable."
+        }
         L10nKey::DiffContainerPdfPageUnavailable => "Some PDF pages could not be rendered.",
         L10nKey::DiffPictureSideBySide => "Side by side",
         L10nKey::DiffPictureDifference => "Difference heatmap",

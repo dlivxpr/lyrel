@@ -157,11 +157,15 @@ impl AnimationPresentation {
             bytes,
         }
     }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 enum Pictures {
     Still(Arc<PicturePresentation>),
-    Animation(Box<AnimationPresentation>),
+    Animation(Arc<AnimationPresentation>),
 }
 
 /// One visual inspection surface for raster, SVG, PDF pages, glyphs and
@@ -183,7 +187,7 @@ impl PictureInspection {
         Self::with_pictures(Pictures::Still(picture), 0)
     }
 
-    pub(super) fn animated(animation: Box<AnimationPresentation>) -> Self {
+    pub(super) fn animated(animation: Arc<AnimationPresentation>) -> Self {
         let frame_ix = animation
             .steps
             .iter()
@@ -209,7 +213,7 @@ impl PictureInspection {
     pub(super) fn bytes(&self) -> usize {
         match &self.pictures {
             Pictures::Still(picture) => picture.bytes(),
-            Pictures::Animation(animation) => animation.bytes,
+            Pictures::Animation(animation) => animation.bytes(),
         }
     }
 

@@ -19,6 +19,7 @@ use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
 use crate::ui::diff_code::CodeDiff;
+use crate::ui::diff_container::{ContainerInspection, ContainerPresentation};
 use crate::ui::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
 use crate::ui::scm::diff::{DiffSource, FileStatus};
 
@@ -144,7 +145,8 @@ pub(crate) struct ContentFile {
 pub(super) enum ContentResult {
     Code(ContentFile),
     Picture(PicturePresentation),
-    Animation(Box<AnimationPresentation>),
+    Animation(Arc<AnimationPresentation>),
+    Container(ContainerPresentation),
 }
 
 /// The content-aware state of one file in one overlay.
@@ -384,9 +386,12 @@ pub(super) fn fetch_content(
             ContentDiff::Picture(picture) => {
                 Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
             }
-            ContentDiff::Animation(animation) => Ok(ContentResult::Animation(Box::new(
+            ContentDiff::Animation(animation) => Ok(ContentResult::Animation(Arc::new(
                 AnimationPresentation::new(*animation),
             ))),
+            ContentDiff::Container(container) => Ok(ContentResult::Container(
+                ContainerPresentation::new(*container),
+            )),
             ContentDiff::Notice(reason) => Err(match reason {
                 ContentNotice::UnknownBinary => ContentFailure::Binary,
                 ContentNotice::OverBudget => ContentFailure::PictureSafetyLimit,
@@ -394,7 +399,9 @@ pub(super) fn fetch_content(
                 ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
                 notice => ContentFailure::Notice(notice),
             }),
-            _ => unreachable!("raster dispatch produces only pictures, animations or notices"),
+            ContentDiff::Code(_) => {
+                unreachable!("non-text dispatch does not return standalone code")
+            }
         };
     }
     if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {

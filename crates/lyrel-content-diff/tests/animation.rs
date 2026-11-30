@@ -144,7 +144,10 @@ fn aligns_real_gif_and_webp_frames_by_pixels_and_reports_retiming() {
     assert_eq!(steps[4].picture().stats().changed, 120);
     assert_eq!(steps[6].picture().heatmap().len(), 120);
     let serialized = serde_json::to_vec(&diff).unwrap();
-    assert_eq!(serde_json::from_slice::<Animation>(&serialized).unwrap(), diff);
+    assert_eq!(
+        serde_json::from_slice::<Animation>(&serialized).unwrap(),
+        diff
+    );
 }
 
 #[test]

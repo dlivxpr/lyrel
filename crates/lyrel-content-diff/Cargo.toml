@@ -55,6 +55,7 @@ similar = { version = "=3.2.1", default-features = false }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["gif"] }
+lyrel-document = { path = "../lyrel-document", features = ["test-fixtures"] }
 serde_json = { workspace = true }
 tempfile = "3"
 

@@ -16,7 +16,7 @@ use lyrel_content_diff::non_text::{
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 use super::diff_code::CodeDiff;
-use super::diff_picture::{PictureInspection, PicturePresentation};
+use super::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
 use super::diff_rows::Side;
 
 struct Member {
@@ -29,6 +29,7 @@ struct Member {
 
 enum MemberInspection {
     Picture(Arc<PicturePresentation>),
+    Animation(Arc<AnimationPresentation>),
     Code(Arc<CodeDiff>),
     Container(Arc<ContainerPresentation>),
     Notice(ContentNotice),
@@ -81,6 +82,11 @@ impl ContainerPresentation {
                         let picture = PicturePresentation::new(*picture);
                         bytes += picture.bytes();
                         MemberInspection::Picture(Arc::new(picture))
+                    }
+                    ContentDiff::Animation(animation) => {
+                        let presentation = AnimationPresentation::new(*animation);
+                        bytes += presentation.bytes();
+                        MemberInspection::Animation(Arc::new(presentation))
                     }
                     ContentDiff::Code(code) => {
                         MemberInspection::Code(Arc::new(CodeDiff::from_member(*code)))
@@ -148,6 +154,10 @@ impl ContainerInspection {
             MemberInspection::Picture(picture) => {
                 Some(cx.new(|_| PictureInspection::new(picture.clone())).into())
             }
+            MemberInspection::Animation(animation) => Some(
+                cx.new(|_| PictureInspection::animated(animation.clone()))
+                    .into(),
+            ),
             MemberInspection::Container(container) => Some(
                 cx.new(|cx| Self::with_presentation(container.clone(), cx))
                     .into(),
@@ -295,9 +305,9 @@ impl ContainerInspection {
                 .size_full()
                 .into_any_element()
             }
-            MemberInspection::Picture(_) | MemberInspection::Container(_) => {
-                unreachable!("entity-backed inspection")
-            }
+            MemberInspection::Picture(_)
+            | MemberInspection::Animation(_)
+            | MemberInspection::Container(_) => unreachable!("entity-backed inspection"),
         }
     }
 }

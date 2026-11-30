@@ -142,6 +142,11 @@ impl ContentContainer {
 /// Routes signature-identified non-text pairs before any text decoder runs.
 /// `None` hands bytes back to the caller for its normal text/binary detection.
 pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
+    if pdf::is_pdf(before) || pdf::is_pdf(after) {
+        return Some(ContentDiff::Container(Box::new(pdf::compare(
+            before, after,
+        ))));
+    }
     let result = compare_animations(before, after).and_then(|animation| match animation {
         Some(animation) => Ok(Some(ContentDiff::Animation(Box::new(animation)))),
         None => compare_rasters(before, after)
