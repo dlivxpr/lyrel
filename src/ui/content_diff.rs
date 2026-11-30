@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui_kit::prelude::*;
 use lyrel_content_diff::ContentError;
 use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text_owned};
 use lyrel_content_diff::picture::MAX_PICTURE_BYTES;
@@ -172,6 +173,72 @@ pub(super) enum ContentResult {
     Picture(PicturePresentation),
     Animation(Arc<AnimationPresentation>),
     Container(ContainerPresentation),
+}
+
+/// A landed comparison, shared across every overlay showing the same
+/// source. Only the immutable presentations are shared; each overlay
+/// instantiates its own inspection entities, so mode, frame, selection and
+/// scroll stay per tab.
+pub(super) enum LandedContent {
+    Code(Arc<ContentFile>),
+    Svg(Arc<ContentFile>, Result<Arc<PicturePresentation>, L10nKey>),
+    Picture(Arc<PicturePresentation>),
+    Animation(Arc<AnimationPresentation>),
+    Container(Arc<ContainerPresentation>),
+    Failed(ContentFailure),
+}
+
+impl LandedContent {
+    pub(super) fn from_result(result: Result<ContentResult, ContentFailure>) -> Self {
+        match result {
+            Ok(ContentResult::Code(file)) => Self::Code(Arc::new(file)),
+            Ok(ContentResult::Svg(code, visual)) => Self::Svg(
+                Arc::new(code),
+                visual
+                    .map(Arc::new)
+                    .map_err(crate::ui::diff_overlay::svg_failure_key),
+            ),
+            Ok(ContentResult::Picture(picture)) => Self::Picture(Arc::new(picture)),
+            Ok(ContentResult::Animation(animation)) => Self::Animation(animation),
+            Ok(ContentResult::Container(container)) => Self::Container(Arc::new(container)),
+            Err(reason) => Self::Failed(reason),
+        }
+    }
+
+    /// The bytes the aggregate preview budget accounts for this landing.
+    pub(super) fn preview_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Picture(picture) => Some(picture.bytes()),
+            Self::Animation(animation) => Some(animation.bytes()),
+            Self::Container(container) => Some(container.bytes()),
+            Self::Svg(_, Ok(picture)) => Some(picture.bytes()),
+            _ => None,
+        }
+    }
+
+    /// One overlay's own inspection state over the shared presentation.
+    pub(super) fn instantiate<T>(&self, cx: &mut gpui_kit::Context<T>) -> ContentState {
+        match self {
+            Self::Code(file) => ContentState::Ready(file.clone()),
+            Self::Svg(code, visual) => ContentState::Svg {
+                code: code.clone(),
+                visual: visual
+                    .clone()
+                    .map(|picture| cx.new(|_| PictureInspection::new(picture))),
+                show_visual: false,
+            },
+            Self::Picture(picture) => {
+                ContentState::Picture(cx.new(|_| PictureInspection::new(picture.clone())))
+            }
+            Self::Animation(animation) => {
+                ContentState::Picture(cx.new(|_| PictureInspection::animated(animation.clone())))
+            }
+            Self::Container(container) => ContentState::Container(
+                cx.new(|cx| ContainerInspection::with_presentation(container.clone(), cx)),
+            ),
+            Self::Failed(reason) => ContentState::Failed(*reason),
+        }
+    }
 }
 
 /// The content-aware state of one file in one overlay.
@@ -418,6 +485,41 @@ fn read_git_side(
     }
 }
 
+/// Read one side, upgrading the budget when the bytes outrank the hint.
+///
+/// The initial budget comes from Git's binary flag and the extension, but
+/// magic bytes decide the comparison (#474): a `.gitattributes`-forced text
+/// file or a misnamed picture over 2 MiB must not die as `TextByteLimit`
+/// before detection. The Host contract has no prefix read (an over-budget
+/// read returns no bytes), so the upgrade is a second, larger read whose
+/// bytes are kept only when they really route non-text; a side over the
+/// non-text budget still reports the text limit it was asked about.
+fn read_side_adaptive(
+    host: &dyn lyrel_core::host::Host,
+    root: &Path,
+    path: &str,
+    spec: &VersionSpec,
+    budget: ReadBudget,
+) -> Result<Vec<u8>, ContentFailure> {
+    match read_side(host, root, path, spec, budget) {
+        Err(ContentFailure::TextByteLimit) => {
+            let bytes =
+                read_side(host, root, path, spec, ReadBudget::NonText).map_err(|failure| {
+                    match failure {
+                        ContentFailure::BinaryByteLimit => ContentFailure::TextByteLimit,
+                        other => other,
+                    }
+                })?;
+            if lyrel_content_diff::non_text::routes_non_text(&bytes) {
+                Ok(bytes)
+            } else {
+                Err(ContentFailure::TextByteLimit)
+            }
+        }
+        result => result,
+    }
+}
+
 pub(super) use lyrel_content_diff::MAX_FILE_BYTES as TEXT_BYTES;
 
 #[derive(Clone, Copy)]
@@ -446,6 +548,37 @@ impl ReadBudget {
     }
 }
 
+/// Heavy decodes are the only fetches whose memory outruns the read budget:
+/// a ≤16 MiB input can become a ~192 MiB presentation, while the aggregate
+/// preview check runs only when a result lands. One permit serializes those
+/// decodes process-wide, bounding in-flight heavy work to one presentation
+/// plus its raw sides (~224 MiB) no matter how many Host threads run
+/// fetches. The gate is taken once per fetch at this UI boundary and never
+/// inside the engine, so nested archive/PDF/SVG decodes within one fetch
+/// cannot self-deadlock.
+static NON_TEXT_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn decode_gate() -> std::sync::MutexGuard<'static, ()> {
+    NON_TEXT_DECODE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The SVG rasterizer runs inside `compare_source`, past the non-text
+/// dispatch, so its decode joins the same gate when a side can be SVG.
+fn may_rasterize_svg(plan: &FetchPlan, old: &[u8], new: &[u8]) -> bool {
+    fn looks_svg(bytes: &[u8]) -> bool {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let start = bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(bytes.len());
+        let head = &bytes[start..bytes.len().min(start + 512)];
+        head.starts_with(b"<") && head.windows(4).any(|window| window == b"<svg")
+    }
+    plan.allow_non_text_budget || looks_svg(old) || looks_svg(new)
+}
+
 /// Fetch, decode, parse and match one file. Runs on the Host executor.
 pub(super) fn fetch_content(
     host: &dyn lyrel_core::host::Host,
@@ -458,9 +591,13 @@ pub(super) fn fetch_content(
     } else {
         ReadBudget::Text
     };
-    let mut old_bytes = read_side(host, root, &plan.old_path, &plan.old, budget)?;
-    let mut new_bytes = read_side(host, root, &plan.new_path, &plan.new, budget)?;
-    if let Some(content) = compare_non_text_owned(&mut old_bytes, &mut new_bytes) {
+    let mut old_bytes = read_side_adaptive(host, root, &plan.old_path, &plan.old, budget)?;
+    let mut new_bytes = read_side_adaptive(host, root, &plan.new_path, &plan.new, budget)?;
+    let content = {
+        let _gate = decode_gate();
+        compare_non_text_owned(&mut old_bytes, &mut new_bytes)
+    };
+    if let Some(content) = content {
         return match content {
             ContentDiff::Picture(picture) => {
                 Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
@@ -486,14 +623,15 @@ pub(super) fn fetch_content(
     if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {
         return Err(ContentFailure::TextByteLimit);
     }
-    let source =
-        compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(|error| {
-            match error {
-                ContentError::Unsupported => ContentFailure::Unsupported,
-                ContentError::Binary => ContentFailure::Binary,
-                ContentError::OverBudget(_) => ContentFailure::OverBudget,
-            }
-        })?;
+    let source = {
+        let _gate = may_rasterize_svg(plan, &old_bytes, &new_bytes).then(decode_gate);
+        compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes)
+    }
+    .map_err(|error| match error {
+        ContentError::Unsupported => ContentFailure::Unsupported,
+        ContentError::Binary => ContentFailure::Binary,
+        ContentError::OverBudget(_) => ContentFailure::OverBudget,
+    })?;
     let file = |code| ContentFile {
         code: CodeDiff::from_decoded(code),
         status,
@@ -663,6 +801,38 @@ mod tests {
             ReadBudget::NonText.failure(std::io::ErrorKind::ConnectionReset),
             ContentFailure::ReadFailed
         );
+    }
+
+    #[test]
+    fn the_svg_sniff_covers_hints_roots_and_plain_text() {
+        let plan = |allow_non_text_budget| FetchPlan {
+            old_path: "a".into(),
+            new_path: "b".into(),
+            old: VersionSpec::Worktree,
+            new: VersionSpec::Worktree,
+            allow_non_text_budget,
+        };
+        assert!(may_rasterize_svg(&plan(true), b"text", b"text"));
+        assert!(may_rasterize_svg(
+            &plan(false),
+            b"",
+            b"  <svg viewBox='0 0 1 1'/>"
+        ));
+        assert!(may_rasterize_svg(
+            &plan(false),
+            b"\xef\xbb\xbf<svg></svg>",
+            b""
+        ));
+        assert!(!may_rasterize_svg(
+            &plan(false),
+            b"fn main() {}",
+            b"let svg = 1;"
+        ));
+        assert!(!may_rasterize_svg(
+            &plan(false),
+            b"<html><body/></html>",
+            b""
+        ));
     }
 
     #[test]

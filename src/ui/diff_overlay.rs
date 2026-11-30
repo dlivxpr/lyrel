@@ -37,9 +37,7 @@ use crate::ui::content_diff::{
     ContentState, fetch_content, non_text_hint, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
-use crate::ui::diff_container::ContainerInspection;
 use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
-use crate::ui::diff_picture::PictureInspection;
 use crate::ui::diff_probe::{DiffProbeKey, ProbeCompletion, ProbeRequest};
 use crate::ui::diff_rows::{DiffSelection, Side, SplitCell, SplitRow, UnifiedRow, expand_tabs};
 use crate::ui::document_column::{
@@ -1426,6 +1424,7 @@ impl LyrelApp {
     /// Host read (a patch-only comparison) are installed here immediately.
     fn spawn_content_fetch_if_needed(&mut self, cx: &mut Context<Self>) {
         if view_mode(cx) != DiffViewMode::Content {
+            self.release_content_previews(cx);
             return;
         }
         let active = self.tabs.active_index();
@@ -1603,6 +1602,40 @@ impl LyrelApp {
         cx.notify();
     }
 
+    /// Outside the Content view nothing draws the heavy previews, so every
+    /// overlay retires them: picture/container presentations are the states
+    /// counted against the 192 MiB preview budget, and keeping them while
+    /// the user reads the line views would hide that memory. Light states
+    /// stay — decoded code and failures still serve the line views and a
+    /// quick return to Content. Each overlay that releases something bumps
+    /// its epoch, fencing landings still in flight from the retired
+    /// generation.
+    fn release_content_previews(&mut self, cx: &mut Context<Self>) {
+        let mut touched = false;
+        for tab in self.tabs.iter_mut() {
+            let Some(overlay) = tab.diff_overlay.as_mut() else {
+                continue;
+            };
+            let before = overlay.content.len();
+            overlay
+                .content
+                .retain(|_, state| state.preview_bytes(cx).is_none());
+            if overlay.content.len() != before {
+                overlay.content_epoch = overlay.content_epoch.wrapping_add(1);
+                // Landings from the retired generation are fenced, so a read
+                // still out would wait forever; the next Content frame asks
+                // again.
+                overlay
+                    .content
+                    .retain(|_, state| !matches!(state, ContentState::Loading));
+                touched = true;
+            }
+        }
+        if touched {
+            cx.notify();
+        }
+    }
+
     /// Land one structural read: install it only if the reading host instance
     /// is still the live one, the overlay still shows the same source, and no
     /// newer snapshot has replaced the versions it read.
@@ -1619,27 +1652,7 @@ impl LyrelApp {
         match completion {
             ContentCompletion::Superseded => return,
             ContentCompletion::Deliver => {
-                let state = match result {
-                    Ok(ContentResult::Code(file)) => ContentState::Ready(Arc::new(file)),
-                    Ok(ContentResult::Svg(code, visual)) => ContentState::Svg {
-                        code: Arc::new(code),
-                        visual: visual
-                            .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
-                            .map_err(svg_failure_key),
-                        show_visual: false,
-                    },
-                    Ok(ContentResult::Picture(picture)) => {
-                        let picture = Arc::new(picture);
-                        ContentState::Picture(cx.new(|_| PictureInspection::new(picture)))
-                    }
-                    Ok(ContentResult::Animation(animation)) => {
-                        ContentState::Picture(cx.new(|_| PictureInspection::animated(animation)))
-                    }
-                    Ok(ContentResult::Container(container)) => ContentState::Container(
-                        cx.new(|cx| ContainerInspection::new(container, cx)),
-                    ),
-                    Err(reason) => ContentState::Failed(reason),
-                };
+                let landed = crate::ui::content_diff::LandedContent::from_result(result);
                 for tab in self.tabs.iter_mut() {
                     let Some(overlay) = tab.diff_overlay.as_mut().filter(|o| {
                         o.host_id == key.host && o.cwd == key.cwd && o.source == key.source
@@ -1649,8 +1662,10 @@ impl LyrelApp {
                     if overlay.content_epoch != key.epoch {
                         continue;
                     }
-                    let mut state = state.clone();
-                    if let Some(bytes) = state.preview_bytes(cx) {
+                    // Each overlay gets its own inspection entities over the
+                    // shared immutable presentation.
+                    let mut state = landed.instantiate(cx);
+                    if let Some(bytes) = landed.preview_bytes() {
                         if overlay.expanded.get(&key.path) == Some(&false) {
                             overlay.content.remove(&key.path);
                             touched = true;
@@ -6695,6 +6710,45 @@ mod content_view_tests {
         bytes.into_inner()
     }
 
+    /// A PNG over the 2 MiB text budget: incompressible noise.
+    fn big_picture_bytes(seed: u64) -> Vec<u8> {
+        let mut image = image::RgbaImage::new(1024, 1024);
+        let mut state = seed | 1;
+        for pixel in image.pixels_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *pixel = image::Rgba((state >> 16).to_le_bytes()[..4].try_into().unwrap());
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[gpui_kit::test]
+    fn picture_over_the_text_budget_routes_by_magic_despite_a_text_forcing_attribute(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, root) = empty_repo();
+        write_file(&root, ".gitattributes", "asset.rs diff\n");
+        let path = "asset.rs";
+        let old = big_picture_bytes(0x5eed);
+        assert!(old.len() > crate::ui::content_diff::TEXT_BYTES);
+        std::fs::write(root.join(path), &old).unwrap();
+        commit_all(&root, "base");
+        std::fs::write(root.join(path), big_picture_bytes(0xface)).unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        // Git calls the file text, so the first read stops at 2 MiB; the
+        // PNG magic must still route it to the 16 MiB non-text comparison.
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+        let limited = app.update_in(&mut vcx, |app, _, _| {
+            content_failed(app, path, ContentFailure::TextByteLimit)
+        });
+        assert!(!limited);
+    }
+
     #[gpui_kit::test]
     fn picture_git_binary_uses_visual_modes_and_the_larger_host_budget(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
@@ -7096,6 +7150,162 @@ mod content_view_tests {
                 .is_some_and(|state| matches!(state, ContentState::Ready(_)))
         });
         assert!(ready, "the current source and epoch still deliver");
+    }
+
+    #[gpui_kit::test]
+    fn leaving_content_releases_previews_and_fences_late_landings(cx: &mut TestAppContext) {
+        let (_temp, root) = empty_repo();
+        write_file(&root, "a.rs", V1);
+        std::fs::write(root.join("asset.png"), picture_bytes([240, 50, 60, 255])).unwrap();
+        commit_all(&root, "base");
+        write_file(&root, "a.rs", V2);
+        std::fs::write(root.join("asset.png"), picture_bytes([20, 210, 20, 255])).unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, None, &["a.rs", "asset.png"]);
+        pump_until(&app, &mut vcx, |app| {
+            has_picture(app, "asset.png") && overlay_ready(app, "a.rs")
+        });
+        let epoch = app.update_in(&mut vcx, |app, _, _| content_epoch(app));
+
+        // Back to the line view: the heavy preview goes, the light code
+        // state stays, and the retired generation is fenced.
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.update_config(cx, |cfg| cfg.diff_view = DiffViewMode::Split);
+        });
+        frame(&app, &mut vcx);
+        app.update_in(&mut vcx, |app, _, _| {
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            assert!(
+                !overlay.content.contains_key("asset.png"),
+                "the preview is released outside the Content view"
+            );
+            assert!(
+                matches!(overlay.content.get("a.rs"), Some(ContentState::Ready(_))),
+                "the decoded code stays for the line views"
+            );
+            assert_ne!(overlay.content_epoch, epoch, "the epoch fences landings");
+        });
+
+        // A landing from the retired generation cannot reinstall the preview.
+        let (host, key) = app.update_in(&mut vcx, |_, _, cx| {
+            let host = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, HostId::LOCAL)
+                .expect("the local host is registered");
+            let key = ContentFetchKey {
+                host: HostId::LOCAL,
+                cwd: root.clone(),
+                source: DiffSource::Worktree,
+                path: "asset.png".into(),
+                epoch,
+            };
+            (host, key)
+        });
+        let plan = plan_for(&DiffSource::Worktree, "asset.png", "asset.png").unwrap();
+        let read = read_content(host.clone(), root.clone(), plan);
+        app.update_in(&mut vcx, |app, _, cx| {
+            assert_eq!(
+                app.content_fetches.request(&host, &key),
+                ContentRequest::Spawn
+            );
+            app.land_content_fetch(key, host.clone(), Ok(read), cx);
+        });
+        let installed = app.update_in(&mut vcx, |app, _, _| {
+            app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap()
+                .content
+                .contains_key("asset.png")
+        });
+        assert!(
+            !installed,
+            "a pre-release landing cannot reinstall the preview"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn two_tabs_share_presentations_but_not_inspections(cx: &mut TestAppContext) {
+        use crate::ui::diff_picture::VisualComparisonMode;
+
+        let (_temp, root) = empty_repo();
+        let path = "asset.png";
+        std::fs::write(root.join(path), picture_bytes([240, 50, 60, 255])).unwrap();
+        commit_all(&root, "base");
+        std::fs::write(root.join(path), picture_bytes([20, 210, 20, 255])).unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 2);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+        app.update_in(&mut vcx, |app, _, _| app.tabs.select(1));
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+
+        // One landing serves every overlay showing the source. Align the
+        // generations, then deliver a single read to both tabs.
+        let (host, key) = app.update_in(&mut vcx, |app, _, cx| {
+            let host = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, HostId::LOCAL)
+                .expect("the local host is registered");
+            for tab in app.tabs.iter_mut() {
+                let overlay = tab.diff_overlay.as_mut().expect("an overlay is open");
+                overlay.content.remove(path);
+                overlay.content_epoch = 7;
+            }
+            let key = ContentFetchKey {
+                host: HostId::LOCAL,
+                cwd: root.clone(),
+                source: DiffSource::Worktree,
+                path: path.into(),
+                epoch: 7,
+            };
+            (host, key)
+        });
+        let plan = plan_for(&DiffSource::Worktree, path, path).unwrap();
+        let read = read_content(host.clone(), root.clone(), plan);
+        app.update_in(&mut vcx, |app, _, cx| {
+            assert_eq!(
+                app.content_fetches.request(&host, &key),
+                ContentRequest::Spawn
+            );
+            app.land_content_fetch(key, host.clone(), Ok(read), cx);
+        });
+
+        let (first, second) = app.update_in(&mut vcx, |app, _, _| {
+            let picture = |tab: usize| match app.tabs[tab]
+                .diff_overlay
+                .as_ref()
+                .and_then(|overlay| overlay.content.get(path))
+            {
+                Some(ContentState::Picture(picture)) => picture.clone(),
+                _ => panic!("tab {tab} holds the picture"),
+            };
+            (picture(0), picture(1))
+        });
+        assert_ne!(
+            first, second,
+            "each tab inspects the picture on its own entity"
+        );
+        app.update_in(&mut vcx, |_, _, cx| {
+            assert_eq!(
+                first.read(cx).still_ptr_for_test(),
+                second.read(cx).still_ptr_for_test(),
+                "the immutable presentation is shared"
+            );
+            first.update(cx, |inspection, _| {
+                inspection.set_mode_for_test(VisualComparisonMode::Difference)
+            });
+            assert_eq!(
+                first.read(cx).mode_for_test(),
+                VisualComparisonMode::Difference
+            );
+            assert_eq!(
+                second.read(cx).mode_for_test(),
+                VisualComparisonMode::SideBySide,
+                "one tab's mode never leaks into the other"
+            );
+        });
     }
 
     #[gpui_kit::test]
