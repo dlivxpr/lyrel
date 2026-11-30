@@ -815,9 +815,12 @@ impl Element for TerminalElement {
             }
 
             if bell_flash {
-                let mut c = colors.default_fg;
-                c.a = 0.12;
-                window.paint_quad(fill(bounds, c));
+                let mut border_color = colors.default_fg;
+                border_color.a = 0.35;
+                let mut ring =
+                    gpui_kit::outline(bounds, border_color, gpui_kit::BorderStyle::Solid);
+                ring.border_widths = gpui_kit::Edges::all(px(2.));
+                window.paint_quad(ring);
             }
         });
 

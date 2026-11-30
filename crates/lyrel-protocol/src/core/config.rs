@@ -187,7 +187,7 @@ pub enum KeybindingOverride {
     Exact(Vec<String>),
 }
 
-/// Visibility of the title-bar and status-bar components on this desktop.
+/// Visibility of the title-bar, status-bar, and right-sidebar components on this desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 #[serde(default)]
@@ -203,6 +203,13 @@ pub struct ToolbarVisibility {
     pub caffeine: bool,
     pub clock: bool,
     pub notifications: bool,
+    pub panel_info: bool,
+    pub panel_files: bool,
+    pub panel_scm: bool,
+    pub panel_github: bool,
+    pub panel_sessions: bool,
+    pub panel_monitor: bool,
+    pub panel_browser: bool,
 }
 
 impl Default for ToolbarVisibility {
@@ -219,7 +226,52 @@ impl Default for ToolbarVisibility {
             caffeine: true,
             clock: true,
             notifications: true,
+            panel_info: true,
+            panel_files: true,
+            panel_scm: true,
+            panel_github: true,
+            panel_sessions: true,
+            panel_monitor: true,
+            panel_browser: true,
         }
+    }
+}
+
+impl ToolbarVisibility {
+    pub fn right_panel_tool_visible(&self, tab: RightPanelTab) -> bool {
+        match tab {
+            RightPanelTab::Info => self.panel_info,
+            RightPanelTab::Files | RightPanelTab::Search => self.panel_files,
+            RightPanelTab::Scm => self.panel_scm,
+            RightPanelTab::GitHub => self.panel_github,
+            RightPanelTab::Sessions => self.panel_sessions,
+            RightPanelTab::Monitor => self.panel_monitor,
+            RightPanelTab::Browser => self.panel_browser,
+        }
+    }
+
+    pub fn any_right_panel_tool_visible(&self) -> bool {
+        self.panel_info
+            || self.panel_files
+            || self.panel_scm
+            || self.panel_github
+            || self.panel_sessions
+            || self.panel_monitor
+            || self.panel_browser
+    }
+
+    pub fn first_visible_right_panel_tool(&self) -> Option<RightPanelTab> {
+        [
+            RightPanelTab::Info,
+            RightPanelTab::Files,
+            RightPanelTab::Scm,
+            RightPanelTab::GitHub,
+            RightPanelTab::Sessions,
+            RightPanelTab::Monitor,
+            RightPanelTab::Browser,
+        ]
+        .into_iter()
+        .find(|&tab| self.right_panel_tool_visible(tab))
     }
 }
 
@@ -1005,8 +1057,8 @@ pub enum ConfirmClose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BellMode {
-    None,
     #[default]
+    None,
     Visual,
     Audible,
     Both,
@@ -1143,7 +1195,7 @@ impl Default for Config {
             confirm_close: ConfirmClose::WhenBusy,
             show_tray_icon: true,
             toolbar: ToolbarVisibility::default(),
-            bell: BellMode::Visual,
+            bell: BellMode::None,
             prompt_editor: true,
             tab_completion: true,
             history_search: true,
@@ -3001,7 +3053,7 @@ mod tests {
         assert!(cfg.tab_completion);
         assert!(cfg.history_search);
         assert_eq!(cfg.notify_threshold_secs, 10);
-        assert_eq!(cfg.bell, BellMode::Visual);
+        assert_eq!(cfg.bell, BellMode::None);
 
         let cfg: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
         assert!(cfg.restore_session);
@@ -3010,7 +3062,7 @@ mod tests {
         assert!(cfg.tab_completion);
         assert!(cfg.history_search);
         assert_eq!(cfg.notify_threshold_secs, 10);
-        assert_eq!(cfg.bell, BellMode::Visual);
+        assert_eq!(cfg.bell, BellMode::None);
 
         let cfg: Config = serde_json::from_str(r#"{"tab_completion": false}"#).unwrap();
         assert!(!cfg.tab_completion);
@@ -3031,9 +3083,24 @@ mod tests {
         assert_eq!(cfg.bell, BellMode::Both);
 
         let cfg: Config = serde_json::from_str(r#"{"bell": "loud"}"#).unwrap();
-        assert_eq!(cfg.bell, BellMode::Visual);
+        assert_eq!(cfg.bell, BellMode::None);
 
         assert_eq!(serde_json::to_string(&BellMode::Both).unwrap(), "\"both\"");
+
+        let toolbar: ToolbarVisibility = serde_json::from_str(r#"{"cpu": false}"#).unwrap();
+        assert!(!toolbar.cpu);
+        assert!(toolbar.panel_info);
+        assert!(toolbar.panel_files);
+        assert!(toolbar.panel_scm);
+        assert!(toolbar.panel_github);
+        assert!(toolbar.panel_sessions);
+        assert!(toolbar.panel_monitor);
+        assert!(toolbar.panel_browser);
+        assert!(toolbar.any_right_panel_tool_visible());
+        assert_eq!(
+            toolbar.first_visible_right_panel_tool(),
+            Some(RightPanelTab::Info)
+        );
     }
 
     /// #668: a config written on a Mac travels to a Linux box, where the

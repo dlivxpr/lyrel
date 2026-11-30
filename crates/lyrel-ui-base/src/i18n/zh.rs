@@ -612,6 +612,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsNavToolbar => "工具栏",
         L10nKey::ToolbarTitleBar => "顶栏",
         L10nKey::ToolbarStatusBar => "状态栏",
+        L10nKey::ToolbarRightSidebar => "右侧边栏",
         L10nKey::ToolbarCpu => "CPU 利用率",
         L10nKey::ToolbarRam => "RAM 用量",
         L10nKey::ToolbarGpu => "GPU 利用率",
@@ -624,7 +625,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ToolbarClock => "时钟",
         L10nKey::ToolbarNotifications => "通知",
         L10nKey::ToolbarKeywords => {
-            "顶栏 状态栏 显示 隐藏 CPU RAM GPU 主机 路径 分支 咖啡因 时钟 通知"
+            "顶栏 状态栏 右侧边栏 显示 隐藏 CPU RAM GPU 主机 路径 分支 咖啡因 时钟 通知 信息 文件 更改 GitHub 会话历史 活动监视器 浏览器"
         }
         L10nKey::ToolbarOpen => "打开工具栏设置",
         L10nKey::SettingsNavTerminal => "终端",

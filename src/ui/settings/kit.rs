@@ -235,6 +235,7 @@ impl RenderOnce for Switch {
         let left = if on { w - knob - 2. } else { 2. };
         div()
             .id(self.id)
+            .test_support()
             .role(gpui_kit::Role::Switch)
             .when_some(self.label, |d, label| d.aria_label(label))
             .aria_toggled(if on {

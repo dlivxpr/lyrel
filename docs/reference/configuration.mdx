@@ -114,7 +114,7 @@ description: "lyrel 读取的每个配置键、类型及默认值。"
 | `cursor_style` | enum | `"block"` | `block`、`bar`、`underline`。 |
 | `prompt_cursor_style` | enum | `"follow"` | shell 提示符处的光标：`follow`、`block`、`bar`、`underline`。`follow` 在所有位置使用 `cursor_style`；其他值仅让 shell 运行的程序使用 `cursor_style`。例如，此处设为 `bar` 且 `cursor_style: "block"` 时，提示符处显示竖线光标，而未自行设置光标形状的 TUI 中显示块状光标。vi 模式下的 shell 提示符保留自己的光标形状。 |
 | `cursor_blink` | bool | `true` | |
-| `bell` | enum | `"visual"` | `none`、`visual`、`audible`、`both`。 |
+| `bell` | enum | `"none"` | `none`、`visual`、`audible`、`both`。 |
 | `per_pane_history` | bool | `false` | 为每个窗格使用独立的 shell 历史记录文件。 |
 
 <a id="mouse-and-scrolling"></a>

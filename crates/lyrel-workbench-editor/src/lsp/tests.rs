@@ -882,17 +882,20 @@ fn idle_shutdown_stops_server_after_configured_duration(cx: &mut TestAppContext)
 
     // Advance past idle timeout -> server shuts down.
     cx.background_executor.advance_clock(Duration::from_secs(2));
-    cx.run_until_parked();
-    // Drain shutdown request if sent and answer it so shutdown completes cleanly.
-    while let Some(msg) = srv.try_next() {
-        if msg["method"] == "shutdown" {
-            srv.respond_ok(msg["id"].clone(), Value::Null);
-            srv.crash();
-            break;
-        }
-    }
-    cx.background_executor.advance_clock(Duration::from_secs(3));
     pump_until(cx, |cx| {
+        // Answer the shutdown request whenever the client writer thread delivers
+        // it, and keep stepping the fake clock so shutdown_server's 50ms reap
+        // timers can never stall if armed after an earlier advance_clock.
+        while let Some(msg) = srv.try_next() {
+            if msg["method"] == "shutdown" {
+                srv.respond_ok(msg["id"].clone(), Value::Null);
+                srv.crash();
+                break;
+            }
+        }
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
         cx.update(|cx| cx.global::<LspStore>().servers.is_empty())
     });
     assert!(srv.was_killed() || cx.update(|cx| cx.global::<LspStore>().servers.is_empty()));
