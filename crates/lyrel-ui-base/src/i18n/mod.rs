@@ -2096,6 +2096,8 @@ l10n_keys! {
     SearchHeadingDefinitions,
     SearchHeadingInstantDefinitions,
     SearchHeadingInstantDefinitionsTruncated,
+    SearchHeadingInstantUsages,
+    SearchHeadingInstantUsagesTruncated,
     CmdEditorGoBack,
     CmdEditorGoForward,
     CmdEditorSplitRight,

@@ -7,6 +7,7 @@
 //! Definition (#486), Find Usages (#487), and Document Symbols (#488).
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -595,6 +596,16 @@ pub fn is_definition_at_with_indent(
 /// Analyze a single line to see if it defines `symbol`.
 pub fn is_definition_at(line: &str, symbol: &str, language: &str) -> Option<DefinitionMatch> {
     is_definition_at_with_indent(line, symbol, language, None)
+}
+
+/// Whether `symbol` sits directly on its own definition site in `text`.
+pub fn is_cursor_on_definition(text: &Rope, symbol: &SymbolAtCursor, language: &str) -> bool {
+    let line_idx = symbol.line as usize;
+    if line_idx >= text.lines_len() {
+        return false;
+    }
+    let line = text.slice_line(line_idx).to_string();
+    is_definition_at(&line, &symbol.name, language).is_some_and(|m| m.column == symbol.column)
 }
 
 fn match_global_declaration(
@@ -1589,6 +1600,277 @@ pub fn find_definitions(
                 column,
                 &hit.text,
             ));
+        }
+    }
+
+    InstantNavResult {
+        locations: out,
+        truncated,
+    }
+}
+
+/// Whether `start..end` overlaps any sorted, non-overlapping excluded range.
+fn range_overlaps_excluded(excluded: &[Range<usize>], start: usize, end: usize) -> bool {
+    let idx = excluded.partition_point(|r| r.end <= start);
+    excluded.get(idx).is_some_and(|r| r.start < end)
+}
+
+/// Whether `symbol` is a local variable, parameter, or indented local binding
+/// in the enclosing scope of `lines`.
+fn is_symbol_local_in_lines(
+    lines: &[String],
+    cursor_line: usize,
+    symbol: &SymbolAtCursor,
+    language: &str,
+) -> bool {
+    if let Some(line) = lines.get(cursor_line)
+        && let Some(m) = is_definition_at(line, &symbol.name, language)
+        && m.scope == DefinitionScope::Local
+        && m.column == symbol.column
+    {
+        return true;
+    }
+    let scope_start = enclosing_scope_start(lines, cursor_line, language);
+    for line in lines.iter().take(cursor_line + 1).skip(scope_start) {
+        if let Some(m) = is_definition_at(line, &symbol.name, language)
+            && m.scope == DefinitionScope::Local
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan `text` for whole-word usages of `symbol`, filtering out comment and
+/// string-literal regions classified by the hybrid syntax highlighter as well
+/// as definition/re-declaration sites.
+#[allow(clippy::too_many_arguments)]
+fn collect_usages_in_text(
+    path: &Path,
+    text: &str,
+    language: &str,
+    symbol: &str,
+    max_results: usize,
+    deadline: Instant,
+    out: &mut Vec<Found>,
+    truncated: &mut bool,
+) {
+    if Instant::now() >= deadline {
+        *truncated = true;
+        return;
+    }
+    let excluded = crate::highlighter::lexical_excluded_ranges(language, text);
+    let mut line_start = 0usize;
+
+    for (line_idx, raw_line) in text.split('\n').enumerate() {
+        if line_idx % 256 == 0 && Instant::now() >= deadline {
+            *truncated = true;
+            return;
+        }
+        let line_content = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let cur_line_start = line_start;
+        line_start += raw_line.len() + 1;
+
+        let searchable = if excluded.is_none() {
+            if is_comment_line(line_content.trim_start(), language) {
+                continue;
+            }
+            strip_line_comment(line_content, language)
+        } else {
+            line_content
+        };
+
+        let def_col = is_definition_at(line_content, symbol, language).map(|m| m.column);
+        let mut search_from = 0usize;
+        while let Some(match_pos) = find_whole_word(searchable, symbol, search_from) {
+            search_from = match_pos + symbol.len();
+            let doc_start = cur_line_start + match_pos;
+            let doc_end = doc_start + symbol.len();
+            if let Some(ref ranges) = excluded
+                && range_overlaps_excluded(ranges, doc_start, doc_end)
+            {
+                continue;
+            }
+            let column = line_content[..match_pos].chars().count() as u32;
+            if def_col == Some(column) {
+                continue;
+            }
+            if out.len() >= max_results {
+                *truncated = true;
+                return;
+            }
+            out.push(make_found(path, line_idx as u32, column, line_content));
+        }
+    }
+}
+
+/// Instant Navigation Find Usages with hybrid-highlighter lexical filtering:
+/// - Confined to the current file when `symbol` is a local variable, parameter,
+///   or indented binding.
+/// - Otherwise searches current file, open buffers of same/related languages,
+///   and workspace files via `Host::search_content` (working identically over
+///   local and remote `SharedHost`s) with result caps and timeout guards.
+/// - Filters out matches inside comments, string literals, unrelated languages,
+///   and definition/re-declaration sites.
+pub fn find_usages(
+    host: &SharedHost,
+    roots: &[PathBuf],
+    current: &OpenBufferSnapshot,
+    open_buffers: &[OpenBufferSnapshot],
+    symbol: &SymbolAtCursor,
+    limits: &InstantNavLimits,
+) -> InstantNavResult {
+    let deadline = Instant::now() + limits.timeout;
+    if Instant::now() >= deadline {
+        return InstantNavResult {
+            locations: Vec::new(),
+            truncated: true,
+        };
+    }
+    let max_results = limits.max_results.max(1);
+
+    let total_lines = current.text.lines_len();
+    let lines: Vec<String> = (0..total_lines)
+        .map(|i| current.text.slice_line(i).to_string())
+        .collect();
+    let cursor_line = (symbol.line as usize).min(lines.len().saturating_sub(1));
+    let is_local = is_symbol_local_in_lines(&lines, cursor_line, symbol, &current.language);
+
+    let mut out = Vec::new();
+    let mut truncated = false;
+
+    // Tier 1: Current file.
+    let current_text = current.text.to_string();
+    collect_usages_in_text(
+        &current.path,
+        &current_text,
+        &current.language,
+        &symbol.name,
+        max_results,
+        deadline,
+        &mut out,
+        &mut truncated,
+    );
+    if is_local || truncated {
+        return InstantNavResult {
+            locations: out,
+            truncated,
+        };
+    }
+
+    // Tier 2: Other open buffers of same/related languages.
+    let mut searched_paths: HashSet<PathBuf> = HashSet::new();
+    searched_paths.insert(current.path.clone());
+    for buf in open_buffers {
+        if buf.path == current.path {
+            continue;
+        }
+        searched_paths.insert(buf.path.clone());
+        if !languages_related(&current.language, &buf.language) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let buf_text = buf.text.to_string();
+        collect_usages_in_text(
+            &buf.path,
+            &buf_text,
+            &buf.language,
+            &symbol.name,
+            max_results,
+            deadline,
+            &mut out,
+            &mut truncated,
+        );
+        if truncated {
+            break;
+        }
+    }
+    if truncated || roots.is_empty() {
+        return InstantNavResult {
+            locations: out,
+            truncated,
+        };
+    }
+
+    // Tier 3: Workspace content search via Host::search_content.
+    let now = Instant::now();
+    if now >= deadline {
+        return InstantNavResult {
+            locations: out,
+            truncated: true,
+        };
+    }
+    let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+    let query = ContentQuery {
+        pattern: symbol.name.clone(),
+        case_sensitive: true,
+        whole_word: true,
+        regex: false,
+        show_hidden: false,
+    };
+    let content_limits = ContentLimits {
+        max_hits: limits.max_workspace_hits,
+        max_hits_per_file: limits.max_workspace_hits_per_file,
+        max_files: limits.max_workspace_files,
+        max_file_bytes: limits.max_file_bytes,
+        max_millis: remaining_ms.max(1),
+    };
+    let results = match host.search_content(roots, &query, &content_limits) {
+        Ok(r) => r,
+        Err(e) => {
+            log::debug!("instant_nav: search_content (usages) failed: {e}");
+            return InstantNavResult {
+                locations: out,
+                truncated,
+            };
+        }
+    };
+    if results.truncated {
+        truncated = true;
+    }
+
+    // Deduplicate candidate file paths while preserving search order so each
+    // workspace file is read and lexed once (preserving multi-line comments and
+    // string literals).
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_candidates: HashSet<PathBuf> = HashSet::new();
+    for hit in results.hits {
+        if searched_paths.contains(&hit.path) || !seen_candidates.insert(hit.path.clone()) {
+            continue;
+        }
+        if !path_matches_language_group(&hit.path, &current.language) {
+            continue;
+        }
+        candidate_paths.push(hit.path);
+    }
+
+    for path in candidate_paths {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let Ok(bytes) = host.read_file(&path, limits.max_file_bytes) else {
+            continue;
+        };
+        let Ok(file_text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let hit_lang = language_for_path(&path);
+        collect_usages_in_text(
+            &path,
+            &file_text,
+            hit_lang,
+            &symbol.name,
+            max_results,
+            deadline,
+            &mut out,
+            &mut truncated,
+        );
+        if truncated {
+            break;
         }
     }
 

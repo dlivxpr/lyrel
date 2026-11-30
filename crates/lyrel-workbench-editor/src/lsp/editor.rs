@@ -331,6 +331,11 @@ impl EditorPanelState {
         else {
             return;
         };
+        if crate::instant_nav::is_cursor_on_definition(&text, &symbol, f.language.as_ref()) {
+            self.lsp_nav_task = None;
+            self.instant_find_usages(code, f, window, cx);
+            return;
+        }
         let current = crate::instant_nav::OpenBufferSnapshot {
             path: f.path.clone(),
             language: f.language.to_string(),

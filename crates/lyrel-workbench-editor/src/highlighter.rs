@@ -610,6 +610,72 @@ pub fn highlight_code_lines(
     split_spans_by_line(text, &spans)
 }
 
+fn is_excluded_lexical_capture(name: &str) -> bool {
+    name == "comment"
+        || name.starts_with("comment.")
+        || name == "string"
+        || name.starts_with("string.")
+}
+
+struct ExcludedCaptureClassifier;
+
+impl HighlightStyleResolver for ExcludedCaptureClassifier {
+    fn style(&self, name: &str) -> Option<HighlightStyle> {
+        is_excluded_lexical_capture(name).then(|| HighlightStyle {
+            color: Some(gpui_kit::black()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Returns ordered, non-overlapping byte ranges classified as comments or
+/// string literals by the hybrid Tree-sitter + TextMate syntax highlighter.
+///
+/// Returns `None` when `language` is plain text or has no grammar, allowing
+/// callers to distinguish "no grammar" from "valid grammar with zero
+/// comments/strings".
+pub fn lexical_excluded_ranges(language: &str, text: &str) -> Option<Vec<Range<usize>>> {
+    let canonical = canonical_language_name(language);
+    if canonical == "text" {
+        return None;
+    }
+    if text.is_empty() {
+        return (has_tree_sitter_grammar(&canonical) || find_syntect_syntax(&canonical).is_some())
+            .then(Vec::new);
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut push_merged = |range: Range<usize>| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end >= range.start
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            ranges.push(range);
+        }
+    };
+    if has_tree_sitter_grammar(&canonical) {
+        let rope = Rope::from(text);
+        let mut highlighter = SyntaxHighlighter::new(&canonical);
+        highlighter.update(None, &rope, None);
+        for (range, style) in highlighter.styles(&(0..text.len()), &ExcludedCaptureClassifier) {
+            if style.color.is_some() {
+                push_merged(range);
+            }
+        }
+        return Some(ranges);
+    }
+    let syntax = find_syntect_syntax(&canonical)?;
+    for (range, name) in parse_syntect(syntax, text) {
+        if is_excluded_lexical_capture(name) {
+            push_merged(range);
+        }
+    }
+    Some(ranges)
+}
+
 /// Slices document-level byte-range style runs into per-line local byte ranges.
 fn split_spans_by_line(
     text: &str,
@@ -1564,6 +1630,82 @@ mod tests {
         assert!(!has_highlighter("text"));
         assert!(highlight_code_spans("text", "hello world\n", &theme).is_empty());
         assert!(highlight_code_spans("no-such-language-xyz", "hello\n", &theme).is_empty());
+    }
+
+    #[test]
+    fn lexical_excluded_ranges_covers_comments_and_strings_across_tiers() {
+        let overlaps = |ranges: &[Range<usize>], start: usize, end: usize| {
+            ranges.iter().any(|r| r.start < end && start < r.end)
+        };
+
+        // Tier 1 (Tree-sitter): Rust line comment, multiline block comment, string literal, and code.
+        let rust = concat!(
+            "// target in line comment\n",
+            "/* multiline\n",
+            "   target in block comment */\n",
+            "let s = \"target in string\";\n",
+            "let x = target();\n",
+        );
+        let excluded = lexical_excluded_ranges("rust", rust).expect("rust grammar");
+        let positions: Vec<usize> = rust.match_indices("target").map(|(i, _)| i).collect();
+        assert_eq!(positions.len(), 4);
+        assert!(overlaps(
+            &excluded,
+            positions[0],
+            positions[0] + "target".len()
+        ));
+        assert!(overlaps(
+            &excluded,
+            positions[1],
+            positions[1] + "target".len()
+        ));
+        assert!(overlaps(
+            &excluded,
+            positions[2],
+            positions[2] + "target".len()
+        ));
+        assert!(
+            !overlaps(&excluded, positions[3], positions[3] + "target".len()),
+            "real code usage must not be excluded: {excluded:?}"
+        );
+
+        // Tier 2 (TextMate / Syntect): PowerShell comment, block comment, string literal, and code.
+        let ps = concat!(
+            "# target in comment\n",
+            "<#\n",
+            "target in block comment\n",
+            "#>\n",
+            "$msg = 'target in string'\n",
+            "target\n",
+        );
+        let ps_excluded = lexical_excluded_ranges("powershell", ps).expect("powershell grammar");
+        let ps_positions: Vec<usize> = ps.match_indices("target").map(|(i, _)| i).collect();
+        assert_eq!(ps_positions.len(), 4);
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[0],
+            ps_positions[0] + "target".len()
+        ));
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[1],
+            ps_positions[1] + "target".len()
+        ));
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[2],
+            ps_positions[2] + "target".len()
+        ));
+        assert!(
+            !overlaps(
+                &ps_excluded,
+                ps_positions[3],
+                ps_positions[3] + "target".len()
+            ),
+            "PowerShell code usage must not be excluded: {ps_excluded:?}"
+        );
+
+        assert!(lexical_excluded_ranges("text", "hello").is_none());
     }
 
     #[test]

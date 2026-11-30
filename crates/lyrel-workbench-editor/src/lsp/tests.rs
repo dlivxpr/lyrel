@@ -4267,3 +4267,528 @@ fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestA
     cx.executor().run_until_parked();
     assert!(events.lock().unwrap().is_empty());
 }
+
+#[gpui_kit::test]
+fn instant_find_usages_filters_lexically_scopes_locals_and_respects_caps(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+        cfg.lsp_remote_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("usages_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_open = root.join("src").join("open_buf.rs");
+    let file_ws = root.join("src").join("ws.rs");
+    let file_other_lang = root.join("src").join("other.py");
+
+    let main_src = concat!(
+        "pub fn compute(item: i32) -> i32 {\n",
+        "    let local_val = item + 1;\n",
+        "    // compute and local_val in line comment\n",
+        "    /* multiline\n",
+        "       compute and local_val in block comment */\n",
+        "    let msg = \"compute and local_val in string\";\n",
+        "    let _ = msg;\n",
+        "    local_val + item\n",
+        "}\n",
+        "fn caller() { let _ = compute(1); }\n",
+    );
+    // Unsaved open buffer with a real usage plus a duplicate definition that must be filtered out.
+    let open_src = concat!(
+        "pub fn compute() {}\n",
+        "fn from_open() { let _ = compute(2); }\n",
+    );
+    // On-disk workspace file with a real usage, block comment, string, duplicate definition, and a same-name local.
+    let ws_src = concat!(
+        "pub fn compute() {}\n",
+        "/* block\n",
+        "   compute(99)\n",
+        "*/\n",
+        "const S: &str = \"compute(88)\";\n",
+        "fn from_ws() { let _ = compute(3); let _ = local_val; }\n",
+    );
+    // Unrelated language file that mentions `compute`.
+    let py_src = "def use_py():\n    return compute(4)\n";
+
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_open, "// stale disk copy without compute\n").unwrap();
+    std::fs::write(&file_ws, ws_src).unwrap();
+    std::fs::write(&file_other_lang, py_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![
+            (file_main.clone(), "rust", main_src.to_string()),
+            (file_open.clone(), "rust", open_src.to_string()),
+        ],
+    );
+
+    // 1. Shift+F12 on global `compute` -> finds 3 real usages across current file,
+    //    open buffer, and workspace file; excludes comments, block comments, strings,
+    //    unrelated language (`other.py`), and definitions (`pub fn compute`).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(9, 24)); // `compute` in `caller()`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    (file_main.clone(), 9),
+                    (file_open.clone(), 1),
+                    (file_ws.clone(), 5),
+                ],
+                "expected only real usages across Rust files, got {locations:?}"
+            );
+        }
+        other => panic!("expected ShowLocations for compute usages, got {other:?}"),
+    }
+
+    // 2. Shift+F12 on local variable `local_val` -> stays strictly confined to `file_main`
+    //    (excludes `ws.rs`'s `local_val`, comments, strings, and the `let local_val` definition).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(7, 6)); // `local_val` in `local_val + item`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 1, "expected 1 local usage: {locations:?}");
+            assert_eq!(locations[0].path, file_main);
+            assert_eq!(locations[0].line, 7);
+        }
+        other => panic!("expected ShowLocations for local_val usages, got {other:?}"),
+    }
+
+    // 3. Result cap -> surfaces SearchHeadingInstantUsagesTruncated.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                max_results: 2,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(9, 24));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsagesTruncated);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected truncated ShowLocations, got {other:?}"),
+    }
+
+    // 4. Zero timeout guard -> stops cleanly without hanging.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                timeout: Duration::ZERO,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert!(events.lock().unwrap().is_empty());
+
+    // 5. Remote mapped FileHost works identically over SharedHost.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    let r_main_src = "pub fn remote_op() {}\nfn a() { remote_op(); }\n";
+    let r_other_src = "// remote_op()\nfn b() { remote_op(); }\n";
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("main.rs"),
+        r_main_src,
+    )
+    .unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("other.rs"),
+        r_other_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-487-usages");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+    let r_other = PathBuf::from("/repo/src/other.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root],
+        vec![(r_main.clone(), "rust", r_main_src.to_string())],
+    );
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(1, 10));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_find_references(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| !r_events.lock().unwrap().is_empty());
+    let r_ev = r_events.lock().unwrap().remove(0);
+    match r_ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(pairs, vec![(r_main, 1), (r_other, 1)]);
+        }
+        other => panic!("expected remote ShowLocations, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn find_references_falls_back_while_starting_or_indexing_then_trusts_ready_lsp(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.lsp_remote_mode = LspActivationMode::OnDemand;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("refs_handoff");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"rh\"\n").unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_other = root.join("src").join("other.rs");
+    let file_sem = root.join("src").join("sem.rs");
+    let main_src = "pub fn target_op() {}\nfn call_one() { target_op(); }\n";
+    let other_src = "fn call_two() { target_op(); }\n";
+    let sem_src = "fn authoritative_a() {}\nfn authoritative_b() {}\n";
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_other, other_src).unwrap();
+    std::fs::write(&file_sem, sem_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_main.clone(), "rust", main_src.to_string())],
+    );
+
+    // 1. Server spawned, handshake NOT yet completed (Phase::Starting) -> Instant Find Usages.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_, mut srv) = spawned.lock().unwrap().remove(0);
+
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(1, 18)); // `target_op`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected Instant Usages during Starting, got {other:?}"),
+    }
+
+    // Complete handshake with references_provider enabled.
+    srv.handshake(ServerCapabilities {
+        references_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file_main, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 2. Indexing (`$/progress` active) -> Instant Find Usages still serves Shift+F12 immediately.
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().any(|e| e.progress.is_some()))
+        })
+    });
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected Instant Usages during Indexing, got {other:?}"),
+    }
+
+    // 3. Indexing ends -> LSP is ready and authoritative (no heuristic mixing).
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "end" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().all(|e| e.progress.is_none()))
+        })
+    });
+
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    let req = wait_for_method(cx, &mut srv, "textDocument/references");
+    let sem_uri = path_to_uri(&file_sem).unwrap();
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req["id"].clone(),
+        "result": [
+            {
+                "uri": sem_uri.as_str(),
+                "range": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 18 } }
+            },
+            {
+                "uri": sem_uri.as_str(),
+                "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 18 } }
+            }
+        ]
+    }));
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingReferences);
+            assert_eq!(locations.len(), 2);
+            assert!(locations.iter().all(|l| l.path == file_sem));
+        }
+        other => panic!("expected authoritative LSP references, got {other:?}"),
+    }
+
+    // 4. Authoritative LSP empty response MUST NOT fall back to Instant Navigation.
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    let req_empty = wait_for_method(cx, &mut srv, "textDocument/references");
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_empty["id"].clone(),
+        "result": []
+    }));
+    cx.executor().run_until_parked();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "empty authoritative LSP references response must not mix in Instant Navigation results"
+    );
+
+    // 5. Remote OnDemand workspace: Shift+F12 serves Instant Usages immediately AND opts in LSP.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("Cargo.toml"),
+        "[package]\nname = \"ro\"\n",
+    )
+    .unwrap();
+    let r_src = "pub fn r_fn() {}\nfn use_r() { r_fn(); }\n";
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("main.rs"),
+        r_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-487-ondemand");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    remote_host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let remote_spawned = install_spawner(&remote_host);
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root.clone()],
+        vec![(r_main.clone(), "rust", r_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(remote_id, &r_main, "rust", cx)
+                .is_some_and(|s| s.workspace_root == r_root && !s.active)
+        })
+    });
+    assert_eq!(remote_host.stdio_spawns.load(Ordering::SeqCst), 0);
+
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(1, 14));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_find_references(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| {
+        !r_events.lock().unwrap().is_empty() && remote_spawned.lock().unwrap().len() == 1
+    });
+    match r_events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].path, r_main);
+            assert_eq!(locations[0].line, 1);
+        }
+        other => panic!("expected remote Instant Usages with opt-in, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn f12_on_definition_pivots_to_instant_find_usages(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("pivot_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_def = root.join("src").join("def.rs");
+    let file_use = root.join("src").join("use_site.rs");
+    let def_src = concat!(
+        "pub fn pivot_fn(param_x: i32) -> i32 {\n",
+        "    let doubled = param_x * 2;\n",
+        "    // pivot_fn in comment\n",
+        "    doubled + param_x\n",
+        "}\n",
+        "fn local_caller() { let _ = pivot_fn(1); }\n",
+    );
+    let use_src = concat!(
+        "pub fn pivot_fn() {}\n",
+        "fn remote_caller() { let _ = pivot_fn(2); }\n",
+    );
+    std::fs::write(&file_def, def_src).unwrap();
+    std::fs::write(&file_use, use_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_def.clone(), "rust", def_src.to_string())],
+    );
+
+    // 1. F12 with cursor on global definition `pivot_fn` -> pivots to listing usages!
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 9)); // `pivot_fn` in `pub fn pivot_fn`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(
+                pairs,
+                vec![(file_def.clone(), 5), (file_use.clone(), 1)],
+                "F12 on definition must pivot to real usages only, got {locations:?}"
+            );
+        }
+        other => panic!("expected ShowLocations pivot for F12 on definition, got {other:?}"),
+    }
+
+    // 2. F12 with cursor on local parameter definition `param_x` -> pivots to local usages only.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 18)); // `param_x` in header
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let lines: Vec<u32> = locations.iter().map(|l| l.line).collect();
+            assert_eq!(lines, vec![1, 3]);
+            assert!(locations.iter().all(|l| l.path == file_def));
+        }
+        other => panic!("expected ShowLocations pivot for F12 on param definition, got {other:?}"),
+    }
+
+    // 3. F12 with cursor on call site `pivot_fn(1)` -> still jumps to definition, NOT usages!
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(5, 30)); // `pivot_fn` in `local_caller`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::OpenLocationAt {
+            path,
+            line: 1,
+            column: 8,
+        } => {
+            assert_eq!(path, file_def);
+        }
+        other => panic!("expected F12 on call site to jump to definition, got {other:?}"),
+    }
+}
