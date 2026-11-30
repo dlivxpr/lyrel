@@ -123,6 +123,23 @@ fn svg_source_survives_when_a_pattern_tile_exceeds_the_intermediate_pixel_budget
 }
 
 #[test]
+fn svg_text_beyond_the_glyph_budget_keeps_the_code_review() {
+    // A giant <text> becomes one glyph path per character inside
+    // Tree::from_xmltree; the XML-stage cap refuses it before that work.
+    let text = "glyph".repeat(20_000);
+    let new = SVG.replace(
+        "</svg>",
+        &format!("<text x=\"0\" y=\"8\">{text}</text></svg>"),
+    );
+    let SourceDiff::Svg(diff) = compare("graphic.svg", SVG.as_bytes(), new.as_bytes()) else {
+        panic!("the filename keeps the markup review available");
+    };
+    let (code, visual) = diff.into_parts();
+    assert_eq!(visual.unwrap_err(), SvgVisualFailure::SafetyLimit);
+    assert_eq!(code.into_parts().0[1], new);
+}
+
+#[test]
 fn svg_proportional_resize_reports_the_intrinsic_sizes() {
     let large = SVG.replace(
         "width=\"12\" height=\"8\"",

@@ -7,11 +7,26 @@ use super::{MAX_XML_NODES, SvgVisualFailure, svg_element};
 
 const MAX_DEPTH: u32 = 64;
 const MAX_INTERMEDIATE_PIXELS: f32 = 16_000_000.;
+/// usvg shapes every character into glyph paths inside `Tree::from_xmltree`,
+/// before the tree budget can run. Character data is the glyph count, so it
+/// is capped at the XML stage, well below a pathological million-glyph text.
+const MAX_TEXT_CHARS: usize = 64 * 1024;
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 pub(super) fn check_source(xml: &roxmltree::Document<'_>) -> Result<(), SvgVisualFailure> {
     let mut includes = false;
-    for node in xml.descendants().filter(roxmltree::Node::is_element) {
+    let mut text_chars = 0usize;
+    for node in xml.descendants() {
+        if node.is_text() {
+            text_chars += node.text().map_or(0, str::len);
+            if text_chars > MAX_TEXT_CHARS {
+                return Err(SvgVisualFailure::SafetyLimit);
+            }
+            continue;
+        }
+        if !node.is_element() {
+            continue;
+        }
         // usvg calls its data resolver after decoding the data URL.
         if (svg_element(node, "image") || svg_element(node, "feImage"))
             && node.attributes().any(|attr| {
@@ -67,6 +82,27 @@ pub(super) fn check_tree(tree: &usvg::Tree) -> Result<(), SvgVisualFailure> {
         pixels: MAX_INTERMEDIATE_PIXELS,
     }
     .group(tree.root(), Transform::identity(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_beyond_the_glyph_budget_is_refused_before_layout() {
+        let text = "glyph".repeat(20_000);
+        let source =
+            format!("<svg xmlns='http://www.w3.org/2000/svg'><text>{text}</text></svg>");
+        let xml = roxmltree::Document::parse(&source).unwrap();
+        assert_eq!(check_source(&xml), Err(SvgVisualFailure::SafetyLimit));
+
+        let source = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><text>{}</text></svg>",
+            "ok".repeat(100)
+        );
+        let xml = roxmltree::Document::parse(&source).unwrap();
+        assert!(check_source(&xml).is_ok());
+    }
 }
 
 struct RenderBudget {
