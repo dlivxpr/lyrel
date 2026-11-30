@@ -359,7 +359,14 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
         _ => DiffViewMode::Split,
     };
     match content.states.get(&file.path) {
-        Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
+        Some(ContentState::Ready(cf)) => content_rows(
+            &file.path,
+            &cf.code,
+            file_mode(file, inner),
+            content
+                .expanded_context
+                .and_then(|files| files.get(file.path.as_str())),
+        ),
         Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
