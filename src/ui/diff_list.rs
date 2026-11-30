@@ -131,7 +131,11 @@ pub(crate) struct ContentViews<'a> {
     pub(crate) states: &'a HashMap<String, ContentState>,
     /// Split at ordinary widths and unified in a narrow dock.
     pub(crate) inner: DiffViewMode,
+    pub(crate) expanded_context: Option<&'a ExpandedCodeContext>,
 }
+
+/// Revealed context gaps by file and first stable pair.
+pub(crate) type ExpandedCodeContext = HashMap<SharedString, std::collections::HashSet<usize>>;
 
 impl Default for ContentViews<'_> {
     fn default() -> Self {
@@ -140,6 +144,7 @@ impl Default for ContentViews<'_> {
         ContentViews {
             states: &NONE,
             inner: DiffViewMode::Split,
+            expanded_context: None,
         }
     }
 }
@@ -214,6 +219,7 @@ pub(crate) fn content_preview_rows(
     path: &str,
     state: &ContentState,
     inner: DiffViewMode,
+    expanded_context: Option<&std::collections::HashSet<usize>>,
 ) -> Vec<DiffRow> {
     let (added, status, magnitude) = match state {
         ContentState::Ready(cf) => (
@@ -237,7 +243,7 @@ pub(crate) fn content_preview_rows(
     })];
     match state {
         ContentState::Ready(cf) => {
-            rows.extend(content_rows(path, &cf.code, inner));
+            rows.extend(content_rows(path, &cf.code, inner, expanded_context));
         }
         ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
         ContentState::Failed(reason) => {
@@ -388,7 +394,12 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
 /// folded intervals retain their full pair coordinates for later expansion.
 const CONTENT_CONTEXT: usize = 3;
 
-pub(super) fn content_rows(path: &str, code: &CodeDiff, inner: DiffViewMode) -> Vec<DiffRow> {
+fn content_rows(
+    path: &str,
+    code: &CodeDiff,
+    inner: DiffViewMode,
+    expanded: Option<&std::collections::HashSet<usize>>,
+) -> Vec<DiffRow> {
     let path: SharedString = path.to_owned().into();
     let pairs = code.pairs();
     let single_side = code.single_side().is_some();
@@ -408,26 +419,8 @@ pub(super) fn content_rows(path: &str, code: &CodeDiff, inner: DiffViewMode) -> 
             hunks.push(start..end);
         }
     }
-    let mut rows = Vec::new();
-    let mut previous_end = 0;
-    for hunk in hunks {
-        if previous_end < hunk.start {
-            rows.push(DiffRow::ContentElided {
-                path: path.clone(),
-                pairs: previous_end..hunk.start,
-            });
-        }
-        if let Some(header) = code.declaration(hunk.clone()) {
-            let mut lines = header.lines().map(str::trim);
-            let mut signature = lines.next().unwrap_or_default().to_owned();
-            for line in lines {
-                signature.push(' ');
-                signature.push_str(line);
-            }
-            rows.push(DiffRow::ContentDeclaration(signature.into()));
-        }
-        previous_end = hunk.end;
-        for index in hunk {
+    let append_pairs = |rows: &mut Vec<DiffRow>, range: Range<usize>| {
+        for index in range {
             let pair = pairs[index];
             let at = |second| RowAt {
                 path: path.clone(),
@@ -469,13 +462,37 @@ pub(super) fn content_rows(path: &str, code: &CodeDiff, inner: DiffViewMode) -> 
                 }
             }
         }
+    };
+    let append_gap = |rows: &mut Vec<DiffRow>, pairs: Range<usize>| {
+        if pairs.is_empty() {
+            return;
+        }
+        if expanded.is_some_and(|starts| starts.contains(&pairs.start)) {
+            append_pairs(rows, pairs);
+        } else {
+            rows.push(DiffRow::ContentElided {
+                path: path.clone(),
+                pairs,
+            });
+        }
+    };
+    let mut rows = Vec::new();
+    let mut previous_end = 0;
+    for hunk in hunks {
+        append_gap(&mut rows, previous_end..hunk.start);
+        if let Some(header) = code.declaration(hunk.clone()) {
+            let mut lines = header.lines().map(str::trim);
+            let mut signature = lines.next().unwrap_or_default().to_owned();
+            for line in lines {
+                signature.push(' ');
+                signature.push_str(line);
+            }
+            rows.push(DiffRow::ContentDeclaration(signature.into()));
+        }
+        previous_end = hunk.end;
+        append_pairs(&mut rows, hunk);
     }
-    if previous_end < pairs.len() {
-        rows.push(DiffRow::ContentElided {
-            path,
-            pairs: previous_end..pairs.len(),
-        });
-    }
+    append_gap(&mut rows, previous_end..pairs.len());
     rows
 }
 
