@@ -54,6 +54,7 @@ tree-sitter-zig = "=1.1.2"
 similar = { version = "=3.2.1", default-features = false }
 
 [dev-dependencies]
+lyrel-document = { path = "../lyrel-document", features = ["test-fixtures"] }
 serde_json = { workspace = true }
 tempfile = "3"
 

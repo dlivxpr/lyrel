@@ -21,6 +21,7 @@ use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 
 pub mod forms;
 pub mod outline;
+mod page_equality;
 pub mod text;
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -28,6 +29,7 @@ pub mod fixtures;
 
 pub use forms::{FieldAlignment, FieldKind, FormField};
 pub use outline::{Destination, LinkTarget, OutlineItem, PdfLink};
+pub use page_equality::PdfPageEquality;
 pub use text::{NormPoint, PageText, Selection, TextSelection};
 
 /// A rectangle in normalized page coordinates: fractions of the page's
@@ -106,6 +108,37 @@ impl PdfDocument {
         })
     }
 
+    /// Parse pages for comparison without extracting viewer navigation, link,
+    /// or form metadata. hayro resolves the page tree at load time; we only
+    /// measure and expose the requested prefix to the comparison renderer.
+    pub fn load_for_comparison(
+        bytes: Arc<Vec<u8>>,
+        limit: usize,
+    ) -> Result<(Self, bool), LoadError> {
+        let pdf = Pdf::new(bytes.clone()).map_err(map_load_error)?;
+        if pdf.pages().is_empty() {
+            return Err(LoadError::Other("PDF has no readable pages".to_string()));
+        }
+        let truncated = pdf.pages().len() > limit;
+        let dims = pdf
+            .pages()
+            .iter()
+            .take(limit)
+            .map(|p| p.render_dimensions())
+            .collect();
+        Ok((
+            Self {
+                pdf: Arc::new(pdf),
+                bytes,
+                dims,
+                outline: Vec::new(),
+                links: Vec::new(),
+                fields: Vec::new(),
+            },
+            truncated,
+        ))
+    }
+
     /// The exact bytes this document was parsed from. Read-only by contract.
     pub fn bytes(&self) -> &Arc<Vec<u8>> {
         &self.bytes
@@ -159,20 +192,17 @@ impl PdfDocument {
             return Err(RenderError::Cancelled);
         }
         let scale = bounded_scale(self.dims[index], scale);
-        let pixmaps = hayro::render_pdf(
-            &self.pdf,
-            scale,
-            InterpreterSettings::default(),
-            Some(index..=index),
-        )
-        .ok_or(RenderError::Failed(index))?;
-        if cancel.is_cancelled() {
-            return Err(RenderError::Cancelled);
-        }
-        let pixmap = pixmaps
-            .into_iter()
-            .next()
-            .ok_or(RenderError::Failed(index))?;
+        let pixmap = hayro::render(
+            &self.pdf.pages()[index],
+            &hayro::RenderCache::new(),
+            &InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
         if cancel.is_cancelled() {
             return Err(RenderError::Cancelled);
         }

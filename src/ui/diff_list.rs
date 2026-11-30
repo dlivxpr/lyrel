@@ -120,6 +120,7 @@ pub(crate) enum DiffRow {
     /// standing in for the structural view.
     ContentStatus(L10nKey),
     ContentPicture(SharedString),
+    ContentContainer(SharedString),
 }
 
 /// Which rows a file's content-aware card draws.
@@ -240,6 +241,7 @@ pub(crate) fn content_preview_rows(
             rows.extend(content_rows(path, &cf.code, inner));
         }
         ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
+        ContentState::Container(_) => rows.push(DiffRow::ContentContainer(path.to_string().into())),
         ContentState::Failed(reason) => {
             rows.push(DiffRow::ContentStatus(reason.message()));
         }
@@ -355,6 +357,9 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
         Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
+        Some(ContentState::Container(_)) => {
+            vec![DiffRow::ContentContainer(file.path.clone().into())]
+        }
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
             if *reason == ContentFailure::Binary {
@@ -655,6 +660,7 @@ mod tests {
                 DiffRow::ContentUnified { .. } => "content-unified",
                 DiffRow::ContentStatus(_) => "content-status",
                 DiffRow::ContentPicture(_) => "content-picture",
+                DiffRow::ContentContainer(_) => "content-container",
             })
             .collect()
     }
