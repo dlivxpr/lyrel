@@ -288,6 +288,10 @@ fn open_color(
                 true
             })
             .on_close(move |_, window, cx| {
+                // Retain explicit focus restoration to the Markdown editor alongside
+                // `native_surface::cover` release: Dialog's automatic prior-focus
+                // restoration would return focus to whichever toolbar control or popup
+                // menu opened the picker rather than directly to the editor.
                 close_cover.release(cx);
                 focus.focus(window, cx);
             })

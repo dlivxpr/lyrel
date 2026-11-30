@@ -2539,11 +2539,20 @@ impl EditorPanelState {
                     "markdown-document-scrollbar-{}",
                     view.entity_id().as_u64()
                 ));
+                let pane_bounds = window
+                    .use_keyed_state(("markdown-pane-bounds", view.entity_id()), cx, |_, _| {
+                        std::rc::Rc::new(std::cell::Cell::new(
+                            None::<gpui_kit::Bounds<gpui_kit::Pixels>>,
+                        ))
+                    })
+                    .read(cx)
+                    .clone();
                 if let Some(resources) = &f.markdown_resources {
                     markdown::images::ImageHost::attach(resources, &view, cx);
                 }
                 v_flex()
                     .id(("markdown-presentation", view.entity_id()))
+                    .relative()
                     .min_w_0()
                     .size_full()
                     .font_family(if view.read(cx).is_live() {
@@ -2553,6 +2562,19 @@ impl EditorPanelState {
                     })
                     .text_size(rems(1.))
                     .text_color(cx.theme().foreground)
+                    .child(
+                        gpui_kit::canvas(
+                            {
+                                let pane_bounds = pane_bounds.clone();
+                                move |bounds, _, _| {
+                                    pane_bounds.set(Some(bounds));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .when(!view.read(cx).is_source_only(), |body| {
                         body.children(
                             f.markdown_resources
@@ -2560,7 +2582,7 @@ impl EditorPanelState {
                                 .map(|resources| markdown::images::controls(resources, &view, cx)),
                         )
                     })
-                    .child(markdown::table_code::render_controls(&view))
+                    .child(markdown::table_code::render_controls(&view, pane_bounds))
                     .children(f.presentations.search(&view))
                     .child(
                         div()

@@ -1340,6 +1340,10 @@ fn open_preview_dialog(
             .on_close({
                 let focus = focus.clone();
                 move |_, window, cx| {
+                    // Retain explicit focus restoration to the Markdown editor alongside
+                    // `native_surface::cover` release: Dialog's automatic prior-focus
+                    // restoration is not sufficient when the dialog is opened from a
+                    // toolbar or non-editor control instead of a focused editor.
                     close_cover.release(cx);
                     if let Some(focus) = &focus {
                         focus.focus(window, cx);
@@ -1913,5 +1917,98 @@ mod tests {
             after_pan, before_pan,
             "dragging zoomed image preview must pan scroll offset"
         );
+    }
+
+    #[gpui_kit::test]
+    fn image_preview_dialog_returns_focus_to_editor_even_when_opened_from_toolbar(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            AppContext as _, Bounds, FocusHandle, InteractiveElement as _, ParentElement as _,
+            Point, Render, Size, WindowBounds, WindowOptions, div,
+        };
+
+        struct FocusHost {
+            editor_focus: FocusHandle,
+            toolbar_focus: FocusHandle,
+        }
+        impl Render for FocusHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().id("editor-target").track_focus(&self.editor_focus))
+                    .child(div().id("toolbar-trigger").track_focus(&self.toolbar_focus))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let mut handles: Option<(FocusHandle, FocusHandle)> = None;
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        Size::new(px(1200.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let host = cx.new(|cx| {
+                        let editor_focus = cx.focus_handle();
+                        let toolbar_focus = cx.focus_handle();
+                        handles = Some((editor_focus.clone(), toolbar_focus.clone()));
+                        FocusHost {
+                            editor_focus,
+                            toolbar_focus,
+                        }
+                    });
+                    cx.new(|cx| Root::new(host, window, cx))
+                },
+            )
+            .unwrap()
+        });
+        let (editor_focus, toolbar_focus) = handles.expect("focus handles created");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            window.activate_window();
+            toolbar_focus.focus(window, cx);
+            window.render_frame(cx);
+            assert!(toolbar_focus.is_focused(window));
+            assert!(!editor_focus.is_focused(window));
+        });
+
+        let preview = vcx.update(|window, cx| {
+            let bitmap = test_bitmap(160, 120, cx);
+            let preview = open_preview_dialog(
+                "preview.png".into(),
+                bitmap,
+                Some(editor_focus.clone()),
+                window,
+                cx,
+            );
+            window.render_frame(cx);
+            preview
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("markdown-image-preview").is_some());
+            assert!(!toolbar_focus.is_focused(window));
+            window.press("escape", cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                editor_focus.is_focused(window),
+                "closing image preview dialog must return focus directly to the Markdown editor"
+            );
+            assert!(
+                !toolbar_focus.is_focused(window),
+                "focus must not fall back to the toolbar control that was focused before opening"
+            );
+        });
+        let _ = preview;
     }
 }

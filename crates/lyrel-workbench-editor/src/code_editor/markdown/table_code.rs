@@ -6,13 +6,16 @@ use gpui_kit::component::{
     highlighter::{HighlightTheme, LanguageRegistry},
     popover::Popover,
 };
-use gpui_kit::{App, FocusHandle, HighlightStyle, IntoElement, Render, RenderOnce, WeakEntity};
+use gpui_kit::{
+    App, Bounds, FocusHandle, HighlightStyle, IntoElement, Pixels, Render, RenderOnce, WeakEntity,
+};
 use lyrel_markdown_editor::EditorState as MarkdownEditor;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    rc::Rc,
 };
 
 /// Maximum number of fenced code blocks retained in a single Markdown editor's
@@ -163,20 +166,26 @@ pub fn configure(editor: &mut MarkdownEditor, _: &mut Context<MarkdownEditor>) {
 #[derive(IntoElement)]
 struct Controls {
     editor: Entity<MarkdownEditor>,
+    pane_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 impl RenderOnce for Controls {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id: SharedString = format!("markdown-table-code-{:?}", self.editor.entity_id()).into();
+        let pane_bounds = self.pane_bounds;
         let view = window.use_keyed_state(id.clone(), cx, |window, cx| {
-            cx.new(|cx| TableCodeControls::new(self.editor, window, cx))
+            cx.new(|cx| TableCodeControls::new(self.editor, pane_bounds, window, cx))
         });
         div().id(id).child(view.read(cx).clone())
     }
 }
 
-pub fn render_controls(editor: &Entity<MarkdownEditor>) -> AnyElement {
+pub fn render_controls(
+    editor: &Entity<MarkdownEditor>,
+    pane_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> AnyElement {
     Controls {
         editor: editor.clone(),
+        pane_bounds,
     }
     .into_any_element()
 }
@@ -190,11 +199,17 @@ pub fn open_table_picker(editor: &Entity<MarkdownEditor>, _: &mut Window, cx: &m
 struct TableCodeControls {
     editor: WeakEntity<MarkdownEditor>,
     picker: Entity<TablePicker>,
+    pane_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     open: bool,
     _subscriptions: Vec<Subscription>,
 }
 impl TableCodeControls {
-    fn new(editor: Entity<MarkdownEditor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        editor: Entity<MarkdownEditor>,
+        pane_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let picker = cx.new(|cx| TablePicker::new(editor.downgrade(), window, cx));
         let document = editor.read(cx).document().clone();
         let subscriptions = vec![
@@ -222,6 +237,7 @@ impl TableCodeControls {
         Self {
             editor: editor.downgrade(),
             picker,
+            pane_bounds,
             open: false,
             _subscriptions: subscriptions,
         }
@@ -265,6 +281,9 @@ impl Render for TableCodeControls {
                 row.child(
                     Popover::new("markdown-table-insertion-picker")
                         .open(self.open)
+                        .when_some(self.pane_bounds.get(), |popover, boundary| {
+                            popover.boundary(boundary)
+                        })
                         .track_focus(&self.picker.read(cx).focus)
                         .on_open_change(cx.listener(move |this, open, window, cx| {
                             this.open = *open;
