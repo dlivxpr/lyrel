@@ -14,7 +14,7 @@ use super::{
 
 pub const MAX_FRAMES: usize = 300;
 /// Per-side decoded prefix. The first admitted canvas is always reviewable.
-const DECODED_PREFIX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const DECODED_PREFIX_BYTES: usize = 32 * 1024 * 1024;
 /// Includes both BGRA sides and the expanded RGBA heatmap that the UI retains.
 const PRESENTATION_BYTES: usize = 192 * 1024 * 1024;
 

@@ -34,6 +34,10 @@ pub struct ContentCode {
     pub minimal: StructuredDiff,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_failure: Option<crate::svg::SvgVisualFailure>,
+    /// The rendered half of a dual SVG member: markup and pixels together,
+    /// exactly like a top-level SVG comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_visual: Option<Box<crate::picture::Picture>>,
 }
 
 impl ContentCode {
@@ -49,6 +53,7 @@ impl ContentCode {
             minimal,
             diff,
             svg_failure: None,
+            svg_visual: None,
         }
     }
 }

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub mod animation;
 mod pixels;
 
+pub(crate) use pixels::{comparison_dimensions, single_dimensions};
+
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_COMPARISON_EDGE: u32 = 4096;
 pub const PICTURE_VERSION: u32 = 1;
@@ -338,4 +340,119 @@ fn checked_dimensions(input: &PictureInput) -> Result<(u32, u32), PictureError> 
         return Err(PictureError::OverBudget);
     }
     Ok((width, height))
+}
+
+/// The retained presentation cost of comparing these bytes, computed from
+/// container metadata before any pixel is decoded. Mirrors the cost formula
+/// the archive preview budget charges after the fact, so an over-budget
+/// member can degrade without doing the work first. `None` when neither
+/// side carries a raster signature or a header cannot be probed.
+pub(crate) fn estimate_work(before: &[u8], after: &[u8]) -> Option<usize> {
+    let sides = [probe(before), probe(after)];
+    if sides.iter().all(Option::is_none) {
+        return None;
+    }
+    let dims = |side: &Option<SideMeta>| side.map(|meta| meta.dims);
+    let canvas = match (dims(&sides[0]), dims(&sides[1])) {
+        (Some(old), Some(new)) => pixels::comparison_dimensions(old, new),
+        (Some(size), None) | (None, Some(size)) => pixels::single_dimensions(size),
+        (None, None) => unreachable!("a side probed"),
+    };
+    let steps = sides
+        .iter()
+        .flatten()
+        .map(|meta| meta.frames)
+        .max()
+        .unwrap_or(1);
+    let pixels = |side: &Option<SideMeta>| {
+        side.map_or(0, |meta| meta.dims.0 as usize * meta.dims.1 as usize)
+    };
+    let canvas = canvas.0 as usize * canvas.1 as usize;
+    Some(
+        steps.saturating_mul(4usize.saturating_mul(
+            canvas
+                .saturating_add(pixels(&sides[0]))
+                .saturating_add(pixels(&sides[1])),
+        )),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct SideMeta {
+    dims: (u32, u32),
+    /// Frame count for animations, one for stills, already capped by the
+    /// decoder's frame and pixel budgets.
+    frames: usize,
+}
+
+fn probe(bytes: &[u8]) -> Option<SideMeta> {
+    use lyrel_document::image::animation::AnimationDecoder;
+
+    let format = raster_format(bytes)?;
+    let image_format = match format {
+        RasterFormat::Gif => ImageFormat::Gif,
+        RasterFormat::WebP => ImageFormat::WebP,
+        other => return raster_probe(bytes, other),
+    };
+    match AnimationDecoder::open(bytes, image_format, animation::MAX_FRAMES) {
+        Ok(Some(decoder)) => {
+            let dims = decoder.dimensions();
+            let frame_pixels = dims.0 as usize * dims.1 as usize * 4;
+            let pixel_limit = (animation::DECODED_PREFIX_BYTES / frame_pixels).max(1);
+            Some(SideMeta {
+                dims,
+                frames: decoder
+                    .frame_count()
+                    .min(animation::MAX_FRAMES)
+                    .min(pixel_limit),
+            })
+        }
+        // A still in an animated container routes back to the raster probe.
+        Ok(None) => raster_probe(bytes, format),
+        Err(_) => None,
+    }
+}
+
+fn raster_probe(bytes: &[u8], format: RasterFormat) -> Option<SideMeta> {
+    let image_format = match format {
+        RasterFormat::Png => ImageFormat::Png,
+        RasterFormat::Jpeg => ImageFormat::Jpeg,
+        RasterFormat::Gif => ImageFormat::Gif,
+        RasterFormat::WebP => ImageFormat::WebP,
+        RasterFormat::Bmp => ImageFormat::Bmp,
+        RasterFormat::Ico => ImageFormat::Ico,
+        RasterFormat::Tiff => ImageFormat::Tiff,
+        _ => return None,
+    };
+    let dims = image::ImageReader::with_format(std::io::Cursor::new(bytes), image_format)
+        .into_dimensions()
+        .ok()?;
+    (dims.0 > 0 && dims.1 > 0).then_some(SideMeta { dims, frames: 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn the_work_estimate_matches_the_retained_picture_cost() {
+        let old = png(100, 80);
+        let new = png(60, 40);
+        // The canvas is the common 60×40; the retained cost is the canvas
+        // plus both originals, four bytes per pixel.
+        let expected = 4 * (60 * 40 + 100 * 80 + 60 * 40);
+        assert_eq!(estimate_work(&old, &new), Some(expected));
+
+        let expected = 4 * (60 * 40 + 60 * 40);
+        assert_eq!(estimate_work(b"", &new), Some(expected));
+
+        assert_eq!(estimate_work(b"plain text", b"more text"), None);
+    }
 }

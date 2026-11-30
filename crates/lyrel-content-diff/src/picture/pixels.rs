@@ -12,9 +12,14 @@ const MAX_REGIONS: usize = 128;
 // region boxes, but remain in the count and heatmap for close inspection.
 const VISIBLE: u8 = 10;
 
-pub(super) fn comparison_dimensions(old: (u32, u32), new: (u32, u32)) -> (u32, u32) {
+pub(crate) fn comparison_dimensions(old: (u32, u32), new: (u32, u32)) -> (u32, u32) {
     let common = (old.0.min(new.0), old.1.min(new.1));
     fit(common, (MAX_COMPARISON_EDGE, MAX_COMPARISON_EDGE))
+}
+
+/// The canvas for a single-sided picture.
+pub(crate) fn single_dimensions(size: (u32, u32)) -> (u32, u32) {
+    fit(size, (MAX_COMPARISON_EDGE, MAX_COMPARISON_EDGE))
 }
 
 fn fit(size: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {

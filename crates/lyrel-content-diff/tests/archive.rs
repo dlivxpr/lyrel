@@ -7,6 +7,7 @@ use lyrel_content_diff::non_text::{ContentDiff, MemberStatus, compare_non_text};
 use lyrel_document::pdf::fixtures::comparison_document;
 use zip::write::SimpleFileOptions;
 
+#[allow(dead_code)] // The shared fixture module serves several suites.
 mod fixture {
     include!("fixtures/font.rs");
 }
@@ -292,7 +293,48 @@ fn embedded_pdf_and_font_members_dispatch_to_their_containers() {
 }
 
 #[test]
-fn nested_svg_uses_shared_offline_picture_and_falls_back_to_source() {
+fn an_oversized_nested_svg_degrades_the_visual_but_keeps_the_code() {
+    let svg = |color| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='4096' height='4096'><rect width='4096' height='4096' fill='{color}'/></svg>"
+        )
+    };
+    let old = zip(&[("graphic", svg("red").as_bytes())]);
+    let new = zip(&[("graphic", svg("blue").as_bytes())]);
+    let result = compare(&old, &new);
+    let ContentDiff::Code(code) = &result.members[0].content else {
+        panic!(
+            "the markup diff survives the visual budget: {:?}",
+            result.members[0].content
+        );
+    };
+    assert_eq!(
+        code.svg_failure,
+        Some(lyrel_content_diff::svg::SvgVisualFailure::SafetyLimit)
+    );
+    assert!(code.svg_visual.is_none());
+    assert!(code.before.contains("red") && code.after.contains("blue"));
+}
+
+#[test]
+fn an_oversized_nested_picture_is_refused_before_decoding() {
+    let png = |color| {
+        let image = image::RgbaImage::from_pixel(4096, 4096, image::Rgba(color));
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let old = zip(&[("art.png", &png([200, 30, 30, 255]))]);
+    let new = zip(&[("art.png", &png([30, 30, 200, 255]))]);
+    let result = compare(&old, &new);
+    assert_eq!(
+        result.members[0].content,
+        ContentDiff::Notice(ContentNotice::ArchivePreviewLimit)
+    );
+}
+
+#[test]
+fn nested_svg_keeps_code_and_offline_picture_and_falls_back_to_source() {
     let svg = |color| {
         format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><rect width='12' height='8' fill='{color}'/></svg>"
@@ -301,15 +343,18 @@ fn nested_svg_uses_shared_offline_picture_and_falls_back_to_source() {
     let old = zip(&[("graphic", svg("red").as_bytes())]);
     let new = zip(&[("graphic", svg("blue").as_bytes())]);
     let result = compare(&old, &new);
-    let ContentDiff::Picture(picture) = &result.members[0].content else {
-        panic!("offline SVG picture");
+    let ContentDiff::Code(code) = &result.members[0].content else {
+        panic!("a rendered SVG member keeps its markup diff");
     };
+    assert_eq!(code.svg_failure, None);
+    let picture = code.svg_visual.as_ref().expect("the rendered visual");
     assert_eq!(picture.dimensions(), (12, 8));
     assert_eq!(
         picture.after().unwrap().format(),
         lyrel_content_diff::picture::RasterFormat::Svg
     );
     assert_eq!(picture.stats().changed, 96);
+    assert!(code.before.contains("red") && code.after.contains("blue"));
 
     let blocked = zip(&[(
         "graphic",
@@ -323,6 +368,7 @@ fn nested_svg_uses_shared_offline_picture_and_falls_back_to_source() {
         code.svg_failure,
         Some(lyrel_content_diff::svg::SvgVisualFailure::ExternalReference)
     );
+    assert!(code.svg_visual.is_none());
 }
 
 #[test]

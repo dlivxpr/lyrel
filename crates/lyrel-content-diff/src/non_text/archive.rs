@@ -8,7 +8,7 @@ use super::{
     ContainerKind, ContentCode, ContentContainer, ContentDiff, ContentMember, ContentNotice,
     MemberMagnitude, MemberSizes, MemberStatus, compare_pictures, font, pdf,
 };
-use crate::svg::{SourceDiff, compare_source as compare_code_or_svg};
+use crate::svg::SourceDiff;
 use crate::{ChangeMagnitude, ContentError};
 use inventory::{Budget, Format, detect, read};
 
@@ -150,6 +150,13 @@ fn compare_member(
         let cost = container_work(&container);
         return bounded_preview(ContentDiff::Container(Box::new(container)), cost, preview_work);
     }
+    // Size and frame metadata price the comparison before any pixel is
+    // decoded; an over-budget member degrades without doing the work.
+    if let Some(estimate) = crate::picture::estimate_work(old, new)
+        && estimate > *preview_work
+    {
+        return ContentDiff::Notice(ContentNotice::ArchivePreviewLimit);
+    }
     if let Some(content) = compare_pictures(old, new) {
         let cost = match &content {
             ContentDiff::Picture(picture) => picture_work(picture),
@@ -178,29 +185,31 @@ fn compare_source(
     sizes: MemberSizes,
     preview_work: &mut usize,
 ) -> ContentDiff {
-    let (code, svg_failure) = match compare_code_or_svg(path, path, before, after) {
-        Ok(SourceDiff::Code(code)) => (code, None),
-        Ok(SourceDiff::Svg(svg)) => {
-            let (code, visual) = svg.into_parts();
-            match visual {
-                Ok(picture) => {
-                    let cost = picture_work(&picture);
-                    return bounded_preview(
-                        ContentDiff::Picture(Box::new(picture)),
-                        cost,
-                        preview_work,
-                    );
-                }
-                Err(failure) => {
-                    *preview_work = preview_work.saturating_sub(8 * 1024 * 1024);
-                    (code, Some(failure))
+    let budget_before = *preview_work;
+    let (code, svg_failure, svg_visual, visual_cost) =
+        match crate::svg::compare_source_within(path, path, before, after, Some(preview_work)) {
+            Ok(SourceDiff::Code(code)) => (code, None, None, 0),
+            Ok(SourceDiff::Svg(svg)) => {
+                let (code, visual) = svg.into_parts();
+                match visual {
+                    // Markup and rendered pixels travel together, exactly
+                    // like a top-level SVG comparison. The visual half was
+                    // already charged to the budget before rendering.
+                    Ok(picture) => {
+                        let reserved = budget_before - *preview_work;
+                        let cost = picture_work(&picture).saturating_sub(reserved);
+                        (code, None, Some(Box::new(picture)), cost)
+                    }
+                    Err(failure) => {
+                        *preview_work = preview_work.saturating_sub(8 * 1024 * 1024);
+                        (code, Some(failure), None, 0)
+                    }
                 }
             }
-        }
-        Err(ContentError::OverBudget(_) | ContentError::Unsupported | ContentError::Binary) => {
-            return ContentDiff::Binary(sizes);
-        }
-    };
+            Err(ContentError::OverBudget(_) | ContentError::Unsupported | ContentError::Binary) => {
+                return ContentDiff::Binary(sizes);
+            }
+        };
     let ([before, after], [minimal, full]) = code.into_parts();
     let bytes = before.len() + after.len();
     let lines = [before.as_str(), after.as_str()]
@@ -208,9 +217,10 @@ fn compare_source(
         .map(|source| source.split_inclusive('\n').count())
         .sum::<usize>();
     let operations = minimal.operations.len() + full.operations.len();
-    let cost = bytes + lines * 160 + operations * 128;
+    let cost = bytes + lines * 160 + operations * 128 + visual_cost;
     let mut code = ContentCode::new(before, after, minimal, full);
     code.svg_failure = svg_failure;
+    code.svg_visual = svg_visual;
     bounded_preview(ContentDiff::Code(Box::new(code)), cost, preview_work)
 }
 

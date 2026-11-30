@@ -46,6 +46,20 @@ pub fn compare_source(
     old: Vec<u8>,
     new: Vec<u8>,
 ) -> Result<SourceDiff, ContentError> {
+    compare_source_within(old_path, new_path, old, new, None)
+}
+
+/// As [`compare_source`], spending an external preview budget on the visual
+/// half. The full retained cost is known from the parsed trees before any
+/// pixel is rendered, so an over-budget visual degrades to `SafetyLimit`
+/// (keeping the code review) instead of doing the work first.
+pub(crate) fn compare_source_within(
+    old_path: &str,
+    new_path: &str,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    mut visual_budget: Option<&mut usize>,
+) -> Result<SourceDiff, ContentError> {
     let old = decode_code_text(old)?;
     let new = decode_code_text(new)?;
     if old.text().len().max(new.text().len()) > crate::MAX_FILE_BYTES {
@@ -57,8 +71,20 @@ pub fn compare_source(
         || new_xml.as_ref().is_ok_and(Option::is_some)
         || [old_path, new_path].into_iter().any(svg_path);
     let visual = svg.then(|| {
-        let before = old_xml?.as_ref().map(rasterize).transpose()?;
-        let after = new_xml?.as_ref().map(rasterize).transpose()?;
+        let before = old_xml?.as_ref().map(prepare).transpose()?;
+        let after = new_xml?.as_ref().map(prepare).transpose()?;
+        if let Some(budget) = &mut visual_budget {
+            let estimate = estimate_picture_work(
+                before.as_ref().map(|(_, size)| *size),
+                after.as_ref().map(|(_, size)| *size),
+            );
+            if estimate > **budget {
+                return Err(SvgVisualFailure::SafetyLimit);
+            }
+            **budget -= estimate;
+        }
+        let before = before.map(|(tree, size)| render(tree, size)).transpose()?;
+        let after = after.map(|(tree, size)| render(tree, size)).transpose()?;
         compare_picture(before, after).map_err(|error| match error {
             crate::picture::PictureError::OverBudget => SvgVisualFailure::SafetyLimit,
             _ => SvgVisualFailure::DecodeFailed,
@@ -74,6 +100,24 @@ pub fn compare_source(
         Some(visual) => SourceDiff::Svg(Box::new(SvgDiff { code, visual })),
         None => SourceDiff::Code(code),
     })
+}
+
+/// The retained cost of the rendered pair: the comparison canvas plus both
+/// originals, exactly what the archive preview budget charges afterwards.
+fn estimate_picture_work(before: Option<(u32, u32)>, after: Option<(u32, u32)>) -> usize {
+    let canvas = match (before, after) {
+        (Some(old), Some(new)) => crate::picture::comparison_dimensions(old, new),
+        (Some(size), None) | (None, Some(size)) => crate::picture::single_dimensions(size),
+        (None, None) => return 0,
+    };
+    let pixels = |size: Option<(u32, u32)>| {
+        size.map_or(0, |(w, h)| w as usize * h as usize)
+    };
+    4usize.saturating_mul(
+        (canvas.0 as usize * canvas.1 as usize)
+            .saturating_add(pixels(before))
+            .saturating_add(pixels(after)),
+    )
 }
 
 fn svg_path(path: &str) -> bool {
@@ -111,7 +155,9 @@ fn svg_element(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
     node.has_tag_name(name) && matches!(node.tag_name().namespace(), None | Some(SVG_NS))
 }
 
-fn rasterize(xml: &roxmltree::Document<'_>) -> Result<PictureInput, SvgVisualFailure> {
+/// Parse and admit one side: offline policy, structure budget and canvas
+/// limits, all before any pixel is rendered.
+fn prepare(xml: &roxmltree::Document<'_>) -> Result<(usvg::Tree, (u32, u32)), SvgVisualFailure> {
     budget::check_source(xml)?;
     let offline = OfflineSvg::new(300., 150.);
     let tree = usvg::Tree::from_xmltree(xml, offline.options());
@@ -125,6 +171,10 @@ fn rasterize(xml: &roxmltree::Document<'_>) -> Result<PictureInput, SvgVisualFai
         return Err(SvgVisualFailure::SafetyLimit);
     }
     budget::check_tree(&tree)?;
+    Ok((tree, (width, height)))
+}
+
+fn render(tree: usvg::Tree, (width, height): (u32, u32)) -> Result<PictureInput, SvgVisualFailure> {
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(width, height).ok_or(SvgVisualFailure::SafetyLimit)?;
     resvg::render(
