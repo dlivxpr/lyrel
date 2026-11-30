@@ -167,7 +167,7 @@ impl LyrelApp {
         let Some(at) = CodeAnchor::at_row(&overlay.rows[ix]) else {
             return false;
         };
-        overlay.list.scroll_to_reveal_item(ix);
+        reveal_code_target(&overlay.list, ix);
         overlay.review.arrival = Some((at, ix));
         window.focus(&overlay.focus_handle, cx);
         cx.notify();
@@ -203,11 +203,26 @@ impl LyrelApp {
             })
         });
         if let Some((ix, at)) = found {
-            overlay.list.scroll_to_reveal_item(ix);
+            reveal_code_target(&overlay.list, ix);
             overlay.review.arrival = Some((at, ix));
             window.focus(&overlay.focus_handle, cx);
             cx.notify();
         }
+    }
+}
+
+fn reveal_code_target(list: &gpui_kit::ListState, item_ix: usize) {
+    let viewport = list.viewport_bounds();
+    if list
+        .bounds_for_item(item_ix)
+        .is_none_or(|bounds| bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom())
+    {
+        // Estimated heights after a split/unified resize cannot reliably reveal
+        // an offscreen wrapped row by pixel offset. Anchor the source item.
+        list.scroll_to(gpui_kit::ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
     }
 }
 
