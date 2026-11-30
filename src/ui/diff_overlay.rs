@@ -7,7 +7,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, Background, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
@@ -20,6 +21,7 @@ use crate::ui::scm::diff::{
     LineKind, MAX_RENDERED_FILES, Truncation,
 };
 use lyrel_content_diff::ChangeMagnitude;
+use lyrel_content_diff::svg::SvgVisualFailure;
 use lyrel_core::core::config::{DiffContentPreset, DiffViewMode};
 use lyrel_ui_base::config::Config;
 
@@ -423,7 +425,11 @@ impl LyrelApp {
             return;
         };
         let text = if is_code_row(sel.anchor) {
-            let Some(ContentState::Ready(content)) = overlay.content.get(&sel.path) else {
+            let Some(content) = overlay
+                .content
+                .get(&sel.path)
+                .and_then(ContentState::active_code)
+            else {
                 return;
             };
             content.code.copy(sel)
@@ -1618,6 +1624,19 @@ impl LyrelApp {
             ContentCompletion::Deliver => {
                 let state = match result {
                     Ok(ContentResult::Code(file)) => ContentState::Ready(Arc::new(file)),
+                    Ok(ContentResult::Svg(code, visual)) => ContentState::Svg {
+                        code: Arc::new(code),
+                        visual: visual
+                            .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
+                            .map_err(|reason| match reason {
+                                SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
+                                SvgVisualFailure::ExternalReference => {
+                                    L10nKey::DiffSvgExternalReference
+                                }
+                                SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
+                            }),
+                        show_visual: false,
+                    },
                     Ok(ContentResult::Picture(picture)) => {
                         let picture = Arc::new(picture);
                         ContentState::Picture(cx.new(|_| PictureInspection::new(picture)))
@@ -1639,7 +1658,8 @@ impl LyrelApp {
                     if overlay.content_epoch != key.epoch {
                         continue;
                     }
-                    let state = if let Some(bytes) = state.preview_bytes(cx) {
+                    let mut state = state.clone();
+                    if let Some(bytes) = state.preview_bytes(cx) {
                         if overlay.expanded.get(&key.path) == Some(&false) {
                             overlay.content.remove(&key.path);
                             touched = true;
@@ -1648,17 +1668,18 @@ impl LyrelApp {
                         const PREVIEW_BYTES: usize = 192 * 1024 * 1024;
                         let retained: usize = overlay
                             .content
-                            .values()
-                            .filter_map(|s| s.preview_bytes(cx))
+                            .iter()
+                            .filter(|(path, _)| *path != &key.path)
+                            .filter_map(|(_, state)| state.preview_bytes(cx))
                             .sum();
                         if retained + bytes > PREVIEW_BYTES {
-                            ContentState::Failed(ContentFailure::PictureCacheLimit)
-                        } else {
-                            state.clone()
+                            if let ContentState::Svg { visual, .. } = &mut state {
+                                *visual = Err(L10nKey::DiffPictureCacheLimit);
+                            } else {
+                                state = ContentState::Failed(ContentFailure::PictureCacheLimit);
+                            }
                         }
-                    } else {
-                        state.clone()
-                    };
+                    }
                     overlay.content.insert(key.path.clone(), state);
                     touched = true;
                 }
@@ -1754,20 +1775,19 @@ impl LyrelApp {
                 .or_else(|| snap.files.iter().find(|f| f.path == path))
         };
         let drawn = |selection: &DiffSelection| match (mode, overlay.content.get(&selection.path)) {
-            (DiffViewMode::Content, Some(ContentState::Ready(content)))
-                if is_code_row(selection.anchor) =>
-            {
-                Some(code_mode(
-                    &content.code,
-                    file(&selection.path)
-                        .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
-                ))
-            }
+            (DiffViewMode::Content, Some(state)) if state.code().is_some() => state
+                .active_code()
+                .filter(|_| is_code_row(selection.anchor))
+                .map(|content| {
+                    code_mode(
+                        &content.code,
+                        file(&selection.path)
+                            .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
+                    )
+                }),
             (
                 DiffViewMode::Content,
-                Some(
-                    ContentState::Ready(_) | ContentState::Picture(_) | ContentState::Container(_),
-                ),
+                Some(ContentState::Picture(_) | ContentState::Container(_)),
             ) => None,
             (_, _) if is_code_row(selection.anchor) => None,
             (DiffViewMode::Content, Some(ContentState::Failed(ContentFailure::PatchOnly))) => {
@@ -2223,9 +2243,7 @@ impl DiffHighlightContext {
     }
 
     fn for_content(&self, at: &RowAt) -> Option<CodeRowPaint<'_>> {
-        let Some(ContentState::Ready(content)) = self.content.get(at.path.as_ref()) else {
-            return None;
-        };
+        let content = self.content.get(at.path.as_ref())?.active_code()?;
         let syntax = self.enabled.then(|| {
             self.cache
                 .borrow_mut()
@@ -2362,8 +2380,12 @@ fn diff_row_element(
             padded(code_review::fold_button(path, pairs, app))
         }
         DiffRow::ContentStatus(key) => padded(note_row(t(*key).to_string(), cx)),
+        DiffRow::ContentSvgSwitcher(path) => svg_view_switch(path, highlight_ctx, app, cx),
         DiffRow::ContentPicture(path) => {
-            let Some(ContentState::Picture(inspection)) = highlight_ctx.content.get(path.as_ref())
+            let Some(inspection) = highlight_ctx
+                .content
+                .get(path.as_ref())
+                .and_then(ContentState::picture)
             else {
                 unreachable!("picture row is built from a ready inspection");
             };
@@ -2503,6 +2525,74 @@ fn padded(row: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
+fn svg_view_switch(
+    path: &SharedString,
+    context: &DiffHighlightContext,
+    app: &gpui_kit::WeakEntity<LyrelApp>,
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    let Some(ContentState::Svg {
+        visual,
+        show_visual,
+        ..
+    }) = context.content.get(path.as_ref())
+    else {
+        unreachable!("SVG switcher requires the dual presentation");
+    };
+    let cell = |id: &'static str, label, target| {
+        let app = app.clone();
+        let path = path.clone();
+        div()
+            .id(id)
+            .test_support()
+            .when(cfg!(test), |el| el.debug_selector(move || id.into()))
+            .child(
+                Button::new("action")
+                    .xsmall()
+                    .ghost()
+                    .label(t(label))
+                    .selected(*show_visual == target)
+                    .disabled(target && visual.is_err())
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |this, cx| {
+                            let active = this.tabs.active_index();
+                            let Some(ContentState::Svg {
+                                visual,
+                                show_visual,
+                                ..
+                            }) = this
+                                .tabs
+                                .get_mut(active)
+                                .and_then(|tab| tab.diff_overlay.as_mut())
+                                .and_then(|overlay| overlay.content.get_mut(path.as_ref()))
+                            else {
+                                return;
+                            };
+                            if *show_visual != target && (!target || visual.is_ok()) {
+                                *show_visual = target;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }),
+            )
+            .into_any_element()
+    };
+    padded(
+        h_flex()
+            .id((gpui_kit::ElementId::from("diff-svg-switch"), path.clone()))
+            .child(switch_track(
+                "diff-svg-view",
+                vec![
+                    cell("diff-svg-code", L10nKey::DiffSvgCode, false),
+                    cell("diff-svg-visual", L10nKey::DiffSvgVisual, true),
+                ],
+                cx,
+            ))
+            .into_any_element(),
+    )
+}
+
 /// An aside in the list's own voice — a cap that was hit, a tail that was not
 /// drawn. Never a row you can act on, so never one that lights up.
 fn note_row(text: String, cx: &gpui_kit::App) -> AnyElement {
@@ -2577,6 +2667,10 @@ fn diff_file_header(
                                     Some(
                                         ContentState::Picture(_)
                                             | ContentState::Container(_)
+                                            | ContentState::Svg {
+                                                visual: Ok(_) | Err(L10nKey::DiffPictureCacheLimit),
+                                                ..
+                                            }
                                             | ContentState::Failed(
                                                 ContentFailure::PictureCacheLimit
                                             )
@@ -5188,6 +5282,8 @@ mod content_view_tests {
     use std::io;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    mod svg_tests;
 
     /// A repository whose index holds the "before" file and whose working
     /// tree holds a moved-and-edited "after". No commit is needed: the
@@ -7919,13 +8015,15 @@ mod highlight_gpui_tests {
             }],
         };
         let content_file = Arc::new(ContentFile {
-            code: CodeDiff::from_bytes(
-                "a.rs",
-                "a.rs",
-                old_src.as_bytes().to_vec(),
-                new_src.as_bytes().to_vec(),
-            )
-            .unwrap(),
+            code: CodeDiff::from_decoded(
+                lyrel_content_diff::structured_diff_bytes(
+                    "a.rs",
+                    "a.rs",
+                    old_src.as_bytes().to_vec(),
+                    new_src.as_bytes().to_vec(),
+                )
+                .unwrap(),
+            ),
             status: FileStatus::Modified,
         });
         let snap = Arc::new(DiffSnapshot {

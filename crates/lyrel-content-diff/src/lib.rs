@@ -5,6 +5,7 @@ mod languages;
 pub mod non_text;
 pub mod picture;
 mod structured;
+pub mod svg;
 
 pub use code_text::{DecodedCodeDiff, DecodedCodeText, decode_code_text, structured_diff_bytes};
 pub use structured::{

@@ -120,6 +120,7 @@ pub(crate) enum DiffRow {
     /// standing in for the structural view.
     ContentStatus(L10nKey),
     ContentPicture(SharedString),
+    ContentSvgSwitcher(SharedString),
     ContentContainer(SharedString),
 }
 
@@ -222,8 +223,8 @@ pub(crate) fn content_preview_rows(
     inner: DiffViewMode,
     expanded_context: Option<&std::collections::HashSet<usize>>,
 ) -> Vec<DiffRow> {
-    let (added, status, magnitude) = match state {
-        ContentState::Ready(cf) => (
+    let (added, status, magnitude) = match state.code() {
+        Some(cf) => (
             cf.code.line_count(Side::New) as u32,
             cf.status,
             Some(cf.code.magnitude()),
@@ -247,6 +248,7 @@ pub(crate) fn content_preview_rows(
             rows.extend(content_rows(path, &cf.code, inner, expanded_context));
         }
         ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
+        ContentState::Svg { .. } => rows.extend(svg_rows(path, state, inner, expanded_context)),
         ContentState::Container(_) => rows.push(DiffRow::ContentContainer(path.to_string().into())),
         ContentState::Failed(reason) => {
             rows.push(DiffRow::ContentStatus(reason.message()));
@@ -291,10 +293,9 @@ fn file_rows(
         added: file.added,
         removed: file.removed,
         binary: file.binary && (mode != DiffViewMode::Content || !expanded),
-        magnitude: match content_state {
-            Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
-            _ => None,
-        },
+        magnitude: content_state
+            .and_then(ContentState::code)
+            .map(|cf| cf.code.magnitude()),
         expandable,
         expanded,
     })];
@@ -360,16 +361,20 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
         DiffViewMode::Unified => DiffViewMode::Unified,
         _ => DiffViewMode::Split,
     };
+    let expanded_context = content
+        .expanded_context
+        .and_then(|files| files.get(file.path.as_str()));
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(
             &file.path,
             &cf.code,
             file_mode(file, inner),
-            content
-                .expanded_context
-                .and_then(|files| files.get(file.path.as_str())),
+            expanded_context,
         ),
         Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
+        Some(state @ ContentState::Svg { .. }) => {
+            svg_rows(&file.path, state, file_mode(file, inner), expanded_context)
+        }
         Some(ContentState::Container(_)) => {
             vec![DiffRow::ContentContainer(file.path.clone().into())]
         }
@@ -400,6 +405,32 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
             vec![DiffRow::ContentStatus(L10nKey::DiffContentReading)]
         }
     }
+}
+
+fn svg_rows(
+    path: &str,
+    state: &ContentState,
+    inner: DiffViewMode,
+    expanded_context: Option<&std::collections::HashSet<usize>>,
+) -> Vec<DiffRow> {
+    let ContentState::Svg {
+        code,
+        visual,
+        show_visual,
+    } = state
+    else {
+        unreachable!("SVG rows require the dual presentation")
+    };
+    let mut rows = vec![DiffRow::ContentSvgSwitcher(path.to_owned().into())];
+    if *show_visual {
+        rows.push(DiffRow::ContentPicture(path.to_owned().into()));
+    } else {
+        if let Err(note) = visual {
+            rows.push(DiffRow::ContentStatus(*note));
+        }
+        rows.extend(content_rows(path, &code.code, inner, expanded_context));
+    }
+    rows
 }
 
 /// Leave three context lines on either end of each contiguous hunk. The
@@ -684,6 +715,7 @@ mod tests {
                 DiffRow::ContentUnified { .. } => "content-unified",
                 DiffRow::ContentStatus(_) => "content-status",
                 DiffRow::ContentPicture(_) => "content-picture",
+                DiffRow::ContentSvgSwitcher(_) => "content-svg-switcher",
                 DiffRow::ContentContainer(_) => "content-container",
             })
             .collect()

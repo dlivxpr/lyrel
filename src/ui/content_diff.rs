@@ -15,6 +15,7 @@ use std::sync::Arc;
 use lyrel_content_diff::ContentError;
 use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text_owned};
 use lyrel_content_diff::picture::MAX_PICTURE_BYTES;
+use lyrel_content_diff::svg::{SourceDiff, SvgVisualFailure, compare_source};
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
@@ -144,6 +145,7 @@ pub(crate) struct ContentFile {
 
 pub(super) enum ContentResult {
     Code(ContentFile),
+    Svg(ContentFile, Result<PicturePresentation, SvgVisualFailure>),
     Picture(PicturePresentation),
     Animation(Arc<AnimationPresentation>),
     Container(ContainerPresentation),
@@ -156,7 +158,45 @@ pub(crate) enum ContentState {
     Ready(Arc<ContentFile>),
     Picture(gpui_kit::Entity<PictureInspection>),
     Container(gpui_kit::Entity<ContainerInspection>),
+    Svg {
+        code: Arc<ContentFile>,
+        visual: Result<gpui_kit::Entity<PictureInspection>, L10nKey>,
+        show_visual: bool,
+    },
     Failed(ContentFailure),
+}
+
+impl ContentState {
+    pub(super) fn code(&self) -> Option<&Arc<ContentFile>> {
+        match self {
+            Self::Ready(code) | Self::Svg { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    pub(super) fn active_code(&self) -> Option<&Arc<ContentFile>> {
+        if matches!(
+            self,
+            Self::Svg {
+                show_visual: true,
+                ..
+            }
+        ) {
+            return None;
+        }
+        self.code()
+    }
+
+    pub(super) fn picture(&self) -> Option<&gpui_kit::Entity<PictureInspection>> {
+        match self {
+            Self::Picture(picture)
+            | Self::Svg {
+                visual: Ok(picture),
+                ..
+            } => Some(picture),
+            _ => None,
+        }
+    }
 }
 
 impl PartialEq for ContentState {
@@ -167,6 +207,18 @@ impl PartialEq for ContentState {
             (ContentState::Picture(a), ContentState::Picture(b)) => a == b,
             (ContentState::Container(a), ContentState::Container(b)) => a == b,
             (ContentState::Failed(a), ContentState::Failed(b)) => a == b,
+            (
+                Self::Svg {
+                    code: a,
+                    visual: av,
+                    show_visual: am,
+                },
+                Self::Svg {
+                    code: b,
+                    visual: bv,
+                    show_visual: bm,
+                },
+            ) => Arc::ptr_eq(a, b) && av == bv && am == bm,
             _ => false,
         }
     }
@@ -175,7 +227,11 @@ impl PartialEq for ContentState {
 impl ContentState {
     pub(super) fn preview_bytes(&self, cx: &gpui_kit::App) -> Option<usize> {
         match self {
-            Self::Picture(inspection) => Some(inspection.read(cx).bytes()),
+            Self::Picture(inspection)
+            | Self::Svg {
+                visual: Ok(inspection),
+                ..
+            } => Some(inspection.read(cx).bytes()),
             Self::Container(inspection) => Some(inspection.read(cx).bytes()),
             _ => None,
         }
@@ -407,14 +463,25 @@ pub(super) fn fetch_content(
     if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {
         return Err(ContentFailure::TextByteLimit);
     }
-    let code = CodeDiff::from_bytes(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(
-        |error| match error {
-            ContentError::Unsupported => ContentFailure::Unsupported,
-            ContentError::Binary => ContentFailure::Binary,
-            ContentError::OverBudget(_) => ContentFailure::OverBudget,
-        },
-    )?;
-    Ok(ContentResult::Code(ContentFile { code, status }))
+    let source =
+        compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(|error| {
+            match error {
+                ContentError::Unsupported => ContentFailure::Unsupported,
+                ContentError::Binary => ContentFailure::Binary,
+                ContentError::OverBudget(_) => ContentFailure::OverBudget,
+            }
+        })?;
+    let file = |code| ContentFile {
+        code: CodeDiff::from_decoded(code),
+        status,
+    };
+    Ok(match source {
+        SourceDiff::Code(code) => ContentResult::Code(file(code)),
+        SourceDiff::Svg(svg) => {
+            let (code, visual) = svg.into_parts();
+            ContentResult::Svg(file(code), visual.map(PicturePresentation::new))
+        }
+    })
 }
 
 #[cfg(test)]

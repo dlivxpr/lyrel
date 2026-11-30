@@ -96,10 +96,10 @@ impl CodeReview {
             };
             if path != Some(&at.path) {
                 path = Some(&at.path);
-                file = match files.get(at.path.as_ref()) {
-                    Some(ContentState::Ready(file)) => Some(&file.code),
-                    _ => None,
-                };
+                file = files
+                    .get(at.path.as_ref())
+                    .and_then(ContentState::active_code)
+                    .map(|file| &file.code);
             }
             let Some(code) = file else { continue };
             let pair = code.pairs()[at.id.row / 2];
