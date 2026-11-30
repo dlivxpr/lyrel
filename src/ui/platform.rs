@@ -251,6 +251,14 @@ impl Platform for LyrelPlatform {
         self.inner.button_layout()
     }
 
+    fn text_scale_factor(&self) -> f32 {
+        self.inner.text_scale_factor()
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_text_scale_factor_change(callback)
+    }
+
     fn open_url(&self, url: &str) {
         self.inner.open_url(url)
     }
@@ -356,6 +364,10 @@ impl Platform for LyrelPlatform {
 
     fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
         self.inner.on_validate_app_menu_command(callback)
+    }
+
+    fn debug_state(&self) -> serde_json::Value {
+        self.inner.debug_state()
     }
 
     fn thermal_state(&self) -> ThermalState {
