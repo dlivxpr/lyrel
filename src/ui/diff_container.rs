@@ -279,7 +279,8 @@ impl ContainerInspection {
         else {
             return;
         };
-        let parent = std::mem::replace(&mut self.presentation, nested.clone());
+        let nested = nested.clone();
+        let parent = std::mem::replace(&mut self.presentation, nested);
         self.parents.push((parent, self.selected));
         self.switch_container(0, cx);
     }

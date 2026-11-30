@@ -2944,6 +2944,7 @@ fn content_code_row(
     match row {
         DiffRow::ContentSplit { old, new, at } => {
             let cell = |line, side| {
+                let selected = drag.covers(at, Some(side));
                 let cell = if let Some(index) = line {
                     paint.cell([line], index, side, selected, Some((at, app)), cx)
                 } else {

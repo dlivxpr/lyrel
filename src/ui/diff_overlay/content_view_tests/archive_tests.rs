@@ -78,7 +78,7 @@ fn archive_focused_overlay_selects_code_and_picture_members(cx: &mut TestAppCont
             .within("diff-container-members")
             .click("word/code.rs", cx);
         assert!(window.find("diff-container-code").visible());
-        assert!(window.find(("diff-member-code-new", 1)).visible());
+        assert!(window.find(("diff-member-code-new", 1usize)).visible());
     });
     assert!(vcx.debug_bounds("diff-member-code-New-1-spans-0").is_some());
     let full = vcx
@@ -89,7 +89,7 @@ fn archive_focused_overlay_selects_code_and_picture_members(cx: &mut TestAppCont
     assert_eq!(Config::load().diff_content_preset, DiffContentPreset::Full);
     assert!(vcx.debug_bounds("diff-member-code-New-1-spans-1").is_some());
     vcx.update(|window, cx| {
-        assert!(window.find(("diff-member-code-new", 0)).visible());
+        assert!(window.find(("diff-member-code-new", 0usize)).visible());
         window
             .within("diff-container-members")
             .click("word/nested.zip", cx);
