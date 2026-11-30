@@ -2594,14 +2594,22 @@ impl LspStore {
         let chosen = doc.servers.iter().find_map(|key| {
             let server = self.servers.get(key)?;
             if server.phase == Phase::Running
+                && server.progress.is_empty()
                 && server_supports_capability(&server.caps, LspCapability::DocumentSymbol)
             {
-                Some((server.client.clone()?, server.encoding))
+                Some((
+                    key.clone(),
+                    server.generation,
+                    server.client.clone()?,
+                    server.encoding,
+                ))
             } else {
                 None
             }
         });
-        let (Some((client, encoding)), Some(text)) = (chosen, doc.sent.clone()) else {
+        let (Some((server_key, server_gen, client, encoding)), Some(text)) =
+            (chosen, doc.sent.clone())
+        else {
             return;
         };
         doc.symbols_seq += 1;
@@ -2629,21 +2637,29 @@ impl LspStore {
             cx.update(|cx| {
                 let targets: Option<
                     Vec<(WeakEntity<crate::code_editor::EditorPanelState>, BufferId)>,
-                > = cx
-                    .try_global::<LspStore>()
-                    .and_then(|s| s.docs.get(&doc_key_owned))
-                    .filter(|d| d.symbols_seq == seq && d.version == version && !d.dirty)
-                    .map(|d| {
-                        d.subscribers
-                            .iter()
-                            .map(|sub| (sub.app.clone(), sub.buffer_id))
-                            .collect()
+                > = cx.try_global::<LspStore>().and_then(|s| {
+                    let server_ready = s.servers.get(&server_key).is_some_and(|srv| {
+                        srv.generation == server_gen
+                            && srv.phase == Phase::Running
+                            && srv.progress.is_empty()
                     });
+                    if !server_ready {
+                        return None;
+                    }
+                    s.docs
+                        .get(&doc_key_owned)
+                        .filter(|d| d.symbols_seq == seq && d.version == version && !d.dirty)
+                        .map(|d| {
+                            d.subscribers
+                                .iter()
+                                .map(|sub| (sub.app.clone(), sub.buffer_id))
+                                .collect()
+                        })
+                });
                 if let Some(targets) = targets {
-                    let outline = (!outline.is_empty()).then_some(outline);
                     for (app, buffer) in targets {
                         let _ = app.update(cx, |editor, cx| {
-                            editor.set_document_symbols(buffer, outline.clone(), cx)
+                            editor.set_document_symbols(buffer, Some(outline.clone()), cx)
                         });
                     }
                 }
@@ -3263,6 +3279,7 @@ impl LspStore {
         let Some(server) = self.servers.get_mut(key) else {
             return;
         };
+        let was_empty = server.progress.is_empty();
         match kind {
             "begin" => {
                 let title = value
@@ -3301,6 +3318,37 @@ impl LspStore {
                 server.progress.remove(&token);
             }
             _ => return,
+        }
+        let is_empty = server.progress.is_empty();
+        if was_empty && !is_empty {
+            // Server entered indexing: cancel in-flight documentSymbol requests and
+            // clear provided symbols so Instant Navigation takes over immediately.
+            let mut targets = Vec::new();
+            for doc in self.docs.values_mut() {
+                if doc.servers.contains(key) {
+                    doc.symbols_seq += 1;
+                    doc.symbols_task = None;
+                    for sub in &doc.subscribers {
+                        targets.push((sub.app.clone(), sub.buffer_id));
+                    }
+                }
+            }
+            for (app, buffer) in targets {
+                let _ = app.update(cx, |editor, cx| {
+                    editor.set_document_symbols(buffer, None, cx);
+                });
+            }
+        } else if !was_empty && is_empty {
+            // Indexing finished: refresh authoritative LSP symbols for attached docs.
+            let doc_keys: Vec<DocKey> = self
+                .docs
+                .iter()
+                .filter(|(_, d)| d.servers.contains(key))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for doc_key in &doc_keys {
+                self.refresh_symbols(doc_key, cx);
+            }
         }
         self.notify_docs_of(key, cx);
     }

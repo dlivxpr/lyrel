@@ -4267,3 +4267,273 @@ fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestA
     cx.executor().run_until_parked();
     assert!(events.lock().unwrap().is_empty());
 }
+
+#[gpui_kit::test]
+fn instant_outline_populates_textmate_and_structured_files_without_lsp(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Off;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("outline_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let host = FileHost::new(HostId::LOCAL);
+
+    let fixtures: Vec<(&str, &str, Position, Vec<&str>)> = vec![
+        (
+            "Dockerfile",
+            "ARG BASE=rust:1.80\nFROM ${BASE} AS builder\nENV MODE=release\nRUN cargo build\n",
+            Position::new(3, 4),
+            vec!["builder"],
+        ),
+        (
+            "styles.scss",
+            "$accent: #09f;\n@mixin center() { display: flex; }\n.panel {\n  .header {\n    color: $accent;\n  }\n}\n",
+            Position::new(4, 6),
+            vec![".panel", ".header"],
+        ),
+        (
+            "build.ps1",
+            "class Runner {\n    [void] Exec() {\n        Write-Host 'ok'\n    }\n}\nfunction Start-All {}\n",
+            Position::new(2, 8),
+            vec!["Runner", "Exec"],
+        ),
+        (
+            "App.vue",
+            "<template>\n  <div />\n</template>\n<script setup lang=\"ts\">\nfunction renderView() {\n  return 1\n}\n</script>\n<style scoped>\n.app {}\n</style>\n",
+            Position::new(5, 4),
+            vec!["script", "renderView"],
+        ),
+        (
+            "main.tf",
+            "variable \"env\" {\n  default = \"prod\"\n}\nresource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"demo\"\n}\n",
+            Position::new(4, 4),
+            vec!["resource aws_s3_bucket.logs"],
+        ),
+        (
+            "flake.nix",
+            "let\n  ver = \"1.0\";\nin {\n  packages = {\n    default = ver;\n  };\n}\n",
+            Position::new(4, 6),
+            vec!["packages", "default"],
+        ),
+        (
+            "config.ini",
+            "[server]\nhost = 127.0.0.1\nport = 8080\n",
+            Position::new(2, 2),
+            vec!["server", "port"],
+        ),
+        (
+            "config.yaml",
+            "server:\n  tls:\n    enabled: true\n",
+            Position::new(2, 6),
+            vec!["server", "tls", "enabled"],
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"lyrel\"\nversion = \"0.5.2\"\n",
+            Position::new(2, 2),
+            vec!["package", "version"],
+        ),
+        (
+            "settings.json",
+            "{\n  \"editor\": {\n    \"tabSize\": 4\n  }\n}\n",
+            Position::new(2, 6),
+            vec!["editor", "tabSize"],
+        ),
+        (
+            "pom.xml",
+            "<project name=\"lyrel\">\n  <dependencies>\n    <dependency id=\"gpui\" />\n  </dependencies>\n</project>\n",
+            Position::new(2, 8),
+            vec!["project#lyrel", "dependencies", "dependency#gpui"],
+        ),
+    ];
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let mut buffers: Vec<(String, BufferId, Position, Vec<&str>)> = Vec::new();
+    let panel = win
+        .update(cx, |_, window, cx| {
+            cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (name, content, caret, expected_chain) in &fixtures {
+                    let path = root.join(name);
+                    std::fs::write(&path, content).unwrap();
+                    let lang = crate::code_editor::language_for_path(&path);
+                    let indent = lyrel_document::text::detect_indent(content, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path,
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        (*content).to_string(),
+                        lyrel_document::text::TextFormat::default(),
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    buffers.push(((*name).to_string(), id, *caret, expected_chain.clone()));
+                }
+                panel
+            })
+        })
+        .unwrap();
+
+    for (name, id, caret, expected_chain) in buffers {
+        let outline = win
+            .update(cx, |_, _, cx| {
+                panel.update(cx, |p, cx| p.outline(id, true, cx))
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected instant outline for {name}"));
+        assert!(
+            !outline.is_empty(),
+            "expected non-empty instant outline for {name}"
+        );
+        let chain: Vec<String> = outline
+            .chain_at(caret)
+            .into_iter()
+            .map(|i| outline.symbols[i].name.clone())
+            .collect();
+        assert_eq!(
+            chain, expected_chain,
+            "breadcrumb chain mismatch for {name} at {caret:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn lsp_document_symbols_handoff_replaces_instant_outline_when_ready_and_not_indexing(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("sym_handoff_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"h\"\n").unwrap();
+    let file_path = root.join("src").join("lib.rs");
+    let source = "fn instant_fn() {}\n";
+    std::fs::write(&file_path, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, buf_id) = win
+        .update(cx, |_, window, cx| {
+            let mut created_id = BufferId::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                let indent = lyrel_document::text::detect_indent(source, "rust");
+                created_id = panel.buffers.create(
+                    host.clone(),
+                    file_path.clone(),
+                    None,
+                    crate::code_editor::BufferKind::Text,
+                    source.to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, created_id)
+        })
+        .unwrap();
+
+    let outline_names = |cx: &mut TestAppContext| -> Vec<String> {
+        win.update(cx, |_, _, cx| {
+            panel.update(cx, |p, cx| {
+                p.outline(buf_id, true, cx)
+                    .map(|o| o.symbols.iter().map(|s| s.name.clone()).collect())
+                    .unwrap_or_default()
+            })
+        })
+        .unwrap()
+    };
+
+    // 1. While LSP is still starting, Instant Navigation populates outline immediately.
+    assert_eq!(outline_names(cx), vec!["instant_fn"]);
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(ServerCapabilities {
+        document_symbol_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+
+    // Answer the initial documentSymbol request with an authoritative LSP symbol.
+    let sym_req = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
+    srv.respond_ok(
+        sym_req["id"].clone(),
+        json!([
+            {
+                "name": "lsp_authoritative_sym",
+                "kind": 12,
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 18 }
+                },
+                "selectionRange": {
+                    "start": { "line": 0, "character": 3 },
+                    "end": { "line": 0, "character": 13 }
+                }
+            }
+        ]),
+    );
+
+    // 2. Once ready and not indexing, authoritative LSP symbols replace Instant Navigation
+    //    without merging duplicates.
+    pump_until(cx, |cx| {
+        outline_names(cx) == vec!["lsp_authoritative_sym".to_string()]
+    });
+    assert_eq!(outline_names(cx), vec!["lsp_authoritative_sym"]);
+
+    // 3. When the server begins indexing (`$/progress` begin), outline falls back
+    //    to Instant Navigation until indexing finishes.
+    srv.notify(
+        "$/progress",
+        json!({
+            "token": "idx-1",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }),
+    );
+    pump_until(cx, |cx| outline_names(cx) == vec!["instant_fn".to_string()]);
+    assert_eq!(outline_names(cx), vec!["instant_fn"]);
+
+    // 4. When indexing ends (`$/progress` end), LSP refreshes document symbols and
+    //    replaces Instant Navigation again (even with an authoritative empty list).
+    srv.notify(
+        "$/progress",
+        json!({
+            "token": "idx-1",
+            "value": { "kind": "end" }
+        }),
+    );
+    let sym_req2 = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
+    srv.respond_ok(sym_req2["id"].clone(), json!([]));
+    pump_until(cx, |cx| outline_names(cx).is_empty());
+    assert!(outline_names(cx).is_empty());
+}

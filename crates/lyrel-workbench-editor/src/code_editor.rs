@@ -53,6 +53,7 @@ use document_input::Presentations;
 pub mod gutter;
 pub mod nav;
 pub mod outline;
+mod outline_rules;
 pub mod overlay_render;
 pub mod problems;
 pub mod saving;
