@@ -54,6 +54,9 @@ pub enum DiffOperation {
 pub struct StructuredDiff {
     pub version: u32,
     pub language: String,
+    /// Original encoding labels in old/new order, when compared from bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<[String; 2]>,
     pub preset: PaintingPreset,
     pub magnitude: ChangeMagnitude,
     /// Work exceeded the structural or residual budgets and used bounded alignment.

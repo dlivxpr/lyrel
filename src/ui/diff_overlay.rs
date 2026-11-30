@@ -1365,8 +1365,7 @@ impl LyrelApp {
     /// Runs from `render`, so the guards are the point: a file with a state
     /// already in [`DiffOverlayState::content`] is either reading, ready, or
     /// explained, and none of those needs asking again. States that need no
-    /// Host read (a patch-only comparison, an unsupported file type) are
-    /// installed here, so the view can explain them immediately.
+    /// Host read (a patch-only comparison) are installed here immediately.
     fn spawn_content_fetch_if_needed(&mut self, cx: &mut Context<Self>) {
         if view_mode(cx) != DiffViewMode::Content {
             return;
@@ -1397,7 +1396,6 @@ impl LyrelApp {
 
         struct Want {
             path: String,
-            old_path: String,
             plan: Option<crate::ui::content_diff::FetchPlan>,
             status: FileStatus,
         }
@@ -1417,7 +1415,7 @@ impl LyrelApp {
             } else {
                 crate::ui::diff_list::file_expanded(file, &overlay.expanded, oversized)
             };
-            if !expanded || file.binary || overlay.content.contains_key(&file.path) {
+            if !expanded || (supplied && file.binary) || overlay.content.contains_key(&file.path) {
                 continue;
             }
             let old_path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
@@ -1428,7 +1426,6 @@ impl LyrelApp {
             };
             wants.push(Want {
                 path: file.path.clone(),
-                old_path,
                 plan,
                 status: file.status,
             });
@@ -1443,7 +1440,6 @@ impl LyrelApp {
             };
             wants.push(Want {
                 path: path.to_string(),
-                old_path: path.to_string(),
                 plan,
                 status: FileStatus::Added,
             });
@@ -1479,20 +1475,10 @@ impl LyrelApp {
                             .insert(want.path, ContentState::Failed(ContentFailure::PatchOnly));
                     }
                     Some(plan) => {
-                        let supported = lyrel_content_diff::language_for_path(&want.path)
-                            .or_else(|| lyrel_content_diff::language_for_path(&want.old_path))
-                            .is_some();
-                        if supported {
-                            overlay
-                                .content
-                                .insert(want.path.clone(), ContentState::Loading);
-                            fetches.push((want.path, plan, want.status));
-                        } else {
-                            overlay.content.insert(
-                                want.path,
-                                ContentState::Failed(ContentFailure::Unsupported),
-                            );
-                        }
+                        overlay
+                            .content
+                            .insert(want.path.clone(), ContentState::Loading);
+                        fetches.push((want.path, plan, want.status));
                     }
                 }
             }
@@ -2201,10 +2187,14 @@ fn diff_row_element(
         // The lines run the full width of the list. A diff is read as a
         // column of code, and code that is inset from both sides reads as a
         // quotation of itself.
-        DiffRow::Split { row, at } => {
+        DiffRow::Split {
+            row,
+            at,
+            patch_paint,
+        } => {
             let hl = highlight_ctx.for_standard(snap, at);
             copy_menu(
-                diff_split_row(row, at, drag, &hl, font, app, cx),
+                diff_split_row(row, at, drag, (&hl, patch_paint.as_deref()), font, app, cx),
                 ix,
                 at,
                 drag,
@@ -2737,7 +2727,10 @@ fn diff_split_row(
     row: &SplitRow,
     at: &RowAt,
     drag: &Drag,
-    highlights: &RowHighlights,
+    highlights: (
+        &RowHighlights,
+        Option<&[crate::ui::diff_code::LinePaint; 2]>,
+    ),
     font: &SharedString,
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
@@ -2753,7 +2746,7 @@ fn diff_split_row(
             Side::Old,
             at,
             drag,
-            highlights,
+            (highlights.0, highlights.1.map(|paint| &paint[0])),
             app,
             cx,
         ))
@@ -2763,7 +2756,7 @@ fn diff_split_row(
             Side::New,
             at,
             drag,
-            highlights,
+            (highlights.0, highlights.1.map(|paint| &paint[1])),
             app,
             cx,
         ))
@@ -2774,7 +2767,7 @@ fn diff_split_cell(
     side: Side,
     at: &RowAt,
     drag: &Drag,
-    highlights: &RowHighlights,
+    highlights: (&RowHighlights, Option<&crate::ui::diff_code::LinePaint>),
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
 ) -> AnyElement {
@@ -2807,7 +2800,11 @@ fn diff_split_cell(
     };
     let prefix_bytes = marker.len() + 1;
     let rendered = format!("{marker} {}", cell.text);
-    let runs = highlights.split_cell(at.id.hunk, cell, side);
+    let syntax = highlights.0.split_cell(at.id.hunk, cell, side);
+    let paint_runs = highlights
+        .1
+        .map(|paint| patch_line_runs(cell, syntax, paint, cx));
+    let runs = paint_runs.as_deref().unwrap_or(syntax);
     let styled_text =
         crate::ui::diff_highlight::build_styled_diff_text(rendered, runs, prefix_bytes);
     diff_row_drag(base, at, Some(side), drag, app)
@@ -2823,6 +2820,15 @@ fn diff_split_cell(
         )
         .child(div().flex_1().min_w_0().truncate().child(styled_text))
         .into_any_element()
+}
+
+fn patch_line_runs(
+    cell: &SplitCell,
+    syntax: &[crate::ui::diff_highlight::HighlightRun],
+    paint: &crate::ui::diff_code::LinePaint,
+    cx: &gpui_kit::App,
+) -> crate::ui::diff_highlight::LineHighlights {
+    crate::ui::diff_highlight::content_runs(&cell.text, syntax, paint, cx)
 }
 
 /// One line of the unified view.
@@ -5210,15 +5216,6 @@ mod content_view_tests {
         }
     }
 
-    fn snapshot_ready(app: &LyrelApp) -> bool {
-        let Some(overlay) = app.tabs[app.tabs.active_index()].diff_overlay.as_ref() else {
-            return false;
-        };
-        app.diff_probes.inflight() == 0
-            && !overlay.loading
-            && matches!(overlay.load, DiffLoad::Ready(_))
-    }
-
     fn content_epoch(app: &LyrelApp) -> u64 {
         app.tabs[app.tabs.active_index()]
             .diff_overlay
@@ -6005,7 +6002,13 @@ mod content_view_tests {
             Some("blob.rs"),
             &["blob.rs"],
         );
-        pump_until(&app, &mut vcx, snapshot_ready);
+        pump_until(&app, &mut vcx, |app| {
+            let overlay = app.tabs[app.tabs.active_index()].diff_overlay.as_ref();
+            matches!(
+                overlay.and_then(|overlay| overlay.content.get("blob.rs")),
+                Some(ContentState::Failed(ContentFailure::Binary))
+            )
+        });
         frame(&app, &mut vcx);
         let rows = rows(&app, &mut vcx);
         assert!(file_head(&rows, "blob.rs").binary);
@@ -6013,15 +6016,8 @@ mod content_view_tests {
             !rows
                 .iter()
                 .any(|row| matches!(row, DiffRow::ContentStatus(_))),
-            "no structural read is attempted for a binary file"
+            "a confirmed binary file uses its badge without a redundant notice"
         );
-        let has_content = app.update_in(&mut vcx, |app, _, _| {
-            app.tabs[app.tabs.active_index()]
-                .diff_overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.content.contains_key("blob.rs"))
-        });
-        assert!(!has_content, "binary files never enter the content map");
     }
 
     #[gpui_kit::test]
@@ -6548,62 +6544,78 @@ mod content_view_tests {
     }
 
     #[gpui_kit::test]
-    fn an_unsupported_file_explains_itself_and_keeps_the_line_diff(cx: &mut TestAppContext) {
-        let (_temp, root) = repository();
-        // Intent-to-add makes the new text file part of `git diff`, so the
-        // overlay's own probe lists it and the Content view must explain it.
-        std::fs::write(root.join("notes.txt"), "hello\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .expect("git runs");
-            assert!(out.status.success(), "git {args:?} failed");
+    fn unknown_text_and_bom_git_blobs_get_content_rows(cx: &mut TestAppContext) {
+        let (_temp, root) = empty_repo();
+        let utf16 = |text: &str| {
+            [0xff, 0xfe]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect::<Vec<_>>()
         };
-        git(&["add", "-N", "notes.txt"]);
+        write_file(&root, "notes.unknown", "keep café old/path\n");
+        std::fs::write(
+            root.join("script.RS"),
+            utf16("fn title() {\r\n    read(19);\r\n}\r\n"),
+        )
+        .unwrap();
+        git_ok(&root, &["add", "--", "notes.unknown", "script.RS"]);
+        write_file(&root, "notes.unknown", "keep café new/path\n");
+        std::fs::write(
+            root.join("script.RS"),
+            utf16("fn title() {\r\n    read(42);\r\n}\r\n"),
+        )
+        .unwrap();
 
         let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
-        open(&app, &mut vcx, &root, None, &["a.rs", "notes.txt"]);
+        open(&app, &mut vcx, &root, None, &["notes.unknown", "script.RS"]);
         pump_until(&app, &mut vcx, |app| {
-            overlay_ready(app, "a.rs")
-                && app.tabs[app.tabs.active_index()]
-                    .diff_overlay
-                    .as_ref()
-                    .is_some_and(|o| {
-                        matches!(
-                            o.content.get("notes.txt"),
-                            Some(ContentState::Failed(ContentFailure::Unsupported))
-                        )
-                    })
+            overlay_ready(app, "notes.unknown") && overlay_ready(app, "script.RS")
         });
         frame(&app, &mut vcx);
-
         let rows = rows(&app, &mut vcx);
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, DiffRow::ContentStatus(L10nKey::DiffContentUnsupported))),
-            "the fallback names its reason"
-        );
-        let notes_ix = rows
-            .iter()
-            .position(|row| matches!(row, DiffRow::FileHeader(head) if head.path == "notes.txt"))
-            .expect("notes.txt has a card");
-        assert!(
-            rows[notes_ix..]
-                .iter()
-                .any(|row| matches!(row, DiffRow::Unified { .. })),
-            "and the ordinary line diff still draws — single-column for a new file"
-        );
-        assert_eq!(
-            vcx.update(|_, cx| cx.global::<Config>().diff_view),
-            DiffViewMode::Content,
-            "a fallback never rewrites the configured mode"
-        );
+        assert!(!file_head(&rows, "script.RS").binary);
+        for path in ["notes.unknown", "script.RS"] {
+            assert!(rows.iter().any(|row| matches!(row, DiffRow::ContentSplit { at, .. } | DiffRow::ContentUnified { at, .. } if at.path.as_ref() == path)));
+        }
+        app.update_in(&mut vcx, |app, _, cx| {
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let DiffLoad::Ready(snap) = &overlay.load else {
+                panic!("ready snapshot")
+            };
+            assert!(
+                snap.files
+                    .iter()
+                    .any(|file| file.path == "script.RS" && file.binary)
+            );
+            for (path, line, word) in [("notes.unknown", 0, "new"), ("script.RS", 1, "42")] {
+                let Some(ContentState::Ready(content)) = overlay.content.get(path) else {
+                    panic!("ready {path}")
+                };
+                let code = &content.code;
+                let text = code.line(Side::New, line);
+                let spans = &code
+                    .paint(DiffContentPreset::Minimal, Side::New, line)
+                    .spans;
+                assert_eq!(
+                    spans
+                        .iter()
+                        .map(|span| &text[span.range.start..span.range.end])
+                        .collect::<Vec<_>>(),
+                    [word]
+                );
+                if path == "script.RS" {
+                    assert!(code.text(Side::New).contains("\r\n"));
+                }
+            }
+            assert_eq!(cx.global::<Config>().diff_view, DiffViewMode::Content);
+        });
     }
 
     #[gpui_kit::test]
-    fn a_supplied_patch_is_explained_not_read(cx: &mut TestAppContext) {
+    fn a_supplied_patch_explains_missing_blobs_and_paints_changed_words(cx: &mut TestAppContext) {
         let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
         let root = PathBuf::from("/no/such/lyrel/repo");
         app.update_in(&mut vcx, |app, window, cx| {
@@ -6627,12 +6639,26 @@ mod content_view_tests {
                     truncated: None,
                     hunks: vec![Hunk {
                         header: "@@ -1,2 +1,2 @@".into(),
-                        lines: vec![DiffLine {
-                            kind: LineKind::Context,
-                            old_no: Some(1),
-                            new_no: Some(1),
-                            text: "keep".into(),
-                        }],
+                        lines: vec![
+                            DiffLine {
+                                kind: LineKind::Context,
+                                old_no: Some(1),
+                                new_no: Some(1),
+                                text: "keep".into(),
+                            },
+                            DiffLine {
+                                kind: LineKind::Removed,
+                                old_no: Some(2),
+                                new_no: None,
+                                text: "\tkeep café old/path".into(),
+                            },
+                            DiffLine {
+                                kind: LineKind::Added,
+                                old_no: None,
+                                new_no: Some(2),
+                                text: "\tkeep café new/path".into(),
+                            },
+                        ],
                     }],
                 }],
                 ..Default::default()
@@ -6655,10 +6681,40 @@ mod content_view_tests {
                 .any(|row| matches!(row, DiffRow::ContentStatus(L10nKey::DiffContentPatchOnly))),
             "a patch-only comparison explains itself"
         );
-        assert!(
-            rows.iter().any(|row| matches!(row, DiffRow::Split { .. })),
-            "and falls back to Split, where a supplied patch has no versions to read"
-        );
+        assert!(rows.iter().any(|row| matches!(row, DiffRow::Split { row, patch_paint: None, .. } if row.left.as_ref().is_some_and(|left| left.text == "keep"))));
+        let (row, paint) = rows
+            .iter()
+            .find_map(|row| match row {
+                DiffRow::Split {
+                    row,
+                    patch_paint: Some(paint),
+                    ..
+                } => Some((row, paint)),
+                _ => None,
+            })
+            .expect("patch fallback has intraline paint");
+        vcx.update(|_, cx| {
+            for (cell, paint, word, color) in [
+                (
+                    row.left.as_ref().unwrap(),
+                    &paint[0],
+                    "old",
+                    cx.theme().danger,
+                ),
+                (
+                    row.right.as_ref().unwrap(),
+                    &paint[1],
+                    "new",
+                    cx.theme().success,
+                ),
+            ] {
+                let runs = patch_line_runs(cell, &[], paint, cx);
+                assert_eq!(runs.len(), 1);
+                let (range, style) = &runs[0];
+                assert_eq!(&cell.text[range.clone()], word);
+                assert_eq!(style.background_color, Some(color.opacity(0.28)));
+            }
+        });
         assert_eq!(
             vcx.update(|_, cx| cx.global::<Config>().diff_view),
             DiffViewMode::Content
@@ -6943,7 +6999,7 @@ mod highlight_gpui_tests {
                 .rows
                 .iter()
                 .find_map(|r| match r {
-                    DiffRow::Split { row, at }
+                    DiffRow::Split { row, at, .. }
                         if row.left.as_ref().is_some_and(|c| c.changed)
                             && row.right.as_ref().is_some_and(|c| c.changed) =>
                     {
@@ -7060,7 +7116,13 @@ mod highlight_gpui_tests {
             }],
         };
         let content_file = Arc::new(ContentFile {
-            code: CodeDiff::new("rust", old_src.to_owned(), new_src.to_owned()).unwrap(),
+            code: CodeDiff::from_bytes(
+                "a.rs",
+                "a.rs",
+                old_src.as_bytes().to_vec(),
+                new_src.as_bytes().to_vec(),
+            )
+            .unwrap(),
             status: FileStatus::Modified,
         });
         let snap = Arc::new(DiffSnapshot {
@@ -7207,7 +7269,7 @@ mod highlight_gpui_tests {
                     .rows
                     .iter()
                     .filter_map(|r| match r {
-                        DiffRow::Split { row, at } => {
+                        DiffRow::Split { row, at, .. } => {
                             let hl = hctx.for_standard(&snap, at);
                             let right = row.right.as_ref()?;
                             Some(hl.split_cell(at.id.hunk, right, Side::New).len())

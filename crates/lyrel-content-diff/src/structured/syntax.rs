@@ -41,6 +41,7 @@ pub(super) enum TokenClass {
     Code,
     Delimiter,
     Comment,
+    Recovery,
     Literal,
 }
 
@@ -81,9 +82,10 @@ impl<'a> Syntax<'a> {
                 end: node.end_byte(),
             };
             // Empty/missing nodes must neither paint nor take ownership of a gap.
-            if parent == NONE || span.start < span.end {
-                // Some error-recovery nodes can expose spans outside the decoded text.
-                let slice = text.get(span.start..span.end)?;
+            // Skip invalid non-root spans without discarding other subtrees.
+            if let Some(slice) = text.get(span.start..span.end)
+                && (parent == NONE || span.start < span.end)
+            {
                 if syntax.nodes.len() == MAX_NODES || depth == MAX_DEPTH {
                     return None;
                 }
@@ -109,7 +111,9 @@ impl<'a> Syntax<'a> {
                     scope,
                     declaration: declaration.map(|(header, _)| header),
                     identity: declaration.and_then(|(_, identity)| identity),
-                    move_unit: node.is_named() && is_move_unit(node, declaration.is_some()),
+                    move_unit: node.is_named()
+                        && !node.has_error()
+                        && is_move_unit(node, declaration.is_some()),
                     mapping: matches!(
                         (spec.name, node.kind()),
                         ("json", "object") | ("yaml", "flow_mapping")
@@ -129,7 +133,7 @@ impl<'a> Syntax<'a> {
                 if cursor.goto_next_sibling() {
                     continue 'walk;
                 }
-                if !cursor.goto_parent() {
+                if parent == NONE || !cursor.goto_parent() {
                     break 'walk;
                 }
                 syntax.finish(parent);
@@ -137,10 +141,11 @@ impl<'a> Syntax<'a> {
                 depth -= 1;
             }
         }
-        if syntax
-            .leaves
-            .windows(2)
-            .any(|pair| syntax.nodes[pair[0]].span.end > syntax.nodes[pair[1]].span.start)
+        if syntax.nodes.is_empty()
+            || syntax
+                .leaves
+                .windows(2)
+                .any(|pair| syntax.nodes[pair[0]].span.end > syntax.nodes[pair[1]].span.start)
         {
             return None;
         }
@@ -227,7 +232,11 @@ impl<'a> Syntax<'a> {
 
 fn token_class(node: Node<'_>, text: &str) -> TokenClass {
     let kind = node.kind();
-    if kind.ends_with("comment") {
+    if node.is_error() {
+        // ERROR containers can still have valid children; descend through them.
+        // An opaque recovery leaf uses the same lexical painting as literals.
+        TokenClass::Recovery
+    } else if kind.ends_with("comment") {
         TokenClass::Comment
     } else if matches!(
         kind,

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lyrel_content_diff::{ContentError, MAX_FILE_BYTES, language_for_path};
+use lyrel_content_diff::{ContentError, MAX_FILE_BYTES};
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
@@ -305,10 +305,6 @@ fn git_read_failure(error: std::io::Error) -> ContentFailure {
     }
 }
 
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes[..bytes.len().min(8000)].contains(&0)
-}
-
 /// Fetch, decode, parse and match one file. Runs on the Host executor.
 pub(crate) fn fetch_content(
     host: &dyn lyrel_core::host::Host,
@@ -318,24 +314,13 @@ pub(crate) fn fetch_content(
 ) -> Result<ContentFile, ContentFailure> {
     let old_bytes = read_side(host, root, &plan.old_path, &plan.old)?;
     let new_bytes = read_side(host, root, &plan.new_path, &plan.new)?;
-    if is_binary(&old_bytes) || is_binary(&new_bytes) {
-        return Err(ContentFailure::Binary);
-    }
-    let decode = |bytes| {
-        String::from_utf8(bytes)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-    };
-    let old_text = decode(old_bytes);
-    let new_text = decode(new_bytes);
-
-    let language = language_for_path(&plan.new_path)
-        .or_else(|| language_for_path(&plan.old_path))
-        .ok_or(ContentFailure::Unsupported)?;
-    let code = CodeDiff::new(language, old_text, new_text).map_err(|error| match error {
-        ContentError::Unsupported => ContentFailure::Unsupported,
-        ContentError::Binary => ContentFailure::Binary,
-        ContentError::OverBudget(_) => ContentFailure::OverBudget,
-    })?;
+    let code = CodeDiff::from_bytes(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(
+        |error| match error {
+            ContentError::Unsupported => ContentFailure::Unsupported,
+            ContentError::Binary => ContentFailure::Binary,
+            ContentError::OverBudget(_) => ContentFailure::OverBudget,
+        },
+    )?;
     Ok(ContentFile { code, status })
 }
 

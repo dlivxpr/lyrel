@@ -61,7 +61,7 @@ impl<'a> Painting<'a> {
                 if old.nodes[i].class == new.nodes[j].class
                     && matches!(
                         old.nodes[i].class,
-                        TokenClass::Comment | TokenClass::Literal
+                        TokenClass::Comment | TokenClass::Literal | TokenClass::Recovery
                     )
                 {
                     self.segments(a, b, align, false);
@@ -132,6 +132,17 @@ impl<'a> Painting<'a> {
                 self.push_trivia(None, Some(gap_side(new, b)));
             }
         }
+    }
+
+    pub fn words(&mut self, align: &mut Alignment) {
+        let side = |text: &str| DiffSide {
+            range: ByteRange {
+                start: 0,
+                end: text.len(),
+            },
+            declaration: None,
+        };
+        self.segments(side(self.old), side(self.new), align, true);
     }
 
     /// Both the lexical fallback and paired literals use the same delimiter

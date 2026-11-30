@@ -2893,7 +2893,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffViewContent => "内容感知",
         L10nKey::DiffCopySelection => "复制选中的行",
         L10nKey::DiffContentReading => "正在读取文件…",
-        L10nKey::DiffContentPatchOnly => "内容感知视图不适用于纯补丁对比，已显示行级差异。",
+        L10nKey::DiffContentPatchOnly => "此对比只有补丁。已显示行级差异并高亮变更词语。",
         L10nKey::DiffContentUnsupported => "内容感知视图不支持此文件类型，已显示行级差异。",
         L10nKey::DiffContentOverBudget => "文件过大，内容感知视图无法比较，已显示行级差异。",
         L10nKey::DiffContentReadFailed => "无法读取此文件的两个版本，已显示行级差异。",

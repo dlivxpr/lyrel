@@ -3237,7 +3237,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffCopySelection => "Copy Selected Lines",
         L10nKey::DiffContentReading => "Reading file…",
         L10nKey::DiffContentPatchOnly => {
-            "The content-aware view doesn't apply to a patch-only comparison; showing the line diff."
+            "Only the patch is available. Showing line differences with changed words highlighted."
         }
         L10nKey::DiffContentUnsupported => {
             "The content-aware view doesn't support this file type; showing the line diff."

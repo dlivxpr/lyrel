@@ -2,6 +2,8 @@
 
 use tree_sitter::Language;
 
+mod workspace;
+
 /// How a structural item's identity name is read off its node.
 pub(crate) enum NameRule {
     /// The text of the first present node field — an identifier, key, or
@@ -331,11 +333,61 @@ pub(crate) const SPECS: &[LangSpec] = &[
 ];
 
 pub(crate) fn spec(name: &str) -> Option<&'static LangSpec> {
-    SPECS.iter().find(|s| s.name == name)
+    SPECS
+        .iter()
+        .chain(workspace::SPECS)
+        .find(|s| s.name == name)
 }
 
 pub(crate) fn spec_for_extension(ext: &str) -> Option<&'static LangSpec> {
-    SPECS.iter().find(|s| s.extensions.contains(&ext))
+    SPECS.iter().chain(workspace::SPECS).find(|s| {
+        s.extensions
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
+pub(crate) fn extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some(ext)
+}
+
+pub(crate) fn shebang(path: &str, text: &str) -> Option<&'static str> {
+    if extension(path.rsplit('/').next()?).is_some() {
+        return None;
+    }
+    let mut words = text
+        .lines()
+        .next()?
+        .strip_prefix("#!")?
+        .split_ascii_whitespace();
+    fn basename(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or_default()
+    }
+    let mut interpreter = basename(words.next()?);
+    if interpreter == "env" {
+        interpreter = basename(words.find(|word| !word.starts_with('-') && !word.contains('='))?);
+    }
+    if interpreter == "d8" {
+        return Some("javascript");
+    }
+    let interpreter = interpreter.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+    match interpreter {
+        "bash" | "dash" | "sh" | "zsh" | "ksh" => Some("bash"),
+        "node" | "nodejs" | "bun" => Some("javascript"),
+        "deno" | "ts-node" | "tsx" => Some("typescript"),
+        "python" | "pypy" => Some("python"),
+        "ruby" => Some("ruby"),
+        "lua" | "luajit" => Some("lua"),
+        "php" => Some(if text.contains("<?") {
+            "php"
+        } else {
+            "php_only"
+        }),
+        "elixir" | "iex" => Some("elixir"),
+        "swift" => Some("swift"),
+        _ => None,
+    }
 }
 
 pub(crate) fn kind_spec(spec: &LangSpec, kind: &str) -> Option<&'static KindSpec> {

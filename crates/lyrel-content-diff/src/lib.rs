@@ -1,11 +1,13 @@
 //! GUI-free structural code diff, with exact source byte ranges.
 
+mod code_text;
 mod languages;
 mod structured;
 
+pub use code_text::{DecodedCodeDiff, DecodedCodeText, decode_code_text, structured_diff_bytes};
 pub use structured::{
     ByteRange, ChangeMagnitude, DiffOperation, DiffSide, PaintingPreset, STRUCTURED_DIFF_VERSION,
-    StructuredDiff, aligned_lines, structured_diff, structured_diff_presets,
+    StructuredDiff, aligned_lines, patch_word_changes, structured_diff, structured_diff_presets,
 };
 
 /// One side of the comparison exceeded a budget.
@@ -46,11 +48,19 @@ pub const MAX_LINES: u32 = 20_000;
 /// that produced the path.
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     let name = path.rsplit('/').next().unwrap_or_default();
-    let dot = name.rfind('.')?;
-    // A leading dot names a hidden file; it is not an extension separator —
-    // the same call `Path::extension` makes.
-    if dot == 0 {
-        return None;
+    for (filename, language) in [
+        ("CMakeLists.txt", "cmake"),
+        ("Makefile", "make"),
+        ("GNUmakefile", "make"),
+        ("BSDmakefile", "make"),
+        ("Rakefile", "ruby"),
+        ("Gemfile", "ruby"),
+    ] {
+        if name.eq_ignore_ascii_case(filename) {
+            return Some(language);
+        }
     }
-    languages::spec_for_extension(&name[dot + 1..]).map(|s| s.name)
+    languages::extension(name)
+        .and_then(languages::spec_for_extension)
+        .map(|s| s.name)
 }

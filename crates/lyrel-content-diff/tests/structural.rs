@@ -1,14 +1,33 @@
 use lyrel_content_diff::{
-    ContentError, MAX_LINES, PaintingPreset, language_for_path, structured_diff,
+    ByteRange, ContentError, DiffOperation, DiffSide, MAX_LINES, PaintingPreset, language_for_path,
+    structured_diff,
 };
 
 #[test]
 fn supported_extensions_and_unknown_languages() {
     assert_eq!(language_for_path("x.rs"), Some("rust"));
-    assert_eq!(language_for_path("x.TSX"), None);
+    assert_eq!(language_for_path("x.TSX"), Some("tsx"));
     assert_eq!(language_for_path("noext"), None);
-    let err = structured_diff("cobol", "a", "b", PaintingPreset::Minimal).unwrap_err();
-    assert_eq!(err, ContentError::Unsupported);
+    let diff = structured_diff(
+        "cobol",
+        "héllo old/path",
+        "héllo new/path",
+        PaintingPreset::Minimal,
+    )
+    .unwrap();
+    assert_eq!(diff.language, "text");
+    assert!(!diff.large_residual);
+    let word = DiffSide {
+        range: ByteRange { start: 7, end: 10 },
+        declaration: None,
+    };
+    assert_eq!(
+        diff.operations,
+        [DiffOperation::Update {
+            old: word,
+            new: word
+        }]
+    );
 }
 
 #[test]

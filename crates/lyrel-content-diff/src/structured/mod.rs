@@ -22,8 +22,8 @@ use crate::{ContentError, MAX_LINES, languages};
 
 const MAX_STRUCTURED_BYTES: usize = 2 * 1024 * 1024;
 
-/// Compares two decoded UTF-8 inputs using the named tree-sitter grammar.
-/// A large residual uses bounded lexical alignment and sets
+/// Compares decoded UTF-8 using the named tree-sitter grammar, or bounded
+/// word-level alignment when the name is unknown. A large residual sets
 /// [`StructuredDiff::large_residual`]. Inputs beyond 2 MiB or 20,000 lines
 /// per side are rejected.
 pub fn structured_diff(
@@ -49,6 +49,17 @@ pub fn structured_diff_presets(
     )
 }
 
+/// Bounded word alignment for a paired removed/added patch line.
+pub fn patch_word_changes(old: &str, new: &str) -> Vec<DiffOperation> {
+    const MAX_PATCH_LINE_BYTES: usize = 16 * 1024;
+    if old == new || old.len().max(new.len()) > MAX_PATCH_LINE_BYTES {
+        return Vec::new();
+    }
+    let mut painting = Painting::new(old, new, PaintingPreset::Full);
+    painting.words(&mut Alignment::new());
+    painting.operations
+}
+
 /// Exact line matches for a display projection. Alignment is monotonic and
 /// uses the same bounded sequence comparison as the structural matcher.
 pub fn aligned_lines(
@@ -71,7 +82,7 @@ fn diff_presets<const N: usize>(
     new: &str,
     presets: [PaintingPreset; N],
 ) -> Result<[StructuredDiff; N], ContentError> {
-    let spec = languages::spec(language).ok_or(ContentError::Unsupported)?;
+    let spec = languages::spec(language);
     if old.len().max(new.len()) > MAX_STRUCTURED_BYTES {
         return Err(ContentError::OverBudget("2 MiB"));
     }
@@ -83,7 +94,8 @@ fn diff_presets<const N: usize>(
     }
     let output = |preset, magnitude, large_residual, operations| StructuredDiff {
         version: STRUCTURED_DIFF_VERSION,
-        language: spec.name.to_owned(),
+        language: spec.map_or("text", |spec| spec.name).to_owned(),
+        encoding: None,
         preset,
         magnitude,
         large_residual,
@@ -96,16 +108,19 @@ fn diff_presets<const N: usize>(
     }
     let line_endings = crlf_bytes(old).eq(crlf_bytes(new));
     let blank = old.trim().is_empty() && new.trim().is_empty();
-    let mut parser = Parser::new();
-    parser
-        .set_language(&(spec.language)())
-        .map_err(|_| ContentError::Unsupported)?;
-    let old_syntax =
-        syntax::parse(&mut parser, old).and_then(|tree| Syntax::collect(&tree, spec, old));
-    let new_syntax =
-        syntax::parse(&mut parser, new).and_then(|tree| Syntax::collect(&tree, spec, new));
+    let syntax = if let Some(spec) = spec {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&(spec.language)())
+            .map_err(|_| ContentError::Unsupported)?;
+        let mut collect = |text| {
+            syntax::parse(&mut parser, text).and_then(|tree| Syntax::collect(&tree, spec, text))
+        };
+        collect(old).zip(collect(new))
+    } else {
+        None
+    };
     let mut align = Alignment::new();
-    let syntax = old_syntax.zip(new_syntax);
     let (magnitude, large_residual, matched) = if let Some((old, new)) = &syntax {
         let matches = Matches::structural(old, new, &mut align);
         let moves = matches
@@ -120,7 +135,12 @@ fn diff_presets<const N: usize>(
             Some((matches, moves)),
         )
     } else {
-        (ChangeMagnitude::Edited, !blank, None)
+        let magnitude = if old.split_whitespace().eq(new.split_whitespace()) {
+            ChangeMagnitude::WhitespaceOnly
+        } else {
+            ChangeMagnitude::Edited
+        };
+        (magnitude, spec.is_some() && !blank, None)
     };
     let magnitude = if line_endings {
         ChangeMagnitude::LineEndingOnly
@@ -135,14 +155,7 @@ fn diff_presets<const N: usize>(
         if let (Some((old, new)), Some((matches, moves))) = (&syntax, &matched) {
             painting.syntax(old, new, matches, moves, &mut paint_align);
         } else {
-            let side = |text: &str| DiffSide {
-                range: ByteRange {
-                    start: 0,
-                    end: text.len(),
-                },
-                declaration: None,
-            };
-            painting.segments(side(old), side(new), &mut paint_align, true);
+            painting.words(&mut paint_align);
         }
         let mut operations = painting.operations;
         operations.sort_unstable_by_key(operation_order);

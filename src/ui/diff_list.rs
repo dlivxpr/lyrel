@@ -79,6 +79,7 @@ pub(crate) enum DiffRow {
     Split {
         row: SplitRow,
         at: RowAt,
+        patch_paint: Option<Box<[crate::ui::diff_code::LinePaint; 2]>>,
     },
     Unified {
         row: UnifiedRow,
@@ -263,8 +264,18 @@ fn file_rows(
     mode: DiffViewMode,
     content: &ContentViews<'_>,
 ) -> Vec<DiffRow> {
-    let expandable =
-        !file.binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget));
+    let content_state = (mode == DiffViewMode::Content)
+        .then(|| content.states.get(&file.path))
+        .flatten();
+    let binary = file.binary && !matches!(content_state, Some(ContentState::Ready(_)));
+    let expandable = if mode == DiffViewMode::Content && file.binary {
+        !matches!(
+            content_state,
+            Some(ContentState::Failed(ContentFailure::Binary))
+        )
+    } else {
+        !binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget))
+    };
     let shown_path = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
         None => file.path.clone(),
@@ -276,14 +287,10 @@ fn file_rows(
         status: file.status,
         added: file.added,
         removed: file.removed,
-        binary: file.binary,
-        magnitude: if mode == DiffViewMode::Content {
-            match content.states.get(&file.path) {
-                Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
-                _ => None,
-            }
-        } else {
-            None
+        binary,
+        magnitude: match content_state {
+            Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
+            _ => None,
         },
         expandable,
         expanded,
@@ -296,14 +303,14 @@ fn file_rows(
 
     let mode = file_mode(file, mode);
     if expanded && (!file.hunks.is_empty() || file.truncated.is_some()) {
-        rows.extend(hunk_rows(file, mode));
+        rows.extend(hunk_rows(file, mode, false));
     }
 
     rows
 }
 
 /// The ordinary line rows of one file: a header per hunk and its lines.
-fn hunk_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> {
+fn hunk_rows(file: &FileDiff, mode: DiffViewMode, paint_patch: bool) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     let path = SharedString::from(file.path.clone());
     for (h, hunk) in file.hunks.iter().enumerate() {
@@ -320,7 +327,15 @@ fn hunk_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> {
                 split_hunk(&hunk.lines)
                     .into_iter()
                     .enumerate()
-                    .map(|(r, row)| DiffRow::Split { row, at: at(r) }),
+                    .map(|(r, row)| DiffRow::Split {
+                        patch_paint: if paint_patch {
+                            crate::ui::diff_rows::patch_paint(&row)
+                        } else {
+                            None
+                        },
+                        row,
+                        at: at(r),
+                    }),
             ),
             DiffViewMode::Unified => rows.extend(
                 unified_rows(&hunk.lines)
@@ -338,19 +353,14 @@ fn hunk_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> {
 
 /// A structural code view, or the line diff with its fallback explanation.
 fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow> {
-    // A binary file has no textual versions to compare, and no content read
-    // is dispatched for it: the file header's binary indication is the whole
-    // card, exactly as in the line views. Without this the card would claim
-    // to be reading bytes that were never asked for.
-    if file.binary {
-        return Vec::new();
-    }
     let inner = match content.inner {
         DiffViewMode::Unified => DiffViewMode::Unified,
         _ => DiffViewMode::Split,
     };
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
+        Some(ContentState::Failed(ContentFailure::Binary)) if file.binary => Vec::new(),
+        None if file.binary => Vec::new(),
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
             // A supplied patch has no versions to read, so its fallback is
@@ -364,7 +374,11 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
                 ContentFailure::PatchOnly => DiffViewMode::Split,
                 _ => file_mode(file, inner),
             };
-            rows.extend(hunk_rows(file, fallback));
+            rows.extend(hunk_rows(
+                file,
+                fallback,
+                *reason == ContentFailure::PatchOnly,
+            ));
             rows
         }
         Some(ContentState::Loading) | None => {

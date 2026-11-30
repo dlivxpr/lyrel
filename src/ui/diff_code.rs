@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use lyrel_content_diff::{
     ByteRange, ChangeMagnitude, ContentError, DiffOperation, DiffSide, aligned_lines,
-    structured_diff_presets,
+    structured_diff_bytes,
 };
 use lyrel_core::core::config::{DiffContentPreset, DiffViewMode};
 
@@ -23,13 +23,14 @@ pub(super) enum PaintRole {
     Update,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct PaintSpan {
     pub(super) range: ByteRange,
     pub(super) role: PaintRole,
 }
 
-#[derive(Default)]
-pub(super) struct LinePaint {
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct LinePaint {
     pub(super) role: Option<PaintRole>,
     // Byte coordinates in the raw line, without its line terminator.
     pub(super) spans: Vec<PaintSpan>,
@@ -143,8 +144,14 @@ pub(super) struct CodeDiff {
 }
 
 impl CodeDiff {
-    pub(super) fn new(language: &str, old: String, new: String) -> Result<Self, ContentError> {
-        let [minimal, full] = structured_diff_presets(language, &old, &new)?;
+    pub(super) fn from_bytes(
+        old_path: &str,
+        new_path: &str,
+        old: Vec<u8>,
+        new: Vec<u8>,
+    ) -> Result<Self, ContentError> {
+        let ([old, new], [minimal, full]) =
+            structured_diff_bytes(old_path, new_path, old, new)?.into_parts();
         let mut old = Source::new(old);
         let mut new = Source::new(new);
         let pairs = align(&old, &new);
