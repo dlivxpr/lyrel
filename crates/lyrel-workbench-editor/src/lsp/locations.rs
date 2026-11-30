@@ -266,19 +266,21 @@ impl EditorPanelState {
 
         self.lsp_references_task = None;
         self.lsp_references_task = Some(cx.spawn_in(window, async move |editor, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    crate::instant_nav::find_usages(
-                        &host,
-                        &roots,
-                        &current,
-                        &open_buffers,
-                        &symbol,
-                        &limits,
-                    )
-                })
-                .await;
-            if result.locations.is_empty() {
+            let Some(result) = lyrel_ui_base::host_ops::off_thread(move || {
+                crate::instant_nav::find_usages(
+                    &host,
+                    &roots,
+                    &current,
+                    &open_buffers,
+                    &symbol,
+                    &limits,
+                )
+            })
+            .await
+            else {
+                return;
+            };
+            if result.locations.is_empty() && !result.truncated {
                 return;
             }
             let heading = if result.truncated {

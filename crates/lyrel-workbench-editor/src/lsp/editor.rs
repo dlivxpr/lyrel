@@ -353,20 +353,22 @@ impl EditorPanelState {
 
         self.lsp_nav_task = None;
         self.lsp_nav_task = Some(cx.spawn_in(window, async move |editor, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    crate::instant_nav::find_definitions(
-                        &host,
-                        &roots,
-                        &current,
-                        &open_buffers,
-                        &symbol,
-                        &limits,
-                    )
-                })
-                .await;
+            let Some(result) = lyrel_ui_base::host_ops::off_thread(move || {
+                crate::instant_nav::find_definitions(
+                    &host,
+                    &roots,
+                    &current,
+                    &open_buffers,
+                    &symbol,
+                    &limits,
+                )
+            })
+            .await
+            else {
+                return;
+            };
             let _ = editor.update(cx, |editor, cx| match result.locations.as_slice() {
-                [] => {}
+                [] if !result.truncated => {}
                 [one] if !result.truncated => {
                     editor.open_location_at(one.path.clone(), one.line + 1, one.column + 1, cx);
                 }

@@ -4368,6 +4368,7 @@ fn instant_nav_fallback_during_starting_and_indexing_then_authoritative_lsp_hand
 
 #[gpui_kit::test]
 fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     init_review_test_env(cx, |cfg| {
         cfg.lsp_local_mode = LspActivationMode::Off;
     });
