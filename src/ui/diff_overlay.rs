@@ -6061,7 +6061,12 @@ mod content_view_tests {
 
         let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
         open(&app, &mut vcx, &root, None, &[]);
-        pump_until(&app, &mut vcx, snapshot_ready);
+        pump_until(&app, &mut vcx, |app| {
+            app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .is_some_and(|overlay| !overlay.loading && matches!(overlay.load, DiffLoad::Ready(_)))
+        });
         frame(&app, &mut vcx);
         let before = rows(&app, &mut vcx);
         let head = file_head(&before, "blob.rs");
