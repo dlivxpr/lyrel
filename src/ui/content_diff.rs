@@ -446,6 +446,19 @@ impl ReadBudget {
     }
 }
 
+/// Larger Host reads are a path hint only; the bytes select the inspector.
+pub(super) fn archive_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(stem, ext)| {
+        ["zip", "epub", "docx", "xlsx", "pptx", "jar", "tar", "tgz"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+            || ext.eq_ignore_ascii_case("gz")
+                && stem
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("tar"))
+    })
+}
+
 /// Fetch, decode, parse and match one file. Runs on the Host executor.
 pub(super) fn fetch_content(
     host: &dyn lyrel_core::host::Host,
@@ -478,8 +491,8 @@ pub(super) fn fetch_content(
                 ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
                 notice => ContentFailure::Notice(notice),
             }),
-            ContentDiff::Code(_) => {
-                unreachable!("non-text dispatch does not return standalone code")
+            ContentDiff::Code(_) | ContentDiff::Binary(_) => {
+                unreachable!("non-text dispatch does not return standalone member content")
             }
         };
     }

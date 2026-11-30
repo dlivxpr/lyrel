@@ -1625,13 +1625,7 @@ impl LyrelApp {
                         code: Arc::new(code),
                         visual: visual
                             .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
-                            .map_err(|reason| match reason {
-                                SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
-                                SvgVisualFailure::ExternalReference => {
-                                    L10nKey::DiffSvgExternalReference
-                                }
-                                SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
-                            }),
+                            .map_err(svg_failure_key),
                         show_visual: false,
                     },
                     Ok(ContentResult::Picture(picture)) => {
@@ -2758,6 +2752,14 @@ pub(super) fn magnitude_label(magnitude: ChangeMagnitude) -> Option<L10nKey> {
     })
 }
 
+pub(super) fn svg_failure_key(reason: SvgVisualFailure) -> L10nKey {
+    match reason {
+        SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
+        SvgVisualFailure::ExternalReference => L10nKey::DiffSvgExternalReference,
+        SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
+    }
+}
+
 fn content_preset(cx: &gpui_kit::App) -> DiffContentPreset {
     cx.try_global::<Config>()
         .map_or(DiffContentPreset::Minimal, |cfg| cfg.diff_content_preset)
@@ -2792,15 +2794,13 @@ impl CodeRowPaint<'_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
         gutters: impl IntoIterator<Item = Option<usize>>,
         index: usize,
         side: Side,
         selected: bool,
-        at: &RowAt,
-        app: &gpui_kit::WeakEntity<LyrelApp>,
+        interaction: Option<(&RowAt, &gpui_kit::WeakEntity<LyrelApp>)>,
         cx: &gpui_kit::App,
     ) -> gpui_kit::Div {
         let role = self.code.paint(self.preset, side, index).role;
@@ -2812,9 +2812,10 @@ impl CodeRowPaint<'_> {
             None => "",
         };
         let ink = role.map(|role| role.color(cx));
-        let arrived = self
-            .arrival
-            .is_some_and(|arrival| arrival.matches(at, side));
+        let arrived = interaction.is_some_and(|(at, _)| {
+            self.arrival
+                .is_some_and(|arrival| arrival.matches(at, side))
+        });
         let wash = if selected {
             Some(cx.theme().selection)
         } else if arrived {
@@ -2854,21 +2855,72 @@ impl CodeRowPaint<'_> {
                     .child(marker),
             )
             .child(div().flex_1().min_w_0().whitespace_normal().child(styled))
-            .when(!moves.is_empty(), |cell| {
-                cell.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .children(
-                            moves
-                                .iter()
-                                .map(|&jump| code_review::move_button(at, side, jump, app)),
-                        ),
-                )
-            })
+            .when_some(
+                interaction.filter(|_| !moves.is_empty()),
+                |cell, (at, app)| {
+                    cell.child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .children(
+                                moves
+                                    .iter()
+                                    .map(|&jump| code_review::move_button(at, side, jump, app)),
+                            ),
+                    )
+                },
+            )
     }
+}
+
+pub(super) fn member_code_row(
+    code: &CodeDiff,
+    pair: usize,
+    syntax: Option<Arc<crate::ui::diff_highlight::ContentDiffHighlights>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::Div {
+    let paint = CodeRowPaint {
+        code,
+        syntax,
+        preset: content_preset(cx),
+        arrival: None,
+    };
+    let lines = code.pairs()[pair];
+    let cell = |line, side| {
+        let cell = match line {
+            Some(index) => paint.cell([line], index, side, false, None, cx),
+            None => div().flex_1().min_w_0().bg(cx.theme().muted.opacity(0.3)),
+        };
+        #[cfg(test)]
+        let cell = cell
+            .id((
+                match side {
+                    Side::Old => "diff-member-code-old",
+                    Side::New => "diff-member-code-new",
+                },
+                pair,
+            ))
+            .test_support()
+            .when_some(line, |cell, index| {
+                let runs = code.paint(paint.preset, side, index).spans.len();
+                cell.debug_selector(move || {
+                    format!("diff-member-code-{side:?}-{index}-spans-{runs}").into()
+                })
+            });
+        cell
+    };
+    h_flex()
+        .w_full()
+        .pr_4()
+        .items_stretch()
+        .text_xs()
+        .line_height(rems(19. / 16.))
+        .font_family(cx.theme().mono_font_family.clone())
+        .child(cell(lines.old, Side::Old))
+        .child(div().flex_shrink_0().w(HAIRLINE_W).bg(hunk_rule(cx)))
+        .child(cell(lines.new, Side::New))
 }
 
 fn content_code_row(
@@ -2892,9 +2944,8 @@ fn content_code_row(
     match row {
         DiffRow::ContentSplit { old, new, at } => {
             let cell = |line, side| {
-                let selected = drag.covers(at, Some(side));
                 let cell = if let Some(index) = line {
-                    paint.cell([line], index, side, selected, at, app, cx)
+                    paint.cell([line], index, side, selected, Some((at, app)), cx)
                 } else {
                     div().flex_1().min_w_0().bg(if selected {
                         cx.theme().selection
@@ -2934,9 +2985,9 @@ fn content_code_row(
             .expect("a unified code row carries its source line");
             let selected = drag.covers(at, None);
             let cell = if *single_side {
-                paint.cell([Some(index)], index, *side, selected, at, app, cx)
+                paint.cell([Some(index)], index, *side, selected, Some((at, app)), cx)
             } else {
-                paint.cell([*old, *new], index, *side, selected, at, app, cx)
+                paint.cell([*old, *new], index, *side, selected, Some((at, app)), cx)
             };
             let cell = diff_row_drag(cell, at, None, drag, app);
             #[cfg(test)]
@@ -5215,6 +5266,8 @@ mod selection_gpui_tests {
 /// on the local Host, the production overlay and probe, and the rows it draws.
 #[cfg(test)]
 mod content_view_tests {
+    mod archive_tests;
+
     use super::*;
     use crate::ui::app::{render_probe, test_window};
     use crate::ui::content_diff::{ContentFailure, ContentState};

@@ -157,8 +157,7 @@ impl CodeDiff {
     }
 
     pub(super) fn from_member(code: lyrel_content_diff::non_text::ContentCode) -> Self {
-        // Nested members carry one structural projection from the engine.
-        Self::from_parts(code.before, code.after, None, code.diff)
+        Self::from_parts(code.before, code.after, Some(&code.minimal), code.diff)
     }
 
     fn from_parts(

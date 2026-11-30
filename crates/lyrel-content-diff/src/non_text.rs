@@ -18,6 +18,7 @@ pub enum ContentDiff {
     Picture(Box<Picture>),
     Animation(Box<Animation>),
     Container(Box<ContentContainer>),
+    Binary(MemberSizes),
     Notice(ContentNotice),
 }
 
@@ -29,16 +30,33 @@ pub struct ContentCode {
     pub before: String,
     pub after: String,
     pub diff: StructuredDiff,
+    pub minimal: StructuredDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_failure: Option<crate::svg::SvgVisualFailure>,
 }
 
 impl ContentCode {
-    pub fn new(before: String, after: String, diff: StructuredDiff) -> Self {
+    pub fn new(
+        before: String,
+        after: String,
+        minimal: StructuredDiff,
+        diff: StructuredDiff,
+    ) -> Self {
         Self {
             before,
             after,
+            minimal,
             diff,
+            svg_failure: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct MemberSizes {
+    pub before: Option<usize>,
+    pub after: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -92,6 +110,7 @@ impl ContentMember {
             }
             ContentDiff::Code(code) => Some(MemberMagnitude::Code(code.diff.magnitude)),
             ContentDiff::Container(container) => container.magnitude,
+            ContentDiff::Binary(_) => Some(MemberMagnitude::Code(crate::ChangeMagnitude::Edited)),
             ContentDiff::Notice(_) => None,
         };
         Self {
@@ -147,6 +166,9 @@ impl ContentContainer {
 /// Routes signature-identified non-text pairs before any text decoder runs.
 /// `None` hands bytes back to the caller for its normal text/binary detection.
 pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
+    if let Some(container) = archive::compare(before, after) {
+        return Some(ContentDiff::Container(Box::new(container)));
+    }
     if pdf::is_pdf(before) || pdf::is_pdf(after) {
         return Some(ContentDiff::Container(Box::new(pdf::compare(
             before, after,
