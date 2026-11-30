@@ -12,4 +12,5 @@
 pub mod code_editor;
 pub mod editor_session;
 pub mod highlighter;
+pub mod instant_nav;
 pub mod lsp;

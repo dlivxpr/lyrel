@@ -163,6 +163,68 @@ impl EditorPanelState {
         Some((f, doc))
     }
 
+    /// The front file and its capable, ready (non-indexing) server context for
+    /// `cap`. Returns `None` when LSP is off, unsupported, missing, starting,
+    /// indexing (`!progress.is_empty()`), or lacks `cap`.
+    pub(crate) fn lsp_ready_for(
+        &self,
+        code: &TabCode,
+        cap: LspCapability,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(LspFile, super::DocContext)> {
+        let f = self.active_lsp_file(code)?;
+        let text = f.input.read(cx).text().clone();
+        let doc = LspStore::ready_context_for_capability(
+            f.host.id(),
+            &f.path,
+            f.id,
+            cap,
+            Freshen::Text(&text),
+            Some(window.window_handle()),
+            cx,
+        )?;
+        Some((f, doc))
+    }
+
+    /// Resolve workspace search roots for Instant Navigation cross-file lookups.
+    pub(crate) fn instant_nav_roots(
+        &self,
+        code: &TabCode,
+        f: &LspFile,
+        cx: &gpui_kit::App,
+    ) -> Vec<PathBuf> {
+        if !code.roots.is_empty() {
+            return code.roots.clone();
+        }
+        if let Some(snap) =
+            LspStore::workspace_snapshot(f.host.id(), &f.path, f.language.as_ref(), cx)
+        {
+            return vec![snap.workspace_root];
+        }
+        f.path
+            .parent()
+            .map(|p| vec![p.to_path_buf()])
+            .unwrap_or_default()
+    }
+
+    /// Snapshot all open buffers on `host_id` for off-thread Instant Navigation.
+    pub(crate) fn instant_nav_open_buffers(
+        &self,
+        host_id: lyrel_core::host::HostId,
+        cx: &gpui_kit::App,
+    ) -> Vec<crate::instant_nav::OpenBufferSnapshot> {
+        self.lsp_files()
+            .into_iter()
+            .filter(|f| f.host.id() == host_id)
+            .map(|f| crate::instant_nav::OpenBufferSnapshot {
+                path: f.path,
+                language: f.language.to_string(),
+                text: f.input.read(cx).text().clone(),
+            })
+            .collect()
+    }
+
     /// Hands a server's single answer to the shell: open `path` with the
     /// cursor on the 1-based `line`/`column`, through the same open-at-line
     /// path a `file.rs:12:5` link takes, so navigation history sees a
@@ -224,21 +286,104 @@ impl EditorPanelState {
     }
 
     /// F12: the definition of the symbol under the cursor.
+    ///
+    /// Routes to the attached LSP server when it is ready and not indexing,
+    /// trusting its authoritative response (including empty results). Otherwise
+    /// serves Instant Navigation immediately — while still triggering
+    /// `lsp_opt_in_if_on_demand` in parallel for `OnDemand` workspaces.
     pub fn lsp_go_to_definition(
         &mut self,
         code: &TabCode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.lsp_go_to_locations(
-            code,
-            LspCapability::Definition,
-            L10nKey::SearchHeadingDefinitions,
-            "definition",
-            super::providers::definition_request,
-            window,
-            cx,
-        );
+        let Some(f) = self.active_lsp_file(code) else {
+            return;
+        };
+        self.lsp_opt_in_if_on_demand(&f, cx);
+        if let Some((f, doc)) = self.lsp_ready_for(code, LspCapability::Definition, window, cx) {
+            self.lsp_run_location_request(
+                f,
+                doc,
+                L10nKey::SearchHeadingDefinitions,
+                "definition",
+                super::providers::definition_request,
+                window,
+                cx,
+            );
+            return;
+        }
+        self.instant_go_to_definition(code, f, window, cx);
+    }
+
+    fn instant_go_to_definition(
+        &mut self,
+        code: &TabCode,
+        f: LspFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor) = {
+            let state = f.input.read(cx);
+            (state.text().clone(), state.cursor())
+        };
+        let Some(symbol) = crate::instant_nav::symbol_at_cursor(&text, cursor, f.language.as_ref())
+        else {
+            return;
+        };
+        if crate::instant_nav::is_cursor_on_definition(&text, &symbol, f.language.as_ref()) {
+            self.lsp_nav_task = None;
+            self.instant_find_usages(code, f, window, cx);
+            return;
+        }
+        let current = crate::instant_nav::OpenBufferSnapshot {
+            path: f.path.clone(),
+            language: f.language.to_string(),
+            text,
+        };
+        let open_buffers = self.instant_nav_open_buffers(f.host.id(), cx);
+        let roots = self.instant_nav_roots(code, &f, cx);
+        let display_root = roots
+            .first()
+            .cloned()
+            .or_else(|| f.path.parent().map(PathBuf::from))
+            .unwrap_or_default();
+        let host = f.host.clone();
+        let limits = self.instant_nav_limits;
+
+        self.lsp_nav_task = None;
+        self.lsp_nav_task = Some(cx.spawn_in(window, async move |editor, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    crate::instant_nav::find_definitions(
+                        &host,
+                        &roots,
+                        &current,
+                        &open_buffers,
+                        &symbol,
+                        &limits,
+                    )
+                })
+                .await;
+            let _ = editor.update(cx, |editor, cx| match result.locations.as_slice() {
+                [] => {}
+                [one] if !result.truncated => {
+                    editor.open_location_at(one.path.clone(), one.line + 1, one.column + 1, cx);
+                }
+                many => {
+                    let heading = if result.truncated {
+                        L10nKey::SearchHeadingInstantDefinitionsTruncated
+                    } else {
+                        L10nKey::SearchHeadingInstantDefinitions
+                    };
+                    cx.emit(EditorPanelEvent::ShowLocations {
+                        heading,
+                        root: display_root,
+                        locations: many.to_vec(),
+                    });
+                }
+            });
+        }));
     }
 
     /// Go to Type Definition (`textDocument/typeDefinition`) of the symbol under the cursor.
@@ -297,6 +442,23 @@ impl EditorPanelState {
         let Some((f, doc)) = self.lsp_active_for(code, cap, window, cx) else {
             return;
         };
+        self.lsp_run_location_request(f, doc, heading, label, make_request, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lsp_run_location_request<F, Fut>(
+        &mut self,
+        f: LspFile,
+        doc: super::DocContext,
+        heading: L10nKey,
+        label: &'static str,
+        make_request: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&super::DocContext, &gpui_kit::component::Rope, usize) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Vec<lsp_types::LocationLink>>> + 'static,
+    {
         self.lsp_nav_task = None;
         let state = f.input.read(cx);
         let request = make_request(&doc, state.text(), state.cursor());

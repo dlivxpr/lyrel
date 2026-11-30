@@ -231,7 +231,18 @@ impl Host for FileHost {
         query: &ContentQuery,
         limits: &ContentLimits,
     ) -> io::Result<ContentResults> {
-        self.inner.search_content(roots, query, limits)
+        let Some(root) = &self.root else {
+            return self.inner.search_content(roots, query, limits);
+        };
+        let mapped_roots: Vec<PathBuf> = roots.iter().map(|r| self.path(r)).collect();
+        let mut results = self.inner.search_content(&mapped_roots, query, limits)?;
+        for hit in &mut results.hits {
+            if let Ok(rel) = hit.path.strip_prefix(root) {
+                let virtual_rel = rel.to_string_lossy().replace('\\', "/");
+                hit.path = PathBuf::from(format!("/{virtual_rel}"));
+            }
+        }
+        Ok(results)
     }
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
         if self.fail_write.swap(false, Ordering::SeqCst) {

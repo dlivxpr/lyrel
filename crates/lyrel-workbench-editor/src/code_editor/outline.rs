@@ -369,13 +369,14 @@ fn query_for(language: &str) -> Option<Arc<Query>> {
 /// Whether `language` has an outline at all.
 pub fn supports(language: &str) -> bool {
     query_source(language).is_some()
+        || super::outline_rules::RuleLanguage::from_language(language).is_some()
 }
 
 /// The longest name a symbol shows; an impl header with a where clause can
 /// otherwise run the width of the screen.
 const NAME_MAX_CHARS: usize = 80;
 
-fn collapse(text: &str) -> String {
+pub(super) fn collapse(text: &str) -> String {
     let mut out = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if out.chars().count() > NAME_MAX_CHARS {
         out = out.chars().take(NAME_MAX_CHARS - 1).collect::<String>() + "…";
@@ -507,71 +508,94 @@ pub fn outline_from_tree(language: &str, tree: &tree_sitter::Tree, text: &TextSn
     Outline { symbols }
 }
 
+enum OutlineBackend {
+    TreeSitter {
+        language: gpui_kit::SharedString,
+        parser: tree_sitter::Parser,
+        tree: Option<tree_sitter::Tree>,
+        source: TextSnapshot,
+    },
+    Rules(super::outline_rules::RuleLanguage),
+}
+
 pub struct OutlineParser {
-    language: gpui_kit::SharedString,
-    parser: tree_sitter::Parser,
-    tree: Option<tree_sitter::Tree>,
-    source: TextSnapshot,
+    backend: OutlineBackend,
 }
 
 impl OutlineParser {
     pub fn new(language: &str) -> Option<Self> {
-        let config = LanguageRegistry::singleton().language(language)?;
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(config.language.as_ref()?).ok()?;
+        if query_source(language).is_some() {
+            let config = LanguageRegistry::singleton().language(language)?;
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(config.language.as_ref()?).ok()?;
+            return Some(Self {
+                backend: OutlineBackend::TreeSitter {
+                    language: language.to_owned().into(),
+                    parser,
+                    tree: None,
+                    source: TextSnapshot::default(),
+                },
+            });
+        }
+        let rule = super::outline_rules::RuleLanguage::from_language(language)?;
         Some(Self {
-            language: language.to_owned().into(),
-            parser,
-            tree: None,
-            source: TextSnapshot::default(),
+            backend: OutlineBackend::Rules(rule),
         })
     }
 
     pub fn parse(&mut self, text: &TextSnapshot) -> Outline {
-        if let Some(tree) = &mut self.tree {
-            let start = self
-                .source
-                .chars()
-                .zip(text.chars())
-                .take_while(|(a, b)| a == b)
-                .map(|(c, _)| c.len_utf8())
-                .sum::<usize>();
-            if start != self.source.len() || start != text.len() {
-                let max_suffix = self.source.len().min(text.len()) - start;
-                let mut suffix = 0;
-                for (a, b) in self.source.reverse_chars().zip(text.reverse_chars()) {
-                    if a != b || suffix + a.len_utf8() > max_suffix {
-                        break;
+        match &mut self.backend {
+            OutlineBackend::Rules(rule) => super::outline_rules::parse_outline(*rule, text),
+            OutlineBackend::TreeSitter {
+                language,
+                parser,
+                tree,
+                source,
+            } => {
+                if let Some(tree) = tree {
+                    let start = source
+                        .chars()
+                        .zip(text.chars())
+                        .take_while(|(a, b)| a == b)
+                        .map(|(c, _)| c.len_utf8())
+                        .sum::<usize>();
+                    if start != source.len() || start != text.len() {
+                        let max_suffix = source.len().min(text.len()) - start;
+                        let mut suffix = 0;
+                        for (a, b) in source.reverse_chars().zip(text.reverse_chars()) {
+                            if a != b || suffix + a.len_utf8() > max_suffix {
+                                break;
+                            }
+                            suffix += a.len_utf8();
+                        }
+                        let point = |rope: &TextSnapshot, offset| {
+                            let p = rope.offset_to_point(offset);
+                            tree_sitter::Point::new(p.row, p.column)
+                        };
+                        tree.edit(&tree_sitter::InputEdit {
+                            start_byte: start,
+                            old_end_byte: source.len() - suffix,
+                            new_end_byte: text.len() - suffix,
+                            start_position: point(source, start),
+                            old_end_position: point(source, source.len() - suffix),
+                            new_end_position: point(text, text.len() - suffix),
+                        });
                     }
-                    suffix += a.len_utf8();
                 }
-                let point = |rope: &TextSnapshot, offset| {
-                    let p = rope.offset_to_point(offset);
-                    tree_sitter::Point::new(p.row, p.column)
-                };
-                tree.edit(&tree_sitter::InputEdit {
-                    start_byte: start,
-                    old_end_byte: self.source.len() - suffix,
-                    new_end_byte: text.len() - suffix,
-                    start_position: point(&self.source, start),
-                    old_end_position: point(&self.source, self.source.len() - suffix),
-                    new_end_position: point(text, text.len() - suffix),
-                });
+                *tree = parser.parse_with_options(
+                    &mut |offset, _| {
+                        let (chunk, chunk_start) = text.chunk_at(offset);
+                        &chunk.as_bytes()[offset - chunk_start..]
+                    },
+                    tree.as_ref(),
+                    None,
+                );
+                *source = text.clone();
+                tree.as_ref()
+                    .map(|tree| outline_from_tree(language, tree, text))
+                    .unwrap_or_default()
             }
         }
-        self.tree = self.parser.parse_with_options(
-            &mut |offset, _| {
-                let (chunk, chunk_start) = text.chunk_at(offset);
-                &chunk.as_bytes()[offset - chunk_start..]
-            },
-            self.tree.as_ref(),
-            None,
-        );
-        self.source = text.clone();
-        self.tree
-            .as_ref()
-            .map(|tree| outline_from_tree(&self.language, tree, text))
-            .unwrap_or_default()
     }
 }
 
@@ -766,7 +790,449 @@ mod tests {
 
     #[test]
     fn a_language_without_a_query_has_an_empty_outline() {
-        assert!(outline_of("json", "{\"a\": 1}").is_empty());
+        assert!(!supports("text"));
+        assert!(outline_of("text", "plain prose\n").is_empty());
+    }
+
+    #[test]
+    fn structured_formats_extract_hierarchical_symbols_and_breadcrumbs() {
+        // YAML
+        assert!(supports("yaml"));
+        let yaml = "\
+server:
+  host: 127.0.0.1
+  tls:
+    enabled: true
+database:
+  url: postgres://localhost
+";
+        let yaml_outline = outline_of("yaml", yaml);
+        assert_eq!(
+            shape("yaml", yaml),
+            [
+                "server@0:field",
+                "host@1:field",
+                "tls@1:field",
+                "enabled@2:field",
+                "database@0:field",
+                "url@1:field",
+            ]
+        );
+        let yaml_chain: Vec<&str> = yaml_outline
+            .chain_at(Position::new(3, 6))
+            .into_iter()
+            .map(|i| yaml_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(yaml_chain, ["server", "tls", "enabled"]);
+
+        // TOML
+        assert!(supports("toml"));
+        let toml = "\
+title = \"lyrel\"
+
+[package]
+name = \"lyrel\"
+version = \"0.5.2\"
+
+[[bin]]
+name = \"lyrel-app\"
+";
+        let toml_outline = outline_of("toml", toml);
+        assert_eq!(
+            shape("toml", toml),
+            [
+                "title@0:field",
+                "package@0:mod",
+                "name@1:field",
+                "version@1:field",
+                "bin@0:mod",
+                "name@1:field",
+            ]
+        );
+        let toml_chain: Vec<&str> = toml_outline
+            .chain_at(Position::new(4, 2))
+            .into_iter()
+            .map(|i| toml_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(toml_chain, ["package", "version"]);
+
+        // JSON & JSONC
+        assert!(supports("json"));
+        assert!(supports("jsonc"));
+        let jsonc = "\
+{
+  // app config
+  \"server\": {
+    \"port\": 8080,
+    \"tls\": {
+      \"cert\": \"a.pem\"
+    }
+  },
+  \"debug\": true
+}
+";
+        let json_outline = outline_of("jsonc", jsonc);
+        assert_eq!(
+            shape("jsonc", jsonc),
+            [
+                "server@0:field",
+                "port@1:field",
+                "tls@1:field",
+                "cert@2:field",
+                "debug@0:field",
+            ]
+        );
+        let json_chain: Vec<&str> = json_outline
+            .chain_at(Position::new(5, 8))
+            .into_iter()
+            .map(|i| json_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(json_chain, ["server", "tls", "cert"]);
+
+        // XML
+        assert!(supports("xml"));
+        let xml = "\
+<?xml version=\"1.0\"?>
+<project name=\"demo\">
+  <dependencies>
+    <dependency id=\"core\" />
+  </dependencies>
+</project>
+";
+        let xml_outline = outline_of("xml", xml);
+        assert_eq!(
+            shape("xml", xml),
+            [
+                "project#demo@0:mod",
+                "dependencies@1:mod",
+                "dependency#core@2:field",
+            ]
+        );
+        let xml_chain: Vec<&str> = xml_outline
+            .chain_at(Position::new(3, 10))
+            .into_iter()
+            .map(|i| xml_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(
+            xml_chain,
+            ["project#demo", "dependencies", "dependency#core"]
+        );
+    }
+
+    #[test]
+    fn primary_textmate_languages_extract_symbols_and_breadcrumbs() {
+        // Dockerfile
+        let dockerfile = "\
+ARG BASE=rust:1.80
+FROM ${BASE} AS builder
+ENV CARGO_TERM_COLOR=always
+RUN cargo build
+FROM debian:bookworm-slim AS runtime
+COPY --from=builder /app /app
+";
+        let df_outline = outline_of("dockerfile", dockerfile);
+        assert_eq!(
+            shape("dockerfile", dockerfile),
+            [
+                "BASE@0:var",
+                "builder@0:mod",
+                "CARGO_TERM_COLOR@1:var",
+                "runtime@0:mod",
+            ]
+        );
+        let df_chain: Vec<&str> = df_outline
+            .chain_at(Position::new(3, 4))
+            .into_iter()
+            .map(|i| df_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(df_chain, ["builder"]);
+
+        // SCSS
+        let scss = "\
+$primary: #09f;
+@mixin flex-center($dir) {
+  display: flex;
+}
+@function rem($px) {
+  @return $px / 16 * 1rem;
+}
+.card {
+  .title {
+    color: $primary;
+  }
+}
+";
+        let scss_outline = outline_of("scss", scss);
+        assert_eq!(
+            shape("scss", scss),
+            [
+                "$primary@0:var",
+                "flex-center@0:fn",
+                "rem@0:fn",
+                ".card@0:class",
+                ".title@1:class",
+            ]
+        );
+        let scss_chain: Vec<&str> = scss_outline
+            .chain_at(Position::new(9, 6))
+            .into_iter()
+            .map(|i| scss_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(scss_chain, [".card", ".title"]);
+
+        // PowerShell
+        let ps1 = "\
+enum BuildMode {
+    Debug
+    Release
+}
+class Builder {
+    [void] Build() {
+        Write-Host 'hi'
+    }
+}
+function Invoke-Build {
+    param($Name)
+}
+filter Select-NonEmpty {
+    if ($_) { $_ }
+}
+";
+        let ps_outline = outline_of("powershell", ps1);
+        assert_eq!(
+            shape("powershell", ps1),
+            [
+                "BuildMode@0:enum",
+                "Builder@0:class",
+                "Build@1:method",
+                "Invoke-Build@0:fn",
+                "Select-NonEmpty@0:fn",
+            ]
+        );
+        let ps_chain: Vec<&str> = ps_outline
+            .chain_at(Position::new(6, 8))
+            .into_iter()
+            .map(|i| ps_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(ps_chain, ["Builder", "Build"]);
+
+        // Vue
+        let vue = "\
+<template>
+  <div class=\"app\">Hello</div>
+</template>
+<script setup lang=\"ts\">
+interface Props {
+  title: string
+}
+function greet(name: string) {
+  return name
+}
+const count = () => 1
+</script>
+<style scoped>
+.app { color: red; }
+</style>
+";
+        let vue_outline = outline_of("vue", vue);
+        assert_eq!(
+            shape("vue", vue),
+            [
+                "template@0:mod",
+                "script@0:mod",
+                "Props@1:interface",
+                "greet@1:fn",
+                "count@1:fn",
+                "style@0:mod",
+            ]
+        );
+        let vue_chain: Vec<&str> = vue_outline
+            .chain_at(Position::new(8, 4))
+            .into_iter()
+            .map(|i| vue_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(vue_chain, ["script", "greet"]);
+
+        // HCL / Terraform
+        let hcl = "\
+provider \"aws\" {
+  region = \"us-east-1\"
+}
+variable \"env\" {
+  default = \"prod\"
+}
+locals {
+  prefix = \"app\"
+}
+resource \"aws_s3_bucket\" \"assets\" {
+  bucket = \"demo\"
+}
+data \"aws_caller_identity\" \"current\" {}
+module \"vpc\" {
+  source = \"./vpc\"
+}
+output \"bucket_id\" {
+  value = aws_s3_bucket.assets.id
+}
+";
+        let hcl_outline = outline_of("hcl", hcl);
+        assert_eq!(
+            shape("hcl", hcl),
+            [
+                "provider aws@0:mod",
+                "variable env@0:var",
+                "locals@0:mod",
+                "resource aws_s3_bucket.assets@0:struct",
+                "data aws_caller_identity.current@0:struct",
+                "module vpc@0:mod",
+                "output bucket_id@0:field",
+            ]
+        );
+        let hcl_chain: Vec<&str> = hcl_outline
+            .chain_at(Position::new(10, 4))
+            .into_iter()
+            .map(|i| hcl_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(hcl_chain, ["resource aws_s3_bucket.assets"]);
+
+        // Nix
+        let nix = "\
+{ pkgs }:
+let
+  version = \"1.0\";
+  mkApp = name: pkgs.hello;
+in {
+  packages = {
+    default = mkApp \"lyrel\";
+  };
+  devShells.default = pkgs.mkShell {};
+}
+";
+        let nix_outline = outline_of("nix", nix);
+        assert_eq!(
+            shape("nix", nix),
+            [
+                "version@0:var",
+                "mkApp@0:var",
+                "packages@0:field",
+                "default@1:field",
+                "devShells.default@0:field",
+            ]
+        );
+        let nix_chain: Vec<&str> = nix_outline
+            .chain_at(Position::new(6, 6))
+            .into_iter()
+            .map(|i| nix_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(nix_chain, ["packages", "default"]);
+
+        // INI
+        let ini = "\
+root_key = 1
+[server]
+host = 127.0.0.1
+port = 8080
+[auth]
+enabled = true
+";
+        let ini_outline = outline_of("ini", ini);
+        assert_eq!(
+            shape("ini", ini),
+            [
+                "root_key@0:field",
+                "server@0:mod",
+                "host@1:field",
+                "port@1:field",
+                "auth@0:mod",
+                "enabled@1:field",
+            ]
+        );
+        let ini_chain: Vec<&str> = ini_outline
+            .chain_at(Position::new(3, 2))
+            .into_iter()
+            .map(|i| ini_outline.symbols[i].name.as_str())
+            .collect();
+        assert_eq!(ini_chain, ["server", "port"]);
+    }
+
+    #[test]
+    fn additional_textmate_languages_extract_symbols() {
+        // Kotlin
+        let kt = "class App {\n    fun run() {}\n}\nobject Config {}\nfun main() {}\n";
+        assert_eq!(
+            shape("kotlin", kt),
+            ["App@0:class", "run@1:method", "Config@0:class", "main@0:fn"]
+        );
+
+        // Swift
+        let swift =
+            "struct Point {\n    func distance() -> Double { 0 }\n}\nprotocol Drawable {}\n";
+        assert_eq!(
+            shape("swift", swift),
+            [
+                "Point@0:struct",
+                "distance@1:method",
+                "Drawable@0:interface"
+            ]
+        );
+
+        // C#
+        let cs = "namespace Demo {\n    public class Service {\n        public void Start() {}\n    }\n}\n";
+        assert_eq!(
+            shape("csharp", cs),
+            ["Demo@0:namespace", "Service@1:class", "Start@2:method"]
+        );
+
+        // PHP
+        let php = "<?php\nclass Repo {\n    public function find($id) {}\n}\nfunction boot() {}\n";
+        assert_eq!(
+            shape("php", php),
+            ["Repo@0:class", "find@1:method", "boot@0:fn"]
+        );
+
+        // Lua
+        let lua =
+            "local function helper()\n  return 1\nend\nfunction M.run()\n  return helper()\nend\n";
+        assert_eq!(shape("lua", lua), ["helper@0:fn", "M.run@0:fn"]);
+
+        // Zig
+        let zig =
+            "const Server = struct {\n    pub fn serve() void {}\n};\npub fn main() void {}\n";
+        assert_eq!(
+            shape("zig", zig),
+            ["Server@0:struct", "serve@1:method", "main@0:fn"]
+        );
+
+        // Elixir
+        let ex = "defmodule App.Worker do\n  def start(arg) do\n    arg\n  end\n  defp helper(x), do: x\nend\n";
+        assert_eq!(
+            shape("elixir", ex),
+            ["App.Worker@0:mod", "start@1:fn", "helper@1:fn"]
+        );
+
+        // SQL
+        let sql = "CREATE TABLE users (id INT);\nCREATE OR REPLACE FUNCTION get_user() RETURNS INT AS $$ SELECT 1 $$;\n";
+        assert_eq!(shape("sql", sql), ["users@0:struct", "get_user@0:fn"]);
+
+        // Makefile
+        let mk = "CC := gcc\nbuild:\n\t$(CC) main.c\ntest:\n\t./test\n";
+        assert_eq!(shape("make", mk), ["CC@0:var", "build@0:fn", "test@0:fn"]);
+
+        // CSS & HTML
+        assert_eq!(
+            shape(
+                "css",
+                ":root {\n  --accent: blue;\n}\n.btn { color: var(--accent); }\n"
+            ),
+            [":root@0:class", "--accent@1:var", ".btn@0:class"]
+        );
+        assert_eq!(
+            shape(
+                "html",
+                "<section id=\"hero\">\n  <h1>Welcome</h1>\n</section>\n"
+            ),
+            ["section#hero@0:mod", "Welcome@1:#"]
+        );
     }
 
     #[test]
