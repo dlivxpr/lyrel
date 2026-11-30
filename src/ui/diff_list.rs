@@ -247,7 +247,7 @@ pub(crate) fn content_preview_rows(
             rows.extend(content_rows(path, &cf.code, inner, expanded_context));
         }
         ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
-        ContentState::Svg { .. } => rows.extend(svg_rows(path, state, inner)),
+        ContentState::Svg { .. } => rows.extend(svg_rows(path, state, inner, expanded_context)),
         ContentState::Failed(reason) => {
             rows.push(DiffRow::ContentStatus(reason.message()));
         }
@@ -359,17 +359,20 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
         DiffViewMode::Unified => DiffViewMode::Unified,
         _ => DiffViewMode::Split,
     };
+    let expanded_context = content
+        .expanded_context
+        .and_then(|files| files.get(file.path.as_str()));
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(
             &file.path,
             &cf.code,
             file_mode(file, inner),
-            content
-                .expanded_context
-                .and_then(|files| files.get(file.path.as_str())),
+            expanded_context,
         ),
         Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
-        Some(state @ ContentState::Svg { .. }) => svg_rows(&file.path, state, file_mode(file, inner)),
+        Some(state @ ContentState::Svg { .. }) => {
+            svg_rows(&file.path, state, file_mode(file, inner), expanded_context)
+        }
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
             if *reason == ContentFailure::Binary {
@@ -399,7 +402,12 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
     }
 }
 
-fn svg_rows(path: &str, state: &ContentState, inner: DiffViewMode) -> Vec<DiffRow> {
+fn svg_rows(
+    path: &str,
+    state: &ContentState,
+    inner: DiffViewMode,
+    expanded_context: Option<&std::collections::HashSet<usize>>,
+) -> Vec<DiffRow> {
     let ContentState::Svg {
         code,
         visual,
@@ -415,7 +423,7 @@ fn svg_rows(path: &str, state: &ContentState, inner: DiffViewMode) -> Vec<DiffRo
         if let Err(note) = visual {
             rows.push(DiffRow::ContentStatus(*note));
         }
-        rows.extend(content_rows(path, &code.code, inner));
+        rows.extend(content_rows(path, &code.code, inner, expanded_context));
     }
     rows
 }

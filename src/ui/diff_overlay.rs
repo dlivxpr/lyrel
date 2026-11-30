@@ -7,7 +7,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, Background, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
@@ -423,7 +424,10 @@ impl LyrelApp {
             return;
         };
         let text = if is_code_row(sel.anchor) {
-            let Some(content) = overlay.content.get(&sel.path).and_then(ContentState::active_code)
+            let Some(content) = overlay
+                .content
+                .get(&sel.path)
+                .and_then(ContentState::active_code)
             else {
                 return;
             };
@@ -1629,7 +1633,9 @@ impl LyrelApp {
                             .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
                             .map_err(|reason| match reason {
                                 SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
-                                SvgVisualFailure::ExternalReference => L10nKey::DiffSvgExternalReference,
+                                SvgVisualFailure::ExternalReference => {
+                                    L10nKey::DiffSvgExternalReference
+                                }
                                 SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
                             }),
                         show_visual: false,
@@ -2516,6 +2522,7 @@ fn svg_view_switch(
         div()
             .id(id)
             .test_support()
+            .when(cfg!(test), |el| el.debug_selector(move || id.into()))
             .child(
                 Button::new("action")
                     .xsmall()
