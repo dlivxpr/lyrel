@@ -256,13 +256,24 @@ fn graphics_fixture_build() -> PathBuf {
 }
 
 /// The verified lightweight fixture binary. Never falls back to the GUI test
-/// binary or a fixture without a matching build identity.
+/// binary or a fixture without a matching build identity. A configured or
+/// pre-staged binary whose identity no longer matches the checkout — for
+/// example one restored from a CI target cache whose build script inputs were
+/// byte-different from this tree — is rebuilt through the same Cargo path as
+/// a missing one instead of failing every consumer.
 pub fn bin() -> &'static Path {
     static BIN: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
         let path = if let Some(configured) = std::env::var_os(GRAPHICS_FIXTURE_BIN_ENV) {
             let path = PathBuf::from(configured);
-            graphics_fixture_verify(&path);
-            path
+            if graphics_fixture_reported_identity(&path).as_deref()
+                == Some(GRAPHICS_FIXTURE_EXPECTED_IDENTITY.as_str())
+            {
+                path
+            } else {
+                let built = graphics_fixture_build();
+                graphics_fixture_verify(&built);
+                built
+            }
         } else {
             let default = graphics_fixture_default_path();
             if default.is_file()
