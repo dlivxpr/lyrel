@@ -56,7 +56,7 @@ url = "2"
 # configuration; the GUI already links this client.
 ureq = { version = "3", default-features = false, features = ["rustls", "win-system-proxy", "socks-proxy"] }
 percent-encoding = "2"
-notify = "8"
+notify.workspace = true
 yaml-edit = { version = "=0.3.6", default-features = false }
 tree-sitter = "=0.26.13"
 # Pure-Rust TextMate/Syntect fallback for long-tail languages without compiled
@@ -90,7 +90,7 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 # The draw.io preview's macOS child surface: a real WKWebView for this one
 # engine, with the same strict resource filter as the Windows WebView2 host.
-wry = { version = "=0.57.2", default-features = false }
+wry = { version = "=0.57.3", default-features = false }
 raw-window-handle = "0.6"
 # Core Foundation strings for the LaunchServices default-browser lookup.
 core-foundation = "0.10.1"
