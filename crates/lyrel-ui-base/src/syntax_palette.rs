@@ -232,6 +232,7 @@ pub fn derive_syntax_palette(theme: &Theme) -> SyntaxPalette {
     let punctuation = theme.clear_text_ink(presets::mix(fg, muted, 0.35));
     let punctuation_bracket = theme.clear_text_ink(presets::mix(fg, muted, 0.25));
     let punctuation_delimiter = theme.clear_text_ink(presets::mix(fg, muted, 0.45));
+    let variable = theme.clear_text_ink(presets::mix(fg, accent, 0.6));
 
     let mut slots = BTreeMap::from([
         ("attribute", SyntaxTokenStyle::color(bright_yellow)),
@@ -299,7 +300,7 @@ pub fn derive_syntax_palette(theme: &Theme) -> SyntaxPalette {
             SyntaxTokenStyle::color(accent).with_font_weight(700),
         ),
         ("type", SyntaxTokenStyle::color(yellow)),
-        ("variable", SyntaxTokenStyle::color(fg)),
+        ("variable", SyntaxTokenStyle::color(variable)),
         ("variable.special", SyntaxTokenStyle::color(red)),
         ("variant", SyntaxTokenStyle::color(bright_yellow)),
     ]);
@@ -469,6 +470,13 @@ mod tests {
                     pack_hsla(resolved_color),
                 );
             }
+
+            assert_ne!(
+                palette.color("variable"),
+                palette.color("primary"),
+                "{}: variables should be distinguishable from plain text",
+                theme.id
+            );
 
             // Specifically verify `comment.doc` carries its own distinct derived
             // color rather than silently falling back to `comment`.

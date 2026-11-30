@@ -1550,7 +1550,7 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"sr\"\n").unwrap();
     let file = root.join("src").join("lib.rs");
-    let source = "fn greet() -> Foo {}\n";
+    let source = "fn greet() -> Foo { Sortable<T> }\n";
     std::fs::write(&file, source).unwrap();
 
     let host = FileHost::new(HostId::LOCAL);
@@ -1571,8 +1571,8 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
                     token_types: vec![
                         SemanticTokenType::new("function"),
                         SemanticTokenType::new("class"),
-                        SemanticTokenType::new("regexp"),
-                        SemanticTokenType::new("decorator"),
+                        SemanticTokenType::new("concept"),
+                        SemanticTokenType::new("bracket"),
                     ],
                     token_modifiers: vec![],
                 },
@@ -1630,26 +1630,36 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
             break msg;
         }
     };
-    // Return two tokens: "greet" as server type 0 ("function"), "Foo" as server type 1 ("class" -> "type").
+    // Include clangd's concept and bracket kinds alongside standard LSP kinds.
     srv.respond_ok(
         req["id"].clone(),
         json!({
             "data": [
                 0, 3, 5, 0, 0,
-                0, 11, 3, 1, 0
+                0, 11, 3, 1, 0,
+                0, 6, 8, 2, 0,
+                0, 8, 1, 3, 0
             ]
         }),
     );
 
     let tokens = await_task(cx, task).unwrap();
-    assert_eq!(tokens.data.len(), 2);
     assert_eq!(
-        legend.token_types[tokens.data[0].token_type as usize].as_str(),
-        "function"
-    );
-    assert_eq!(
-        legend.token_types[tokens.data[1].token_type as usize].as_str(),
-        "type"
+        tokens
+            .data
+            .iter()
+            .map(|token| (
+                token.delta_start,
+                token.length,
+                legend.token_types[token.token_type as usize].as_str(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (3, 5, "function"),
+            (11, 3, "type"),
+            (6, 8, "type"),
+            (8, 1, "punctuation.bracket"),
+        ],
     );
     assert_eq!(
         tokens.data[0],

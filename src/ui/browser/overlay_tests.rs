@@ -127,6 +127,30 @@ fn search_everywhere_conceals_the_page_and_restores_it_without_a_reload(cx: &mut
 }
 
 #[gpui_kit::test]
+fn status_host_switcher_conceals_browser_until_dismissed(cx: &mut TestAppContext) {
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    let tab = open_page(&app, &mut vcx, "https://example.test/form");
+    vcx.update(|window, cx| window.click("status-host", cx));
+    vcx.run_until_parked();
+    frame(&mut vcx);
+    app.read_with(&vcx, |app, _| {
+        assert!(app.switcher.is_some());
+        assert_eq!(visibility(app, &tab), Some(false));
+    });
+
+    vcx.simulate_keystrokes("escape");
+    frame(&mut vcx);
+    app.read_with(&vcx, |app, _| {
+        assert!(app.switcher.is_none());
+        assert_eq!(visibility(app, &tab), Some(true));
+        assert!(matches!(
+            app.browser_surface_commands(&tab).as_slice(),
+            [BrowserCommand::Capture { .. }]
+        ));
+    });
+}
+
+#[gpui_kit::test]
 fn overlapping_covers_lift_one_at_a_time_and_a_tab_switch_uses_the_new_page(
     cx: &mut TestAppContext,
 ) {
