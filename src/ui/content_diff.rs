@@ -17,6 +17,7 @@ use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
 use crate::ui::diff_code::CodeDiff;
+use crate::ui::diff_picture::{PictureInspection, PicturePresentation};
 use crate::ui::scm::diff::{DiffSource, FileStatus};
 
 /// One version of the file on the owning Host.
@@ -44,6 +45,8 @@ pub(crate) struct FetchPlan {
     pub(crate) new_path: String,
     pub(crate) old: VersionSpec,
     pub(crate) new: VersionSpec,
+    /// Git's binary flag is a request-sizing hint, never a format decision.
+    pub(crate) allow_non_text_budget: bool,
 }
 
 /// The sides a source compares for one file. `None` means the comparison has
@@ -75,6 +78,7 @@ pub(crate) fn plan_for(source: &DiffSource, old_path: &str, new_path: &str) -> O
         new_path: new_path.to_string(),
         old,
         new,
+        allow_non_text_budget: false,
     })
 }
 
@@ -91,6 +95,12 @@ pub(crate) enum ContentFailure {
     Binary,
     /// A byte, line, or item budget was exceeded.
     OverBudget,
+    TextByteLimit,
+    BinaryByteLimit,
+    PictureSafetyLimit,
+    PictureCacheLimit,
+    PictureDecodeFailed,
+    PictureIncompatible,
     /// The Host could not supply the bytes.
     ReadFailed,
     /// The remote Host's server cannot send revision-addressed versions, so
@@ -105,7 +115,14 @@ impl ContentFailure {
             ContentFailure::PatchOnly => L10nKey::DiffContentPatchOnly,
             ContentFailure::Unsupported => L10nKey::DiffContentUnsupported,
             ContentFailure::OverBudget => L10nKey::DiffContentOverBudget,
-            ContentFailure::Binary | ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
+            ContentFailure::Binary => L10nKey::DiffContentUnknownBinary,
+            ContentFailure::TextByteLimit => L10nKey::DiffContentTextBytes,
+            ContentFailure::BinaryByteLimit => L10nKey::DiffPictureByteLimit,
+            ContentFailure::PictureSafetyLimit => L10nKey::DiffPictureSafetyLimit,
+            ContentFailure::PictureCacheLimit => L10nKey::DiffPictureCacheLimit,
+            ContentFailure::PictureDecodeFailed => L10nKey::DiffPictureDecodeFailed,
+            ContentFailure::PictureIncompatible => L10nKey::DiffPictureIncompatible,
+            ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
             ContentFailure::RemoteUnsupported => L10nKey::DiffContentRemoteUnsupported,
         }
     }
@@ -117,11 +134,17 @@ pub(crate) struct ContentFile {
     pub(super) status: FileStatus,
 }
 
+pub(super) enum ContentResult {
+    Code(ContentFile),
+    Picture(PicturePresentation),
+}
+
 /// The content-aware state of one file in one overlay.
 #[derive(Clone)]
 pub(crate) enum ContentState {
     Loading,
     Ready(Arc<ContentFile>),
+    Picture(gpui_kit::Entity<PictureInspection>),
     Failed(ContentFailure),
 }
 
@@ -130,6 +153,7 @@ impl PartialEq for ContentState {
         match (self, other) {
             (ContentState::Loading, ContentState::Loading) => true,
             (ContentState::Ready(a), ContentState::Ready(b)) => Arc::ptr_eq(a, b),
+            (ContentState::Picture(a), ContentState::Picture(b)) => a == b,
             (ContentState::Failed(a), ContentState::Failed(b)) => a == b,
             _ => false,
         }
@@ -243,27 +267,25 @@ fn read_side(
     root: &Path,
     path: &str,
     spec: &VersionSpec,
+    budget: ReadBudget,
 ) -> Result<Vec<u8>, ContentFailure> {
-    let limit = MAX_FILE_BYTES as u64;
     match spec {
         // The path is on the Host, whose separator need not be this
         // process's: a Linux checkout read from a Windows desktop is still
         // `/home/me/repo`. `Path::join` would spell it with `\\` before the
         // wire ever saw it.
-        VersionSpec::Worktree => match host.read_file(&host.join(root, path), limit) {
-            Ok(bytes) => Ok(bytes),
-            // A deleted file's new side is empty, exactly as git defines a
-            // deletion; the snapshot still lists it so the block can show
-            // what left the tree.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(match error.kind() {
-                std::io::ErrorKind::FileTooLarge => ContentFailure::OverBudget,
-                std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
-                _ => ContentFailure::ReadFailed,
-            }),
-        },
-        VersionSpec::Index => read_git_side(host, root, &format!(":{path}")),
-        VersionSpec::Rev(rev) => read_git_side(host, root, &format!("{rev}:{path}")),
+        VersionSpec::Worktree => {
+            match host.read_file(&host.join(root, path), budget.bytes() as u64) {
+                Ok(bytes) => Ok(bytes),
+                // A deleted file's new side is empty, exactly as git defines a
+                // deletion; the snapshot still lists it so the block can show
+                // what left the tree.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(budget.failure(error.kind())),
+            }
+        }
+        VersionSpec::Index => read_git_side(host, root, &format!(":{path}"), budget),
+        VersionSpec::Rev(rev) => read_git_side(host, root, &format!("{rev}:{path}"), budget),
         VersionSpec::MergeBase { base, head } => {
             let out = host
                 .git(root, &["merge-base", base, head])
@@ -275,7 +297,7 @@ fn read_side(
             if merge_base.is_empty() {
                 return Err(ContentFailure::ReadFailed);
             }
-            read_git_side(host, root, &format!("{merge_base}:{path}"))
+            read_git_side(host, root, &format!("{merge_base}:{path}"), budget)
         }
     }
 }
@@ -286,27 +308,45 @@ fn read_git_side(
     host: &dyn lyrel_core::host::Host,
     root: &Path,
     spec: &str,
+    budget: ReadBudget,
 ) -> Result<Vec<u8>, ContentFailure> {
-    match host.git_blob(root, spec, MAX_FILE_BYTES as u64) {
+    match host.git_blob(root, spec, budget.bytes() as u64) {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(git_read_failure(error)),
+        Err(error) => Err(budget.failure(error.kind())),
     }
 }
 
-/// What a failed bounded version read means to the view. A transport without
-/// the capability is its own reason; a budget refusal is the existing
-/// over-budget fallback; everything else is an ordinary read failure.
-fn git_read_failure(error: std::io::Error) -> ContentFailure {
-    match error.kind() {
-        std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
-        std::io::ErrorKind::FileTooLarge => ContentFailure::OverBudget,
-        _ => ContentFailure::ReadFailed,
+pub(super) use lyrel_content_diff::MAX_FILE_BYTES as TEXT_BYTES;
+
+#[derive(Clone, Copy)]
+enum ReadBudget {
+    Text,
+    NonText,
+}
+
+impl ReadBudget {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Text => TEXT_BYTES,
+            Self::NonText => MAX_PICTURE_BYTES,
+        }
+    }
+
+    fn failure(self, error: std::io::ErrorKind) -> ContentFailure {
+        match error {
+            std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
+            std::io::ErrorKind::FileTooLarge => match self {
+                Self::Text => ContentFailure::TextByteLimit,
+                Self::NonText => ContentFailure::BinaryByteLimit,
+            },
+            _ => ContentFailure::ReadFailed,
+        }
     }
 }
 
 /// Fetch, decode, parse and match one file. Runs on the Host executor.
-pub(crate) fn fetch_content(
+pub(super) fn fetch_content(
     host: &dyn lyrel_core::host::Host,
     root: &Path,
     plan: &FetchPlan,
@@ -468,25 +508,16 @@ mod tests {
     #[test]
     fn a_failed_version_read_keeps_the_reason_it_found() {
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "the peer cannot send one version"
-            )),
+            ReadBudget::Text.failure(std::io::ErrorKind::Unsupported),
             ContentFailure::RemoteUnsupported,
             "a capability gap is not an ordinary read failure"
         );
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::FileTooLarge,
-                "over the budget"
-            )),
-            ContentFailure::OverBudget
+            ReadBudget::Text.failure(std::io::ErrorKind::FileTooLarge),
+            ContentFailure::TextByteLimit
         );
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "link down"
-            )),
+            ReadBudget::NonText.failure(std::io::ErrorKind::ConnectionReset),
             ContentFailure::ReadFailed
         );
     }
@@ -511,7 +542,7 @@ mod tests {
         );
         assert_eq!(
             ContentFailure::Binary.message(),
-            L10nKey::DiffContentReadFailed
+            L10nKey::DiffContentUnknownBinary
         );
         assert_eq!(
             ContentFailure::ReadFailed.message(),

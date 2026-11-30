@@ -26,12 +26,15 @@ use lyrel_ui_base::config::Config;
 /// line budget below cuts rendering long before this does anyway.
 const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 use crate::ui::app::LyrelApp;
+#[cfg(test)]
+use crate::ui::content_diff::ContentFile;
 use crate::ui::content_diff::{
-    ContentCompletion, ContentFailure, ContentFetchKey, ContentFile, ContentRequest, ContentState,
-    fetch_content, plan_for,
+    ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult,
+    ContentState, fetch_content, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
 use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
+use crate::ui::diff_picture::PictureInspection;
 use crate::ui::diff_probe::{DiffProbeKey, ProbeCompletion, ProbeRequest};
 use crate::ui::diff_rows::{DiffSelection, Side, SplitCell, SplitRow, UnifiedRow, expand_tabs};
 use crate::ui::document_column::{
@@ -1358,9 +1361,8 @@ impl LyrelApp {
         live
     }
 
-    /// Dispatch the structural reads the Content view needs this frame: one
-    /// per expanded textual file (or the focused untracked file), each through
-    /// the owning Host, each only once per snapshot.
+    /// Dispatch reads for expanded or focused files through the owning Host,
+    /// once per snapshot. In the overview Git's binary hint defaults closed.
     ///
     /// Runs from `render`, so the guards are the point: a file with a state
     /// already in [`DiffOverlayState::content`] is either reading, ready, or
@@ -1413,7 +1415,11 @@ impl LyrelApp {
             let expanded = if focused == Some(idx) {
                 overlay.expanded.get(&file.path).copied().unwrap_or(true)
             } else {
-                crate::ui::diff_list::file_expanded(file, &overlay.expanded, oversized)
+                crate::ui::diff_list::file_expanded(
+                    file,
+                    &overlay.expanded,
+                    oversized || file.binary,
+                )
             };
             if !expanded || (supplied && file.binary) || overlay.content.contains_key(&file.path) {
                 continue;
@@ -1422,7 +1428,10 @@ impl LyrelApp {
             let plan = if supplied {
                 None
             } else {
-                plan_for(&overlay.source, &old_path, &file.path)
+                plan_for(&overlay.source, &old_path, &file.path).map(|mut plan| {
+                    plan.allow_non_text_budget = file.binary;
+                    plan
+                })
             };
             wants.push(Want {
                 path: file.path.clone(),
@@ -1436,7 +1445,11 @@ impl LyrelApp {
             let plan = if supplied {
                 None
             } else {
-                plan_for(&overlay.source, path, path)
+                plan_for(&overlay.source, path, path).map(|mut plan| {
+                    // Git has no patch (and thus no hint) for this explicitly focused file.
+                    plan.allow_non_text_budget = true;
+                    plan
+                })
             };
             wants.push(Want {
                 path: path.to_string(),
@@ -1544,7 +1557,7 @@ impl LyrelApp {
         &mut self,
         key: ContentFetchKey,
         probe: lyrel_ui_base::host_ops::SharedHost,
-        result: Result<ContentFile, ContentFailure>,
+        result: Result<ContentResult, ContentFailure>,
         cx: &mut Context<Self>,
     ) {
         let live = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, key.host);
@@ -1554,7 +1567,11 @@ impl LyrelApp {
             ContentCompletion::Superseded => return,
             ContentCompletion::Deliver => {
                 let state = match result {
-                    Ok(file) => ContentState::Ready(Arc::new(file)),
+                    Ok(ContentResult::Code(file)) => ContentState::Ready(Arc::new(file)),
+                    Ok(ContentResult::Picture(picture)) => {
+                        let picture = Arc::new(picture);
+                        ContentState::Picture(cx.new(|_| PictureInspection::new(picture)))
+                    }
                     Err(reason) => ContentState::Failed(reason),
                 };
                 for tab in self.tabs.iter_mut() {
@@ -1566,7 +1583,33 @@ impl LyrelApp {
                     if overlay.content_epoch != key.epoch {
                         continue;
                     }
-                    overlay.content.insert(key.path.clone(), state.clone());
+                    let state = match &state {
+                        ContentState::Picture(picture) => {
+                            if overlay.expanded.get(&key.path) == Some(&false) {
+                                overlay.content.remove(&key.path);
+                                touched = true;
+                                continue;
+                            }
+                            const PREVIEW_BYTES: usize = 192 * 1024 * 1024;
+                            let retained: usize = overlay
+                                .content
+                                .values()
+                                .filter_map(|state| match state {
+                                    ContentState::Picture(inspection) => {
+                                        Some(inspection.read(cx).bytes())
+                                    }
+                                    _ => None,
+                                })
+                                .sum();
+                            if retained + picture.read(cx).bytes() > PREVIEW_BYTES {
+                                ContentState::Failed(ContentFailure::PictureCacheLimit)
+                            } else {
+                                state.clone()
+                            }
+                        }
+                        _ => state.clone(),
+                    };
+                    overlay.content.insert(key.path.clone(), state);
                     touched = true;
                 }
             }
@@ -1670,7 +1713,9 @@ impl LyrelApp {
                         .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
                 ))
             }
-            (DiffViewMode::Content, Some(ContentState::Ready(_))) => None,
+            (DiffViewMode::Content, Some(ContentState::Ready(_) | ContentState::Picture(_))) => {
+                None
+            }
             (_, _) if is_code_row(selection.anchor) => None,
             (DiffViewMode::Content, Some(ContentState::Failed(ContentFailure::PatchOnly))) => {
                 Some(DiffViewMode::Split)
@@ -2243,6 +2288,13 @@ fn diff_row_element(
             cx,
         )),
         DiffRow::ContentStatus(key) => padded(note_row(t(*key).to_string(), cx)),
+        DiffRow::ContentPicture(path) => {
+            let Some(ContentState::Picture(inspection)) = highlight_ctx.content.get(path.as_ref())
+            else {
+                unreachable!("picture row is built from a ready inspection");
+            };
+            padded(inspection.clone().into_any_element())
+        }
         DiffRow::Truncated(reason) => {
             let note = match reason {
                 Truncation::PerFile => t_fmt(
@@ -2410,6 +2462,7 @@ fn diff_file_header(
     let mut header = h_flex()
         .id(("diff-file-header", head.index))
         .w_full()
+        .test_support()
         .items_center()
         .gap_2()
         .h(FILE_ROW_H)
@@ -2430,6 +2483,19 @@ fn diff_file_header(
                             .get_mut(active)
                             .and_then(|t| t.diff_overlay.as_mut())
                         {
+                            if !want
+                                && matches!(
+                                    overlay.content.get(&path),
+                                    Some(
+                                        ContentState::Picture(_)
+                                            | ContentState::Failed(
+                                                ContentFailure::PictureCacheLimit
+                                            )
+                                    )
+                                )
+                            {
+                                overlay.content.remove(&path);
+                            }
                             overlay.expanded.insert(path, want);
                             cx.notify();
                         }
@@ -5231,7 +5297,7 @@ mod content_view_tests {
         host: lyrel_ui_base::host_registry::SharedHost,
         root: PathBuf,
         plan: crate::ui::content_diff::FetchPlan,
-    ) -> ContentFile {
+    ) -> ContentResult {
         std::thread::spawn(move || {
             fetch_content(&*host, &root, &plan, FileStatus::Modified).expect("the fixture reads")
         })
@@ -5987,7 +6053,7 @@ mod content_view_tests {
     }
 
     #[gpui_kit::test]
-    fn a_binary_file_keeps_the_existing_indication(cx: &mut TestAppContext) {
+    fn picture_unknown_binary_is_lazy_and_reports_one_notice(cx: &mut TestAppContext) {
         let (_temp, root) = empty_repo();
         std::fs::write(root.join("blob.rs"), [0u8, 1, 2, 3]).unwrap();
         commit_all(&root, "base");
@@ -6049,13 +6115,140 @@ mod content_view_tests {
         });
         frame(&app, &mut vcx);
         let rows = rows(&app, &mut vcx);
-        assert!(file_head(&rows, "blob.rs").binary);
-        assert!(
-            !rows
-                .iter()
-                .any(|row| matches!(row, DiffRow::ContentStatus(_))),
-            "the header's badge replaces a reading or failure note"
+        assert!(!file_head(&rows, "blob.rs").binary);
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            DiffRow::ContentStatus(L10nKey::DiffContentUnknownBinary)
+        )));
+    }
+
+    fn content_failed(app: &LyrelApp, path: &str, reason: ContentFailure) -> bool {
+        app.tabs[app.tabs.active_index()]
+            .diff_overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.content.get(path) == Some(&ContentState::Failed(reason)))
+    }
+
+    fn has_picture(app: &LyrelApp, path: &str) -> bool {
+        app.tabs[app.tabs.active_index()]
+            .diff_overlay
+            .as_ref()
+            .is_some_and(|overlay| {
+                matches!(overlay.content.get(path), Some(ContentState::Picture(_)))
+            })
+    }
+
+    fn picture_bytes(color: [u8; 4]) -> Vec<u8> {
+        let mut image = image::RgbaImage::from_pixel(12, 10, image::Rgba([30, 40, 80, 255]));
+        for y in 3..7 {
+            for x in 4..8 {
+                image.put_pixel(x, y, image::Rgba(color));
+            }
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[gpui_kit::test]
+    fn picture_git_binary_uses_visual_modes_and_the_larger_host_budget(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (_temp, root) = empty_repo();
+        let path = "asset.rs";
+        let mut old = picture_bytes([240, 50, 60, 255]);
+        let mut new = picture_bytes([20, 210, 20, 255]);
+        old.resize(crate::ui::content_diff::TEXT_BYTES + 1, 0);
+        new.resize(crate::ui::content_diff::TEXT_BYTES + 1, 0);
+        std::fs::write(root.join(path), old).unwrap();
+        commit_all(&root, "picture");
+        std::fs::write(root.join(path), new).unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("diff-picture-before").visible());
+            assert!(window.find("diff-picture-after").visible());
+            window.click("diff-picture-difference", cx);
+            assert!(window.find("diff-picture-heatmap").visible());
+            assert!(window.try_find("diff-picture-before").is_none());
+            window.click("diff-picture-side-by-side", cx);
+            assert!(window.find("diff-picture-before").visible());
+            assert!(window.try_find("diff-picture-heatmap").is_none());
+        });
+
+        git_ok(&root, &["add", "--", path]);
+        let mut over_budget = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap();
+        over_budget
+            .set_len((lyrel_content_diff::picture::MAX_PICTURE_BYTES + 1) as u64)
+            .unwrap();
+        // Change the prefix as well so Git observes an actual worktree change.
+        std::io::Write::write_all(&mut over_budget, b"\0").unwrap();
+        drop(over_budget);
+        open_source(&app, &mut vcx, &root, DiffSource::Head, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| {
+            content_failed(app, path, ContentFailure::BinaryByteLimit)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picture_untracked_has_one_preview_and_no_mode_switch(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (_temp, root) = empty_repo();
+        write_file(&root, "kept.rs", "fn kept() {}\n");
+        commit_all(&root, "base");
+        let path = "new.unknown";
+        std::fs::write(root.join(path), picture_bytes([240, 50, 60, 255])).unwrap();
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("diff-picture-after").visible());
+            assert!(window.try_find("diff-picture-before").is_none());
+            assert!(window.try_find("diff-picture-difference").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picture_magic_and_text_budget_override_git_attributes(cx: &mut TestAppContext) {
+        let (_temp, root) = empty_repo();
+        write_file(&root, ".gitattributes", "asset.rs diff\ncode.rs -diff\n");
+        std::fs::write(root.join("asset.rs"), picture_bytes([240, 50, 60, 255])).unwrap();
+        write_file(&root, "code.rs", "fn old() {}\n");
+        commit_all(&root, "base");
+        std::fs::write(root.join("asset.rs"), picture_bytes([20, 210, 20, 255])).unwrap();
+        write_file(&root, "code.rs", "fn new() {}\n");
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some("asset.rs"), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, "asset.rs"));
+        // The patch is forced textual, but the accepted PNG signature routes it visually.
+        assert!(!file_head(&rows(&app, &mut vcx), "asset.rs").binary);
+        open(&app, &mut vcx, &root, Some("code.rs"), &[]);
+        pump_until(&app, &mut vcx, |app| overlay_ready(app, "code.rs"));
+
+        // Git treats code.rs as binary, so the Host can send more than 2 MiB.
+        // The content-aware text budget must still apply to the decoded format.
+        let huge_text = "x".repeat(crate::ui::content_diff::TEXT_BYTES + 1);
+        write_file(&root, "code.rs", &huge_text);
+        open_source(
+            &app,
+            &mut vcx,
+            &root,
+            DiffSource::Head,
+            Some("code.rs"),
+            &[],
         );
+        pump_until(&app, &mut vcx, |app| {
+            content_failed(app, "code.rs", ContentFailure::TextByteLimit)
+        });
     }
 
     #[gpui_kit::test]
@@ -6796,6 +6989,10 @@ mod content_view_tests {
             })
         };
         let (staged, worktree) = worker.join().expect("the read thread finishes");
+        let (ContentResult::Code(staged), ContentResult::Code(worktree)) = (staged, worktree)
+        else {
+            panic!("both Rust comparisons must produce code");
+        };
 
         let staged_text = content_line_text(&staged);
         assert!(

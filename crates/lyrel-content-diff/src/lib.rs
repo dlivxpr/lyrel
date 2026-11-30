@@ -1,7 +1,9 @@
-//! GUI-free structural code diff, with exact source byte ranges.
+//! GUI-free structured code and visual diffs for the desktop workbench.
 
 mod code_text;
 mod languages;
+pub mod non_text;
+pub mod picture;
 mod structured;
 
 pub use code_text::{DecodedCodeDiff, DecodedCodeText, decode_code_text, structured_diff_bytes};
@@ -32,8 +34,8 @@ impl std::fmt::Display for ContentError {
     }
 }
 
-/// Per-side byte budget. Files above this use the line-view fallback.
-pub const MAX_FILE_BYTES: usize = 1 << 20;
+/// Per-side byte budget for code diff. Files above this use the line-view fallback.
+pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Per-side line budget, mirroring the patch panel's whole-tree budget.
 pub const MAX_LINES: u32 = 20_000;
 

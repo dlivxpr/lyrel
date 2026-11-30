@@ -16,6 +16,7 @@ mod diff_code;
 pub(crate) mod diff_highlight;
 pub mod diff_list;
 pub mod diff_overlay;
+mod diff_picture;
 pub(crate) mod diff_probe;
 pub mod diff_rows;
 pub mod document_column;
