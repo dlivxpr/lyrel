@@ -173,6 +173,51 @@ fn wrapping_and_reindenting_keep_existing_statements_unpainted() {
 }
 
 #[test]
+fn wrapping_edited_statements_keeps_token_precision() {
+    let old = r#"fn check(enabled: bool) {
+    let limit = 40;
+    let path = "releases/v1.7/manifest.toml";
+    use_values(limit, path);
+}
+"#;
+    let new = r#"fn check(enabled: bool) {
+    if enabled {
+        let limit = 42;
+        let path = "releases/v1.8/manifest.toml";
+        use_values(limit, path);
+    }
+}
+"#;
+    let diff = structured_diff("rust", old, new, PaintingPreset::Minimal).unwrap();
+    let header = "fn check(enabled: bool)";
+    let expected = [
+        DiffOperation::Update {
+            old: side(old, "40", header),
+            new: side(new, "42", header),
+        },
+        DiffOperation::Update {
+            old: side(old, "7", header),
+            new: side(new, "8", header),
+        },
+    ];
+    for operation in expected {
+        assert!(
+            diff.operations.contains(&operation),
+            "{:#?}",
+            diff.operations
+        );
+    }
+    for operation in &diff.operations {
+        let (a, b) = sides(operation);
+        assert!(!matches!(operation, DiffOperation::Move { .. }));
+        assert!(a.is_none_or(|s| {
+            expected.contains(operation) || old[s.range.start..s.range.end].trim().is_empty()
+        }));
+        assert!(b.is_none_or(|s| { !overlap(s.range, range(new, "use_values(limit, path);")) }));
+    }
+}
+
+#[test]
 fn relocated_statement_navigates_between_its_two_enclosing_functions() {
     let old = "fn first() {\n    audit(\"moved\");\n    keep_first();\n}\nfn second() {\n    keep_second();\n}\n";
     let new = "fn first() {\n    keep_first();\n}\nfn second() {\n    keep_second();\n    audit(\"moved\");\n}\n";

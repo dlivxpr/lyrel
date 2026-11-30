@@ -184,7 +184,8 @@ impl Matches {
                         .zip(other.declaration)
                         .is_some_and(|(a, b)| old.slice(a) == new.slice(b));
                 let strength = if same_header { 4 } else { 2 };
-                if shared * strength < smaller || shared < 2 {
+                if shared < 2 || (shared * strength < smaller && !same_wrapped_body(old, new, i, j))
+                {
                     continue;
                 }
                 // A differing declaration name can still be paired locally as
@@ -391,6 +392,33 @@ impl Matches {
 fn shape(syntax: &Syntax<'_>, index: usize) -> (u16, u16, bool) {
     let node = &syntax.nodes[index];
     (node.kind, node.field, node.end == index + 1)
+}
+
+/// An exact descendant alone can fall below the voting threshold when a
+/// wrapper surrounds edited statements. Require the same enclosing signature
+/// and the complete sequence of child shapes before lowering that threshold.
+fn same_wrapped_body(old: &Syntax<'_>, new: &Syntax<'_>, i: usize, j: usize) -> bool {
+    let a = &old.nodes[i];
+    let b = &new.nodes[j];
+    if a.declaration.is_some()
+        || b.declaration.is_some()
+        || !old
+            .header(i)
+            .zip(new.header(j))
+            .is_some_and(|(a, b)| a.end - a.start <= 512 && old.slice(a) == new.slice(b))
+    {
+        return false;
+    }
+    let mut x = old.children(i, a.end).map(|ix| shape(old, ix));
+    let mut y = new.children(j, b.end).map(|ix| shape(new, ix));
+    for _ in 0..64 {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => (),
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn same_identity(old: &Syntax<'_>, new: &Syntax<'_>, i: usize, j: usize) -> bool {
