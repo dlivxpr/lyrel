@@ -4,8 +4,7 @@
 use std::ops::Range;
 
 use lyrel_content_diff::{
-    ByteRange, ChangeMagnitude, ContentError, DiffOperation, DiffSide, aligned_lines,
-    structured_diff_bytes,
+    ByteRange, ChangeMagnitude, DecodedCodeDiff, DiffOperation, DiffSide, aligned_lines,
 };
 use lyrel_core::core::config::{DiffContentPreset, DiffViewMode};
 
@@ -144,14 +143,8 @@ pub(super) struct CodeDiff {
 }
 
 impl CodeDiff {
-    pub(super) fn from_bytes(
-        old_path: &str,
-        new_path: &str,
-        old: Vec<u8>,
-        new: Vec<u8>,
-    ) -> Result<Self, ContentError> {
-        let ([old, new], [minimal, full]) =
-            structured_diff_bytes(old_path, new_path, old, new)?.into_parts();
+    pub(super) fn from_decoded(code: DecodedCodeDiff) -> Self {
+        let ([old, new], [minimal, full]) = code.into_parts();
         let mut old = Source::new(old);
         let mut new = Source::new(new);
         let pairs = align(&old, &new);
@@ -178,13 +171,13 @@ impl CodeDiff {
                 }
             }
         }
-        Ok(Self {
+        Self {
             old,
             new,
             pairs,
             operations: full.operations,
             magnitude: full.magnitude,
-        })
+        }
     }
 
     fn source(&self, side: Side) -> &Source {

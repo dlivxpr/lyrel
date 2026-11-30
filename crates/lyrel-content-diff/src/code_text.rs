@@ -85,7 +85,7 @@ fn decode_utf32(
 
 /// Both decoded sides (old, new) and their minimal/full painting presets.
 /// Byte ranges address the returned UTF-8 text, including its preserved CRLF.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct DecodedCodeDiff {
     text: [String; 2],
     presets: [StructuredDiff; 2],
@@ -107,8 +107,23 @@ pub fn structured_diff_bytes(
 ) -> Result<DecodedCodeDiff, ContentError> {
     let old = decode_code_text(old)?;
     let new = decode_code_text(new)?;
-    let language = language_for_path(new_path)
-        .or_else(|| language_for_path(old_path))
+    diff_decoded(
+        language_for_path(new_path).or_else(|| language_for_path(old_path)),
+        old_path,
+        new_path,
+        old,
+        new,
+    )
+}
+
+pub(crate) fn diff_decoded(
+    language: Option<&str>,
+    old_path: &str,
+    new_path: &str,
+    old: DecodedCodeText,
+    new: DecodedCodeText,
+) -> Result<DecodedCodeDiff, ContentError> {
+    let language = language
         .or_else(|| crate::languages::shebang(new_path, new.text()))
         .or_else(|| crate::languages::shebang(old_path, old.text()))
         .unwrap_or("text");
