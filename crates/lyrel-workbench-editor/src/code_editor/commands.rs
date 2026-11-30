@@ -758,7 +758,7 @@ impl EditorPanelState {
         };
         // IDE commands deliberately affect the active selection only; typing
         // continues to honor all occurrence selections in either presentation.
-        if let Some(code) = input.code() {
+        if let Some(code) = input.code_editor(cx) {
             code.update(cx, |state, cx| {
                 state.set_selected_range(edit.range, cx);
                 state.replace(edit.replacement, window, cx);

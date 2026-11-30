@@ -1797,6 +1797,32 @@ impl LspStore {
         })
     }
 
+    /// Route a primary capability request to the first capable running server
+    /// attached to `(host_id, path)` that is **ready and not indexing**
+    /// (`Phase::Running`, supports `cap`, and has no active `$/progress`
+    /// tokens). Used by LSP-vs-Instant-Navigation routing (#486, #487, #488).
+    pub fn ready_context_for_capability(
+        host_id: HostId,
+        path: &Path,
+        requester: BufferId,
+        cap: LspCapability,
+        sync: Freshen<'_>,
+        window: Option<AnyWindowHandle>,
+        cx: &mut App,
+    ) -> Option<DocContext> {
+        cx.try_global::<LspStore>()?;
+        Self::update(cx, |store, _| {
+            store.context_for_inner(
+                &DocKey::new(host_id, path.to_path_buf()),
+                requester,
+                Some(cap),
+                sync,
+                window,
+                true,
+            )
+        })
+    }
+
     /// All running servers attached to `(host_id, path)` that advertise `cap`,
     /// in configured order — used for multi-server aggregation (`codeAction`,
     /// `workspace/symbol`).
@@ -1898,6 +1924,18 @@ impl LspStore {
         sync: Freshen<'_>,
         window: Option<AnyWindowHandle>,
     ) -> Option<DocContext> {
+        self.context_for_inner(doc_key, requester, cap, sync, window, false)
+    }
+
+    fn context_for_inner(
+        &mut self,
+        doc_key: &DocKey,
+        requester: BufferId,
+        cap: Option<LspCapability>,
+        sync: Freshen<'_>,
+        window: Option<AnyWindowHandle>,
+        require_idle: bool,
+    ) -> Option<DocContext> {
         if !self.docs.get(doc_key)?.has_subscriber(requester) {
             return None;
         }
@@ -1912,6 +1950,7 @@ impl LspStore {
             && let Some(key) = server_keys.iter().find(|k| k.server_id == fmt_id)
             && let Some(server) = self.servers.get(key)
             && server.phase == Phase::Running
+            && (!require_idle || server.progress.is_empty())
             && server_supports_capability(&server.caps, LspCapability::Formatting)
         {
             return self.build_doc_context(doc_key, key);
@@ -1922,6 +1961,9 @@ impl LspStore {
                 continue;
             };
             if server.phase != Phase::Running {
+                continue;
+            }
+            if require_idle && !server.progress.is_empty() {
                 continue;
             }
             if let Some(c) = cap
@@ -2552,14 +2594,22 @@ impl LspStore {
         let chosen = doc.servers.iter().find_map(|key| {
             let server = self.servers.get(key)?;
             if server.phase == Phase::Running
+                && server.progress.is_empty()
                 && server_supports_capability(&server.caps, LspCapability::DocumentSymbol)
             {
-                Some((server.client.clone()?, server.encoding))
+                Some((
+                    key.clone(),
+                    server.generation,
+                    server.client.clone()?,
+                    server.encoding,
+                ))
             } else {
                 None
             }
         });
-        let (Some((client, encoding)), Some(text)) = (chosen, doc.sent.clone()) else {
+        let (Some((server_key, server_gen, client, encoding)), Some(text)) =
+            (chosen, doc.sent.clone())
+        else {
             return;
         };
         doc.symbols_seq += 1;
@@ -2587,21 +2637,29 @@ impl LspStore {
             cx.update(|cx| {
                 let targets: Option<
                     Vec<(WeakEntity<crate::code_editor::EditorPanelState>, BufferId)>,
-                > = cx
-                    .try_global::<LspStore>()
-                    .and_then(|s| s.docs.get(&doc_key_owned))
-                    .filter(|d| d.symbols_seq == seq && d.version == version && !d.dirty)
-                    .map(|d| {
-                        d.subscribers
-                            .iter()
-                            .map(|sub| (sub.app.clone(), sub.buffer_id))
-                            .collect()
+                > = cx.try_global::<LspStore>().and_then(|s| {
+                    let server_ready = s.servers.get(&server_key).is_some_and(|srv| {
+                        srv.generation == server_gen
+                            && srv.phase == Phase::Running
+                            && srv.progress.is_empty()
                     });
+                    if !server_ready {
+                        return None;
+                    }
+                    s.docs
+                        .get(&doc_key_owned)
+                        .filter(|d| d.symbols_seq == seq && d.version == version && !d.dirty)
+                        .map(|d| {
+                            d.subscribers
+                                .iter()
+                                .map(|sub| (sub.app.clone(), sub.buffer_id))
+                                .collect()
+                        })
+                });
                 if let Some(targets) = targets {
-                    let outline = (!outline.is_empty()).then_some(outline);
                     for (app, buffer) in targets {
                         let _ = app.update(cx, |editor, cx| {
-                            editor.set_document_symbols(buffer, outline.clone(), cx)
+                            editor.set_document_symbols(buffer, Some(outline.clone()), cx)
                         });
                     }
                 }
@@ -2833,29 +2891,28 @@ impl LspStore {
         let spawn_key = key.clone();
         let spawn_root = key.root.clone();
         let spawn_task = cx.spawn(async move |cx| {
-            let outcome = cx
-                .background_spawn(async move {
-                    let program = match servers::resolve_on_host(spawn_host.as_ref(), &spawn_spec) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => return SpawnOutcome::Missing,
-                        Err(e) => return SpawnOutcome::Failed(e.to_string()),
-                    };
-                    let mut stdio_spec =
-                        StdioProcessSpec::new(program.to_string_lossy().into_owned())
-                            .args(spawn_spec.args.clone())
-                            .cwd(spawn_root);
-                    for (k, v) in &spawn_spec.env {
-                        stdio_spec = stdio_spec.env(k.clone(), v.clone());
-                    }
-                    match spawn_host.spawn_stdio(stdio_spec) {
-                        Ok(handle) => SpawnOutcome::Started {
-                            label: spawn_spec.display_name.clone(),
-                            handle,
-                        },
-                        Err(e) => SpawnOutcome::Failed(e.to_string()),
-                    }
-                })
-                .await;
+            let outcome = lyrel_ui_base::host_ops::off_thread(move || {
+                let program = match servers::resolve_on_host(spawn_host.as_ref(), &spawn_spec) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return SpawnOutcome::Missing,
+                    Err(e) => return SpawnOutcome::Failed(e.to_string()),
+                };
+                let mut stdio_spec = StdioProcessSpec::new(program.to_string_lossy().into_owned())
+                    .args(spawn_spec.args.clone())
+                    .cwd(spawn_root);
+                for (k, v) in &spawn_spec.env {
+                    stdio_spec = stdio_spec.env(k.clone(), v.clone());
+                }
+                match spawn_host.spawn_stdio(stdio_spec) {
+                    Ok(handle) => SpawnOutcome::Started {
+                        label: spawn_spec.display_name.clone(),
+                        handle,
+                    },
+                    Err(e) => SpawnOutcome::Failed(e.to_string()),
+                }
+            })
+            .await
+            .unwrap_or_else(|| SpawnOutcome::Failed("LSP server spawn interrupted".into()));
             cx.update(|cx| {
                 LspStore::update(cx, |store, cx| {
                     store.finish_spawn(&spawn_key, generation, outcome, cx)
@@ -3221,6 +3278,7 @@ impl LspStore {
         let Some(server) = self.servers.get_mut(key) else {
             return;
         };
+        let was_empty = server.progress.is_empty();
         match kind {
             "begin" => {
                 let title = value
@@ -3259,6 +3317,37 @@ impl LspStore {
                 server.progress.remove(&token);
             }
             _ => return,
+        }
+        let is_empty = server.progress.is_empty();
+        if was_empty && !is_empty {
+            // Server entered indexing: cancel in-flight documentSymbol requests and
+            // clear provided symbols so Instant Navigation takes over immediately.
+            let mut targets = Vec::new();
+            for doc in self.docs.values_mut() {
+                if doc.servers.contains(key) {
+                    doc.symbols_seq += 1;
+                    doc.symbols_task = None;
+                    for sub in &doc.subscribers {
+                        targets.push((sub.app.clone(), sub.buffer_id));
+                    }
+                }
+            }
+            for (app, buffer) in targets {
+                let _ = app.update(cx, |editor, cx| {
+                    editor.set_document_symbols(buffer, None, cx);
+                });
+            }
+        } else if !was_empty && is_empty {
+            // Indexing finished: refresh authoritative LSP symbols for attached docs.
+            let doc_keys: Vec<DocKey> = self
+                .docs
+                .iter()
+                .filter(|(_, d)| d.servers.contains(key))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for doc_key in &doc_keys {
+                self.refresh_symbols(doc_key, cx);
+            }
         }
         self.notify_docs_of(key, cx);
     }

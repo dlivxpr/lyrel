@@ -440,8 +440,11 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub editor_diff_syntax_highlight: bool,
     /// Global default Language Server Activation Mode for local workspaces
-    /// (`on_demand` default, `auto`, or `off`).
-    #[serde(default, deserialize_with = "de_lenient")]
+    /// (`auto` default, `on_demand`, or `off`).
+    #[serde(
+        default = "default_lsp_local_mode",
+        deserialize_with = "de_lsp_local_mode"
+    )]
     pub lsp_local_mode: LspActivationMode,
     /// Global default Language Server Activation Mode for remote workspaces
     /// (`on_demand` default, `auto`, or `off`).
@@ -1175,7 +1178,7 @@ impl Default for Config {
             editor_format_on_save: false,
             editor_semantic_tokens: SemanticTokensMode::Combined,
             editor_diff_syntax_highlight: true,
-            lsp_local_mode: LspActivationMode::OnDemand,
+            lsp_local_mode: default_lsp_local_mode(),
             lsp_remote_mode: LspActivationMode::OnDemand,
             lsp_idle_shutdown_secs: default_lsp_idle_shutdown_secs(),
             lsp_servers: BTreeMap::new(),
@@ -2050,6 +2053,21 @@ fn apply_legacy_editor_lsp_migration(cfg: &mut Config, raw_json: &str) {
             cfg.lsp_remote_mode = LspActivationMode::Off;
         }
     }
+}
+
+fn default_lsp_local_mode() -> LspActivationMode {
+    LspActivationMode::Auto
+}
+
+fn de_lsp_local_mode<'de, D>(deserializer: D) -> Result<LspActivationMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(LspActivationMode::deserialize(&value).unwrap_or_else(|e| {
+        log::warn!("ignoring invalid config value {value}: {e}; using default");
+        default_lsp_local_mode()
+    }))
 }
 
 fn default_lsp_idle_shutdown_secs() -> Option<u64> {
@@ -4069,7 +4087,7 @@ mod tests {
         assert!(!cfg.editor_format_on_save);
         assert_eq!(cfg.editor_semantic_tokens, SemanticTokensMode::Combined);
         assert!(cfg.editor_diff_syntax_highlight);
-        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
         assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
         assert_eq!(cfg.lsp_idle_shutdown_secs, Some(60));
         assert!(cfg.lsp_servers.is_empty());
@@ -4099,13 +4117,31 @@ mod tests {
         assert_eq!(saved["lsp_local_mode"], "off");
         assert_eq!(saved["lsp_remote_mode"], "off");
 
-        // Legacy `editor_lsp: true` keeps the new `on_demand` defaults.
+        // Legacy `editor_lsp: true` keeps the local `auto` and remote `on_demand` defaults.
         std::fs::write(&path, r#"{"editor_lsp": true}"#).unwrap();
         let (cfg, outcome) = Config::load_from(&path);
         assert_eq!(outcome, LoadOutcome::Parsed);
-        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
         assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
         assert!(cfg.editor_lsp_enabled());
+
+        // Missing mode fields deserialize to local `auto` and remote `on_demand`;
+        // invalid values also fall back to their respective defaults.
+        std::fs::write(&path, r#"{}"#).unwrap();
+        let (cfg, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+
+        std::fs::write(
+            &path,
+            r#"{"lsp_local_mode": "bogus", "lsp_remote_mode": "bogus"}"#,
+        )
+        .unwrap();
+        let (cfg, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
 
         // Explicit new modes win over a leftover legacy `editor_lsp: false`.
         std::fs::write(

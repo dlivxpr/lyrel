@@ -20,15 +20,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
-use gpui_kit::component::Rope;
 use gpui_kit::component::highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter};
 use gpui_kit::component::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
     InputHighlighterFactory,
 };
+use gpui_kit::component::{Rope, RopeExt as _};
 use gpui_kit::{Context, HighlightStyle, SharedString, Task, Window};
 use syntect::parsing::{
     ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet,
@@ -117,18 +118,104 @@ contexts:
       pop: true
 "#;
 
-/// Deserialized once on first TextMate highlight and shared across all buffers.
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(|| {
+fn build_syntax_set() -> SyntaxSet {
     let mut builder = two_face::syntax::extra_newlines().into_builder();
     if let Ok(ps) = SyntaxDefinition::load_from_str(POWERSHELL_SYNTAX, true, None) {
         builder.add(ps);
     }
     builder.build()
-});
+}
+
+struct SyntectBundle {
+    syntaxes: OnceLock<SyntaxSet>,
+    warmup_started: AtomicBool,
+    waiters: parking_lot::Mutex<Vec<smol::channel::Sender<()>>>,
+}
+
+impl SyntectBundle {
+    fn new() -> Self {
+        Self {
+            syntaxes: OnceLock::new(),
+            warmup_started: AtomicBool::new(false),
+            waiters: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn try_get(&self) -> Option<&SyntaxSet> {
+        self.syntaxes.get()
+    }
+
+    fn get_or_init(&self) -> &SyntaxSet {
+        let syntaxes = self.syntaxes.get_or_init(build_syntax_set);
+        self.notify_waiters();
+        syntaxes
+    }
+
+    fn notify_waiters(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.lock());
+        for tx in waiters {
+            let _ = tx.try_send(());
+        }
+    }
+
+    fn subscribe_ready(&self) -> Option<smol::channel::Receiver<()>> {
+        if self.syntaxes.get().is_some() {
+            return None;
+        }
+        let mut waiters = self.waiters.lock();
+        if self.syntaxes.get().is_some() {
+            return None;
+        }
+        let (tx, rx) = smol::channel::bounded(1);
+        waiters.push(tx);
+        Some(rx)
+    }
+
+    fn warmup(self: &Arc<Self>) {
+        if self.syntaxes.get().is_some() {
+            return;
+        }
+        if self
+            .warmup_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let bundle = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("lyrel-syntect-warmup".to_string())
+            .spawn(move || {
+                let _ = bundle.get_or_init();
+            });
+    }
+}
+
+/// Shared TextMate syntax bundle warmed up asynchronously off the UI thread.
+static GLOBAL_SYNTECT_BUNDLE: LazyLock<Arc<SyntectBundle>> =
+    LazyLock::new(|| Arc::new(SyntectBundle::new()));
+
+/// Starts deserializing the TextMate/Syntect syntax bundle on a background
+/// thread if it has not been warmed up yet. Safe to call multiple times.
+pub fn warmup_syntect_bundle() {
+    GLOBAL_SYNTECT_BUNDLE.warmup();
+}
+
+/// Returns `true` if the TextMate/Syntect syntax bundle has finished warming up.
+pub fn is_syntect_bundle_ready() -> bool {
+    GLOBAL_SYNTECT_BUNDLE.try_get().is_some()
+}
 
 const TS_SYNC_PARSE_TIMEOUT: Duration = Duration::from_millis(2);
 const TS_SYNC_PARSE_MAX_BYTES: usize = 256 * 1024;
-const SYNTECT_SYNC_PARSE_MAX_BYTES: usize = 64 * 1024;
+const TS_FOLD_MAX_BYTES: usize = 512 * 1024;
+const TS_FOLD_MAX_LINES: usize = 10_000;
+const TS_MAX_BG_EDIT_LOG: usize = 512;
+const SYNTECT_FRAME_LINE_BUDGET: usize = 256;
+const SYNTECT_VIEWPORT_LOOKBACK_LINES: usize = 128;
+const SYNTECT_MAX_LINE_BYTES: usize = 4096;
+const SYNTECT_FOLD_MAX_BYTES: usize = 256 * 1024;
+const SYNTECT_FOLD_MAX_LINES: usize = 5_000;
 const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Ordered, non-overlapping semantic capture spans.
@@ -536,7 +623,11 @@ pub fn has_highlighter(language: &str) -> bool {
 /// fall back to pure-Rust TextMate/Syntect highlighting mapped onto the active
 /// [`HighlightStyleResolver`].
 pub fn hybrid_highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|language| {
+    hybrid_highlighter_factory_with_bundle(GLOBAL_SYNTECT_BUNDLE.clone())
+}
+
+fn hybrid_highlighter_factory_with_bundle(bundle: Arc<SyntectBundle>) -> InputHighlighterFactory {
+    Rc::new(move |language| {
         let canonical = canonical_language_name(language);
         if canonical == "text" {
             return None;
@@ -546,9 +637,26 @@ pub fn hybrid_highlighter_factory() -> InputHighlighterFactory {
                 Box::new(TreeSitterInputHighlighter::new(&canonical)) as Box<dyn InputHighlighter>
             );
         }
-        find_syntect_syntax(&canonical).map(|syntax| {
-            Box::new(SyntectInputHighlighter::new(&canonical, syntax)) as Box<dyn InputHighlighter>
-        })
+        if let Some(syntaxes) = bundle.try_get() {
+            return find_syntect_syntax_index(syntaxes, &canonical).map(|syntax_index| {
+                Box::new(SyntectInputHighlighter::new(
+                    &canonical,
+                    bundle.clone(),
+                    Some(syntax_index),
+                    true,
+                )) as Box<dyn InputHighlighter>
+            });
+        }
+        // Bundle is still cold: kick off background warmup and return a
+        // pending highlighter that attaches asynchronously without blocking
+        // the UI thread.
+        bundle.warmup();
+        Some(Box::new(SyntectInputHighlighter::new(
+            &canonical,
+            bundle.clone(),
+            None,
+            false,
+        )) as Box<dyn InputHighlighter>)
     })
 }
 
@@ -607,6 +715,72 @@ pub fn highlight_code_lines(
     split_spans_by_line(text, &spans)
 }
 
+fn is_excluded_lexical_capture(name: &str) -> bool {
+    name == "comment"
+        || name.starts_with("comment.")
+        || name == "string"
+        || name.starts_with("string.")
+}
+
+struct ExcludedCaptureClassifier;
+
+impl HighlightStyleResolver for ExcludedCaptureClassifier {
+    fn style(&self, name: &str) -> Option<HighlightStyle> {
+        is_excluded_lexical_capture(name).then(|| HighlightStyle {
+            color: Some(gpui_kit::black()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Returns ordered, non-overlapping byte ranges classified as comments or
+/// string literals by the hybrid Tree-sitter + TextMate syntax highlighter.
+///
+/// Returns `None` when `language` is plain text or has no grammar, allowing
+/// callers to distinguish "no grammar" from "valid grammar with zero
+/// comments/strings".
+pub fn lexical_excluded_ranges(language: &str, text: &str) -> Option<Vec<Range<usize>>> {
+    let canonical = canonical_language_name(language);
+    if canonical == "text" {
+        return None;
+    }
+    if text.is_empty() {
+        return (has_tree_sitter_grammar(&canonical) || find_syntect_syntax(&canonical).is_some())
+            .then(Vec::new);
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut push_merged = |range: Range<usize>| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end >= range.start
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            ranges.push(range);
+        }
+    };
+    if has_tree_sitter_grammar(&canonical) {
+        let rope = Rope::from(text);
+        let mut highlighter = SyntaxHighlighter::new(&canonical);
+        highlighter.update(None, &rope, None);
+        for (range, style) in highlighter.styles(&(0..text.len()), &ExcludedCaptureClassifier) {
+            if style.color.is_some() {
+                push_merged(range);
+            }
+        }
+        return Some(ranges);
+    }
+    let syntax = find_syntect_syntax(&canonical)?;
+    for (range, name) in parse_syntect(syntax, text) {
+        if is_excluded_lexical_capture(name) {
+            push_merged(range);
+        }
+    }
+    Some(ranges)
+}
+
 /// Slices document-level byte-range style runs into per-line local byte ranges.
 fn split_spans_by_line(
     text: &str,
@@ -649,7 +823,14 @@ fn split_spans_by_line(
 
 /// Resolves a `two-face` / `syntect` syntax definition for `language`.
 fn find_syntect_syntax(language: &str) -> Option<&'static SyntaxReference> {
-    let syntaxes = &*SYNTAXES;
+    let syntaxes = GLOBAL_SYNTECT_BUNDLE.get_or_init();
+    find_syntect_syntax_in(syntaxes, language)
+}
+
+fn find_syntect_syntax_in<'a>(
+    syntaxes: &'a SyntaxSet,
+    language: &str,
+) -> Option<&'a SyntaxReference> {
     let canonical = canonical_language_name(language);
     if canonical == "text" {
         return None;
@@ -696,12 +877,82 @@ fn find_syntect_syntax(language: &str) -> Option<&'static SyntaxReference> {
         .filter(|syntax| syntax.name != "Plain Text")
 }
 
+fn find_syntect_syntax_index(syntaxes: &SyntaxSet, language: &str) -> Option<usize> {
+    let syntax = find_syntect_syntax_in(syntaxes, language)?;
+    syntaxes
+        .syntaxes()
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, syntax))
+}
+
 // ---------------------------------------------------------------------------
 // Tier 1: Tree-sitter InputHighlighter
 // ---------------------------------------------------------------------------
 
+struct BackgroundTreeSitter {
+    highlighter: SyntaxHighlighter,
+    revision: u64,
+    has_valid_tree: bool,
+}
+
+#[derive(Default)]
+struct TreeSitterEditHistory {
+    revision: u64,
+    full_reset_rev: Option<u64>,
+    edits: Vec<(u64, InputEdit)>,
+}
+
+impl TreeSitterEditHistory {
+    fn record_full_reset(&mut self) -> u64 {
+        self.revision += 1;
+        self.full_reset_rev = Some(self.revision);
+        self.edits.clear();
+        self.revision
+    }
+
+    fn record_edit(&mut self, edit: InputEdit) -> u64 {
+        self.revision += 1;
+        if self.edits.len() >= TS_MAX_BG_EDIT_LOG {
+            self.full_reset_rev = Some(self.revision);
+            self.edits.clear();
+        } else {
+            self.edits.push((self.revision, edit));
+        }
+        self.revision
+    }
+
+    fn record_batch(&mut self, edits: &[InputEdit]) -> u64 {
+        self.revision += 1;
+        if edits.is_empty() {
+            return self.revision;
+        }
+        if self.edits.len().saturating_add(edits.len()) > TS_MAX_BG_EDIT_LOG {
+            self.full_reset_rev = Some(self.revision);
+            self.edits.clear();
+        } else {
+            for &edit in edits {
+                self.edits.push((self.revision, edit));
+            }
+        }
+        self.revision
+    }
+
+    fn prune_up_to(&mut self, revision: u64) {
+        self.edits.retain(|(rev, _)| *rev > revision);
+        if self
+            .full_reset_rev
+            .is_some_and(|reset_rev| reset_rev <= revision)
+        {
+            self.full_reset_rev = None;
+        }
+    }
+}
+
 struct TreeSitterInputHighlighter {
     inner: Rc<RefCell<SyntaxHighlighter>>,
+    inner_has_valid_tree: Rc<RefCell<bool>>,
+    bg: Arc<Mutex<Option<BackgroundTreeSitter>>>,
+    history: Rc<RefCell<TreeSitterEditHistory>>,
     parse_task: Rc<RefCell<Option<Task<()>>>>,
 }
 
@@ -709,6 +960,9 @@ impl TreeSitterInputHighlighter {
     fn new(language: &str) -> Self {
         Self {
             inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
+            inner_has_valid_tree: Rc::new(RefCell::new(false)),
+            bg: Arc::new(Mutex::new(None)),
+            history: Rc::new(RefCell::new(TreeSitterEditHistory::default())),
             parse_task: Rc::new(RefCell::new(None)),
         }
     }
@@ -716,37 +970,104 @@ impl TreeSitterInputHighlighter {
     fn finish_update(
         &mut self,
         completed: bool,
+        target_rev: u64,
         text: &Rope,
         folding: bool,
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
         if completed {
+            *self.inner_has_valid_tree.borrow_mut() = true;
             self.parse_task.borrow_mut().take();
             return;
         }
 
         let highlighter = self.inner.clone();
+        let inner_has_valid_tree = self.inner_has_valid_tree.clone();
+        let bg = self.bg.clone();
+        let history = self.history.clone();
         let parse_task = self.parse_task.clone();
         let language = highlighter.borrow().language().clone();
+        let compute_folds = folding && tree_sitter_folding_allowed(text);
+        let (snapshot_full_reset, snapshot_edits) = {
+            let h = history.borrow();
+            (h.full_reset_rev, h.edits.clone())
+        };
         let text = text.clone();
 
         let task = cx.spawn_in(window, async move |entity, cx| {
             cx.background_executor().timer(PARSE_DEBOUNCE).await;
-            let (bg, folds) = cx
+            let bg_for_parse = bg.clone();
+            let folds = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut bg = SyntaxHighlighter::new(&language);
-                    bg.update(None, &text, None);
-                    let folds = if folding {
-                        bg.tree().map(extract_fold_ranges).unwrap_or_default()
+                    let mut guard = bg_for_parse.lock().unwrap_or_else(|e| e.into_inner());
+                    let worker = guard.get_or_insert_with(|| BackgroundTreeSitter {
+                        highlighter: SyntaxHighlighter::new(&language),
+                        revision: 0,
+                        has_valid_tree: false,
+                    });
+
+                    if worker.revision < target_rev {
+                        let needs_full_reset = !worker.has_valid_tree
+                            || worker.highlighter.tree().is_none()
+                            || snapshot_full_reset
+                                .is_some_and(|reset_rev| reset_rev > worker.revision);
+                        if needs_full_reset {
+                            if worker.highlighter.text() == &text {
+                                worker.highlighter.edit_tree(None, &different_rope(&text));
+                            }
+                            worker.highlighter.update(None, &text, None);
+                        } else {
+                            let edits_to_apply: Vec<InputEdit> = snapshot_edits
+                                .iter()
+                                .filter(|(rev, _)| *rev > worker.revision && *rev <= target_rev)
+                                .map(|(_, edit)| *edit)
+                                .collect();
+                            if let Some((&last_edit, earlier_edits)) = edits_to_apply.split_last() {
+                                if !earlier_edits.is_empty() {
+                                    let scratch = different_rope(&text);
+                                    for &edit in earlier_edits {
+                                        worker.highlighter.edit_tree(Some(edit), &scratch);
+                                    }
+                                }
+                                worker.highlighter.update(Some(last_edit), &text, None);
+                            } else if worker.highlighter.text() != &text {
+                                worker.highlighter.update(None, &text, None);
+                            }
+                        }
+                        worker.has_valid_tree = true;
+                        worker.revision = target_rev;
+                    }
+
+                    if compute_folds {
+                        worker
+                            .highlighter
+                            .tree()
+                            .map(extract_fold_ranges)
+                            .unwrap_or_default()
                     } else {
                         Vec::new()
-                    };
-                    (bg, folds)
+                    }
                 })
                 .await;
-            *highlighter.borrow_mut() = bg;
+
+            if history.borrow().revision != target_rev {
+                return;
+            }
+            {
+                let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(worker) = guard.as_mut()
+                    && worker.revision == target_rev
+                {
+                    std::mem::swap(&mut *highlighter.borrow_mut(), &mut worker.highlighter);
+                    std::mem::swap(
+                        &mut *inner_has_valid_tree.borrow_mut(),
+                        &mut worker.has_valid_tree,
+                    );
+                    history.borrow_mut().prune_up_to(target_rev);
+                }
+            }
             let _ = entity.update(cx, |state, cx| {
                 state.apply_highlighter_fold_candidates(folds, cx);
             });
@@ -769,6 +1090,13 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         cx: &mut Context<EditorState>,
     ) {
         let edit = edit.map(to_tree_sitter_edit);
+        let target_rev = match edit {
+            Some(ts_edit) => self.history.borrow_mut().record_edit(ts_edit),
+            None => {
+                *self.inner_has_valid_tree.borrow_mut() = false;
+                self.history.borrow_mut().record_full_reset()
+            }
+        };
         let completed = {
             let mut highlighter = self.inner.borrow_mut();
             if text.len() > TS_SYNC_PARSE_MAX_BYTES {
@@ -778,7 +1106,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
                 highlighter.update(edit, text, Some(TS_SYNC_PARSE_TIMEOUT))
             }
         };
-        self.finish_update(completed, text, folding, window, cx);
+        self.finish_update(completed, target_rev, text, folding, window, cx);
     }
 
     fn update_batch(
@@ -791,23 +1119,33 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         let Some((_, text)) = edits.last() else {
             return;
         };
+        let ts_edits: Vec<InputEdit> = edits
+            .iter()
+            .map(|(edit, _)| to_tree_sitter_edit(*edit))
+            .collect();
+        let target_rev = self.history.borrow_mut().record_batch(&ts_edits);
         let completed = {
             let mut highlighter = self.inner.borrow_mut();
             if text.len() > TS_SYNC_PARSE_MAX_BYTES {
-                for (edit, _) in edits {
-                    highlighter.edit_tree(Some(to_tree_sitter_edit(*edit)), text);
+                for &edit in &ts_edits {
+                    highlighter.edit_tree(Some(edit), text);
                 }
                 false
-            } else {
-                // Apply all edits to the tree, then perform one incremental reparse.
-                for (edit, _) in edits.iter().take(edits.len().saturating_sub(1)) {
-                    highlighter.edit_tree(Some(to_tree_sitter_edit(*edit)), text);
+            } else if let Some((&last_edit, earlier_edits)) = ts_edits.split_last() {
+                // Apply earlier edits using a distinct scratch rope so `update`
+                // does not short-circuit on `self.text == text` before parsing.
+                if !earlier_edits.is_empty() {
+                    let scratch = different_rope(text);
+                    for &edit in earlier_edits {
+                        highlighter.edit_tree(Some(edit), &scratch);
+                    }
                 }
-                let last_edit = edits.last().map(|(e, _)| to_tree_sitter_edit(*e));
-                highlighter.update(last_edit, text, Some(TS_SYNC_PARSE_TIMEOUT))
+                highlighter.update(Some(last_edit), text, Some(TS_SYNC_PARSE_TIMEOUT))
+            } else {
+                true
             }
         };
-        self.finish_update(completed, text, folding, window, cx);
+        self.finish_update(completed, target_rev, text, folding, window, cx);
     }
 
     fn styles(
@@ -818,7 +1156,10 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         self.inner.borrow().styles(range, resolver)
     }
 
-    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if !tree_sitter_folding_allowed(text) {
+            return Vec::new();
+        }
         self.inner
             .borrow()
             .tree()
@@ -826,12 +1167,29 @@ impl InputHighlighter for TreeSitterInputHighlighter {
             .unwrap_or_default()
     }
 
-    fn fold_ranges_for_edit(&self, range: Range<usize>, _: &Rope) -> Vec<FoldRange> {
+    fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
+        if !tree_sitter_folding_allowed(text) {
+            return Vec::new();
+        }
         self.inner
             .borrow()
             .tree()
             .map(|tree| extract_fold_ranges_in_range(tree, range))
             .unwrap_or_default()
+    }
+}
+
+fn tree_sitter_folding_allowed(text: &Rope) -> bool {
+    text.len() <= TS_FOLD_MAX_BYTES && text.lines_len() <= TS_FOLD_MAX_LINES
+}
+
+/// Returns a tiny `Rope` guaranteed not to equal `target`, used when applying
+/// intermediate `edit_tree` calls before a final incremental `update`.
+fn different_rope(target: &Rope) -> Rope {
+    if target.len() == 0 {
+        Rope::from(" ")
+    } else {
+        Rope::new()
     }
 }
 
@@ -885,23 +1243,307 @@ fn extract_fold_ranges_in_range(
 // Tier 2: TextMate / Syntect InputHighlighter
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct LineParseState {
+    parse_state: ParseState,
+    scope_stack: ScopeStack,
+}
+
+impl LineParseState {
+    fn initial(syntax: &SyntaxReference) -> Self {
+        Self {
+            parse_state: ParseState::new(syntax),
+            scope_stack: ScopeStack::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedLine {
+    /// Line-relative semantic capture spans `(start..end, capture_name)`.
+    spans: Highlights,
+    /// Lexical state after parsing this line (input state for `line + 1`).
+    end_state: LineParseState,
+}
+
+struct ViewportLookbackCache {
+    generation: u64,
+    base_line: usize,
+    lines: Vec<CachedLine>,
+}
+
+struct SyntectCache {
+    text: Rope,
+    syntax_index: Option<usize>,
+    syntax_resolved: bool,
+    lines: Vec<CachedLine>,
+    lookback: Option<ViewportLookbackCache>,
+    scope_names: HashMap<Scope, Option<&'static str>>,
+    generation: u64,
+}
+
+impl SyntectCache {
+    fn new(syntax_index: Option<usize>, syntax_resolved: bool) -> Self {
+        Self {
+            text: Rope::new(),
+            syntax_index,
+            syntax_resolved,
+            lines: Vec::new(),
+            lookback: None,
+            scope_names: HashMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+fn should_compute_syntect_folds(folding: bool, text: &Rope) -> bool {
+    folding && text.len() <= SYNTECT_FOLD_MAX_BYTES && text.lines_len() <= SYNTECT_FOLD_MAX_LINES
+}
+
 struct SyntectInputHighlighter {
     language: SharedString,
-    syntax: &'static SyntaxReference,
-    highlights: Rc<RefCell<Highlights>>,
+    bundle: Arc<SyntectBundle>,
+    max_line_bytes: usize,
+    cache: Rc<RefCell<SyntectCache>>,
     folds: Rc<RefCell<Vec<FoldRange>>>,
     parse_task: Option<Task<()>>,
 }
 
 impl SyntectInputHighlighter {
-    fn new(language: &str, syntax: &'static SyntaxReference) -> Self {
+    fn new(
+        language: &str,
+        bundle: Arc<SyntectBundle>,
+        syntax_index: Option<usize>,
+        syntax_resolved: bool,
+    ) -> Self {
         Self {
             language: language.to_owned().into(),
-            syntax,
-            highlights: Rc::default(),
+            bundle,
+            max_line_bytes: SYNTECT_MAX_LINE_BYTES,
+            cache: Rc::new(RefCell::new(SyntectCache::new(
+                syntax_index,
+                syntax_resolved,
+            ))),
             folds: Rc::default(),
             parse_task: None,
         }
+    }
+
+    fn apply_invalidation(
+        &mut self,
+        earliest_line: usize,
+        text: &Rope,
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let compute_folds = should_compute_syntect_folds(folding, text);
+        let max_line_bytes = self.max_line_bytes;
+
+        if !compute_folds {
+            self.folds.borrow_mut().clear();
+        }
+
+        // If the syntax bundle is still warming up off the UI thread, record
+        // the latest buffer snapshot and attach asynchronously once ready.
+        let Some(syntaxes) = self.bundle.try_get() else {
+            let generation = {
+                let mut cache = self.cache.borrow_mut();
+                cache.generation = cache.generation.wrapping_add(1);
+                cache.text = text.clone();
+                cache.lines.clear();
+                cache.lookback = None;
+                cache.generation
+            };
+            let ready_rx = self.bundle.subscribe_ready();
+            self.bundle.warmup();
+
+            let bundle = self.bundle.clone();
+            let language = self.language.clone();
+            let cache_rc = self.cache.clone();
+            let folds_rc = self.folds.clone();
+            let text = text.clone();
+            self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
+                if let Some(rx) = ready_rx {
+                    let _ = rx.recv().await;
+                }
+                let (syntax_index, parsed, folded) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let syntaxes = bundle.get_or_init();
+                        let Some(syntax_index) =
+                            find_syntect_syntax_index(syntaxes, language.as_ref())
+                        else {
+                            return (None, Vec::new(), Vec::new());
+                        };
+                        let syntax = &syntaxes.syntaxes()[syntax_index];
+                        let total_lines = text.lines_len();
+                        let mut state = LineParseState::initial(syntax);
+                        let mut names = HashMap::new();
+                        let mut lines = Vec::with_capacity(total_lines);
+                        for line_idx in 0..total_lines {
+                            let line = rope_line_str(&text, line_idx);
+                            let spans = parse_syntect_line(
+                                &line,
+                                &mut state,
+                                syntaxes,
+                                &mut names,
+                                max_line_bytes,
+                            );
+                            lines.push(CachedLine {
+                                spans,
+                                end_state: state.clone(),
+                            });
+                        }
+                        let folded = if compute_folds {
+                            brace_fold_ranges(&text.to_string())
+                        } else {
+                            Vec::new()
+                        };
+                        (Some(syntax_index), lines, folded)
+                    })
+                    .await;
+
+                let applied = {
+                    let mut cache = cache_rc.borrow_mut();
+                    cache.syntax_index = syntax_index;
+                    cache.syntax_resolved = true;
+                    if cache.generation == generation {
+                        cache.lines = parsed;
+                        cache.lookback = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if applied {
+                    *folds_rc.borrow_mut() = folded.clone();
+                    let _ = entity.update(cx, |state, cx| {
+                        state.apply_highlighter_fold_candidates(folded, cx);
+                    });
+                }
+            }));
+            return;
+        };
+
+        let syntax_index = {
+            let mut cache = self.cache.borrow_mut();
+            if !cache.syntax_resolved {
+                cache.syntax_index = find_syntect_syntax_index(syntaxes, self.language.as_ref());
+                cache.syntax_resolved = true;
+            }
+            cache.syntax_index
+        };
+
+        let Some(syntax_index) = syntax_index else {
+            self.parse_task = None;
+            let mut cache = self.cache.borrow_mut();
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.text = text.clone();
+            cache.lines.clear();
+            cache.lookback = None;
+            self.folds.borrow_mut().clear();
+            return;
+        };
+
+        let syntax = &syntaxes.syntaxes()[syntax_index];
+        let (generation, start_line, start_state, total_lines) = {
+            let mut cache = self.cache.borrow_mut();
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.text = text.clone();
+            cache.lines.truncate(earliest_line);
+            cache.lookback = None;
+            step_syntect_lines(
+                &mut cache,
+                syntax,
+                syntaxes,
+                SYNTECT_FRAME_LINE_BUDGET,
+                max_line_bytes,
+            );
+            let total_lines = cache.text.lines_len();
+            let start_line = cache.lines.len();
+            let start_state = cache
+                .lines
+                .last()
+                .map(|line| line.end_state.clone())
+                .unwrap_or_else(|| LineParseState::initial(syntax));
+            (cache.generation, start_line, start_state, total_lines)
+        };
+
+        if start_line >= total_lines {
+            self.parse_task = None;
+            *self.folds.borrow_mut() = if compute_folds {
+                brace_fold_ranges(&text.to_string())
+            } else {
+                Vec::new()
+            };
+            return;
+        }
+
+        let bundle = self.bundle.clone();
+        let cache_rc = self.cache.clone();
+        let folds_rc = self.folds.clone();
+        let text = text.clone();
+        self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
+            cx.background_executor().timer(PARSE_DEBOUNCE).await;
+            let (parsed_tail, folded) = cx
+                .background_executor()
+                .spawn(async move {
+                    let syntaxes = bundle.get_or_init();
+                    let mut state = start_state;
+                    let mut names = HashMap::new();
+                    let mut tail = Vec::with_capacity(total_lines.saturating_sub(start_line));
+                    for line_idx in start_line..total_lines {
+                        let line = rope_line_str(&text, line_idx);
+                        let spans = parse_syntect_line(
+                            &line,
+                            &mut state,
+                            syntaxes,
+                            &mut names,
+                            max_line_bytes,
+                        );
+                        tail.push(CachedLine {
+                            spans,
+                            end_state: state.clone(),
+                        });
+                    }
+                    let folded = if compute_folds {
+                        brace_fold_ranges(&text.to_string())
+                    } else {
+                        Vec::new()
+                    };
+                    (tail, folded)
+                })
+                .await;
+
+            let applied = {
+                let mut cache = cache_rc.borrow_mut();
+                if cache.generation == generation {
+                    if cache.lines.len() <= start_line {
+                        let skip = start_line.saturating_sub(cache.lines.len());
+                        if skip == 0 {
+                            cache.lines.extend(parsed_tail);
+                        }
+                    } else {
+                        let already = cache.lines.len() - start_line;
+                        if already < parsed_tail.len() {
+                            cache.lines.extend(parsed_tail.into_iter().skip(already));
+                        }
+                    }
+                    cache.lookback = None;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if applied {
+                *folds_rc.borrow_mut() = folded.clone();
+                let _ = entity.update(cx, |state, cx| {
+                    state.apply_highlighter_fold_candidates(folded, cx);
+                });
+            }
+        }));
     }
 }
 
@@ -918,46 +1560,26 @@ impl InputHighlighter for SyntectInputHighlighter {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        if let Some(edit) = edit {
-            shift_highlights(&mut self.highlights.borrow_mut(), &edit);
-        }
+        let earliest_line = edit.map_or(0, |e| e.start_position.row);
+        self.apply_invalidation(earliest_line, text, folding, window, cx);
+    }
 
-        if text.len() <= SYNTECT_SYNC_PARSE_MAX_BYTES {
-            self.parse_task = None;
-            let text = text.to_string();
-            *self.highlights.borrow_mut() = parse_syntect(self.syntax, &text);
-            *self.folds.borrow_mut() = if folding {
-                brace_fold_ranges(&text)
-            } else {
-                Vec::new()
-            };
+    fn update_batch(
+        &mut self,
+        edits: &[(BaseInputEdit, Rope)],
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let Some((_, text)) = edits.last() else {
             return;
-        }
-
-        let syntax = self.syntax;
-        let highlights = self.highlights.clone();
-        let folds = self.folds.clone();
-        let text = text.clone();
-        self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
-            cx.background_executor().timer(PARSE_DEBOUNCE).await;
-            let (parsed, folded) = cx
-                .background_executor()
-                .spawn(async move {
-                    let text = text.to_string();
-                    let folded = if folding {
-                        brace_fold_ranges(&text)
-                    } else {
-                        Vec::new()
-                    };
-                    (parse_syntect(syntax, &text), folded)
-                })
-                .await;
-            *highlights.borrow_mut() = parsed;
-            *folds.borrow_mut() = folded.clone();
-            let _ = entity.update(cx, |state, cx| {
-                state.apply_highlighter_fold_candidates(folded, cx);
-            });
-        }));
+        };
+        let earliest_line = edits
+            .iter()
+            .map(|(edit, _)| edit.start_position.row)
+            .min()
+            .unwrap_or(0);
+        self.apply_invalidation(earliest_line, text, folding, window, cx);
     }
 
     fn styles(
@@ -965,23 +1587,124 @@ impl InputHighlighter for SyntectInputHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        resolve_styles(&self.highlights.borrow(), range, resolver)
+        let mut cache_guard = self.cache.borrow_mut();
+        let cache = &mut *cache_guard;
+        let doc_len = cache.text.len();
+        let clamped_start = range.start.min(doc_len);
+        let clamped_end = range.end.min(doc_len);
+        if clamped_start >= clamped_end {
+            return resolve_cached_line_styles(&cache.text, &cache.lines, 0, range, resolver);
+        }
+
+        let Some(syntaxes) = self.bundle.try_get() else {
+            return resolve_cached_line_styles(&cache.text, &[], 0, range, resolver);
+        };
+        if !cache.syntax_resolved {
+            cache.syntax_index = find_syntect_syntax_index(syntaxes, self.language.as_ref());
+            cache.syntax_resolved = true;
+        }
+        let Some(syntax_index) = cache.syntax_index else {
+            return resolve_cached_line_styles(&cache.text, &[], 0, range, resolver);
+        };
+        let syntax = &syntaxes.syntaxes()[syntax_index];
+
+        let start_line = cache.text.offset_to_point(clamped_start).row;
+        let end_line = cache.text.offset_to_point(clamped_end - 1).row;
+        let cached_len = cache.lines.len();
+
+        if end_line < cached_len {
+            return resolve_cached_line_styles(&cache.text, &cache.lines, 0, range, resolver);
+        }
+
+        if end_line < cached_len + SYNTECT_FRAME_LINE_BUDGET {
+            let needed = (end_line + 1).saturating_sub(cached_len);
+            step_syntect_lines(cache, syntax, syntaxes, needed, self.max_line_bytes);
+            return resolve_cached_line_styles(&cache.text, &cache.lines, 0, range, resolver);
+        }
+
+        let cache_hit = cache.lookback.as_ref().is_some_and(|lb| {
+            lb.generation == cache.generation
+                && lb.base_line <= start_line
+                && end_line < lb.base_line + lb.lines.len()
+        });
+        if !cache_hit {
+            let lookback_start = start_line.saturating_sub(SYNTECT_VIEWPORT_LOOKBACK_LINES);
+            let mut state = if lookback_start > 0 && lookback_start <= cache.lines.len() {
+                cache.lines[lookback_start - 1].end_state.clone()
+            } else {
+                LineParseState::initial(syntax)
+            };
+            let mut lookback_lines = Vec::with_capacity(end_line - lookback_start + 1);
+            for line_idx in lookback_start..=end_line {
+                let line = rope_line_str(&cache.text, line_idx);
+                let spans = parse_syntect_line(
+                    &line,
+                    &mut state,
+                    syntaxes,
+                    &mut cache.scope_names,
+                    self.max_line_bytes,
+                );
+                lookback_lines.push(CachedLine {
+                    spans,
+                    end_state: state.clone(),
+                });
+            }
+            cache.lookback = Some(ViewportLookbackCache {
+                generation: cache.generation,
+                base_line: lookback_start,
+                lines: lookback_lines,
+            });
+        }
+
+        if let Some(lb) = cache.lookback.as_ref() {
+            return resolve_cached_line_styles(
+                &cache.text,
+                &lb.lines,
+                lb.base_line,
+                range,
+                resolver,
+            );
+        }
+        resolve_cached_line_styles(&cache.text, &cache.lines, 0, range, resolver)
     }
 
-    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if !should_compute_syntect_folds(true, text) {
+            return Vec::new();
+        }
         self.folds.borrow().clone()
     }
 }
 
-/// Runs syntect over `text` and collects merged `(byte_range, capture_name)` runs.
-fn parse_syntect(syntax: &SyntaxReference, text: &str) -> Highlights {
-    let syntaxes = &*SYNTAXES;
-    let mut parser = ParseState::new(syntax);
-    let mut scopes = ScopeStack::new();
-    let mut names = HashMap::<Scope, Option<&'static str>>::new();
-    let mut highlights = Highlights::new();
-    let mut offset = 0;
+fn rope_line_str(rope: &Rope, line_idx: usize) -> std::borrow::Cow<'_, str> {
+    let start = rope.line_start_offset(line_idx);
+    let end = if line_idx + 1 < rope.lines_len() {
+        rope.line_start_offset(line_idx + 1)
+    } else {
+        rope.len()
+    };
+    let slice = rope.slice(start..end);
+    match slice.as_str() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(slice.to_string()),
+    }
+}
 
+fn parse_syntect_line(
+    line: &str,
+    state: &mut LineParseState,
+    syntaxes: &SyntaxSet,
+    names: &mut HashMap<Scope, Option<&'static str>>,
+    max_line_bytes: usize,
+) -> Highlights {
+    if line.len() > max_line_bytes {
+        // Skip tokenizing over-long lines (e.g. minified bundles) while
+        // carrying `(ParseState, ScopeStack)` forward unchanged so enclosing
+        // multi-line comments or strings do not corrupt subsequent lines.
+        return Highlights::new();
+    }
+
+    let mut highlights = Highlights::new();
     let mut push = |range: Range<usize>, scopes: &ScopeStack, highlights: &mut Highlights| {
         if range.is_empty() {
             return;
@@ -1003,19 +1726,138 @@ fn parse_syntect(syntax: &SyntaxReference, text: &str) -> Highlights {
         }
     };
 
-    for line in LinesWithEndings::from(text) {
-        if let Ok(operations) = parser.parse_line(line, syntaxes) {
-            let mut cursor = 0;
-            for (index, operation) in operations {
-                push(offset + cursor..offset + index, &scopes, &mut highlights);
-                let _ = scopes.apply(&operation);
-                cursor = index;
+    if let Ok(operations) = state.parse_state.parse_line(line, syntaxes) {
+        let mut cursor = 0;
+        for (index, operation) in operations {
+            push(cursor..index, &state.scope_stack, &mut highlights);
+            let _ = state.scope_stack.apply(&operation);
+            cursor = index;
+        }
+        push(cursor..line.len(), &state.scope_stack, &mut highlights);
+    }
+    highlights
+}
+
+fn step_syntect_lines(
+    cache: &mut SyntectCache,
+    syntax: &SyntaxReference,
+    syntaxes: &SyntaxSet,
+    max_lines: usize,
+    max_line_bytes: usize,
+) {
+    let total_lines = cache.text.lines_len();
+    let target = (cache.lines.len() + max_lines).min(total_lines);
+    if cache.lines.len() >= target {
+        return;
+    }
+    let mut state = cache
+        .lines
+        .last()
+        .map(|line| line.end_state.clone())
+        .unwrap_or_else(|| LineParseState::initial(syntax));
+    for line_idx in cache.lines.len()..target {
+        let line = rope_line_str(&cache.text, line_idx);
+        let spans = parse_syntect_line(
+            &line,
+            &mut state,
+            syntaxes,
+            &mut cache.scope_names,
+            max_line_bytes,
+        );
+        cache.lines.push(CachedLine {
+            spans,
+            end_state: state.clone(),
+        });
+    }
+}
+
+fn resolve_cached_line_styles(
+    rope: &Rope,
+    lines: &[CachedLine],
+    base_line: usize,
+    range: &Range<usize>,
+    resolver: &dyn HighlightStyleResolver,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let doc_len = rope.len();
+    let clamped_start = range.start.min(doc_len);
+    let clamped_end = range.end.min(doc_len);
+    let mut runs = Vec::new();
+    let mut cursor = range.start;
+
+    if clamped_start < clamped_end {
+        let start_line = rope.offset_to_point(clamped_start).row;
+        let end_line = rope.offset_to_point(clamped_end - 1).row;
+
+        for line_idx in start_line..=end_line {
+            let Some(rel_idx) = line_idx.checked_sub(base_line) else {
+                continue;
+            };
+            let Some(cached) = lines.get(rel_idx) else {
+                break;
+            };
+            let line_offset = rope.line_start_offset(line_idx);
+            for (local_span, name) in &cached.spans {
+                let start = (line_offset + local_span.start).max(range.start);
+                let end = (line_offset + local_span.end).min(range.end);
+                if start >= end || end <= cursor {
+                    continue;
+                }
+                if cursor < start {
+                    runs.push((cursor..start, HighlightStyle::default()));
+                }
+                let style = resolver.style(name).unwrap_or_default();
+                match runs.last_mut() {
+                    Some((last_range, last_style))
+                        if last_range.end == start && *last_style == style =>
+                    {
+                        last_range.end = end;
+                    }
+                    _ => runs.push((start..end, style)),
+                }
+                cursor = end;
             }
-            push(
-                offset + cursor..offset + line.len(),
-                &scopes,
-                &mut highlights,
-            );
+        }
+    }
+
+    if cursor < range.end {
+        match runs.last_mut() {
+            Some((last_range, last_style))
+                if last_range.end == cursor && *last_style == HighlightStyle::default() =>
+            {
+                last_range.end = range.end;
+            }
+            _ => runs.push((cursor..range.end, HighlightStyle::default())),
+        }
+    }
+    runs
+}
+
+/// Runs syntect over `text` and collects merged `(byte_range, capture_name)` runs.
+fn parse_syntect(syntax: &SyntaxReference, text: &str) -> Highlights {
+    let syntaxes = GLOBAL_SYNTECT_BUNDLE.get_or_init();
+    let mut state = LineParseState::initial(syntax);
+    let mut names = HashMap::<Scope, Option<&'static str>>::new();
+    let mut highlights = Highlights::new();
+    let mut offset = 0;
+
+    for line in LinesWithEndings::from(text) {
+        for (span, name) in parse_syntect_line(
+            line,
+            &mut state,
+            syntaxes,
+            &mut names,
+            SYNTECT_MAX_LINE_BYTES,
+        ) {
+            let range = (offset + span.start)..(offset + span.end);
+            match highlights.last_mut() {
+                Some((last, last_name)) if last.end == range.start && *last_name == name => {
+                    last.end = range.end;
+                }
+                _ => highlights.push((range, name)),
+            }
         }
         offset += line.len();
     }
@@ -1175,22 +2017,6 @@ fn resolve_styles(
     runs
 }
 
-/// Shifts highlight byte ranges after an edit and drops spans overlapping the edit.
-fn shift_highlights(highlights: &mut Highlights, edit: &BaseInputEdit) {
-    let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
-    highlights.retain_mut(|(range, _)| {
-        if range.end <= edit.start_byte {
-            true
-        } else if range.start >= edit.old_end_byte {
-            range.start = range.start.saturating_add_signed(delta);
-            range.end = range.end.saturating_add_signed(delta);
-            true
-        } else {
-            false
-        }
-    });
-}
-
 /// Heuristic brace-based fold candidates for TextMate-highlighted buffers.
 fn brace_fold_ranges(text: &str) -> Vec<FoldRange> {
     let mut starts = Vec::new();
@@ -1236,6 +2062,7 @@ fn brace_fold_ranges(text: &str) -> Vec<FoldRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::AppContext as _;
     use lyrel_ui_base::presentation::build_highlight_theme;
     use lyrel_ui_base::presets;
 
@@ -1394,6 +2221,82 @@ mod tests {
     }
 
     #[test]
+    fn lexical_excluded_ranges_covers_comments_and_strings_across_tiers() {
+        let overlaps = |ranges: &[Range<usize>], start: usize, end: usize| {
+            ranges.iter().any(|r| r.start < end && start < r.end)
+        };
+
+        // Tier 1 (Tree-sitter): Rust line comment, multiline block comment, string literal, and code.
+        let rust = concat!(
+            "// target in line comment\n",
+            "/* multiline\n",
+            "   target in block comment */\n",
+            "let s = \"target in string\";\n",
+            "let x = target();\n",
+        );
+        let excluded = lexical_excluded_ranges("rust", rust).expect("rust grammar");
+        let positions: Vec<usize> = rust.match_indices("target").map(|(i, _)| i).collect();
+        assert_eq!(positions.len(), 4);
+        assert!(overlaps(
+            &excluded,
+            positions[0],
+            positions[0] + "target".len()
+        ));
+        assert!(overlaps(
+            &excluded,
+            positions[1],
+            positions[1] + "target".len()
+        ));
+        assert!(overlaps(
+            &excluded,
+            positions[2],
+            positions[2] + "target".len()
+        ));
+        assert!(
+            !overlaps(&excluded, positions[3], positions[3] + "target".len()),
+            "real code usage must not be excluded: {excluded:?}"
+        );
+
+        // Tier 2 (TextMate / Syntect): PowerShell comment, block comment, string literal, and code.
+        let ps = concat!(
+            "# target in comment\n",
+            "<#\n",
+            "target in block comment\n",
+            "#>\n",
+            "$msg = 'target in string'\n",
+            "target\n",
+        );
+        let ps_excluded = lexical_excluded_ranges("powershell", ps).expect("powershell grammar");
+        let ps_positions: Vec<usize> = ps.match_indices("target").map(|(i, _)| i).collect();
+        assert_eq!(ps_positions.len(), 4);
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[0],
+            ps_positions[0] + "target".len()
+        ));
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[1],
+            ps_positions[1] + "target".len()
+        ));
+        assert!(overlaps(
+            &ps_excluded,
+            ps_positions[2],
+            ps_positions[2] + "target".len()
+        ));
+        assert!(
+            !overlaps(
+                &ps_excluded,
+                ps_positions[3],
+                ps_positions[3] + "target".len()
+            ),
+            "PowerShell code usage must not be excluded: {ps_excluded:?}"
+        );
+
+        assert!(lexical_excluded_ranges("text", "hello").is_none());
+    }
+
+    #[test]
     fn highlight_code_lines_preserves_multiline_comments_and_local_offsets() {
         let theme = test_theme();
         let code = "/* line one\nline two */\nlet x = 1;\n";
@@ -1422,21 +2325,780 @@ mod tests {
         assert!(factory("text").is_none());
     }
 
-    #[test]
-    fn shift_highlights_moves_following_and_drops_overlapping() {
-        let mut highlights: Highlights =
-            vec![(0..2, "keyword"), (4..6, "string"), (8..10, "number")];
-        shift_highlights(
-            &mut highlights,
-            &BaseInputEdit {
-                start_byte: 5,
-                old_end_byte: 5,
-                new_end_byte: 8,
-                start_position: gpui_kit::component::input::Point::new(0, 0),
-                old_end_position: gpui_kit::component::input::Point::new(0, 0),
-                new_end_position: gpui_kit::component::input::Point::new(0, 0),
-            },
+    struct TestEditorHost {
+        editor: gpui_kit::Entity<EditorState>,
+    }
+
+    impl gpui_kit::Render for TestEditorHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    fn test_editor_window(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> gpui_kit::WindowHandle<TestEditorHost> {
+        use gpui_kit::AppContext as _;
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+        });
+        cx.add_window(|window, cx| TestEditorHost {
+            editor: cx.new(|cx| EditorState::new(window, cx)),
+        })
+    }
+
+    fn span_has_color(
+        text: &str,
+        spans: &[(Range<usize>, HighlightStyle)],
+        needle: &str,
+        expected: Option<gpui_kit::Hsla>,
+    ) -> bool {
+        spans.iter().any(|(range, style)| {
+            range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+                && text[range.clone()].contains(needle)
+                && style.color == expected
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn syntect_incremental_line_state_updates_across_edits_and_batch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        assert!(has_highlighter("powershell"));
+        let theme = test_theme();
+        let window = test_editor_window(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut highlighter = factory("powershell").expect("powershell highlighter");
+
+        // Pad the tail past 64 KiB so the legacy full-file path would defer
+        // everything to a debounced background task instead of highlighting
+        // the edited prefix incrementally.
+        let header = "function Get-First { return 1 }\n$x = 42\n$y = 99\n";
+        let tail = "# filler line for large textmate file padding 0123456789\n".repeat(1300);
+        let initial = format!("{header}{tail}");
+        let initial_rope = Rope::from(initial.as_str());
+
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+        let comment_color = theme.style("comment").and_then(|s| s.color);
+        let number_color = theme.style("number").and_then(|s| s.color);
+
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(None, &initial_rope, false, window, cx);
+                });
+            })
+            .unwrap();
+
+        let header_spans = highlighter.styles(&(0..header.len()), &theme);
+        assert!(
+            span_has_color(&initial, &header_spans, "function", keyword_color),
+            "expected `function` on line 0 to be highlighted immediately: {header_spans:?}"
         );
-        assert_eq!(highlights, vec![(0..2, "keyword"), (11..13, "number")]);
+        assert!(
+            span_has_color(&initial, &header_spans, "42", number_color),
+            "expected `42` on line 1 to be highlighted immediately"
+        );
+
+        // Open a block comment on line 1 (`<# $x = 42`), which should turn line 2
+        // (`$y = 99`) into a block comment while preserving line 0.
+        let line1_start = "function Get-First { return 1 }\n".len();
+        let edited_header = "function Get-First { return 1 }\n<# $x = 42\n$y = 99\n";
+        let edited = format!("{edited_header}{tail}");
+        let edited_rope = Rope::from(edited.as_str());
+        let open_comment_edit = BaseInputEdit {
+            start_byte: line1_start,
+            old_end_byte: line1_start,
+            new_end_byte: line1_start + 3,
+            start_position: gpui_kit::component::input::Point::new(1, 0),
+            old_end_position: gpui_kit::component::input::Point::new(1, 0),
+            new_end_position: gpui_kit::component::input::Point::new(1, 3),
+        };
+
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(Some(open_comment_edit), &edited_rope, false, window, cx);
+                });
+            })
+            .unwrap();
+
+        let edited_spans = highlighter.styles(&(0..edited_header.len()), &theme);
+        assert!(
+            span_has_color(&edited, &edited_spans, "function", keyword_color),
+            "line 0 before edit should stay keyword-highlighted"
+        );
+        let line2_start = "function Get-First { return 1 }\n<# $x = 42\n".len();
+        let line2_spans = highlighter.styles(&(line2_start..edited_header.len()), &theme);
+        assert!(
+            span_has_color(&edited, &line2_spans, "99", comment_color),
+            "line 2 should inherit block comment state after line 1 edit: {line2_spans:?}"
+        );
+
+        // Apply a multi-edit batch: close the block comment on line 1 and change
+        // line 2 back to normal code.
+        let batch_header = "function Get-First { return 1 }\n<# $x = 42 #>\n$y = 77\n";
+        let batch_text = format!("{batch_header}{tail}");
+        let batch_rope = Rope::from(batch_text.as_str());
+        let batch_edits = vec![
+            (
+                BaseInputEdit {
+                    start_byte: line1_start + "<# $x = 42".len(),
+                    old_end_byte: line1_start + "<# $x = 42".len(),
+                    new_end_byte: line1_start + "<# $x = 42 #>".len(),
+                    start_position: gpui_kit::component::input::Point::new(1, 10),
+                    old_end_position: gpui_kit::component::input::Point::new(1, 10),
+                    new_end_position: gpui_kit::component::input::Point::new(1, 13),
+                },
+                batch_rope.clone(),
+            ),
+            (
+                BaseInputEdit {
+                    start_byte: "function Get-First { return 1 }\n<# $x = 42 #>\n$y = ".len(),
+                    old_end_byte: "function Get-First { return 1 }\n<# $x = 42 #>\n$y = 99".len(),
+                    new_end_byte: "function Get-First { return 1 }\n<# $x = 42 #>\n$y = 77".len(),
+                    start_position: gpui_kit::component::input::Point::new(2, 5),
+                    old_end_position: gpui_kit::component::input::Point::new(2, 7),
+                    new_end_position: gpui_kit::component::input::Point::new(2, 7),
+                },
+                batch_rope.clone(),
+            ),
+        ];
+
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update_batch(&batch_edits, false, window, cx);
+                });
+            })
+            .unwrap();
+
+        let batch_line2_start = "function Get-First { return 1 }\n<# $x = 42 #>\n".len();
+        let batch_line2_spans =
+            highlighter.styles(&(batch_line2_start..batch_header.len()), &theme);
+        assert!(
+            span_has_color(&batch_text, &batch_line2_spans, "77", number_color),
+            "line 2 should return to normal code highlighting after batch edit: {batch_line2_spans:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn syntect_deep_viewport_lookback_and_large_file_fold_guard(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        assert!(has_highlighter("powershell"));
+        let theme = test_theme();
+        let window = test_editor_window(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut highlighter = factory("powershell").expect("powershell highlighter");
+
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+        let comment_color = theme.style("comment").and_then(|s| s.color);
+        let number_color = theme.style("number").and_then(|s| s.color);
+
+        // Small buffer: folding stays enabled.
+        let small = "function Get-Small {\n    $a = 1\n    return $a\n}\n";
+        let small_rope = Rope::from(small);
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(None, &small_rope, true, window, cx);
+                });
+            })
+            .unwrap();
+        assert!(
+            !highlighter.fold_ranges(&small_rope).is_empty(),
+            "small TextMate buffer should still compute brace fold ranges"
+        );
+
+        // Large buffer (> 5,000 lines with brace blocks): jump straight to line ~4,000
+        // before background stepping finishes.
+        let mut large = String::with_capacity(280_000);
+        for i in 0..3990 {
+            if i % 4 == 0 {
+                large.push_str("function Get-Pad {\n");
+            } else if i % 4 == 3 {
+                large.push_str("}\n");
+            } else {
+                large.push_str("    $pad = 1\n");
+            }
+        }
+        // Start a multi-line block comment 10 lines before the visible viewport
+        // so viewport-local lookback must pick it up.
+        large.push_str("<# deep block comment start\n");
+        for _ in 0..9 {
+            large.push_str("comment body line\n");
+        }
+        let viewport_start = large.len();
+        large.push_str("still inside deep comment #>\n");
+        large.push_str("function Get-Deep { return 123 }\n");
+        let viewport_end = large.len();
+        for _ in 0..1200 {
+            large.push_str("$tail = 0\n");
+        }
+        let large_rope = Rope::from(large.as_str());
+
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(None, &large_rope, true, window, cx);
+                });
+            })
+            .unwrap();
+
+        // Immediately query the deep viewport (well past the initial frame budget).
+        let deep_spans = highlighter.styles(&(viewport_start..viewport_end), &theme);
+        assert!(
+            span_has_color(
+                &large,
+                &deep_spans,
+                "still inside deep comment",
+                comment_color
+            ),
+            "deep viewport lookback should preserve enclosing multi-line comment: {deep_spans:?}"
+        );
+        assert!(
+            span_has_color(&large, &deep_spans, "function", keyword_color),
+            "deep viewport should highlight `function` immediately: {deep_spans:?}"
+        );
+        assert!(
+            span_has_color(&large, &deep_spans, "123", number_color),
+            "deep viewport should highlight `123` immediately: {deep_spans:?}"
+        );
+
+        // Large-file fold guard must suppress expensive brace_fold_ranges.
+        cx.run_until_parked();
+        assert!(
+            highlighter.fold_ranges(&large_rope).is_empty(),
+            "large TextMate buffer should disable brace_fold_ranges"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn syntect_overlong_line_guard_skips_line_and_carries_multiline_state(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        assert!(has_highlighter("powershell"));
+        let theme = test_theme();
+        let window = test_editor_window(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut highlighter = factory("powershell").expect("powershell highlighter");
+
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+        let comment_color = theme.style("comment").and_then(|s| s.color);
+        let string_color = theme.style("string").and_then(|s| s.color);
+        let number_color = theme.style("number").and_then(|s| s.color);
+
+        let line0 = "<# open block comment\n";
+        let overlong_comment_body = format!(
+            "{} #> function Get-Ignored {{ return 99 }}\n",
+            "x".repeat(5000)
+        );
+        let line2 = "still inside comment #>\n";
+        let line3 = "function Get-After { return 42 }\n";
+        let line4 = "@\"\n";
+        let overlong_string_body = format!("{}\"@\n", "y".repeat(5000));
+        let line6 = "still inside here-string\n";
+        let line7 = "\"@\n";
+        let line8 = "$after = 7\n";
+
+        let doc = format!(
+            "{line0}{overlong_comment_body}{line2}{line3}{line4}{overlong_string_body}{line6}{line7}{line8}"
+        );
+        let rope = Rope::from(doc.as_str());
+
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(None, &rope, false, window, cx);
+                });
+            })
+            .unwrap();
+
+        let l1_start = line0.len();
+        let l1_end = l1_start + overlong_comment_body.len();
+        let l1_spans = highlighter.styles(&(l1_start..l1_end), &theme);
+        assert!(
+            l1_spans
+                .iter()
+                .all(|(_, style)| *style == HighlightStyle::default()),
+            "over-long line should be skipped without tokenizing: {l1_spans:?}"
+        );
+
+        let l2_start = l1_end;
+        let l2_end = l2_start + line2.len();
+        let l2_spans = highlighter.styles(&(l2_start..l2_end), &theme);
+        assert!(
+            span_has_color(&doc, &l2_spans, "still inside comment", comment_color),
+            "line after skipped over-long line must retain enclosing block comment state: {l2_spans:?}"
+        );
+
+        let l3_start = l2_end;
+        let l3_end = l3_start + line3.len();
+        let l3_spans = highlighter.styles(&(l3_start..l3_end), &theme);
+        assert!(
+            span_has_color(&doc, &l3_spans, "function", keyword_color)
+                && span_has_color(&doc, &l3_spans, "42", number_color),
+            "line after closing comment must resume normal code highlighting: {l3_spans:?}"
+        );
+
+        let l6_start = l3_end + line4.len() + overlong_string_body.len();
+        let l6_end = l6_start + line6.len();
+        let l6_spans = highlighter.styles(&(l6_start..l6_end), &theme);
+        assert!(
+            span_has_color(&doc, &l6_spans, "still inside here-string", string_color),
+            "line after skipped over-long line must retain enclosing multi-line string state: {l6_spans:?}"
+        );
+
+        let l8_start = l6_end + line7.len();
+        let l8_end = doc.len();
+        let l8_spans = highlighter.styles(&(l8_start..l8_end), &theme);
+        assert!(
+            span_has_color(&doc, &l8_spans, "7", number_color),
+            "line after closing here-string must resume normal code highlighting: {l8_spans:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn syntect_background_warmup_is_non_blocking_and_attaches_when_ready(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let theme = test_theme();
+        let window = test_editor_window(cx);
+
+        // Exercise the public global warmup helper.
+        warmup_syntect_bundle();
+
+        // Use a fresh cold bundle to deterministically verify the cold-start
+        // path even when other tests in this process already warmed the global
+        // syntax bundle.
+        let cold_bundle = Arc::new(SyntectBundle::new());
+        assert!(cold_bundle.try_get().is_none());
+
+        let factory = hybrid_highlighter_factory_with_bundle(cold_bundle.clone());
+        let mut highlighter = factory("dockerfile").expect("pending dockerfile highlighter");
+        assert_eq!(highlighter.language().as_ref(), "dockerfile");
+
+        let source = "FROM rust:1.85 AS builder\nRUN cargo build\n";
+        let rope = Rope::from(source);
+
+        // Before warmup finishes, update + styles must not block or panic.
+        window
+            .update(cx, |host, window, cx| {
+                host.editor.update(cx, |_, cx| {
+                    highlighter.update(None, &rope, false, window, cx);
+                });
+            })
+            .unwrap();
+        let _initial_spans = highlighter.styles(&(0..source.len()), &theme);
+
+        // Wait for the background warmup thread and async attachment task.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while cold_bundle.try_get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cold_bundle.try_get().is_some(),
+            "background warmup thread should populate syntax bundle"
+        );
+        cx.run_until_parked();
+
+        let attached_spans = highlighter.styles(&(0..source.len()), &theme);
+        assert!(
+            attached_spans
+                .iter()
+                .any(|(_, style)| style.color.is_some()),
+            "expected Dockerfile spans to be highlighted once warmup completes: {attached_spans:?}"
+        );
+
+        // Global bundle should also be ready after warmup_syntect_bundle().
+        while !is_syntect_bundle_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_syntect_bundle_ready());
+    }
+
+    fn make_test_editor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        gpui_kit::WindowHandle<gpui_kit::EmptyView>,
+        gpui_kit::Entity<EditorState>,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+        });
+        let mut editor = None;
+        let window = cx.add_window(|window, cx| {
+            editor = Some(cx.new(|cx| EditorState::new(window, cx)));
+            gpui_kit::EmptyView
+        });
+        (window, editor.expect("editor state created"))
+    }
+
+    fn run_background_parse(cx: &mut gpui_kit::TestAppContext) {
+        cx.background_executor
+            .advance_clock(PARSE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    fn has_token_color(
+        source: &str,
+        spans: &[(Range<usize>, HighlightStyle)],
+        token: &str,
+        expected: Option<gpui_kit::Hsla>,
+    ) -> bool {
+        spans
+            .iter()
+            .any(|(r, s)| source.get(r.clone()) == Some(token) && s.color == expected)
+    }
+
+    #[gpui_kit::test]
+    fn tree_sitter_suppresses_ast_folds_on_large_files_while_keeping_highlights(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let theme = test_theme();
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+        let (window, editor) = make_test_editor(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut hl = factory("rust").expect("rust highlighter");
+
+        // Small buffer: AST folding is active.
+        let small = "fn small_demo() {\n    let x = 1;\n    x + 2\n}\n";
+        let small_rope = Rope::from(small);
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &small_rope, true, window, cx);
+            });
+        })
+        .unwrap();
+        assert!(
+            !hl.fold_ranges(&small_rope).is_empty(),
+            "expected AST fold ranges on small Rust buffer"
+        );
+        assert!(
+            !hl.fold_ranges_for_edit(0..small.len(), &small_rope)
+                .is_empty(),
+            "expected edit-scoped AST fold ranges on small Rust buffer"
+        );
+
+        // Large-byte buffer (> 512 KiB): AST folding suppressed, highlighting stays active.
+        let func_block = "fn large_demo() {\n    let msg = \"hello_world\";\n    let n = 42;\n}\n";
+        let large_text = func_block.repeat((600 * 1024) / func_block.len() + 1);
+        let large_rope = Rope::from(large_text.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &large_rope, true, window, cx);
+            });
+        })
+        .unwrap();
+        run_background_parse(cx);
+
+        assert!(
+            hl.fold_ranges(&large_rope).is_empty(),
+            "expected AST folds to be suppressed above byte threshold"
+        );
+        assert!(
+            hl.fold_ranges_for_edit(0..func_block.len(), &large_rope)
+                .is_empty(),
+            "expected edit-scoped AST folds to be suppressed above byte threshold"
+        );
+        let large_spans = hl.styles(&(0..func_block.len()), &theme);
+        assert!(
+            has_token_color(&large_text, &large_spans, "fn", keyword_color),
+            "expected syntax highlighting to remain active on large-byte buffer"
+        );
+
+        // Many-line buffer (> 10,000 lines, < 512 KiB): AST folding also suppressed.
+        let short_block = "fn f() {\n    1\n}\n";
+        let many_lines_text = short_block.repeat(3_500); // 10,500 lines, ~59.5 KiB
+        let many_lines_rope = Rope::from(many_lines_text.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &many_lines_rope, true, window, cx);
+            });
+        })
+        .unwrap();
+        run_background_parse(cx);
+
+        assert!(
+            hl.fold_ranges(&many_lines_rope).is_empty(),
+            "expected AST folds to be suppressed above line-count threshold"
+        );
+        assert!(
+            hl.fold_ranges_for_edit(0..short_block.len(), &many_lines_rope)
+                .is_empty(),
+            "expected edit-scoped AST folds to be suppressed above line-count threshold"
+        );
+        let many_lines_spans = hl.styles(&(0..short_block.len()), &theme);
+        assert!(
+            has_token_color(&many_lines_text, &many_lines_spans, "fn", keyword_color),
+            "expected syntax highlighting to remain active on many-line buffer"
+        );
+    }
+
+    fn point_at_byte(text: &str, byte_offset: usize) -> gpui_kit::component::input::Point {
+        let prefix = &text[..byte_offset];
+        let row = prefix.bytes().filter(|&b| b == b'\n').count();
+        let col = prefix
+            .rfind('\n')
+            .map_or(prefix.len(), |idx| prefix.len() - idx - 1);
+        gpui_kit::component::input::Point::new(row, col)
+    }
+
+    fn apply_text_edit(text: &mut String, range: Range<usize>, replacement: &str) -> BaseInputEdit {
+        let start_position = point_at_byte(text, range.start);
+        let old_end_position = point_at_byte(text, range.end);
+        text.replace_range(range.clone(), replacement);
+        let new_end_byte = range.start + replacement.len();
+        let new_end_position = point_at_byte(text, new_end_byte);
+        BaseInputEdit {
+            start_byte: range.start,
+            old_end_byte: range.end,
+            new_end_byte,
+            start_position,
+            old_end_position,
+            new_end_position,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tree_sitter_background_reparses_stay_styled_and_accurate_across_multiline_edits(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let theme = test_theme();
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+        let string_color = theme.style("string").and_then(|s| s.color);
+        let comment_color = theme.style("comment").and_then(|s| s.color);
+
+        let (window, editor) = make_test_editor(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut hl = factory("rust").expect("rust highlighter");
+
+        let header = "fn header_fn() {\n    let greet = \"hello\";\n}\n";
+        let filler = "fn filler_fn() {\n    let count = 12345;\n}\n";
+        let tail = "fn tail_fn() {\n    let done = \"tail_ok\";\n}\n";
+        let mut source = String::with_capacity(TS_SYNC_PARSE_MAX_BYTES + 16 * 1024);
+        source.push_str(header);
+        while source.len() <= TS_SYNC_PARSE_MAX_BYTES + 8 * 1024 {
+            source.push_str(filler);
+        }
+        source.push_str(tail);
+
+        // Initial background parse of > 256 KiB buffer.
+        let rope_v1 = Rope::from(source.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &rope_v1, true, window, cx);
+            });
+        })
+        .unwrap();
+        run_background_parse(cx);
+
+        let initial_header_spans = hl.styles(&(0..header.len()), &theme);
+        assert!(
+            has_token_color(&source, &initial_header_spans, "fn", keyword_color),
+            "expected initial header `fn` to be styled"
+        );
+        let tail_start = source.len() - tail.len();
+        let initial_tail_spans = hl.styles(&(tail_start..source.len()), &theme);
+        assert!(
+            has_token_color(&source, &initial_tail_spans, "\"tail_ok\"", string_color),
+            "expected initial tail string to be styled"
+        );
+
+        // Edit 1: Insert a multi-line block comment at byte 0.
+        let comment = "/* block line 1\nblock line 2 */\n";
+        let edit1 = apply_text_edit(&mut source, 0..0, comment);
+        let rope_v2 = Rope::from(source.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(Some(edit1), &rope_v2, true, window, cx);
+            });
+        })
+        .unwrap();
+
+        // Before background parse completes, shifted regions must NOT flash unstyled.
+        let shifted_header_range = comment.len()..(comment.len() + header.len());
+        let pre_bg_spans = hl.styles(&shifted_header_range, &theme);
+        assert!(
+            has_token_color(&source, &pre_bg_spans, "fn", keyword_color),
+            "expected shifted header to stay styled before background reparse completes"
+        );
+        assert!(
+            has_token_color(&source, &pre_bg_spans, "\"hello\"", string_color),
+            "expected shifted header string to stay styled before background reparse completes"
+        );
+
+        run_background_parse(cx);
+        let comment_spans = hl.styles(&(0..comment.len()), &theme);
+        assert!(
+            comment_spans.iter().any(|(_, s)| s.color == comment_color),
+            "expected inserted multi-line block comment to be styled after background reparse"
+        );
+
+        // Edit 2: Insert a multi-line function after the comment (exercises persistent bg tree).
+        let inserted_fn = "fn added_in_bg() {\n    let label = \"fresh\";\n}\n";
+        let insert_at = comment.len();
+        let edit2 = apply_text_edit(&mut source, insert_at..insert_at, inserted_fn);
+        let rope_v3 = Rope::from(source.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(Some(edit2), &rope_v3, true, window, cx);
+            });
+        })
+        .unwrap();
+
+        // Still no unstyled flash on untouched tail before background reparse completes.
+        let tail_start = source.len() - tail.len();
+        let pre_bg_tail = hl.styles(&(tail_start..source.len()), &theme);
+        assert!(
+            has_token_color(&source, &pre_bg_tail, "\"tail_ok\"", string_color),
+            "expected tail to stay styled during second background reparse"
+        );
+
+        run_background_parse(cx);
+        let added_range = insert_at..(insert_at + inserted_fn.len());
+        let added_spans = hl.styles(&added_range, &theme);
+        assert!(
+            has_token_color(&source, &added_spans, "fn", keyword_color),
+            "expected newly inserted `fn` to be styled after incremental background reparse"
+        );
+        assert!(
+            has_token_color(&source, &added_spans, "\"fresh\"", string_color),
+            "expected newly inserted string to be styled after incremental background reparse"
+        );
+
+        // Edit 3: Two rapid edits before debounce fires — latest edit must win.
+        let rapid_at = insert_at + inserted_fn.len();
+        let rapid_line = "let rapid = 1;\n";
+        let edit3a = apply_text_edit(&mut source, rapid_at..rapid_at, rapid_line);
+        let rope_v4a = Rope::from(source.as_str());
+        let num_pos = rapid_at + "let rapid = ".len();
+        let edit3b = apply_text_edit(&mut source, num_pos..(num_pos + 1), "\"final\"");
+        let rope_v4b = Rope::from(source.as_str());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(Some(edit3a), &rope_v4a, true, window, cx);
+                hl.update(Some(edit3b), &rope_v4b, true, window, cx);
+            });
+        })
+        .unwrap();
+        run_background_parse(cx);
+
+        let rapid_range = rapid_at..(rapid_at + "let rapid = \"final\";\n".len());
+        let rapid_spans = hl.styles(&rapid_range, &theme);
+        assert!(
+            has_token_color(&source, &rapid_spans, "\"final\"", string_color),
+            "expected latest rapid edit string to be styled after debounced background reparse"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tree_sitter_update_batch_highlights_multiple_edits_accurately(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let theme = test_theme();
+        let string_color = theme.style("string").and_then(|s| s.color);
+        let keyword_color = theme.style("keyword").and_then(|s| s.color);
+
+        let (window, editor) = make_test_editor(cx);
+        let factory = hybrid_highlighter_factory();
+        let mut hl = factory("rust").expect("rust highlighter");
+
+        // Small buffer sync batch with 2 edits: both edits must be parsed.
+        let mut small = "fn a() {\n    let x = 1;\n}\nfn b() {\n    let y = 2;\n}\n".to_string();
+        let rope0 = Rope::from(small.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &rope0, true, window, cx);
+            });
+        })
+        .unwrap();
+
+        let pos1 = small.find('1').unwrap();
+        let edit1 = apply_text_edit(&mut small, pos1..(pos1 + 1), "\"one\"");
+        let rope1 = Rope::from(small.as_str());
+        let pos2 = small.find('2').unwrap();
+        let edit2 = apply_text_edit(&mut small, pos2..(pos2 + 1), "\"two\"");
+        let rope2 = Rope::from(small.as_str());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update_batch(&[(edit1, rope1), (edit2, rope2)], true, window, cx);
+            });
+        })
+        .unwrap();
+
+        let spans = hl.styles(&(0..small.len()), &theme);
+        assert!(
+            has_token_color(&small, &spans, "\"one\"", string_color),
+            "expected first batch edit to be styled"
+        );
+        assert!(
+            has_token_color(&small, &spans, "\"two\"", string_color),
+            "expected second batch edit to be styled"
+        );
+
+        // Large buffer background batch with 2 edits: untouched code stays styled, then both edits style accurately.
+        let filler = "fn pad() {\n    let v = 0;\n}\n";
+        let mut large = String::with_capacity(TS_SYNC_PARSE_MAX_BYTES + 16 * 1024);
+        large.push_str("fn top() {\n    let a = 1;\n}\n");
+        while large.len() <= TS_SYNC_PARSE_MAX_BYTES + 8 * 1024 {
+            large.push_str(filler);
+        }
+        large.push_str("fn bottom() {\n    let b = 2;\n}\n");
+        let large_rope0 = Rope::from(large.as_str());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update(None, &large_rope0, true, window, cx);
+            });
+        })
+        .unwrap();
+        run_background_parse(cx);
+
+        let top_pos = large.find("1;").unwrap();
+        let bg_edit1 = apply_text_edit(&mut large, top_pos..(top_pos + 1), "\"alpha\"");
+        let large_rope1 = Rope::from(large.as_str());
+        let bot_pos = large.rfind("2;").unwrap();
+        let bg_edit2 = apply_text_edit(&mut large, bot_pos..(bot_pos + 1), "\"beta\"");
+        let large_rope2 = Rope::from(large.as_str());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |_, cx| {
+                hl.update_batch(
+                    &[(bg_edit1, large_rope1), (bg_edit2, large_rope2)],
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+
+        let pre_top = hl.styles(&(0..40), &theme);
+        assert!(
+            has_token_color(&large, &pre_top, "fn", keyword_color),
+            "expected untouched keyword to stay styled before background batch reparse"
+        );
+
+        run_background_parse(cx);
+        let post_top = hl.styles(&(0..60), &theme);
+        let post_bot = hl.styles(&((large.len() - 60)..large.len()), &theme);
+        assert!(
+            has_token_color(&large, &post_top, "\"alpha\"", string_color),
+            "expected first background batch edit to be styled"
+        );
+        assert!(
+            has_token_color(&large, &post_bot, "\"beta\"", string_color),
+            "expected second background batch edit to be styled"
+        );
     }
 }

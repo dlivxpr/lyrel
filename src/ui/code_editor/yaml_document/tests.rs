@@ -13,7 +13,6 @@ use crate::ui::app::test_window::harness_with_tabs;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext, size};
 use lyrel_document::yaml::projection::{STRUCTURE_INPUT_BYTES, STRUCTURE_NODES};
-use lyrel_markdown_editor::Document;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -73,12 +72,12 @@ fn yaml_view(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<YamlView>
     })
 }
 
-fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<Document> {
-    yaml_view(app, cx).read_with(cx, |view, cx| view.document().read(cx).document().clone())
+fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<YamlDocument> {
+    yaml_view(app, cx).read_with(cx, |view, _| view.document().clone())
 }
 
 fn source_text(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    source_document(app, cx).read_with(cx, |document, _| document.source().to_owned())
+    yaml_view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn is_ready(view: &Entity<YamlView>, cx: &VisualTestContext) -> bool {
@@ -197,9 +196,11 @@ fn type_source(
     app.update_in(cx, |app, window, cx| {
         app.focus_editor(window, cx);
         let source = view.read(cx).source().clone();
-        source.update(cx, |source, cx| source.select_range(range, cx));
+        source.update(cx, |source, cx| {
+            source.set_selected_range(range, cx);
+            source.replace(text.to_owned(), window, cx);
+        });
     });
-    cx.update(|window, cx| window.input(text, cx));
     settle(cx);
 }
 
@@ -603,7 +604,7 @@ fn mapped_host_multi_document_anchors_tags_and_exact_save(tcx: &mut TestAppConte
     );
     assert!(maybe_row(&reopened, &mut cx, "$#1[\"[left, third]\"]").is_some());
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         edited
     );
 }
@@ -692,7 +693,7 @@ fn flow_block_key_value_and_sequence_edits_keep_comments_and_structure(tcx: &mut
     let expected = "# head\r\nflow: {a: 1, b: [x, z], c: 3}\r\nblock:\r\n  first: 1\r\n  three: 3\r\nitems:\r\n  - alpha\r\n  - beta\r\n  - gamma\r\n# tail\r\n";
     assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected.as_bytes()
     );
 }
@@ -781,7 +782,7 @@ fn utf16le_bom_and_line_endings_survive_a_tree_edit(tcx: &mut TestAppContext) {
     assert!(decoded.contains("name: \"改后\"\r\n"));
     assert!(decoded.contains("list:\r\n  - one\r\n"));
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         saved
     );
 
@@ -1077,7 +1078,8 @@ fn edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(tcx: &mut T
                 .is_some_and(|file| file.path == target && !file.dirty && !file.saving)
         })
     });
-    let saved = source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+    let saved =
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(
         std::fs::read(&original).unwrap(),
@@ -1183,7 +1185,7 @@ fn edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(tcx: &mut T
         Some("\"still-open\"")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         still_open
     );
 }
@@ -1234,7 +1236,7 @@ fn edits_save_through_the_real_native_ssh_route(tcx: &mut TestAppContext) {
             .any(|window| window == b"copy: *defaults".as_slice())
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }

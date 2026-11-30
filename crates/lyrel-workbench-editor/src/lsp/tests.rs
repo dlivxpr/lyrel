@@ -174,16 +174,24 @@ impl InMemoryFakeServer {
         (handle, server)
     }
 
-    fn next(&mut self) -> Value {
+    /// Wait for the next JSON-RPC frame while pumping GPUI's test executor.
+    ///
+    /// Blocking directly on `stdin_rx.recv_blocking()` without pumping `cx` can
+    /// deadlock when the client sends the request from a `cx.spawn` continuation
+    /// (e.g. `finish_spawn` sending `initialize` right after `spawn_stdio`
+    /// completes on an `off_thread` worker).
+    fn next(&mut self, cx: &mut TestAppContext) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(body) = self.frames.next_frame() {
-                return serde_json::from_slice(&body).unwrap();
+            cx.run_until_parked();
+            if let Some(msg) = self.try_next() {
+                return msg;
             }
-            let chunk = self
-                .stdin_rx
-                .recv_blocking()
-                .expect("client closed stdin before expected message");
-            self.frames.push(&chunk);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for next LSP message from client"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -234,10 +242,10 @@ impl InMemoryFakeServer {
         self.killed.load(Ordering::SeqCst)
     }
 
-    /// Answer the `initialize` request with `caps`, then drain `initialized`,
-    /// `didChangeConfiguration`, and `didOpen` if present.
-    fn handshake(&mut self, caps: ServerCapabilities) -> Value {
-        let init = self.next();
+    /// Answer the `initialize` request with `caps`, pumping `cx` until the
+    /// client's `finish_spawn` task actually writes `initialize`.
+    fn handshake(&mut self, cx: &mut TestAppContext, caps: ServerCapabilities) -> Value {
+        let init = self.next(cx);
         assert_eq!(init["method"], "initialize");
         self.respond_ok(init["id"].clone(), json!({ "capabilities": caps }));
         init
@@ -406,11 +414,11 @@ fn local_and_remote_workspaces_run_lsp_over_shared_host_and_unsupported_degrades
     // Complete handshake on both servers.
     let (local_spec, mut local_srv) = local_spawned.lock().unwrap().remove(0);
     assert_eq!(local_spec.cwd.as_deref(), Some(local_root.as_path()));
-    local_srv.handshake(ServerCapabilities::default());
+    local_srv.handshake(cx, ServerCapabilities::default());
 
     let (remote_spec, mut remote_srv) = remote_spawned.lock().unwrap().remove(0);
     assert_eq!(remote_spec.cwd.as_deref(), Some(Path::new("/repo")));
-    remote_srv.handshake(ServerCapabilities::default());
+    remote_srv.handshake(cx, ServerCapabilities::default());
 
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -461,8 +469,10 @@ fn on_demand_starts_zero_servers_until_enabled_and_persists_opt_in(cx: &mut Test
     let _lock = lyrel_ui_base::config::Config::lock_config_file();
     cx.update(|cx| {
         gpui_kit::component::init(cx);
-        let cfg = lyrel_ui_base::config::Config::default();
-        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        cfg.lsp_local_mode = LspActivationMode::OnDemand;
         cfg.save();
         cx.set_global(cfg);
     });
@@ -502,7 +512,7 @@ fn on_demand_starts_zero_servers_until_enabled_and_persists_opt_in(cx: &mut Test
     });
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -601,8 +611,8 @@ fn multi_server_aggregates_diagnostics_code_actions_workspace_symbols_and_routes
         workspace_symbol_provider: Some(OneOf::Left(true)),
         ..Default::default()
     };
-    pyright.handshake(pyright_caps);
-    ruff.handshake(ruff_caps);
+    pyright.handshake(cx, pyright_caps);
+    ruff.handshake(cx, ruff_caps);
 
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -711,19 +721,20 @@ fn multi_server_aggregates_diagnostics_code_actions_workspace_symbols_and_routes
         .unwrap();
 
     // Answer codeAction on both servers (draining any earlier notifications).
-    let answer_code_action = |srv: &mut InMemoryFakeServer, title: &str| loop {
-        let msg = srv.next();
-        if msg["method"] == "textDocument/codeAction" {
-            let actions = vec![CodeActionOrCommand::CodeAction(CodeAction {
-                title: title.to_owned(),
-                ..Default::default()
-            })];
-            srv.respond_ok(msg["id"].clone(), serde_json::to_value(actions).unwrap());
-            break;
-        }
-    };
-    answer_code_action(&mut pyright, "Add type annotation");
-    answer_code_action(&mut ruff, "Remove unused variable");
+    let answer_code_action =
+        |cx: &mut TestAppContext, srv: &mut InMemoryFakeServer, title: &str| loop {
+            let msg = srv.next(cx);
+            if msg["method"] == "textDocument/codeAction" {
+                let actions = vec![CodeActionOrCommand::CodeAction(CodeAction {
+                    title: title.to_owned(),
+                    ..Default::default()
+                })];
+                srv.respond_ok(msg["id"].clone(), serde_json::to_value(actions).unwrap());
+                break;
+            }
+        };
+    answer_code_action(cx, &mut pyright, "Add type annotation");
+    answer_code_action(cx, &mut ruff, "Remove unused variable");
 
     let result_slot: Arc<Mutex<Option<Vec<CodeAction>>>> = Arc::new(Mutex::new(None));
     let slot_bg = result_slot.clone();
@@ -772,7 +783,7 @@ fn work_done_progress_notifications_update_capsule_summary(cx: &mut TestAppConte
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    let init = srv.handshake(ServerCapabilities::default());
+    let init = srv.handshake(cx, ServerCapabilities::default());
     assert_eq!(
         init["params"]["capabilities"]["window"]["workDoneProgress"],
         json!(true)
@@ -860,7 +871,7 @@ fn idle_shutdown_stops_server_after_configured_duration(cx: &mut TestAppContext)
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -929,7 +940,7 @@ fn crash_reaches_down_and_manual_restart_recovers(cx: &mut TestAppContext) {
     for attempt in 1..=MAX_CRASHES {
         pump_until(cx, |_| !spawned.lock().unwrap().is_empty());
         let (_, mut srv) = spawned.lock().unwrap().remove(0);
-        srv.handshake(ServerCapabilities::default());
+        srv.handshake(cx, ServerCapabilities::default());
         pump_until(cx, |cx| {
             cx.update(|cx| {
                 matches!(
@@ -967,7 +978,7 @@ fn crash_reaches_down_and_manual_restart_recovers(cx: &mut TestAppContext) {
     cx.update(|cx| LspStore::restart_server(&key, cx));
     pump_until(cx, |_| !spawned.lock().unwrap().is_empty());
     let (_, mut recovered) = spawned.lock().unwrap().remove(0);
-    recovered.handshake(ServerCapabilities::default());
+    recovered.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1323,7 +1334,7 @@ fn gutter_diagnostic_indicators_and_related_information_sync_with_publish_diagno
     cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1448,13 +1459,16 @@ fn manual_signature_help_trigger_sends_invoked_request_and_opens_overloads(
     cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
-            trigger_characters: Some(vec!["(".into(), ",".into()]),
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+                trigger_characters: Some(vec!["(".into(), ",".into()]),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    });
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1479,7 +1493,7 @@ fn manual_signature_help_trigger_sends_invoked_request_and_opens_overloads(
     });
 
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/signatureHelp" {
             break msg;
         }
@@ -1567,25 +1581,28 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
 
-    let init = srv.handshake(ServerCapabilities {
-        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
-            SemanticTokensOptions {
-                legend: SemanticTokensLegend {
-                    token_types: vec![
-                        SemanticTokenType::new("function"),
-                        SemanticTokenType::new("class"),
-                        SemanticTokenType::new("concept"),
-                        SemanticTokenType::new("bracket"),
-                    ],
-                    token_modifiers: vec![],
-                },
-                range: Some(true),
-                full: None,
-                work_done_progress_options: Default::default(),
-            },
-        )),
-        ..Default::default()
-    });
+    let init = srv.handshake(
+        cx,
+        ServerCapabilities {
+            semantic_tokens_provider: Some(
+                SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                    legend: SemanticTokensLegend {
+                        token_types: vec![
+                            SemanticTokenType::new("function"),
+                            SemanticTokenType::new("class"),
+                            SemanticTokenType::new("concept"),
+                            SemanticTokenType::new("bracket"),
+                        ],
+                        token_modifiers: vec![],
+                    },
+                    range: Some(true),
+                    full: None,
+                    work_done_progress_options: Default::default(),
+                }),
+            ),
+            ..Default::default()
+        },
+    );
     // Verify client advertises semanticTokens, colorProvider, typeDefinition, implementation,
     // documentHighlight, and prepareRename support.
     let td_caps = &init["params"]["capabilities"]["textDocument"];
@@ -1628,7 +1645,7 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
 
     // Drain notifications until textDocument/semanticTokens/range arrives.
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/range" {
             break msg;
         }
@@ -1734,20 +1751,23 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
-            SemanticTokensOptions {
-                legend: SemanticTokensLegend {
-                    token_types: vec![SemanticTokenType::new("function")],
-                    token_modifiers: vec![],
-                },
-                range: None,
-                full: Some(SemanticTokensFullOptions::Bool(true)),
-                work_done_progress_options: Default::default(),
-            },
-        )),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            semantic_tokens_provider: Some(
+                SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                    legend: SemanticTokensLegend {
+                        token_types: vec![SemanticTokenType::new("function")],
+                        token_modifiers: vec![],
+                    },
+                    range: None,
+                    full: Some(SemanticTokensFullOptions::Bool(true)),
+                    work_done_progress_options: Default::default(),
+                }),
+            ),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1775,7 +1795,7 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
         })
         .unwrap();
     let req1 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/full" {
             break msg;
         }
@@ -1835,7 +1855,7 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
         })
         .unwrap();
     let req3 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/full" {
             break msg;
         }
@@ -1874,10 +1894,13 @@ fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1903,7 +1926,7 @@ fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext
         .unwrap();
 
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/documentColor" {
             break msg;
         }
@@ -2005,11 +2028,18 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
-        implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(
+                true,
+            )),
+            implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(
+                true,
+            )),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2028,7 +2058,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         })
         .unwrap();
     let req_td = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/typeDefinition" {
             break msg;
         }
@@ -2059,7 +2089,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         })
         .unwrap();
     let req_impl = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/implementation" {
             break msg;
         }
@@ -2146,13 +2176,16 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
-            prepare_provider: Some(true),
-            work_done_progress_options: Default::default(),
-        })),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
+                prepare_provider: Some(true),
+                work_done_progress_options: Default::default(),
+            })),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2171,7 +2204,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
         })
         .unwrap();
     let req1 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/prepareRename" {
             break msg;
         }
@@ -2204,7 +2237,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
         })
         .unwrap();
     let req2 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/prepareRename" {
             break msg;
         }
@@ -2252,10 +2285,13 @@ fn document_highlight_decorates_matching_symbol_occurrences_and_clears(cx: &mut 
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_highlight_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_highlight_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2569,10 +2605,13 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2816,18 +2855,24 @@ fn incremental_did_change_sends_ranges_when_supported_and_falls_back_to_full(
     let mut inc_srv = servers_map.remove("/bin/pyright-langserver").unwrap();
     let mut full_srv = servers_map.remove("/bin/ruff").unwrap();
 
-    inc_srv.handshake(ServerCapabilities {
-        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
-            TextDocumentSyncKind::INCREMENTAL,
-        )),
-        ..Default::default()
-    });
-    full_srv.handshake(ServerCapabilities {
-        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
-            TextDocumentSyncKind::FULL,
-        )),
-        ..Default::default()
-    });
+    inc_srv.handshake(
+        cx,
+        ServerCapabilities {
+            text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+                TextDocumentSyncKind::INCREMENTAL,
+            )),
+            ..Default::default()
+        },
+    );
+    full_srv.handshake(
+        cx,
+        ServerCapabilities {
+            text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+                TextDocumentSyncKind::FULL,
+            )),
+            ..Default::default()
+        },
+    );
 
     wait_for_method(cx, &mut inc_srv, "textDocument/didOpen");
     wait_for_method(cx, &mut full_srv, "textDocument/didOpen");
@@ -2940,17 +2985,20 @@ fn superseded_requests_send_cancel_request_and_two_windows_isolate_workspace_sym
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_symbol_provider: Some(OneOf::Left(true)),
-        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
-            trigger_characters: Some(vec!["(".into(), ",".into()]),
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_symbol_provider: Some(OneOf::Left(true)),
+            signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+                trigger_characters: Some(vec!["(".into(), ",".into()]),
+                ..Default::default()
+            }),
+            definition_provider: Some(OneOf::Left(true)),
+            references_provider: Some(OneOf::Left(true)),
+            workspace_symbol_provider: Some(OneOf::Left(true)),
             ..Default::default()
-        }),
-        definition_provider: Some(OneOf::Left(true)),
-        references_provider: Some(OneOf::Left(true)),
-        workspace_symbol_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+        },
+    );
 
     // 1. Outline (`textDocument/documentSymbol`) cancellation on supersede.
     let sym1 = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
@@ -3173,7 +3221,7 @@ fn watched_file_events_forward_create_change_delete_and_branch_switch_while_filt
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    let init = srv.handshake(ServerCapabilities::default());
+    let init = srv.handshake(cx, ServerCapabilities::default());
     assert_eq!(
         init["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"],
         json!(true),
@@ -3290,11 +3338,14 @@ fn multi_window_document_sharing_broadcasts_diagnostics_promotes_writer_and_warn
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
-        definition_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
+            definition_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     wait_for_method(cx, &mut srv, "textDocument/didOpen");
 
     // 1. Diagnostics broadcast to BOTH windows.
@@ -3491,7 +3542,7 @@ fn remote_initialize_sends_null_process_id_and_local_sends_numeric_pid(cx: &mut 
     });
 
     let (_, mut local_srv) = local_spawned.lock().unwrap().remove(0);
-    let local_init = local_srv.next();
+    let local_init = local_srv.next(cx);
     assert_eq!(local_init["method"], "initialize");
     assert_eq!(
         local_init["params"]["processId"],
@@ -3500,7 +3551,7 @@ fn remote_initialize_sends_null_process_id_and_local_sends_numeric_pid(cx: &mut 
     );
 
     let (_, mut remote_srv) = remote_spawned.lock().unwrap().remove(0);
-    let remote_init = remote_srv.next();
+    let remote_init = remote_srv.next(cx);
     assert_eq!(remote_init["method"], "initialize");
     assert!(
         remote_init["params"]["processId"].is_null(),
@@ -3537,10 +3588,13 @@ fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppCon
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (spec1, mut pyright_srv) = spawned.lock().unwrap().remove(0);
     assert!(spec1.program.contains("pyright"));
-    pyright_srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    pyright_srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     let _ = wait_for_method(cx, &mut pyright_srv, "textDocument/didOpen");
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -3575,10 +3629,13 @@ fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppCon
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (spec2, mut ruff_srv) = spawned.lock().unwrap().remove(0);
     assert!(spec2.program.contains("ruff"));
-    ruff_srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    ruff_srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     let _ = wait_for_method(cx, &mut ruff_srv, "textDocument/didOpen");
 
     // Formatting capability now routes to `ruff` live.
@@ -3645,10 +3702,13 @@ fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppCo
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -3686,4 +3746,1685 @@ fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppCo
         cancel["params"]["id"], req1_id,
         "superseding documentHighlight must cancel the previous in-flight request"
     );
+}
+
+#[gpui_kit::test]
+fn structured_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("structured_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let jsonc_bytes = b"\xef\xbb\xbf{\r\n  // keep comment\r\n  \"a\": 1,\n  \"b\": {\r\n    \"c\": 2\r\n  }\r\n}\n";
+    let jsonc_path = root.join("config.jsonc");
+    std::fs::write(&jsonc_path, jsonc_bytes).unwrap();
+
+    let yaml_bytes = b"\xef\xbb\xbfname: alpha\r\nnested:\n  count: 1\r\n";
+    let yaml_path = root.join("config.yaml");
+    std::fs::write(&yaml_path, yaml_bytes).unwrap();
+
+    let toml_bytes = b"\xef\xbb\xbf[pkg]\r\nname = \"lyrel\"\nversion = \"1\"\r\n";
+    let toml_path = root.join("config.toml");
+    std::fs::write(&toml_path, toml_bytes).unwrap();
+
+    let xml_bytes = b"\xef\xbb\xbf<?xml version=\"1.0\"?>\r\n<root>\n  <item>1</item>\r\n</root>\n";
+    let xml_path = root.join("config.xml");
+    std::fs::write(&xml_path, xml_bytes).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable(
+        "vscode-json-language-server",
+        "/bin/vscode-json-language-server",
+    );
+    let spawned = install_spawner(&host);
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, json_id, yaml_id, toml_id, xml_id) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, bytes, lang) in [
+                    (&jsonc_path, jsonc_bytes.as_slice(), "jsonc"),
+                    (&yaml_path, yaml_bytes.as_slice(), "yaml"),
+                    (&toml_path, toml_bytes.as_slice(), "toml"),
+                    (&xml_path, xml_bytes.as_slice(), "xml"),
+                ] {
+                    let decoded = lyrel_document::text::decode_source(bytes).unwrap().unwrap();
+                    let indent = lyrel_document::text::detect_indent(&decoded.text, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path.clone(),
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        decoded.text,
+                        decoded.format,
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, ids[0], ids[1], ids[2], ids[3])
+        })
+        .unwrap();
+
+    // 1. All four structured views open in Structure mode and expose lsp_file immediately.
+    win.update(cx, |_, _window, cx| {
+        let p = panel.read(cx);
+        let jf = p.buffers.get(json_id).unwrap();
+        assert_eq!(
+            jf.input.json().unwrap().read(cx).mode(),
+            crate::code_editor::json_document::JsonMode::Structure
+        );
+        assert!(p.lsp_file(json_id).is_some());
+        assert!(p.lsp_file(yaml_id).is_some());
+        assert!(p.lsp_file(toml_id).is_some());
+        assert!(p.lsp_file(xml_id).is_some());
+
+        // Untouched lossless encoding preserves BOM and mixed CRLF/LF for all 4.
+        for (id, expected) in [
+            (json_id, jsonc_bytes.as_slice()),
+            (yaml_id, yaml_bytes.as_slice()),
+            (toml_id, toml_bytes.as_slice()),
+            (xml_id, xml_bytes.as_slice()),
+        ] {
+            let file = p.buffers.get(id).unwrap();
+            let encoded = file.input.structured_encode(cx).unwrap().unwrap();
+            assert_eq!(encoded, expected);
+        }
+    })
+    .unwrap();
+
+    // 2. LSP server attaches immediately on open (while still in Structure mode) and
+    //    diagnostics stay live in both Structure and Source modes.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(cx, ServerCapabilities::default());
+    let did_open = wait_for_method(cx, &mut srv, "textDocument/didOpen");
+    let opened_uri = did_open["params"]["textDocument"]["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    srv.notify(
+        "textDocument/publishDiagnostics",
+        json!({
+            "uri": opened_uri,
+            "diagnostics": [{
+                "range": { "start": { "line": 2, "character": 2 }, "end": { "line": 2, "character": 5 } },
+                "severity": 1,
+                "message": "duplicate key"
+            }]
+        }),
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::diagnostics_snapshot(cx)
+                .iter()
+                .any(|(p, ds)| p == &jsonc_path && ds.len() == 1)
+        })
+    });
+
+    // 3. Switch JSONC to Source mode: diagnostics remain live.
+    win.update(cx, |_, window, cx| {
+        let view = panel
+            .read(cx)
+            .buffers
+            .get(json_id)
+            .unwrap()
+            .input
+            .json()
+            .unwrap()
+            .clone();
+        view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            view.read(cx).mode(),
+            crate::code_editor::json_document::JsonMode::Source
+        );
+        assert!(
+            LspStore::diagnostics_snapshot(cx)
+                .iter()
+                .any(|(p, ds)| p == &jsonc_path && ds.len() == 1)
+        );
+    })
+    .unwrap();
+
+    // 4. Verify hybrid highlighter factory supports all structured languages.
+    let factory = crate::highlighter::hybrid_highlighter_factory();
+    for lang in ["json", "jsonc", "jsonl", "yaml", "toml", "xml"] {
+        assert!(
+            factory(lang).is_some(),
+            "hybrid highlighter must support structured language `{lang}`"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn svg_and_csv_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("svg_csv_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let svg_bytes = b"\xef\xbb\xbf<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"30\">\r\n  <rect width=\"40\" height=\"30\"/>\n</svg>\n";
+    let svg_path = root.join("icon.svg");
+    std::fs::write(&svg_path, svg_bytes).unwrap();
+
+    let csv_bytes = b"\xef\xbb\xbfa,b\r\n1,2\n3,4\r\n";
+    let csv_path = root.join("data.csv");
+    std::fs::write(&csv_path, csv_bytes).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, svg_id, csv_id) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, bytes, lang) in [
+                    (&svg_path, svg_bytes.as_slice(), "svg"),
+                    (&csv_path, csv_bytes.as_slice(), "csv"),
+                ] {
+                    let decoded = lyrel_document::text::decode_source(bytes).unwrap().unwrap();
+                    let indent = lyrel_document::text::detect_indent(&decoded.text, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path.clone(),
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        decoded.text,
+                        decoded.format,
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, ids[0], ids[1])
+        })
+        .unwrap();
+
+    // 1. Existing default opening modes are preserved, and both expose lsp_file & code_editor immediately.
+    win.update(cx, |_, window, cx| {
+        let p = panel.read(cx);
+        let sf = p.buffers.get(svg_id).unwrap();
+        assert_eq!(
+            sf.input.svg().unwrap().read(cx).mode(),
+            crate::code_editor::svg_document::SvgMode::Source
+        );
+        assert!(sf.input.source_document(cx).is_none());
+        assert!(sf.input.code_editor(cx).is_some());
+        assert!(p.lsp_file(svg_id).is_some());
+
+        let cf = p.buffers.get(csv_id).unwrap();
+        assert_eq!(
+            cf.input.csv().unwrap().read(cx).mode(),
+            crate::code_editor::csv_document::CsvMode::Table
+        );
+        assert!(cf.input.source_document(cx).is_none());
+        assert!(cf.input.code_editor(cx).is_some());
+        assert!(p.lsp_file(csv_id).is_some());
+
+        // 2. Untouched lossless encoding preserves BOM and mixed CRLF/LF for both.
+        assert_eq!(
+            sf.input.structured_encode(cx).unwrap().unwrap(),
+            svg_bytes.as_slice()
+        );
+        assert_eq!(
+            cf.input.structured_encode(cx).unwrap().unwrap(),
+            csv_bytes.as_slice()
+        );
+
+        // 3. Mode toggling works for both SVG (Source -> Preview) and CSV (Table -> Source).
+        let svg_view = sf.input.svg().unwrap().clone();
+        let csv_view = cf.input.csv().unwrap().clone();
+        svg_view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            svg_view.read(cx).mode(),
+            crate::code_editor::svg_document::SvgMode::Preview
+        );
+
+        csv_view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            csv_view.read(cx).mode(),
+            crate::code_editor::csv_document::CsvMode::Source
+        );
+    })
+    .unwrap();
+
+    // 4. Verify hybrid highlighter factory supports SVG and CSV.
+    let factory = crate::highlighter::hybrid_highlighter_factory();
+    for lang in ["svg", "csv"] {
+        assert!(
+            factory(lang).is_some(),
+            "hybrid highlighter must support `{lang}`"
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NavEvent {
+    OpenLocationAt {
+        path: PathBuf,
+        line: u32,
+        column: u32,
+    },
+    ShowLocations {
+        heading: L10nKey,
+        root: PathBuf,
+        locations: Vec<super::Found>,
+    },
+}
+
+fn open_panel_with_files(
+    cx: &mut TestAppContext,
+    host: SharedHost,
+    roots: Vec<PathBuf>,
+    files: Vec<(PathBuf, &str, String)>,
+) -> (
+    gpui_kit::WindowHandle<EmptyView>,
+    Entity<crate::code_editor::EditorPanelState>,
+    crate::code_editor::TabCode,
+    Vec<BufferId>,
+    Arc<Mutex<Vec<NavEvent>>>,
+) {
+    let win = cx.add_window(|_, _| EmptyView);
+    let events: Arc<Mutex<Vec<NavEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = Arc::clone(&events);
+    let (panel, ids) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, lang, content) in files {
+                    let indent = lyrel_document::text::detect_indent(&content, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path,
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        content,
+                        lyrel_document::text::TextFormat::default(),
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            cx.subscribe(
+                &panel,
+                move |_, _, event: &crate::code_editor::EditorPanelEvent, _| match event {
+                    crate::code_editor::EditorPanelEvent::OpenLocationAt { path, line, column } => {
+                        events_sub.lock().unwrap().push(NavEvent::OpenLocationAt {
+                            path: path.clone(),
+                            line: *line,
+                            column: *column,
+                        });
+                    }
+                    crate::code_editor::EditorPanelEvent::ShowLocations {
+                        heading,
+                        root,
+                        locations,
+                    } => {
+                        events_sub.lock().unwrap().push(NavEvent::ShowLocations {
+                            heading: *heading,
+                            root: root.clone(),
+                            locations: locations.clone(),
+                        });
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            (panel, ids)
+        })
+        .unwrap();
+    let mut code = crate::code_editor::TabCode::new();
+    code.files = ids.clone();
+    code.roots = roots;
+    (win, panel, code, ids, events)
+}
+
+fn set_panel_cursor(
+    cx: &mut TestAppContext,
+    win: gpui_kit::WindowHandle<EmptyView>,
+    panel: &Entity<crate::code_editor::EditorPanelState>,
+    buf_id: BufferId,
+    pos: Position,
+) {
+    win.update(cx, |_, window, cx| {
+        let input = panel.read(cx).lsp_file(buf_id).unwrap().input;
+        input.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn default_local_auto_starts_lsp_quietly_while_remote_stays_on_demand(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    let _lock = lyrel_ui_base::config::Config::lock_config_file();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let cfg = lyrel_ui_base::config::Config::default();
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        cfg.save();
+        cx.set_global(cfg);
+    });
+
+    // 1. Local workspace with missing binary stays quiet in Auto mode and
+    //    serves Instant Navigation immediately on F12.
+    let local_dir = canonical_tempdir();
+    let local_root = local_dir.path().join("local_missing");
+    std::fs::create_dir_all(local_root.join("src")).unwrap();
+    std::fs::write(local_root.join("Cargo.toml"), "[package]\nname = \"lm\"\n").unwrap();
+    let local_main = local_root.join("src").join("main.rs");
+    let local_util = local_root.join("src").join("util.rs");
+    let main_src = "fn main() { helper_fn(); }\n";
+    let util_src = "pub fn helper_fn() {}\n";
+    std::fs::write(&local_main, main_src).unwrap();
+    std::fs::write(&local_util, util_src).unwrap();
+
+    let local_host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        local_host.clone(),
+        vec![local_root.clone()],
+        vec![(local_main.clone(), "rust", main_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &local_main, "rust", cx).is_some_and(|s| {
+                s.active
+                    && s.servers
+                        .iter()
+                        .any(|e| e.state == ServerEntryState::Missing)
+            })
+        })
+    });
+    assert_eq!(local_host.stdio_spawns.load(Ordering::SeqCst), 0);
+
+    // Cursor on `helper_fn` -> Instant Navigation jumps to util.rs:1:8.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 14));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &local_util
+        ),
+        "expected Instant Navigation jump to util.rs:1:8, got {ev:?}"
+    );
+
+    // 2. Remote workspace stays OnDemand by default (zero spawns). Pressing F12
+    //    both serves Instant Navigation immediately AND triggers parallel opt-in.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("Cargo.toml"),
+        "[package]\nname = \"rm\"\n",
+    )
+    .unwrap();
+    let remote_main_disk = remote_backing.join("repo").join("src").join("main.rs");
+    let remote_def_disk = remote_backing.join("repo").join("src").join("defs.rs");
+    let r_main_src = "fn main() { remote_target(); }\n";
+    let r_def_src = "pub fn remote_target() {}\n";
+    std::fs::write(&remote_main_disk, r_main_src).unwrap();
+    std::fs::write(&remote_def_disk, r_def_src).unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-486");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    remote_host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let remote_spawned = install_spawner(&remote_host);
+
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+    let r_defs = PathBuf::from("/repo/src/defs.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root.clone()],
+        vec![(r_main.clone(), "rust", r_main_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(remote_id, &r_main, "rust", cx)
+                .is_some_and(|s| s.workspace_root == r_root && !s.active)
+        })
+    });
+    assert_eq!(
+        remote_host.stdio_spawns.load(Ordering::SeqCst),
+        0,
+        "remote workspace must default to OnDemand with zero spawns"
+    );
+
+    // Press F12 on `remote_target`: Instant Navigation resolves it via mapped
+    // Host::search_content AND parallel opt-in starts rust-analyzer.
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(0, 14));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_go_to_definition(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| {
+        !r_events.lock().unwrap().is_empty() && remote_spawned.lock().unwrap().len() == 1
+    });
+    let r_ev = r_events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            r_ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &r_defs
+        ),
+        "expected remote Instant Navigation jump to /repo/src/defs.rs:1:8, got {r_ev:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn instant_nav_fallback_during_starting_and_indexing_then_authoritative_lsp_handoff(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("handoff_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"ho\"\n").unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_instant = root.join("src").join("instant.rs");
+    let file_semantic = root.join("src").join("semantic.rs");
+    let main_src = "fn main() { compute(); }\n";
+    let instant_src = "pub fn compute() {}\n";
+    let semantic_src = "// authoritative target\npub fn real_compute() {}\n";
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_instant, instant_src).unwrap();
+    std::fs::write(&file_semantic, semantic_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_main.clone(), "rust", main_src.to_string())],
+    );
+
+    // Wait for server process spawn, but BEFORE handshake completes (Phase::Starting).
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_, mut srv) = spawned.lock().unwrap().remove(0);
+
+    // 1. Starting phase -> Instant Navigation serves F12 immediately.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 14));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_instant
+        ),
+        "expected Instant Navigation during Starting, got {ev:?}"
+    );
+
+    // Complete handshake with definition_provider enabled.
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            definition_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file_main, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 2. Indexing phase (`$/progress` begin active) -> Instant Navigation still serves F12!
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().any(|e| e.progress.is_some()))
+        })
+    });
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_instant
+        ),
+        "expected Instant Navigation while LSP is indexing, got {ev:?}"
+    );
+
+    // 3. Indexing finishes -> LSP is ready and authoritative!
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "end" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().all(|e| e.progress.is_none()))
+        })
+    });
+
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    let req = wait_for_method(cx, &mut srv, "textDocument/definition");
+    let sem_uri = path_to_uri(&file_semantic).unwrap();
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req["id"].clone(),
+        "result": {
+            "uri": sem_uri.as_str(),
+            "range": {
+                "start": { "line": 1, "character": 7 },
+                "end": { "line": 1, "character": 19 }
+            }
+        }
+    }));
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 2, column: 8 }
+                if path == &file_semantic
+        ),
+        "expected authoritative LSP jump to semantic.rs:2:8, got {ev:?}"
+    );
+
+    // 4. Authoritative LSP empty response -> MUST NOT fall back to Instant Navigation!
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    let req_empty = wait_for_method(cx, &mut srv, "textDocument/definition");
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_empty["id"].clone(),
+        "result": []
+    }));
+    cx.executor().run_until_parked();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "empty authoritative LSP response must not fall back to Instant Navigation"
+    );
+}
+
+#[gpui_kit::test]
+fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("layered_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_open = root.join("src").join("open_buf.rs");
+    let file_ws1 = root.join("src").join("ws_a.rs");
+    let file_ws2 = root.join("src").join("ws_b.rs");
+    let file_other_lang = root.join("src").join("other.py");
+
+    let main_src = concat!(
+        "fn work(item: i32) {\n",
+        "    let local_val = item + 1;\n",
+        "    println!(\"{} {}\", item, local_val);\n",
+        "    in_open_buf();\n",
+        "    in_workspace();\n",
+        "    multi_def();\n",
+        "}\n",
+    );
+    // Open buffer has unsaved in-memory definition not yet on disk.
+    let open_src = "pub fn in_open_buf() {}\n";
+    let ws1_src = concat!(
+        "pub fn item() {}\n",
+        "pub fn local_val() {}\n",
+        "pub fn in_workspace() {}\n",
+        "pub fn multi_def() {}\n",
+    );
+    let ws2_src = "pub fn multi_def() {}\n";
+    let py_src = "def in_workspace():\n    pass\n";
+
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_open, "// old disk version\n").unwrap();
+    std::fs::write(&file_ws1, ws1_src).unwrap();
+    std::fs::write(&file_ws2, ws2_src).unwrap();
+    std::fs::write(&file_other_lang, py_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![
+            (file_main.clone(), "rust", main_src.to_string()),
+            (file_open.clone(), "rust", open_src.to_string()),
+        ],
+    );
+
+    // 1. Local variable scoping: `item` (param) and `local_val` (indented let)
+    //    stay strictly in `file_main` despite globals with the same name in `ws_a.rs`.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(2, 23)); // `item`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 9 }
+                if path == &file_main
+        ),
+        "parameter `item` must resolve inside current file, got {ev:?}"
+    );
+
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(2, 30)); // `local_val`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 2, column: 9 }
+                if path == &file_main
+        ),
+        "local binding `local_val` must resolve inside current file, got {ev:?}"
+    );
+
+    // 2. Tier 2: open buffer (unsaved in-memory definition).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(3, 6)); // `in_open_buf`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_open
+        ),
+        "expected Tier 2 open buffer definition, got {ev:?}"
+    );
+
+    // 3. Tier 3: workspace search via Host::search_content, filtering out `other.py`.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(4, 6)); // `in_workspace`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 3, column: 8 }
+                if path == &file_ws1
+        ),
+        "expected Tier 3 Rust-only definition in ws_a.rs:3:8, got {ev:?}"
+    );
+
+    // 4. Multiple definitions -> ShowLocations with Instant Navigation source heading.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(5, 6)); // `multi_def`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitions);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected ShowLocations for multi_def, got {other:?}"),
+    }
+
+    // 5. Truncation cap -> surfaces SearchHeadingInstantDefinitionsTruncated.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                max_results: 1,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitionsTruncated);
+            assert_eq!(locations.len(), 1);
+        }
+        other => panic!("expected truncated ShowLocations, got {other:?}"),
+    }
+
+    // 6. Zero timeout guard -> stops cleanly without hanging and surfaces truncation.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                timeout: Duration::ZERO,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitionsTruncated);
+            assert!(locations.is_empty());
+        }
+        other => panic!("expected empty truncated ShowLocations on zero timeout, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn instant_outline_populates_textmate_and_structured_files_without_lsp(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Off;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("outline_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let host = FileHost::new(HostId::LOCAL);
+
+    let fixtures: Vec<(&str, &str, Position, Vec<&str>)> = vec![
+        (
+            "Dockerfile",
+            "ARG BASE=rust:1.80\nFROM ${BASE} AS builder\nENV MODE=release\nRUN cargo build\n",
+            Position::new(3, 4),
+            vec!["builder"],
+        ),
+        (
+            "styles.scss",
+            "$accent: #09f;\n@mixin center() { display: flex; }\n.panel {\n  .header {\n    color: $accent;\n  }\n}\n",
+            Position::new(4, 6),
+            vec![".panel", ".header"],
+        ),
+        (
+            "build.ps1",
+            "class Runner {\n    [void] Exec() {\n        Write-Host 'ok'\n    }\n}\nfunction Start-All {}\n",
+            Position::new(2, 8),
+            vec!["Runner", "Exec"],
+        ),
+        (
+            "App.vue",
+            "<template>\n  <div />\n</template>\n<script setup lang=\"ts\">\nfunction renderView() {\n  return 1\n}\n</script>\n<style scoped>\n.app {}\n</style>\n",
+            Position::new(5, 4),
+            vec!["script", "renderView"],
+        ),
+        (
+            "main.tf",
+            "variable \"env\" {\n  default = \"prod\"\n}\nresource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"demo\"\n}\n",
+            Position::new(4, 4),
+            vec!["resource aws_s3_bucket.logs"],
+        ),
+        (
+            "flake.nix",
+            "let\n  ver = \"1.0\";\nin {\n  packages = {\n    default = ver;\n  };\n}\n",
+            Position::new(4, 6),
+            vec!["packages", "default"],
+        ),
+        (
+            "config.ini",
+            "[server]\nhost = 127.0.0.1\nport = 8080\n",
+            Position::new(2, 2),
+            vec!["server", "port"],
+        ),
+        (
+            "config.yaml",
+            "server:\n  tls:\n    enabled: true\n",
+            Position::new(2, 6),
+            vec!["server", "tls", "enabled"],
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"lyrel\"\nversion = \"0.5.2\"\n",
+            Position::new(2, 2),
+            vec!["package", "version"],
+        ),
+        (
+            "settings.json",
+            "{\n  \"editor\": {\n    \"tabSize\": 4\n  }\n}\n",
+            Position::new(2, 6),
+            vec!["editor", "tabSize"],
+        ),
+        (
+            "pom.xml",
+            "<project name=\"lyrel\">\n  <dependencies>\n    <dependency id=\"gpui\" />\n  </dependencies>\n</project>\n",
+            Position::new(2, 8),
+            vec!["project#lyrel", "dependencies", "dependency#gpui"],
+        ),
+    ];
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let mut buffers: Vec<(String, BufferId, Position, Vec<&str>)> = Vec::new();
+    let panel = win
+        .update(cx, |_, window, cx| {
+            cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (name, content, caret, expected_chain) in &fixtures {
+                    let path = root.join(name);
+                    std::fs::write(&path, content).unwrap();
+                    let lang = crate::code_editor::language_for_path(&path);
+                    let indent = lyrel_document::text::detect_indent(content, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path,
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        (*content).to_string(),
+                        lyrel_document::text::TextFormat::default(),
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    buffers.push(((*name).to_string(), id, *caret, expected_chain.clone()));
+                }
+                panel
+            })
+        })
+        .unwrap();
+
+    for (name, id, caret, expected_chain) in buffers {
+        let outline = win
+            .update(cx, |_, _, cx| {
+                panel.update(cx, |p, cx| p.outline(id, true, cx))
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected instant outline for {name}"));
+        assert!(
+            !outline.is_empty(),
+            "expected non-empty instant outline for {name}"
+        );
+        let chain: Vec<String> = outline
+            .chain_at(caret)
+            .into_iter()
+            .map(|i| outline.symbols[i].name.clone())
+            .collect();
+        assert_eq!(
+            chain, expected_chain,
+            "breadcrumb chain mismatch for {name} at {caret:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn instant_find_usages_filters_lexically_scopes_locals_and_respects_caps(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+        cfg.lsp_remote_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("usages_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_open = root.join("src").join("open_buf.rs");
+    let file_ws = root.join("src").join("ws.rs");
+    let file_other_lang = root.join("src").join("other.py");
+
+    let main_src = concat!(
+        "pub fn compute(item: i32) -> i32 {\n",
+        "    let local_val = item + 1;\n",
+        "    // compute and local_val in line comment\n",
+        "    /* multiline\n",
+        "       compute and local_val in block comment */\n",
+        "    let msg = \"compute and local_val in string\";\n",
+        "    let _ = msg;\n",
+        "    local_val + item\n",
+        "}\n",
+        "fn caller() { let _ = compute(1); }\n",
+    );
+    // Unsaved open buffer with a real usage plus a duplicate definition that must be filtered out.
+    let open_src = concat!(
+        "pub fn compute() {}\n",
+        "fn from_open() { let _ = compute(2); }\n",
+    );
+    // On-disk workspace file with a real usage, block comment, string, duplicate definition, and a same-name local.
+    let ws_src = concat!(
+        "pub fn compute() {}\n",
+        "/* block\n",
+        "   compute(99)\n",
+        "*/\n",
+        "const S: &str = \"compute(88)\";\n",
+        "fn from_ws() { let _ = compute(3); let _ = local_val; }\n",
+    );
+    // Unrelated language file that mentions `compute`.
+    let py_src = "def use_py():\n    return compute(4)\n";
+
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_open, "// stale disk copy without compute\n").unwrap();
+    std::fs::write(&file_ws, ws_src).unwrap();
+    std::fs::write(&file_other_lang, py_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![
+            (file_main.clone(), "rust", main_src.to_string()),
+            (file_open.clone(), "rust", open_src.to_string()),
+        ],
+    );
+
+    // 1. Shift+F12 on global `compute` -> finds 3 real usages across current file,
+    //    open buffer, and workspace file; excludes comments, block comments, strings,
+    //    unrelated language (`other.py`), and definitions (`pub fn compute`).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(9, 24)); // `compute` in `caller()`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    (file_main.clone(), 9),
+                    (file_open.clone(), 1),
+                    (file_ws.clone(), 5),
+                ],
+                "expected only real usages across Rust files, got {locations:?}"
+            );
+        }
+        other => panic!("expected ShowLocations for compute usages, got {other:?}"),
+    }
+
+    // 2. Shift+F12 on local variable `local_val` -> stays strictly confined to `file_main`
+    //    (excludes `ws.rs`'s `local_val`, comments, strings, and the `let local_val` definition).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(7, 6)); // `local_val` in `local_val + item`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 1, "expected 1 local usage: {locations:?}");
+            assert_eq!(locations[0].path, file_main);
+            assert_eq!(locations[0].line, 7);
+        }
+        other => panic!("expected ShowLocations for local_val usages, got {other:?}"),
+    }
+
+    // 3. Result cap -> surfaces SearchHeadingInstantUsagesTruncated.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                max_results: 2,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(9, 24));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsagesTruncated);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected truncated ShowLocations, got {other:?}"),
+    }
+
+    // 4. Zero timeout guard -> stops cleanly without hanging and surfaces truncation.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                timeout: Duration::ZERO,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsagesTruncated);
+            assert!(locations.is_empty());
+        }
+        other => panic!("expected empty truncated ShowLocations on zero timeout, got {other:?}"),
+    }
+
+    // 5. Remote mapped FileHost works identically over SharedHost.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    let r_main_src = "pub fn remote_op() {}\nfn a() { remote_op(); }\n";
+    let r_other_src = "// remote_op()\nfn b() { remote_op(); }\n";
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("main.rs"),
+        r_main_src,
+    )
+    .unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("other.rs"),
+        r_other_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-487-usages");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+    let r_other = PathBuf::from("/repo/src/other.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root],
+        vec![(r_main.clone(), "rust", r_main_src.to_string())],
+    );
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(1, 10));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_find_references(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| !r_events.lock().unwrap().is_empty());
+    let r_ev = r_events.lock().unwrap().remove(0);
+    match r_ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(pairs, vec![(r_main, 1), (r_other, 1)]);
+        }
+        other => panic!("expected remote ShowLocations, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn lsp_document_symbols_handoff_replaces_instant_outline_when_ready_and_not_indexing(
+    cx: &mut TestAppContext,
+) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("sym_handoff_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"h\"\n").unwrap();
+    let file_path = root.join("src").join("lib.rs");
+    let source = "fn instant_fn() {}\n";
+    std::fs::write(&file_path, source).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, buf_id) = win
+        .update(cx, |_, window, cx| {
+            let mut created_id = BufferId::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                let indent = lyrel_document::text::detect_indent(source, "rust");
+                created_id = panel.buffers.create(
+                    host.clone(),
+                    file_path.clone(),
+                    None,
+                    crate::code_editor::BufferKind::Text,
+                    source.to_string(),
+                    lyrel_document::text::TextFormat::default(),
+                    lyrel_document::text::EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, created_id)
+        })
+        .unwrap();
+
+    let outline_names = |cx: &mut TestAppContext| -> Vec<String> {
+        win.update(cx, |_, _, cx| {
+            panel.update(cx, |p, cx| {
+                p.outline(buf_id, true, cx)
+                    .map(|o| o.symbols.iter().map(|s| s.name.clone()).collect())
+                    .unwrap_or_default()
+            })
+        })
+        .unwrap()
+    };
+
+    // 1. While LSP is still starting, Instant Navigation populates outline immediately.
+    assert_eq!(outline_names(cx), vec!["instant_fn"]);
+
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_symbol_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
+
+    // Answer the initial documentSymbol request with an authoritative LSP symbol.
+    let sym_req = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
+    srv.respond_ok(
+        sym_req["id"].clone(),
+        json!([
+            {
+                "name": "lsp_authoritative_sym",
+                "kind": 12,
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 18 }
+                },
+                "selectionRange": {
+                    "start": { "line": 0, "character": 3 },
+                    "end": { "line": 0, "character": 13 }
+                }
+            }
+        ]),
+    );
+
+    // 2. Once ready and not indexing, authoritative LSP symbols replace Instant Navigation
+    //    without merging duplicates.
+    pump_until(cx, |cx| {
+        outline_names(cx) == vec!["lsp_authoritative_sym".to_string()]
+    });
+    assert_eq!(outline_names(cx), vec!["lsp_authoritative_sym"]);
+
+    // 3. When the server begins indexing (`$/progress` begin), outline falls back
+    //    to Instant Navigation until indexing finishes.
+    srv.notify(
+        "$/progress",
+        json!({
+            "token": "idx-1",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }),
+    );
+    pump_until(cx, |cx| outline_names(cx) == vec!["instant_fn".to_string()]);
+    assert_eq!(outline_names(cx), vec!["instant_fn"]);
+
+    // 4. When indexing ends (`$/progress` end), LSP refreshes document symbols and
+    //    replaces Instant Navigation again (even with an authoritative empty list).
+    srv.notify(
+        "$/progress",
+        json!({
+            "token": "idx-1",
+            "value": { "kind": "end" }
+        }),
+    );
+    let sym_req2 = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
+    srv.respond_ok(sym_req2["id"].clone(), json!([]));
+    pump_until(cx, |cx| outline_names(cx).is_empty());
+    assert!(outline_names(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn find_references_falls_back_while_starting_or_indexing_then_trusts_ready_lsp(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cfg.lsp_remote_mode = LspActivationMode::OnDemand;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("refs_handoff");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"rh\"\n").unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_other = root.join("src").join("other.rs");
+    let file_sem = root.join("src").join("sem.rs");
+    let main_src = "pub fn target_op() {}\nfn call_one() { target_op(); }\n";
+    let other_src = "fn call_two() { target_op(); }\n";
+    let sem_src = "fn authoritative_a() {}\nfn authoritative_b() {}\n";
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_other, other_src).unwrap();
+    std::fs::write(&file_sem, sem_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_main.clone(), "rust", main_src.to_string())],
+    );
+
+    // 1. Server spawned, handshake NOT yet completed (Phase::Starting) -> Instant Find Usages.
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_, mut srv) = spawned.lock().unwrap().remove(0);
+
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(1, 18)); // `target_op`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected Instant Usages during Starting, got {other:?}"),
+    }
+
+    // Complete handshake with references_provider enabled.
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            references_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file_main, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 2. Indexing (`$/progress` active) -> Instant Find Usages still serves Shift+F12 immediately.
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().any(|e| e.progress.is_some()))
+        })
+    });
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected Instant Usages during Indexing, got {other:?}"),
+    }
+
+    // 3. Indexing ends -> LSP is ready and authoritative (no heuristic mixing).
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "end" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().all(|e| e.progress.is_none()))
+        })
+    });
+
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    let req = wait_for_method(cx, &mut srv, "textDocument/references");
+    let sem_uri = path_to_uri(&file_sem).unwrap();
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req["id"].clone(),
+        "result": [
+            {
+                "uri": sem_uri.as_str(),
+                "range": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 18 } }
+            },
+            {
+                "uri": sem_uri.as_str(),
+                "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 18 } }
+            }
+        ]
+    }));
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingReferences);
+            assert_eq!(locations.len(), 2);
+            assert!(locations.iter().all(|l| l.path == file_sem));
+        }
+        other => panic!("expected authoritative LSP references, got {other:?}"),
+    }
+
+    // 4. Authoritative LSP empty response MUST NOT fall back to Instant Navigation.
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
+    })
+    .unwrap();
+    let req_empty = wait_for_method(cx, &mut srv, "textDocument/references");
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_empty["id"].clone(),
+        "result": []
+    }));
+    cx.executor().run_until_parked();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "empty authoritative LSP references response must not mix in Instant Navigation results"
+    );
+
+    // 5. Remote OnDemand workspace: Shift+F12 serves Instant Usages immediately AND opts in LSP.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("Cargo.toml"),
+        "[package]\nname = \"ro\"\n",
+    )
+    .unwrap();
+    let r_src = "pub fn r_fn() {}\nfn use_r() { r_fn(); }\n";
+    std::fs::write(
+        remote_backing.join("repo").join("src").join("main.rs"),
+        r_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-487-ondemand");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    remote_host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let remote_spawned = install_spawner(&remote_host);
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root.clone()],
+        vec![(r_main.clone(), "rust", r_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(remote_id, &r_main, "rust", cx)
+                .is_some_and(|s| s.workspace_root == r_root && !s.active)
+        })
+    });
+    assert_eq!(remote_host.stdio_spawns.load(Ordering::SeqCst), 0);
+
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(1, 14));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_find_references(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| {
+        !r_events.lock().unwrap().is_empty() && remote_spawned.lock().unwrap().len() == 1
+    });
+    match r_events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].path, r_main);
+            assert_eq!(locations[0].line, 1);
+        }
+        other => panic!("expected remote Instant Usages with opt-in, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn f12_on_definition_pivots_to_instant_find_usages(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("pivot_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_def = root.join("src").join("def.rs");
+    let file_use = root.join("src").join("use_site.rs");
+    let def_src = concat!(
+        "pub fn pivot_fn(param_x: i32) -> i32 {\n",
+        "    let doubled = param_x * 2;\n",
+        "    // pivot_fn in comment\n",
+        "    doubled + param_x\n",
+        "}\n",
+        "fn local_caller() { let _ = pivot_fn(1); }\n",
+    );
+    let use_src = concat!(
+        "pub fn pivot_fn() {}\n",
+        "fn remote_caller() { let _ = pivot_fn(2); }\n",
+    );
+    std::fs::write(&file_def, def_src).unwrap();
+    std::fs::write(&file_use, use_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_def.clone(), "rust", def_src.to_string())],
+    );
+
+    // 1. F12 with cursor on global definition `pivot_fn` -> pivots to listing usages!
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 9)); // `pivot_fn` in `pub fn pivot_fn`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let pairs: Vec<(PathBuf, u32)> =
+                locations.iter().map(|l| (l.path.clone(), l.line)).collect();
+            assert_eq!(
+                pairs,
+                vec![(file_def.clone(), 5), (file_use.clone(), 1)],
+                "F12 on definition must pivot to real usages only, got {locations:?}"
+            );
+        }
+        other => panic!("expected ShowLocations pivot for F12 on definition, got {other:?}"),
+    }
+
+    // 2. F12 with cursor on local parameter definition `param_x` -> pivots to local usages only.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 18)); // `param_x` in header
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsages);
+            let lines: Vec<u32> = locations.iter().map(|l| l.line).collect();
+            assert_eq!(lines, vec![1, 3]);
+            assert!(locations.iter().all(|l| l.path == file_def));
+        }
+        other => panic!("expected ShowLocations pivot for F12 on param definition, got {other:?}"),
+    }
+
+    // 3. F12 with cursor on call site `pivot_fn(1)` -> still jumps to definition, NOT usages!
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(5, 30)); // `pivot_fn` in `local_caller`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    match events.lock().unwrap().remove(0) {
+        NavEvent::OpenLocationAt {
+            path,
+            line: 1,
+            column: 8,
+        } => {
+            assert_eq!(path, file_def);
+        }
+        other => panic!("expected F12 on call site to jump to definition, got {other:?}"),
+    }
 }

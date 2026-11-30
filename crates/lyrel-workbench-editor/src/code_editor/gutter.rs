@@ -397,7 +397,7 @@ impl EditorPanelState {
             return None;
         }
         let file = self.buffers.get(id)?;
-        let input = file.input.code()?.clone();
+        let input = file.code_editor.as_ref()?.clone();
         let hunks = file.gutter.hunks.clone();
         let editor = cx.entity().downgrade();
         let prepaint_input = input.clone();

@@ -25,6 +25,17 @@ impl SaveContent {
                 representation: Some(snapshot.representation_fingerprint()),
                 revision: Some(document.revision()),
             })
+        } else if let Some(encoded) = file.input.structured_encode(cx) {
+            let text_input = file.input.text().expect("structured document has text");
+            let snapshot = text_input.read(cx).text();
+            let written = Fingerprint::of_chunks(snapshot.len(), snapshot.chunks());
+            Ok(Self {
+                bytes: encoded?,
+                written,
+                format: file.format(cx).expect("structured document has format"),
+                representation: file.representation_fingerprint(cx),
+                revision: file.input.source_edit_revision(cx),
+            })
         } else if let Some(document) = file.input.drawio_document(cx) {
             // The engine already serialized: its last committed bytes are the
             // document, fingerprinted once at capture so a later commit can

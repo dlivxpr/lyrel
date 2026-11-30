@@ -886,8 +886,8 @@ mod integrated_acceptance {
                 }),
                 "json" | "jsonc" | "jsonl" | "ndjson" | "yaml" | "yml" | "toml" | "xml" => {
                     file.input
-                        .source_document(cx)
-                        .is_some_and(|document| !document.read(cx).source().is_empty())
+                        .code_editor(cx)
+                        .is_some_and(|editor| editor.read(cx).text().len() > 0)
                         && (file
                             .input
                             .json()
@@ -982,6 +982,9 @@ mod integrated_acceptance {
                     view.read(cx).document().read(cx).failure()
                 );
             }
+            if let Some(editor) = file.input.code_editor(cx) {
+                return format!("{name}: code len {}", editor.read(cx).text().len());
+            }
             if let Some(document) = file.input.source_document(cx) {
                 return format!("{name}: source len {}", document.read(cx).source().len());
             }
@@ -1025,11 +1028,11 @@ mod integrated_acceptance {
             let name = file.path.file_name().unwrap().to_string_lossy().to_string();
             let source = || {
                 file.input
-                    .source_document(cx)
-                    .expect("source-authority document")
+                    .text()
+                    .expect("text document")
                     .read(cx)
-                    .source()
-                    .to_owned()
+                    .text()
+                    .to_string()
             };
             match name.as_str() {
                 "photo.png" | "mixed.png" => {
@@ -1277,8 +1280,10 @@ mod integrated_acceptance {
         let source = source_view.read_with(&cx, |view, _| view.source().clone());
         let text = source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").expect("fixture value in source");
-        source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
-        cx.update(|window, cx| window.input("edited", cx));
+        source.update_in(&mut cx, |editor, window, cx| {
+            editor.set_selected_range(at..at + 6, cx);
+            editor.replace("edited".to_owned(), window, cx);
+        });
         until(&mut cx, |cx| {
             source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))
                 && !source_view.read_with(cx, |view, cx| view.is_parsing(cx))
@@ -1428,7 +1433,9 @@ mod integrated_acceptance {
         let source = remote_view.read_with(&cx, |view, _| view.source().clone());
         let text = source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))
@@ -1502,7 +1509,7 @@ mod integrated_acceptance {
         let local_text = local_source.read_with(&cx, |editor, _| editor.text().to_string());
         let local_at = local_text.find("local").unwrap();
         local_source.update(&mut cx, |editor, cx| {
-            editor.select_range(local_at..local_at + 5, cx)
+            editor.set_selected_range(local_at..local_at + 5, cx)
         });
         cx.update(|window, cx| window.input("desktop", cx));
         until(&mut cx, |cx| {
@@ -1722,7 +1729,9 @@ mod integrated_acceptance {
         let csv_source = csv_view.read_with(&cx, |view, _| view.source().clone());
         let text = csv_source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        csv_source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        csv_source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             csv_source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))
@@ -1760,7 +1769,9 @@ mod integrated_acceptance {
         let json_source = json_view.read_with(&cx, |view, _| view.source().clone());
         let text = json_source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        json_source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        json_source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             json_source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))

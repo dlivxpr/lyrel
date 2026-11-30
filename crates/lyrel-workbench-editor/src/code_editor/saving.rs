@@ -70,18 +70,18 @@ fn document_identity(file: &OpenFile, cx: &gpui_kit::App) -> gpui_kit::EntityId 
     match &file.input {
         EditorInput::Code(input) => input.entity_id(),
         EditorInput::Markdown(view) => view.read(cx).document().entity_id(),
-        // SVG's identity is the shared source Document, not one group's view.
-        EditorInput::Svg(view) => view.read(cx).document().read(cx).document().entity_id(),
-        // JSON's identity is likewise the shared source Document and history.
-        EditorInput::Json(view) => view.read(cx).document().read(cx).document().entity_id(),
-        // YAML's identity is likewise the shared source Document and history.
-        EditorInput::Yaml(view) => view.read(cx).document().read(cx).document().entity_id(),
-        // TOML uses the same one-document identity and ordinary history.
-        EditorInput::Toml(view) => view.read(cx).document().read(cx).document().entity_id(),
-        // CSV/TSV has the same one-document identity as its source view.
-        EditorInput::Csv(view) => view.read(cx).document().read(cx).document().entity_id(),
-        // XML likewise saves the shared source Document, never a tree copy.
-        EditorInput::Xml(view) => view.read(cx).document().read(cx).document().entity_id(),
+        // SVG's identity is the shared code EditorState.
+        EditorInput::Svg(view) => view.read(cx).source().entity_id(),
+        // JSON's identity is the shared code EditorState.
+        EditorInput::Json(view) => view.read(cx).source().entity_id(),
+        // YAML's identity is the shared code EditorState.
+        EditorInput::Yaml(view) => view.read(cx).source().entity_id(),
+        // TOML's identity is the shared code EditorState.
+        EditorInput::Toml(view) => view.read(cx).source().entity_id(),
+        // CSV/TSV's identity is the shared code EditorState.
+        EditorInput::Csv(view) => view.read(cx).source().entity_id(),
+        // XML's identity is the shared code EditorState.
+        EditorInput::Xml(view) => view.read(cx).source().entity_id(),
         // Read-only content still has a stable identity for save-side prompts.
         EditorInput::Image(view) => view.entity_id(),
         EditorInput::Sqlite(view) => view.entity_id(),
@@ -279,7 +279,7 @@ impl EditorPanelState {
                 .try_global::<lyrel_ui_base::config::Config>()
                 .is_some_and(|c| c.editor_format_on_save);
         if format_on_save
-            && let Some(input) = self.buffers.get(id).and_then(|f| f.input.code().cloned())
+            && let Some(input) = self.buffers.get(id).and_then(|f| f.code_editor.clone())
         {
             let (host_id, path, indent) = {
                 let f = self.buffers.get(id).unwrap();

@@ -683,6 +683,7 @@ impl EditorBuffers {
             untitled: None,
             host,
             input: EditorInput::Image(view),
+            code_editor: None,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
@@ -745,6 +746,7 @@ impl EditorBuffers {
             untitled: None,
             host,
             input: EditorInput::Drawio(view),
+            code_editor: None,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
@@ -806,6 +808,7 @@ impl EditorBuffers {
             untitled: None,
             host,
             input: EditorInput::Sqlite(view),
+            code_editor: None,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
@@ -863,6 +866,7 @@ impl EditorBuffers {
             untitled: None,
             host,
             input: EditorInput::Book(view),
+            code_editor: None,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
@@ -920,6 +924,7 @@ impl EditorBuffers {
             untitled: None,
             host,
             input: EditorInput::Pdf(view),
+            code_editor: None,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
@@ -1010,100 +1015,153 @@ impl EditorBuffers {
             is_markdown_path(&path)
         };
         let id = BufferId::new();
-        let (input, popups, sub, observe) = if native_svg {
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+        let (input, code_editor, popups, sub, observe) = if native_svg {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let preview = cx.new(|cx| SvgDocument::new(document, cx));
-            let presentation =
-                cx.new(|cx| SvgView::new(preview, SvgMode::Source, wrap, indent.size, cx));
+                }
+            });
+            let preview = cx.new(|cx| SvgDocument::new(editor.clone(), popups.clone(), track, cx));
+            let presentation = cx.new(|cx| SvgView::new(preview, SvgMode::Source, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Svg(presentation), None, sub, observe)
+            (
+                EditorInput::Svg(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_json {
             let json_format =
                 JsonFormat::from_path(&path).expect("native JSON path has a JSON-family format");
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let json_document =
-                cx.new(|cx| JsonDocument::new(document, JsonShell::new(json_format), cx));
-            let presentation = cx
-                .new(|cx| JsonView::new(json_document, JsonMode::Structure, wrap, indent.size, cx));
+                }
+            });
+            let json_document = cx.new(|cx| {
+                JsonDocument::new(
+                    editor.clone(),
+                    popups.clone(),
+                    track,
+                    JsonShell::new(json_format),
+                    cx,
+                )
+            });
+            let presentation = cx.new(|cx| JsonView::new(json_document, JsonMode::Structure, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Json(presentation), None, sub, observe)
+            (
+                EditorInput::Json(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_yaml {
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let yaml_document = cx.new(|cx| YamlDocument::new(document, YamlShell, cx));
-            let presentation = cx
-                .new(|cx| YamlView::new(yaml_document, YamlMode::Structure, wrap, indent.size, cx));
+                }
+            });
+            let yaml_document = cx
+                .new(|cx| YamlDocument::new(editor.clone(), popups.clone(), track, YamlShell, cx));
+            let presentation = cx.new(|cx| YamlView::new(yaml_document, YamlMode::Structure, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Yaml(presentation), None, sub, observe)
+            (
+                EditorInput::Yaml(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_toml {
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let toml_document = cx.new(|cx| TomlDocument::new(document, TomlShell, cx));
-            let presentation = cx
-                .new(|cx| TomlView::new(toml_document, TomlMode::Structure, wrap, indent.size, cx));
+                }
+            });
+            let toml_document = cx
+                .new(|cx| TomlDocument::new(editor.clone(), popups.clone(), track, TomlShell, cx));
+            let presentation = cx.new(|cx| TomlView::new(toml_document, TomlMode::Structure, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Toml(presentation), None, sub, observe)
+            (
+                EditorInput::Toml(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_csv {
             let delimiter = csv_delimiter(&path);
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let table = cx.new(|cx| CsvDocument::new(document, delimiter, cx));
-            let presentation =
-                cx.new(|cx| CsvView::new(table, CsvMode::Table, wrap, indent.size, window, cx));
+                }
+            });
+            let table =
+                cx.new(|cx| CsvDocument::new(editor.clone(), popups.clone(), track, delimiter, cx));
+            let presentation = cx.new(|cx| CsvView::new(table, CsvMode::Table, window, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Csv(presentation), None, sub, observe)
+            (
+                EditorInput::Csv(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_xml {
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let xml_document = cx.new(|cx| XmlDocument::new(document, XmlShell, cx));
-            let presentation =
-                cx.new(|cx| XmlView::new(xml_document, XmlMode::Structure, wrap, indent.size, cx));
+                }
+            });
+            let xml_document =
+                cx.new(|cx| XmlDocument::new(editor.clone(), popups.clone(), track, XmlShell, cx));
+            let presentation = cx.new(|cx| XmlView::new(xml_document, XmlMode::Structure, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Xml(presentation), None, sub, observe)
+            (
+                EditorInput::Xml(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_markdown {
             let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
             let sub = cx.subscribe_in(
@@ -1129,31 +1187,16 @@ impl EditorBuffers {
             });
             super::markdown_formula::install(&presentation, window, cx);
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Markdown(presentation), None, sub, observe)
+            (
+                EditorInput::Markdown(presentation),
+                None,
+                None,
+                sub,
+                observe,
+            )
         } else {
-            let input = cx.new(|cx| {
-                let mut state = EditorState::new(window, cx)
-                    .language(language)
-                    .tab_size(tab_size(indent))
-                    .line_number(true)
-                    .active_line_only_when_focused(true)
-                    .searchable(true)
-                    .replaceable(true)
-                    .folding(true)
-                    .soft_wrap(wrap)
-                    .context_menu(false)
-                    .default_value(text);
-                state.set_highlighter_factory(crate::highlighter::hybrid_highlighter_factory(), cx);
-                // Base's default bar only appears while scrolling. A document
-                // keeps its bars visible so a horizontally overflowing line —
-                // and the vertical position — stay discoverable at rest.
-                state.set_scrollbar_renderer(Some(std::rc::Rc::new(|context, _window, _cx| {
-                    gpui_kit::component::scroll::Scrollbar::new(&context)
-                        .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
-                        .into_any_element()
-                })));
-                state
-            });
+            let input =
+                super::source_buffer::build_code_editor(language, indent, wrap, text, window, cx);
             let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&input, window, cx));
             let sub = cx.subscribe_in(&input, window, move |view, _, ev, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -1162,9 +1205,15 @@ impl EditorBuffers {
                 }
             });
             let observe = cx.observe(&input, |_, _, cx| cx.notify());
-            (EditorInput::Code(input), Some(popups), sub, observe)
+            (
+                EditorInput::Code(input.clone()),
+                Some(input),
+                Some(popups),
+                sub,
+                observe,
+            )
         };
-        let edits_sub = input.code().map(|code_input| {
+        let edits_sub = code_editor.as_ref().map(|code_input| {
             cx.subscribe_in(
                 code_input,
                 window,
@@ -1182,18 +1231,26 @@ impl EditorBuffers {
         };
         let saved_representation = input
             .source_document(cx)
-            .map(|document| document.read(cx).representation_fingerprint());
+            .map(|document| document.read(cx).representation_fingerprint())
+            .or_else(|| input.structured_representation_fingerprint(cx));
         self.files.push(OpenFile {
             id,
             path,
             untitled,
             host,
             input,
+            code_editor,
             presentations: Presentations::default(),
             markdown_resources: None,
             dirty: false,
             saved,
-            format: (!native_markdown && !native_svg && !native_toml && !native_csv)
+            format: (!native_markdown
+                && !native_svg
+                && !native_json
+                && !native_yaml
+                && !native_toml
+                && !native_csv
+                && !native_xml)
                 .then_some(format),
             saved_format: format,
             saved_representation,
@@ -1434,10 +1491,10 @@ impl EditorBuffers {
         let expected = target.clone();
         let host = file.host.clone();
         let host_id = host.id();
-        // Markdown and SVG decode through the strict source codec so mixed
-        // terminators and declared encodings survive a reload.
+        // Markdown, SVG, CSV and structured documents decode through the strict
+        // source codec so mixed terminators and declared encodings survive a reload.
         let source = file.input.source_document(cx);
-        let source_reload = source.is_some();
+        let source_reload = source.is_some() || file.input.is_structured();
         let image = file.input.image().cloned();
         let drawio = file.input.drawio().cloned();
         let drawio_reload = drawio.is_some();
@@ -1451,7 +1508,7 @@ impl EditorBuffers {
             .book()
             .map(|view| view.read(cx).document().clone());
         let pdf = file.input.pdf().cloned();
-        let input_lease = source.as_ref().map(|document| document.read(cx).revision());
+        let input_lease = file.input.source_edit_revision(cx);
         let pending_lease = source
             .as_ref()
             .map(|document| document.read(cx).has_composition());
@@ -1654,11 +1711,8 @@ impl EditorBuffers {
                     }
                 };
                 if file.reload_seq != edit_seq
-                    || input_lease.is_some_and(|lease| {
-                        source
-                            .as_ref()
-                            .is_none_or(|document| document.read(cx).revision() != lease)
-                    })
+                    || input_lease
+                        .is_some_and(|lease| file.input.source_edit_revision(cx) != Some(lease))
                 {
                     file.conflict = Some(DiskConflict::Changed(mtime));
                     cx.notify();
@@ -1682,6 +1736,8 @@ impl EditorBuffers {
                     document.update(cx, |document, cx| {
                         document.reload(decoded.text, decoded.format, cx)
                     });
+                } else if input.reload_structured(decoded.text.clone(), decoded.format, window, cx)
+                {
                 } else {
                     file.set_format(decoded.format, cx);
                     replace_buffer_text(&input, &decoded.text, window, cx);

@@ -1,31 +1,37 @@
-//! SVG 文档：一份逐行保真的源码权威，加上与它同步的安全原生预览。
+//! SVG 文档：一份共享 [`EditorState`] 代码编辑缓冲，加上与它同步的安全原生预览。
 //!
-//! 源码不是 Markdown：它用共享的 [`lyrel_markdown_editor::Document`] 保存
-//! 每行原始行尾、编码/BOM 与 history，呈现层只是一个 plain-source
-//! `EditorState`。预览不是第二份文档：它只按同一 Document 的 revision
-//! 生成位图，旧结果、其他文档或更新 revision 的结果都不会被安装。
+//! 源码与预览共用同一 [`gpui_kit::component::input::EditorState`] 缓冲、撤销栈、
+//! 语法高亮、代码折叠与 LSP 接入，并由 [`LineEndingTrack`] 逐行保真每行原始行尾
+//! 与编码/BOM。预览不是第二份文档：它只按同一文档的单调 revision 生成位图，旧结果、
+//! 其他文档或更新 revision 的结果都不会被安装。
 //!
 //! 渲染沿用 `markdown::images` 的 usvg/resvg 安全选项与纹理租约；这里不引入
 //! 浏览器文档、脚本运行时、临时文件或第二套净化管线。
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, InputEditsEvent, InputEvent, Redo, Undo};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, Pixels, Point, Render, ScrollHandle,
-    SharedString, Size, Subscription, TestSupportExt as _, Window, div, px, rems,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, Focusable, Pixels, Point, Render,
+    ScrollHandle, SharedString, Size, Subscription, TestSupportExt as _, Window, div, px, rems,
 };
-use lyrel_markdown_editor::{Document, DocumentEvent, EditorState as SourceEditor};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use lyrel_document::text::{EncodeError, TextFormat};
 
 use super::image_document::{ImageActualSize, ImageFit, ImageZoomIn, ImageZoomOut};
 use super::markdown::images::{self, Bitmap};
+use super::source_buffer::{LineEndingTrack, apply_byte_replacements};
+use crate::lsp::popups::EditorPopups;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 /// 仅在预览持有键盘时成立，所以源码编辑和终端的键不会被取景命令截走。
@@ -71,12 +77,15 @@ pub enum SvgPreview {
     Failed(SharedString),
 }
 
-/// 一份 SVG 文件的内容：共享 Document 与它唯一的预览。
+/// 一份 SVG 文件的内容：共享 `EditorState`、逐行行尾追踪与它唯一的预览。
 ///
 /// 预览属于文件，不属于分组：分屏的两个 view 看的是同一 revision 的同一
 /// 位图；缩放、滚动和平移才属于各自的 view。
 pub struct SvgDocument {
-    document: Entity<Document>,
+    editor: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
+    track: LineEndingTrack,
+    revision: u64,
     preview: Option<SvgPreview>,
     rendering: bool,
     /// 最近一次真正安装的 revision；测试与状态行都读它。
@@ -84,8 +93,11 @@ pub struct SvgDocument {
     generation: u64,
     parse_running: bool,
     cancel: Arc<AtomicBool>,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<EntityId>>>,
     _render: Option<gpui_kit::Task<()>>,
-    _document: Subscription,
+    _editor: Subscription,
+    _edits: Subscription,
 }
 
 impl Drop for SvgDocument {
@@ -95,27 +107,93 @@ impl Drop for SvgDocument {
 }
 
 impl SvgDocument {
-    pub fn new(document: Entity<Document>, cx: &mut Context<Self>) -> Self {
-        let watch = cx.subscribe(&document, |this, _, _: &DocumentEvent, cx| {
-            this.invalidate(cx);
+    pub(crate) fn new(
+        editor: Entity<EditorState>,
+        popups: Entity<EditorPopups>,
+        track: LineEndingTrack,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let watch_editor = cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.revision = this.revision.wrapping_add(1);
+                this.invalidate(cx);
+            }
+        });
+        let watch_edits = cx.subscribe(&editor, |this, _, ev: &InputEditsEvent, _cx| {
+            this.track.apply_input_edits(ev.edits());
         });
         let mut this = Self {
-            document,
+            editor,
+            popups,
+            track,
+            revision: 0,
             preview: None,
             rendering: false,
             rendered_revision: None,
             generation: 0,
             parse_running: false,
             cancel: Arc::default(),
+            source_mode_count: Rc::new(Cell::new(0)),
+            hidden_mount_owner: Rc::new(Cell::new(None)),
             _render: None,
-            _document: watch,
+            _editor: watch_editor,
+            _edits: watch_edits,
         };
         this.invalidate(cx);
         this
     }
 
-    pub fn document(&self) -> &Entity<Document> {
-        &self.document
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    pub(crate) fn popups(&self) -> &Entity<EditorPopups> {
+        &self.popups
+    }
+
+    pub(crate) fn source_mode_count(&self) -> Rc<Cell<usize>> {
+        self.source_mode_count.clone()
+    }
+
+    pub(crate) fn hidden_mount_owner(&self) -> Rc<Cell<Option<EntityId>>> {
+        self.hidden_mount_owner.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn text_format(&self) -> TextFormat {
+        self.track.format()
+    }
+
+    pub fn set_text_format(&mut self, format: TextFormat, cx: &mut Context<Self>) {
+        self.track.set_format(format);
+        cx.notify();
+    }
+
+    pub fn representation_fingerprint(&self) -> u64 {
+        self.track.representation_fingerprint()
+    }
+
+    pub fn encode(&self, cx: &App) -> Result<Vec<u8>, EncodeError> {
+        let text = self.editor.read(cx).text().to_string();
+        self.track.encode(&text)
+    }
+
+    pub fn reload(
+        &mut self,
+        raw_text: String,
+        format: TextFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lf_text = self.track.reset(raw_text, format);
+        self.editor.update(cx, |state, cx| {
+            state.set_value(lf_text, window, cx);
+        });
+        self.revision = self.revision.wrapping_add(1);
+        self.invalidate(cx);
     }
 
     pub fn preview(&self) -> Option<&SvgPreview> {
@@ -142,27 +220,26 @@ impl SvgDocument {
     }
 
     /// 合并等待中的修订；每份文档最多一个在途解析，完成后只处理最新修订。
-    /// debounce 后才取得共享快照，不在每次输入时复制全文。
+    /// debounce 后才取得文本快照，不在每次输入时复制全文。
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        let revision = self.document.read(cx).revision();
-        let identity = self.document.entity_id();
+        let revision = self.revision;
+        let identity = self.editor.entity_id();
         let generation = self.generation;
         self._render = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RENDER_DEBOUNCE).await;
             let snapshot = this
                 .update(cx, |this, cx| {
-                    let document = this.document.read(cx);
-                    if this.generation != generation || document.revision() != revision {
+                    if this.generation != generation || this.revision != revision {
                         return None;
                     }
-                    let snapshot = document.snapshot();
+                    let text = this.editor.read(cx).text().to_string();
                     this.parse_running = true;
                     this.cancel.store(false, Ordering::Release);
-                    Some((snapshot, this.cancel.clone()))
+                    Some((text, this.cancel.clone()))
                 })
                 .ok()
                 .flatten();
-            let Some((snapshot, cancel)) = snapshot else {
+            let Some((text, cancel)) = snapshot else {
                 return;
             };
             #[cfg(any(test, feature = "test-support"))]
@@ -175,7 +252,7 @@ impl SvgDocument {
                 if let Some(gate) = gate {
                     gate.block();
                 }
-                Some(images::decode_svg_source(snapshot.text()))
+                Some(images::decode_svg_source(&text))
             })
             .await
             .flatten()
@@ -196,8 +273,8 @@ impl SvgDocument {
         result: std::io::Result<images::SvgRaster>,
         cx: &mut Context<Self>,
     ) {
-        if self.document.entity_id() != identity
-            || self.document.read(cx).revision() != revision
+        if self.editor.entity_id() != identity
+            || self.revision != revision
             || self.generation != generation
         {
             // A late result describes a source the document no longer holds.
@@ -218,61 +295,98 @@ impl SvgDocument {
     }
 }
 
-/// 一份 SVG 文件在一个分组里的呈现：模式、源码选择、预览取景与键盘。
+/// 一份 SVG 文件在一个分组里的呈现：模式、共享代码编辑器、预览取景与键盘。
 pub struct SvgView {
     document: Entity<SvgDocument>,
-    source: Entity<SourceEditor>,
+    source: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
     mode: SvgMode,
     focus: FocusHandle,
-    /// 只看预览：源码滚动由 SourceEditor 自己持有。
+    /// 只看预览：源码滚动由共享 EditorState 持有。
     scroll: ScrollHandle,
     /// `None` 表示适应窗口；`Some` 是固定比例。
     zoom: Option<f32>,
     viewport: Option<Size<Pixels>>,
     /// 上一帧实际画出的比例，状态行读它，显示的就是眼前的样子。
     drawn: f32,
+    view_id: EntityId,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<EntityId>>>,
     _document: Subscription,
     _source: Subscription,
 }
 
+impl Drop for SvgView {
+    fn drop(&mut self) {
+        if self.mode == SvgMode::Source {
+            self.source_mode_count
+                .set(self.source_mode_count.get().saturating_sub(1));
+        }
+        if self.hidden_mount_owner.get() == Some(self.view_id) {
+            self.hidden_mount_owner.set(None);
+        }
+    }
+}
+
 impl SvgView {
-    pub fn new(
-        document: Entity<SvgDocument>,
-        mode: SvgMode,
-        wrap: bool,
-        indent: usize,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let document_for_source = document.clone();
-        let source = cx.new(move |cx| {
-            let mut source =
-                SourceEditor::for_document(document_for_source.read(cx).document().clone(), cx);
-            source.set_plain_source(true, cx);
-            source.set_soft_wrap(wrap, cx);
-            source.set_tab_indent(indent);
-            source
-        });
+    pub fn new(document: Entity<SvgDocument>, mode: SvgMode, cx: &mut Context<Self>) -> Self {
+        let (source, popups, source_mode_count, hidden_mount_owner) = {
+            let doc = document.read(cx);
+            (
+                doc.editor().clone(),
+                doc.popups().clone(),
+                doc.source_mode_count(),
+                doc.hidden_mount_owner(),
+            )
+        };
+        if mode == SvgMode::Source {
+            source_mode_count.set(source_mode_count.get() + 1);
+        }
         let watch_document = cx.observe(&document, |_, _, cx| cx.notify());
         let watch_source = cx.observe(&source, |_, _, cx| cx.notify());
         Self {
             document,
             source,
+            popups,
             mode,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             zoom: None,
             viewport: None,
             drawn: 1.,
+            view_id: cx.entity_id(),
+            source_mode_count,
+            hidden_mount_owner,
             _document: watch_document,
             _source: watch_source,
         }
+    }
+
+    fn set_mode(&mut self, next: SvgMode) {
+        if self.mode == next {
+            return;
+        }
+        match (self.mode, next) {
+            (SvgMode::Preview, SvgMode::Source) => {
+                self.source_mode_count.set(self.source_mode_count.get() + 1);
+                if self.hidden_mount_owner.get() == Some(self.view_id) {
+                    self.hidden_mount_owner.set(None);
+                }
+            }
+            (SvgMode::Source, SvgMode::Preview) => {
+                self.source_mode_count
+                    .set(self.source_mode_count.get().saturating_sub(1));
+            }
+            _ => {}
+        }
+        self.mode = next;
     }
 
     pub fn document(&self) -> &Entity<SvgDocument> {
         &self.document
     }
 
-    pub fn source(&self) -> &Entity<SourceEditor> {
+    pub fn source(&self) -> &Entity<EditorState> {
         &self.source
     }
 
@@ -325,7 +439,7 @@ impl SvgView {
     pub fn select_source_range(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
         self.show_source(cx);
         self.source
-            .update(cx, |source, cx| source.select_range(range, cx));
+            .update(cx, |source, cx| source.set_selected_range(range, cx));
     }
 
     pub fn add_source_selection(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
@@ -338,97 +452,58 @@ impl SvgView {
         &mut self,
         range: std::ops::Range<usize>,
         text: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.show_source(cx);
-        self.source
-            .update(cx, |source, cx| source.replace_range(range, text, cx));
+        apply_byte_replacements(&self.source, &[(range, text.to_owned())], window, cx);
     }
 
-    pub fn replace_source_ranges(
-        &mut self,
-        replacements: Vec<(std::ops::Range<usize>, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        let source = self.source.clone();
-        source.update(cx, |source, cx| source.replace_ranges(replacements, cx));
-    }
-
-    pub fn replace_source_lines(
-        &mut self,
-        range: std::ops::Range<usize>,
-        lines: Vec<std::ops::Range<usize>>,
-        leading: bool,
-        trailing: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        let source = self.source.clone();
-        source.update(cx, |source, cx| {
-            source.replace_lines(range, lines, leading, trailing, cx)
-        });
-    }
-
-    pub fn set_source_history_selection(
-        &mut self,
-        before: std::ops::Range<usize>,
-        after: std::ops::Range<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let source = self.source.clone();
-        source.update(cx, |source, cx| {
-            source.set_history_selection(before, after, cx)
-        });
-    }
-
-    /// Copies the origin group's source caret/scroll and preview framing into
-    /// a split view without changing which side that new view shows.
-    pub fn seed_presentation(
-        &mut self,
-        selection: std::ops::Range<usize>,
-        source_scroll: Point<Pixels>,
-        preview_scroll: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let source = self.source.clone();
-        source.update(cx, |source, cx| {
-            source.select_range(selection, cx);
-            source.set_scroll_offset(source_scroll, cx);
-        });
+    /// Copies the origin group's preview framing into a split view without
+    /// changing which side that new view shows.
+    pub fn seed_presentation(&mut self, preview_scroll: Point<Pixels>) {
         self.scroll.set_offset(preview_scroll);
     }
 
-    pub fn finish_composition(&mut self, cx: &mut Context<Self>) {
+    pub fn finish_composition(&mut self, _cx: &mut Context<Self>) {}
+
+    pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.source
-            .update(cx, |source, cx| source.finish_owned_composition(cx));
+            .update(cx, |source, cx| source.set_soft_wrap(wrap, window, cx));
     }
 
-    pub fn set_soft_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.set_soft_wrap(wrap, cx));
-    }
-
-    pub fn set_format(&mut self, format: lyrel_document::text::TextFormat, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.set_format(format, cx));
+    pub fn set_format(&mut self, format: TextFormat, cx: &mut Context<Self>) {
+        self.document
+            .update(cx, |doc, cx| doc.set_text_format(format, cx));
     }
 
     pub fn show_source(&mut self, cx: &mut Context<Self>) {
         if self.mode != SvgMode::Source {
-            self.mode = SvgMode::Source;
+            self.set_mode(SvgMode::Source);
             cx.notify();
         }
     }
 
-    /// Flip source and preview. Switching away from source commits an
-    /// in-flight composition through the document's ordinary history first.
+    /// Flip source and preview.
     pub fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_composition(cx);
-        self.mode = self.mode.opposite();
+        self.set_mode(self.mode.opposite());
         let focus = self.focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn undo_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.source.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&Undo, window, cx);
+        });
+    }
+
+    fn redo_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.source.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&Redo, window, cx);
+        });
     }
 
     pub fn zoom_label(&self) -> SharedString {
@@ -772,22 +847,26 @@ fn loading_preview(entity: gpui_kit::EntityId, cx: &mut Context<SvgView>) -> imp
         .child(t(L10nKey::EditorSvgRendering))
 }
 
-/// 源码面的滚动/视口测量与 Markdown 的 source 呈现相同：编辑器自己持有
-/// 滚动，外层只告诉它画布有多大。
-fn source_body(source: &Entity<SourceEditor>) -> AnyElement {
-    let source = source.clone();
-    let measure = source.clone();
-    div()
-        .on_children_prepainted(move |bounds, _, cx| {
-            if let Some(bounds) = bounds.first() {
-                measure.update(cx, |source, cx| source.set_scroll_viewport(*bounds, cx));
-            }
-        })
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .child(v_flex().size_full().min_h_0().child(source))
-        .into_any_element()
+impl SvgView {
+    fn source_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id(("svg-source-body", cx.entity_id()))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .map(|root| EditorPopups::decorate(root, &self.popups))
+            .child(
+                Editor::new(&self.source)
+                    .appearance(false)
+                    .gutter_style(super::editor_gutter_style(cx))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .size_full(),
+            )
+            .child(self.popups.clone())
+            .into_any_element()
+    }
 }
 
 impl Focusable for SvgView {
@@ -812,14 +891,15 @@ impl Render for SvgView {
         self.drawn = natural.map_or(1., |natural| self.scale_for(natural));
         let mode = self.mode;
         let focus = self.focus.clone();
+        let entity = cx.entity_id();
         let item = v_flex()
-            .id(("svg-document", cx.entity_id()))
+            .id(("svg-document", entity))
             .size_full()
             .min_w_0()
             .min_h_0()
             .child(self.toolbar(cx));
         let body = match mode {
-            SvgMode::Source => source_body(&self.source),
+            SvgMode::Source => self.source_body(cx),
             SvgMode::Preview => self.preview_body(window, cx),
         };
         // The menu's framing commands dispatch through this view in either
@@ -832,32 +912,73 @@ impl Render for SvgView {
             .on_action(cx.listener(|this, _: &ImageFit, _, cx| this.fit(cx)))
             .on_action(cx.listener(|this, _: &ImageActualSize, _, cx| this.actual_size(cx)));
         match mode {
-            SvgMode::Preview => item
-                .key_context(KEY_CONTEXT)
-                .track_focus(&focus)
-                .on_key_down(
-                    cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
-                        let (dx, dy) = match event.keystroke.key.as_str() {
-                            "left" => (px(-PAN_STEP), px(0.)),
-                            "right" => (px(PAN_STEP), px(0.)),
-                            "up" => (px(0.), px(-PAN_STEP)),
-                            "down" => (px(0.), px(PAN_STEP)),
-                            "pageup" => (px(0.), px(-PAN_STEP * 8.)),
-                            "pagedown" => (px(0.), px(PAN_STEP * 8.)),
-                            _ => return,
-                        };
-                        this.pan(dx, dy, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        let focus = this.focus.clone();
-                        focus.focus(window, cx);
-                    }),
-                )
-                .into_any_element(),
+            SvgMode::Preview => {
+                let mount_hidden_source = if self.source_mode_count.get() > 0 {
+                    if self.hidden_mount_owner.get() == Some(entity) {
+                        self.hidden_mount_owner.set(None);
+                    }
+                    false
+                } else {
+                    let owner = self.hidden_mount_owner.get();
+                    if owner.is_none() || owner == Some(entity) {
+                        self.hidden_mount_owner.set(Some(entity));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let preview = item
+                    .key_context(KEY_CONTEXT)
+                    .track_focus(&focus)
+                    .on_key_down(cx.listener(
+                        |this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                            let (dx, dy) = match event.keystroke.key.as_str() {
+                                "left" => (px(-PAN_STEP), px(0.)),
+                                "right" => (px(PAN_STEP), px(0.)),
+                                "up" => (px(0.), px(-PAN_STEP)),
+                                "down" => (px(0.), px(PAN_STEP)),
+                                "pageup" => (px(0.), px(-PAN_STEP * 8.)),
+                                "pagedown" => (px(0.), px(PAN_STEP * 8.)),
+                                _ => return,
+                            };
+                            this.pan(dx, dy, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|this, _: &Undo, window, cx| this.undo_preview(window, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &Redo, window, cx| this.redo_preview(window, cx)),
+                    )
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            let focus = this.focus.clone();
+                            focus.focus(window, cx);
+                        }),
+                    );
+                if mount_hidden_source {
+                    div()
+                        .relative()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(preview)
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(0.))
+                                .h(px(0.))
+                                .overflow_hidden()
+                                .opacity(0.)
+                                .child(self.source.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    preview.into_any_element()
+                }
+            }
             SvgMode::Source => item.into_any_element(),
         }
     }

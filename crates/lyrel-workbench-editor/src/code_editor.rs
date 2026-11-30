@@ -53,9 +53,11 @@ use document_input::Presentations;
 pub mod gutter;
 pub mod nav;
 pub mod outline;
+mod outline_rules;
 pub mod overlay_render;
 pub mod problems;
 pub mod saving;
+pub mod source_buffer;
 pub mod split;
 pub use split::GroupId;
 pub mod sqlite_document;
@@ -248,6 +250,9 @@ pub struct OpenFile {
     /// saveable however the window's own machine has changed underneath it.
     pub host: SharedHost,
     pub input: EditorInput,
+    /// Shared `gpui_kit::component::input::EditorState` for ordinary code
+    /// buffers and `EditorState`-backed native views (JSON/YAML/TOML/XML/SVG/CSV).
+    pub code_editor: Option<Entity<EditorState>>,
     pub presentations: Presentations,
     pub markdown_resources: Option<Entity<markdown::images::ImageHost>>,
     pub dirty: bool,
@@ -310,6 +315,7 @@ impl OpenFile {
         self.input
             .source_document(cx)
             .map(|document| document.read(cx).format())
+            .or_else(|| self.input.structured_text_format(cx))
             .or(self.format)
     }
 
@@ -317,6 +323,7 @@ impl OpenFile {
         self.input
             .source_document(cx)
             .map(|document| document.read(cx).representation_fingerprint())
+            .or_else(|| self.input.structured_representation_fingerprint(cx))
     }
 
     fn set_format(&mut self, format: TextFormat, cx: &mut gpui_kit::App) {
@@ -408,7 +415,7 @@ impl OpenFile {
         }
         Some(LocalFile {
             id: self.id(),
-            input: self.input.code()?.clone(),
+            input: self.code_editor.as_ref()?.clone(),
             path: self.path.clone(),
         })
     }
@@ -421,7 +428,7 @@ impl OpenFile {
         Some(LspFile {
             id: self.id(),
             host: self.host.clone(),
-            input: self.input.code()?.clone(),
+            input: self.code_editor.as_ref()?.clone(),
             popups: self.popups.as_ref()?.clone(),
             path: self.path.clone(),
             language: self.language().to_owned().into(),
@@ -765,6 +772,8 @@ pub struct EditorPanelState {
     /// concurrent queries in two windows never cancel or overwrite each other.
     pub(crate) lsp_workspace_symbol_seq: u64,
     pub(crate) lsp_workspace_symbol_task: Option<gpui_kit::Task<()>>,
+    /// Resource guards for Instant Navigation fallback requests.
+    pub(crate) instant_nav_limits: crate::instant_nav::InstantNavLimits,
 }
 
 impl EditorPanelState {
@@ -793,7 +802,13 @@ impl EditorPanelState {
             lsp_rename_task: None,
             lsp_workspace_symbol_seq: 0,
             lsp_workspace_symbol_task: None,
+            instant_nav_limits: crate::instant_nav::InstantNavLimits::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_instant_nav_limits(&mut self, limits: crate::instant_nav::InstantNavLimits) {
+        self.instant_nav_limits = limits;
     }
 
     #[cfg(test)]

@@ -258,10 +258,11 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     {
         use gpui_kit::component::input::{Redo, Undo};
         use lyrel_workbench_editor::code_editor::{
-            JSON_KEY_CONTEXT, TOML_KEY_CONTEXT, XML_KEY_CONTEXT, YAML_KEY_CONTEXT,
+            JSON_KEY_CONTEXT, SVG_KEY_CONTEXT, TOML_KEY_CONTEXT, XML_KEY_CONTEXT, YAML_KEY_CONTEXT,
         };
         for tree in [
             JSON_KEY_CONTEXT,
+            SVG_KEY_CONTEXT,
             TOML_KEY_CONTEXT,
             XML_KEY_CONTEXT,
             YAML_KEY_CONTEXT,
@@ -272,6 +273,8 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
                 load_binding("ctrl-y", Redo, Some(tree), cx),
             ]);
         }
+        // Standard code editors also accept Ctrl+Shift+Z for Redo on Windows/Linux.
+        bindings.push(load_binding("secondary-shift-z", Redo, Some("Input"), cx));
     }
     // The read-only book's commands. `BookDocument` is declared only by the
     // book presentation, so none of these take a key from a text field, a

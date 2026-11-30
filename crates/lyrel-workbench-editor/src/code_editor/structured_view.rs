@@ -5,13 +5,15 @@
 //! 格式专属行、编辑命令、局部修改规划、文案和展开策略。共享视图持有源码呈现、
 //! 选择、展开、滚动与 [`StructureEditPanel`] 会话；共享文档管理解析投影的生命周期。
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::ScrollStrategy;
 use gpui_kit::component::Theme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Redo, Undo};
+use gpui_kit::component::input::{Editor, EditorState, Redo, Undo};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, h_flex, spinner::Spinner, v_flex,
 };
@@ -19,18 +21,17 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
     MouseButton, Render, SharedString, Subscription, TestSupportExt as _, UniformListScrollHandle,
-    Window, div, rems, uniform_list,
+    Window, div, px, rems, uniform_list,
 };
-use lyrel_markdown_editor::{DocumentEvent, EditorState as SourceEditor};
 
 use lyrel_document::tree::{self, SourceLocation, Treelike, VisibleRow};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
+use super::source_buffer::apply_byte_replacements;
 use super::structure_edit::{EditField, StructureEditEvent, StructureEditPanel};
-use super::structure_rows::{
-    StructureRowData, source_body_for, structure_error, structure_loading, structure_row,
-};
+use super::structure_rows::{StructureRowData, structure_error, structure_loading, structure_row};
 use super::structured_document::{StructuredDocument, StructuredDocumentFormat};
+use crate::lsp::popups::EditorPopups;
 
 /// 打开时自动展开的直接子容器上限，复现上游的浅层可读树。
 pub(crate) const AUTO_EXPAND_CHILDREN: usize = 8;
@@ -345,7 +346,8 @@ struct EditSession<F: StructuredViewFormat> {
 /// 一份结构化文件在一个分组里的呈现：模式、源码选择、结构展开与滚动。
 pub struct StructuredView<F: StructuredViewFormat> {
     document: Entity<StructuredDocument<F>>,
-    source: Entity<SourceEditor>,
+    source: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
     mode: StructuredMode,
     focus: FocusHandle,
     structure_scroll: UniformListScrollHandle,
@@ -360,41 +362,60 @@ pub struct StructuredView<F: StructuredViewFormat> {
     /// 成功应用命令或源码 handoff 后的提示（如 YAML 的锚点编辑说明）。
     notice: Option<SharedString>,
     seen_revision: Option<u64>,
+    seen_doc_revision: u64,
+    view_id: gpui_kit::EntityId,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<gpui_kit::EntityId>>>,
     _document: Subscription,
-    _source_document: Subscription,
     _source: Subscription,
+}
+
+impl<F: StructuredViewFormat> Drop for StructuredView<F> {
+    fn drop(&mut self) {
+        if self.mode == StructuredMode::Source {
+            self.source_mode_count
+                .set(self.source_mode_count.get().saturating_sub(1));
+        }
+        if self.hidden_mount_owner.get() == Some(self.view_id) {
+            self.hidden_mount_owner.set(None);
+        }
+    }
 }
 
 impl<F: StructuredViewFormat> StructuredView<F> {
     pub fn new(
         document: Entity<StructuredDocument<F>>,
         mode: StructuredMode,
-        wrap: bool,
-        indent: usize,
         cx: &mut Context<Self>,
     ) -> Self {
-        let source_document = document.read(cx).document().clone();
-        let source = cx.new(|cx| {
-            let mut source = SourceEditor::for_document(source_document.clone(), cx);
-            source.set_plain_source(true, cx);
-            source.set_soft_wrap(wrap, cx);
-            source.set_tab_indent(indent);
-            source
-        });
+        let (source, popups, doc_revision, source_mode_count, hidden_mount_owner) = {
+            let doc = document.read(cx);
+            (
+                doc.editor().clone(),
+                doc.popups().clone(),
+                doc.revision(),
+                doc.source_mode_count(),
+                doc.hidden_mount_owner(),
+            )
+        };
+        if mode == StructuredMode::Source {
+            source_mode_count.set(source_mode_count.get() + 1);
+        }
         let watch_document = cx.observe(&document, |this, _, cx| {
+            let rev = this.document.read(cx).revision();
+            if rev != this.seen_doc_revision {
+                this.seen_doc_revision = rev;
+                // 旧范围在另一 revision 上没有意义；源码变化时先收起详情。
+                this.full_value = None;
+            }
             this.sync_structure(cx);
             cx.notify();
         });
-        let watch_source_document =
-            cx.subscribe(&source_document, |this, _, _: &DocumentEvent, cx| {
-                // 旧范围在另一 revision 上没有意义；源码变化时先收起详情。
-                this.full_value = None;
-                cx.notify();
-            });
         let watch_source = cx.observe(&source, |_, _, cx| cx.notify());
         let mut view = Self {
             document,
             source,
+            popups,
             mode,
             focus: cx.focus_handle(),
             structure_scroll: UniformListScrollHandle::new(),
@@ -408,19 +429,42 @@ impl<F: StructuredViewFormat> StructuredView<F> {
             mutation_error: None,
             notice: None,
             seen_revision: None,
+            seen_doc_revision: doc_revision,
+            view_id: cx.entity_id(),
+            source_mode_count,
+            hidden_mount_owner,
             _document: watch_document,
-            _source_document: watch_source_document,
             _source: watch_source,
         };
         view.sync_structure(cx);
         view
     }
 
+    fn set_mode(&mut self, next: StructuredMode) {
+        if self.mode == next {
+            return;
+        }
+        match (self.mode, next) {
+            (StructuredMode::Structure, StructuredMode::Source) => {
+                self.source_mode_count.set(self.source_mode_count.get() + 1);
+                if self.hidden_mount_owner.get() == Some(self.view_id) {
+                    self.hidden_mount_owner.set(None);
+                }
+            }
+            (StructuredMode::Source, StructuredMode::Structure) => {
+                self.source_mode_count
+                    .set(self.source_mode_count.get().saturating_sub(1));
+            }
+            _ => {}
+        }
+        self.mode = next;
+    }
+
     pub fn document(&self) -> &Entity<StructuredDocument<F>> {
         &self.document
     }
 
-    pub fn source(&self) -> &Entity<SourceEditor> {
+    pub fn source(&self) -> &Entity<EditorState> {
         &self.source
     }
 
@@ -472,8 +516,8 @@ impl<F: StructuredViewFormat> StructuredView<F> {
 
     pub fn selected_location(&self, cx: &App) -> Option<SourceLocation> {
         let range = self.selected_detail_range(cx)?;
-        let snapshot = self.document.read(cx).document().read(cx).snapshot();
-        Some(SourceLocation::of(snapshot.text(), range))
+        let text = self.source.read(cx).text().to_string();
+        Some(SourceLocation::of(&text, range))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -513,11 +557,9 @@ impl<F: StructuredViewFormat> StructuredView<F> {
 
     pub fn full_value_text(&self, cx: &App) -> Option<SharedString> {
         let detail = self.full_value.as_ref()?;
-        let snapshot = self.document.read(cx).document().read(cx).snapshot();
-        snapshot
-            .text()
-            .get(detail.range.clone())
-            .map(|text| SharedString::from(text.to_owned()))
+        let text = self.source.read(cx).text().to_string();
+        text.get(detail.range.clone())
+            .map(|slice| SharedString::from(slice.to_owned()))
     }
 
     pub fn full_value_path(&self) -> Option<SharedString> {
@@ -566,7 +608,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
     pub fn select_source_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.show_source(cx);
         self.source
-            .update(cx, |source, cx| source.select_range(range, cx));
+            .update(cx, |source, cx| source.set_selected_range(range, cx));
     }
 
     pub fn add_source_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
@@ -579,61 +621,20 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         &mut self,
         range: Range<usize>,
         text: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.show_source(cx);
-        self.source
-            .update(cx, |source, cx| source.replace_range(range, text, cx));
-    }
-
-    pub fn replace_source_ranges(
-        &mut self,
-        replacements: Vec<(Range<usize>, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        self.source
-            .update(cx, |source, cx| source.replace_ranges(replacements, cx));
-    }
-
-    pub fn replace_source_lines(
-        &mut self,
-        range: Range<usize>,
-        lines: Vec<Range<usize>>,
-        leading: bool,
-        trailing: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        self.source.update(cx, |source, cx| {
-            source.replace_lines(range, lines, leading, trailing, cx)
-        });
-    }
-
-    pub fn set_source_history_selection(
-        &mut self,
-        before: Range<usize>,
-        after: Range<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        self.source.update(cx, |source, cx| {
-            source.set_history_selection(before, after, cx)
-        });
+        apply_byte_replacements(&self.source, &[(range, text.to_owned())], window, cx);
     }
 
     pub fn seed_presentation(
         &mut self,
-        selection: Range<usize>,
-        source_scroll: gpui_kit::Point<gpui_kit::Pixels>,
         structure_scroll: gpui_kit::Point<gpui_kit::Pixels>,
         expanded: Vec<bool>,
         selected: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.source.update(cx, |source, cx| {
-            source.select_range(selection, cx);
-            source.set_scroll_offset(source_scroll, cx);
-        });
         if expanded.len() == self.expanded.len() {
             self.expanded = expanded;
         }
@@ -651,25 +652,22 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         (self.expanded.clone(), self.selected)
     }
 
-    pub fn finish_composition(&mut self, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.finish_owned_composition(cx));
-    }
+    pub fn finish_composition(&mut self, _cx: &mut Context<Self>) {}
 
-    pub fn set_soft_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
+    pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.source
-            .update(cx, |source, cx| source.set_soft_wrap(wrap, cx));
+            .update(cx, |source, cx| source.set_soft_wrap(wrap, window, cx));
     }
 
     pub fn set_format(&mut self, format: lyrel_document::text::TextFormat, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.set_format(format, cx));
+        self.document
+            .update(cx, |document, cx| document.set_text_format(format, cx));
     }
 
     pub fn show_source(&mut self, cx: &mut Context<Self>) {
         self.close_edit(None, cx);
         if self.mode != StructuredMode::Source {
-            self.mode = StructuredMode::Source;
+            self.set_mode(StructuredMode::Source);
             cx.notify();
         }
     }
@@ -677,7 +675,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
     pub fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_composition(cx);
         self.close_edit(None, cx);
-        self.mode = self.mode.opposite();
+        self.set_mode(self.mode.opposite());
         let focus = self.focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
@@ -689,9 +687,9 @@ impl<F: StructuredViewFormat> StructuredView<F> {
             return;
         };
         self.finish_composition(cx);
-        self.mode = StructuredMode::Source;
+        self.set_mode(StructuredMode::Source);
         self.source
-            .update(cx, |source, cx| source.select_range(range, cx));
+            .update(cx, |source, cx| source.set_selected_range(range, cx));
         let focus = self.source.read(cx).focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
@@ -730,15 +728,13 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         let document = self.document.read(cx);
         let projection = document.shared_projection()?;
         let installed = document.installed_revision()?;
-        let source = document.document().clone();
         let format = document.format();
-        (format.projection_editable(&projection) && source.read(cx).revision() == installed)
+        (format.projection_editable(&projection) && document.revision() == installed)
             .then_some(projection)
     }
 
-    fn current_text(&self, cx: &App) -> Option<Arc<String>> {
-        let source = self.document.read(cx).document().clone();
-        Some(source.read(cx).snapshot().shared_text())
+    fn current_text(&self, cx: &App) -> Option<String> {
+        Some(self.source.read(cx).text().to_string())
     }
 }
 
@@ -775,7 +771,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
                 let result = format
                     .build_mutation(&request, &target, None, String::new())
                     .map_err(StructuredMutationError::Plan)
-                    .and_then(|mutation| self.apply_mutation(mutation, cx));
+                    .and_then(|mutation| self.apply_mutation(mutation, window, cx));
                 match result {
                     Ok(()) => {
                         self.mutation_error = None;
@@ -793,7 +789,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
 
     /// 格式壳明确要求的源码 handoff：切到 Source、选中节点的精确范围并给出
     /// 一条说明（如 YAML 多行复杂键的保真提示）。与 reveal 不同，它不是
-    /// 导航，而是一次带解释的编辑移交，同一个 Document history/save 适用。
+    /// 导航，而是一次带解释的编辑移交，同一个 EditorState history/save 适用。
     fn handoff_to_source(
         &mut self,
         range: Range<usize>,
@@ -805,9 +801,9 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         self.finish_composition(cx);
         self.mutation_error = None;
         self.notice = Some(notice);
-        self.mode = StructuredMode::Source;
+        self.set_mode(StructuredMode::Source);
         self.source
-            .update(cx, |source, cx| source.select_range(range, cx));
+            .update(cx, |source, cx| source.set_selected_range(range, cx));
         let focus = self.source.read(cx).focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
@@ -848,7 +844,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
             },
         );
         panel.update(cx, |panel, cx| panel.focus_first(window, cx));
-        let revision = self.document.read(cx).document().read(cx).revision();
+        let revision = self.document.read(cx).revision();
         self.editing = Some(EditSession {
             panel,
             request,
@@ -886,7 +882,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         let Some(session) = self.editing.as_ref() else {
             return;
         };
-        if self.document.read(cx).document().read(cx).revision() != session.revision {
+        if self.document.read(cx).revision() != session.revision {
             self.mark_edit_stale(cx);
             return;
         }
@@ -914,7 +910,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
                 return;
             }
         };
-        match self.apply_mutation(mutation, cx) {
+        match self.apply_mutation(mutation, window, cx) {
             Ok(()) => {
                 self.mutation_error = None;
                 self.notice = notice;
@@ -927,20 +923,20 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         }
     }
 
-    /// 一次命令一条 history：规划出的替换清单交给共享 Document 的正常
-    /// `replace_ranges`，不另建可写内容。revision 不一致时拒绝写入。
+    /// 一次命令一条 history：规划出的替换清单直接写入共享 `EditorState`，
+    /// 不另建可写内容。revision 不一致时拒绝写入。
     fn apply_mutation(
         &mut self,
         mutation: F::Mutation,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), StructuredMutationError<F::MutationError>> {
         let (projection, installed, editor, revision, text, format) = {
             let document = self.document.read(cx);
-            let source = document.document().clone();
             let projection = document.shared_projection();
             let installed = document.installed_revision();
-            let revision = source.read(cx).revision();
-            let text = source.read(cx).snapshot().shared_text();
+            let revision = document.revision();
+            let text = self.source.read(cx).text().to_string();
             let format = document.format().clone();
             (
                 projection,
@@ -959,7 +955,9 @@ impl<F: StructuredViewFormat> StructuredView<F> {
             .plan_mutation(text.as_str(), &projection, &mutation)
             .map_err(StructuredMutationError::Plan)?;
         if !replacements.is_empty() {
-            editor.update(cx, |editor, cx| editor.replace_ranges(replacements, cx));
+            self.document
+                .update(cx, |doc, _| doc.prepare_replacements(&text, &replacements));
+            apply_byte_replacements(&editor, &replacements, window, cx);
         }
         Ok(())
     }
@@ -1127,18 +1125,21 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         }
     }
 
-    /// 结构树持有键盘时的普通撤销：仍由共享源码 presentation 的既有 history
-    /// 执行（`EditorState::undo_document`），不切换 Source 模式，也不另建
-    /// 可写内容或第二套 history。撤销后键盘仍留在树上。
-    fn undo_structure(&mut self, cx: &mut Context<Self>) {
-        let source = self.source.clone();
-        source.update(cx, |source, cx| source.undo_document(cx));
+    /// 结构树持有键盘时的普通撤销：直接转发给共享 `EditorState` 的 history，
+    /// 不切换 Source 模式，也不另建可写内容或第二套 history。撤销后键盘仍留在树上。
+    fn undo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.source.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&Undo, window, cx);
+        });
     }
 
     /// 结构树持有键盘时的普通重做；见 [`Self::undo_structure`]。
-    fn redo_structure(&mut self, cx: &mut Context<Self>) {
-        let source = self.source.clone();
-        source.update(cx, |source, cx| source.redo_document(cx));
+    fn redo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.source.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&Redo, window, cx);
+        });
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1631,8 +1632,26 @@ impl<F: StructuredViewFormat> StructuredView<F> {
         )
     }
 
-    fn source_body(&self) -> AnyElement {
-        source_body_for(&self.source)
+    fn source_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity_id();
+        let prefix = self.document.read(cx).format().element_prefix();
+        div()
+            .id(scoped_id(prefix, "source-body", entity))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .map(|root| EditorPopups::decorate(root, &self.popups))
+            .child(
+                Editor::new(&self.source)
+                    .appearance(false)
+                    .gutter_style(super::editor_gutter_style(cx))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .size_full(),
+            )
+            .child(self.popups.clone())
+            .into_any_element()
     }
 }
 
@@ -1660,12 +1679,27 @@ impl<F: StructuredViewFormat> Render for StructuredView<F> {
             .child(self.toolbar(cx));
         let body = match mode {
             StructuredMode::Structure => self.structure_body(cx),
-            StructuredMode::Source => self.source_body(),
+            StructuredMode::Source => self.source_body(cx),
         };
         let item = item.child(body);
         match mode {
             StructuredMode::Structure => {
-                item.key_context(F::KEY_CONTEXT)
+                let mount_hidden_source = if self.source_mode_count.get() > 0 {
+                    if self.hidden_mount_owner.get() == Some(entity) {
+                        self.hidden_mount_owner.set(None);
+                    }
+                    false
+                } else {
+                    let owner = self.hidden_mount_owner.get();
+                    if owner.is_none() || owner == Some(entity) {
+                        self.hidden_mount_owner.set(Some(entity));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let tree = item
+                    .key_context(F::KEY_CONTEXT)
                     .track_focus(&focus)
                     .focus_visible(move |style| style.border_1().border_color(focus_ring))
                     .on_mouse_down(
@@ -1678,9 +1712,35 @@ impl<F: StructuredViewFormat> Render for StructuredView<F> {
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         this.key(event, window, cx)
                     }))
-                    .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo_structure(cx)))
-                    .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo_structure(cx)))
-                    .into_any_element()
+                    .on_action(
+                        cx.listener(|this, _: &Undo, window, cx| this.undo_structure(window, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &Redo, window, cx| this.redo_structure(window, cx)),
+                    );
+                if mount_hidden_source {
+                    // Mount the shared EditorState as a sibling (never a child of
+                    // `tree`'s Undo/Redo handlers) so dispatched Undo/Redo actions
+                    // cannot bubble back into `undo_structure`/`redo_structure`.
+                    div()
+                        .relative()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(tree)
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(0.))
+                                .h(px(0.))
+                                .overflow_hidden()
+                                .opacity(0.)
+                                .child(self.source.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    tree.into_any_element()
+                }
             }
             StructuredMode::Source => item.into_any_element(),
         }

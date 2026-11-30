@@ -14,7 +14,6 @@ use crate::ui::app::test_window::harness_with_tabs;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext, size};
 use lyrel_document::xml::projection;
-use lyrel_markdown_editor::Document;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -73,12 +72,12 @@ fn xml_view(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<XmlView> {
     })
 }
 
-fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<Document> {
-    xml_view(app, cx).read_with(cx, |view, cx| view.document().read(cx).document().clone())
+fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<XmlDocument> {
+    xml_view(app, cx).read_with(cx, |view, _| view.document().clone())
 }
 
 fn source_text(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    source_document(app, cx).read_with(cx, |document, _| document.source().to_owned())
+    xml_view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn is_ready(view: &Entity<XmlView>, cx: &VisualTestContext) -> bool {
@@ -206,9 +205,11 @@ fn type_source(
     app.update_in(cx, |app, window, cx| {
         app.focus_editor(window, cx);
         let source = view.read(cx).source().clone();
-        source.update(cx, |source, cx| source.select_range(range, cx));
+        source.update(cx, |source, cx| {
+            source.set_selected_range(range, cx);
+            source.replace(text.to_owned(), window, cx);
+        });
     });
-    cx.update(|window, cx| window.input(text, cx));
     settle(cx);
 }
 
@@ -221,10 +222,9 @@ fn type_source_on(
 ) {
     // The split's stale guard is about the shared Document revision, not the
     // keyboard route (that is covered by the single-presentation consumers).
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            let source = view.source().clone();
-            source.update(cx, |source, cx| source.replace_range(range, text, cx));
+            view.replace_source_range(range, text, window, cx);
         });
     });
     settle(cx);
@@ -576,7 +576,7 @@ fn mapped_host_ordered_mixed_content_edits_and_exact_save(tcx: &mut TestAppConte
         Some("甲 < 乙 & 丙")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }
@@ -680,7 +680,7 @@ fn add_rename_remove_keep_namespace_meaning_and_source_order(tcx: &mut TestAppCo
     assert!(text.contains("  tail text\n</r>"));
     save(&app, &mut cx);
     let expected =
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), expected);
     app.update_in(&mut cx, |app, window, cx| {
         app.editor_close_file(0, window, cx)
@@ -998,13 +998,9 @@ fn stale_pending_edit_and_split_keep_one_history(tcx: &mut TestAppContext) {
     apply_panel(&other, &mut cx);
     until(&mut cx, |cx| is_ready(&other, cx));
     assert!(source_text(&app, &cx).contains("<b>tree-final</b>"));
-    cx.update(|_, cx| {
-        front.update(cx, |view, cx| {
-            let source = view.source().clone();
-            source.update(cx, |source, cx| {
-                source.undo_document(cx);
-            });
-        });
+    cx.update(|window, cx| {
+        let focus = front.read(cx).source().read(cx).focus_handle(cx);
+        focus.dispatch_action(&gpui_kit::component::input::Undo, window, cx);
     });
     until(&mut cx, |cx| is_ready(&front, cx) && is_ready(&other, cx));
     assert!(source_text(&app, &cx).contains("<b>source-wins</b>"));
@@ -1048,7 +1044,8 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
                 .is_some_and(|file| file.path == target && !file.dirty && !file.saving)
         })
     });
-    let saved = source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap());
+    let saved =
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap());
     assert_eq!(std::fs::read(&target).unwrap(), saved);
     assert_eq!(std::fs::read(&original).unwrap(), SIMPLE);
 
@@ -1176,7 +1173,7 @@ fn tree_edits_survive_save_as_failed_writes_conflicts_and_cancelled_close(
         Some("still-open")
     );
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         still_open
     );
 }
@@ -1252,7 +1249,7 @@ fn long_mixed_content_displays_order_and_edits_one_occurrence(tcx: &mut TestAppC
     let saved = std::fs::read(&path).unwrap();
     assert_eq!(
         saved,
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap())
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap())
     );
     assert!(
         saved
@@ -1303,7 +1300,7 @@ fn xml_edits_save_through_the_real_native_ssh_route(tcx: &mut TestAppContext) {
     );
     assert_eq!(bytes, expected);
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         expected
     );
 }

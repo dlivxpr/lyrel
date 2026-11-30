@@ -63,14 +63,7 @@ fn ready(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, records: usize) {
 }
 
 fn source(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    view(app, cx).read_with(cx, |view, cx| {
-        view.document()
-            .read(cx)
-            .document()
-            .read(cx)
-            .source()
-            .to_owned()
-    })
+    view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn save(app: &Entity<LyrelApp>, cx: &mut VisualTestContext) {
@@ -754,13 +747,7 @@ fn split_source_and_table_keep_their_own_selection_and_share_history(tcx: &mut T
     });
     // Both presentations read the same authoritative source.
     assert_eq!(
-        front.read_with(&cx, |view, cx| view
-            .document()
-            .read(cx)
-            .document()
-            .read(cx)
-            .source()
-            .to_owned()),
+        front.read_with(&cx, |view, cx| view.source().read(cx).text().to_string()),
         "a,b\nc,X\n"
     );
     assert_eq!(
@@ -782,7 +769,7 @@ fn split_source_and_table_keep_their_own_selection_and_share_history(tcx: &mut T
     cx.update(|window, cx| window.press(&chord("z"), cx));
     until(&mut cx, |cx| {
         front.read_with(cx, |view, cx| {
-            view.document().read(cx).document().read(cx).source() == "a,b\nc,d\n"
+            view.source().read(cx).text().to_string() == "a,b\nc,d\n"
         })
     });
     assert_eq!(
@@ -792,7 +779,7 @@ fn split_source_and_table_keep_their_own_selection_and_share_history(tcx: &mut T
     cx.update(|window, cx| window.press(&chord("shift-z"), cx));
     until(&mut cx, |cx| {
         front.read_with(cx, |view, cx| {
-            view.document().read(cx).document().read(cx).source() == "a,b\nc,X\n"
+            view.source().read(cx).text().to_string() == "a,b\nc,X\n"
         })
     });
     assert_eq!(

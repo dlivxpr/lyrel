@@ -11,7 +11,6 @@ use super::*;
 use crate::ui::app::test_window::harness_with_tabs;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{TestAppContext, VisualTestContext, size};
-use lyrel_markdown_editor::Document;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -67,12 +66,12 @@ fn svg_view(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<SvgView> {
     })
 }
 
-fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<Document> {
-    svg_view(app, cx).read_with(cx, |view, cx| view.document().read(cx).document().clone())
+fn source_document(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Entity<SvgDocument> {
+    svg_view(app, cx).read_with(cx, |view, _| view.document().clone())
 }
 
 fn source_text(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> String {
-    source_document(app, cx).read_with(cx, |document, _| document.source().to_owned())
+    svg_view(app, cx).read_with(cx, |view, cx| view.source().read(cx).text().to_string())
 }
 
 fn preview_size(app: &Entity<LyrelApp>, cx: &VisualTestContext) -> Option<(f32, f32)> {
@@ -157,12 +156,12 @@ fn type_source(
             .svg()
             .expect("SVG presentation")
             .clone();
-        view.update(cx, |view, cx| {
-            let source = view.source().clone();
-            source.update(cx, |source, cx| source.select_range(range, cx));
+        let source = view.read(cx).source().clone();
+        source.update(cx, |source, cx| {
+            source.set_selected_range(range, cx);
+            source.replace(text.to_owned(), window, cx);
         });
     });
-    cx.update(|window, cx| window.input(text, cx));
     settle(cx);
 }
 
@@ -333,6 +332,24 @@ fn source_edit_preview_and_save_keep_one_document_and_exact_bytes(tcx: &mut Test
     cx.update(|window, cx| window.press(&secondary("shift-z"), cx));
     wait_preview(&app, &mut cx, (64., 30.));
 
+    // Preview-focused Undo/Redo also share the exact same EditorState history.
+    cx.update(|window, cx| window.click("svg-mode-toggle", cx));
+    settle(&mut cx);
+    assert_eq!(
+        svg_view(&app, &cx).read_with(&cx, |view, _| view.mode()),
+        SvgMode::Preview
+    );
+    cx.update(|window, cx| window.press(&secondary("z"), cx));
+    wait_preview(&app, &mut cx, (40., 30.));
+    cx.update(|window, cx| window.press(&secondary("shift-z"), cx));
+    wait_preview(&app, &mut cx, (64., 30.));
+    cx.update(|window, cx| window.click("svg-mode-toggle", cx));
+    settle(&mut cx);
+    assert_eq!(
+        svg_view(&app, &cx).read_with(&cx, |view, _| view.mode()),
+        SvgMode::Source
+    );
+
     // Save and reopen through the owning Host. Reopen is independent of the
     // in-memory history and must observe the exact same bytes.
     save(&app, &mut cx);
@@ -422,9 +439,9 @@ fn split_groups_share_document_history_and_show_both_sides(tcx: &mut TestAppCont
             "one preview entity behind both"
         );
         assert_eq!(
-            front.read(cx).document().read(cx).document().entity_id(),
-            other.read(cx).document().read(cx).document().entity_id(),
-            "one Document and history behind both"
+            front.read(cx).source().entity_id(),
+            other.read(cx).source().entity_id(),
+            "one shared EditorState and history behind both"
         );
     });
     assert_eq!(other.read_with(&cx, |view, _| view.mode()), SvgMode::Source);
@@ -437,11 +454,13 @@ fn split_groups_share_document_history_and_show_both_sides(tcx: &mut TestAppCont
     let range = width_range(&app, &cx);
     app.update_in(&mut cx, |app, window, cx| {
         let source = other.read(cx).source().clone();
-        source.update(cx, |source, cx| source.select_range(range.clone(), cx));
-        source.update(cx, |source, cx| source.focus_handle(cx).focus(window, cx));
+        source.update(cx, |source, cx| {
+            source.focus_handle(cx).focus(window, cx);
+            source.set_selected_range(range.clone(), cx);
+            source.replace("width=\"64\"".to_owned(), window, cx);
+        });
         app.editor_split_follow_focus(window, cx);
     });
-    cx.update(|window, cx| window.input("width=\"64\"", cx));
     settle(&mut cx);
     wait_preview(&app, &mut cx, (64., 30.));
 
@@ -711,7 +730,7 @@ fn external_reload_and_dirty_conflict_keep_source_and_bytes(tcx: &mut TestAppCon
         assert!(app.active_buffer(cx).unwrap().conflict.is_none());
     });
     assert_eq!(
-        source_document(&app, &cx).read_with(&cx, |document, _| document.encode().unwrap()),
+        source_document(&app, &cx).read_with(&cx, |document, cx| document.encode(cx).unwrap()),
         rewritten
     );
 
