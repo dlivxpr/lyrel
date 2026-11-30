@@ -6286,6 +6286,80 @@ mod content_view_tests {
     }
 
     #[gpui_kit::test]
+    fn font_container_shows_metadata_and_inspects_glyphs_from_grid(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        mod fixture {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/crates/lyrel-content-diff/tests/fixtures/font.rs"
+            ));
+        }
+
+        let (_temp, root) = empty_repo();
+        let path = "typeface.asset";
+        std::fs::write(
+            root.join(path),
+            fixture::truetype("Before", &[(65, 240, 600), (66, 300, 600)]),
+        )
+        .unwrap();
+        commit_all(&root, "before");
+        std::fs::write(
+            root.join(path),
+            fixture::truetype("After", &[(65, 400, 600), (66, 300, 600), (67, 360, 600)]),
+        )
+        .unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_container(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let summary = t_fmt(
+                L10nKey::DiffContainerFontSummary,
+                &[("changed", "2"), ("unchanged", "2"), ("metadata", "3")],
+            );
+            assert_eq!(
+                window.find("diff-container-summary").label(),
+                Some(summary.as_str())
+            );
+            let members = window.within("diff-container-members");
+            let name = t_fmt(L10nKey::DiffContainerFontMetadata, &[("table", "name")]);
+            assert_eq!(members.find("name").label(), Some(name.as_str()));
+            assert_eq!(members.find("name").checked(), Some(true));
+            assert!(window.try_find("diff-picture-inspection").is_none());
+            window.within("diff-container-members").click("hmtx", cx);
+            assert_eq!(
+                window
+                    .within("diff-container-members")
+                    .find("hmtx")
+                    .checked(),
+                Some(true)
+            );
+
+            window.click("diff-container-grid-toggle", cx);
+            let grid = window.within("diff-container-grid");
+            assert!(grid.find("U+0041").visible());
+            assert!(grid.find("U+0043").visible());
+            assert!(grid.try_find("U+0042").is_none());
+            assert!(grid.try_find("name").is_none());
+            window.within("diff-container-grid").click("U+0041", cx);
+            assert!(window.find("diff-picture-before").visible());
+            assert!(window.find("diff-picture-after").visible());
+            for (button, outcome) in [
+                ("diff-picture-difference", "diff-picture-heatmap"),
+                ("diff-picture-changed-areas", "diff-picture-region-position"),
+                ("diff-picture-blend", "diff-picture-blend-canvas"),
+                ("diff-picture-swipe", "diff-picture-swipe-canvas"),
+                ("diff-picture-side-by-side", "diff-picture-after"),
+            ] {
+                window.click(button, cx);
+                assert!(window.find(outcome).visible());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
     fn pdf_container_opens_changed_pages_from_list_and_grid(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
         use lyrel_document::pdf::fixtures::comparison_document;

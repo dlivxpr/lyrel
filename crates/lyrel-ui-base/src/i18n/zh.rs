@@ -2937,6 +2937,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContainerPdfPageLimit => "已对比前 200 页，其余页面已跳过。",
         L10nKey::DiffContainerPdfRenderLimit => "PDF 超出渲染上限，部分页面无法预览。",
         L10nKey::DiffContainerPdfPageUnavailable => "部分 PDF 页面无法渲染。",
+        L10nKey::DiffContainerFontSummary => {
+            "变更字形：{changed} · 未变更：{unchanged} · 变更元数据表：{metadata}"
+        }
+        L10nKey::DiffContainerFontMetadata => "元数据 · {table}",
+        L10nKey::DiffContainerFontGlyphId => "字形 ID {id}",
+        L10nKey::DiffContainerFontIncompatible => "只有一个版本是受支持的字体。",
+        L10nKey::DiffContainerFontInvalid => "有一个字体版本已损坏或采用了不支持的格式。",
+        L10nKey::DiffContainerFontGlyphLimit => "仅显示前 500 个变更字形，其余已跳过。",
+        L10nKey::DiffContainerFontGlyphUnavailable => "无法渲染此字形轮廓。",
         L10nKey::DiffPictureSideBySide => "并排对比",
         L10nKey::DiffPictureDifference => "差异热图",
         L10nKey::DiffPictureChangedAreas => "变化区域",

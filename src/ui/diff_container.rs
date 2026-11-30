@@ -23,6 +23,7 @@ struct Member {
     id: SharedString,
     status: MemberStatus,
     magnitude: Option<MemberMagnitude>,
+    font_glyph: bool,
     thumbnail: Option<Arc<RenderImage>>,
     content: MemberInspection,
 }
@@ -44,21 +45,36 @@ pub(super) struct ContainerPresentation {
     notices: Vec<ContentNotice>,
     bytes: usize,
     has_thumbnails: bool,
+    font_glyphs: usize,
 }
 
 impl ContainerPresentation {
     pub(super) fn new(container: ContentContainer) -> Self {
         let mut bytes = 0;
         let mut has_thumbnails = false;
+        let mut font_glyphs = 0;
         let members = container
             .members
             .into_iter()
             .map(|member| {
+                let font_glyph = container.kind == ContainerKind::Font
+                    && matches!(
+                        member.content,
+                        ContentDiff::Picture(_)
+                            | ContentDiff::Notice(ContentNotice::FontGlyphUnavailable)
+                    );
+                font_glyphs += usize::from(font_glyph);
                 let mut thumbnail = None;
                 let content = match member.content {
                     ContentDiff::Picture(picture) => {
                         let (width, height) = picture.dimensions();
-                        if let Some(side) = picture.after().or(picture.before()) {
+                        let thumbnail_side = if font_glyph && member.status == MemberStatus::Deleted
+                        {
+                            picture.before()
+                        } else {
+                            picture.after().or(picture.before())
+                        };
+                        if let Some(side) = thumbnail_side {
                             let source = ImageBuffer::<image::Rgba<u8>, _>::from_raw(
                                 width,
                                 height,
@@ -102,6 +118,7 @@ impl ContainerPresentation {
                     id: member.id.into(),
                     status: member.status,
                     magnitude: member.magnitude,
+                    font_glyph,
                     thumbnail,
                     content,
                 }
@@ -114,6 +131,7 @@ impl ContainerPresentation {
             notices: container.notices,
             bytes,
             has_thumbnails,
+            font_glyphs,
         }
     }
 }
@@ -182,7 +200,7 @@ impl ContainerInspection {
 
     fn render_member(&self, index: usize, cx: &mut Context<Self>) -> Button {
         let member = &self.presentation.members[index];
-        let name = member_name(self.presentation.kind, &member.id);
+        let name = member_name(self.presentation.kind, member);
         let status = t(status_key(member.status));
         let magnitude = member.magnitude.and_then(magnitude_key).map(t);
         let body = v_flex()
@@ -315,18 +333,29 @@ impl ContainerInspection {
 impl Render for ContainerInspection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let presentation = &self.presentation;
-        let summary = t_fmt(
-            if presentation.kind == ContainerKind::Pdf {
-                L10nKey::DiffContainerPdfSummary
-            } else {
-                L10nKey::DiffContainerSummary
-            },
-            &[
-                ("changed", &presentation.members.len().to_string()),
-                ("unchanged", &presentation.unchanged.to_string()),
-            ],
-        );
-        let summary = SharedString::from(summary);
+        let unchanged = presentation.unchanged.to_string();
+        let changed = presentation.members.len();
+        let summary = SharedString::from(match presentation.kind {
+            ContainerKind::Font => t_fmt(
+                L10nKey::DiffContainerFontSummary,
+                &[
+                    ("changed", &presentation.font_glyphs.to_string()),
+                    ("unchanged", &unchanged),
+                    (
+                        "metadata",
+                        &(changed - presentation.font_glyphs).to_string(),
+                    ),
+                ],
+            ),
+            kind => t_fmt(
+                if kind == ContainerKind::Pdf {
+                    L10nKey::DiffContainerPdfSummary
+                } else {
+                    L10nKey::DiffContainerSummary
+                },
+                &[("changed", &changed.to_string()), ("unchanged", &unchanged)],
+            ),
+        });
         let mut outer = v_flex()
             .id("diff-container-inspection")
             .test_support()
@@ -401,9 +430,16 @@ impl Render for ContainerInspection {
                     .test_support()
                     .h_96()
                     .overflow_y_scroll()
-                    .child(h_flex().flex_wrap().items_start().gap_2().p_1().children(
-                        (0..presentation.members.len()).map(|index| self.render_member(index, cx)),
-                    )),
+                    .child(
+                        h_flex().flex_wrap().items_start().gap_2().p_1().children(
+                            presentation.members.iter().enumerate().filter_map(
+                                |(index, member)| {
+                                    (presentation.kind != ContainerKind::Font || member.font_glyph)
+                                        .then(|| self.render_member(index, cx))
+                                },
+                            ),
+                        ),
+                    ),
             );
         }
         let entity = cx.entity();
@@ -458,10 +494,25 @@ impl Render for ContainerInspection {
     }
 }
 
-fn member_name(kind: ContainerKind, id: &SharedString) -> SharedString {
+fn member_name(kind: ContainerKind, member: &Member) -> SharedString {
+    let id = &member.id;
     match kind {
         ContainerKind::Members => id.clone(),
         ContainerKind::Pdf => t_fmt(L10nKey::DiffContainerPdfPage, &[("page", id.as_ref())]).into(),
+        ContainerKind::Font if !member.font_glyph => t_fmt(
+            L10nKey::DiffContainerFontMetadata,
+            &[("table", id.as_ref())],
+        )
+        .into(),
+        ContainerKind::Font => {
+            if let Some(index) = id.strip_prefix("gid/") {
+                t_fmt(L10nKey::DiffContainerFontGlyphId, &[("id", index)]).into()
+            } else if let Some(name) = id.strip_prefix("glyph/") {
+                SharedString::from(name.to_owned())
+            } else {
+                id.clone()
+            }
+        }
     }
 }
 
@@ -496,12 +547,18 @@ pub(super) fn notice_key(notice: ContentNotice, kind: ContainerKind) -> L10nKey 
         ContentNotice::IncompatibleSides if kind == ContainerKind::Pdf => {
             L10nKey::DiffContainerPdfIncompatible
         }
+        ContentNotice::IncompatibleSides if kind == ContainerKind::Font => {
+            L10nKey::DiffContainerFontIncompatible
+        }
         ContentNotice::IncompatibleSides => L10nKey::DiffPictureIncompatible,
         ContentNotice::PdfLocked => L10nKey::DiffContainerPdfLocked,
         ContentNotice::PdfInvalid => L10nKey::DiffContainerPdfInvalid,
         ContentNotice::PdfPageLimit => L10nKey::DiffContainerPdfPageLimit,
         ContentNotice::PdfRenderLimit => L10nKey::DiffContainerPdfRenderLimit,
         ContentNotice::PdfPageUnavailable => L10nKey::DiffContainerPdfPageUnavailable,
+        ContentNotice::FontInvalid => L10nKey::DiffContainerFontInvalid,
+        ContentNotice::FontGlyphLimit => L10nKey::DiffContainerFontGlyphLimit,
+        ContentNotice::FontGlyphUnavailable => L10nKey::DiffContainerFontGlyphUnavailable,
     }
 }
 

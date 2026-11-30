@@ -6448,12 +6448,16 @@ dependencies = [
 name = "lyrel-content-diff"
 version = "0.5.2"
 dependencies = [
+ "brotli",
+ "flate2",
  "image",
  "lyrel-document",
  "serde",
  "serde_json",
  "similar 3.2.1",
+ "skrifa 0.44.0",
  "tempfile",
+ "tiny-skia 0.12.0",
  "tree-sitter",
  "tree-sitter-astro-next",
  "tree-sitter-bash",
@@ -6489,6 +6493,8 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-yaml",
  "tree-sitter-zig",
+ "ttf-parser",
+ "wuff",
 ]
 
 [[package]]
@@ -14044,6 +14050,15 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-version",
+]
+
+[[package]]
+name = "wuff"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6a992b57b3d1ee972b2e3fd9225e44793104d49818836dd812d5459187712dd"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]
