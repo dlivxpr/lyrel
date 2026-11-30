@@ -2916,6 +2916,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffMoveAfter => "转到移动后的第 {line} 行",
         L10nKey::DiffContentUnknownBinary => "二进制文件 · 不支持预览",
         L10nKey::DiffContentTextBytes => "文本对比的每个版本上限为 2 MiB。",
+        L10nKey::DiffSvgCode => "代码",
+        L10nKey::DiffSvgVisual => "画面",
+        L10nKey::DiffSvgVisualUnavailable => "无法渲染此 SVG，已显示源码。",
+        L10nKey::DiffSvgExternalReference => "SVG 预览已阻止资源引用，已显示源码。",
         L10nKey::DiffPictureByteLimit => "二进制对比的每个版本上限为 16 MiB。",
         L10nKey::DiffPictureSafetyLimit => "图片超出了对比的尺寸或内存上限。",
         L10nKey::DiffPictureCacheLimit => {

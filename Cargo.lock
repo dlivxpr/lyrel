@@ -6450,6 +6450,7 @@ version = "0.5.2"
 dependencies = [
  "image",
  "lyrel-document",
+ "resvg 0.49.0",
  "serde",
  "serde_json",
  "similar 3.2.1",
@@ -6550,6 +6551,7 @@ dependencies = [
  "md5",
  "rowan",
  "roxmltree 0.21.2",
+ "resvg 0.49.0",
  "serde",
  "serde_json",
  "sha2 0.11.1",

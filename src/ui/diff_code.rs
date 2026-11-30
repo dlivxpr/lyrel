@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use lyrel_content_diff::{
-    ByteRange, ChangeMagnitude, ContentError, DiffOperation, DiffSide, aligned_lines,
-    structured_diff_bytes,
+    ByteRange, ChangeMagnitude, DecodedCodeDiff, DiffOperation, DiffSide, aligned_lines,
 };
 use lyrel_core::core::config::{DiffContentPreset, DiffViewMode};
 
