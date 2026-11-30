@@ -57,6 +57,10 @@ pub(super) struct ContainerPresentation {
 }
 
 impl ContainerPresentation {
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn new(container: ContentContainer) -> Self {
         let mut bytes = 0;
         let mut has_thumbnails = false;
@@ -265,11 +269,10 @@ pub(crate) struct ContainerInspection {
 }
 
 impl ContainerInspection {
-    pub(super) fn new(presentation: ContainerPresentation, cx: &mut Context<Self>) -> Self {
-        Self::with_presentation(Arc::new(presentation), cx)
-    }
-
-    fn with_presentation(presentation: Arc<ContainerPresentation>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn with_presentation(
+        presentation: Arc<ContainerPresentation>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut inspection = Self {
             presentation,
             parents: Vec::new(),

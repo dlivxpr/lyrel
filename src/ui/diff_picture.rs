@@ -217,6 +217,24 @@ impl PictureInspection {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mode_for_test(&self) -> VisualComparisonMode {
+        self.mode
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_mode_for_test(&mut self, mode: VisualComparisonMode) {
+        self.mode = mode;
+    }
+
+    #[cfg(test)]
+    pub(super) fn still_ptr_for_test(&self) -> Option<*const PicturePresentation> {
+        match &self.pictures {
+            Pictures::Still(picture) => Some(Arc::as_ptr(picture)),
+            Pictures::Animation(_) => None,
+        }
+    }
+
     fn picture(&self) -> &PicturePresentation {
         match &self.pictures {
             Pictures::Still(picture) => picture,
