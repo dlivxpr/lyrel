@@ -118,6 +118,7 @@ pub(crate) enum DiffRow {
     /// An aside in the content card: reading, or why the line diff is
     /// standing in for the structural view.
     ContentStatus(L10nKey),
+    ContentPicture(SharedString),
 }
 
 /// Which rows a file's content-aware card draws.
@@ -175,7 +176,11 @@ pub(crate) fn build_rows(
         let is_expanded = if focused == Some(idx) {
             expanded.get(&file.path).copied().unwrap_or(true)
         } else {
-            file_expanded(file, expanded, oversized)
+            file_expanded(
+                file,
+                expanded,
+                oversized || (mode == DiffViewMode::Content && file.binary),
+            )
         };
         gap(&mut out);
         out.extend(file_rows(idx, file, is_expanded, mode, content));
@@ -217,9 +222,6 @@ pub(crate) fn content_preview_rows(
         ),
         _ => (0, FileStatus::Added, None),
     };
-    // An untracked binary file has no textual comparison; the header's
-    // binary badge is the existing indication, exactly as in the line view.
-    let binary = matches!(state, ContentState::Failed(ContentFailure::Binary));
     let mut rows = vec![DiffRow::FileHeader(FileHead {
         index: usize::MAX,
         path: path.to_string(),
@@ -227,7 +229,7 @@ pub(crate) fn content_preview_rows(
         status,
         added,
         removed: 0,
-        binary,
+        binary: false,
         magnitude,
         expandable: false,
         expanded: true,
@@ -236,7 +238,7 @@ pub(crate) fn content_preview_rows(
         ContentState::Ready(cf) => {
             rows.extend(content_rows(path, &cf.code, inner));
         }
-        ContentState::Failed(ContentFailure::Binary) => {}
+        ContentState::Picture(_) => rows.push(DiffRow::ContentPicture(path.to_string().into())),
         ContentState::Failed(reason) => {
             rows.push(DiffRow::ContentStatus(reason.message()));
         }
@@ -263,8 +265,8 @@ fn file_rows(
     mode: DiffViewMode,
     content: &ContentViews<'_>,
 ) -> Vec<DiffRow> {
-    let expandable =
-        !file.binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget));
+    let expandable = mode == DiffViewMode::Content
+        || (!file.binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget)));
     let shown_path = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
         None => file.path.clone(),
@@ -276,7 +278,7 @@ fn file_rows(
         status: file.status,
         added: file.added,
         removed: file.removed,
-        binary: file.binary,
+        binary: file.binary && (mode != DiffViewMode::Content || !expanded),
         magnitude: if mode == DiffViewMode::Content {
             match content.states.get(&file.path) {
                 Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
@@ -338,21 +340,18 @@ fn hunk_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> {
 
 /// A structural code view, or the line diff with its fallback explanation.
 fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow> {
-    // A binary file has no textual versions to compare, and no content read
-    // is dispatched for it: the file header's binary indication is the whole
-    // card, exactly as in the line views. Without this the card would claim
-    // to be reading bytes that were never asked for.
-    if file.binary {
-        return Vec::new();
-    }
     let inner = match content.inner {
         DiffViewMode::Unified => DiffViewMode::Unified,
         _ => DiffViewMode::Split,
     };
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
+        Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
+            if *reason == ContentFailure::Binary {
+                return rows;
+            }
             // A supplied patch has no versions to read, so its fallback is
             // Split, as specified. Any other failure is the line view
             // standing in for a structural read that could not be produced:
@@ -643,6 +642,7 @@ mod tests {
                 DiffRow::ContentSplit { .. } => "content-split",
                 DiffRow::ContentUnified { .. } => "content-unified",
                 DiffRow::ContentStatus(_) => "content-status",
+                DiffRow::ContentPicture(_) => "content-picture",
             })
             .collect()
     }

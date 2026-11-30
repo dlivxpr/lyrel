@@ -4,6 +4,7 @@
 //! texture upload and document-localization stay in the workbench.
 
 pub mod gif;
+pub mod raster;
 pub mod tiff;
 
 pub use self::gif::{GifError, GifPlayback};
