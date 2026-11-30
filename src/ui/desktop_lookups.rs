@@ -30,6 +30,7 @@ pub use lyrel_ui_base::desktop_lookups::display_name_for;
 #[derive(Default)]
 pub struct HostLinks {
     hosts: HashMap<HostId, Arc<RemoteHost>>,
+    targets: HashMap<HostId, lyrel_ui_base::session::RemoteTarget>,
 }
 
 impl Global for HostLinks {}
@@ -37,6 +38,14 @@ impl Global for HostLinks {}
 impl HostLinks {
     pub fn get(cx: &mut App, id: HostId) -> Option<Arc<RemoteHost>> {
         cx.default_global::<HostLinks>().hosts.get(&id).cloned()
+    }
+
+    pub fn note_target(cx: &mut App, id: HostId, target: lyrel_ui_base::session::RemoteTarget) {
+        cx.default_global::<HostLinks>().targets.insert(id, target);
+    }
+
+    pub fn target(cx: &App, id: HostId) -> Option<lyrel_ui_base::session::RemoteTarget> {
+        cx.try_global::<HostLinks>()?.targets.get(&id).cloned()
     }
 
     /// The home directory the host reported when the link came up — the only
@@ -71,7 +80,9 @@ impl HostLinks {
     }
 
     pub fn remove(cx: &mut App, id: HostId) {
-        cx.default_global::<HostLinks>().hosts.remove(&id);
+        let links = cx.default_global::<HostLinks>();
+        links.hosts.remove(&id);
+        links.targets.remove(&id);
         publish_remote_home(cx, id, None);
         HostRegistry::remove(cx, id);
         if let Some(service) =
@@ -80,13 +91,21 @@ impl HostLinks {
             service.purge_host(id);
         }
         if !id.is_local() && cx.has_global::<crate::ui::windows::WindowRegistry>() {
-            for (_, weak_app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
-                if let Some(app) = weak_app.upgrade() {
-                    app.update(cx, |app, cx| {
-                        app.on_html_host_disconnected(id, cx);
-                    });
+            // Defer window fan-out so callers already holding a mutable lease
+            // on `LyrelApp` (e.g. `server_replaced -> reconnect_after_restart`)
+            // do not panic on a re-entrant double lease.
+            cx.defer(move |cx| {
+                if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
+                    return;
                 }
-            }
+                for (_, weak_app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+                    if let Some(app) = weak_app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.on_html_host_disconnected(id, cx);
+                        });
+                    }
+                }
+            });
         }
     }
 

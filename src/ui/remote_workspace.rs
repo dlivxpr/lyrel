@@ -549,18 +549,31 @@ impl LyrelApp {
         cx.notify();
     }
 
-    /// Machine recovery stays with RemoteLinks; the window owner supplies a
-    /// follow-up attempt only for a create parked on this replacement target.
+    /// Machine recovery stays with RemoteLinks for hosts with open workspaces;
+    /// the window owner supplies a follow-up connect when a create is parked
+    /// on this replacement target or when the host was online before the
+    /// restart with no open workspace to drive supervisor recovery.
     fn server_replaced(
         &mut self,
         target: &RemoteTarget,
         label: &str,
         origin: &str,
+        was_online: bool,
         cx: &mut Context<Self>,
     ) {
-        reconnect_after_restart(origin, cx);
+        let host_id = target.host_id();
+        reconnect_after_restart(origin, Some(host_id), cx);
         if let Some(choice) = self.connect.server_replaced(target, label) {
             self.connect_to_host(choice, cx);
+        } else if was_online && workspaces_on(cx, host_id).is_empty() {
+            self.connect_to_host(
+                desktop_lookups::HostChoice {
+                    target: target.clone(),
+                    label: label.to_string(),
+                    detail: String::new(),
+                },
+                cx,
+            );
         }
     }
 
@@ -738,6 +751,7 @@ impl LyrelApp {
         };
         let host = header.target.origin_key();
         let host_id = target.host_id();
+        let was_online = desktop_lookups::HostLinks::get(cx, host_id).is_some();
         let target_for_error = target.clone();
         log::info!("restarting lyrel's server on {label} at the user's request");
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -753,7 +767,7 @@ impl LyrelApp {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} is now serving this client's build");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, was_online, cx);
                 }
                 Err(e) => {
                     log::warn!("could not restart lyrel's server on {label}: {e}");
@@ -864,6 +878,7 @@ impl LyrelApp {
         };
         let host = route.target.origin_key();
         let host_id = target.host_id();
+        let was_online = desktop_lookups::HostLinks::get(cx, host_id).is_some();
         let target_for_error = target.clone();
         log::info!("replacing lyrel's server on {label} at the user's request");
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -879,7 +894,7 @@ impl LyrelApp {
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     log::info!("{label} is now serving this client's build");
-                    this.server_replaced(&target_for_error, &label, &host, cx);
+                    this.server_replaced(&target_for_error, &label, &host, was_online, cx);
                 }
                 Err(e) => {
                     log::warn!("could not replace lyrel's server on {label}: {e}");
@@ -1914,13 +1929,13 @@ pub(crate) fn drain_events(cx: &mut gpui_kit::App) {
     }
 }
 
-fn reconnect_after_restart(origin: &str, cx: &mut gpui_kit::App) {
+fn reconnect_after_restart(origin: &str, fallback_host: Option<HostId>, cx: &mut gpui_kit::App) {
     // The mismatch note this machine's old daemon earned is answered now —
     // the restart just put this build's server there. Left in the queue it
     // outlives the fix, and the next successful connect raises it again as a
     // second "update this server?" about a server that was already updated.
     crate::daemon::install::forget_remote_mismatch(origin);
-    let Some(host) = remote_connect::origin_host(origin) else {
+    let Some(host) = remote_connect::origin_host(origin).or(fallback_host) else {
         return;
     };
     desktop_lookups::HostLinks::remove(cx, host);
@@ -2017,6 +2032,7 @@ fn finish_attempt(
             let restarted = server_restarted(cx, host, &connected.host);
             let rows = connected.rows.clone();
             desktop_lookups::HostLinks::insert(cx, connected.host, connected.home);
+            desktop_lookups::HostLinks::note_target(cx, host, target.clone());
             // Every successful attach carries the machine's own workspace
             // listing, not just the switcher's explicit connect: a workspace
             // another client created on this machine only becomes visible
@@ -2933,7 +2949,13 @@ mod tests {
         });
 
         app.update(cx, |app, cx| {
-            app.server_replaced(&target, "refused-box", "lyrel-test-unknown-origin", cx);
+            app.server_replaced(
+                &target,
+                "refused-box",
+                "lyrel-test-unknown-origin",
+                false,
+                cx,
+            );
             // The old refusal is still `Failed { target }` too, so the target
             // alone proves nothing — what has to change is the failure itself:
             // a fresh attempt ran and left its own outcome in its place.
@@ -2974,7 +2996,7 @@ mod tests {
                 },
             ]);
 
-            reconnect_after_restart(origin, cx);
+            reconnect_after_restart(origin, None, cx);
 
             let drained = crate::daemon::install::take_mismatched_remote_daemons();
             let (ours, others): (Vec<_>, Vec<_>) =
@@ -2986,6 +3008,66 @@ mod tests {
                 ours.is_empty(),
                 "the restart just answered this note; raising it again is the double prompt"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn restarting_remote_server_from_open_window_does_not_double_lease_crash(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::daemon::router::RouteTarget;
+        use crate::ui::windows::WindowRegistry;
+        use gpui_kit::VisualContext as _;
+
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let handle = vcx.window_handle();
+        let workspace = vcx.update(|_, cx| app.read(cx).workspace);
+        let target = RemoteTarget::Alias {
+            alias: "restart-double-lease-box".into(),
+        };
+        let route = RouteTarget::Wsl {
+            distro: "restart-double-lease-box".into(),
+        };
+        let origin = route.origin_key();
+        remote_connect::note_origin(&route, &target);
+
+        vcx.update(|_, cx| {
+            WindowRegistry::init(cx);
+            WindowRegistry::register(cx, workspace, handle, app.downgrade());
+        });
+
+        app.update(&mut vcx, |this, cx| {
+            this.server_replaced(&target, "A100", &origin, false, cx);
+        });
+        vcx.background_executor.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn restarting_an_online_host_without_open_workspaces_reconnects(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let target = RemoteTarget::Alias {
+            alias: "lyrel-test-restart-online-box".into(),
+        };
+
+        app.update(&mut vcx, |this, cx| {
+            this.server_replaced(
+                &target,
+                "A100",
+                "lyrel-test-restart-online-origin",
+                true,
+                cx,
+            );
+            match this.connect.state() {
+                Some(ConnectionState::Connecting { choice })
+                | Some(ConnectionState::Failed { choice, .. }) => {
+                    assert_eq!(choice.target, target);
+                }
+                None => panic!(
+                    "restarting an online host with no open workspaces must start a reconnect"
+                ),
+            }
         });
     }
 

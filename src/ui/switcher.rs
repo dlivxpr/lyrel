@@ -3435,11 +3435,25 @@ fn host_menu(
     if !target.hosts_our_server() {
         return menu;
     }
-    let (label, for_restart) = (host.label.clone(), target);
+    let a5 = a3.clone();
+    let (label, for_restart) = (host.label.clone(), target.clone());
+    let (label_update, for_update) = (host.label.clone(), target);
     menu.item(
         PopupMenuItem::new(t(L10nKey::AppMenuRestartServer)).on_click(move |_, window, cx| {
             let _ = a3.update(cx, |this, cx| {
                 this.confirm_restart_remote_server(for_restart.clone(), label.clone(), window, cx);
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new(t(L10nKey::AppMenuUpdateServer)).on_click(move |_, window, cx| {
+            let _ = a5.update(cx, |this, cx| {
+                this.confirm_update_remote_server(
+                    for_update.clone(),
+                    label_update.clone(),
+                    window,
+                    cx,
+                );
             });
         }),
     )

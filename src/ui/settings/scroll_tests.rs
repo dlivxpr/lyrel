@@ -243,14 +243,13 @@ fn agent_diagnostic_wheel_moves_the_list_without_moving_the_settings_page(cx: &m
                     target: String::new(),
                     diagnostic: match agent {
                         HookAgent::OpenCode => None,
-                        HookAgent::Pi => Some(HooksDiagnostic::PiExtension),
-                        HookAgent::OhMyPi => Some(HooksDiagnostic::OmpExtension),
-                        HookAgent::Kimi => Some(HooksDiagnostic::KimiHistory),
-                        HookAgent::Hermes => Some(HooksDiagnostic::HermesObserver {
-                            home: std::path::PathBuf::from("/controlled/hermes"),
-                        }),
-                        HookAgent::Antigravity => Some(HooksDiagnostic::AntigravityRegistry {
-                            path: std::path::PathBuf::from("/controlled/.gemini/config/hooks.json"),
+                        _ => Some(HooksDiagnostic::ScopeUnavailable {
+                            error: format!(
+                                "cannot inspect {} hook directory because the configured home \
+                                 location is not readable by this process; verify permissions \
+                                 and retry after fixing the filesystem ACLs",
+                                agent.display_name()
+                            ),
                         }),
                     },
                 })
