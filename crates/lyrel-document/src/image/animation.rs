@@ -126,7 +126,16 @@ impl<'a> AnimationDecoder<'a> {
                 let pixel_count = width as usize * height as usize;
                 let output = webp.output_buffer_size().ok_or(RasterError::OverBudget)?;
                 let mut rgba = vec![0; pixel_count * 4];
-                let delay = webp.read_frame(&mut rgba[..output]).map_err(webp_error)?;
+                // image-webp 0.2.4 panics on crafted ANMF+ALPH+VP8 input
+                // (image-rs/image-webp#182, unfixed in the locked release).
+                // Contain it here so one malicious file degrades to an error
+                // instead of killing the calling Host worker. The decoder is
+                // dropped on this path, so its poisoned state is never reused.
+                let delay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    webp.read_frame(&mut rgba[..output])
+                }))
+                .map_err(|_| RasterError::Invalid)?
+                .map_err(webp_error)?;
                 if !webp.has_alpha() {
                     for ix in (0..pixel_count).rev() {
                         let src = ix * 3;
@@ -169,5 +178,24 @@ fn webp_error(error: DecodingError) -> RasterError {
             RasterError::OverBudget
         }
         _ => RasterError::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Crafted animated WebP attached to image-rs/image-webp#182: an ANMF
+    /// frame whose ALPH subchunk precedes a zero-sized VP8 payload panics
+    /// image-webp 0.2.4 (the locked version) inside `read_frame`. The decode
+    /// boundary must contain that panic and report an invalid raster so one
+    /// malicious file cannot take down a Host worker.
+    #[test]
+    fn a_panicking_webp_frame_decode_is_an_error_not_a_panic() {
+        let bytes = include_bytes!("fixtures/anmf-alph-zero-vp8.webp");
+        let mut decoder = AnimationDecoder::open(bytes, ImageFormat::WebP, 8)
+            .expect("the container header parses")
+            .expect("the file is animated");
+        assert!(decoder.read_frame().is_err());
     }
 }

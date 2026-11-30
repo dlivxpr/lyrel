@@ -1,6 +1,6 @@
 use image::codecs::{gif::GifEncoder, webp::WebPEncoder};
 use image::{Delay, ExtendedColorType, Frame, Rgba, RgbaImage};
-use lyrel_content_diff::non_text::{ContentDiff, compare_non_text};
+use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text};
 use lyrel_content_diff::picture::animation::{Animation, FrameStatus, Truncation};
 
 fn gif(frames: &[(RgbaImage, u32)]) -> Vec<u8> {
@@ -181,4 +181,16 @@ fn bounds_frames_and_pixel_bytes_with_a_distinct_truncation_notice() {
     assert_eq!(diff.before().unwrap().frame_count(), 10);
     assert!(diff.steps().len() < 10);
     assert_eq!(diff.truncation(), Some(Truncation::PixelBudget));
+}
+
+#[test]
+fn a_panicking_animated_webp_degrades_to_a_decode_notice() {
+    // Crafted ANMF+ALPH+zero-VP8 input from image-rs/image-webp#182 (with the
+    // canvas clamped to the decode edge): image-webp 0.2.4 panics decoding
+    // it, and the comparison must surface a notice instead.
+    let bytes = include_bytes!("fixtures/anmf-alph-zero-vp8.webp");
+    let Some(ContentDiff::Notice(ContentNotice::DecodeFailed)) = compare_non_text(bytes, bytes)
+    else {
+        panic!("a poisoned animation must degrade to a notice, not panic");
+    };
 }
