@@ -865,6 +865,9 @@ impl LyrelApp {
             FindPrevious,
             gpui_kit::component::input::Search,
             gpui_kit::component::input::Replace,
+            gpui_kit::component::input::ReplaceNext,
+            gpui_kit::component::input::ReplaceAll,
+            gpui_kit::component::input::ShowHover,
         )
     }
 

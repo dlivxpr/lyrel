@@ -28,11 +28,49 @@ use lsp_types::{
 use super::providers::LspProvider;
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([gpui_kit::KeyBinding::new(
-        "ctrl-space",
-        gpui_kit::component::input::ShowCompletions,
-        Some("Input && mode == editor"),
-    )]);
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new(
+            "ctrl-space",
+            gpui_kit::component::input::ShowCompletions,
+            Some("Input && mode == editor"),
+        ),
+        #[cfg(target_os = "macos")]
+        gpui_kit::KeyBinding::new(
+            "cmd-k cmd-i",
+            gpui_kit::component::input::ShowHover,
+            Some("Input && mode == editor"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        gpui_kit::KeyBinding::new(
+            "ctrl-k ctrl-i",
+            gpui_kit::component::input::ShowHover,
+            Some("Input && mode == editor"),
+        ),
+        #[cfg(target_os = "macos")]
+        gpui_kit::KeyBinding::new(
+            "cmd-shift-1",
+            gpui_kit::component::input::ReplaceNext,
+            Some("SearchPanel || (Input && mode == editor)"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        gpui_kit::KeyBinding::new(
+            "ctrl-shift-1",
+            gpui_kit::component::input::ReplaceNext,
+            Some("SearchPanel || (Input && mode == editor)"),
+        ),
+        #[cfg(target_os = "macos")]
+        gpui_kit::KeyBinding::new(
+            "cmd-alt-enter",
+            gpui_kit::component::input::ReplaceAll,
+            Some("SearchPanel || (Input && mode == editor)"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        gpui_kit::KeyBinding::new(
+            "ctrl-alt-enter",
+            gpui_kit::component::input::ReplaceAll,
+            Some("SearchPanel || (Input && mode == editor)"),
+        ),
+    ]);
 }
 
 /// Minimum viewport width (in logical pixels) to render completion
