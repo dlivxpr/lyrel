@@ -239,3 +239,58 @@ fn sibling_archives_share_the_member_bound() {
     };
     assert_eq!(second.notices, [ContentNotice::ArchiveCountLimit]);
 }
+
+#[test]
+fn nested_svg_uses_shared_offline_picture_and_falls_back_to_source() {
+    let svg = |color| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><rect width='12' height='8' fill='{color}'/></svg>"
+        )
+    };
+    let old = zip(&[("graphic", svg("red").as_bytes())]);
+    let new = zip(&[("graphic", svg("blue").as_bytes())]);
+    let result = compare(&old, &new);
+    let ContentDiff::Picture(picture) = &result.members[0].content else {
+        panic!("offline SVG picture");
+    };
+    assert_eq!(picture.dimensions(), (12, 8));
+    assert_eq!(
+        picture.after().unwrap().format(),
+        lyrel_content_diff::picture::RasterFormat::Svg
+    );
+    assert_eq!(picture.stats().changed, 96);
+
+    let blocked = zip(&[(
+        "graphic",
+        b"<svg xmlns='http://www.w3.org/2000/svg'><image href='never-read.png'/></svg>",
+    )]);
+    let result = compare(&old, &blocked);
+    let ContentDiff::Code(code) = &result.members[0].content else {
+        panic!("source remains inspectable");
+    };
+    assert_eq!(
+        code.svg_failure,
+        Some(lyrel_content_diff::svg::SvgVisualFailure::ExternalReference)
+    );
+}
+
+#[test]
+fn opaque_member_over_the_code_limit_still_has_sizes() {
+    let bytes = vec![0xff; 2 * 1024 * 1024 + 1];
+    let result = compare(b"", &zip(&[("opaque.dat", &bytes)]));
+    let ContentDiff::Binary(sizes) = result.members[0].content else {
+        panic!("opaque size summary");
+    };
+    assert_eq!((sizes.before, sizes.after), (None, Some(bytes.len())));
+}
+
+#[test]
+fn incompatible_or_damaged_archives_do_not_claim_member_changes() {
+    let valid = zip(&[("text.txt", b"safe")]);
+    rejected(&valid, b"unrelated text", ContentNotice::IncompatibleSides);
+    rejected(&valid, b"PK\x03\x04", ContentNotice::ArchiveInvalid);
+    let mut tar_gzip = gzip(&tar(&[("text.txt", b"safe")]));
+    let last = tar_gzip.len() - 8;
+    tar_gzip[last] ^= 1;
+    rejected(&valid, &tar_gzip, ContentNotice::ArchiveInvalid);
+}

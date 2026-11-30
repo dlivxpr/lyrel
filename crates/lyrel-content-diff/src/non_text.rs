@@ -31,6 +31,8 @@ pub struct ContentCode {
     pub after: String,
     pub diff: StructuredDiff,
     pub minimal: StructuredDiff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_failure: Option<crate::svg::SvgVisualFailure>,
 }
 
 impl ContentCode {
@@ -45,6 +47,7 @@ impl ContentCode {
             after,
             minimal,
             diff,
+            svg_failure: None,
         }
     }
 }

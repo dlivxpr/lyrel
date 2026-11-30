@@ -3305,7 +3305,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::DiffContainerPdfPageUnavailable => "Some PDF pages could not be rendered.",
         L10nKey::DiffArchiveSummary => "Archive · Changed: {changed} · Unchanged: {unchanged}",
-        L10nKey::DiffArchiveBinary => "Binary member · Before: {before} · After: {after}",
+        L10nKey::DiffArchiveBinary => "Member size · Before: {before} · After: {after}",
         L10nKey::DiffArchiveByteSize => "{bytes} B",
         L10nKey::DiffArchiveOpenNested => "Inspect nested archive",
         L10nKey::DiffArchiveBack => "Back to parent archive",

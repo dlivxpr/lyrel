@@ -8,6 +8,7 @@ use super::{
     ContainerKind, ContentCode, ContentContainer, ContentDiff, ContentMember, ContentNotice,
     MemberMagnitude, MemberSizes, MemberStatus, compare_pictures,
 };
+use crate::svg::{SourceDiff, compare_source as compare_code_or_svg};
 use crate::{ChangeMagnitude, ContentError};
 use inventory::{Budget, Format, detect, read};
 
@@ -130,6 +131,10 @@ fn compare_member(
             depth + 1,
         )));
     }
+    let sizes = MemberSizes {
+        before: before.as_ref().map(Vec::len),
+        after: after.as_ref().map(Vec::len),
+    };
     if *preview_work == 0 {
         return ContentDiff::Notice(ContentNotice::ArchivePreviewLimit);
     }
@@ -141,14 +146,10 @@ fn compare_member(
                     work.saturating_add(picture_work(step.picture()))
                 })
             }
-            _ => 0,
+            _ => 8 * 1024 * 1024,
         };
         return bounded_preview(content, cost, preview_work);
     }
-    let sizes = MemberSizes {
-        before: before.as_ref().map(Vec::len),
-        after: after.as_ref().map(Vec::len),
-    };
     compare_source(
         path,
         before.unwrap_or_default(),
@@ -165,25 +166,40 @@ fn compare_source(
     sizes: MemberSizes,
     preview_work: &mut usize,
 ) -> ContentDiff {
-    match crate::structured_diff_bytes(path, path, before, after) {
-        Ok(code) => {
-            let ([before, after], [minimal, full]) = code.into_parts();
-            let bytes = before.len() + after.len();
-            let lines = [before.as_str(), after.as_str()]
-                .iter()
-                .map(|source| source.split_inclusive('\n').count())
-                .sum::<usize>();
-            let operations = minimal.operations.len() + full.operations.len();
-            let cost = bytes + lines * 160 + operations * 128;
-            bounded_preview(
-                ContentDiff::Code(Box::new(ContentCode::new(before, after, minimal, full))),
-                cost,
-                preview_work,
-            )
+    let (code, svg_failure) = match compare_code_or_svg(path, path, before, after) {
+        Ok(SourceDiff::Code(code)) => (code, None),
+        Ok(SourceDiff::Svg(svg)) => {
+            let (code, visual) = svg.into_parts();
+            match visual {
+                Ok(picture) => {
+                    let cost = picture_work(&picture);
+                    return bounded_preview(
+                        ContentDiff::Picture(Box::new(picture)),
+                        cost,
+                        preview_work,
+                    );
+                }
+                Err(failure) => {
+                    *preview_work = preview_work.saturating_sub(8 * 1024 * 1024);
+                    (code, Some(failure))
+                }
+            }
         }
-        Err(ContentError::OverBudget(_)) => ContentDiff::Notice(ContentNotice::OverBudget),
-        Err(_) => ContentDiff::Binary(sizes),
-    }
+        Err(ContentError::OverBudget(_) | ContentError::Unsupported | ContentError::Binary) => {
+            return ContentDiff::Binary(sizes);
+        }
+    };
+    let ([before, after], [minimal, full]) = code.into_parts();
+    let bytes = before.len() + after.len();
+    let lines = [before.as_str(), after.as_str()]
+        .iter()
+        .map(|source| source.split_inclusive('\n').count())
+        .sum::<usize>();
+    let operations = minimal.operations.len() + full.operations.len();
+    let cost = bytes + lines * 160 + operations * 128;
+    let mut code = ContentCode::new(before, after, minimal, full);
+    code.svg_failure = svg_failure;
+    bounded_preview(ContentDiff::Code(Box::new(code)), cost, preview_work)
 }
 
 fn bounded_preview(content: ContentDiff, cost: usize, remaining: &mut usize) -> ContentDiff {

@@ -34,8 +34,26 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Inventory, Conte
         return Err(ContentNotice::ArchiveDuplicatePath);
     }
     let mut inventory = Inventory::new();
+    let mut ranges = Vec::with_capacity(count);
     for index in 0..count {
         let raw = archive.by_index_raw(index).map_err(|_| INVALID)?;
+        let header = usize::try_from(raw.header_start()).map_err(|_| INVALID)?;
+        let data = usize::try_from(raw.data_start()).map_err(|_| INVALID)?;
+        let length = usize::try_from(raw.compressed_size()).map_err(|_| INVALID)?;
+        let end = data
+            .checked_add(length)
+            .filter(|&end| end <= directory)
+            .ok_or(INVALID)?;
+        let name_start = header
+            .checked_add(30)
+            .filter(|&start| start <= data)
+            .ok_or(INVALID)?;
+        let name_end = name_start + usize::from(word(bytes, header + 26));
+        let local_name = bytes
+            .get(name_start..name_end)
+            .filter(|_| name_end <= data)
+            .ok_or(INVALID)?;
+        ranges.push((header, end));
         let size = raw.size();
         let kind = raw.unix_mode().unwrap_or_default() & 0o170000;
         let directory = raw.is_dir() || kind == 0o040000;
@@ -50,8 +68,11 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Inventory, Conte
         {
             return Err(ContentNotice::ArchiveUnsupportedEntry);
         }
-        if raw.name_raw().contains(&0) {
+        if raw.name_raw().contains(&0) || local_name.contains(&0) {
             return Err(ContentNotice::ArchiveUnsafePath);
+        }
+        if raw.name_raw() != local_name {
+            return Err(INVALID);
         }
         if let Some(path) = safe_path(raw.name(), directory)? {
             // Keep only the canonical path when relinquishing the raw reader.
@@ -62,6 +83,10 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Inventory, Conte
                 budget.payload(file, size)
             })?;
         }
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(INVALID);
     }
     Ok(inventory)
 }
@@ -143,7 +168,8 @@ fn directory_bounds(
     };
     if !records.is_empty()
         || has_end_marker(&bytes[directory..directory_end])
-        || has_end_marker(&bytes[end + END_LEN..])
+        || (locator.is_some() && has_end_marker(&bytes[directory_end + 4..end]))
+        || has_end_marker(&bytes[end + 4..])
     {
         return Err(INVALID);
     }

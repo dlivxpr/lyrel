@@ -2942,7 +2942,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContainerPdfRenderLimit => "PDF 超出渲染上限，部分页面无法预览。",
         L10nKey::DiffContainerPdfPageUnavailable => "部分 PDF 页面无法渲染。",
         L10nKey::DiffArchiveSummary => "归档 · 变更：{changed} · 未变更：{unchanged}",
-        L10nKey::DiffArchiveBinary => "二进制成员 · 变更前：{before} · 变更后：{after}",
+        L10nKey::DiffArchiveBinary => "成员大小 · 变更前：{before} · 变更后：{after}",
         L10nKey::DiffArchiveByteSize => "{bytes} B",
         L10nKey::DiffArchiveOpenNested => "查看嵌套归档",
         L10nKey::DiffArchiveBack => "返回上一级归档",

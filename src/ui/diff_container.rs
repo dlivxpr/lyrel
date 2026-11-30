@@ -33,7 +33,10 @@ struct Member {
 enum MemberInspection {
     Picture(Arc<PicturePresentation>),
     Animation(Arc<AnimationPresentation>),
-    Code(Arc<CodeDiff>),
+    Code(
+        Arc<CodeDiff>,
+        Option<lyrel_content_diff::svg::SvgVisualFailure>,
+    ),
     Container(Arc<ContainerPresentation>),
     Notice(ContentNotice),
     Binary(MemberSizes),
@@ -98,7 +101,12 @@ impl ContainerPresentation {
                         MemberInspection::Animation(Arc::new(presentation))
                     }
                     ContentDiff::Code(code) => {
-                        MemberInspection::Code(Arc::new(CodeDiff::from_member(*code)))
+                        let failure = code.svg_failure;
+                        let code = CodeDiff::from_member(*code);
+                        bytes += code.text(Side::Old).len()
+                            + code.text(Side::New).len()
+                            + code.pairs().len() * 320;
+                        MemberInspection::Code(Arc::new(code), failure)
                     }
                     ContentDiff::Container(container) => {
                         let presentation = Self::new(*container);
@@ -132,6 +140,7 @@ struct CodeInspection {
     path: SharedString,
     code: Arc<CodeDiff>,
     rows: ListState,
+    svg_failure: Option<lyrel_content_diff::svg::SvgVisualFailure>,
     syntax: Option<(
         Arc<gpui_kit::component::highlighter::HighlightTheme>,
         Arc<ContentDiffHighlights>,
@@ -165,15 +174,27 @@ impl Render for CodeInspection {
             None
         };
         let code = self.code.clone();
-        div()
+        v_flex()
             .id("diff-container-code")
             .test_support()
             .size_full()
+            .when_some(self.svg_failure, |view, failure| {
+                view.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(super::diff_overlay::svg_failure_key(failure))),
+                )
+            })
             .child(
                 list(self.rows.clone(), move |index, _, cx| {
                     member_code_row(&code, index, syntax.clone(), cx).into_any_element()
                 })
-                .size_full(),
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             )
     }
 }
@@ -223,11 +244,12 @@ impl ContainerInspection {
                 cx.new(|_| PictureInspection::animated(animation.clone()))
                     .into(),
             ),
-            MemberInspection::Code(code) => Some(
+            MemberInspection::Code(code, failure) => Some(
                 cx.new(|_| CodeInspection {
                     path: member.id.clone(),
                     code: code.clone(),
                     rows: ListState::new(code.pairs().len(), ListAlignment::Top, px(256.)),
+                    svg_failure: *failure,
                     syntax: None,
                 })
                 .into(),
@@ -384,7 +406,7 @@ impl ContainerInspection {
                 .label(t(L10nKey::DiffArchiveOpenNested))
                 .on_click(cx.listener(|this, _, _, cx| this.open_nested(cx)))
                 .into_any_element(),
-            MemberInspection::Code(_)
+            MemberInspection::Code(..)
             | MemberInspection::Picture(_)
             | MemberInspection::Animation(_) => unreachable!("entity-backed inspection"),
         }
@@ -547,7 +569,7 @@ impl Render for ContainerInspection {
                         .when(
                             !matches!(
                                 presentation.members[self.selected].content,
-                                MemberInspection::Code(_)
+                                MemberInspection::Code(..)
                             ),
                             |detail| detail.overflow_y_scroll().track_scroll(&self.detail_scroll),
                         )

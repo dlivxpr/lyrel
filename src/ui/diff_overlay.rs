@@ -1485,7 +1485,9 @@ impl LyrelApp {
                 None
             } else {
                 plan_for(&overlay.source, &old_path, &file.path).map(|mut plan| {
-                    plan.allow_non_text_budget = file.binary;
+                    let archive_path = crate::ui::content_diff::archive_path;
+                    plan.allow_non_text_budget =
+                        file.binary || archive_path(&old_path) || archive_path(&file.path);
                     plan
                 })
             };
@@ -1628,13 +1630,7 @@ impl LyrelApp {
                         code: Arc::new(code),
                         visual: visual
                             .map(|picture| cx.new(|_| PictureInspection::new(Arc::new(picture))))
-                            .map_err(|reason| match reason {
-                                SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
-                                SvgVisualFailure::ExternalReference => {
-                                    L10nKey::DiffSvgExternalReference
-                                }
-                                SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
-                            }),
+                            .map_err(svg_failure_key),
                         show_visual: false,
                     },
                     Ok(ContentResult::Picture(picture)) => {
@@ -2761,6 +2757,14 @@ pub(super) fn magnitude_label(magnitude: ChangeMagnitude) -> Option<L10nKey> {
     })
 }
 
+pub(super) fn svg_failure_key(reason: SvgVisualFailure) -> L10nKey {
+    match reason {
+        SvgVisualFailure::DecodeFailed => L10nKey::DiffSvgVisualUnavailable,
+        SvgVisualFailure::ExternalReference => L10nKey::DiffSvgExternalReference,
+        SvgVisualFailure::SafetyLimit => L10nKey::DiffPictureSafetyLimit,
+    }
+}
+
 fn content_preset(cx: &gpui_kit::App) -> DiffContentPreset {
     cx.try_global::<Config>()
         .map_or(DiffContentPreset::Minimal, |cfg| cfg.diff_content_preset)
@@ -2906,7 +2910,9 @@ pub(super) fn member_code_row(
             .test_support()
             .when_some(line, |cell, index| {
                 let runs = code.paint(paint.preset, side, index).spans.len();
-                cell.debug_selector(move || format!("diff-member-code-spans-{runs}").into())
+                cell.debug_selector(move || {
+                    format!("diff-member-code-{side:?}-{index}-spans-{runs}").into()
+                })
             });
         cell
     };

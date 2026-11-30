@@ -37,6 +37,7 @@ fn archive_focused_overlay_selects_code_and_picture_members(cx: &mut TestAppCont
     std::fs::write(root.join(path), after).unwrap();
 
     let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+    vcx.update(|_, cx| cx.global_mut::<Config>().diff_content_preset = DiffContentPreset::Minimal);
     open(&app, &mut vcx, &root, Some(path), &[]);
     pump_until(&app, &mut vcx, |app| has_container(app, path));
     let _config = Config::lock_config_file();
@@ -77,12 +78,17 @@ fn archive_focused_overlay_selects_code_and_picture_members(cx: &mut TestAppCont
             .within("diff-container-members")
             .click("word/code.rs", cx);
         assert!(window.find("diff-container-code").visible());
-        assert!(window.find(("diff-member-code-new", 0)).visible());
-        window.click("diff-preset-full", cx);
-        assert_eq!(
-            cx.global::<Config>().diff_content_preset,
-            DiffContentPreset::Full
-        );
+        assert!(window.find(("diff-member-code-new", 1)).visible());
+    });
+    assert!(vcx.debug_bounds("diff-member-code-New-1-spans-0").is_some());
+    let full = vcx
+        .debug_bounds("diff-preset-full")
+        .expect("preset switch renders");
+    vcx.simulate_click(full.center(), gpui_kit::Modifiers::none());
+    frame(&app, &mut vcx);
+    assert_eq!(Config::load().diff_content_preset, DiffContentPreset::Full);
+    assert!(vcx.debug_bounds("diff-member-code-New-1-spans-1").is_some());
+    vcx.update(|window, cx| {
         assert!(window.find(("diff-member-code-new", 0)).visible());
         window
             .within("diff-container-members")

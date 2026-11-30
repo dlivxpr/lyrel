@@ -82,21 +82,26 @@ pub(super) fn detect(bytes: &[u8]) -> Option<Format> {
     } else if bytes.starts_with(&[0x1f, 0x8b, 8]) {
         let mut header = [0; BLOCK];
         let mut decoder = MultiGzDecoder::new(bytes);
-        (decoder.read_exact(&mut header).is_ok() && tar_signature(&header))
+        (decoder.read_exact(&mut header).is_ok()
+            && (tar_signature(&header)
+                || (header == [0; BLOCK]
+                    && decoder.read_exact(&mut header).is_ok()
+                    && header == [0; BLOCK])))
             .then_some(Format::TarGzip)
-    } else if tar_signature(bytes) {
+    } else if bytes.first_chunk::<BLOCK>().is_some_and(tar_signature)
+        || (bytes.len() >= 2 * BLOCK
+            && bytes.len() <= 20 * BLOCK
+            && bytes.len().is_multiple_of(BLOCK)
+            && bytes.iter().all(|&byte| byte == 0))
+    {
         Some(Format::Tar)
     } else {
         None
     }
 }
 
-fn tar_signature(bytes: &[u8]) -> bool {
-    bytes.first_chunk::<BLOCK>().is_some_and(|header| {
-        &header[257..262] == b"ustar"
-            || valid_header(header)
-            || (header.iter().all(|&byte| byte == 0) && bytes.iter().all(|&byte| byte == 0))
-    })
+fn tar_signature(header: &[u8; BLOCK]) -> bool {
+    &header[257..262] == b"ustar" || (header[0] != 0 && valid_header(header))
 }
 
 fn valid_header(bytes: &[u8; BLOCK]) -> bool {
