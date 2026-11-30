@@ -22,12 +22,12 @@ pub(in crate::non_text) fn is_font(bytes: &[u8]) -> bool {
 
 fn format(bytes: &[u8]) -> Option<Format> {
     match bytes.get(..4)? {
-        b"OTTO" | b"true" => Some(Format::Sfnt),
+        // Every SFNT flavor shares its four-byte signature with plain text
+        // ("true" opens JSON literals, ICO wraps the TrueType tag), so the
+        // magic only nominates: the table directory must confirm.
+        b"OTTO" | b"true" | b"\0\x01\0\0" if true_type_directory(bytes) => Some(Format::Sfnt),
         b"wOFF" => Some(Format::Woff),
         b"wOF2" => Some(Format::Woff2),
-        // ICO shares the four-byte TrueType signature. Confirm either the SFNT
-        // search fields or the mandatory directory records before claiming it.
-        b"\0\x01\0\0" if true_type_directory(bytes) => Some(Format::Sfnt),
         _ => None,
     }
 }

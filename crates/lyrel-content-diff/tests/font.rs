@@ -128,9 +128,10 @@ fn detects_advance_only_edits_even_when_ink_is_identical() {
 #[test]
 fn reports_invalid_incompatible_and_over_budget_fonts() {
     let font = fixture::truetype("Example", &[(65, 300, 600)]);
+    // A side whose SFNT magic lacks a valid directory is not a font at all.
     assert_eq!(
         compare(&font, b"OTTO damaged").notices,
-        [ContentNotice::FontInvalid]
+        [ContentNotice::IncompatibleSides]
     );
     assert_eq!(
         compare(&font, b"not a font").notices,
@@ -157,6 +158,35 @@ fn tables(sfnt: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
         let length = u32::from_be_bytes(entry[12..16].try_into().unwrap()) as usize;
         (tag, &sfnt[start..start + length])
     })
+}
+
+#[test]
+fn sfnt_magic_without_a_valid_directory_is_not_a_font() {
+    // JSON literals, prose and damaged headers can open with these bytes;
+    // only a real table directory admits them to the font container.
+    for text in [
+        &b"true"[..],
+        b"true\n{\"enabled\":true}",
+        b"OTTO",
+        b"OTTO and other(sfnt) stories",
+        b"\0\x01\0\0not really",
+    ] {
+        assert!(
+            compare_non_text(text, b"plain text").is_none(),
+            "{text:?} must keep text routing"
+        );
+    }
+    let font = fixture::truetype("Example", &[(65, 300, 600)]);
+    for flavor in [*b"\0\x01\0\0", *b"OTTO", *b"true"] {
+        let tables = tables(&font)
+            .map(|(tag, data)| (tag, data.to_vec()))
+            .collect::<Vec<_>>();
+        let flavored = fixture::sfnt(flavor, &tables);
+        assert!(
+            compare_non_text(&flavored, &flavored).is_some(),
+            "{flavor:?} with a real directory must route to fonts"
+        );
+    }
 }
 
 fn opentype(ttf: &[u8], width: i16) -> Vec<u8> {
