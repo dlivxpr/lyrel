@@ -7,9 +7,12 @@ publish = false
 description = "GUI-free structural (content-aware) diff engine for Lyrel: tree-sitter item extraction and conservative move/modify/add/delete matching over two text versions"
 
 [dependencies]
+flate2 = "1"
 image = { version = "0.25", default-features = false }
 lyrel-document = { path = "../lyrel-document", features = ["formats"] }
 serde = { workspace = true }
+tar = { version = "=0.4.46", default-features = false }
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 # The same grammar versions the pinned gpui-component resolves, so the shared
 # Cargo.lock entries are reused unchanged. Grammars never enter the CLI or
 # protocol production graphs: the only production consumer is the desktop

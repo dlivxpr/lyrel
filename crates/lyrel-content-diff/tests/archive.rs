@@ -1,0 +1,241 @@
+use std::io::{Cursor, Read, Write};
+
+use flate2::{Compression, write::GzEncoder};
+
+use lyrel_content_diff::non_text::{ContainerKind, ContentContainer, ContentNotice};
+use lyrel_content_diff::non_text::{ContentDiff, MemberStatus, compare_non_text};
+use zip::write::SimpleFileOptions;
+
+fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for &(path, contents) in members {
+        writer
+            .start_file(path, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(contents).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn zip_family_is_identified_without_a_filename_and_compared_by_member_path() {
+    let before = zip(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", b"<a>before</a>"),
+        ("word/removed.txt", b"removed"),
+    ]);
+    let after = zip(&[
+        ("word/document.xml", b"<a>after</a>"),
+        ("word/added.txt", b"added"),
+        ("[Content_Types].xml", b"<Types/>"),
+    ]);
+    let Some(ContentDiff::Container(container)) = compare_non_text(&before, &after) else {
+        panic!("a ZIP package has an archive content comparison");
+    };
+    assert_eq!(container.unchanged, 1);
+    assert!(container.notices.is_empty());
+    assert_eq!(
+        container
+            .members
+            .iter()
+            .map(|member| (member.id.as_str(), member.status))
+            .collect::<Vec<_>>(),
+        [
+            ("word/added.txt", MemberStatus::Added),
+            ("word/document.xml", MemberStatus::Modified),
+            ("word/removed.txt", MemberStatus::Deleted)
+        ],
+    );
+    let document = &container.members[1];
+    assert!(matches!(document.content, ContentDiff::Code(_)));
+    assert!(document.magnitude.is_some());
+}
+
+fn compare(before: &[u8], after: &[u8]) -> Box<ContentContainer> {
+    let Some(ContentDiff::Container(container)) = compare_non_text(before, after) else {
+        panic!("archive signature recognized");
+    };
+    assert_eq!(container.kind, ContainerKind::Archive);
+    container
+}
+
+fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = tar::Builder::new(Vec::new());
+    for &(path, contents) in members {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        writer.append_data(&mut header, path, contents).unwrap();
+    }
+    writer.into_inner().unwrap()
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
+    writer.write_all(bytes).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn tar_and_gzip_tar_match_zip_paths_across_formats() {
+    let before = zip(&[("path.txt", b"before"), ("identical.txt", b"same")]);
+    let after = tar(&[("./path.txt", b"after"), ("identical.txt", b"same")]);
+    for new in [&after, &gzip(&after)] {
+        let container = compare(&before, new);
+        assert!(container.notices.is_empty());
+        assert_eq!(container.unchanged, 1);
+        assert_eq!(container.members[0].id, "path.txt");
+        assert_eq!(container.members[0].status, MemberStatus::Modified);
+    }
+    assert!(compare_non_text(b"", &gzip(b"not a tar archive")).is_none());
+}
+
+#[test]
+fn nested_members_keep_code_and_binary_details() {
+    let before = zip(&[(
+        "embedded",
+        &tar(&[
+            ("a.rs", b"fn f() {\n\tlet a = [1, 2];\n}\n"),
+            ("blob", b"\0\xff"),
+        ]),
+    )]);
+    let after = zip(&[(
+        "embedded",
+        &gzip(&tar(&[
+            ("a.rs", b"fn f() {\n\tlet a = [1, 2,];\n}\n"),
+            ("blob", b"\0\xff\x01"),
+        ])),
+    )]);
+    let container = compare(&before, &after);
+    let ContentDiff::Container(inner) = &container.members[0].content else {
+        panic!("nested archive");
+    };
+    let ContentDiff::Code(code) = &inner.members[0].content else {
+        panic!("code preview");
+    };
+    assert_eq!(code.before, "fn f() {\n\tlet a = [1, 2];\n}\n");
+    assert_eq!(code.after, "fn f() {\n\tlet a = [1, 2,];\n}\n");
+    assert!(code.minimal.operations.is_empty());
+    assert_eq!(code.diff.operations.len(), 1);
+    let ContentDiff::Binary(sizes) = inner.members[1].content else {
+        panic!("opaque preview");
+    };
+    assert_eq!((sizes.before, sizes.after), (Some(2), Some(3)));
+}
+
+fn rejected(before: &[u8], after: &[u8], reason: ContentNotice) {
+    let result = compare(before, after);
+    assert_eq!(result.notices, [reason]);
+    assert!(result.members.is_empty());
+    assert_eq!(result.unchanged, 0);
+}
+
+#[test]
+fn unsafe_entries_do_not_turn_the_other_archive_into_added_members() {
+    let clean = zip(&[("text.txt", b"ok")]);
+    for path in [
+        "../example",
+        "/absolute",
+        "C:relative",
+        "folder/../example",
+        "folder\\example",
+    ] {
+        rejected(
+            &zip(&[(path, b"inert")]),
+            &clean,
+            ContentNotice::ArchiveUnsafePath,
+        );
+    }
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_symlink("example", "target", SimpleFileOptions::default())
+        .unwrap();
+    rejected(
+        &writer.finish().unwrap().into_inner(),
+        &clean,
+        ContentNotice::ArchiveUnsupportedEntry,
+    );
+    let mut writer = tar::Builder::new(Vec::new());
+    for ty in [tar::EntryType::Symlink, tar::EntryType::Link] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(ty);
+        header.set_size(0);
+        writer
+            .append_link(&mut header, "example", "target")
+            .unwrap();
+    }
+    rejected(
+        &gzip(&writer.into_inner().unwrap()),
+        &clean,
+        ContentNotice::ArchiveUnsupportedEntry,
+    );
+    rejected(
+        &zip(&[("text.txt", b"a"), ("./text.txt", b"b")]),
+        &clean,
+        ContentNotice::ArchiveDuplicatePath,
+    );
+}
+
+#[test]
+fn tar_gzip_member_and_archive_budgets_and_depth_are_reported() {
+    const MIB: usize = 1024 * 1024;
+    let mut writer = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size((16 * MIB + 1) as u64);
+    writer
+        .append_data(
+            &mut header,
+            "large.raw",
+            std::io::repeat(0).take((16 * MIB + 1) as u64),
+        )
+        .unwrap();
+    let large = writer.into_inner().unwrap().finish().unwrap();
+    rejected(b"", &large, ContentNotice::ArchiveMemberLimit);
+
+    let mut writer = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for i in 0..5 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size((14 * MIB) as u64);
+        writer
+            .append_data(
+                &mut header,
+                format!("part{i}"),
+                std::io::repeat(0).take((14 * MIB) as u64),
+            )
+            .unwrap();
+    }
+    let large = writer.into_inner().unwrap().finish().unwrap();
+    rejected(b"", &large, ContentNotice::ArchiveBytesLimit);
+
+    let mut nested = zip(&[("leaf.txt", b"leaf")]);
+    for _ in 0..4 {
+        nested = zip(&[("inner", &nested)]);
+    }
+    let mut result = compare(b"", &nested);
+    for _ in 0..4 {
+        let ContentDiff::Container(next) = result.members.remove(0).content else {
+            panic!("nested archive");
+        };
+        result = next;
+    }
+    assert_eq!(result.notices, [ContentNotice::ArchiveDepthLimit]);
+}
+
+#[test]
+fn sibling_archives_share_the_member_bound() {
+    let names = (0..1_000).map(|i| i.to_string()).collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|name| (name.as_str(), &b""[..]))
+        .collect::<Vec<_>>();
+    let inner = zip(&files);
+    let outer = zip(&[("first", &inner), ("second", &inner)]);
+    let container = compare(b"", &outer);
+    let ContentDiff::Container(first) = &container.members[0].content else {
+        panic!("first archive");
+    };
+    assert_eq!(first.members.len(), 1_000);
+    let ContentDiff::Container(second) = &container.members[1].content else {
+        panic!("second archive");
+    };
+    assert_eq!(second.notices, [ContentNotice::ArchiveCountLimit]);
+}

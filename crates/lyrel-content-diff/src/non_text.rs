@@ -1,5 +1,6 @@
 //! Versioned, recursive content comparison for desktop consumers.
 
+mod archive;
 mod pdf;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub enum ContentDiff {
     Picture(Box<Picture>),
     Animation(Box<Animation>),
     Container(Box<ContentContainer>),
+    Binary(MemberSizes),
     Notice(ContentNotice),
 }
 
@@ -28,16 +30,30 @@ pub struct ContentCode {
     pub before: String,
     pub after: String,
     pub diff: StructuredDiff,
+    pub minimal: StructuredDiff,
 }
 
 impl ContentCode {
-    pub fn new(before: String, after: String, diff: StructuredDiff) -> Self {
+    pub fn new(
+        before: String,
+        after: String,
+        minimal: StructuredDiff,
+        diff: StructuredDiff,
+    ) -> Self {
         Self {
             before,
             after,
+            minimal,
             diff,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct MemberSizes {
+    pub before: Option<usize>,
+    pub after: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +68,15 @@ pub enum ContentNotice {
     PdfPageLimit,
     PdfRenderLimit,
     PdfPageUnavailable,
+    ArchiveInvalid,
+    ArchiveUnsafePath,
+    ArchiveUnsupportedEntry,
+    ArchiveDuplicatePath,
+    ArchiveMemberLimit,
+    ArchiveCountLimit,
+    ArchiveBytesLimit,
+    ArchiveDepthLimit,
+    ArchivePreviewLimit,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,6 +113,7 @@ impl ContentMember {
             }
             ContentDiff::Code(code) => Some(MemberMagnitude::Code(code.diff.magnitude)),
             ContentDiff::Container(container) => container.magnitude,
+            ContentDiff::Binary(_) => Some(MemberMagnitude::Code(crate::ChangeMagnitude::Edited)),
             ContentDiff::Notice(_) => None,
         };
         Self {
@@ -105,6 +131,7 @@ pub enum ContainerKind {
     #[default]
     Members,
     Pdf,
+    Archive,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -142,11 +169,18 @@ impl ContentContainer {
 /// Routes signature-identified non-text pairs before any text decoder runs.
 /// `None` hands bytes back to the caller for its normal text/binary detection.
 pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
+    if let Some(container) = archive::compare(before, after) {
+        return Some(ContentDiff::Container(Box::new(container)));
+    }
     if pdf::is_pdf(before) || pdf::is_pdf(after) {
         return Some(ContentDiff::Container(Box::new(pdf::compare(
             before, after,
         ))));
     }
+    compare_pictures(before, after)
+}
+
+fn compare_pictures(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
     let result = compare_animations(before, after).and_then(|animation| match animation {
         Some(animation) => Ok(Some(ContentDiff::Animation(Box::new(animation)))),
         None => compare_rasters(before, after)

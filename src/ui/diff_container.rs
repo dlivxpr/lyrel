@@ -5,17 +5,20 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, ObjectFit, RenderImage, ScrollHandle, ScrollStrategy,
-    SharedString, TestSupportExt as _, UniformListScrollHandle, Window, div, img, prelude::*,
-    uniform_list,
+    AnyElement, AnyView, App, Context, ListAlignment, ListState, ObjectFit, RenderImage,
+    ScrollHandle, ScrollStrategy, SharedString, TestSupportExt as _, UniformListScrollHandle,
+    Window, div, img, list, prelude::*, px, uniform_list,
 };
 use image::{Frame, ImageBuffer};
 use lyrel_content_diff::non_text::{
-    ContainerKind, ContentContainer, ContentDiff, ContentNotice, MemberMagnitude, MemberStatus,
+    ContainerKind, ContentContainer, ContentDiff, ContentNotice, MemberMagnitude, MemberSizes,
+    MemberStatus,
 };
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 use super::diff_code::CodeDiff;
+use super::diff_highlight::{ContentDiffHighlights, highlight_content_file};
+use super::diff_overlay::member_code_row;
 use super::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
 use super::diff_rows::Side;
 
@@ -33,6 +36,7 @@ enum MemberInspection {
     Code(Arc<CodeDiff>),
     Container(Arc<ContainerPresentation>),
     Notice(ContentNotice),
+    Binary(MemberSizes),
 }
 
 /// Prepared on the worker that compared the files. Convert each pixel buffer
@@ -54,11 +58,16 @@ impl ContainerPresentation {
             .members
             .into_iter()
             .map(|member| {
+                let id: SharedString = member.id.into();
                 let mut thumbnail = None;
                 let content = match member.content {
                     ContentDiff::Picture(picture) => {
                         let (width, height) = picture.dimensions();
-                        if let Some(side) = picture.after().or(picture.before()) {
+                        if let Some(side) = picture
+                            .after()
+                            .or(picture.before())
+                            .filter(|_| container.kind != ContainerKind::Archive)
+                        {
                             let source = ImageBuffer::<image::Rgba<u8>, _>::from_raw(
                                 width,
                                 height,
@@ -96,10 +105,11 @@ impl ContainerPresentation {
                         bytes += presentation.bytes;
                         MemberInspection::Container(Arc::new(presentation))
                     }
+                    ContentDiff::Binary(sizes) => MemberInspection::Binary(sizes),
                     ContentDiff::Notice(notice) => MemberInspection::Notice(notice),
                 };
                 Member {
-                    id: member.id.into(),
+                    id,
                     status: member.status,
                     magnitude: member.magnitude,
                     thumbnail,
@@ -118,8 +128,59 @@ impl ContainerPresentation {
     }
 }
 
+struct CodeInspection {
+    path: SharedString,
+    code: Arc<CodeDiff>,
+    rows: ListState,
+    syntax: Option<(
+        Arc<gpui_kit::component::highlighter::HighlightTheme>,
+        Arc<ContentDiffHighlights>,
+    )>,
+}
+
+impl Render for CodeInspection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &cx.theme().highlight_theme;
+        let enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .is_none_or(|cfg| cfg.editor_diff_syntax_highlight);
+        let syntax = if enabled {
+            if self
+                .syntax
+                .as_ref()
+                .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, theme))
+            {
+                self.syntax = Some((
+                    theme.clone(),
+                    Arc::new(highlight_content_file(
+                        &self.path,
+                        self.code.text(Side::Old),
+                        self.code.text(Side::New),
+                        theme,
+                    )),
+                ));
+            }
+            self.syntax.as_ref().map(|(_, syntax)| syntax.clone())
+        } else {
+            None
+        };
+        let code = self.code.clone();
+        div()
+            .id("diff-container-code")
+            .test_support()
+            .size_full()
+            .child(
+                list(self.rows.clone(), move |index, _, cx| {
+                    member_code_row(&code, index, syntax.clone(), cx).into_any_element()
+                })
+                .size_full(),
+            )
+    }
+}
+
 pub(crate) struct ContainerInspection {
     presentation: Arc<ContainerPresentation>,
+    parents: Vec<(Arc<ContainerPresentation>, usize)>,
     selected: usize,
     grid: bool,
     detail: Option<AnyView>,
@@ -135,6 +196,7 @@ impl ContainerInspection {
     fn with_presentation(presentation: Arc<ContainerPresentation>, cx: &mut Context<Self>) -> Self {
         let mut inspection = Self {
             presentation,
+            parents: Vec::new(),
             selected: 0,
             grid: false,
             detail: None,
@@ -146,11 +208,14 @@ impl ContainerInspection {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.presentation.bytes
+        self.parents
+            .first()
+            .map_or(self.presentation.bytes, |(root, _)| root.bytes)
     }
 
     fn create_detail(&self, cx: &mut Context<Self>) -> Option<AnyView> {
-        match &self.presentation.members.get(self.selected)?.content {
+        let member = self.presentation.members.get(self.selected)?;
+        match &member.content {
             MemberInspection::Picture(picture) => {
                 Some(cx.new(|_| PictureInspection::new(picture.clone())).into())
             }
@@ -158,12 +223,45 @@ impl ContainerInspection {
                 cx.new(|_| PictureInspection::animated(animation.clone()))
                     .into(),
             ),
-            MemberInspection::Container(container) => Some(
-                cx.new(|cx| Self::with_presentation(container.clone(), cx))
-                    .into(),
+            MemberInspection::Code(code) => Some(
+                cx.new(|_| CodeInspection {
+                    path: member.id.clone(),
+                    code: code.clone(),
+                    rows: ListState::new(code.pairs().len(), ListAlignment::Top, px(256.)),
+                    syntax: None,
+                })
+                .into(),
             ),
             _ => None,
         }
+    }
+
+    fn open_nested(&mut self, cx: &mut Context<Self>) {
+        let MemberInspection::Container(nested) = &self.presentation.members[self.selected].content
+        else {
+            return;
+        };
+        let parent = std::mem::replace(&mut self.presentation, nested.clone());
+        self.parents.push((parent, self.selected));
+        self.switch_container(0, cx);
+    }
+
+    fn close_nested(&mut self, cx: &mut Context<Self>) {
+        if let Some((parent, selected)) = self.parents.pop() {
+            self.presentation = parent;
+            self.switch_container(selected, cx);
+        }
+    }
+
+    fn switch_container(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.selected = selected;
+        self.grid = false;
+        self.detail = self.create_detail(cx);
+        self.sidebar_scroll = UniformListScrollHandle::new();
+        self.sidebar_scroll
+            .scroll_to_item(selected, ScrollStrategy::Center);
+        self.detail_scroll.set_offset(Default::default());
+        cx.notify();
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -244,70 +342,51 @@ impl ContainerInspection {
         button
     }
 
-    fn render_detail(&self, cx: &App) -> AnyElement {
+    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(detail) = &self.detail {
             return detail.clone().into_any_element();
         }
         match &self.presentation.members[self.selected].content {
             MemberInspection::Notice(notice) => render_notice(*notice, self.presentation.kind, cx),
-            MemberInspection::Code(code) => {
-                let code = code.clone();
-                uniform_list(
-                    "diff-container-code",
-                    code.pairs().len(),
-                    move |range, _, cx| {
-                        range
-                            .map(|index| {
-                                let pair = code.pairs()[index];
-                                let mut row = h_flex()
-                                    .min_w_0()
-                                    .h_5()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_sm();
-                                for side in [Side::Old, Side::New] {
-                                    let line = match side {
-                                        Side::Old => pair.old,
-                                        Side::New => pair.new,
-                                    };
-                                    let color = match side {
-                                        Side::Old => cx.theme().danger,
-                                        Side::New => cx.theme().success,
-                                    };
-                                    row = row.child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_2()
-                                            .px_2()
-                                            .when(code.changed(pair), |cell| cell.text_color(color))
-                                            .when_some(line, |cell, line| {
-                                                cell.child(
-                                                    div()
-                                                        .w_8()
-                                                        .text_right()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child((line + 1).to_string()),
-                                                )
-                                                .child(div().flex_1().truncate().child(
-                                                    SharedString::from(
-                                                        code.line(side, line).to_owned(),
-                                                    ),
-                                                ))
-                                            }),
-                                    );
-                                }
-                                row
-                            })
-                            .collect()
-                    },
+            MemberInspection::Binary(sizes) => {
+                let size = |bytes: Option<usize>| {
+                    bytes.map_or_else(
+                        || "—".into(),
+                        |bytes| {
+                            t_fmt(
+                                L10nKey::DiffArchiveByteSize,
+                                &[("bytes", &bytes.to_string())],
+                            )
+                        },
+                    )
+                };
+                let summary: SharedString = t_fmt(
+                    L10nKey::DiffArchiveBinary,
+                    &[
+                        ("before", &size(sizes.before)),
+                        ("after", &size(sizes.after)),
+                    ],
                 )
-                .size_full()
-                .into_any_element()
+                .into();
+                div()
+                    .id("diff-container-binary")
+                    .test_support()
+                    .aria_label(summary.clone())
+                    .p_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(summary)
+                    .into_any_element()
             }
-            MemberInspection::Picture(_)
-            | MemberInspection::Animation(_)
-            | MemberInspection::Container(_) => unreachable!("entity-backed inspection"),
+            MemberInspection::Container(_) => Button::new("diff-container-open-nested")
+                .small()
+                .outline()
+                .label(t(L10nKey::DiffArchiveOpenNested))
+                .on_click(cx.listener(|this, _, _, cx| this.open_nested(cx)))
+                .into_any_element(),
+            MemberInspection::Code(_)
+            | MemberInspection::Picture(_)
+            | MemberInspection::Animation(_) => unreachable!("entity-backed inspection"),
         }
     }
 }
@@ -316,10 +395,10 @@ impl Render for ContainerInspection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let presentation = &self.presentation;
         let summary = t_fmt(
-            if presentation.kind == ContainerKind::Pdf {
-                L10nKey::DiffContainerPdfSummary
-            } else {
-                L10nKey::DiffContainerSummary
+            match presentation.kind {
+                ContainerKind::Pdf => L10nKey::DiffContainerPdfSummary,
+                ContainerKind::Archive => L10nKey::DiffArchiveSummary,
+                _ => L10nKey::DiffContainerSummary,
             },
             &[
                 ("changed", &presentation.members.len().to_string()),
@@ -335,6 +414,26 @@ impl Render for ContainerInspection {
             .gap_2()
             .px_3()
             .py_2();
+        if let Some((parent, selected)) = self.parents.last() {
+            outer = outer.child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        Button::new("diff-container-close-nested")
+                            .small()
+                            .ghost()
+                            .label(t(L10nKey::DiffArchiveBack))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_nested(cx))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(parent.members[*selected].id.clone()),
+                    ),
+            );
+        }
         if !presentation.members.is_empty()
             || presentation.notices.is_empty()
             || presentation.unchanged > 0
@@ -460,7 +559,7 @@ impl Render for ContainerInspection {
 
 fn member_name(kind: ContainerKind, id: &SharedString) -> SharedString {
     match kind {
-        ContainerKind::Members => id.clone(),
+        ContainerKind::Members | ContainerKind::Archive => id.clone(),
         ContainerKind::Pdf => t_fmt(L10nKey::DiffContainerPdfPage, &[("page", id.as_ref())]).into(),
     }
 }
@@ -476,6 +575,9 @@ fn status_key(status: MemberStatus) -> L10nKey {
 fn magnitude_key(magnitude: MemberMagnitude) -> Option<L10nKey> {
     use lyrel_content_diff::picture::PictureMagnitude::*;
     match magnitude {
+        MemberMagnitude::Code(lyrel_content_diff::ChangeMagnitude::Edited) => {
+            Some(L10nKey::DiffArchiveEdited)
+        }
         MemberMagnitude::Code(code) => super::diff_overlay::magnitude_label(code),
         MemberMagnitude::Picture(picture) => Some(match picture {
             Invisible => L10nKey::DiffPictureInvisible,
@@ -496,12 +598,24 @@ pub(super) fn notice_key(notice: ContentNotice, kind: ContainerKind) -> L10nKey 
         ContentNotice::IncompatibleSides if kind == ContainerKind::Pdf => {
             L10nKey::DiffContainerPdfIncompatible
         }
+        ContentNotice::IncompatibleSides if kind == ContainerKind::Archive => {
+            L10nKey::DiffArchiveIncompatible
+        }
         ContentNotice::IncompatibleSides => L10nKey::DiffPictureIncompatible,
         ContentNotice::PdfLocked => L10nKey::DiffContainerPdfLocked,
         ContentNotice::PdfInvalid => L10nKey::DiffContainerPdfInvalid,
         ContentNotice::PdfPageLimit => L10nKey::DiffContainerPdfPageLimit,
         ContentNotice::PdfRenderLimit => L10nKey::DiffContainerPdfRenderLimit,
         ContentNotice::PdfPageUnavailable => L10nKey::DiffContainerPdfPageUnavailable,
+        ContentNotice::ArchiveInvalid => L10nKey::DiffArchiveInvalid,
+        ContentNotice::ArchiveUnsafePath => L10nKey::DiffArchiveUnsafePath,
+        ContentNotice::ArchiveUnsupportedEntry => L10nKey::DiffArchiveUnsupportedEntry,
+        ContentNotice::ArchiveDuplicatePath => L10nKey::DiffArchiveDuplicatePath,
+        ContentNotice::ArchiveMemberLimit => L10nKey::DiffArchiveMemberLimit,
+        ContentNotice::ArchiveCountLimit => L10nKey::DiffArchiveCountLimit,
+        ContentNotice::ArchiveBytesLimit => L10nKey::DiffArchiveBytesLimit,
+        ContentNotice::ArchiveDepthLimit => L10nKey::DiffArchiveDepthLimit,
+        ContentNotice::ArchivePreviewLimit => L10nKey::DiffArchivePreviewLimit,
     }
 }
 

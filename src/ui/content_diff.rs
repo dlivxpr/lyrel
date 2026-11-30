@@ -399,8 +399,8 @@ pub(super) fn fetch_content(
                 ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
                 notice => ContentFailure::Notice(notice),
             }),
-            ContentDiff::Code(_) => {
-                unreachable!("non-text dispatch does not return standalone code")
+            ContentDiff::Code(_) | ContentDiff::Binary(_) => {
+                unreachable!("non-text dispatch does not return standalone member content")
             }
         };
     }
