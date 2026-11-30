@@ -1019,8 +1019,34 @@ fn info_label_column(
 }
 
 impl LyrelApp {
-    pub(crate) fn right_panel_open(&self, _cx: &gpui_kit::App) -> bool {
-        self.right_panel_visible && !self.tabs.is_empty()
+    pub(crate) fn right_panel_open(&self, cx: &gpui_kit::App) -> bool {
+        if !self.right_panel_visible || self.tabs.is_empty() {
+            return false;
+        }
+        let toolbar = cx.global::<Config>().toolbar;
+        if !toolbar.any_right_panel_tool_visible() {
+            return false;
+        }
+        !self.visible_tool_layout(cx).order.is_empty()
+            || toolbar.right_panel_tool_visible(self.right_panel_tab)
+    }
+
+    /// The workspace's tool layout filtered by `Config::toolbar`'s right-sidebar
+    /// visibility toggles. Disabled tools stay out of the rendered strip and
+    /// active selection without destroying the workspace's saved tab order.
+    pub(crate) fn visible_tool_layout(&self, cx: &gpui_kit::App) -> ToolLayout {
+        let toolbar = cx.global::<Config>().toolbar;
+        let mut layout = self.tool_layout();
+        layout
+            .order
+            .retain(|&tab| toolbar.right_panel_tool_visible(tab));
+        if (!toolbar.right_panel_tool_visible(layout.active)
+            || !layout.order.contains(&shown_tab(layout.active)))
+            && let Some(&first) = layout.order.first()
+        {
+            layout.active = first;
+        }
+        layout
     }
 
     /// What the sidebar has reserved, from this panel's point of view.
@@ -1195,13 +1221,31 @@ impl LyrelApp {
         if self.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Right) {
             return;
         }
+        let toolbar = cx.global::<Config>().toolbar;
         let mut layout = self.tool_layout();
-        if layout.open {
+        let has_visible_open = layout.open
+            && layout
+                .order
+                .iter()
+                .any(|&tab| toolbar.right_panel_tool_visible(tab));
+        if has_visible_open {
             layout.collapse();
         } else {
+            let Some(fallback) = toolbar.first_visible_right_panel_tool() else {
+                return;
+            };
             // An emptied panel resumes the last-used tool rather than
             // opening on nothing (#345).
             layout.expand();
+            if !toolbar.right_panel_tool_visible(layout.active) {
+                let next = layout
+                    .order
+                    .iter()
+                    .copied()
+                    .find(|&tab| toolbar.right_panel_tool_visible(tab))
+                    .unwrap_or(fallback);
+                layout.show(next);
+            }
         }
         if !layout.open {
             self.sftp_retire_revalidation();
@@ -1343,6 +1387,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !cx.global::<Config>().toolbar.right_panel_tool_visible(tab) {
+            return;
+        }
         // The Files field still takes focus on its next frame rather than
         // here: a tab switch does not preempt the entry-cancel below. Search
         // is the Files tool's input mode, not a tool of its own — stored and
@@ -1378,6 +1425,13 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !cx
+            .global::<Config>()
+            .toolbar
+            .right_panel_tool_visible(RightPanelTab::Browser)
+        {
+            return;
+        }
         if self.right_panel_nav_wait.get() != 0 {
             self.leave_right_panel_navigation(window, cx);
         }
@@ -1548,7 +1602,7 @@ impl LyrelApp {
         // selected through any entry point paints its page here. The Browser
         // tool's body is the workspace's page list; a raised page paints in
         // the document column, beside the panel, not inside it (#382).
-        let selected = self.tool_layout().active;
+        let selected = self.visible_tool_layout(cx).active;
         let body = match selected {
             RightPanelTab::Info => self.render_panel_info(window, cx),
             RightPanelTab::Scm => self.render_panel_scm(window, cx),
@@ -2038,7 +2092,7 @@ impl LyrelApp {
         let strip_state =
             window.use_keyed_state("tool-strip", cx, |_, _| ToolStripState::default());
         let state = strip_state.read(cx).clone();
-        let layout = self.tool_layout();
+        let layout = self.visible_tool_layout(cx);
 
         // Reveal again once the strip has laid out its new viewport. GPUI
         // applies scroll_to_item before refreshing the handle's viewport,
@@ -2528,12 +2582,16 @@ impl LyrelApp {
             // native browser surface — so its open state registers with the
             // surface coordinator (#391's first overlay seam; #403 adds the
             // rest).
-            .dropdown_menu(move |menu, _window, _cx| {
+            .dropdown_menu(move |menu, _window, cx| {
                 let mut menu = menu.min_w(px(180.));
+                let toolbar = cx.global::<Config>().toolbar;
                 // The Browser is one of the host tools: choosing it here
                 // shows the tool's page list — a new blank page comes from
                 // the list's own New action, not from the menu (#382).
                 for (tab, label_key, icon) in TOOL_HOST_TOOLS {
+                    if !toolbar.right_panel_tool_visible(tab) {
+                        continue;
+                    }
                     let app = menu_app.clone();
                     let id = format!("tool-add-{}", tool_name(tab));
                     menu = menu.item(
@@ -4970,5 +5028,53 @@ mod persistence_tests {
             }),
             (false, Info)
         );
+    }
+
+    #[gpui_kit::test]
+    fn toolbar_visibility_hides_disabled_right_panel_tools(cx: &mut TestAppContext) {
+        let _views = VIEWS_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        cx.update(WorkspaceStore::init);
+        let ws = claim_workspace(cx);
+        let (app, mut vcx) = crate::ui::app::test_window::harness_on_workspace(cx, ws);
+        let tab = app.update_in(&mut vcx, |app, window, cx| {
+            app.set_right_panel_tab(Files, window, cx);
+            app.set_right_panel_tab(Scm, window, cx);
+            app.tool_layout()
+        });
+        assert_eq!(tab.order, [Info, Files, Scm]);
+        assert_eq!(tab.active, Scm);
+
+        // Disabling Scm hides it from the visible strip and falls back to Info.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().toolbar.panel_scm = false;
+        });
+        let visible = app.read_with(&vcx, |app, cx| app.visible_tool_layout(cx));
+        assert_eq!(visible.order, [Info, Files]);
+        assert_eq!(visible.active, Info);
+
+        // Disabled tools cannot be opened via set_right_panel_tab.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.set_right_panel_tab(Scm, window, cx);
+        });
+        assert_eq!(
+            app.read_with(&vcx, |app, cx| app.visible_tool_layout(cx).active),
+            Info
+        );
+
+        // Disabling every open tool leaves no visible tab and hides the panel.
+        vcx.update(|_, cx| {
+            let toolbar = &mut cx.global_mut::<Config>().toolbar;
+            toolbar.panel_info = false;
+            toolbar.panel_files = false;
+        });
+        assert!(app.read_with(&vcx, |app, cx| app.visible_tool_layout(cx).order.is_empty()));
+        assert!(!app.read_with(&vcx, |app, cx| app.right_panel_open(cx)));
+
+        // Reopening falls back to the first still-enabled tool (GitHub).
+        app.update_in(&mut vcx, |app, _window, cx| app.toggle_right_panel(cx));
+        let reopened = app.read_with(&vcx, |app, cx| app.visible_tool_layout(cx));
+        assert!(reopened.open);
+        assert_eq!(reopened.active, GitHub);
+        assert_eq!(reopened.order, [GitHub]);
     }
 }

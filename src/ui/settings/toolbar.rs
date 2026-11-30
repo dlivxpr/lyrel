@@ -1,6 +1,5 @@
 use super::*;
 use crate::ui::caffeine::CaffeineState;
-use gpui_kit::component::switch::Switch;
 use lyrel_core::core::config::ToolbarVisibility;
 
 impl SettingsWindow {
@@ -37,12 +36,41 @@ impl SettingsWindow {
             ],
             cx,
         );
+        let right_sidebar = self.toolbar_group(
+            ToolbarRightSidebar,
+            &[
+                ("toolbar-panel-info", PanelInfoTitle, |toolbar| {
+                    &mut toolbar.panel_info
+                }),
+                ("toolbar-panel-files", PanelFilesTitle, |toolbar| {
+                    &mut toolbar.panel_files
+                }),
+                ("toolbar-panel-scm", PanelChangesTitle, |toolbar| {
+                    &mut toolbar.panel_scm
+                }),
+                ("toolbar-panel-github", PanelGitHubTitle, |toolbar| {
+                    &mut toolbar.panel_github
+                }),
+                ("toolbar-panel-sessions", PanelSessionsTitle, |toolbar| {
+                    &mut toolbar.panel_sessions
+                }),
+                ("toolbar-panel-monitor", PanelMonitorTitle, |toolbar| {
+                    &mut toolbar.panel_monitor
+                }),
+                ("toolbar-panel-browser", PanelBrowserTitle, |toolbar| {
+                    &mut toolbar.panel_browser
+                }),
+            ],
+            cx,
+        );
         use gpui_kit::component::ActiveTheme as _;
         v_flex()
             .gap_4()
             .child(title_bar)
             .child(div().border_t_1().border_color(cx.theme().border))
             .child(status_bar)
+            .child(div().border_t_1().border_color(cx.theme().border))
+            .child(right_sidebar)
             .into_any_element()
     }
 
@@ -57,12 +85,12 @@ impl SettingsWindow {
             .iter()
             .map(|&(id, title, field)| {
                 let is_caffeine = title == L10nKey::StatusCaffeineTitle;
-                let control = Switch::new(id)
-                    .small()
-                    .checked(*field(&mut toolbar))
-                    .accessibility_label(t(title))
-                    .on_change(cx.listener(move |this, on: &bool, window, cx| {
-                        this.update_config(cx, |cfg| *field(&mut cfg.toolbar) = *on);
+                let control = self.settings_switch(
+                    id,
+                    *field(&mut toolbar),
+                    cx,
+                    move |this, on, window, cx| {
+                        this.update_config(cx, |cfg| *field(&mut cfg.toolbar) = on);
                         if is_caffeine && !on {
                             cx.default_global::<CaffeineState>();
                             CaffeineState::reset(cx);
@@ -73,8 +101,8 @@ impl SettingsWindow {
                             }
                         }
                         cx.refresh_windows();
-                    }))
-                    .into_any_element();
+                    },
+                );
                 let desc = if is_caffeine {
                     t(L10nKey::ToolbarCaffeineDescription)
                 } else {
