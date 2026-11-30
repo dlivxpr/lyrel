@@ -16,7 +16,7 @@ use std::{collections::HashMap, ops::Range};
 
 use gpui_kit::SharedString;
 
-use crate::ui::content_diff::{ContentFailure, ContentState};
+use crate::ui::content_diff::{ContentFailure, ContentState, non_text_hint};
 use crate::ui::diff_code::{CodeDiff, code_mode, code_row_id};
 use crate::ui::diff_rows::{RowId, Side, SplitRow, UnifiedRow, split_hunk, unified_rows};
 use crate::ui::scm::diff::{
@@ -186,7 +186,7 @@ pub(crate) fn build_rows(
             file_expanded(
                 file,
                 expanded,
-                oversized || (mode == DiffViewMode::Content && file.binary),
+                oversized || (mode == DiffViewMode::Content && non_text_hint(file)),
             )
         };
         gap(&mut out);
