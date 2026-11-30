@@ -30,6 +30,8 @@ use gpui_kit::{
 pub(crate) enum CoverSource {
     /// Search Everywhere, the workbench's own modal palette.
     SearchEverywhere,
+    /// The workspace switcher opened from the status bar, sidebar or shortcut.
+    WorkspaceSwitcher,
     /// The Side Panel `+` add menu (the browser-relevant menu of #391).
     ToolAddMenu,
     /// The Park fan, its overflow list or its preview card.

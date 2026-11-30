@@ -469,6 +469,11 @@ impl LyrelApp {
     ) {
         remote_connect::register(cx);
         crate::ui::desktop_lookups::sweep_wsl(cx);
+        self.set_surface_cover(
+            crate::ui::surface_coordinator::CoverSource::WorkspaceSwitcher,
+            true,
+            cx,
+        );
         let query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(lyrel_ui_base::i18n::t(
@@ -533,7 +538,6 @@ impl LyrelApp {
             sw.left_sel = at;
         }
         self.refresh_orphan_panes(cx);
-        cx.notify();
     }
 
     /// List the local daemon's panes and keep the ones no workspace holds.
@@ -699,7 +703,11 @@ impl LyrelApp {
         if self.switcher.take().is_some() {
             self.connect.dismiss_failure(None);
             self.focus_active(window, cx);
-            cx.notify();
+            self.set_surface_cover(
+                crate::ui::surface_coordinator::CoverSource::WorkspaceSwitcher,
+                false,
+                cx,
+            );
         }
     }
 

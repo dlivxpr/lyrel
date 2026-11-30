@@ -493,12 +493,26 @@ pub fn is_tree_sitter_language(language: &str) -> bool {
     has_tree_sitter_grammar(&canonical)
 }
 
+static CPP_HIGHLIGHTS: LazyLock<()> = LazyLock::new(|| {
+    let registry = LanguageRegistry::singleton();
+    let (Some(mut cpp), Some(c)) = (registry.language("cpp"), registry.language("c")) else {
+        return;
+    };
+    // Tree-sitter ships C++ highlights as additions to C. Keep the C++
+    // patterns first so their more specific captures take precedence in Kit.
+    cpp.highlights = format!("{}\n{}", cpp.highlights, c.highlights).into();
+    registry.register("cpp", &cpp);
+});
+
 fn has_tree_sitter_grammar(canonical: &str) -> bool {
     // `gpui-kit` aliases `"scss"` onto its plain CSS grammar, which lacks
     // SCSS variables/mixins/nesting; route SCSS to `two-face`'s dedicated
     // SCSS TextMate grammar instead.
     if canonical == "text" || canonical == "scss" {
         return false;
+    }
+    if canonical == "cpp" {
+        LazyLock::force(&CPP_HIGHLIGHTS);
     }
     LanguageRegistry::singleton()
         .language(canonical)
@@ -1261,6 +1275,30 @@ mod tests {
             ts_spans.iter().any(|(_, style)| style.color.is_some()),
             "expected styled spans for TypeScript via Tree-sitter"
         );
+    }
+
+    #[test]
+    fn cpp_highlighting_uses_shared_c_syntax_without_a_language_server() {
+        let theme = test_theme();
+        let source = "// note\nint demo() { if (42) return puts(\"hello\"); /* tail */ }\n";
+        let spans = highlight_code_spans("cpp", source, &theme);
+        for (token, slot) in [
+            ("// note", "comment"),
+            ("int", "type"),
+            ("if", "keyword"),
+            ("42", "number"),
+            ("return", "keyword"),
+            ("\"hello\"", "string"),
+            ("/* tail */", "comment"),
+        ] {
+            let expected = theme.style(slot).unwrap();
+            assert!(
+                spans.iter().any(|(range, style)| {
+                    &source[range.clone()] == token && *style == expected
+                }),
+                "expected {token:?} to use the {slot} style"
+            );
+        }
     }
 
     #[test]

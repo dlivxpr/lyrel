@@ -669,10 +669,12 @@ where
 pub fn map_lsp_semantic_token_type(server_type: &str) -> Option<&'static str> {
     let mapped = match server_type {
         "namespace" | "type" | "class" | "interface" | "struct" | "typeParameter"
-        | "builtinType" => "type",
+        | "builtinType" | "concept" => "type",
         "enum" => "enum",
         "enumMember" => "variant",
-        "parameter" | "selfKeyword" | "selfTypeKeyword" => "variable.special",
+        "parameter" | "variable.parameter" | "selfKeyword" | "selfTypeKeyword" => {
+            "variable.special"
+        }
         "variable" => "variable",
         "property" => "property",
         "event" | "function" | "method" => "function",
@@ -689,9 +691,19 @@ pub fn map_lsp_semantic_token_type(server_type: &str) -> Option<&'static str> {
         "constant" | "const" => "constant",
         "constructor" => "constructor",
         "punctuation" => "punctuation",
+        "bracket" => "punctuation.bracket",
         "escapeSequence" => "string.escape",
         "formatSpecifier" => "string.special",
-        other => return SYNTAX_SLOTS.iter().copied().find(|slot| *slot == other),
+        other => {
+            return SYNTAX_SLOTS
+                .iter()
+                .copied()
+                .find(|slot| *slot == other)
+                .or_else(|| {
+                    let (base, _) = other.split_once('.')?;
+                    map_lsp_semantic_token_type(base)
+                });
+        }
     };
     Some(mapped)
 }
