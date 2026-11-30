@@ -41,6 +41,8 @@ pub mod pdf;
 #[cfg(feature = "formats")]
 pub mod state;
 #[cfg(feature = "formats")]
+pub mod svg;
+#[cfg(feature = "formats")]
 pub mod toml;
 #[cfg(feature = "formats")]
 pub mod tree;
