@@ -158,28 +158,11 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
             Some("(Input && mode == editor) || Editor"),
             cx,
         ));
-        bindings.push(load_binding(
-            "secondary-k secondary-i",
-            gpui_kit::component::input::ShowHover,
-            Some("Input && mode == editor"),
-            cx,
-        ));
-        // Built-in search/replace panel actions for the code editor. Bound in
-        // both the search panel and the editor body so keyboard replace works
-        // from either focus target while staying a no-op outside replace mode.
-        let search_replace = Some("SearchPanel || (Input && mode == editor)");
-        bindings.push(load_binding(
-            "secondary-shift-1",
-            gpui_kit::component::input::ReplaceNext,
-            search_replace,
-            cx,
-        ));
-        bindings.push(load_binding(
-            "secondary-alt-enter",
-            gpui_kit::component::input::ReplaceAll,
-            search_replace,
-            cx,
-        ));
+        // ShowHover (`secondary-k secondary-i`) and the built-in search/replace
+        // panel actions (`ReplaceNext` / `ReplaceAll`) share a single definition
+        // in `lyrel-workbench-editor` and are replayed here so they outrank
+        // workspace pane bindings such as `ClearScrollback`.
+        bindings.extend(lyrel_workbench_editor::default_editor_action_bindings(cx));
     }
     // The language-server commands, on the keys VS Code taught everyone, and
     // only inside a text field: F2 and F12 in a terminal belong to the

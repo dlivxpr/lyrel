@@ -3983,6 +3983,116 @@ mod tests {
         );
     }
 
+    struct WorkbenchBodyHost {
+        panel: Entity<EditorPanelState>,
+        id: BufferId,
+        tab: TabId,
+        code: TabCode,
+        context_menu_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl gpui_kit::Render for WorkbenchBodyHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::component::menu::ContextMenuExt as _;
+            use std::sync::atomic::Ordering;
+
+            let body = self.panel.update(cx, |panel, cx| {
+                panel.render_body(self.id, 0, self.tab, &self.code, window, cx)
+            });
+            if let Some(menu_opens) = self.context_menu_opens.clone() {
+                div()
+                    .size_full()
+                    .child(body.context_menu(move |menu, _, _| {
+                        menu_opens.fetch_add(1, Ordering::SeqCst);
+                        menu.menu("Custom", Box::new(gpui_kit::NoAction))
+                    }))
+            } else {
+                div().size_full().child(body)
+            }
+        }
+    }
+
+    struct WorkbenchBodyHarness {
+        panel: Entity<EditorPanelState>,
+        input: Entity<EditorState>,
+        id: BufferId,
+        tab: TabId,
+        code: TabCode,
+        vcx: gpui_kit::VisualTestContext,
+    }
+
+    fn open_workbench_body_test_window(
+        cx: &mut gpui_kit::TestAppContext,
+        path: &str,
+        content: &str,
+        context_menu_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> WorkbenchBodyHarness {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            crate::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+
+        let host: SharedHost = lyrel_core::host::local::new();
+        let tab = TabId::new();
+        let mut panel_entity = None;
+        let mut input_entity = None;
+        let mut buf_id = None;
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |window, cx| {
+                    let panel = cx.new(|cx| {
+                        let mut panel = EditorPanelState::new(window, cx);
+                        let indent = lyrel_document::text::detect_indent("", "rust");
+                        let id = panel.buffers.create(
+                            host.clone(),
+                            PathBuf::from(path),
+                            None,
+                            BufferKind::Text,
+                            content.to_string(),
+                            TextFormat::default(),
+                            EditorConfig::default(),
+                            indent,
+                            None,
+                            window,
+                            cx,
+                            |p: &mut EditorPanelState| &mut p.buffers,
+                            |_, _, _| {},
+                        );
+                        input_entity = panel.buffers.get(id).and_then(|f| f.input.code()).cloned();
+                        buf_id = Some(id);
+                        panel
+                    });
+                    let id = buf_id.unwrap();
+                    let mut code = TabCode::new();
+                    code.show(id);
+                    panel_entity = Some(panel.clone());
+                    let view = cx.new(|_| WorkbenchBodyHost {
+                        panel,
+                        id,
+                        tab,
+                        code,
+                        context_menu_opens,
+                    });
+                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                })
+            })
+            .unwrap();
+
+        let id = buf_id.unwrap();
+        let mut code = TabCode::new();
+        code.show(id);
+        WorkbenchBodyHarness {
+            panel: panel_entity.unwrap(),
+            input: input_entity.expect("code input"),
+            id,
+            tab,
+            code,
+            vcx: gpui_kit::VisualTestContext::from_window(window.into(), cx),
+        }
+    }
+
     #[gpui_kit::test]
     fn show_hover_shortcut_opens_hover_popover_at_caret_via_attached_provider(
         cx: &mut gpui_kit::TestAppContext,
@@ -4013,91 +4123,18 @@ mod tests {
             }
         }
 
-        struct WorkbenchBodyHost {
-            panel: Entity<EditorPanelState>,
-            id: BufferId,
-            tab: TabId,
-            code: TabCode,
-        }
-
-        impl gpui_kit::Render for WorkbenchBodyHost {
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let body = self.panel.update(cx, |panel, cx| {
-                    panel.render_body(self.id, 0, self.tab, &self.code, window, cx)
-                });
-                div().size_full().child(body)
-            }
-        }
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            crate::lsp::popups::init(cx);
-            cx.set_global(lyrel_ui_base::config::Config::default());
-        });
-
         let offsets = Arc::new(Mutex::new(Vec::new()));
-        let host: SharedHost = lyrel_core::host::local::new();
-        let tab = TabId::new();
-        let mut input_entity = None;
-
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let mut buf_id = None;
-                    let panel = cx.new(|cx| {
-                        let mut panel = EditorPanelState::new(window, cx);
-                        let indent = lyrel_document::text::detect_indent("", "rust");
-                        let id = panel.buffers.create(
-                            host.clone(),
-                            PathBuf::from("/tmp/hover_demo.rs"),
-                            None,
-                            BufferKind::Text,
-                            "fn greet(name: &str) {}\n".to_string(),
-                            TextFormat::default(),
-                            EditorConfig::default(),
-                            indent,
-                            None,
-                            window,
-                            cx,
-                            |p: &mut EditorPanelState| &mut p.buffers,
-                            |_, _, _| {},
-                        );
-                        let input = panel
-                            .buffers
-                            .get(id)
-                            .expect("code buffer")
-                            .input
-                            .code()
-                            .expect("code input")
-                            .clone();
-                        input.update(cx, |state, _cx| {
-                            state.lsp_mut().hover_provider =
-                                Some(std::rc::Rc::new(RecordingHoverProvider {
-                                    offsets: offsets.clone(),
-                                }));
-                        });
-                        input_entity = Some(input);
-                        buf_id = Some(id);
-                        panel
-                    });
-                    let id = buf_id.unwrap();
-                    let mut code = TabCode::new();
-                    code.show(id);
-                    let view = cx.new(|_| WorkbenchBodyHost {
-                        panel,
-                        id,
-                        tab,
-                        code,
-                    });
-                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-                })
-            })
-            .unwrap();
-
-        let input = input_entity.unwrap();
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let WorkbenchBodyHarness { input, mut vcx, .. } = open_workbench_body_test_window(
+            cx,
+            "/tmp/hover_demo.rs",
+            "fn greet(name: &str) {}\n",
+            None,
+        );
         vcx.update(|window, cx| {
             input.update(cx, |state, cx| {
+                state.lsp_mut().hover_provider = Some(std::rc::Rc::new(RecordingHoverProvider {
+                    offsets: offsets.clone(),
+                }));
                 state.set_selected_range(5..5, cx);
                 state.focus(window, cx);
             });
@@ -4134,74 +4171,12 @@ mod tests {
     fn replace_next_and_replace_all_shortcuts_operate_through_search_panel(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        struct WorkbenchBodyHost {
-            panel: Entity<EditorPanelState>,
-            id: BufferId,
-            tab: TabId,
-            code: TabCode,
-        }
-
-        impl gpui_kit::Render for WorkbenchBodyHost {
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let body = self.panel.update(cx, |panel, cx| {
-                    panel.render_body(self.id, 0, self.tab, &self.code, window, cx)
-                });
-                div().size_full().child(body)
-            }
-        }
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            crate::lsp::popups::init(cx);
-            cx.set_global(lyrel_ui_base::config::Config::default());
-        });
-
-        let host: SharedHost = lyrel_core::host::local::new();
-        let tab = TabId::new();
-        let mut input_entity = None;
-
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let mut buf_id = None;
-                    let panel = cx.new(|cx| {
-                        let mut panel = EditorPanelState::new(window, cx);
-                        let indent = lyrel_document::text::detect_indent("", "rust");
-                        let id = panel.buffers.create(
-                            host.clone(),
-                            PathBuf::from("/tmp/replace_demo.rs"),
-                            None,
-                            BufferKind::Text,
-                            "foo bar foo baz foo\n".to_string(),
-                            TextFormat::default(),
-                            EditorConfig::default(),
-                            indent,
-                            None,
-                            window,
-                            cx,
-                            |p: &mut EditorPanelState| &mut p.buffers,
-                            |_, _, _| {},
-                        );
-                        input_entity = panel.buffers.get(id).and_then(|f| f.input.code()).cloned();
-                        buf_id = Some(id);
-                        panel
-                    });
-                    let id = buf_id.unwrap();
-                    let mut code = TabCode::new();
-                    code.show(id);
-                    let view = cx.new(|_| WorkbenchBodyHost {
-                        panel,
-                        id,
-                        tab,
-                        code,
-                    });
-                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-                })
-            })
-            .unwrap();
-
-        let input = input_entity.unwrap();
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let WorkbenchBodyHarness { input, mut vcx, .. } = open_workbench_body_test_window(
+            cx,
+            "/tmp/replace_demo.rs",
+            "foo bar foo baz foo\n",
+            None,
+        );
 
         let open_replace_key = if cfg!(target_os = "macos") {
             "cmd-shift-f"
@@ -4290,102 +4265,37 @@ mod tests {
     fn git_diff_gutter_and_window_context_menu_seam_remain_intact(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use gpui_kit::component::menu::ContextMenuExt as _;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
 
-        struct ContextMenuHost {
-            panel: Entity<EditorPanelState>,
-            id: BufferId,
-            tab: TabId,
-            code: TabCode,
-            menu_opens: Arc<AtomicUsize>,
-        }
-
-        impl gpui_kit::Render for ContextMenuHost {
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let body = self.panel.update(cx, |panel, cx| {
-                    panel.render_body(self.id, 0, self.tab, &self.code, window, cx)
-                });
-                let menu_opens = self.menu_opens.clone();
-                div()
-                    .size_full()
-                    .child(body.context_menu(move |menu, _, _| {
-                        menu_opens.fetch_add(1, Ordering::SeqCst);
-                        menu.menu("Custom", Box::new(gpui_kit::NoAction))
-                    }))
-            }
-        }
-
-        cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            crate::lsp::popups::init(cx);
-            cx.set_global(lyrel_ui_base::config::Config::default());
-        });
-
-        let host: SharedHost = lyrel_core::host::local::new();
-        let tab = TabId::new();
         let menu_opens = Arc::new(AtomicUsize::new(0));
-        let mut panel_entity = None;
-        let mut buf_id = None;
-
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let panel = cx.new(|cx| {
-                        let mut panel = EditorPanelState::new(window, cx);
-                        let indent = lyrel_document::text::detect_indent("", "rust");
-                        let id = panel.buffers.create(
-                            host.clone(),
-                            PathBuf::from("/tmp/gutter_demo.rs"),
-                            None,
-                            BufferKind::Text,
-                            "line1\nline2\nline3_changed\n".to_string(),
-                            TextFormat::default(),
-                            EditorConfig::default(),
-                            indent,
-                            None,
-                            window,
-                            cx,
-                            |p: &mut EditorPanelState| &mut p.buffers,
-                            |_, _, _| {},
-                        );
-                        panel
-                            .buffers
-                            .get_mut(id)
-                            .expect("code buffer")
-                            .gutter
-                            .set_base_for_test("line1\ndeleted\nline2\nline3\n");
-                        buf_id = Some(id);
-                        panel
-                    });
-                    let id = buf_id.unwrap();
-                    let mut code = TabCode::new();
-                    code.show(id);
-                    panel_entity = Some(panel.clone());
-                    let view = cx.new(|_| ContextMenuHost {
-                        panel,
-                        id,
-                        tab,
-                        code,
-                        menu_opens: menu_opens.clone(),
-                    });
-                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-                })
-            })
-            .unwrap();
-
-        let panel = panel_entity.unwrap();
-        let id = buf_id.unwrap();
-        let mut code = TabCode::new();
-        code.show(id);
-        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let WorkbenchBodyHarness {
+            panel,
+            input,
+            id,
+            tab,
+            code,
+            mut vcx,
+        } = open_workbench_body_test_window(
+            cx,
+            "/tmp/gutter_demo.rs",
+            "line1\nline2\nline3_changed\n",
+            Some(menu_opens.clone()),
+        );
 
         // 1. Git diff gutter computes both deletion-boundary and modification
         //    hunks, renders the custom gutter canvas, and toggles inline peek.
         vcx.update(|window, cx| {
+            panel.update(cx, |panel, _| {
+                panel
+                    .buffers
+                    .get_mut(id)
+                    .expect("code buffer")
+                    .gutter
+                    .set_base_for_test("line1\ndeleted\nline2\nline3\n");
+            });
             let hunks = panel.update(cx, |panel, cx| panel.gutter_hunks_now(id, cx));
             assert_eq!(hunks.len(), 2, "expected deletion + modification hunks");
             assert!(
@@ -4397,15 +4307,6 @@ mod tests {
                 "second hunk should be a modified line range"
             );
 
-            let input = panel
-                .read(cx)
-                .buffers
-                .get(id)
-                .unwrap()
-                .input
-                .code()
-                .unwrap()
-                .clone();
             // Place caret on line 3 (`line3_changed`) and open inline diff peek.
             input.update(cx, |state, cx| {
                 state.set_selected_range(12..12, cx);
