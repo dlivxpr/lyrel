@@ -174,16 +174,24 @@ impl InMemoryFakeServer {
         (handle, server)
     }
 
-    fn next(&mut self) -> Value {
+    /// Wait for the next JSON-RPC frame while pumping GPUI's test executor.
+    ///
+    /// Blocking directly on `stdin_rx.recv_blocking()` without pumping `cx` can
+    /// deadlock when the client sends the request from a `cx.spawn` continuation
+    /// (e.g. `finish_spawn` sending `initialize` right after `spawn_stdio`
+    /// completes on an `off_thread` worker).
+    fn next(&mut self, cx: &mut TestAppContext) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(body) = self.frames.next_frame() {
-                return serde_json::from_slice(&body).unwrap();
+            cx.run_until_parked();
+            if let Some(msg) = self.try_next() {
+                return msg;
             }
-            let chunk = self
-                .stdin_rx
-                .recv_blocking()
-                .expect("client closed stdin before expected message");
-            self.frames.push(&chunk);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for next LSP message from client"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -234,10 +242,10 @@ impl InMemoryFakeServer {
         self.killed.load(Ordering::SeqCst)
     }
 
-    /// Answer the `initialize` request with `caps`, then drain `initialized`,
-    /// `didChangeConfiguration`, and `didOpen` if present.
-    fn handshake(&mut self, caps: ServerCapabilities) -> Value {
-        let init = self.next();
+    /// Answer the `initialize` request with `caps`, pumping `cx` until the
+    /// client's `finish_spawn` task actually writes `initialize`.
+    fn handshake(&mut self, cx: &mut TestAppContext, caps: ServerCapabilities) -> Value {
+        let init = self.next(cx);
         assert_eq!(init["method"], "initialize");
         self.respond_ok(init["id"].clone(), json!({ "capabilities": caps }));
         init
@@ -406,11 +414,11 @@ fn local_and_remote_workspaces_run_lsp_over_shared_host_and_unsupported_degrades
     // Complete handshake on both servers.
     let (local_spec, mut local_srv) = local_spawned.lock().unwrap().remove(0);
     assert_eq!(local_spec.cwd.as_deref(), Some(local_root.as_path()));
-    local_srv.handshake(ServerCapabilities::default());
+    local_srv.handshake(cx, ServerCapabilities::default());
 
     let (remote_spec, mut remote_srv) = remote_spawned.lock().unwrap().remove(0);
     assert_eq!(remote_spec.cwd.as_deref(), Some(Path::new("/repo")));
-    remote_srv.handshake(ServerCapabilities::default());
+    remote_srv.handshake(cx, ServerCapabilities::default());
 
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -504,7 +512,7 @@ fn on_demand_starts_zero_servers_until_enabled_and_persists_opt_in(cx: &mut Test
     });
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -603,8 +611,8 @@ fn multi_server_aggregates_diagnostics_code_actions_workspace_symbols_and_routes
         workspace_symbol_provider: Some(OneOf::Left(true)),
         ..Default::default()
     };
-    pyright.handshake(pyright_caps);
-    ruff.handshake(ruff_caps);
+    pyright.handshake(cx, pyright_caps);
+    ruff.handshake(cx, ruff_caps);
 
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -713,19 +721,20 @@ fn multi_server_aggregates_diagnostics_code_actions_workspace_symbols_and_routes
         .unwrap();
 
     // Answer codeAction on both servers (draining any earlier notifications).
-    let answer_code_action = |srv: &mut InMemoryFakeServer, title: &str| loop {
-        let msg = srv.next();
-        if msg["method"] == "textDocument/codeAction" {
-            let actions = vec![CodeActionOrCommand::CodeAction(CodeAction {
-                title: title.to_owned(),
-                ..Default::default()
-            })];
-            srv.respond_ok(msg["id"].clone(), serde_json::to_value(actions).unwrap());
-            break;
-        }
-    };
-    answer_code_action(&mut pyright, "Add type annotation");
-    answer_code_action(&mut ruff, "Remove unused variable");
+    let answer_code_action =
+        |cx: &mut TestAppContext, srv: &mut InMemoryFakeServer, title: &str| loop {
+            let msg = srv.next(cx);
+            if msg["method"] == "textDocument/codeAction" {
+                let actions = vec![CodeActionOrCommand::CodeAction(CodeAction {
+                    title: title.to_owned(),
+                    ..Default::default()
+                })];
+                srv.respond_ok(msg["id"].clone(), serde_json::to_value(actions).unwrap());
+                break;
+            }
+        };
+    answer_code_action(cx, &mut pyright, "Add type annotation");
+    answer_code_action(cx, &mut ruff, "Remove unused variable");
 
     let result_slot: Arc<Mutex<Option<Vec<CodeAction>>>> = Arc::new(Mutex::new(None));
     let slot_bg = result_slot.clone();
@@ -774,7 +783,7 @@ fn work_done_progress_notifications_update_capsule_summary(cx: &mut TestAppConte
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    let init = srv.handshake(ServerCapabilities::default());
+    let init = srv.handshake(cx, ServerCapabilities::default());
     assert_eq!(
         init["params"]["capabilities"]["window"]["workDoneProgress"],
         json!(true)
@@ -862,7 +871,7 @@ fn idle_shutdown_stops_server_after_configured_duration(cx: &mut TestAppContext)
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -931,7 +940,7 @@ fn crash_reaches_down_and_manual_restart_recovers(cx: &mut TestAppContext) {
     for attempt in 1..=MAX_CRASHES {
         pump_until(cx, |_| !spawned.lock().unwrap().is_empty());
         let (_, mut srv) = spawned.lock().unwrap().remove(0);
-        srv.handshake(ServerCapabilities::default());
+        srv.handshake(cx, ServerCapabilities::default());
         pump_until(cx, |cx| {
             cx.update(|cx| {
                 matches!(
@@ -969,7 +978,7 @@ fn crash_reaches_down_and_manual_restart_recovers(cx: &mut TestAppContext) {
     cx.update(|cx| LspStore::restart_server(&key, cx));
     pump_until(cx, |_| !spawned.lock().unwrap().is_empty());
     let (_, mut recovered) = spawned.lock().unwrap().remove(0);
-    recovered.handshake(ServerCapabilities::default());
+    recovered.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1325,7 +1334,7 @@ fn gutter_diagnostic_indicators_and_related_information_sync_with_publish_diagno
     cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1450,13 +1459,16 @@ fn manual_signature_help_trigger_sends_invoked_request_and_opens_overloads(
     cx.update(|cx| LspStore::sync_window(app_id, vec![buf], cx));
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
-            trigger_characters: Some(vec!["(".into(), ",".into()]),
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+                trigger_characters: Some(vec!["(".into(), ",".into()]),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    });
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1481,7 +1493,7 @@ fn manual_signature_help_trigger_sends_invoked_request_and_opens_overloads(
     });
 
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/signatureHelp" {
             break msg;
         }
@@ -1569,25 +1581,28 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
 
-    let init = srv.handshake(ServerCapabilities {
-        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
-            SemanticTokensOptions {
-                legend: SemanticTokensLegend {
-                    token_types: vec![
-                        SemanticTokenType::new("function"),
-                        SemanticTokenType::new("class"),
-                        SemanticTokenType::new("concept"),
-                        SemanticTokenType::new("bracket"),
-                    ],
-                    token_modifiers: vec![],
-                },
-                range: Some(true),
-                full: None,
-                work_done_progress_options: Default::default(),
-            },
-        )),
-        ..Default::default()
-    });
+    let init = srv.handshake(
+        cx,
+        ServerCapabilities {
+            semantic_tokens_provider: Some(
+                SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                    legend: SemanticTokensLegend {
+                        token_types: vec![
+                            SemanticTokenType::new("function"),
+                            SemanticTokenType::new("class"),
+                            SemanticTokenType::new("concept"),
+                            SemanticTokenType::new("bracket"),
+                        ],
+                        token_modifiers: vec![],
+                    },
+                    range: Some(true),
+                    full: None,
+                    work_done_progress_options: Default::default(),
+                }),
+            ),
+            ..Default::default()
+        },
+    );
     // Verify client advertises semanticTokens, colorProvider, typeDefinition, implementation,
     // documentHighlight, and prepareRename support.
     let td_caps = &init["params"]["capabilities"]["textDocument"];
@@ -1630,7 +1645,7 @@ fn semantic_tokens_range_server_and_off_toggle(cx: &mut TestAppContext) {
 
     // Drain notifications until textDocument/semanticTokens/range arrives.
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/range" {
             break msg;
         }
@@ -1736,20 +1751,23 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
-            SemanticTokensOptions {
-                legend: SemanticTokensLegend {
-                    token_types: vec![SemanticTokenType::new("function")],
-                    token_modifiers: vec![],
-                },
-                range: None,
-                full: Some(SemanticTokensFullOptions::Bool(true)),
-                work_done_progress_options: Default::default(),
-            },
-        )),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            semantic_tokens_provider: Some(
+                SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                    legend: SemanticTokensLegend {
+                        token_types: vec![SemanticTokenType::new("function")],
+                        token_modifiers: vec![],
+                    },
+                    range: None,
+                    full: Some(SemanticTokensFullOptions::Bool(true)),
+                    work_done_progress_options: Default::default(),
+                }),
+            ),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1777,7 +1795,7 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
         })
         .unwrap();
     let req1 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/full" {
             break msg;
         }
@@ -1837,7 +1855,7 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
         })
         .unwrap();
     let req3 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/semanticTokens/full" {
             break msg;
         }
@@ -1876,10 +1894,13 @@ fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            color_provider: Some(lsp_types::ColorProviderCapability::Simple(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -1905,7 +1926,7 @@ fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext
         .unwrap();
 
     let req = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/documentColor" {
             break msg;
         }
@@ -2007,11 +2028,18 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
-        implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(
+                true,
+            )),
+            implementation_provider: Some(lsp_types::ImplementationProviderCapability::Simple(
+                true,
+            )),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2030,7 +2058,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         })
         .unwrap();
     let req_td = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/typeDefinition" {
             break msg;
         }
@@ -2061,7 +2089,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         })
         .unwrap();
     let req_impl = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/implementation" {
             break msg;
         }
@@ -2148,13 +2176,16 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
-            prepare_provider: Some(true),
-            work_done_progress_options: Default::default(),
-        })),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
+                prepare_provider: Some(true),
+                work_done_progress_options: Default::default(),
+            })),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2173,7 +2204,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
         })
         .unwrap();
     let req1 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/prepareRename" {
             break msg;
         }
@@ -2206,7 +2237,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
         })
         .unwrap();
     let req2 = loop {
-        let msg = srv.next();
+        let msg = srv.next(cx);
         if msg["method"] == "textDocument/prepareRename" {
             break msg;
         }
@@ -2254,10 +2285,13 @@ fn document_highlight_decorates_matching_symbol_occurrences_and_clears(cx: &mut 
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_highlight_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_highlight_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2571,10 +2605,13 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -2818,18 +2855,24 @@ fn incremental_did_change_sends_ranges_when_supported_and_falls_back_to_full(
     let mut inc_srv = servers_map.remove("/bin/pyright-langserver").unwrap();
     let mut full_srv = servers_map.remove("/bin/ruff").unwrap();
 
-    inc_srv.handshake(ServerCapabilities {
-        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
-            TextDocumentSyncKind::INCREMENTAL,
-        )),
-        ..Default::default()
-    });
-    full_srv.handshake(ServerCapabilities {
-        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
-            TextDocumentSyncKind::FULL,
-        )),
-        ..Default::default()
-    });
+    inc_srv.handshake(
+        cx,
+        ServerCapabilities {
+            text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+                TextDocumentSyncKind::INCREMENTAL,
+            )),
+            ..Default::default()
+        },
+    );
+    full_srv.handshake(
+        cx,
+        ServerCapabilities {
+            text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
+                TextDocumentSyncKind::FULL,
+            )),
+            ..Default::default()
+        },
+    );
 
     wait_for_method(cx, &mut inc_srv, "textDocument/didOpen");
     wait_for_method(cx, &mut full_srv, "textDocument/didOpen");
@@ -2942,17 +2985,20 @@ fn superseded_requests_send_cancel_request_and_two_windows_isolate_workspace_sym
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_symbol_provider: Some(OneOf::Left(true)),
-        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
-            trigger_characters: Some(vec!["(".into(), ",".into()]),
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_symbol_provider: Some(OneOf::Left(true)),
+            signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+                trigger_characters: Some(vec!["(".into(), ",".into()]),
+                ..Default::default()
+            }),
+            definition_provider: Some(OneOf::Left(true)),
+            references_provider: Some(OneOf::Left(true)),
+            workspace_symbol_provider: Some(OneOf::Left(true)),
             ..Default::default()
-        }),
-        definition_provider: Some(OneOf::Left(true)),
-        references_provider: Some(OneOf::Left(true)),
-        workspace_symbol_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+        },
+    );
 
     // 1. Outline (`textDocument/documentSymbol`) cancellation on supersede.
     let sym1 = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
@@ -3175,7 +3221,7 @@ fn watched_file_events_forward_create_change_delete_and_branch_switch_while_filt
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    let init = srv.handshake(ServerCapabilities::default());
+    let init = srv.handshake(cx, ServerCapabilities::default());
     assert_eq!(
         init["params"]["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"],
         json!(true),
@@ -3292,11 +3338,14 @@ fn multi_window_document_sharing_broadcasts_diagnostics_promotes_writer_and_warn
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
-        definition_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
+            definition_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     wait_for_method(cx, &mut srv, "textDocument/didOpen");
 
     // 1. Diagnostics broadcast to BOTH windows.
@@ -3493,7 +3542,7 @@ fn remote_initialize_sends_null_process_id_and_local_sends_numeric_pid(cx: &mut 
     });
 
     let (_, mut local_srv) = local_spawned.lock().unwrap().remove(0);
-    let local_init = local_srv.next();
+    let local_init = local_srv.next(cx);
     assert_eq!(local_init["method"], "initialize");
     assert_eq!(
         local_init["params"]["processId"],
@@ -3502,7 +3551,7 @@ fn remote_initialize_sends_null_process_id_and_local_sends_numeric_pid(cx: &mut 
     );
 
     let (_, mut remote_srv) = remote_spawned.lock().unwrap().remove(0);
-    let remote_init = remote_srv.next();
+    let remote_init = remote_srv.next(cx);
     assert_eq!(remote_init["method"], "initialize");
     assert!(
         remote_init["params"]["processId"].is_null(),
@@ -3539,10 +3588,13 @@ fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppCon
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (spec1, mut pyright_srv) = spawned.lock().unwrap().remove(0);
     assert!(spec1.program.contains("pyright"));
-    pyright_srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    pyright_srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     let _ = wait_for_method(cx, &mut pyright_srv, "textDocument/didOpen");
     pump_until(cx, |cx| {
         cx.update(|cx| {
@@ -3577,10 +3629,13 @@ fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppCon
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (spec2, mut ruff_srv) = spawned.lock().unwrap().remove(0);
     assert!(spec2.program.contains("ruff"));
-    ruff_srv.handshake(ServerCapabilities {
-        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    ruff_srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     let _ = wait_for_method(cx, &mut ruff_srv, "textDocument/didOpen");
 
     // Formatting capability now routes to `ruff` live.
@@ -3647,10 +3702,13 @@ fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppCo
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -3795,7 +3853,7 @@ fn structured_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut Te
     //    diagnostics stay live in both Structure and Source modes.
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities::default());
+    srv.handshake(cx, ServerCapabilities::default());
     let did_open = wait_for_method(cx, &mut srv, "textDocument/didOpen");
     let opened_uri = did_open["params"]["textDocument"]["uri"]
         .as_str()
@@ -4261,10 +4319,13 @@ fn instant_nav_fallback_during_starting_and_indexing_then_authoritative_lsp_hand
     );
 
     // Complete handshake with definition_provider enabled.
-    srv.handshake(ServerCapabilities {
-        definition_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            definition_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
@@ -4984,10 +5045,13 @@ fn lsp_document_symbols_handoff_replaces_instant_outline_when_ready_and_not_inde
 
     pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
     let (_spec, mut srv) = spawned.lock().unwrap().remove(0);
-    srv.handshake(ServerCapabilities {
-        document_symbol_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            document_symbol_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
 
     // Answer the initial documentSymbol request with an authoritative LSP symbol.
     let sym_req = wait_for_method(cx, &mut srv, "textDocument/documentSymbol");
@@ -5099,10 +5163,13 @@ fn find_references_falls_back_while_starting_or_indexing_then_trusts_ready_lsp(
     }
 
     // Complete handshake with references_provider enabled.
-    srv.handshake(ServerCapabilities {
-        references_provider: Some(OneOf::Left(true)),
-        ..Default::default()
-    });
+    srv.handshake(
+        cx,
+        ServerCapabilities {
+            references_provider: Some(OneOf::Left(true)),
+            ..Default::default()
+        },
+    );
     pump_until(cx, |cx| {
         cx.update(|cx| {
             matches!(
