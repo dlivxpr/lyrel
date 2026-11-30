@@ -16,7 +16,7 @@ function graph() {
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-protocol', dependencies: [] },
       { name: 'lyrel-document', dependencies: [] },
-      { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter')] },
+      { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
       { name: 'lyrel-insights', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-updater', dependencies: [] },
       { name: 'lyrel-markdown-editor', dependencies: [dep('lyrel-document')] },
@@ -28,6 +28,8 @@ function graph() {
     normal: new Map([
       ['lyrel-cli', new Set(['lyrel-protocol'])],
       ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'rusqlite'])],
+      ['lyrel-protocol', new Set()],
+      ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-protocol', 'lsp-types'])],
       ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
       ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'wry'])],
@@ -64,6 +66,20 @@ test('rejects a transitive daemon dependency in the CLI and transitive insights 
   const violations = check(input);
   assert.ok(violations.some(line => /lyrel-cli.*tokio/.test(line)), violations);
   assert.ok(violations.some(line => /lyrel-server.*lyrel-insights/.test(line)), violations);
+});
+
+test('keeps content diff and its document decoders out of Host and CLI consumers', () => {
+  const input = graph();
+  for (const consumer of ['lyrel-cli', 'lyrel-server', 'lyrel-protocol']) {
+    input.normal.get(consumer).add('lyrel-content-diff');
+  }
+  input.normal.get('lyrel-content-diff').add('gpui-kit');
+  assert.deepEqual(check(input), [
+    'lyrel-cli reaches lyrel-content-diff through normal dependencies',
+    'lyrel-server reaches lyrel-content-diff through normal dependencies',
+    'lyrel-protocol reaches lyrel-content-diff through normal dependencies',
+    'lyrel-content-diff reaches gpui-kit through normal dependencies',
+  ]);
 });
 
 test('rejects a forbidden CLI dependency declared outside the selected targets', () => {
