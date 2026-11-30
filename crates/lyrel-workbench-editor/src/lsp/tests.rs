@@ -3854,6 +3854,122 @@ fn structured_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut Te
     }
 }
 
+#[gpui_kit::test]
+fn svg_and_csv_views_attach_to_lsp_on_open_and_preserve_lossless_save(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+        cx.set_global(cfg);
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("svg_csv_proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let svg_bytes = b"\xef\xbb\xbf<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"30\">\r\n  <rect width=\"40\" height=\"30\"/>\n</svg>\n";
+    let svg_path = root.join("icon.svg");
+    std::fs::write(&svg_path, svg_bytes).unwrap();
+
+    let csv_bytes = b"\xef\xbb\xbfa,b\r\n1,2\n3,4\r\n";
+    let csv_path = root.join("data.csv");
+    std::fs::write(&csv_path, csv_bytes).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let win = cx.add_window(|_, _| EmptyView);
+    let (panel, svg_id, csv_id) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, bytes, lang) in [
+                    (&svg_path, svg_bytes.as_slice(), "svg"),
+                    (&csv_path, csv_bytes.as_slice(), "csv"),
+                ] {
+                    let decoded = lyrel_document::text::decode_source(bytes).unwrap().unwrap();
+                    let indent = lyrel_document::text::detect_indent(&decoded.text, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path.clone(),
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        decoded.text,
+                        decoded.format,
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            (panel, ids[0], ids[1])
+        })
+        .unwrap();
+
+    // 1. Existing default opening modes are preserved, and both expose lsp_file & code_editor immediately.
+    win.update(cx, |_, window, cx| {
+        let p = panel.read(cx);
+        let sf = p.buffers.get(svg_id).unwrap();
+        assert_eq!(
+            sf.input.svg().unwrap().read(cx).mode(),
+            crate::code_editor::svg_document::SvgMode::Source
+        );
+        assert!(sf.input.source_document(cx).is_none());
+        assert!(sf.input.code_editor(cx).is_some());
+        assert!(p.lsp_file(svg_id).is_some());
+
+        let cf = p.buffers.get(csv_id).unwrap();
+        assert_eq!(
+            cf.input.csv().unwrap().read(cx).mode(),
+            crate::code_editor::csv_document::CsvMode::Table
+        );
+        assert!(cf.input.source_document(cx).is_none());
+        assert!(cf.input.code_editor(cx).is_some());
+        assert!(p.lsp_file(csv_id).is_some());
+
+        // 2. Untouched lossless encoding preserves BOM and mixed CRLF/LF for both.
+        assert_eq!(
+            sf.input.structured_encode(cx).unwrap().unwrap(),
+            svg_bytes.as_slice()
+        );
+        assert_eq!(
+            cf.input.structured_encode(cx).unwrap().unwrap(),
+            csv_bytes.as_slice()
+        );
+
+        // 3. Mode toggling works for both SVG (Source -> Preview) and CSV (Table -> Source).
+        let svg_view = sf.input.svg().unwrap().clone();
+        let csv_view = cf.input.csv().unwrap().clone();
+        svg_view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            svg_view.read(cx).mode(),
+            crate::code_editor::svg_document::SvgMode::Preview
+        );
+
+        csv_view.update(cx, |view, cx| view.toggle_mode(window, cx));
+        assert_eq!(
+            csv_view.read(cx).mode(),
+            crate::code_editor::csv_document::CsvMode::Source
+        );
+    })
+    .unwrap();
+
+    // 4. Verify hybrid highlighter factory supports SVG and CSV.
+    let factory = crate::highlighter::hybrid_highlighter_factory();
+    for lang in ["svg", "csv"] {
+        assert!(
+            factory(lang).is_some(),
+            "hybrid highlighter must support `{lang}`"
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NavEvent {
     OpenLocationAt {

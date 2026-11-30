@@ -2891,29 +2891,28 @@ impl LspStore {
         let spawn_key = key.clone();
         let spawn_root = key.root.clone();
         let spawn_task = cx.spawn(async move |cx| {
-            let outcome = cx
-                .background_spawn(async move {
-                    let program = match servers::resolve_on_host(spawn_host.as_ref(), &spawn_spec) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => return SpawnOutcome::Missing,
-                        Err(e) => return SpawnOutcome::Failed(e.to_string()),
-                    };
-                    let mut stdio_spec =
-                        StdioProcessSpec::new(program.to_string_lossy().into_owned())
-                            .args(spawn_spec.args.clone())
-                            .cwd(spawn_root);
-                    for (k, v) in &spawn_spec.env {
-                        stdio_spec = stdio_spec.env(k.clone(), v.clone());
-                    }
-                    match spawn_host.spawn_stdio(stdio_spec) {
-                        Ok(handle) => SpawnOutcome::Started {
-                            label: spawn_spec.display_name.clone(),
-                            handle,
-                        },
-                        Err(e) => SpawnOutcome::Failed(e.to_string()),
-                    }
-                })
-                .await;
+            let outcome = lyrel_ui_base::host_ops::off_thread(move || {
+                let program = match servers::resolve_on_host(spawn_host.as_ref(), &spawn_spec) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return SpawnOutcome::Missing,
+                    Err(e) => return SpawnOutcome::Failed(e.to_string()),
+                };
+                let mut stdio_spec = StdioProcessSpec::new(program.to_string_lossy().into_owned())
+                    .args(spawn_spec.args.clone())
+                    .cwd(spawn_root);
+                for (k, v) in &spawn_spec.env {
+                    stdio_spec = stdio_spec.env(k.clone(), v.clone());
+                }
+                match spawn_host.spawn_stdio(stdio_spec) {
+                    Ok(handle) => SpawnOutcome::Started {
+                        label: spawn_spec.display_name.clone(),
+                        handle,
+                    },
+                    Err(e) => SpawnOutcome::Failed(e.to_string()),
+                }
+            })
+            .await
+            .unwrap_or_else(|| SpawnOutcome::Failed("LSP server spawn interrupted".into()));
             cx.update(|cx| {
                 LspStore::update(cx, |store, cx| {
                     store.finish_spawn(&spawn_key, generation, outcome, cx)

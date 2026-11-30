@@ -1,6 +1,6 @@
 //! Shared `gpui_kit::component::input::EditorState` construction, lossless
 //! per-line terminator tracking, and atomic byte-range editing for non-Markdown
-//! native views (JSON/JSONC/JSONL, YAML, TOML, XML, and later SVG/CSV).
+//! native views (JSON/JSONC/JSONL, YAML, TOML, XML, SVG, and CSV).
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;

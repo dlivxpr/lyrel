@@ -70,16 +70,16 @@ fn document_identity(file: &OpenFile, cx: &gpui_kit::App) -> gpui_kit::EntityId 
     match &file.input {
         EditorInput::Code(input) => input.entity_id(),
         EditorInput::Markdown(view) => view.read(cx).document().entity_id(),
-        // SVG's identity is the shared source Document, not one group's view.
-        EditorInput::Svg(view) => view.read(cx).document().read(cx).document().entity_id(),
+        // SVG's identity is the shared code EditorState.
+        EditorInput::Svg(view) => view.read(cx).source().entity_id(),
         // JSON's identity is the shared code EditorState.
         EditorInput::Json(view) => view.read(cx).source().entity_id(),
         // YAML's identity is the shared code EditorState.
         EditorInput::Yaml(view) => view.read(cx).source().entity_id(),
         // TOML's identity is the shared code EditorState.
         EditorInput::Toml(view) => view.read(cx).source().entity_id(),
-        // CSV/TSV has the same one-document identity as its source view.
-        EditorInput::Csv(view) => view.read(cx).document().read(cx).document().entity_id(),
+        // CSV/TSV's identity is the shared code EditorState.
+        EditorInput::Csv(view) => view.read(cx).source().entity_id(),
         // XML's identity is the shared code EditorState.
         EditorInput::Xml(view) => view.read(cx).source().entity_id(),
         // Read-only content still has a stable identity for save-side prompts.

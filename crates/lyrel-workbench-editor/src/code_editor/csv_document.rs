@@ -1,17 +1,23 @@
-//! CSV／TSV 文档：一份逐行保真的共享源码，加上从它派生的虚拟化表格。
+//! CSV／TSV 文档：一份共享 [`EditorState`] 代码编辑缓冲，加上从它派生的虚拟化表格。
 //!
-//! 表格不是第二份文档：`CsvDocument` 只按当前 `Document` revision 解析一份
+//! 表格不是第二份文档：`CsvDocument` 只按当前文档的单调 revision 解析一份
 //! 完整逻辑表（记录／字段源区间与稳定身份在 `lyrel_document::csv::table`），
 //! 每个分组各有自己的选择、列窗口、筛选、排序、滚动与焦点。筛选和排序只
 //! 重排视图里的记录编号；打开、导航、排序、筛选和复制都不修改源文。
 //!
-//! 源码面是同一 `Document` 上的 plain-source `EditorState`，保存、外部重载、
-//! 冲突、关闭、撤销和重做仍由现有工作台所有者处理。本票不提供单元格／行／列
-//! 编辑控件，也不把显示位置当作记录身份：`#288` 将使用这里保留的
-//! [`table::CsvCellId`] 与原始区间做局部写回。
+//! 源码面与表格共用同一 [`gpui_kit::component::input::EditorState`] 缓冲、
+//! 撤销栈、语法高亮、代码折叠与 LSP 接入，并由 [`LineEndingTrack`] 逐行保真
+//! 原始行尾与编码/BOM。
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Input, InputEditsEvent, InputEvent, InputState, Redo, Undo,
+};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, scroll::Scrollbar,
@@ -19,9 +25,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, Pixels,
-    Point, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, px, rems, uniform_list,
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, EntityId, FocusHandle, Focusable,
+    Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, px, rems, uniform_list,
 };
 use lyrel_document::CancelToken;
 use lyrel_document::csv::CsvDocumentState;
@@ -31,10 +37,10 @@ use lyrel_document::csv::table;
 use lyrel_document::csv::table::{
     CsvCellId, CsvSort, CsvTable, CsvTableError, DEFAULT_LIMITS, DETAIL_CHARS,
 };
-use lyrel_document::text::TextFormat;
-use lyrel_markdown_editor::{Document, DocumentEvent, EditorState as SourceEditor};
-use std::sync::Arc;
+use lyrel_document::text::{EncodeError, TextFormat};
 
+use super::source_buffer::{LineEndingTrack, apply_byte_replacements};
+use crate::lsp::popups::EditorPopups;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 gpui_kit::actions!(
@@ -88,15 +94,21 @@ impl CsvMode {
     }
 }
 
-/// 一份 CSV／TSV 文件的内容：共享 Document 与它当前的完整逻辑表。
+/// 一份 CSV／TSV 文件的内容：共享 `EditorState`、逐行行尾追踪与当前完整逻辑表。
 ///
 /// 解析属于文件，不属于分组；列窗口、排序、筛选和选择属于各 presentation。
 pub struct CsvDocument {
-    document: Entity<Document>,
+    editor: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
+    track: LineEndingTrack,
+    revision: u64,
     delimiter: u8,
     state: CsvDocumentState,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<EntityId>>>,
     _parse: Option<gpui_kit::Task<()>>,
-    _document: Subscription,
+    _editor: Subscription,
+    _edits: Subscription,
 }
 
 impl Drop for CsvDocument {
@@ -106,23 +118,98 @@ impl Drop for CsvDocument {
 }
 
 impl CsvDocument {
-    pub fn new(document: Entity<Document>, delimiter: u8, cx: &mut Context<Self>) -> Self {
-        let watch = cx.subscribe(&document, |this, _, _: &DocumentEvent, cx| {
-            this.invalidate(cx);
+    pub(crate) fn new(
+        editor: Entity<EditorState>,
+        popups: Entity<EditorPopups>,
+        track: LineEndingTrack,
+        delimiter: u8,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let watch_editor = cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.revision = this.revision.wrapping_add(1);
+                this.invalidate(cx);
+            }
+        });
+        let watch_edits = cx.subscribe(&editor, |this, _, ev: &InputEditsEvent, _cx| {
+            this.track.apply_input_edits(ev.edits());
         });
         let mut this = Self {
-            document,
+            editor,
+            popups,
+            track,
+            revision: 0,
             delimiter,
             state: CsvDocumentState::new(),
+            source_mode_count: Rc::new(Cell::new(0)),
+            hidden_mount_owner: Rc::new(Cell::new(None)),
             _parse: None,
-            _document: watch,
+            _editor: watch_editor,
+            _edits: watch_edits,
         };
         this.invalidate(cx);
         this
     }
 
-    pub fn document(&self) -> &Entity<Document> {
-        &self.document
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    pub(crate) fn popups(&self) -> &Entity<EditorPopups> {
+        &self.popups
+    }
+
+    pub(crate) fn source_mode_count(&self) -> Rc<Cell<usize>> {
+        self.source_mode_count.clone()
+    }
+
+    pub(crate) fn hidden_mount_owner(&self) -> Rc<Cell<Option<EntityId>>> {
+        self.hidden_mount_owner.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn text_format(&self) -> TextFormat {
+        self.track.format()
+    }
+
+    pub fn set_text_format(&mut self, format: TextFormat, cx: &mut Context<Self>) {
+        self.track.set_format(format);
+        cx.notify();
+    }
+
+    pub fn representation_fingerprint(&self) -> u64 {
+        self.track.representation_fingerprint()
+    }
+
+    pub fn encode(&self, cx: &App) -> Result<Vec<u8>, EncodeError> {
+        let text = self.editor.read(cx).text().to_string();
+        self.track.encode(&text)
+    }
+
+    pub(crate) fn prepare_replacements(
+        &mut self,
+        pre_edit_text: &str,
+        replacements: &[(Range<usize>, String)],
+    ) {
+        self.track.prepare_replacements(pre_edit_text, replacements);
+    }
+
+    pub fn reload(
+        &mut self,
+        raw_text: String,
+        format: TextFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lf_text = self.track.reset(raw_text, format);
+        self.editor.update(cx, |state, cx| {
+            state.set_value(lf_text, window, cx);
+        });
+        self.revision = self.revision.wrapping_add(1);
+        self.invalidate(cx);
     }
 
     pub fn delimiter(&self) -> u8 {
@@ -151,21 +238,20 @@ impl CsvDocument {
     }
 
     /// 合并等待中的修订；每份文档最多一个在途解析，完成后只处理最新修订。
-    /// debounce 后才取得共享 snapshot，不在每次输入时复制全文。
+    /// debounce 后才取得文本快照，不在每次输入时复制全文。
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        let revision = self.document.read(cx).revision();
-        let identity = self.document.entity_id();
+        let revision = self.revision;
+        let identity = self.editor.entity_id();
         let generation = self.state.generation();
         let delimiter = self.delimiter;
         self._parse = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PARSE_DEBOUNCE).await;
             let captured = this
                 .update(cx, |this, cx| {
-                    let document = this.document.read(cx);
-                    if this.state.generation() != generation || document.revision() != revision {
+                    if this.state.generation() != generation || this.revision != revision {
                         return None;
                     }
-                    let text = document.snapshot().shared_text();
+                    let text = Arc::new(this.editor.read(cx).text().to_string());
                     let cancel = this.state.begin_parse();
                     Some((text, cancel))
                 })
@@ -192,8 +278,8 @@ impl CsvDocument {
             let _ = this.update(cx, |this, cx| {
                 this.state.end_parse();
                 this._parse = None;
-                let fresh = this.document.entity_id() == identity
-                    && this.document.read(cx).revision() == revision
+                let fresh = this.editor.entity_id() == identity
+                    && this.revision == revision
                     && this.state.generation() == generation;
                 match this.state.install(fresh, outcome) {
                     TableInstall::Installed => cx.notify(),
@@ -207,10 +293,11 @@ impl CsvDocument {
 /// 一份 CSV／TSV 文件在一个分组里的呈现：表格或源码、自己的选择与查询。
 pub struct CsvView {
     document: Entity<CsvDocument>,
-    source: Entity<SourceEditor>,
+    source: Entity<EditorState>,
+    popups: Entity<EditorPopups>,
     mode: CsvMode,
     focus: FocusHandle,
-    /// 表格的纵向虚拟化滚动；源码滚动由 SourceEditor 自己持有。
+    /// 表格的纵向虚拟化滚动；源码滚动由共享 EditorState 持有。
     scroll: UniformListScrollHandle,
     horizontal: ScrollHandle,
     filter_input: Entity<InputState>,
@@ -235,6 +322,9 @@ pub struct CsvView {
     query_cancel: CancelToken,
     queried_revision: Option<u64>,
     table_revision_seen: Option<u64>,
+    view_id: EntityId,
+    source_mode_count: Rc<Cell<usize>>,
+    hidden_mount_owner: Rc<Cell<Option<EntityId>>>,
     _query: Option<gpui_kit::Task<()>>,
     _document: Subscription,
     _source: Subscription,
@@ -242,23 +332,37 @@ pub struct CsvView {
     _editor: Option<Subscription>,
 }
 
+impl Drop for CsvView {
+    fn drop(&mut self) {
+        if self.mode == CsvMode::Source {
+            self.source_mode_count
+                .set(self.source_mode_count.get().saturating_sub(1));
+        }
+        if self.hidden_mount_owner.get() == Some(self.view_id) {
+            self.hidden_mount_owner.set(None);
+        }
+    }
+}
+
 impl CsvView {
     pub fn new(
         document: Entity<CsvDocument>,
         mode: CsvMode,
-        wrap: bool,
-        indent: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let source_document = document.read(cx).document().clone();
-        let source = cx.new(move |cx| {
-            let mut source = SourceEditor::for_document(source_document, cx);
-            source.set_plain_source(true, cx);
-            source.set_soft_wrap(wrap, cx);
-            source.set_tab_indent(indent);
-            source
-        });
+        let (source, popups, source_mode_count, hidden_mount_owner) = {
+            let doc = document.read(cx);
+            (
+                doc.editor().clone(),
+                doc.popups().clone(),
+                doc.source_mode_count(),
+                doc.hidden_mount_owner(),
+            )
+        };
+        if mode == CsvMode::Source {
+            source_mode_count.set(source_mode_count.get() + 1);
+        }
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(L10nKey::EditorCsvFilter)));
         let watch_document = cx.observe(&document, |this, _, cx| this.sync_table(cx));
@@ -276,6 +380,7 @@ impl CsvView {
         let mut this = Self {
             document,
             source,
+            popups,
             mode,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -296,6 +401,9 @@ impl CsvView {
             query_cancel: CancelToken::new(),
             queried_revision: None,
             table_revision_seen: None,
+            view_id: cx.entity_id(),
+            source_mode_count,
+            hidden_mount_owner,
             _query: None,
             _document: watch_document,
             _source: watch_source,
@@ -306,11 +414,31 @@ impl CsvView {
         this
     }
 
+    fn set_mode(&mut self, next: CsvMode) {
+        if self.mode == next {
+            return;
+        }
+        match (self.mode, next) {
+            (CsvMode::Table, CsvMode::Source) => {
+                self.source_mode_count.set(self.source_mode_count.get() + 1);
+                if self.hidden_mount_owner.get() == Some(self.view_id) {
+                    self.hidden_mount_owner.set(None);
+                }
+            }
+            (CsvMode::Source, CsvMode::Table) => {
+                self.source_mode_count
+                    .set(self.source_mode_count.get().saturating_sub(1));
+            }
+            _ => {}
+        }
+        self.mode = next;
+    }
+
     pub fn document(&self) -> &Entity<CsvDocument> {
         &self.document
     }
 
-    pub fn source(&self) -> &Entity<SourceEditor> {
+    pub fn source(&self) -> &Entity<EditorState> {
         &self.source
     }
 
@@ -396,7 +524,7 @@ impl CsvView {
     pub fn select_source_range(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
         self.show_source(cx);
         self.source
-            .update(cx, |source, cx| source.select_range(range, cx));
+            .update(cx, |source, cx| source.set_selected_range(range, cx));
     }
 
     pub fn add_source_selection(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
@@ -409,101 +537,55 @@ impl CsvView {
         &mut self,
         range: std::ops::Range<usize>,
         text: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.show_source(cx);
+        apply_byte_replacements(&self.source, &[(range, text.to_owned())], window, cx);
+    }
+
+    pub fn finish_composition(&mut self, _cx: &mut Context<Self>) {}
+
+    pub fn set_soft_wrap(&mut self, wrap: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.source
-            .update(cx, |source, cx| source.replace_range(range, text, cx));
-    }
-
-    pub fn replace_source_ranges(
-        &mut self,
-        replacements: Vec<(std::ops::Range<usize>, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        let source = self.source.clone();
-        source.update(cx, |source, cx| source.replace_ranges(replacements, cx));
-    }
-
-    pub fn replace_source_lines(
-        &mut self,
-        range: std::ops::Range<usize>,
-        lines: Vec<std::ops::Range<usize>>,
-        leading: bool,
-        trailing: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_source(cx);
-        self.source.update(cx, |source, cx| {
-            source.replace_lines(range, lines, leading, trailing, cx)
-        });
-    }
-
-    pub fn set_source_history_selection(
-        &mut self,
-        before: std::ops::Range<usize>,
-        after: std::ops::Range<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let source = self.source.clone();
-        source.update(cx, |source, cx| {
-            source.set_history_selection(before, after, cx)
-        });
-    }
-
-    pub fn finish_composition(&mut self, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.finish_owned_composition(cx));
-    }
-
-    pub fn set_soft_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.set_soft_wrap(wrap, cx));
+            .update(cx, |source, cx| source.set_soft_wrap(wrap, window, cx));
     }
 
     pub fn set_format(&mut self, format: TextFormat, cx: &mut Context<Self>) {
-        self.source
-            .update(cx, |source, cx| source.set_format(format, cx));
+        self.document
+            .update(cx, |doc, cx| doc.set_text_format(format, cx));
     }
 
     pub fn show_source(&mut self, cx: &mut Context<Self>) {
-        self.commit_edit(None, None, cx);
+        self.editor = None;
+        self._editor = None;
+        self.editing = None;
+        self.editing_revision = None;
         if self.mode != CsvMode::Source {
-            self.mode = CsvMode::Source;
+            self.set_mode(CsvMode::Source);
             cx.notify();
         }
     }
 
-    /// Flip table and source. Switching away from source commits an in-flight
-    /// composition through the document's ordinary history first.
+    /// Flip table and source.
     pub fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_composition(cx);
-        self.commit_edit(None, None, cx);
-        self.mode = self.mode.opposite();
+        self.commit_edit(window, false, None, cx);
+        self.set_mode(self.mode.opposite());
         let focus = self.focus_handle(cx);
         focus.focus(window, cx);
         cx.notify();
     }
 
-    /// Copies the origin group's presentation state into a split view without
-    /// changing which side that new view shows.
+    /// Copies the origin group's table presentation state into a split view
+    /// without changing which side that new view shows.
     pub fn seed_presentation(
         &mut self,
         selection: Option<CsvCellId>,
-        source_selection: std::ops::Range<usize>,
-        source_scroll: Point<Pixels>,
         table_scroll: Point<Pixels>,
         table_horizontal: Point<Pixels>,
-        cx: &mut Context<Self>,
     ) {
         self.selection = selection;
         self.anchor = selection;
-        let source = self.source.clone();
-        source.update(cx, |source, cx| {
-            source.select_range(source_selection, cx);
-            source.set_scroll_offset(source_scroll, cx);
-        });
         self.scroll.0.borrow().base_handle.set_offset(table_scroll);
         self.horizontal.set_offset(table_horizontal);
     }
@@ -568,7 +650,7 @@ impl CsvView {
     /// 只有仍描述当前源文 revision 的表格才能写回；过期解析结果一律拒绝。
     fn editable_table(&self, cx: &App) -> Option<Arc<CsvTable>> {
         let table = self.table(cx)?;
-        let revision = self.document.read(cx).document().read(cx).revision();
+        let revision = self.document.read(cx).revision();
         (table.revision() == revision).then_some(table)
     }
 
@@ -597,9 +679,9 @@ impl CsvView {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift, .. } => {
-                    this.commit_edit(Some(window), Some(if *shift { -1 } else { 1 }), cx)
+                    this.commit_edit(window, true, Some(if *shift { -1 } else { 1 }), cx)
                 }
-                InputEvent::Blur => this.commit_edit(None, None, cx),
+                InputEvent::Blur => this.commit_edit(window, false, None, cx),
                 _ => {}
             },
         );
@@ -622,7 +704,8 @@ impl CsvView {
     /// 提交单元格输入。`advance` 是回车后的记录步进；失焦提交保持原位。
     fn commit_edit(
         &mut self,
-        window: Option<&mut Window>,
+        window: &mut Window,
+        refocus: bool,
         advance: Option<isize>,
         cx: &mut Context<Self>,
     ) {
@@ -639,17 +722,16 @@ impl CsvView {
         let count = self.table(cx).map(|table| table.record_count());
         // 输入开始后源文被外部重载或另一呈现修改时，这份文本属于旧 revision，
         // 不能写回新表格。
-        let stale =
-            self.editing_revision != Some(self.document.read(cx).document().read(cx).revision());
+        let stale = self.editing_revision != Some(self.document.read(cx).revision());
         self.editing_revision = None;
         if !stale
-            && self.apply_edit(CsvEdit::Cell { cell, value }, cx)
+            && self.apply_edit(CsvEdit::Cell { cell, value }, window, cx)
             && let (Some(step), Some(count)) = (advance, count)
         {
             let next = (record as isize + step).clamp(0, count as isize - 1) as usize;
             self.select_identity(next, column, cx);
         }
-        if let Some(window) = window {
+        if refocus {
             self.focus.focus(window, cx);
         }
         cx.notify();
@@ -666,9 +748,9 @@ impl CsvView {
         cx.notify();
     }
 
-    /// 把一次逻辑编辑作为同一 Document history 中的一条记录写回。整批替换
-    /// 一次交给源码呈现，绝不序列化整张表；表格随后按新 revision 重新解析。
-    fn apply_edit(&mut self, edit: CsvEdit, cx: &mut Context<Self>) -> bool {
+    /// 把一次逻辑编辑作为同一共享 `EditorState` history 中的一条记录写回。整批替换
+    /// 一次交给源码缓冲，绝不序列化整张表；表格随后按新 revision 重新解析。
+    fn apply_edit(&mut self, edit: CsvEdit, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(table) = self.editable_table(cx) else {
             return false;
         };
@@ -677,10 +759,16 @@ impl CsvView {
             return false;
         };
         if mutation.changed() {
-            let source = self.source.clone();
-            source.update(cx, |source, cx| {
-                source.replace_ranges(mutation.replacements, cx)
+            let prev_selection = self.source.read(cx).selected_range();
+            let pre_edit_text = self.source.read(cx).text().to_string();
+            self.document.update(cx, |doc, _| {
+                doc.prepare_replacements(&pre_edit_text, &mutation.replacements)
             });
+            apply_byte_replacements(&self.source, &mutation.replacements, window, cx);
+            let new_len = self.source.read(cx).text().len();
+            let restored = remap_selection(prev_selection, &mutation.replacements, new_len);
+            self.source
+                .update(cx, |source, cx| source.set_selected_range(restored, cx));
         }
         cx.notify();
         true
@@ -697,7 +785,7 @@ impl CsvView {
         cx.notify();
     }
 
-    fn insert_row(&mut self, below: bool, cx: &mut Context<Self>) {
+    fn insert_row(&mut self, below: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.selection else {
             return;
         };
@@ -711,6 +799,7 @@ impl CsvView {
                 at: cell.record(),
                 below,
             },
+            window,
             cx,
         ) {
             return;
@@ -722,7 +811,7 @@ impl CsvView {
         self.select_identity(record, column, cx);
     }
 
-    fn delete_row(&mut self, cx: &mut Context<Self>) {
+    fn delete_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.selection else {
             return;
         };
@@ -731,7 +820,7 @@ impl CsvView {
         };
         let count = table.record_count();
         let column = cell.column().min(table.column_count().saturating_sub(1));
-        if !self.apply_edit(CsvEdit::DeleteRow { at: cell.record() }, cx) {
+        if !self.apply_edit(CsvEdit::DeleteRow { at: cell.record() }, window, cx) {
             return;
         }
         let remaining = count.saturating_sub(1);
@@ -745,7 +834,7 @@ impl CsvView {
         }
     }
 
-    fn insert_column(&mut self, right: bool, cx: &mut Context<Self>) {
+    fn insert_column(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.selection else {
             return;
         };
@@ -754,6 +843,7 @@ impl CsvView {
                 at: cell.column(),
                 right,
             },
+            window,
             cx,
         ) {
             return;
@@ -765,7 +855,7 @@ impl CsvView {
         self.select_identity(cell.record().index(), column, cx);
     }
 
-    fn delete_column(&mut self, cx: &mut Context<Self>) {
+    fn delete_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.selection else {
             return;
         };
@@ -773,7 +863,7 @@ impl CsvView {
             return;
         };
         let columns = table.column_count();
-        if !self.apply_edit(CsvEdit::DeleteColumn { at: cell.column() }, cx) {
+        if !self.apply_edit(CsvEdit::DeleteColumn { at: cell.column() }, window, cx) {
             return;
         }
         let column = cell.column().min(columns.saturating_sub(2));
@@ -782,7 +872,7 @@ impl CsvView {
 
     /// 粘贴从当前单元格开始的表格块。记录身份是逻辑记录，筛选／排序只影响
     /// 可见顺序；超出末尾的行追加到文件末尾。
-    fn paste(&mut self, cx: &mut Context<Self>) -> bool {
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
@@ -793,29 +883,36 @@ impl CsvView {
         let Some(cell) = self.selection else {
             return false;
         };
-        if !self.apply_edit(CsvEdit::Paste { origin: cell, rows }, cx) {
+        if !self.apply_edit(CsvEdit::Paste { origin: cell, rows }, window, cx) {
             return false;
         }
         self.select_identity(cell.record().index(), cell.column(), cx);
         true
     }
 
-    fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
+    fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_selection = self.source.read(cx).selected_range();
         let source = self.source.clone();
-        source.update(cx, |source, cx| {
+        let focus = source.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| {
             if redo {
-                source.redo_document(cx);
+                focus.dispatch_action(&Redo, window, cx);
             } else {
-                source.undo_document(cx);
+                focus.dispatch_action(&Undo, window, cx);
             }
+            source.update(cx, |state, cx| {
+                let len = state.text().len();
+                let start = prev_selection.start.min(len);
+                let end = prev_selection.end.min(len).max(start);
+                state.set_selected_range(start..end, cx);
+            });
         });
-        cx.notify();
     }
 
     /// 把表格选择定位到源码里的同一逻辑字段；不等长记录缺少该字段时定位到
-    /// 整条记录。切换后由共享 Document 的正常选择／滚动呈现它。
+    /// 整条记录。切换后由共享 EditorState 的正常选择／滚动呈现它。
     pub fn reveal_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_edit(None, None, cx);
+        self.commit_edit(window, false, None, cx);
         let Some(table) = self.table(cx) else {
             return;
         };
@@ -828,10 +925,10 @@ impl CsvView {
         else {
             return;
         };
-        self.mode = CsvMode::Source;
+        self.set_mode(CsvMode::Source);
         let source = self.source.clone();
         source.update(cx, |source, cx| {
-            source.select_range(span, cx);
+            source.set_selected_range(span, cx);
             source.focus_handle(cx).focus(window, cx);
         });
         cx.notify();
@@ -1220,12 +1317,12 @@ impl CsvView {
                 }
             }
             "v" if secondary => {
-                if !self.paste(cx) {
+                if !self.paste(window, cx) {
                     return;
                 }
             }
-            "z" if secondary => self.undo(shift, cx),
-            "y" if secondary => self.undo(true, cx),
+            "z" if secondary => self.undo(shift, window, cx),
+            "y" if secondary => self.undo(true, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1948,20 +2045,47 @@ pub fn sort_label(sort: CsvSort) -> SharedString {
     .into()
 }
 
-fn source_body(source: &Entity<SourceEditor>) -> AnyElement {
-    let source = source.clone();
-    let measure = source.clone();
-    div()
-        .on_children_prepainted(move |bounds, _, cx| {
-            if let Some(bounds) = bounds.first() {
-                measure.update(cx, |source, cx| source.set_scroll_viewport(*bounds, cx));
+fn remap_selection(
+    selection: Range<usize>,
+    replacements: &[(Range<usize>, String)],
+    new_len: usize,
+) -> Range<usize> {
+    let shift = |offset: usize| -> usize {
+        let mut delta: isize = 0;
+        for (range, replacement) in replacements {
+            if range.end <= offset {
+                delta += replacement.len() as isize - range.len() as isize;
+            } else if range.start < offset {
+                return ((range.start as isize + delta).max(0) as usize).min(new_len);
             }
-        })
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .child(v_flex().size_full().min_h_0().child(source))
-        .into_any_element()
+        }
+        ((offset as isize + delta).max(0) as usize).min(new_len)
+    };
+    let start = shift(selection.start);
+    let end = shift(selection.end).max(start);
+    start..end
+}
+
+impl CsvView {
+    fn source_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id(("csv-source-body", cx.entity_id()))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .map(|root| EditorPopups::decorate(root, &self.popups))
+            .child(
+                Editor::new(&self.source)
+                    .appearance(false)
+                    .gutter_style(super::editor_gutter_style(cx))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size)
+                    .size_full(),
+            )
+            .child(self.popups.clone())
+            .into_any_element()
+    }
 }
 
 impl Focusable for CsvView {
@@ -1985,61 +2109,98 @@ impl Render for CsvView {
             .child(self.render_toolbar(cx));
         let body = match mode {
             CsvMode::Table => self.render_table_body(cx),
-            CsvMode::Source => source_body(&self.source),
+            CsvMode::Source => self.source_body(cx),
         };
         let item = item.child(body);
         match mode {
-            CsvMode::Table => item
-                .key_context(KEY_CONTEXT)
-                .track_focus(&self.focus)
-                .on_key_down(
-                    cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                        this.key_down(event, window, cx);
-                    }),
-                )
-                .on_action(
-                    cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
-                        this.undo(false, cx)
-                    }),
-                )
-                .on_action(
-                    cx.listener(|this, _: &gpui_kit::component::input::Redo, _, cx| {
-                        this.undo(true, cx)
-                    }),
-                )
-                .on_action(
-                    cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
-                        this.paste(cx);
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &EditCell, window, cx| {
-                    this.begin_edit_selected(window, cx)
-                }))
-                .on_action(
-                    cx.listener(|this, _: &InsertRowAbove, _, cx| this.insert_row(false, cx)),
-                )
-                .on_action(cx.listener(|this, _: &InsertRowBelow, _, cx| this.insert_row(true, cx)))
-                .on_action(cx.listener(|this, _: &DeleteRow, _, cx| this.delete_row(cx)))
-                .on_action(
-                    cx.listener(|this, _: &InsertColumnLeft, _, cx| this.insert_column(false, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &InsertColumnRight, _, cx| this.insert_column(true, cx)),
-                )
-                .on_action(cx.listener(|this, _: &DeleteColumn, _, cx| this.delete_column(cx)))
-                .on_action(cx.listener(
-                    |this, _: &gpui_kit::component::input::Escape, window, cx| {
-                        if this.editing.is_some() {
-                            this.cancel_edit(window, cx);
-                        } else if !this.filter.is_empty() {
-                            this.clear_filter(window, cx);
-                        } else {
-                            return;
-                        }
-                        cx.stop_propagation();
-                    },
-                ))
-                .into_any_element(),
+            CsvMode::Table => {
+                let mount_hidden_source = if self.source_mode_count.get() > 0 {
+                    if self.hidden_mount_owner.get() == Some(view) {
+                        self.hidden_mount_owner.set(None);
+                    }
+                    false
+                } else {
+                    let owner = self.hidden_mount_owner.get();
+                    if owner.is_none() || owner == Some(view) {
+                        self.hidden_mount_owner.set(Some(view));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let table = item
+                    .key_context(KEY_CONTEXT)
+                    .track_focus(&self.focus)
+                    .on_key_down(
+                        cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            this.key_down(event, window, cx);
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &Undo, window, cx| this.undo(false, window, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &Redo, window, cx| this.undo(true, window, cx)),
+                    )
+                    .on_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::Paste, window, cx| {
+                            this.paste(window, cx);
+                        },
+                    ))
+                    .on_action(cx.listener(|this, _: &EditCell, window, cx| {
+                        this.begin_edit_selected(window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &InsertRowAbove, window, cx| {
+                        this.insert_row(false, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &InsertRowBelow, window, cx| {
+                        this.insert_row(true, window, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &DeleteRow, window, cx| this.delete_row(window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &InsertColumnLeft, window, cx| {
+                        this.insert_column(false, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &InsertColumnRight, window, cx| {
+                        this.insert_column(true, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &DeleteColumn, window, cx| {
+                        this.delete_column(window, cx)
+                    }))
+                    .on_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::Escape, window, cx| {
+                            if this.editing.is_some() {
+                                this.cancel_edit(window, cx);
+                            } else if !this.filter.is_empty() {
+                                this.clear_filter(window, cx);
+                            } else {
+                                return;
+                            }
+                            cx.stop_propagation();
+                        },
+                    ));
+                if mount_hidden_source {
+                    div()
+                        .relative()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(table)
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(0.))
+                                .h(px(0.))
+                                .overflow_hidden()
+                                .opacity(0.)
+                                .child(self.source.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    table.into_any_element()
+                }
+            }
             CsvMode::Source => item.into_any_element(),
         }
     }

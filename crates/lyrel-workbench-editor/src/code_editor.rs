@@ -251,7 +251,7 @@ pub struct OpenFile {
     pub host: SharedHost,
     pub input: EditorInput,
     /// Shared `gpui_kit::component::input::EditorState` for ordinary code
-    /// buffers and `EditorState`-backed native views (JSON/YAML/TOML/XML).
+    /// buffers and `EditorState`-backed native views (JSON/YAML/TOML/XML/SVG/CSV).
     pub code_editor: Option<Entity<EditorState>>,
     pub presentations: Presentations,
     pub markdown_resources: Option<Entity<markdown::images::ImageHost>>,

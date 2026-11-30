@@ -1016,20 +1016,27 @@ impl EditorBuffers {
         };
         let id = BufferId::new();
         let (input, code_editor, popups, sub, observe) = if native_svg {
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let preview = cx.new(|cx| SvgDocument::new(document, cx));
-            let presentation =
-                cx.new(|cx| SvgView::new(preview, SvgMode::Source, wrap, indent.size, cx));
+                }
+            });
+            let preview = cx.new(|cx| SvgDocument::new(editor.clone(), popups.clone(), track, cx));
+            let presentation = cx.new(|cx| SvgView::new(preview, SvgMode::Source, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Svg(presentation), None, None, sub, observe)
+            (
+                EditorInput::Svg(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_json {
             let json_format =
                 JsonFormat::from_path(&path).expect("native JSON path has a JSON-family format");
@@ -1110,20 +1117,28 @@ impl EditorBuffers {
             )
         } else if native_csv {
             let delimiter = csv_delimiter(&path);
-            let document = cx.new(|_| lyrel_markdown_editor::Document::new(text, format));
-            let sub = cx.subscribe_in(
-                &document,
-                window,
-                move |view, _, _: &lyrel_markdown_editor::DocumentEvent, _, cx| {
+            let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
+            let editor = super::source_buffer::build_code_editor(
+                language, indent, wrap, lf_text, window, cx,
+            );
+            let popups = cx.new(|cx| crate::lsp::popups::EditorPopups::new(&editor, window, cx));
+            let sub = cx.subscribe_in(&editor, window, move |view, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Change) {
                     access(view).note_edit(id, cx);
                     edited(view, id, cx);
-                },
-            );
-            let table = cx.new(|cx| CsvDocument::new(document, delimiter, cx));
-            let presentation =
-                cx.new(|cx| CsvView::new(table, CsvMode::Table, wrap, indent.size, window, cx));
+                }
+            });
+            let table =
+                cx.new(|cx| CsvDocument::new(editor.clone(), popups.clone(), track, delimiter, cx));
+            let presentation = cx.new(|cx| CsvView::new(table, CsvMode::Table, window, cx));
             let observe = cx.observe(&presentation, |_, _, cx| cx.notify());
-            (EditorInput::Csv(presentation), None, None, sub, observe)
+            (
+                EditorInput::Csv(presentation),
+                Some(editor),
+                Some(popups),
+                sub,
+                observe,
+            )
         } else if native_xml {
             let (lf_text, track) = super::source_buffer::LineEndingTrack::new(text, format);
             let editor = super::source_buffer::build_code_editor(

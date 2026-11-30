@@ -1280,8 +1280,10 @@ mod integrated_acceptance {
         let source = source_view.read_with(&cx, |view, _| view.source().clone());
         let text = source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").expect("fixture value in source");
-        source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
-        cx.update(|window, cx| window.input("edited", cx));
+        source.update_in(&mut cx, |editor, window, cx| {
+            editor.set_selected_range(at..at + 6, cx);
+            editor.replace("edited".to_owned(), window, cx);
+        });
         until(&mut cx, |cx| {
             source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))
                 && !source_view.read_with(cx, |view, cx| view.is_parsing(cx))
@@ -1431,7 +1433,9 @@ mod integrated_acceptance {
         let source = remote_view.read_with(&cx, |view, _| view.source().clone());
         let text = source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))
@@ -1505,7 +1509,7 @@ mod integrated_acceptance {
         let local_text = local_source.read_with(&cx, |editor, _| editor.text().to_string());
         let local_at = local_text.find("local").unwrap();
         local_source.update(&mut cx, |editor, cx| {
-            editor.select_range(local_at..local_at + 5, cx)
+            editor.set_selected_range(local_at..local_at + 5, cx)
         });
         cx.update(|window, cx| window.input("desktop", cx));
         until(&mut cx, |cx| {
@@ -1725,7 +1729,9 @@ mod integrated_acceptance {
         let csv_source = csv_view.read_with(&cx, |view, _| view.source().clone());
         let text = csv_source.read_with(&cx, |editor, _| editor.text().to_string());
         let at = text.find("remote").unwrap();
-        csv_source.update(&mut cx, |editor, cx| editor.select_range(at..at + 6, cx));
+        csv_source.update(&mut cx, |editor, cx| {
+            editor.set_selected_range(at..at + 6, cx)
+        });
         cx.update(|window, cx| window.input("edited", cx));
         until(&mut cx, |cx| {
             csv_source.read_with(cx, |editor, _| editor.text().to_string().contains("edited"))

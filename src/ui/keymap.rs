@@ -258,10 +258,11 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     {
         use gpui_kit::component::input::{Redo, Undo};
         use lyrel_workbench_editor::code_editor::{
-            JSON_KEY_CONTEXT, TOML_KEY_CONTEXT, XML_KEY_CONTEXT, YAML_KEY_CONTEXT,
+            JSON_KEY_CONTEXT, SVG_KEY_CONTEXT, TOML_KEY_CONTEXT, XML_KEY_CONTEXT, YAML_KEY_CONTEXT,
         };
         for tree in [
             JSON_KEY_CONTEXT,
+            SVG_KEY_CONTEXT,
             TOML_KEY_CONTEXT,
             XML_KEY_CONTEXT,
             YAML_KEY_CONTEXT,

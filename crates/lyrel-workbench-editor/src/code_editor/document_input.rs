@@ -195,17 +195,17 @@ impl EditorInput {
     ) -> Option<&'a super::drawio_document::DrawioDocument> {
         self.drawio().map(|view| view.read(cx).document().read(cx))
     }
-    /// Markdown, SVG and CSV keep the `lyrel_markdown_editor::Document` source
-    /// authority; JSON, YAML, TOML and XML use `gpui_kit::EditorState` directly.
+    /// Only Markdown keeps the `lyrel_markdown_editor::Document` source
+    /// authority; JSON, YAML, TOML, XML, SVG and CSV use `gpui_kit::EditorState` directly.
     pub fn source_document(&self, cx: &gpui_kit::App) -> Option<Entity<Document>> {
         match self {
             Self::Markdown(view) => Some(view.read(cx).document().clone()),
-            Self::Svg(view) => Some(view.read(cx).document().read(cx).document().clone()),
-            Self::Csv(view) => Some(view.read(cx).document().read(cx).document().clone()),
             Self::Code(_)
+            | Self::Svg(_)
             | Self::Json(_)
             | Self::Yaml(_)
             | Self::Toml(_)
+            | Self::Csv(_)
             | Self::Xml(_)
             | Self::Image(_)
             | Self::Pdf(_)
@@ -214,37 +214,52 @@ impl EditorInput {
             | Self::Drawio(_) => None,
         }
     }
-    /// Whether this input is one of the shared structured views (JSON/YAML/TOML/XML)
+    /// Whether this input is one of the non-Markdown native views (JSON/YAML/TOML/XML/SVG/CSV)
     /// backed directly by `gpui_kit::component::input::EditorState`.
     pub fn is_structured(&self) -> bool {
         matches!(
             self,
-            Self::Json(_) | Self::Yaml(_) | Self::Toml(_) | Self::Xml(_)
+            Self::Svg(_)
+                | Self::Json(_)
+                | Self::Yaml(_)
+                | Self::Toml(_)
+                | Self::Csv(_)
+                | Self::Xml(_)
         )
     }
     /// The underlying `gpui_kit::component::input::EditorState` for ordinary code
-    /// buffers and `EditorState`-backed structured views.
+    /// buffers and `EditorState`-backed native views.
     pub fn code_editor(&self, cx: &gpui_kit::App) -> Option<Entity<EditorState>> {
         match self {
             Self::Code(input) => Some(input.clone()),
+            Self::Svg(view) => Some(view.read(cx).source().clone()),
             Self::Json(view) => Some(view.read(cx).source().clone()),
             Self::Yaml(view) => Some(view.read(cx).source().clone()),
             Self::Toml(view) => Some(view.read(cx).source().clone()),
+            Self::Csv(view) => Some(view.read(cx).source().clone()),
             Self::Xml(view) => Some(view.read(cx).source().clone()),
             _ => None,
         }
     }
     pub fn structured_text_format(&self, cx: &gpui_kit::App) -> Option<TextFormat> {
         match self {
+            Self::Svg(view) => Some(view.read(cx).document().read(cx).text_format()),
             Self::Json(view) => Some(view.read(cx).document().read(cx).text_format()),
             Self::Yaml(view) => Some(view.read(cx).document().read(cx).text_format()),
             Self::Toml(view) => Some(view.read(cx).document().read(cx).text_format()),
+            Self::Csv(view) => Some(view.read(cx).document().read(cx).text_format()),
             Self::Xml(view) => Some(view.read(cx).document().read(cx).text_format()),
             _ => None,
         }
     }
     pub fn structured_representation_fingerprint(&self, cx: &gpui_kit::App) -> Option<u64> {
         match self {
+            Self::Svg(view) => Some(
+                view.read(cx)
+                    .document()
+                    .read(cx)
+                    .representation_fingerprint(),
+            ),
             Self::Json(view) => Some(
                 view.read(cx)
                     .document()
@@ -258,6 +273,12 @@ impl EditorInput {
                     .representation_fingerprint(),
             ),
             Self::Toml(view) => Some(
+                view.read(cx)
+                    .document()
+                    .read(cx)
+                    .representation_fingerprint(),
+            ),
+            Self::Csv(view) => Some(
                 view.read(cx)
                     .document()
                     .read(cx)
@@ -277,9 +298,11 @@ impl EditorInput {
         cx: &gpui_kit::App,
     ) -> Option<Result<Vec<u8>, lyrel_document::text::EncodeError>> {
         match self {
+            Self::Svg(view) => Some(view.read(cx).document().read(cx).encode(cx)),
             Self::Json(view) => Some(view.read(cx).document().read(cx).encode(cx)),
             Self::Yaml(view) => Some(view.read(cx).document().read(cx).encode(cx)),
             Self::Toml(view) => Some(view.read(cx).document().read(cx).encode(cx)),
+            Self::Csv(view) => Some(view.read(cx).document().read(cx).encode(cx)),
             Self::Xml(view) => Some(view.read(cx).document().read(cx).encode(cx)),
             _ => None,
         }
@@ -292,6 +315,11 @@ impl EditorInput {
         cx: &mut gpui_kit::App,
     ) -> bool {
         match self {
+            Self::Svg(view) => {
+                let doc = view.read(cx).document().clone();
+                doc.update(cx, |doc, cx| doc.reload(raw_text, format, window, cx));
+                true
+            }
             Self::Json(view) => {
                 let doc = view.read(cx).document().clone();
                 doc.update(cx, |doc, cx| doc.reload(raw_text, format, window, cx));
@@ -303,6 +331,11 @@ impl EditorInput {
                 true
             }
             Self::Toml(view) => {
+                let doc = view.read(cx).document().clone();
+                doc.update(cx, |doc, cx| doc.reload(raw_text, format, window, cx));
+                true
+            }
+            Self::Csv(view) => {
                 let doc = view.read(cx).document().clone();
                 doc.update(cx, |doc, cx| doc.reload(raw_text, format, window, cx));
                 true
@@ -351,9 +384,11 @@ impl EditorInput {
             return Some(document.read(cx).revision());
         }
         match self {
+            Self::Svg(view) => Some(view.read(cx).document().read(cx).revision()),
             Self::Json(view) => Some(view.read(cx).document().read(cx).revision()),
             Self::Yaml(view) => Some(view.read(cx).document().read(cx).revision()),
             Self::Toml(view) => Some(view.read(cx).document().read(cx).revision()),
+            Self::Csv(view) => Some(view.read(cx).document().read(cx).revision()),
             Self::Xml(view) => Some(view.read(cx).document().read(cx).revision()),
             Self::Drawio(view) => Some(view.read(cx).document().read(cx).edit_revision()),
             _ => None,
@@ -443,18 +478,18 @@ impl TextInput<'_> {
                 input.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx))
             }
             Self::Markdown(input) => input.update(cx, |state, cx| state.set_soft_wrap(wrap, cx)),
-            Self::Svg(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, cx)),
+            Self::Svg(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
             Self::Json(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
             Self::Yaml(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
             Self::Toml(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
-            Self::Csv(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, cx)),
+            Self::Csv(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
             Self::Xml(view) => view.update(cx, |view, cx| view.set_soft_wrap(wrap, window, cx)),
         }
     }
     /// Whether this presentation keeps the `lyrel_markdown_editor::Document`
-    /// source authority (Markdown, SVG and CSV).
+    /// source authority (Markdown only).
     pub fn is_source(&self) -> bool {
-        matches!(self, Self::Markdown(_) | Self::Svg(_) | Self::Csv(_))
+        matches!(self, Self::Markdown(_))
     }
     pub fn set_selected_range(&self, range: std::ops::Range<usize>, cx: &mut gpui_kit::App) {
         match self {
@@ -539,9 +574,9 @@ impl TextInput<'_> {
             Self::Markdown(input) => {
                 input.update(cx, |state, cx| state.replace_range(range, text, cx))
             }
-            Self::Svg(view) => {
-                view.update(cx, |view, cx| view.replace_source_range(range, text, cx))
-            }
+            Self::Svg(view) => view.update(cx, |view, cx| {
+                view.replace_source_range(range, text, window, cx)
+            }),
             Self::Json(view) => view.update(cx, |view, cx| {
                 view.replace_source_range(range, text, window, cx)
             }),
@@ -551,9 +586,9 @@ impl TextInput<'_> {
             Self::Toml(view) => view.update(cx, |view, cx| {
                 view.replace_source_range(range, text, window, cx)
             }),
-            Self::Csv(view) => {
-                view.update(cx, |view, cx| view.replace_source_range(range, text, cx))
-            }
+            Self::Csv(view) => view.update(cx, |view, cx| {
+                view.replace_source_range(range, text, window, cx)
+            }),
             Self::Xml(view) => view.update(cx, |view, cx| {
                 view.replace_source_range(range, text, window, cx)
             }),
@@ -565,15 +600,15 @@ impl TextInput<'_> {
         cx: &mut gpui_kit::App,
     ) {
         match self {
-            Self::Code(_) | Self::Json(_) | Self::Yaml(_) | Self::Toml(_) | Self::Xml(_) => {}
+            Self::Code(_)
+            | Self::Svg(_)
+            | Self::Json(_)
+            | Self::Yaml(_)
+            | Self::Toml(_)
+            | Self::Csv(_)
+            | Self::Xml(_) => {}
             Self::Markdown(input) => {
                 input.update(cx, |state, cx| state.replace_ranges(replacements, cx))
-            }
-            Self::Svg(view) => {
-                view.update(cx, |view, cx| view.replace_source_ranges(replacements, cx))
-            }
-            Self::Csv(view) => {
-                view.update(cx, |view, cx| view.replace_source_ranges(replacements, cx))
             }
         }
     }
@@ -586,15 +621,15 @@ impl TextInput<'_> {
         cx: &mut gpui_kit::App,
     ) {
         match self {
-            Self::Code(_) | Self::Json(_) | Self::Yaml(_) | Self::Toml(_) | Self::Xml(_) => {}
+            Self::Code(_)
+            | Self::Svg(_)
+            | Self::Json(_)
+            | Self::Yaml(_)
+            | Self::Toml(_)
+            | Self::Csv(_)
+            | Self::Xml(_) => {}
             Self::Markdown(input) => input.update(cx, |state, cx| {
                 state.replace_lines(range, lines, leading, trailing, cx)
-            }),
-            Self::Svg(view) => view.update(cx, |view, cx| {
-                view.replace_source_lines(range, lines, leading, trailing, cx)
-            }),
-            Self::Csv(view) => view.update(cx, |view, cx| {
-                view.replace_source_lines(range, lines, leading, trailing, cx)
             }),
         }
     }
@@ -605,15 +640,15 @@ impl TextInput<'_> {
         cx: &mut gpui_kit::App,
     ) {
         match self {
-            Self::Code(_) | Self::Json(_) | Self::Yaml(_) | Self::Toml(_) | Self::Xml(_) => {}
+            Self::Code(_)
+            | Self::Svg(_)
+            | Self::Json(_)
+            | Self::Yaml(_)
+            | Self::Toml(_)
+            | Self::Csv(_)
+            | Self::Xml(_) => {}
             Self::Markdown(input) => input.update(cx, |state, cx| {
                 state.set_history_selection(before, after, cx)
-            }),
-            Self::Svg(view) => view.update(cx, |view, cx| {
-                view.set_source_history_selection(before, after, cx)
-            }),
-            Self::Csv(view) => view.update(cx, |view, cx| {
-                view.set_source_history_selection(before, after, cx)
             }),
         }
     }
@@ -679,15 +714,9 @@ impl TextRead<'_> {
                     .snapshot()
                     .shared_text(),
             ),
-            TextInput::Svg(view) => TextSnapshot::Shared(
-                view.read(self.cx)
-                    .document()
-                    .read(self.cx)
-                    .document()
-                    .read(self.cx)
-                    .snapshot()
-                    .shared_text(),
-            ),
+            TextInput::Svg(view) => {
+                TextSnapshot::Code(view.read(self.cx).source().read(self.cx).text().clone())
+            }
             TextInput::Json(view) => {
                 TextSnapshot::Code(view.read(self.cx).source().read(self.cx).text().clone())
             }
@@ -697,15 +726,9 @@ impl TextRead<'_> {
             TextInput::Toml(view) => {
                 TextSnapshot::Code(view.read(self.cx).source().read(self.cx).text().clone())
             }
-            TextInput::Csv(view) => TextSnapshot::Shared(
-                view.read(self.cx)
-                    .document()
-                    .read(self.cx)
-                    .document()
-                    .read(self.cx)
-                    .snapshot()
-                    .shared_text(),
-            ),
+            TextInput::Csv(view) => {
+                TextSnapshot::Code(view.read(self.cx).source().read(self.cx).text().clone())
+            }
             TextInput::Xml(view) => {
                 TextSnapshot::Code(view.read(self.cx).source().read(self.cx).text().clone())
             }
@@ -741,13 +764,13 @@ impl TextRead<'_> {
     pub fn occurrence_range(&self) -> std::ops::Range<usize> {
         match self.input {
             TextInput::Code(_)
+            | TextInput::Svg(_)
             | TextInput::Json(_)
             | TextInput::Yaml(_)
             | TextInput::Toml(_)
+            | TextInput::Csv(_)
             | TextInput::Xml(_) => self.selected_range(),
             TextInput::Markdown(input) => input.read(self.cx).occurrence_range(),
-            TextInput::Svg(view) => view.read(self.cx).source().read(self.cx).occurrence_range(),
-            TextInput::Csv(view) => view.read(self.cx).source().read(self.cx).occurrence_range(),
         }
     }
     pub fn range_to_bounds(
@@ -1018,17 +1041,9 @@ impl Presentations {
         } else {
             let document = primary.read(cx).document().clone();
             let mode = primary.read(cx).mode().opposite();
-            let (wrap, indent) = {
-                let source = primary.read(cx).source().read(cx);
-                (source.is_soft_wrap(), source.tab_indent())
-            };
-            let selection = primary.read(cx).selected_range(cx);
-            let source_scroll = primary.read(cx).source_scroll_offset(cx);
             let preview_scroll = primary.read(cx).preview_scroll_offset();
-            let view = cx.new(|cx| SvgView::new(document, mode, wrap, indent, cx));
-            view.update(cx, |view, cx| {
-                view.seed_presentation(selection, source_scroll, preview_scroll, cx)
-            });
+            let view = cx.new(|cx| SvgView::new(document, mode, cx));
+            view.update(cx, |view, _| view.seed_presentation(preview_scroll));
             view
         };
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
@@ -1168,25 +1183,12 @@ impl Presentations {
         } else {
             let document = primary.read(cx).document().clone();
             let mode = primary.read(cx).mode().opposite();
-            let (wrap, indent) = {
-                let source = primary.read(cx).source().read(cx);
-                (source.is_soft_wrap(), source.tab_indent())
-            };
             let selection = primary.read(cx).selection();
-            let source_selection = primary.read(cx).selected_range(cx);
-            let source_scroll = primary.read(cx).source_scroll_offset(cx);
             let table_scroll = primary.read(cx).table_scroll_offset();
             let table_horizontal = primary.read(cx).horizontal_offset();
             cx.new(|cx| {
-                let mut view = CsvView::new(document, mode, wrap, indent, window, cx);
-                view.seed_presentation(
-                    selection,
-                    source_selection,
-                    source_scroll,
-                    table_scroll,
-                    table_horizontal,
-                    cx,
-                );
+                let mut view = CsvView::new(document, mode, window, cx);
+                view.seed_presentation(selection, table_scroll, table_horizontal);
                 view
             })
         };
@@ -1440,12 +1442,6 @@ impl Presentations {
     }
     pub fn set_soft_wrap(&self, wrap: bool, _: &EditorInput, cx: &mut gpui_kit::App) {
         for (_, _, view, _, _) in self.markdown.borrow().iter() {
-            view.update(cx, |view, cx| view.set_soft_wrap(wrap, cx));
-        }
-        for (_, _, view, _) in self.svgs.borrow().iter() {
-            view.update(cx, |view, cx| view.set_soft_wrap(wrap, cx));
-        }
-        for (_, _, view, _) in self.csvs.borrow().iter() {
             view.update(cx, |view, cx| view.set_soft_wrap(wrap, cx));
         }
     }
