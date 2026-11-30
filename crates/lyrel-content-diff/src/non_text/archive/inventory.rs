@@ -262,13 +262,32 @@ pub(super) fn safe_path(name: &str, dir: bool) -> Result<Option<&str>, ContentNo
     if dir && matches!(path, "" | ".") {
         return Ok(None);
     }
-    if path
-        .split('/')
-        .any(|part| matches!(part, "" | "." | "..") || part.ends_with(['.', ' ']))
-    {
+    if path.split('/').any(|part| {
+        matches!(part, "" | "." | "..") || part.ends_with(['.', ' ']) || device_name(part)
+    }) {
         return Err(ContentNotice::ArchiveUnsafePath);
     }
     Ok((!dir).then_some(path))
+}
+
+fn device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return true;
+    }
+    stem.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    }) && matches!(
+        &stem[3..],
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    )
 }
 
 pub(super) fn insert(

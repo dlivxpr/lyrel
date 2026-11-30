@@ -138,6 +138,8 @@ fn unsafe_entries_do_not_turn_the_other_archive_into_added_members() {
         "C:relative",
         "folder/../example",
         "folder\\example",
+        "folder/NUL.txt",
+        "LPT2/directory",
     ] {
         rejected(
             &zip(&[(path, b"inert")]),
@@ -282,6 +284,36 @@ fn opaque_member_over_the_code_limit_still_has_sizes() {
         panic!("opaque size summary");
     };
     assert_eq!((sizes.before, sizes.after), (None, Some(bytes.len())));
+}
+
+#[test]
+fn embedded_gif_reuses_the_animation_comparison() {
+    fn gif(colors: [[u8; 4]; 2]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for color in colors {
+            let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba(color));
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    pixels,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+        bytes
+    }
+    let common = [220, 10, 20, 255];
+    let before = zip(&[("sequence", &gif([common, [10, 220, 30, 255]]))]);
+    let after = zip(&[("sequence", &gif([common, [50, 10, 220, 255]]))]);
+    let result = compare(&before, &after);
+    let ContentDiff::Animation(animation) = &result.members[0].content else {
+        panic!("animated member");
+    };
+    assert_eq!(animation.steps().len(), 2);
+    assert_eq!(animation.steps()[1].picture().stats().changed, 16);
 }
 
 #[test]
