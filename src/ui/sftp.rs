@@ -355,7 +355,6 @@ struct SftpRowMenuContext<'a> {
     entry: &'a tree::SftpTarget,
     dir_like: bool,
     is_symlink: bool,
-    danger: gpui_kit::Hsla,
     app: &'a gpui_kit::WeakEntity<LyrelApp>,
     paste_into: String,
     can_paste: bool,
@@ -1943,7 +1942,6 @@ impl LyrelApp {
                     .child(size),
             )
             .context_menu(move |menu, _window, cx| {
-                let danger = cx.theme().danger;
                 let paste_into = if dir_like {
                     menu_entry.path.clone()
                 } else {
@@ -1955,7 +1953,6 @@ impl LyrelApp {
                         entry: &menu_entry,
                         dir_like,
                         is_symlink,
-                        danger,
                         app: &app,
                         paste_into,
                         can_paste: crate::ui::file_tree::FileTree::can_paste(cx),
@@ -1973,7 +1970,6 @@ impl LyrelApp {
             entry,
             dir_like,
             is_symlink,
-            danger,
             app,
             paste_into,
             can_paste,
@@ -2077,19 +2073,14 @@ impl LyrelApp {
             }))
             .separator();
 
-        menu.item(
-            PopupMenuItem::element(move |_window, _cx| {
-                div().text_color(danger).child(t(L10nKey::Delete))
-            })
-            .on_click({
-                let app = app.clone();
+        menu.item(PopupMenuItem::new(t(L10nKey::Delete)).danger().on_click({
+            let app = app.clone();
+            let entry = entry.clone();
+            move |_, window, cx| {
                 let entry = entry.clone();
-                move |_, window, cx| {
-                    let entry = entry.clone();
-                    let _ = app.update(cx, |this, cx| this.sftp_delete_entry(entry, window, cx));
-                }
-            }),
-        )
+                let _ = app.update(cx, |this, cx| this.sftp_delete_entry(entry, window, cx));
+            }
+        }))
     }
 
     pub(crate) fn sftp_transfers_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

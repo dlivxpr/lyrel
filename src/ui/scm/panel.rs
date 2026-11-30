@@ -1696,7 +1696,6 @@ impl LyrelApp {
         entry: &StatusEntry,
         cx: &gpui_kit::App,
     ) -> PopupMenu {
-        let danger = cx.theme().danger;
         let rel = entry.path.as_str().to_string();
         let host = repo.host;
         let absolute = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host)
@@ -1818,18 +1817,17 @@ impl LyrelApp {
 
         if let Some(op) = verb_op(RowVerb::Discard, group, vec![entry.path.clone()]) {
             menu = menu.separator().item(
-                PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(t(L10nKey::ScmDiscard))
-                })
-                .on_click({
-                    let app = app.clone();
-                    let repo = repo.clone();
-                    move |_, window, cx| {
-                        let op = op.clone();
-                        let _ =
-                            app.update(cx, |this, cx| this.scm_op(repo.clone(), op, window, cx));
-                    }
-                }),
+                PopupMenuItem::new(t(L10nKey::ScmDiscard))
+                    .danger()
+                    .on_click({
+                        let app = app.clone();
+                        let repo = repo.clone();
+                        move |_, window, cx| {
+                            let op = op.clone();
+                            let _ = app
+                                .update(cx, |this, cx| this.scm_op(repo.clone(), op, window, cx));
+                        }
+                    }),
             );
         }
         menu

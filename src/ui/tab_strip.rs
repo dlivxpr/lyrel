@@ -711,9 +711,11 @@ impl NewTabMenu {
             let open = label.clone();
             let row = if *label == self.default_shell {
                 let label = label.clone();
+                let a11y_label = format!("{label}, {}", t(L10nKey::ShellDefault));
                 PopupMenuItem::element(move |_window, cx| {
                     menu_row(label.clone(), t(L10nKey::ShellDefault).into(), cx)
                 })
+                .accessibility_label(a11y_label)
             } else {
                 PopupMenuItem::new(label.clone())
             };
@@ -765,9 +767,15 @@ impl NewTabMenu {
             // and a host saved on its address alone is *named* `user@host:port`
             // — the longest string in the menu, on the row least able to cut
             // it. [`menu_row`] drops the right half when there is no note.
+            let a11y_label: SharedString = if endpoint.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}, {endpoint}").into()
+            };
             let row = PopupMenuItem::element(move |_window, cx| {
                 menu_row(name.clone(), endpoint.clone(), cx)
-            });
+            })
+            .accessibility_label(a11y_label);
             menu = menu.item(row.on_click(move |_, window, cx| {
                 let at = SpawnWhere::from_modifiers(window.modifiers());
                 if let Some(app) = app.upgrade() {
@@ -2079,7 +2087,7 @@ mod ssh_host_row_tests {
         // The id a pane carries is the one it was spawned with, and a quick
         // connection is handed a fresh uuid on its way to the daemon. Trusting
         // the id alone would open the form on a host that is not there.
-        set_locale("en");
+        lyrel_ui_base::i18n::set_locale("en");
         let (app, mut vcx) = harness(cx);
         let _end = app.update_in(&mut vcx, |app, window, cx| {
             let (view, end) = quiet_test_ssh_pane_of(1, Some(uuid::Uuid::new_v4()), window, cx);
@@ -2111,7 +2119,7 @@ mod ssh_host_row_tests {
     /// part of it that fits in `user@host:port`.
     #[gpui_kit::test]
     fn saving_a_hand_dialled_tab_keeps_what_it_was_dialled_with(cx: &mut TestAppContext) {
-        set_locale("en");
+        lyrel_ui_base::i18n::set_locale("en");
         let (app, mut vcx) = harness(cx);
         let _end = app.update_in(&mut vcx, |app, window, cx| {
             let mut spec: crate::daemon::protocol::NativeSshSpec = serde_json::from_str(
@@ -2856,6 +2864,64 @@ mod tests {
                 "the two columns name the same tab the same way"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn new_tab_menu_custom_rows_expose_accessibility_labels(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, vcx) = crate::ui::app::test_window::harness(cx);
+        let spec = NewTabMenu {
+            app: app.downgrade(),
+            shells: vec!["zsh".into(), "bash".into()],
+            default_shell: "zsh".into(),
+            more_shells: false,
+            hosts: vec![
+                (
+                    uuid::Uuid::new_v4(),
+                    "prod".into(),
+                    "ops@prod.example:22".into(),
+                ),
+                (uuid::Uuid::new_v4(), "ops@bare.example".into(), "".into()),
+            ],
+            agents: Vec::new(),
+            more_agents: false,
+        };
+
+        struct MenuHost(gpui_kit::Entity<PopupMenu>);
+        impl gpui_kit::Render for MenuHost {
+            fn render(
+                &mut self,
+                _window: &mut gpui_kit::Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                self.0.clone()
+            }
+        }
+
+        let (_, menu_vcx) = cx.add_window_view(move |window, cx| {
+            MenuHost(PopupMenu::build(window, cx, |menu, window, _| {
+                spec.build(menu, window)
+            }))
+        });
+        menu_vcx.update(|window, cx| window.render_frame(cx));
+
+        let expected_default = format!("zsh, {}", t(L10nKey::ShellDefault));
+        menu_vcx.update(|window, _| {
+            let default_shell = window.find_by_label(&expected_default);
+            assert_eq!(default_shell.role(), Some(gpui_kit::Role::MenuItem));
+
+            let standard_shell = window.find_by_label("bash");
+            assert_eq!(standard_shell.role(), Some(gpui_kit::Role::MenuItem));
+
+            let named_host = window.find_by_label("prod, ops@prod.example:22");
+            assert_eq!(named_host.role(), Some(gpui_kit::Role::MenuItem));
+
+            let bare_host = window.find_by_label("ops@bare.example");
+            assert_eq!(bare_host.role(), Some(gpui_kit::Role::MenuItem));
+        });
+        drop(vcx);
     }
 
     #[test]

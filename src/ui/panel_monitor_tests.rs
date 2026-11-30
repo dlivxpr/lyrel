@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
 use crate::daemon::protocol::{
@@ -973,4 +973,72 @@ fn process_confirmation_cannot_move_to_a_replacement_host(cx: &mut TestAppContex
 
     assert!(original.executed.lock().unwrap().is_empty());
     assert!(replacement.executed.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn context_menu_end_process_renders_and_triggers_confirmation(cx: &mut TestAppContext) {
+    lyrel_ui_base::i18n::set_locale("en");
+    let fixture = Fixture::default();
+    fixture.procs.lock().unwrap().insert(1, Some(tree_one()));
+    *fixture.plan_answer.lock().unwrap() = Some(Some(Ok(EndProcessPlan {
+        targets: vec![end_target(101, "make", 1001)],
+        complete: true,
+    })));
+    *fixture.outcomes.lock().unwrap() = Some(vec![EndProcessOutcome {
+        pid: 101,
+        name: "make".into(),
+        state: crate::daemon::protocol::EndProcessState::Ended,
+    }]);
+
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+    install_monitor_host(&app, &mut vcx, &fixture);
+    open_monitor(&app, &mut vcx);
+
+    let root_id = row_id(1, 100, 1000);
+    vcx.update(|window, cx| window.click(format!("{root_id}-chevron"), cx));
+    settle(&mut vcx);
+
+    let make_id = row_id(1, 101, 1001);
+    vcx.update(|window, cx| {
+        let pos = window.find(make_id.clone()).bounds().center();
+        window.pointer_down(pos, gpui_kit::MouseButton::Right, cx);
+        window.pointer_up(pos, gpui_kit::MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+
+    let end_center = vcx.update(|window, _| {
+        let end_item = window.find_by_label(lyrel_ui_base::i18n::t(
+            lyrel_ui_base::i18n::L10nKey::MonitorActionEndProcess,
+        ));
+        assert_eq!(end_item.role(), Some(gpui_kit::Role::MenuItem));
+        let tree_item = window.find_by_label(lyrel_ui_base::i18n::t(
+            lyrel_ui_base::i18n::L10nKey::MonitorActionEndProcessTree,
+        ));
+        assert_eq!(tree_item.role(), Some(gpui_kit::Role::MenuItem));
+        end_item.bounds().center()
+    });
+
+    vcx.update(|window, cx| {
+        window.pointer_down(end_center, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(end_center, gpui_kit::MouseButton::Left, cx);
+    });
+    settle(&mut vcx);
+
+    assert!(
+        vcx.has_pending_prompt(),
+        "clicking End Process in the context menu must open the confirmation prompt"
+    );
+    vcx.simulate_prompt_answer("End Process");
+    settle(&mut vcx);
+
+    assert_eq!(
+        fixture.executed.lock().unwrap().as_slice(),
+        [(
+            1,
+            vec![ProcIdentity {
+                pid: 101,
+                started: Some(1001)
+            }]
+        )]
+    );
 }

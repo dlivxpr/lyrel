@@ -2210,6 +2210,7 @@ impl LyrelApp {
                     t(label),
                     Some("secondary-v"),
                 ))
+                .accessibility_label(t(label))
             } else {
                 PopupMenuItem::new(t(label))
             };

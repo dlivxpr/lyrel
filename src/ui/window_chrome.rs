@@ -1493,6 +1493,13 @@ mod gpui_tests {
         settle_panel_toggle(&mut vcx);
         vcx.update(|window, cx| window.click("side-panel-tool-add", cx));
         settle(&mut vcx);
+        vcx.update(|window, _| {
+            use gpui_kit::test::TestQueryExt as _;
+            let files_item = window.find_by_label(lyrel_ui_base::i18n::t(
+                lyrel_ui_base::i18n::L10nKey::PanelFilesTitle,
+            ));
+            assert_eq!(files_item.role(), Some(gpui_kit::Role::MenuItem));
+        });
         vcx.update(|window, cx| window.click("tool-add-files", cx));
         settle(&mut vcx);
         assert!(app.read_with(&vcx, |app, cx| app.right_panel_open(cx)));

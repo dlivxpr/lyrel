@@ -914,10 +914,7 @@ impl LyrelApp {
                 let app = cx.entity().downgrade();
                 let repo = repo.clone();
                 let oid = oid.clone();
-                move |menu, _window, cx| {
-                    let danger = cx.theme().danger;
-                    LyrelApp::graph_row_context_menu(menu, &repo, &oid, danger, &app)
-                }
+                move |menu, _window, _cx| LyrelApp::graph_row_context_menu(menu, &repo, &oid, &app)
             })
             .into_any_element()
     }
@@ -1276,7 +1273,6 @@ impl LyrelApp {
         menu: PopupMenu,
         repo: &RepoKey,
         oid: &str,
-        danger: Hsla,
         app: &gpui_kit::WeakEntity<LyrelApp>,
     ) -> PopupMenu {
         let op =
@@ -1348,9 +1344,7 @@ impl LyrelApp {
             // The confirmation still comes from `scm_op`; this is the warning
             // before the warning.
             let base = match mode {
-                ResetMode::Hard => PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(label)
-                }),
+                ResetMode::Hard => PopupMenuItem::new(label).danger(),
                 _ => PopupMenuItem::new(label),
             };
             let item = base.on_click(move |_, window, cx| {

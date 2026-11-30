@@ -2605,6 +2605,7 @@ impl LyrelApp {
                                 .child(Icon::empty().path(icon).size(px(14.)))
                                 .child(div().child(t(label_key)))
                         })
+                        .accessibility_label(t(label_key))
                         .on_click(move |_, window, cx| {
                             if let Some(app) = app.upgrade() {
                                 app.update(cx, |this, cx| {

@@ -411,21 +411,15 @@ impl UsagePage {
                 }
                 let owner = page.clone();
                 menu.separator().item(
-                    PopupMenuItem::element(move |_, cx| {
-                        div()
-                            .id(format!("usage-remove-{id}"))
-                            .test_support()
-                            .aria_label(t(L10nKey::UsageRemove))
-                            .text_color(cx.theme().danger)
-                            .child(t(L10nKey::UsageRemove))
-                    })
-                    .disabled(submitting)
-                    .on_click(move |_, window, cx| {
-                        let _ = owner.update(cx, |page, cx| {
-                            page.open_edit(Edit::Remove(id), window, cx);
-                            page.return_focus = return_focus.clone();
-                        });
-                    }),
+                    PopupMenuItem::new(t(L10nKey::UsageRemove))
+                        .danger()
+                        .disabled(submitting)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |page, cx| {
+                                page.open_edit(Edit::Remove(id), window, cx);
+                                page.return_focus = return_focus.clone();
+                            });
+                        }),
                 )
             });
         let mut row = v_flex()

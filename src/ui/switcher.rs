@@ -3357,14 +3357,14 @@ fn row_menu(
                     }),
             )
             .item(
-                PopupMenuItem::new(t(L10nKey::AppMenuDeleteWorkspace)).on_click(
-                    move |_, window, cx| {
+                PopupMenuItem::new(t(L10nKey::AppMenuDeleteWorkspace))
+                    .danger()
+                    .on_click(move |_, window, cx| {
                         let _ = a4.update(cx, |this, cx| {
                             this.close_switcher(window, cx);
                             this.delete_workspace(id, window, cx);
                         });
-                    },
-                ),
+                    }),
             ),
     };
     host_menu(menu, host, app)

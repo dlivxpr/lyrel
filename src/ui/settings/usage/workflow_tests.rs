@@ -2,7 +2,7 @@ use super::*;
 use crate::core::keychain::{CredentialStore as _, InMemoryCredentialStore};
 use crate::ui::app::{LyrelApp, test_window::harness};
 use crate::ui::settings::SettingsSection;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext, TestAppContext, VisualTestContext};
 use lyrel_insights::usage::accounts::{SecretVault, VaultError};
 use std::{collections::VecDeque, sync::mpsc};
@@ -136,10 +136,27 @@ fn click(vcx: &mut VisualTestContext, id: &str) {
     } else {
         id
     };
+    if let Some(account) = id.strip_prefix("usage-remove-") {
+        let more = format!("usage-more-{account}");
+        reveal(vcx, &more, "usage-content");
+        vcx.update(|window, cx| window.click(more, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let center = window
+                .find_by_label(lyrel_ui_base::i18n::t(
+                    lyrel_ui_base::i18n::L10nKey::UsageRemove,
+                ))
+                .bounds()
+                .center();
+            window.pointer_down(center, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(center, gpui_kit::MouseButton::Left, cx);
+        });
+        vcx.run_until_parked();
+        return;
+    }
     for prefix in [
         "usage-rename-",
         "usage-replace-",
-        "usage-remove-",
         "usage-enhance-",
         "usage-toggle-",
     ] {
