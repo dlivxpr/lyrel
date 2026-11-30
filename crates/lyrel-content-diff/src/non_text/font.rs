@@ -178,14 +178,21 @@ fn compare_into(
             && old_metrics == new_metrics
             && old.mappings == new.mappings
         {
-            let old_hash = left_outlines.as_deref_mut().unwrap().fingerprint(old.index);
-            let new_hash = right_outlines
-                .as_deref_mut()
-                .unwrap()
-                .fingerprint(new.index);
+            let old_outlines = left_outlines.as_deref_mut().unwrap();
+            let old_hash = old_outlines.fingerprint(old.index);
+            let old_spent = old_outlines.fingerprint_work_exhausted();
+            let new_outlines = right_outlines.as_deref_mut().unwrap();
+            let new_hash = new_outlines.fingerprint(new.index);
+            let new_spent = new_outlines.fingerprint_work_exhausted();
             if old_hash.is_some() && old_hash == new_hash {
                 result.unchanged += 1;
                 continue;
+            }
+            // The work ledger, not the member cap, bounds proof-of-unchanged.
+            // Degrade instead of mislabeling unproven glyphs as edits.
+            if old_spent || new_spent {
+                limited = true;
+                break;
             }
         }
         if changes.len() == MAX_RASTERIZED_GLYPHS {
