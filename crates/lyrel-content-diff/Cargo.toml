@@ -7,6 +7,7 @@ publish = false
 description = "GUI-free structural (content-aware) diff engine for Lyrel: tree-sitter item extraction and conservative move/modify/add/delete matching over two text versions"
 
 [dependencies]
+serde = { workspace = true }
 # The same grammar versions the pinned gpui-component resolves, so the shared
 # Cargo.lock entries are reused unchanged. Grammars never enter the CLI or
 # protocol production graphs: the only production consumer is the desktop
@@ -25,6 +26,7 @@ tree-sitter-yaml = "0.7.1"
 similar = { version = "=3.2.1", default-features = false }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = "3"
 
 [lints]

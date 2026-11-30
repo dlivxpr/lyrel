@@ -10,6 +10,12 @@
 //! [`Block::formatting_only`]，由视图折叠成可发现的提示。
 
 mod languages;
+mod structured;
+
+pub use structured::{
+    ByteRange, ChangeMagnitude, DiffOperation, DiffSide, PaintingPreset, STRUCTURED_DIFF_VERSION,
+    StructuredDiff, structured_diff,
+};
 
 use std::collections::HashMap;
 

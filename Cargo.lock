@@ -6448,6 +6448,8 @@ dependencies = [
 name = "lyrel-content-diff"
 version = "0.5.2"
 dependencies = [
+ "serde",
+ "serde_json",
  "similar 3.2.1",
  "tempfile",
  "tree-sitter",
