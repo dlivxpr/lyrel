@@ -315,7 +315,13 @@ impl LyrelApp {
                         rows: rows.clone(),
                     },
                 );
+                let host_id = choice.target.host_id();
                 crate::ui::desktop_lookups::HostLinks::insert(cx, connected.host, home.clone());
+                crate::ui::desktop_lookups::HostLinks::note_target(
+                    cx,
+                    host_id,
+                    choice.target.clone(),
+                );
                 // The listing outlives the link: mirrored into the store so
                 // the switcher still knows this machine's workspaces after a
                 // restart, without a connection.

@@ -2666,6 +2666,7 @@ l10n_keys! {
     AppMenuProjectPage,
     AppMenuReportIssue,
     AppMenuRestartServer,
+    AppMenuUpdateServer,
     WindowUntitled,
     TrayShowLyrel,
     TrayNotifications,

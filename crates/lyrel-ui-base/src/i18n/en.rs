@@ -496,7 +496,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsShowInstalledOnly => "Show installed only",
         L10nKey::SettingsWorking => "Working…",
         L10nKey::SettingsUpdateAvailable => "Update available",
-        L10nKey::SettingsRevealHookFile => "Reveal hook file",
+        L10nKey::SettingsRevealHookFile => "Open hook directory",
         L10nKey::SettingsSaveError => "Changes could not be saved: {error}",
         L10nKey::SettingsRetrySave => "Retry saving",
 
@@ -4075,6 +4075,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppMenuProjectPage => "Project page",
         L10nKey::AppMenuReportIssue => "Report an Issue",
         L10nKey::AppMenuRestartServer => "Restart lyrel server",
+        L10nKey::AppMenuUpdateServer => "Update lyrel server",
         L10nKey::WindowUntitled => "Untitled",
         L10nKey::TrayShowLyrel => "Show lyrel",
         L10nKey::TrayNotifications => "Notifications",

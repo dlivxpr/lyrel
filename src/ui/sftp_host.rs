@@ -88,6 +88,9 @@ fn meta_from_entry(e: &SftpEntry) -> Meta {
 }
 
 impl Host for SftpHost {
+    fn is_machine_host(&self) -> bool {
+        false
+    }
     fn id(&self) -> HostId {
         self.id
     }

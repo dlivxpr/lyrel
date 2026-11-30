@@ -15,7 +15,7 @@ struct IsolatedHost {
 pub(crate) fn install(home: &Path, cx: &mut Context<SettingsWindow>) {
     install_on(home, HostId::LOCAL, false, cx);
 }
-pub(super) fn install_on(
+pub(in crate::ui::settings) fn install_on(
     home: &Path,
     id: HostId,
     relative_state: bool,

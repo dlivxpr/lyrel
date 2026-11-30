@@ -63,7 +63,6 @@ impl SettingsWindow {
         let touched = s.agent_touched.clone();
         let busy = s.agent_busy.clone();
         let focused = s.navigation.focused_setting();
-        let menu_open = s.menu.clone();
 
         // The machine the hooks below belong to.
         let machines = self.agent_hooks_machines(cx);
@@ -254,7 +253,6 @@ impl SettingsWindow {
                         row,
                         busy.contains(&row.agent),
                         row_note,
-                        menu_open.as_deref(),
                         cx,
                     ));
                 }
@@ -337,99 +335,66 @@ impl SettingsWindow {
         row: &AgentHookRow,
         busy: bool,
         note: Option<String>,
-        menu_open: Option<&str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::{Disableable as _, IconName, Sizable as _};
+
         let tk = Tk::of(cx);
-        let note = note.or_else(|| row.diagnostic.as_ref().map(integration_diagnostic));
+        let note = note.or_else(|| row.diagnostic.as_ref().and_then(integration_diagnostic));
         let agent = row.agent;
         let mark = cli_agent(agent);
-        let (status, dot) = if busy {
-            (Some(t(L10nKey::SettingsWorking)), tk.k3)
-        } else {
-            match row.state {
-                HooksState::Installed => (Some(t(L10nKey::SettingsStatusInstalled)), tk.ok),
-                HooksState::Outdated => (Some(t(L10nKey::SettingsUpdateAvailable)), tk.warn),
-                HooksState::NotInstalled => (None, tk.k3),
-            }
-        };
-        let action = (!busy)
-            .then(|| match row.state {
-                HooksState::NotInstalled => Some(t(L10nKey::SettingsInstall)),
-                HooksState::Outdated => Some(t(L10nKey::SettingsUpdate)),
-                HooksState::Installed => None,
-            })
-            .flatten();
-        let has_menu = row.state != HooksState::NotInstalled && !busy;
-        let menu_id: SharedString = format!("agent-menu-{i}").into();
-        let open = menu_open == Some(menu_id.as_ref());
+        let installed = row.state != HooksState::NotInstalled;
+        let outdated = row.state == HooksState::Outdated;
         let local = self
             .active_settings()
             .is_some_and(|s| s.agent_hooks_host.is_local());
         let target = row.target.clone();
-        let menu = has_menu.then(|| {
-            let mut entries = vec![MenuEntry::item(
-                t(L10nKey::SettingsReinstall),
-                false,
-                move |this, _w, cx| this.settings_install_agent_hooks(agent, cx),
-            )];
-            if local {
-                entries.push(MenuEntry::item(
-                    t(L10nKey::SettingsRevealHookFile),
-                    false,
-                    move |_this, _w, cx| {
-                        let path = crate::core::ssh_profile::expand_tilde(&target);
-                        cx.reveal_path(std::path::Path::new(&path));
-                    },
-                ));
-            }
-            entries.push(MenuEntry::Item {
-                label: t(L10nKey::SettingsUninstall).into(),
-                checked: false,
-                font: None,
-                danger: true,
-                trailing: None,
-                on_pick: std::rc::Rc::new(move |this, _w, cx| {
-                    this.settings_uninstall_agent_hooks(agent, cx)
-                }),
+        let refresh_label = if outdated {
+            t(L10nKey::SettingsUpdate)
+        } else {
+            t(L10nKey::SettingsReinstall)
+        };
+        let reveal_label = t(L10nKey::SettingsRevealHookFile);
+
+        let refresh_btn = Button::new(("agent-hooks-refresh", i))
+            .icon(IconName::RefreshCw)
+            .ghost()
+            .xsmall()
+            .disabled(!installed || busy)
+            .when(outdated && !busy, |b| b.text_color(tk.warn_text))
+            .accessibility_label(refresh_label)
+            .tooltip(refresh_label)
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                this.settings_install_agent_hooks(agent, cx);
+            }));
+
+        let reveal_btn = Button::new(("agent-hooks-reveal", i))
+            .icon(IconName::FolderOpen)
+            .ghost()
+            .xsmall()
+            .disabled(!local || !installed || busy)
+            .accessibility_label(reveal_label)
+            .tooltip(reveal_label)
+            .on_click(move |_, _w, _cx| {
+                let dir = hook_directory(&target);
+                if let Err(err) = lyrel_ui_base::desktop_file::open_file_path(&dir) {
+                    log::warn!("failed to open hook directory {}: {err}", dir.display());
+                }
             });
-            let toggle = menu_id.clone();
-            div()
-                .relative()
-                .child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "{menu_id}-trigger"
-                        ))))
-                        .size(px(26.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(open, |d| d.bg(tk.k05))
-                        .hover(move |s| s.bg(tk.k05))
-                        .child(
-                            Icon::empty()
-                                .path("icons/settings/more.svg")
-                                .size(px(12.))
-                                .text_color(tk.k5),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_settings_menu(toggle.clone(), 0, false, window, cx)
-                        })),
-                )
-                .when(open, |d| {
-                    // Built only while open: the entries hold callbacks, and
-                    // the panel is where they are wired to the rows.
-                    d.child(kit::popover_below(
-                        true,
-                        4.,
-                        self.settings_menu_panel(&menu_id, entries, cx)
-                            .min_w(px(170.)),
-                    ))
-                })
-        });
+
+        let toggle = kit::switch(("agent-hooks-toggle", i))
+            .small()
+            .checked(installed)
+            .disabled(busy)
+            .label(agent.display_name())
+            .on_click(cx.listener(move |this, on, _w, cx| {
+                if *on {
+                    this.settings_install_agent_hooks(agent, cx);
+                } else {
+                    this.settings_uninstall_agent_hooks(agent, cx);
+                }
+            }));
 
         v_flex()
             .id(SharedString::from(format!("agent-row-{i}")))
@@ -487,35 +452,20 @@ impl SettingsWindow {
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap(px(10.))
+                            .gap(px(6.))
                             .items_center()
-                            .when_some(status, |r, text| {
+                            .when(busy, |r| {
                                 r.child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
+                                    div()
                                         .text_size(fs(12.))
-                                        .text_color(tk.k5)
+                                        .text_color(tk.k45)
                                         .whitespace_nowrap()
-                                        .child(div().size(px(6.)).rounded_full().bg(dot))
-                                        .child(text),
+                                        .child(t(L10nKey::SettingsWorking)),
                                 )
                             })
-                            .when_some(action, |r, label| {
-                                r.child(
-                                    kit::button(
-                                        ("agent-hooks-install", i),
-                                        label,
-                                        BtnKind::Secondary,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _w, cx| {
-                                            this.settings_install_agent_hooks(agent, cx)
-                                        },
-                                    )),
-                                )
-                            })
-                            .children(menu),
+                            .child(refresh_btn)
+                            .child(reveal_btn)
+                            .child(div().pl(px(4.)).child(toggle)),
                     ),
             )
             .when_some(note, |col, text| {
@@ -534,35 +484,48 @@ impl SettingsWindow {
     }
 }
 
-fn integration_diagnostic(diagnostic: &crate::core::agent_hooks::HooksDiagnostic) -> String {
+fn hook_directory(target: &str) -> std::path::PathBuf {
+    let expanded = crate::core::ssh_profile::expand_tilde(target);
+    let normalized =
+        lyrel_ui_base::path_display::native_separators(std::path::Path::new(&expanded))
+            .into_owned();
+    if normalized.is_dir() {
+        normalized
+    } else {
+        normalized
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(normalized)
+    }
+}
+
+fn integration_diagnostic(
+    diagnostic: &crate::core::agent_hooks::HooksDiagnostic,
+) -> Option<String> {
     use crate::core::agent_hooks::HooksDiagnostic;
     match diagnostic {
-        HooksDiagnostic::PiExtension => t(L10nKey::IntegrationPiExtension).to_string(),
-        HooksDiagnostic::OmpExtension => t(L10nKey::IntegrationOmpExtension).to_string(),
-        HooksDiagnostic::KimiHistory => t(L10nKey::IntegrationKimiHistory).to_string(),
-        HooksDiagnostic::HermesObserver { home } => t_fmt(
-            L10nKey::IntegrationHermesObserver,
-            &[("home", &home.display().to_string())],
-        ),
-        HooksDiagnostic::AntigravityRegistry { path } => t_fmt(
-            L10nKey::IntegrationAntigravityRegistry,
-            &[("path", &path.display().to_string())],
-        ),
-        HooksDiagnostic::ScopeUnavailable { error } => {
-            t_fmt(L10nKey::IntegrationScopeUnavailable, &[("error", error)])
-        }
-        HooksDiagnostic::OpenCodeUnreadable { path } => t_fmt(
+        HooksDiagnostic::PiExtension
+        | HooksDiagnostic::OmpExtension
+        | HooksDiagnostic::KimiHistory
+        | HooksDiagnostic::HermesObserver { .. }
+        | HooksDiagnostic::AntigravityRegistry { .. } => None,
+        HooksDiagnostic::ScopeUnavailable { error } => Some(t_fmt(
+            L10nKey::IntegrationScopeUnavailable,
+            &[("error", error)],
+        )),
+        HooksDiagnostic::OpenCodeUnreadable { path } => Some(t_fmt(
             L10nKey::IntegrationOpenCodeUnreadable,
             &[("path", &path.display().to_string())],
-        ),
-        HooksDiagnostic::OpenCodeRuntimeDiagnosis { path } => t_fmt(
+        )),
+        HooksDiagnostic::OpenCodeRuntimeDiagnosis { path } => Some(t_fmt(
             L10nKey::IntegrationOpenCodeRuntimeDiagnosis,
             &[("path", &path.display().to_string())],
-        ),
-        HooksDiagnostic::OpenCodeDisabled { path, pattern } => t_fmt(
+        )),
+        HooksDiagnostic::OpenCodeDisabled { path, pattern } => Some(t_fmt(
             L10nKey::IntegrationOpenCodeDisabled,
             &[("path", &path.display().to_string()), ("pattern", pattern)],
-        ),
+        )),
     }
 }
 
@@ -572,27 +535,82 @@ impl SettingsWindow {
         cx: &mut App,
     ) -> Vec<crate::ui::settings::AgentHooksMachine> {
         use crate::ui::settings::AgentHooksMachine;
+        use std::collections::HashMap;
+
         let mut out = vec![AgentHooksMachine {
             host: lyrel_ui_base::host_ops::HostId::LOCAL,
             label: t(L10nKey::AppAgentHooksThisComputer).to_string(),
         }];
         let configured = crate::ui::desktop_lookups::available_hosts(cx);
-        for id in lyrel_ui_base::host_registry::HostRegistry::ids(cx) {
+        let ids = lyrel_ui_base::host_registry::HostRegistry::ids(cx);
+        let workspaces = lyrel_ui_base::session::WorkspaceStore::all(cx);
+
+        let mut remote: Vec<(lyrel_ui_base::host_ops::HostId, String, String)> = Vec::new();
+        for id in ids {
             if id.is_local() {
                 continue;
             }
-            let label = configured
-                .iter()
-                .find(|h| h.target.host_id() == id)
-                .map(|h| h.label.clone())
-                .unwrap_or_else(|| t(L10nKey::AppAgentHooksRemoteMachine).to_string());
-            out.push(AgentHooksMachine { host: id, label });
+            let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, id) else {
+                continue;
+            };
+            if !host.is_machine_host() || !host.is_connected() {
+                continue;
+            }
+            let (label, detail) =
+                if let Some(choice) = configured.iter().find(|h| h.target.host_id() == id) {
+                    (choice.label.clone(), choice.detail.clone())
+                } else if let Some(target) = crate::ui::desktop_lookups::HostLinks::target(cx, id) {
+                    let label = crate::ui::desktop_lookups::label_from_hosts(&configured, &target);
+                    let detail = target.to_string();
+                    (label, detail)
+                } else if let Some(remote_ref) = workspaces
+                    .views
+                    .iter()
+                    .filter_map(|v| v.host.as_ref())
+                    .find(|r| r.host_id() == id)
+                {
+                    let label = crate::ui::desktop_lookups::route_label(cx, remote_ref);
+                    let detail = remote_ref.target.to_string();
+                    (label, detail)
+                } else {
+                    (
+                        t(L10nKey::AppAgentHooksRemoteMachine).to_string(),
+                        String::new(),
+                    )
+                };
+            remote.push((id, label, detail));
+        }
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, label, _) in &remote {
+            *counts.entry(label.clone()).or_insert(0) += 1;
+        }
+        remote.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (host, mut label, detail) in remote {
+            if counts.get(&label).copied().unwrap_or(0) > 1 && !detail.is_empty() && detail != label
+            {
+                label = format!("{label} ({detail})");
+            }
+            out.push(AgentHooksMachine { host, label });
         }
         out
     }
 
     pub(crate) fn agent_hooks_offline_count(&self, cx: &mut App) -> usize {
-        let connected = lyrel_ui_base::host_registry::HostRegistry::ids(cx);
+        let connected: Vec<lyrel_ui_base::host_ops::HostId> =
+            lyrel_ui_base::host_registry::HostRegistry::ids(cx)
+                .into_iter()
+                .filter(|&id| {
+                    !id.is_local()
+                        && lyrel_ui_base::host_registry::HostRegistry::get(cx, id)
+                            .is_some_and(|h| h.is_machine_host() && h.is_connected())
+                })
+                .collect();
         cx.global::<Config>()
             .ssh_profiles
             .iter()
@@ -828,6 +846,110 @@ impl SettingsWindow {
                 this.load_agent_hooks_states(cx);
                 cx.notify();
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::settings::test_window::harness_standalone;
+    use lyrel_ui_base::host_registry::HostRegistry;
+    use lyrel_ui_base::route::SftpRoute;
+    use lyrel_ui_base::session::{
+        RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+    };
+
+    #[gpui_kit::test]
+    fn agent_hooks_machines_excludes_sftp_pane_hosts_and_names_direct_remote_hosts(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, _creds, mut vcx) = harness_standalone(cx);
+        let home = tempfile::tempdir().expect("tempdir");
+        let sftp_host: lyrel_ui_base::host_ops::SharedHost = std::sync::Arc::new(
+            crate::ui::sftp_host::SftpHost::new(SftpRoute::new(42, None)),
+        );
+        let direct_target = RemoteTarget::direct("xyz", "10.0.0.99", 2222);
+        let direct_id = direct_target.host_id();
+
+        vcx.update(|_, cx| {
+            HostRegistry::insert(cx, sftp_host);
+            let ws =
+                WindowView::on_remote(RemoteRef::new(direct_target.clone(), WorkspaceId::new()));
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![ws],
+                    active: None,
+                },
+            );
+        });
+        view.update(&mut vcx, |_this, cx| {
+            crate::ui::settings::skills::test_host::install_on(home.path(), direct_id, false, cx);
+        });
+
+        let machines = view.update(&mut vcx, |this, cx| this.agent_hooks_machines(cx));
+        let labels: Vec<&str> = machines.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            machines.len(),
+            2,
+            "SftpHost pane adapters must not appear as remote machines; got {labels:?}"
+        );
+        assert_eq!(machines[1].host, direct_id);
+        assert_eq!(
+            machines[1].label, "xyz@10.0.0.99:2222",
+            "connected direct remote host must use its real label instead of generic Remote machine"
+        );
+    }
+
+    #[test]
+    fn informational_integration_diagnostics_are_suppressed_while_errors_remain() {
+        use crate::core::agent_hooks::HooksDiagnostic;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            super::integration_diagnostic(&HooksDiagnostic::OmpExtension),
+            None
+        );
+        assert_eq!(
+            super::integration_diagnostic(&HooksDiagnostic::PiExtension),
+            None
+        );
+        assert_eq!(
+            super::integration_diagnostic(&HooksDiagnostic::KimiHistory),
+            None
+        );
+        assert_eq!(
+            super::integration_diagnostic(&HooksDiagnostic::HermesObserver {
+                home: PathBuf::from("/tmp/.hermes"),
+            }),
+            None
+        );
+        assert_eq!(
+            super::integration_diagnostic(&HooksDiagnostic::AntigravityRegistry {
+                path: PathBuf::from("/tmp/hooks.json"),
+            }),
+            None
+        );
+        assert!(
+            super::integration_diagnostic(&HooksDiagnostic::ScopeUnavailable {
+                error: "permission denied".into(),
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn hook_directory_resolves_parent_folder_with_native_separators() {
+        let dir = super::hook_directory("~/.omp/agent/extensions/lyrel/index.ts");
+        let text = dir.to_string_lossy();
+        assert!(
+            text.ends_with("lyrel"),
+            "expected hook parent directory ending with lyrel, got {text}"
+        );
+        #[cfg(windows)]
+        assert!(
+            !text.contains('/'),
+            "Windows hook directory must use native separators, got {text}"
         );
     }
 }
