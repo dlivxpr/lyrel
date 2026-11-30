@@ -19,7 +19,7 @@ use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
 use crate::ui::diff_code::CodeDiff;
-use crate::ui::diff_picture::{PictureInspection, PicturePresentation};
+use crate::ui::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
 use crate::ui::scm::diff::{DiffSource, FileStatus};
 
 /// One version of the file on the owning Host.
@@ -139,6 +139,7 @@ pub(crate) struct ContentFile {
 pub(super) enum ContentResult {
     Code(ContentFile),
     Picture(PicturePresentation),
+    Animation(Box<AnimationPresentation>),
 }
 
 /// The content-aware state of one file in one overlay.
@@ -366,13 +367,16 @@ pub(super) fn fetch_content(
             ContentDiff::Picture(picture) => {
                 Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
             }
+            ContentDiff::Animation(animation) => Ok(ContentResult::Animation(Box::new(
+                AnimationPresentation::new(*animation),
+            ))),
             ContentDiff::Notice(reason) => Err(match reason {
                 ContentNotice::UnknownBinary => ContentFailure::Binary,
                 ContentNotice::OverBudget => ContentFailure::PictureSafetyLimit,
                 ContentNotice::DecodeFailed => ContentFailure::PictureDecodeFailed,
                 ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
             }),
-            _ => unreachable!("still-raster dispatch produces only pictures or notices"),
+            _ => unreachable!("raster dispatch produces only pictures, animations or notices"),
         };
     }
     if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {

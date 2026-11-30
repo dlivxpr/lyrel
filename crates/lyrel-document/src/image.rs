@@ -3,6 +3,7 @@
 //! The decoders own pixels and frame/page state only. Scheduling, visibility,
 //! texture upload and document-localization stay in the workbench.
 
+pub mod animation;
 pub mod gif;
 pub mod raster;
 pub mod tiff;

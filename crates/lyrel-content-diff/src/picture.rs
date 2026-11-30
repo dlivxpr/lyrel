@@ -4,6 +4,7 @@ use image::{ImageFormat, RgbaImage};
 use lyrel_document::image::{MAX_PIXELS, raster};
 use serde::{Deserialize, Serialize};
 
+pub mod animation;
 mod pixels;
 
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;

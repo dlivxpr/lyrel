@@ -3278,6 +3278,38 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffPictureIncompatible => "Only one version is a supported raster image.",
         L10nKey::DiffPictureSideBySide => "Side by side",
         L10nKey::DiffPictureDifference => "Difference heatmap",
+        L10nKey::DiffPictureChangedAreas => "Changed areas",
+        L10nKey::DiffPictureBlend => "Blend",
+        L10nKey::DiffPictureSwipe => "Swipe",
+        L10nKey::DiffPictureRegion => "Region {region} / {total} · {width} × {height} px",
+        L10nKey::DiffPicturePreviousRegion => "Previous region",
+        L10nKey::DiffPictureNextRegion => "Next region",
+        L10nKey::DiffPictureNoRegions => {
+            "Differences are too subtle to outline. Use the heatmap to inspect them."
+        }
+        L10nKey::DiffPictureNoPair => "There is no corresponding frame on the other side.",
+        L10nKey::DiffPictureOpacity => "Overlay opacity {percent}%",
+        L10nKey::DiffPictureDivider => "Swipe divider {percent}%",
+        L10nKey::DiffAnimationUnchanged => "Unchanged",
+        L10nKey::DiffAnimationChanged => "Changed",
+        L10nKey::DiffAnimationInserted => "Inserted",
+        L10nKey::DiffAnimationDeleted => "Deleted",
+        L10nKey::DiffAnimationStep => "Step {step} / {total} · {status} × {run}",
+        L10nKey::DiffAnimationSummary => "{side} · Frames: {frames} · {duration} ms per loop",
+        L10nKey::DiffAnimationStill => "{side} · Still image",
+        L10nKey::DiffAnimationFrame => "{side} · Frame {frame} · {duration} ms",
+        L10nKey::DiffAnimationRetimed => "Frame timing changed",
+        L10nKey::DiffAnimationFirst => "First frame",
+        L10nKey::DiffAnimationPrevious => "Previous frame",
+        L10nKey::DiffAnimationNext => "Next frame",
+        L10nKey::DiffAnimationPreviousChange => "Previous changed frame",
+        L10nKey::DiffAnimationNextChange => "Next changed frame",
+        L10nKey::DiffAnimationFrameLimit => {
+            "Comparison includes up to the first {limit} frames per version."
+        }
+        L10nKey::DiffAnimationPixelBudget => {
+            "Comparison stopped at the animation pixel budget. Only the available prefix is shown."
+        }
         L10nKey::DiffPictureBefore => "Before",
         L10nKey::DiffPictureAfter => "After",
         L10nKey::DiffPictureSideMetadata => "{side} · {format} · {width} × {height} px",

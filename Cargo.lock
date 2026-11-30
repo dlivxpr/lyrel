@@ -6544,6 +6544,7 @@ dependencies = [
  "hayro",
  "html-escape",
  "image",
+ "image-webp",
  "jsonc-parser",
  "log",
  "md5",

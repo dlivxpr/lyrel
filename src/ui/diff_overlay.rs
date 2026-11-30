@@ -1621,6 +1621,9 @@ impl LyrelApp {
                         let picture = Arc::new(picture);
                         ContentState::Picture(cx.new(|_| PictureInspection::new(picture)))
                     }
+                    Ok(ContentResult::Animation(animation)) => {
+                        ContentState::Picture(cx.new(|_| PictureInspection::animated(animation)))
+                    }
                     Err(reason) => ContentState::Failed(reason),
                 };
                 for tab in self.tabs.iter_mut() {
@@ -6273,6 +6276,7 @@ mod content_view_tests {
                 image.put_pixel(x, y, image::Rgba(color));
             }
         }
+        image.put_pixel(10, 8, image::Rgba(color));
         let mut bytes = std::io::Cursor::new(Vec::new());
         image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         bytes.into_inner()
@@ -6305,6 +6309,32 @@ mod content_view_tests {
             window.click("diff-picture-side-by-side", cx);
             assert!(window.find("diff-picture-before").visible());
             assert!(window.try_find("diff-picture-heatmap").is_none());
+            window.click("diff-picture-changed-areas", cx);
+            assert!(window.find("diff-picture-crop-before").visible());
+            assert!(window.find("diff-picture-crop-after").visible());
+            assert_eq!(
+                window.find("diff-picture-region-previous").disabled(),
+                Some(true)
+            );
+            let first_region = window
+                .find("diff-picture-region-position")
+                .label()
+                .unwrap()
+                .to_owned();
+            window.click("diff-picture-region-next", cx);
+            assert_ne!(
+                window.find("diff-picture-region-position").label(),
+                Some(first_region.as_str())
+            );
+            assert_eq!(
+                window.find("diff-picture-region-next").disabled(),
+                Some(true)
+            );
+            window.click("diff-picture-region-previous", cx);
+            assert_eq!(
+                window.find("diff-picture-region-position").label(),
+                Some(first_region.as_str())
+            );
         });
 
         git_ok(&root, &["add", "--", path]);
@@ -6321,6 +6351,129 @@ mod content_view_tests {
         open_source(&app, &mut vcx, &root, DiffSource::Head, Some(path), &[]);
         pump_until(&app, &mut vcx, |app| {
             content_failed(app, path, ContentFailure::BinaryByteLimit)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picture_animation_steps_and_uses_the_shared_modes(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        fn gif(colors: &[[u8; 4]]) -> Vec<u8> {
+            use image::codecs::gif::{GifEncoder, Repeat};
+            let mut bytes = Vec::new();
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            for color in colors {
+                let pixels = image::RgbaImage::from_pixel(32, 18, image::Rgba(*color));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        pixels,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .unwrap();
+            }
+            drop(encoder);
+            bytes
+        }
+
+        let (_temp, root) = empty_repo();
+        let path = "animation.gif";
+        let a = [30, 40, 200, 255];
+        let b = [240, 30, 40, 255];
+        let c = [240, 240, 30, 255];
+        let edit = [30, 240, 40, 255];
+        let insert = [200, 30, 200, 255];
+        std::fs::write(root.join(path), gif(&[a, b, c])).unwrap();
+        commit_all(&root, "animation");
+        std::fs::write(root.join(path), gif(&[a, edit, c, insert])).unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_picture(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("diff-picture-frame-first", cx);
+            assert_eq!(
+                window.find("diff-picture-frame-next-change").disabled(),
+                None
+            );
+            let unchanged = window
+                .find("diff-picture-frame-step")
+                .label()
+                .unwrap()
+                .to_owned();
+            window.click("diff-picture-frame-next-change", cx);
+            let changed = window
+                .find("diff-picture-frame-step")
+                .label()
+                .unwrap()
+                .to_owned();
+            assert_ne!(changed, unchanged);
+            window.click("diff-picture-difference", cx);
+            assert!(window.find("diff-picture-heatmap").visible());
+            window.click("diff-picture-blend", cx);
+            assert!(window.find("diff-picture-blend-canvas").visible());
+            let slider = window.find("diff-picture-blend-slider").bounds();
+            let opacity = window
+                .find("diff-picture-blend-value")
+                .label()
+                .unwrap()
+                .to_owned();
+            window.click_at(
+                "diff-picture-blend-slider",
+                gpui_kit::point(slider.size.width * 0.8, slider.size.height * 0.5),
+                cx,
+            );
+            assert_ne!(
+                window.find("diff-picture-blend-value").label(),
+                Some(opacity.as_str())
+            );
+            window.click("diff-picture-swipe", cx);
+            let swipe = window.find("diff-picture-swipe-canvas").bounds();
+            let divider = window
+                .find("diff-picture-swipe-canvas")
+                .label()
+                .unwrap()
+                .to_owned();
+            window.drag(
+                swipe.center(),
+                swipe.center() + gpui_kit::point(swipe.size.width * 0.2, gpui_kit::px(0.)),
+                cx,
+            );
+            assert_ne!(
+                window.find("diff-picture-swipe-canvas").label(),
+                Some(divider.as_str())
+            );
+            let dragged = window
+                .find("diff-picture-swipe-canvas")
+                .label()
+                .unwrap()
+                .to_owned();
+            window.press("home", cx);
+            assert_ne!(
+                window.find("diff-picture-swipe-canvas").label(),
+                Some(dragged.as_str())
+            );
+            window.click("diff-picture-frame-next-change", cx);
+            assert_ne!(
+                window.find("diff-picture-frame-step").label(),
+                Some(changed.as_str())
+            );
+            assert!(window.find("diff-picture-swipe-canvas").visible());
+            assert_eq!(
+                window.find("diff-picture-frame-next-change").disabled(),
+                Some(true)
+            );
+            window.click("diff-picture-side-by-side", cx);
+            assert!(window.try_find("diff-picture-before").is_none());
+            assert!(window.find("diff-picture-after").visible());
+            window.click("diff-picture-frame-previous-change", cx);
+            assert_eq!(
+                window.find("diff-picture-frame-step").label(),
+                Some(changed.as_str())
+            );
         });
     }
 

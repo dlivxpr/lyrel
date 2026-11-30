@@ -54,6 +54,7 @@ tree-sitter-zig = "=1.1.2"
 similar = { version = "=3.2.1", default-features = false }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["gif"] }
 serde_json = { workspace = true }
 tempfile = "3"
 

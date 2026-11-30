@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::StructuredDiff;
+use crate::picture::animation::{Animation, compare_animations};
 use crate::picture::{Picture, PictureError, PictureMagnitude, compare_rasters};
 
 pub const CONTENT_CONTAINER_VERSION: u32 = 1;
@@ -12,6 +13,7 @@ pub const CONTENT_CONTAINER_VERSION: u32 = 1;
 pub enum ContentDiff {
     Code(Box<ContentCode>),
     Picture(Box<Picture>),
+    Animation(Box<Animation>),
     Container(Box<ContentContainer>),
     Notice(ContentNotice),
 }
@@ -74,6 +76,9 @@ impl ContentMember {
     pub fn new(id: String, status: MemberStatus, content: ContentDiff) -> Self {
         let magnitude = match &content {
             ContentDiff::Picture(picture) => Some(MemberMagnitude::Picture(picture.magnitude())),
+            ContentDiff::Animation(animation) => {
+                Some(MemberMagnitude::Picture(animation.magnitude()))
+            }
             ContentDiff::Code(code) => Some(MemberMagnitude::Code(code.diff.magnitude)),
             ContentDiff::Container(container) => container.magnitude,
             ContentDiff::Notice(_) => None,
@@ -114,12 +119,16 @@ impl ContentContainer {
 /// Routes signature-identified non-text pairs before any text decoder runs.
 /// `None` hands bytes back to the caller for its normal text/binary detection.
 pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
-    match compare_rasters(before, after) {
-        Ok(picture) => picture.map(|picture| ContentDiff::Picture(Box::new(picture))),
-        Err(error) => Some(ContentDiff::Notice(match error {
+    let result = compare_animations(before, after).and_then(|animation| match animation {
+        Some(animation) => Ok(Some(ContentDiff::Animation(Box::new(animation)))),
+        None => compare_rasters(before, after)
+            .map(|picture| picture.map(|picture| ContentDiff::Picture(Box::new(picture)))),
+    });
+    result.unwrap_or_else(|error| {
+        Some(ContentDiff::Notice(match error {
             PictureError::OverBudget => ContentNotice::OverBudget,
             PictureError::DecodeFailed | PictureError::MissingSides => ContentNotice::DecodeFailed,
             PictureError::IncompatibleSides => ContentNotice::IncompatibleSides,
-        })),
-    }
+        }))
+    })
 }

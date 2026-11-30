@@ -94,25 +94,51 @@ pub(super) fn compare(
     new: &PictureSide,
     (w, h): (u32, u32),
 ) -> (PictureStats, PictureMagnitude, Vec<ChangeRegion>, Vec<u8>) {
+    if old.rgba == new.rgba {
+        let stats = PictureStats {
+            compared: w * h,
+            changed: 0,
+            visible: 0,
+            region_count: 0,
+        };
+        return (stats, PictureMagnitude::Invisible, Vec::new(), Vec::new());
+    }
+    let pairs = old
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(new.rgba.as_chunks::<4>().0);
+    compare_deltas(pairs.map(|(a, b)| distance(*a, *b)), (w, h))
+}
+
+pub(super) fn compare_to_empty(
+    side: &PictureSide,
+    dimensions: (u32, u32),
+) -> (PictureStats, Vec<ChangeRegion>, Vec<u8>) {
+    let deltas = side
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| distance(*pixel, [0; 4]));
+    let (stats, _, regions, heatmap) = compare_deltas(deltas, dimensions);
+    (stats, regions, heatmap)
+}
+
+fn compare_deltas(
+    deltas: impl Iterator<Item = u8>,
+    (w, h): (u32, u32),
+) -> (PictureStats, PictureMagnitude, Vec<ChangeRegion>, Vec<u8>) {
     let mut stats = PictureStats {
         compared: w * h,
         changed: 0,
         visible: 0,
         region_count: 0,
     };
-    if old.rgba == new.rgba {
-        return (stats, PictureMagnitude::Invisible, Vec::new(), Vec::new());
-    }
     let mut heatmap = Vec::with_capacity(stats.compared as usize);
     let mut visible_energy = 0u64;
-    for (a, b) in old
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(new.rgba.as_chunks::<4>().0)
-    {
-        let delta = distance(*a, *b);
+    for delta in deltas {
         heatmap.push(delta);
         stats.changed += u32::from(delta != 0);
         if delta >= VISIBLE {
