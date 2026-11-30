@@ -461,8 +461,10 @@ fn on_demand_starts_zero_servers_until_enabled_and_persists_opt_in(cx: &mut Test
     let _lock = lyrel_ui_base::config::Config::lock_config_file();
     cx.update(|cx| {
         gpui_kit::component::init(cx);
-        let cfg = lyrel_ui_base::config::Config::default();
-        assert_eq!(cfg.lsp_local_mode, LspActivationMode::OnDemand);
+        let mut cfg = lyrel_ui_base::config::Config::default();
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        cfg.lsp_local_mode = LspActivationMode::OnDemand;
         cfg.save();
         cx.set_global(cfg);
     });
@@ -3686,4 +3688,582 @@ fn rapid_document_highlight_supersession_sends_cancel_request(cx: &mut TestAppCo
         cancel["params"]["id"], req1_id,
         "superseding documentHighlight must cancel the previous in-flight request"
     );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NavEvent {
+    OpenLocationAt {
+        path: PathBuf,
+        line: u32,
+        column: u32,
+    },
+    ShowLocations {
+        heading: L10nKey,
+        root: PathBuf,
+        locations: Vec<super::Found>,
+    },
+}
+
+fn open_panel_with_files(
+    cx: &mut TestAppContext,
+    host: SharedHost,
+    roots: Vec<PathBuf>,
+    files: Vec<(PathBuf, &str, String)>,
+) -> (
+    gpui_kit::WindowHandle<EmptyView>,
+    Entity<crate::code_editor::EditorPanelState>,
+    crate::code_editor::TabCode,
+    Vec<BufferId>,
+    Arc<Mutex<Vec<NavEvent>>>,
+) {
+    let win = cx.add_window(|_, _| EmptyView);
+    let events: Arc<Mutex<Vec<NavEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sub = Arc::clone(&events);
+    let (panel, ids) = win
+        .update(cx, |_, window, cx| {
+            let mut ids = Vec::new();
+            let panel = cx.new(|cx| {
+                let mut panel = crate::code_editor::EditorPanelState::new(window, cx);
+                for (path, lang, content) in files {
+                    let indent = lyrel_document::text::detect_indent(&content, lang);
+                    let id = panel.buffers.create(
+                        host.clone(),
+                        path,
+                        None,
+                        crate::code_editor::BufferKind::Text,
+                        content,
+                        lyrel_document::text::TextFormat::default(),
+                        lyrel_document::text::EditorConfig::default(),
+                        indent,
+                        None,
+                        window,
+                        cx,
+                        |p: &mut crate::code_editor::EditorPanelState| &mut p.buffers,
+                        |_, _, _| {},
+                    );
+                    ids.push(id);
+                }
+                panel.lsp_sync_buffers(cx);
+                panel
+            });
+            cx.subscribe(
+                &panel,
+                move |_, _, event: &crate::code_editor::EditorPanelEvent, _| match event {
+                    crate::code_editor::EditorPanelEvent::OpenLocationAt { path, line, column } => {
+                        events_sub.lock().unwrap().push(NavEvent::OpenLocationAt {
+                            path: path.clone(),
+                            line: *line,
+                            column: *column,
+                        });
+                    }
+                    crate::code_editor::EditorPanelEvent::ShowLocations {
+                        heading,
+                        root,
+                        locations,
+                    } => {
+                        events_sub.lock().unwrap().push(NavEvent::ShowLocations {
+                            heading: *heading,
+                            root: root.clone(),
+                            locations: locations.clone(),
+                        });
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            (panel, ids)
+        })
+        .unwrap();
+    let mut code = crate::code_editor::TabCode::new();
+    code.files = ids.clone();
+    code.roots = roots;
+    (win, panel, code, ids, events)
+}
+
+fn set_panel_cursor(
+    cx: &mut TestAppContext,
+    win: gpui_kit::WindowHandle<EmptyView>,
+    panel: &Entity<crate::code_editor::EditorPanelState>,
+    buf_id: BufferId,
+    pos: Position,
+) {
+    win.update(cx, |_, window, cx| {
+        let input = panel.read(cx).lsp_file(buf_id).unwrap().input;
+        input.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn default_local_auto_starts_lsp_quietly_while_remote_stays_on_demand(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    let _lock = lyrel_ui_base::config::Config::lock_config_file();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let cfg = lyrel_ui_base::config::Config::default();
+        assert_eq!(cfg.lsp_local_mode, LspActivationMode::Auto);
+        assert_eq!(cfg.lsp_remote_mode, LspActivationMode::OnDemand);
+        cfg.save();
+        cx.set_global(cfg);
+    });
+
+    // 1. Local workspace with missing binary stays quiet in Auto mode and
+    //    serves Instant Navigation immediately on F12.
+    let local_dir = canonical_tempdir();
+    let local_root = local_dir.path().join("local_missing");
+    std::fs::create_dir_all(local_root.join("src")).unwrap();
+    std::fs::write(local_root.join("Cargo.toml"), "[package]\nname = \"lm\"\n").unwrap();
+    let local_main = local_root.join("src").join("main.rs");
+    let local_util = local_root.join("src").join("util.rs");
+    let main_src = "fn main() { helper_fn(); }\n";
+    let util_src = "pub fn helper_fn() {}\n";
+    std::fs::write(&local_main, main_src).unwrap();
+    std::fs::write(&local_util, util_src).unwrap();
+
+    let local_host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        local_host.clone(),
+        vec![local_root.clone()],
+        vec![(local_main.clone(), "rust", main_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &local_main, "rust", cx).is_some_and(|s| {
+                s.active
+                    && s.servers
+                        .iter()
+                        .any(|e| e.state == ServerEntryState::Missing)
+            })
+        })
+    });
+    assert_eq!(local_host.stdio_spawns.load(Ordering::SeqCst), 0);
+
+    // Cursor on `helper_fn` -> Instant Navigation jumps to util.rs:1:8.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 14));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &local_util
+        ),
+        "expected Instant Navigation jump to util.rs:1:8, got {ev:?}"
+    );
+
+    // 2. Remote workspace stays OnDemand by default (zero spawns). Pressing F12
+    //    both serves Instant Navigation immediately AND triggers parallel opt-in.
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("repo").join("src")).unwrap();
+    std::fs::write(
+        remote_backing.join("repo").join("Cargo.toml"),
+        "[package]\nname = \"rm\"\n",
+    )
+    .unwrap();
+    let remote_main_disk = remote_backing.join("repo").join("src").join("main.rs");
+    let remote_def_disk = remote_backing.join("repo").join("src").join("defs.rs");
+    let r_main_src = "fn main() { remote_target(); }\n";
+    let r_def_src = "pub fn remote_target() {}\n";
+    std::fs::write(&remote_main_disk, r_main_src).unwrap();
+    std::fs::write(&remote_def_disk, r_def_src).unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-486");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    remote_host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let remote_spawned = install_spawner(&remote_host);
+
+    let r_root = PathBuf::from("/repo");
+    let r_main = PathBuf::from("/repo/src/main.rs");
+    let r_defs = PathBuf::from("/repo/src/defs.rs");
+
+    let (r_win, r_panel, r_code, r_ids, r_events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![r_root.clone()],
+        vec![(r_main.clone(), "rust", r_main_src.to_string())],
+    );
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(remote_id, &r_main, "rust", cx)
+                .is_some_and(|s| s.workspace_root == r_root && !s.active)
+        })
+    });
+    assert_eq!(
+        remote_host.stdio_spawns.load(Ordering::SeqCst),
+        0,
+        "remote workspace must default to OnDemand with zero spawns"
+    );
+
+    // Press F12 on `remote_target`: Instant Navigation resolves it via mapped
+    // Host::search_content AND parallel opt-in starts rust-analyzer.
+    set_panel_cursor(cx, r_win, &r_panel, r_ids[0], Position::new(0, 14));
+    r_win
+        .update(cx, |_, window, cx| {
+            r_panel.update(cx, |p, cx| p.lsp_go_to_definition(&r_code, window, cx));
+        })
+        .unwrap();
+    pump_until(cx, |_| {
+        !r_events.lock().unwrap().is_empty() && remote_spawned.lock().unwrap().len() == 1
+    });
+    let r_ev = r_events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            r_ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &r_defs
+        ),
+        "expected remote Instant Navigation jump to /repo/src/defs.rs:1:8, got {r_ev:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn instant_nav_fallback_during_starting_and_indexing_then_authoritative_lsp_handoff(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Auto;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("handoff_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"ho\"\n").unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_instant = root.join("src").join("instant.rs");
+    let file_semantic = root.join("src").join("semantic.rs");
+    let main_src = "fn main() { compute(); }\n";
+    let instant_src = "pub fn compute() {}\n";
+    let semantic_src = "// authoritative target\npub fn real_compute() {}\n";
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_instant, instant_src).unwrap();
+    std::fs::write(&file_semantic, semantic_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    host.register_executable("rust-analyzer", "/usr/bin/rust-analyzer");
+    let spawned = install_spawner(&host);
+
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![(file_main.clone(), "rust", main_src.to_string())],
+    );
+
+    // Wait for server process spawn, but BEFORE handshake completes (Phase::Starting).
+    pump_until(cx, |_| spawned.lock().unwrap().len() == 1);
+    let (_, mut srv) = spawned.lock().unwrap().remove(0);
+
+    // 1. Starting phase -> Instant Navigation serves F12 immediately.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(0, 14));
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_instant
+        ),
+        "expected Instant Navigation during Starting, got {ev:?}"
+    );
+
+    // Complete handshake with definition_provider enabled.
+    srv.handshake(ServerCapabilities {
+        definition_provider: Some(OneOf::Left(true)),
+        ..Default::default()
+    });
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                LspStore::status(HostId::LOCAL, &file_main, "rust", cx),
+                Some(LspStatus::Running { .. })
+            )
+        })
+    });
+
+    // 2. Indexing phase (`$/progress` begin active) -> Instant Navigation still serves F12!
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "begin", "title": "Indexing" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().any(|e| e.progress.is_some()))
+        })
+    });
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_instant
+        ),
+        "expected Instant Navigation while LSP is indexing, got {ev:?}"
+    );
+
+    // 3. Indexing finishes -> LSP is ready and authoritative!
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {
+            "token": "ra/indexing",
+            "value": { "kind": "end" }
+        }
+    }));
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId::LOCAL, &file_main, "rust", cx)
+                .is_some_and(|s| s.servers.iter().all(|e| e.progress.is_none()))
+        })
+    });
+
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    let req = wait_for_method(cx, &mut srv, "textDocument/definition");
+    let sem_uri = path_to_uri(&file_semantic).unwrap();
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req["id"].clone(),
+        "result": {
+            "uri": sem_uri.as_str(),
+            "range": {
+                "start": { "line": 1, "character": 7 },
+                "end": { "line": 1, "character": 19 }
+            }
+        }
+    }));
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 2, column: 8 }
+                if path == &file_semantic
+        ),
+        "expected authoritative LSP jump to semantic.rs:2:8, got {ev:?}"
+    );
+
+    // 4. Authoritative LSP empty response -> MUST NOT fall back to Instant Navigation!
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    let req_empty = wait_for_method(cx, &mut srv, "textDocument/definition");
+    srv.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_empty["id"].clone(),
+        "result": []
+    }));
+    cx.executor().run_until_parked();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "empty authoritative LSP response must not fall back to Instant Navigation"
+    );
+}
+
+#[gpui_kit::test]
+fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestAppContext) {
+    init_review_test_env(cx, |cfg| {
+        cfg.lsp_local_mode = LspActivationMode::Off;
+    });
+
+    let dir = canonical_tempdir();
+    let root = dir.path().join("layered_proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let file_main = root.join("src").join("main.rs");
+    let file_open = root.join("src").join("open_buf.rs");
+    let file_ws1 = root.join("src").join("ws_a.rs");
+    let file_ws2 = root.join("src").join("ws_b.rs");
+    let file_other_lang = root.join("src").join("other.py");
+
+    let main_src = concat!(
+        "fn work(item: i32) {\n",
+        "    let local_val = item + 1;\n",
+        "    println!(\"{} {}\", item, local_val);\n",
+        "    in_open_buf();\n",
+        "    in_workspace();\n",
+        "    multi_def();\n",
+        "}\n",
+    );
+    // Open buffer has unsaved in-memory definition not yet on disk.
+    let open_src = "pub fn in_open_buf() {}\n";
+    let ws1_src = concat!(
+        "pub fn item() {}\n",
+        "pub fn local_val() {}\n",
+        "pub fn in_workspace() {}\n",
+        "pub fn multi_def() {}\n",
+    );
+    let ws2_src = "pub fn multi_def() {}\n";
+    let py_src = "def in_workspace():\n    pass\n";
+
+    std::fs::write(&file_main, main_src).unwrap();
+    std::fs::write(&file_open, "// old disk version\n").unwrap();
+    std::fs::write(&file_ws1, ws1_src).unwrap();
+    std::fs::write(&file_ws2, ws2_src).unwrap();
+    std::fs::write(&file_other_lang, py_src).unwrap();
+
+    let host = FileHost::new(HostId::LOCAL);
+    let (win, panel, code, ids, events) = open_panel_with_files(
+        cx,
+        host.clone(),
+        vec![root.clone()],
+        vec![
+            (file_main.clone(), "rust", main_src.to_string()),
+            (file_open.clone(), "rust", open_src.to_string()),
+        ],
+    );
+
+    // 1. Local variable scoping: `item` (param) and `local_val` (indented let)
+    //    stay strictly in `file_main` despite globals with the same name in `ws_a.rs`.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(2, 23)); // `item`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 9 }
+                if path == &file_main
+        ),
+        "parameter `item` must resolve inside current file, got {ev:?}"
+    );
+
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(2, 30)); // `local_val`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 2, column: 9 }
+                if path == &file_main
+        ),
+        "local binding `local_val` must resolve inside current file, got {ev:?}"
+    );
+
+    // 2. Tier 2: open buffer (unsaved in-memory definition).
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(3, 6)); // `in_open_buf`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 1, column: 8 }
+                if path == &file_open
+        ),
+        "expected Tier 2 open buffer definition, got {ev:?}"
+    );
+
+    // 3. Tier 3: workspace search via Host::search_content, filtering out `other.py`.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(4, 6)); // `in_workspace`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    assert!(
+        matches!(
+            ev,
+            NavEvent::OpenLocationAt { ref path, line: 3, column: 8 }
+                if path == &file_ws1
+        ),
+        "expected Tier 3 Rust-only definition in ws_a.rs:3:8, got {ev:?}"
+    );
+
+    // 4. Multiple definitions -> ShowLocations with Instant Navigation source heading.
+    set_panel_cursor(cx, win, &panel, ids[0], Position::new(5, 6)); // `multi_def`
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitions);
+            assert_eq!(locations.len(), 2);
+        }
+        other => panic!("expected ShowLocations for multi_def, got {other:?}"),
+    }
+
+    // 5. Truncation cap -> surfaces SearchHeadingInstantDefinitionsTruncated.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                max_results: 1,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitionsTruncated);
+            assert_eq!(locations.len(), 1);
+        }
+        other => panic!("expected truncated ShowLocations, got {other:?}"),
+    }
+
+    // 6. Zero timeout guard -> stops cleanly without hanging.
+    win.update(cx, |_, _, cx| {
+        panel.update(cx, |p, _| {
+            p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
+                timeout: Duration::ZERO,
+                ..Default::default()
+            });
+        });
+    })
+    .unwrap();
+    win.update(cx, |_, window, cx| {
+        panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
+    })
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert!(events.lock().unwrap().is_empty());
 }

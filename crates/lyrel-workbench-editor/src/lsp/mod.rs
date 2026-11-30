@@ -1797,6 +1797,32 @@ impl LspStore {
         })
     }
 
+    /// Route a primary capability request to the first capable running server
+    /// attached to `(host_id, path)` that is **ready and not indexing**
+    /// (`Phase::Running`, supports `cap`, and has no active `$/progress`
+    /// tokens). Used by LSP-vs-Instant-Navigation routing (#486, #487, #488).
+    pub fn ready_context_for_capability(
+        host_id: HostId,
+        path: &Path,
+        requester: BufferId,
+        cap: LspCapability,
+        sync: Freshen<'_>,
+        window: Option<AnyWindowHandle>,
+        cx: &mut App,
+    ) -> Option<DocContext> {
+        cx.try_global::<LspStore>()?;
+        Self::update(cx, |store, _| {
+            store.context_for_inner(
+                &DocKey::new(host_id, path.to_path_buf()),
+                requester,
+                Some(cap),
+                sync,
+                window,
+                true,
+            )
+        })
+    }
+
     /// All running servers attached to `(host_id, path)` that advertise `cap`,
     /// in configured order — used for multi-server aggregation (`codeAction`,
     /// `workspace/symbol`).
@@ -1898,6 +1924,18 @@ impl LspStore {
         sync: Freshen<'_>,
         window: Option<AnyWindowHandle>,
     ) -> Option<DocContext> {
+        self.context_for_inner(doc_key, requester, cap, sync, window, false)
+    }
+
+    fn context_for_inner(
+        &mut self,
+        doc_key: &DocKey,
+        requester: BufferId,
+        cap: Option<LspCapability>,
+        sync: Freshen<'_>,
+        window: Option<AnyWindowHandle>,
+        require_idle: bool,
+    ) -> Option<DocContext> {
         if !self.docs.get(doc_key)?.has_subscriber(requester) {
             return None;
         }
@@ -1912,6 +1950,7 @@ impl LspStore {
             && let Some(key) = server_keys.iter().find(|k| k.server_id == fmt_id)
             && let Some(server) = self.servers.get(key)
             && server.phase == Phase::Running
+            && (!require_idle || server.progress.is_empty())
             && server_supports_capability(&server.caps, LspCapability::Formatting)
         {
             return self.build_doc_context(doc_key, key);
@@ -1922,6 +1961,9 @@ impl LspStore {
                 continue;
             };
             if server.phase != Phase::Running {
+                continue;
+            }
+            if require_idle && !server.progress.is_empty() {
                 continue;
             }
             if let Some(c) = cap

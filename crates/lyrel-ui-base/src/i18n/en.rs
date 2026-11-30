@@ -2783,6 +2783,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchSectionThisFile => "In This File",
         L10nKey::SearchSectionProject => "Project",
         L10nKey::SearchHeadingDefinitions => "Definitions",
+        L10nKey::SearchHeadingInstantDefinitions => "Definitions · Quick Match",
+        L10nKey::SearchHeadingInstantDefinitionsTruncated => {
+            "Definitions · Quick Match (truncated)"
+        }
         L10nKey::CmdEditorGoBack => "Editor: Go Back",
         L10nKey::CmdEditorGoForward => "Editor: Go Forward",
         L10nKey::CmdEditorSplitRight => "Editor: Split Right",

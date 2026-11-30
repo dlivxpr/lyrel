@@ -765,6 +765,8 @@ pub struct EditorPanelState {
     /// concurrent queries in two windows never cancel or overwrite each other.
     pub(crate) lsp_workspace_symbol_seq: u64,
     pub(crate) lsp_workspace_symbol_task: Option<gpui_kit::Task<()>>,
+    /// Resource guards for Instant Navigation fallback requests.
+    pub(crate) instant_nav_limits: crate::instant_nav::InstantNavLimits,
 }
 
 impl EditorPanelState {
@@ -793,7 +795,13 @@ impl EditorPanelState {
             lsp_rename_task: None,
             lsp_workspace_symbol_seq: 0,
             lsp_workspace_symbol_task: None,
+            instant_nav_limits: crate::instant_nav::InstantNavLimits::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_instant_nav_limits(&mut self, limits: crate::instant_nav::InstantNavLimits) {
+        self.instant_nav_limits = limits;
     }
 
     #[cfg(test)]

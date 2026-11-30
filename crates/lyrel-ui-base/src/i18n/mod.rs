@@ -2094,6 +2094,8 @@ l10n_keys! {
     SearchSectionThisFile,
     SearchSectionProject,
     SearchHeadingDefinitions,
+    SearchHeadingInstantDefinitions,
+    SearchHeadingInstantDefinitionsTruncated,
     CmdEditorGoBack,
     CmdEditorGoForward,
     CmdEditorSplitRight,
