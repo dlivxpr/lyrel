@@ -116,3 +116,21 @@ fn pdf_preserves_presence_when_page_exceeds_render_limits() {
         ContentDiff::Notice(ContentNotice::PdfRenderLimit)
     );
 }
+
+#[test]
+fn pdf_lists_a_modified_page_whose_render_fails() {
+    // The fingerprint proves the page changed; the render cap only hides how.
+    // Dropping the member would report "0 changed" for a known edit.
+    let before = comparison_document(&[RED], 24_000);
+    let after = comparison_document(&[BLUE], 24_000);
+    let container = compare(&before, &after);
+    assert_eq!(container.unchanged, 0);
+    assert_eq!(container.notices, [ContentNotice::PdfRenderLimit]);
+    assert_eq!(container.members.len(), 1);
+    assert_eq!(container.members[0].id, "1");
+    assert_eq!(container.members[0].status, MemberStatus::Modified);
+    assert_eq!(
+        container.members[0].content,
+        ContentDiff::Notice(ContentNotice::PdfRenderLimit)
+    );
+}

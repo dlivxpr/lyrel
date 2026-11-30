@@ -131,11 +131,9 @@ pub(super) fn compare<T: AsRef<[u8]> + Into<Vec<u8>>>(before: T, after: T) -> Co
             if !result.notices.contains(&notice) {
                 result.notices.push(notice);
             }
-            // A failed two-sided comparison is neither changed nor unchanged.
-            // Presence still establishes an addition/deletion independently.
-            if status == MemberStatus::Modified {
-                continue;
-            }
+            // The fingerprint already established this page changed; only the
+            // render failed. Keep the member with its notice so the list does
+            // not report a known edit as "0 changed".
         }
         result
             .members
