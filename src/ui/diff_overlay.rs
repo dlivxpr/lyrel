@@ -3006,7 +3006,7 @@ fn patch_line_runs(
     paint: &crate::ui::diff_code::LinePaint,
     cx: &gpui_kit::App,
 ) -> crate::ui::diff_highlight::LineHighlights {
-    crate::ui::diff_highlight::content_runs(&cell.text, syntax, paint, cx)
+    crate::ui::diff_highlight::content_runs(&cell.text, syntax, paint, None, cx)
 }
 
 /// One line of the unified view.
