@@ -596,6 +596,19 @@ fn a_workspace_pane_answers_to_its_workspaces_name(cx: &mut TestAppContext) {
         .unwrap();
 }
 
+#[gpui_kit::test]
+fn default_bell_mode_does_not_flash_on_bel(cx: &mut TestAppContext) {
+    let (window, _daemon) = harness(cx);
+    window
+        .update(cx, |view, _, cx| view.handle_event(PaneEvent::Bell, cx))
+        .unwrap();
+    let lit = window.update(cx, |view, _, _| view.bell_flash).unwrap();
+    assert!(
+        !lit,
+        "default bell mode should not flash the pane when a remote shell rings BEL"
+    );
+}
+
 /// Holding Backspace on an empty bash prompt (or Tab with nothing to
 /// complete) rings the bell at key-repeat rate. Every flash used to arm its
 /// own clear timer, so the first bell's timer blanked a flash the fifth bell
@@ -604,6 +617,10 @@ fn a_workspace_pane_answers_to_its_workspaces_name(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_bell_rung_at_key_repeat_rate_holds_one_steady_flash(cx: &mut TestAppContext) {
     let (window, _daemon) = harness(cx);
+    cx.update(|cx| {
+        cx.global_mut::<lyrel_ui_base::config::Config>().bell =
+            lyrel_core::core::config::BellMode::Visual;
+    });
     let lit = |cx: &mut TestAppContext| window.update(cx, |view, _, _| view.bell_flash).unwrap();
 
     let repeat = std::time::Duration::from_millis(33);

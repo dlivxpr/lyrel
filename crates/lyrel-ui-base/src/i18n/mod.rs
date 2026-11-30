@@ -578,6 +578,7 @@ l10n_keys! {
     SettingsNavToolbar,
     ToolbarTitleBar,
     ToolbarStatusBar,
+    ToolbarRightSidebar,
     ToolbarCpu,
     ToolbarRam,
     ToolbarGpu,

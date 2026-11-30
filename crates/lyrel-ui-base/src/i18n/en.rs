@@ -675,6 +675,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsNavToolbar => "Toolbar",
         L10nKey::ToolbarTitleBar => "Title bar",
         L10nKey::ToolbarStatusBar => "Status bar",
+        L10nKey::ToolbarRightSidebar => "Right sidebar",
         L10nKey::ToolbarCpu => "CPU utilization",
         L10nKey::ToolbarRam => "RAM usage",
         L10nKey::ToolbarGpu => "GPU utilization",
@@ -689,7 +690,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ToolbarClock => "Clock",
         L10nKey::ToolbarNotifications => "Notifications",
         L10nKey::ToolbarKeywords => {
-            "title bar status bar visibility CPU RAM GPU host path Git caffeine clock notifications"
+            "title bar status bar right sidebar visibility CPU RAM GPU host path Git caffeine clock notifications info files changes GitHub sessions monitor browser"
         }
         L10nKey::ToolbarOpen => "Open toolbar settings",
         L10nKey::SettingsNavTerminal => "Terminal",
