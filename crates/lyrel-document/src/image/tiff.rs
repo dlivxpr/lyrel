@@ -133,55 +133,74 @@ impl TiffPages {
         if page >= self.pages.len() {
             return Err(TiffPageError::Missing);
         }
-        let mut limits = Limits::default();
-        limits.decoding_buffer_size = PAGE_BYTES as usize;
-        limits.intermediate_buffer_size = INTERMEDIATE_BYTES;
-        limits.ifd_value_size = IFD_VALUE_BYTES;
+        let limits = page_limits();
         let mut decoder = Decoder::new(Cursor::new(Arc::clone(&self.bytes)))
             .map_err(|error| TiffPageError::Corrupt(error.to_string()))?
             .with_limits(limits);
         decoder
             .seek_to_image(page)
             .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
-        let (width, height) = decoder
-            .dimensions()
-            .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
-        if width == 0 || height == 0 {
-            return Err(TiffPageError::Corrupt("empty TIFF page".into()));
-        }
-        let pixels = u64::from(width) * u64::from(height);
-        if pixels > MAX_PIXELS {
-            return Err(TiffPageError::Budget {
-                required: pixels.saturating_mul(4),
-                limit: MAX_PIXELS * 4,
-            });
-        }
-        if width > MAX_EDGE || height > MAX_EDGE {
-            return Err(TiffPageError::Dimensions {
-                width,
-                height,
-                limit: MAX_EDGE,
-            });
-        }
-        let color = decoder
-            .colortype()
-            .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
-        let required = pixels.saturating_mul(sample_bytes(&color));
-        if required > PAGE_BYTES {
-            return Err(TiffPageError::Budget {
-                required,
-                limit: PAGE_BYTES,
-            });
-        }
-        let colormap = match color {
-            ColorType::Palette(_) => decoder.get_tag_u16_vec(Tag::ColorMap).ok(),
-            _ => None,
-        };
-        let result = decoder
-            .read_image()
-            .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
-        into_rgba(width, height, &color, result, colormap.as_deref())
+        decode_page(&mut decoder)
     }
+}
+
+/// Decode just the first page without even enumerating the remaining IFDs.
+pub fn decode_first(bytes: &[u8]) -> Result<::image::RgbaImage, TiffPageError> {
+    let mut decoder = Decoder::new(Cursor::new(bytes))
+        .map_err(|error| TiffPageError::Corrupt(error.to_string()))?
+        .with_limits(page_limits());
+    decode_page(&mut decoder)
+}
+
+fn page_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.decoding_buffer_size = PAGE_BYTES as usize;
+    limits.intermediate_buffer_size = INTERMEDIATE_BYTES;
+    limits.ifd_value_size = IFD_VALUE_BYTES;
+    limits
+}
+
+fn decode_page<R: std::io::Read + std::io::Seek>(
+    decoder: &mut Decoder<R>,
+) -> Result<RgbaImage, TiffPageError> {
+    let (width, height) = decoder
+        .dimensions()
+        .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
+    if width == 0 || height == 0 {
+        return Err(TiffPageError::Corrupt("empty TIFF page".into()));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS {
+        return Err(TiffPageError::Budget {
+            required: pixels.saturating_mul(4),
+            limit: MAX_PIXELS * 4,
+        });
+    }
+    if width > MAX_EDGE || height > MAX_EDGE {
+        return Err(TiffPageError::Dimensions {
+            width,
+            height,
+            limit: MAX_EDGE,
+        });
+    }
+    let color = decoder
+        .colortype()
+        .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
+    let required = pixels.saturating_mul(sample_bytes(&color));
+    if required > PAGE_BYTES {
+        return Err(TiffPageError::Budget {
+            required,
+            limit: PAGE_BYTES,
+        });
+    }
+    let colormap = match color {
+        ColorType::Palette(_) => decoder.get_tag_u16_vec(Tag::ColorMap).ok(),
+        _ => None,
+    };
+    let result = decoder
+        .read_image()
+        .map_err(|error| TiffPageError::Corrupt(error.to_string()))?;
+    into_rgba(width, height, &color, result, colormap.as_deref())
 }
 
 fn sample_bytes(color: &ColorType) -> u64 {

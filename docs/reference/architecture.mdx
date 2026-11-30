@@ -25,7 +25,7 @@ lyrel 是面向桌面本地开发与桌面远程开发的 Rust 原生终端工�
 | `lyrel-markdown-editor` | 独立维护的 Zorite MIT editor／bidi／ratex 派生实现，拥有 `Document` 和原生编辑呈现 | 不拥有文件 I/O、Host/path、dirty/save/close，不导入 GPL 应用 |
 | `lyrel-updater` | Windows／macOS 的独立更新程序与共享库：安装布局标记、验证／安装计划及更新结果；Windows 复用 core 的 ConPTY 清单校验 | 不依赖 GPUI，不负责下载检查、界面或会话 |
 | `lyrel-insights` | 无 GPUI 的 skills、agent 统计和 GitHub 查询；桌面另含用量提供方与显式选择浏览器 profile 的会话导入 | 经 `Host` 执行工作区操作，不进入 CLI 或 server 的生产依赖图，不拥有 GPUI 或系统凭据存储 |
-| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎：按 tree-sitter 顶层结构项提取 Rust、JavaScript、TypeScript/TSX、Python、Go、JSON、TOML、YAML 的移动／修改／新增／删除块，保守处理歧义匹配并报告格式折叠；格式扩展只增语法依赖与语言表项 | 不依赖 GPUI、`Host` 或任何 Git 读取，不进入 CLI、protocol 或 server 的生产依赖图；仅根包（桌面）消费 |
+| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎。输出代码两侧的精确字节范围、移动目标、外层声明和变更显著度，也输出画面或内容容器的比较结果。通过 `lyrel-document` 复用只读解码和渲染能力 | 不依赖 GPUI、`Host` 或 Git 读取，不进入 CLI、protocol 或 server 的生产依赖图。桌面从所属 Host 读取版本，负责展示、交互和预览生命周期 |
 | `lyrel-test-support`（仅测试） | 共享 GPUI-free 测试夹具库（真实 PTY／protocol producer、native-SSH 夹具）与轻量 `lyrel-graphics-fixture` daemon／PTY producer 进程 | 不链接 GUI、不属于发行程序，不替代生产终端协议或渲染 |
 
 `src/daemon.rs` 重导出共享 daemon；桌面入口的 `--daemon` 模式在启动 GPUI 前转入共享 daemon，因此后台服务器可以由 `lyrel-app --daemon` 或独立 `lyrel-server --daemon` 承载。桌面基础层只提供共享状态、值和 Host 调度；窗口菜单、托盘、通知来源跳转及工作区连接编排仍由根包接线。

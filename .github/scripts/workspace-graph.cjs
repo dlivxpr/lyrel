@@ -5,11 +5,12 @@ const path = require('node:path');
 
 const editor = 'lyrel-workbench-editor';
 const terminal = 'lyrel-terminal';
+const contentDiff = 'lyrel-content-diff';
 // `lyrel-content-diff` is GUI-free but desktop-owned: the tree-sitter
 // grammars must never enter the CLI, protocol, or headless production graphs,
 // and the shell is its only consumer. It is excluded from the headless build
 // with the other desktop-only packages.
-const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, 'lyrel-content-diff'];
+const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, contentDiff];
 const workspaceMembers = new Set([
   'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
@@ -18,8 +19,10 @@ const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
 const forbidden = {
-  'lyrel-cli': ['lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty'],
-  'lyrel-server': ['lyrel-insights'],
+  'lyrel-cli': ['lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
+  'lyrel-server': ['lyrel-insights', contentDiff],
+  'lyrel-protocol': [contentDiff],
+  [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
   'lyrel-ui-base': ['lyrel', 'lyrel-core', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
   [terminal]: ['lyrel', editor, ...editorEngines],
   // The Markdown image proxy resolver is injected by the desktop shell, so
@@ -117,7 +120,7 @@ function main() {
   // direct checks. cargo tree selects a package's resolved normal edges, so a
   // dev-only fixture doesn't masquerade as part of a shipped binary.
   const normal = new Map(Object.keys(forbidden).map((name) => {
-    const targets = name === 'lyrel-cli' || name === 'lyrel-server' ? [...desktopTargets, ...headlessTargets] : desktopTargets;
+    const targets = ['lyrel-cli', 'lyrel-server', 'lyrel-protocol'].includes(name) ? [...desktopTargets, ...headlessTargets] : desktopTargets;
     const names = normalNames(targets, '-p', name);
     if (!names.delete(name)) throw Error(`Cargo did not resolve the package ${name}`);
     return [name, names];

@@ -3243,7 +3243,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffCopySelection => "Copy Selected Lines",
         L10nKey::DiffContentReading => "Reading file…",
         L10nKey::DiffContentPatchOnly => {
-            "The content-aware view doesn't apply to a patch-only comparison; showing the line diff."
+            "Only the patch is available. Showing line differences with changed words highlighted."
         }
         L10nKey::DiffContentUnsupported => {
             "The content-aware view doesn't support this file type; showing the line diff."
@@ -3251,44 +3251,155 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffContentOverBudget => {
             "This file is too large for the content-aware view; showing the line diff."
         }
-        L10nKey::DiffContentParseFailed => {
-            "This file couldn't be parsed for the content-aware view; showing the line diff."
-        }
         L10nKey::DiffContentReadFailed => {
             "Couldn't read this file's two versions; showing the line diff."
         }
         L10nKey::DiffContentRemoteUnsupported => {
             "This remote Host can't send file versions for the content-aware view; update lyrel-server there, or keep using the line diff."
         }
-        L10nKey::DiffContentJumpSource => "Jump to original position",
-        L10nKey::DiffContentJumpBlock => "Jump to the moved block",
-        L10nKey::DiffContentMoved => "Moved",
-        L10nKey::DiffContentModified => "Modified",
-        L10nKey::DiffContentAdded => "Added",
-        L10nKey::DiffContentDeleted => "Deleted",
-        L10nKey::DiffContentFromLine => "from line {line}",
-        L10nKey::DiffContentToLine => "moved to line {line}",
+        L10nKey::DiffContentMinimal => "Minimal",
+        L10nKey::DiffContentFull => "Full",
+        L10nKey::DiffContentUnchanged => "Unchanged",
+        L10nKey::DiffContentLineEnding => "Line endings only",
+        L10nKey::DiffContentWhitespace => "Whitespace only",
+        L10nKey::DiffContentComment => "Comments only",
+        L10nKey::DiffContentMoveOnly => "Moves only",
         L10nKey::DiffContentFormatting => "Formatting only",
         L10nKey::DiffContentElided => "{count} unchanged lines",
-        L10nKey::DiffContentItemFunction => "function",
-        L10nKey::DiffContentItemMethod => "method",
-        L10nKey::DiffContentItemClass => "class",
-        L10nKey::DiffContentItemModule => "module",
-        L10nKey::DiffContentItemStruct => "struct",
-        L10nKey::DiffContentItemEnum => "enum",
-        L10nKey::DiffContentItemTrait => "trait",
-        L10nKey::DiffContentItemImpl => "impl",
-        L10nKey::DiffContentItemType => "type",
-        L10nKey::DiffContentItemConstant => "constant",
-        L10nKey::DiffContentItemMacro => "macro",
-        L10nKey::DiffContentItemKey => "key",
-        L10nKey::DiffContentItemSection => "section",
-        L10nKey::DiffContentItemImport => "import",
-        L10nKey::DiffContentItemVariable => "variable",
-        L10nKey::DiffContentItemArray => "array",
-        L10nKey::DiffContentItemSequence => "sequence",
-        L10nKey::DiffContentItemItem => "item",
-        L10nKey::DiffContentItemComment => "comment",
+        L10nKey::DiffExpandContext => "Show unchanged lines",
+        L10nKey::DiffPreviousChange => "Previous change (P)",
+        L10nKey::DiffNextChange => "Next change (N)",
+        L10nKey::DiffMoveBefore => "Go to original line {line}",
+        L10nKey::DiffMoveAfter => "Go to moved line {line}",
+        L10nKey::DiffContentUnknownBinary => "Binary file · No supported preview",
+        L10nKey::DiffContentTextBytes => "Text comparison is limited to 2 MiB per version.",
+        L10nKey::DiffSvgCode => "Code",
+        L10nKey::DiffSvgVisual => "Visual",
+        L10nKey::DiffSvgVisualUnavailable => "Could not render this SVG. Showing its source code.",
+        L10nKey::DiffSvgExternalReference => {
+            "SVG preview blocked a resource reference. Showing its source code."
+        }
+        L10nKey::DiffPictureByteLimit => "Binary comparison is limited to 16 MiB per version.",
+        L10nKey::DiffPictureSafetyLimit => {
+            "This image exceeds the comparison dimension or memory limit."
+        }
+        L10nKey::DiffPictureCacheLimit => {
+            "Too many large previews are open. Close a preview, then reopen this file."
+        }
+        L10nKey::DiffPictureDecodeFailed => "Could not decode this image.",
+        L10nKey::DiffPictureIncompatible => "Only one version is a supported raster image.",
+        L10nKey::DiffContainerList => "List",
+        L10nKey::DiffContainerGrid => "Grid",
+        L10nKey::DiffContainerSummary => "Changed items: {changed} · Unchanged: {unchanged}",
+        L10nKey::DiffContainerPdfSummary => "Changed pages: {changed} · Unchanged: {unchanged}",
+        L10nKey::DiffContainerPdfPage => "Page {page}",
+        L10nKey::DiffContainerAdded => "Added",
+        L10nKey::DiffContainerDeleted => "Removed",
+        L10nKey::DiffContainerModified => "Modified",
+        L10nKey::DiffContainerPdfLocked => {
+            "A PDF version requires a password. Unlock it before comparing."
+        }
+        L10nKey::DiffContainerPdfInvalid => {
+            "A PDF version is damaged or uses an unsupported format."
+        }
+        L10nKey::DiffContainerPdfIncompatible => "Only one version is a PDF.",
+        L10nKey::DiffContainerPdfPageLimit => {
+            "Compared the first 200 pages. Remaining pages were skipped."
+        }
+        L10nKey::DiffContainerPdfRenderLimit => {
+            "The PDF exceeded the rendering limit. Some page previews are unavailable."
+        }
+        L10nKey::DiffContainerPdfPageUnavailable => "Some PDF pages could not be rendered.",
+        L10nKey::DiffArchiveSummary => "Archive · Changed: {changed} · Unchanged: {unchanged}",
+        L10nKey::DiffArchiveBinary => "Member size · Before: {before} · After: {after}",
+        L10nKey::DiffArchiveByteSize => "{bytes} B",
+        L10nKey::DiffArchiveOpenNested => "Inspect nested archive",
+        L10nKey::DiffArchiveBack => "Back to parent archive",
+        L10nKey::DiffArchiveIncompatible => "Only one version is a supported archive.",
+        L10nKey::DiffArchiveInvalid => "The archive is damaged or has an unsupported layout.",
+        L10nKey::DiffArchiveUnsafePath => {
+            "The archive has an unsafe member path. Its members were not compared."
+        }
+        L10nKey::DiffArchiveUnsupportedEntry => {
+            "The archive has links, special entries, or unsupported storage settings."
+        }
+        L10nKey::DiffArchiveDuplicatePath => "The archive contains duplicate member paths.",
+        L10nKey::DiffArchiveMemberLimit => "A member exceeds the 16 MiB uncompressed limit.",
+        L10nKey::DiffArchiveCountLimit => {
+            "The archive and its nested archives exceed 2,000 entries per version."
+        }
+        L10nKey::DiffArchiveBytesLimit => {
+            "The archive and its nested archives exceed the 64 MiB uncompressed limit per version."
+        }
+        L10nKey::DiffArchiveDepthLimit => {
+            "Only four archive levels can be inspected, including the outer archive."
+        }
+        L10nKey::DiffArchivePreviewLimit => {
+            "The archive reached its shared preview limit. This member cannot be previewed."
+        }
+        L10nKey::DiffArchiveEdited => "Edited",
+        L10nKey::DiffContainerFontSummary => {
+            "Changed glyphs: {changed} · Unchanged: {unchanged} · Changed metadata tables: {metadata}"
+        }
+        L10nKey::DiffContainerFontMetadata => "Metadata · {table}",
+        L10nKey::DiffContainerFontGlyphId => "Glyph ID {id}",
+        L10nKey::DiffContainerFontIncompatible => "Only one version is a supported font.",
+        L10nKey::DiffContainerFontInvalid => {
+            "A font version is damaged or uses an unsupported format."
+        }
+        L10nKey::DiffContainerFontGlyphLimit => {
+            "Showing the first 500 changed glyphs. The rest were skipped."
+        }
+        L10nKey::DiffContainerFontGlyphUnavailable => "This glyph outline could not be rendered.",
+        L10nKey::DiffPictureSideBySide => "Side by side",
+        L10nKey::DiffPictureDifference => "Difference heatmap",
+        L10nKey::DiffPictureChangedAreas => "Changed areas",
+        L10nKey::DiffPictureBlend => "Blend",
+        L10nKey::DiffPictureSwipe => "Swipe",
+        L10nKey::DiffPictureRegion => "Region {region} / {total} · {width} × {height} px",
+        L10nKey::DiffPicturePreviousRegion => "Previous region",
+        L10nKey::DiffPictureNextRegion => "Next region",
+        L10nKey::DiffPictureNoRegions => {
+            "Differences are too subtle to outline. Use the heatmap to inspect them."
+        }
+        L10nKey::DiffPictureNoPair => "There is no corresponding frame on the other side.",
+        L10nKey::DiffPictureOpacity => "Overlay opacity {percent}%",
+        L10nKey::DiffPictureDivider => "Swipe divider {percent}%",
+        L10nKey::DiffAnimationUnchanged => "Unchanged",
+        L10nKey::DiffAnimationChanged => "Changed",
+        L10nKey::DiffAnimationInserted => "Inserted",
+        L10nKey::DiffAnimationDeleted => "Deleted",
+        L10nKey::DiffAnimationStep => "Step {step} / {total} · {status} × {run}",
+        L10nKey::DiffAnimationSummary => "{side} · Frames: {frames} · {duration} ms per loop",
+        L10nKey::DiffAnimationStill => "{side} · Still image",
+        L10nKey::DiffAnimationFrame => "{side} · Frame {frame} · {duration} ms",
+        L10nKey::DiffAnimationRetimed => "Frame timing changed",
+        L10nKey::DiffAnimationFirst => "First frame",
+        L10nKey::DiffAnimationPrevious => "Previous frame",
+        L10nKey::DiffAnimationNext => "Next frame",
+        L10nKey::DiffAnimationPreviousChange => "Previous changed frame",
+        L10nKey::DiffAnimationNextChange => "Next changed frame",
+        L10nKey::DiffAnimationFrameLimit => {
+            "Comparison includes up to the first {limit} frames per version."
+        }
+        L10nKey::DiffAnimationPixelBudget => {
+            "Comparison stopped at the animation pixel budget. Only the available prefix is shown."
+        }
+        L10nKey::DiffPictureBefore => "Before",
+        L10nKey::DiffPictureAfter => "After",
+        L10nKey::DiffPictureSideMetadata => "{side} · {format} · {width} × {height} px",
+        L10nKey::DiffPictureStats => {
+            "{visible} visible changes · {changed} changed of {total} pixels"
+        }
+        L10nKey::DiffPictureComparisonSize => "Comparison size: {width} × {height} px",
+        L10nKey::DiffPictureHeatmapLegend => "Brighter pixels show larger differences.",
+        L10nKey::DiffPictureNoPixelChanges => "No pixel differences",
+        L10nKey::DiffPictureInvisible => "Invisible",
+        L10nKey::DiffPictureImperceptible => "Imperceptible",
+        L10nKey::DiffPictureArtifacts => "Artifacts",
+        L10nKey::DiffPictureEdited => "Edited",
+        L10nKey::DiffPictureRedrawn => "Redrawn",
+        L10nKey::DiffPictureReplaced => "Replaced",
         L10nKey::PendingConnecting => "Connecting to {machine}…",
         L10nKey::PendingUnreachable => "Could not reach {machine}",
         L10nKey::WorktreePromptNeedsName => "The worktree needs a name",

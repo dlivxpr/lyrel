@@ -932,10 +932,10 @@ fn decode(bytes: &[u8]) -> io::Result<(image::RgbaImage, &'static str)> {
         };
         return Ok((rgba, extension));
     }
-    let (options, blocked) = svg_options(100., 100.);
-    let tree = resvg::usvg::Tree::from_data(bytes, &options)
+    let offline = lyrel_document::svg::OfflineSvg::new(100., 100.);
+    let tree = resvg::usvg::Tree::from_data(bytes, offline.options())
         .map_err(|error| invalid(error.to_string()))?;
-    let (rgba, ..) = rasterize_svg(&tree, &blocked, L10nKey::MarkdownImageLimit, None)?;
+    let (rgba, ..) = rasterize_svg(&tree, &offline, L10nKey::MarkdownImageLimit, None)?;
     Ok((rgba, "svg"))
 }
 
@@ -957,7 +957,7 @@ pub struct SvgRaster {
 /// have no runtime here, and both resource resolvers stay closed, so nested
 /// file, network and data images cannot be read.
 pub fn decode_svg_source(source: &str) -> io::Result<SvgRaster> {
-    let (options, blocked) = svg_options(300., 150.);
+    let offline = lyrel_document::svg::OfflineSvg::new(300., 150.);
     let xml = resvg::usvg::roxmltree::Document::parse_with_options(
         source,
         resvg::usvg::roxmltree::ParsingOptions {
@@ -984,9 +984,9 @@ pub fn decode_svg_source(source: &str) -> io::Result<SvgRaster> {
     } else {
         None
     };
-    let tree = resvg::usvg::Tree::from_xmltree(&xml, &options)
+    let tree = resvg::usvg::Tree::from_xmltree(&xml, offline.options())
         .map_err(|error| invalid(ImageError::Svg(error.to_string())))?;
-    let (rgba, width, height) = rasterize_svg(&tree, &blocked, L10nKey::EditorSvgLimit, viewport)?;
+    let (rgba, width, height) = rasterize_svg(&tree, &offline, L10nKey::EditorSvgLimit, viewport)?;
     Ok(SvgRaster {
         rgba,
         width,
@@ -1014,56 +1014,15 @@ fn svg_length(value: &str, default: f32) -> Option<f32> {
     (pixels.is_finite() && pixels > 0.).then_some(pixels)
 }
 
-/// Builds parser options that cannot reach the filesystem or the network.
-/// The default viewport differs by caller only in its size; SVG user units are
-/// CSS pixels in both cases.
-fn svg_options(
-    default_width: f32,
-    default_height: f32,
-) -> (
-    resvg::usvg::Options<'static>,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    // usvg has no JavaScript runtime. Disable *both* resource resolvers: its default
-    // string resolver reads local files, including for an SVG read on a remote Host.
-    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let strings = blocked.clone();
-    let data = blocked.clone();
-    static FONTS: std::sync::LazyLock<Arc<resvg::usvg::fontdb::Database>> =
-        std::sync::LazyLock::new(|| {
-            let mut database = resvg::usvg::fontdb::Database::new();
-            database.load_system_fonts();
-            Arc::new(database)
-        });
-    let fontdb = FONTS.clone();
-    let options = resvg::usvg::Options {
-        image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_string: Box::new(move |_, _| {
-                strings.store(true, std::sync::atomic::Ordering::Relaxed);
-                None
-            }),
-            resolve_data: Box::new(move |_, _, _| {
-                data.store(true, std::sync::atomic::Ordering::Relaxed);
-                None
-            }),
-        },
-        fontdb,
-        default_size: resvg::usvg::Size::from_wh(default_width, default_height)
-            .expect("non-empty SVG default viewport"),
-        ..Default::default()
-    };
-    (options, blocked)
-}
-
 /// Rasterizes a parsed tree inside the shared preview budget and returns the
 /// pixels with the tree's logical size.
 fn rasterize_svg(
     tree: &resvg::usvg::Tree,
-    blocked: &std::sync::atomic::AtomicBool,
+    offline: &lyrel_document::svg::OfflineSvg,
     budget: L10nKey,
     viewport: Option<resvg::usvg::Size>,
 ) -> io::Result<(image::RgbaImage, f32, f32)> {
-    if blocked.load(std::sync::atomic::Ordering::Relaxed) {
+    if offline.references_blocked() {
         return Err(invalid(ImageError::Localized(
             L10nKey::MarkdownImageExternalReference,
         )));

@@ -120,6 +120,46 @@ impl Builder {
     }
 }
 
+/// Builds pages with identical paint operators and different inherited XObject
+/// definitions. A color component is either 0 or 1; each Form paints a square.
+pub fn comparison_document(colors: &[[u8; 3]], size: u32) -> Vec<u8> {
+    let mut pdf = Builder::new();
+    let root = pdf.reserve();
+    let pages = pdf.reserve();
+    let content = pdf.stream("", b"q /Swatch Do Q");
+    let mut kids = String::new();
+    for &[r, g, b] in colors {
+        use std::fmt::Write as _;
+
+        let square = size / 4;
+        let swatch = pdf.stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 {size} {size}] /Resources << >>"),
+            format!("{r} {g} {b} rg {square} {square} {square} {square} re f").as_bytes(),
+        );
+        let group = pdf.reserve();
+        let page = pdf.add(format!(
+            "<< /Type /Page /Parent {group} 0 R /Contents {content} 0 R >>"
+        ));
+        pdf.set(
+            group,
+            format!(
+                "<< /Type /Pages /Parent {pages} 0 R /Count 1 /Kids [{page} 0 R] \
+             /Resources << /XObject << /Swatch {swatch} 0 R >> >> >>"
+            ),
+        );
+        write!(kids, "{group} 0 R ").unwrap();
+    }
+    pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    pdf.set(
+        pages,
+        format!(
+            "<< /Type /Pages /Count {} /Kids [{kids}] /MediaBox [0 0 {size} {size}] >>",
+            colors.len()
+        ),
+    );
+    pdf.serialize(root, None)
+}
+
 fn padded(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = bytes[..bytes.len().min(32)].to_vec();

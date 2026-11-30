@@ -4,6 +4,7 @@
 //! the pairing logic lives here — outside either renderer — and is unit tested
 //! without a window.
 
+use crate::ui::diff_code::{LinePaint, PaintRole, PaintSpan};
 use crate::ui::scm::diff::{DiffLine, Hunk, LineKind};
 use lyrel_core::core::config::DiffViewMode;
 
@@ -39,6 +40,43 @@ pub(crate) struct SplitCell {
 pub(crate) struct SplitRow {
     pub(crate) left: Option<SplitCell>,
     pub(crate) right: Option<SplitCell>,
+}
+
+/// Patch-only paint uses the tab-expanded cell coordinates that the line view
+/// already displays. Pairing, line numbers and original copy text stay in SplitRow.
+pub(super) fn patch_paint(row: &SplitRow) -> Option<Box<[LinePaint; 2]>> {
+    use lyrel_content_diff::{DiffOperation, patch_word_changes};
+
+    let (left, right) = (row.left.as_ref()?, row.right.as_ref()?);
+    if !left.changed || !right.changed {
+        return None;
+    }
+    let changes = patch_word_changes(&left.text, &right.text);
+    if changes.is_empty() {
+        return None;
+    }
+    let mut paint: [LinePaint; 2] = Default::default();
+    for change in changes {
+        let (old, new) = match change {
+            DiffOperation::Delete { old } => (Some(old), None),
+            DiffOperation::Update { old, new } => (Some(old), Some(new)),
+            DiffOperation::Insert { new } => (None, Some(new)),
+            DiffOperation::Move { .. } => unreachable!("word alignment is monotonic"),
+        };
+        if let Some(side) = old {
+            paint[0].spans.push(PaintSpan {
+                range: side.range,
+                role: PaintRole::Delete,
+            });
+        }
+        if let Some(side) = new {
+            paint[1].spans.push(PaintSpan {
+                range: side.range,
+                role: PaintRole::Insert,
+            });
+        }
+    }
+    Some(Box::new(paint))
 }
 
 /// Pairs each run of removals with the run of additions that follows it, so a
@@ -176,7 +214,7 @@ pub(crate) struct DiffSelection {
 }
 
 impl DiffSelection {
-    fn range(&self) -> (RowId, RowId) {
+    pub(super) fn range(&self) -> (RowId, RowId) {
         match self.anchor <= self.head {
             true => (self.anchor, self.head),
             false => (self.head, self.anchor),

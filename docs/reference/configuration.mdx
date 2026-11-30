@@ -89,6 +89,7 @@ description: "lyrel 读取的每个配置键、类型及默认值。"
 | `right_panel_width` | number | `260` | 像素（100–2000）。 |
 | `right_panel_tab` | enum | `"info"` | `info`、`changes`、`files`。 |
 | `diff_view` | enum | `"split"` | 可选 `split`（并排）、`unified`（统一）和 `content`（内容感知）。全局生效。[差异视图](/git/diffs#side-by-side-or-unified) |
+| `diff_content_preset` | enum | `"minimal"` | 内容感知的着色预设。`minimal`（精简）突出语义变更，`full`（完整）也显示括号、分隔符和缩进的改动。 |
 | `document_layout` | enum | `"dock"` | 打开的文件或差异视图的显示位置：`dock` 停靠在终端旁，`fill` 覆盖工作区。此项决定新标签页的初始布局，之后各标签页分别保留自己的布局。 |
 | `document_ratio` | number | `0.5` | 停靠列相对于终端列的宽度比例（0.2–0.8）。预设宽度值为 `0.333`、`0.5`、`0.667`。 |
 | `scm_graph_expanded` | bool | `false` | 历史记录区域是否默认展开。 |

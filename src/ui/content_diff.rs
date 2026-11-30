@@ -12,14 +12,41 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lyrel_content_diff::{
-    BlockKind, ContentError, EditKind, LineSpan, MAX_FILE_BYTES, StructuralDiff, language_for_path,
-    structural_diff,
-};
+use gpui_kit::prelude::*;
+use lyrel_content_diff::ContentError;
+use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text_owned};
+use lyrel_content_diff::picture::MAX_PICTURE_BYTES;
+use lyrel_content_diff::svg::{SourceDiff, SvgVisualFailure, compare_source};
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
-use crate::ui::scm::diff::{DiffLine, DiffSource, FileDiff, FileStatus, Hunk, LineKind};
+use crate::ui::diff_code::CodeDiff;
+use crate::ui::diff_container::{ContainerInspection, ContainerPresentation};
+use crate::ui::diff_picture::{AnimationPresentation, PictureInspection, PicturePresentation};
+use crate::ui::scm::diff::{DiffSource, FileDiff, FileStatus};
+
+/// A snapshot can mark valid PDF or SVG as text. Use supported suffixes
+/// alongside Git's binary flag for initial collapse and read admission only.
+pub(super) fn non_text_hint(file: &FileDiff) -> bool {
+    fn asset_path(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let Some((stem, extension)) = name.rsplit_once('.') else {
+            return false;
+        };
+        [
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "pdf", "zip",
+            "jar", "epub", "docx", "xlsx", "pptx", "tar", "tgz", "ttf", "otf", "woff", "woff2",
+        ]
+        .iter()
+        .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+            || (extension.eq_ignore_ascii_case("gz")
+                && stem
+                    .rsplit_once('.')
+                    .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("tar")))
+    }
+
+    file.binary || asset_path(&file.path) || file.old_path.as_deref().is_some_and(asset_path)
+}
 
 /// One version of the file on the owning Host.
 ///
@@ -46,6 +73,8 @@ pub(crate) struct FetchPlan {
     pub(crate) new_path: String,
     pub(crate) old: VersionSpec,
     pub(crate) new: VersionSpec,
+    /// Request-sizing hint only. Format selection always examines bytes.
+    pub(crate) allow_non_text_budget: bool,
 }
 
 /// The sides a source compares for one file. `None` means the comparison has
@@ -77,6 +106,7 @@ pub(crate) fn plan_for(source: &DiffSource, old_path: &str, new_path: &str) -> O
         new_path: new_path.to_string(),
         old,
         new,
+        allow_non_text_budget: false,
     })
 }
 
@@ -93,8 +123,13 @@ pub(crate) enum ContentFailure {
     Binary,
     /// A byte, line, or item budget was exceeded.
     OverBudget,
-    /// The text did not parse cleanly.
-    ParseFailed,
+    TextByteLimit,
+    BinaryByteLimit,
+    PictureSafetyLimit,
+    PictureCacheLimit,
+    PictureDecodeFailed,
+    PictureIncompatible,
+    Notice(ContentNotice),
     /// The Host could not supply the bytes.
     ReadFailed,
     /// The remote Host's server cannot send revision-addressed versions, so
@@ -109,25 +144,101 @@ impl ContentFailure {
             ContentFailure::PatchOnly => L10nKey::DiffContentPatchOnly,
             ContentFailure::Unsupported => L10nKey::DiffContentUnsupported,
             ContentFailure::OverBudget => L10nKey::DiffContentOverBudget,
-            ContentFailure::ParseFailed => L10nKey::DiffContentParseFailed,
-            ContentFailure::Binary | ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
+            ContentFailure::Binary => L10nKey::DiffContentUnknownBinary,
+            ContentFailure::TextByteLimit => L10nKey::DiffContentTextBytes,
+            ContentFailure::BinaryByteLimit => L10nKey::DiffPictureByteLimit,
+            ContentFailure::PictureSafetyLimit => L10nKey::DiffPictureSafetyLimit,
+            ContentFailure::PictureCacheLimit => L10nKey::DiffPictureCacheLimit,
+            ContentFailure::PictureDecodeFailed => L10nKey::DiffPictureDecodeFailed,
+            ContentFailure::PictureIncompatible => L10nKey::DiffPictureIncompatible,
+            ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
             ContentFailure::RemoteUnsupported => L10nKey::DiffContentRemoteUnsupported,
+            ContentFailure::Notice(notice) => crate::ui::diff_container::notice_key(
+                notice,
+                lyrel_content_diff::non_text::ContainerKind::Members,
+            ),
         }
     }
 }
 
-/// One file's structural comparison, ready to draw.
+/// A decoded comparison, ready to present.
 pub(crate) struct ContentFile {
-    /// The blocks' inner lines packaged as a patch file, so the row selection
-    /// and copy paths work unchanged. One hunk per [`Item`](lyrel_content_diff::Item),
-    /// in the same order, so a row id's `hunk` is the item index.
-    pub(crate) file: Arc<FileDiff>,
-    pub(crate) diff: Arc<StructuralDiff>,
-    /// The already-fetched full old and new file texts, retained so content-aware
-    /// Diff syntax highlighting preserves full-file multi-line context (comments,
-    /// strings) without issuing extra Git fetches.
-    pub(crate) old_text: Arc<str>,
-    pub(crate) new_text: Arc<str>,
+    pub(super) code: CodeDiff,
+    pub(super) status: FileStatus,
+}
+
+pub(super) enum ContentResult {
+    Code(ContentFile),
+    Svg(ContentFile, Result<PicturePresentation, SvgVisualFailure>),
+    Picture(PicturePresentation),
+    Animation(Arc<AnimationPresentation>),
+    Container(ContainerPresentation),
+}
+
+/// A landed comparison, shared across every overlay showing the same
+/// source. Only the immutable presentations are shared; each overlay
+/// instantiates its own inspection entities, so mode, frame, selection and
+/// scroll stay per tab.
+pub(super) enum LandedContent {
+    Code(Arc<ContentFile>),
+    Svg(Arc<ContentFile>, Result<Arc<PicturePresentation>, L10nKey>),
+    Picture(Arc<PicturePresentation>),
+    Animation(Arc<AnimationPresentation>),
+    Container(Arc<ContainerPresentation>),
+    Failed(ContentFailure),
+}
+
+impl LandedContent {
+    pub(super) fn from_result(result: Result<ContentResult, ContentFailure>) -> Self {
+        match result {
+            Ok(ContentResult::Code(file)) => Self::Code(Arc::new(file)),
+            Ok(ContentResult::Svg(code, visual)) => Self::Svg(
+                Arc::new(code),
+                visual
+                    .map(Arc::new)
+                    .map_err(crate::ui::diff_overlay::svg_failure_key),
+            ),
+            Ok(ContentResult::Picture(picture)) => Self::Picture(Arc::new(picture)),
+            Ok(ContentResult::Animation(animation)) => Self::Animation(animation),
+            Ok(ContentResult::Container(container)) => Self::Container(Arc::new(container)),
+            Err(reason) => Self::Failed(reason),
+        }
+    }
+
+    /// The bytes the aggregate preview budget accounts for this landing.
+    pub(super) fn preview_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Picture(picture) => Some(picture.bytes()),
+            Self::Animation(animation) => Some(animation.bytes()),
+            Self::Container(container) => Some(container.bytes()),
+            Self::Svg(_, Ok(picture)) => Some(picture.bytes()),
+            _ => None,
+        }
+    }
+
+    /// One overlay's own inspection state over the shared presentation.
+    pub(super) fn instantiate<T>(&self, cx: &mut gpui_kit::Context<T>) -> ContentState {
+        match self {
+            Self::Code(file) => ContentState::Ready(file.clone()),
+            Self::Svg(code, visual) => ContentState::Svg {
+                code: code.clone(),
+                visual: visual
+                    .clone()
+                    .map(|picture| cx.new(|_| PictureInspection::new(picture))),
+                show_visual: false,
+            },
+            Self::Picture(picture) => {
+                ContentState::Picture(cx.new(|_| PictureInspection::new(picture.clone())))
+            }
+            Self::Animation(animation) => {
+                ContentState::Picture(cx.new(|_| PictureInspection::animated(animation.clone())))
+            }
+            Self::Container(container) => ContentState::Container(
+                cx.new(|cx| ContainerInspection::with_presentation(container.clone(), cx)),
+            ),
+            Self::Failed(reason) => ContentState::Failed(*reason),
+        }
+    }
 }
 
 /// The content-aware state of one file in one overlay.
@@ -135,18 +246,84 @@ pub(crate) struct ContentFile {
 pub(crate) enum ContentState {
     Loading,
     Ready(Arc<ContentFile>),
+    Picture(gpui_kit::Entity<PictureInspection>),
+    Container(gpui_kit::Entity<ContainerInspection>),
+    Svg {
+        code: Arc<ContentFile>,
+        visual: Result<gpui_kit::Entity<PictureInspection>, L10nKey>,
+        show_visual: bool,
+    },
     Failed(ContentFailure),
+}
+
+impl ContentState {
+    pub(super) fn code(&self) -> Option<&Arc<ContentFile>> {
+        match self {
+            Self::Ready(code) | Self::Svg { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    pub(super) fn active_code(&self) -> Option<&Arc<ContentFile>> {
+        if matches!(
+            self,
+            Self::Svg {
+                show_visual: true,
+                ..
+            }
+        ) {
+            return None;
+        }
+        self.code()
+    }
+
+    pub(super) fn picture(&self) -> Option<&gpui_kit::Entity<PictureInspection>> {
+        match self {
+            Self::Picture(picture)
+            | Self::Svg {
+                visual: Ok(picture),
+                ..
+            } => Some(picture),
+            _ => None,
+        }
+    }
 }
 
 impl PartialEq for ContentState {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (ContentState::Loading, ContentState::Loading) => true,
-            (ContentState::Ready(a), ContentState::Ready(b)) => {
-                Arc::ptr_eq(a, b) || a.file == b.file
-            }
+            (ContentState::Ready(a), ContentState::Ready(b)) => Arc::ptr_eq(a, b),
+            (ContentState::Picture(a), ContentState::Picture(b)) => a == b,
+            (ContentState::Container(a), ContentState::Container(b)) => a == b,
             (ContentState::Failed(a), ContentState::Failed(b)) => a == b,
+            (
+                Self::Svg {
+                    code: a,
+                    visual: av,
+                    show_visual: am,
+                },
+                Self::Svg {
+                    code: b,
+                    visual: bv,
+                    show_visual: bm,
+                },
+            ) => Arc::ptr_eq(a, b) && av == bv && am == bm,
             _ => false,
+        }
+    }
+}
+
+impl ContentState {
+    pub(super) fn preview_bytes(&self, cx: &gpui_kit::App) -> Option<usize> {
+        match self {
+            Self::Picture(inspection)
+            | Self::Svg {
+                visual: Ok(inspection),
+                ..
+            } => Some(inspection.read(cx).bytes()),
+            Self::Container(inspection) => Some(inspection.read(cx).bytes()),
+            _ => None,
         }
     }
 }
@@ -258,27 +435,25 @@ fn read_side(
     root: &Path,
     path: &str,
     spec: &VersionSpec,
+    budget: ReadBudget,
 ) -> Result<Vec<u8>, ContentFailure> {
-    let limit = MAX_FILE_BYTES as u64;
     match spec {
         // The path is on the Host, whose separator need not be this
         // process's: a Linux checkout read from a Windows desktop is still
         // `/home/me/repo`. `Path::join` would spell it with `\\` before the
         // wire ever saw it.
-        VersionSpec::Worktree => match host.read_file(&host.join(root, path), limit) {
-            Ok(bytes) => Ok(bytes),
-            // A deleted file's new side is empty, exactly as git defines a
-            // deletion; the snapshot still lists it so the block can show
-            // what left the tree.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(match error.kind() {
-                std::io::ErrorKind::FileTooLarge => ContentFailure::OverBudget,
-                std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
-                _ => ContentFailure::ReadFailed,
-            }),
-        },
-        VersionSpec::Index => read_git_side(host, root, &format!(":{path}")),
-        VersionSpec::Rev(rev) => read_git_side(host, root, &format!("{rev}:{path}")),
+        VersionSpec::Worktree => {
+            match host.read_file(&host.join(root, path), budget.bytes() as u64) {
+                Ok(bytes) => Ok(bytes),
+                // A deleted file's new side is empty, exactly as git defines a
+                // deletion; the snapshot still lists it so the block can show
+                // what left the tree.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(budget.failure(error.kind())),
+            }
+        }
+        VersionSpec::Index => read_git_side(host, root, &format!(":{path}"), budget),
+        VersionSpec::Rev(rev) => read_git_side(host, root, &format!("{rev}:{path}"), budget),
         VersionSpec::MergeBase { base, head } => {
             let out = host
                 .git(root, &["merge-base", base, head])
@@ -290,7 +465,7 @@ fn read_side(
             if merge_base.is_empty() {
                 return Err(ContentFailure::ReadFailed);
             }
-            read_git_side(host, root, &format!("{merge_base}:{path}"))
+            read_git_side(host, root, &format!("{merge_base}:{path}"), budget)
         }
     }
 }
@@ -301,187 +476,173 @@ fn read_git_side(
     host: &dyn lyrel_core::host::Host,
     root: &Path,
     spec: &str,
+    budget: ReadBudget,
 ) -> Result<Vec<u8>, ContentFailure> {
-    match host.git_blob(root, spec, MAX_FILE_BYTES as u64) {
+    match host.git_blob(root, spec, budget.bytes() as u64) {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(git_read_failure(error)),
+        Err(error) => Err(budget.failure(error.kind())),
     }
 }
 
-/// What a failed bounded version read means to the view. A transport without
-/// the capability is its own reason; a budget refusal is the existing
-/// over-budget fallback; everything else is an ordinary read failure.
-fn git_read_failure(error: std::io::Error) -> ContentFailure {
-    match error.kind() {
-        std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
-        std::io::ErrorKind::FileTooLarge => ContentFailure::OverBudget,
-        _ => ContentFailure::ReadFailed,
+/// Read one side, upgrading the budget when the bytes outrank the hint.
+///
+/// The initial budget comes from Git's binary flag and the extension, but
+/// magic bytes decide the comparison (#474): a `.gitattributes`-forced text
+/// file or a misnamed picture over 2 MiB must not die as `TextByteLimit`
+/// before detection. The Host contract has no prefix read (an over-budget
+/// read returns no bytes), so the upgrade is a second, larger read whose
+/// bytes are kept only when they really route non-text; a side over the
+/// non-text budget still reports the text limit it was asked about.
+fn read_side_adaptive(
+    host: &dyn lyrel_core::host::Host,
+    root: &Path,
+    path: &str,
+    spec: &VersionSpec,
+    budget: ReadBudget,
+) -> Result<Vec<u8>, ContentFailure> {
+    match read_side(host, root, path, spec, budget) {
+        Err(ContentFailure::TextByteLimit) => {
+            let bytes =
+                read_side(host, root, path, spec, ReadBudget::NonText).map_err(|failure| {
+                    match failure {
+                        ContentFailure::BinaryByteLimit => ContentFailure::TextByteLimit,
+                        other => other,
+                    }
+                })?;
+            if lyrel_content_diff::non_text::routes_non_text(&bytes) {
+                Ok(bytes)
+            } else {
+                Err(ContentFailure::TextByteLimit)
+            }
+        }
+        result => result,
     }
 }
 
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes[..bytes.len().min(8000)].contains(&0)
+pub(super) use lyrel_content_diff::MAX_FILE_BYTES as TEXT_BYTES;
+
+#[derive(Clone, Copy)]
+enum ReadBudget {
+    Text,
+    NonText,
+}
+
+impl ReadBudget {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Text => TEXT_BYTES,
+            Self::NonText => MAX_PICTURE_BYTES,
+        }
+    }
+
+    fn failure(self, error: std::io::ErrorKind) -> ContentFailure {
+        match error {
+            std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
+            std::io::ErrorKind::FileTooLarge => match self {
+                Self::Text => ContentFailure::TextByteLimit,
+                Self::NonText => ContentFailure::BinaryByteLimit,
+            },
+            _ => ContentFailure::ReadFailed,
+        }
+    }
+}
+
+/// Heavy decodes are the only fetches whose memory outruns the read budget:
+/// a ≤16 MiB input can become a ~192 MiB presentation, while the aggregate
+/// preview check runs only when a result lands. One permit serializes those
+/// decodes process-wide, bounding in-flight heavy work to one presentation
+/// plus its raw sides (~224 MiB) no matter how many Host threads run
+/// fetches. The gate is taken once per fetch at this UI boundary and never
+/// inside the engine, so nested archive/PDF/SVG decodes within one fetch
+/// cannot self-deadlock.
+static NON_TEXT_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn decode_gate() -> std::sync::MutexGuard<'static, ()> {
+    NON_TEXT_DECODE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The SVG rasterizer runs inside `compare_source`, past the non-text
+/// dispatch, so its decode joins the same gate when a side can be SVG.
+fn may_rasterize_svg(plan: &FetchPlan, old: &[u8], new: &[u8]) -> bool {
+    fn looks_svg(bytes: &[u8]) -> bool {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let start = bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(bytes.len());
+        let head = &bytes[start..bytes.len().min(start + 512)];
+        head.starts_with(b"<") && head.windows(4).any(|window| window == b"<svg")
+    }
+    plan.allow_non_text_budget || looks_svg(old) || looks_svg(new)
 }
 
 /// Fetch, decode, parse and match one file. Runs on the Host executor.
-pub(crate) fn fetch_content(
+pub(super) fn fetch_content(
     host: &dyn lyrel_core::host::Host,
     root: &Path,
     plan: &FetchPlan,
     status: FileStatus,
-) -> Result<ContentFile, ContentFailure> {
-    let old_bytes = read_side(host, root, &plan.old_path, &plan.old)?;
-    let new_bytes = read_side(host, root, &plan.new_path, &plan.new)?;
-    if is_binary(&old_bytes) || is_binary(&new_bytes) {
-        return Err(ContentFailure::Binary);
+) -> Result<ContentResult, ContentFailure> {
+    let budget = if plan.allow_non_text_budget {
+        ReadBudget::NonText
+    } else {
+        ReadBudget::Text
+    };
+    let mut old_bytes = read_side_adaptive(host, root, &plan.old_path, &plan.old, budget)?;
+    let mut new_bytes = read_side_adaptive(host, root, &plan.new_path, &plan.new, budget)?;
+    let content = {
+        let _gate = decode_gate();
+        compare_non_text_owned(&mut old_bytes, &mut new_bytes)
+    };
+    if let Some(content) = content {
+        return match content {
+            ContentDiff::Picture(picture) => {
+                Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
+            }
+            ContentDiff::Animation(animation) => Ok(ContentResult::Animation(Arc::new(
+                AnimationPresentation::new(*animation),
+            ))),
+            ContentDiff::Container(container) => Ok(ContentResult::Container(
+                ContainerPresentation::new(*container),
+            )),
+            ContentDiff::Notice(reason) => Err(match reason {
+                ContentNotice::UnknownBinary => ContentFailure::Binary,
+                ContentNotice::OverBudget => ContentFailure::PictureSafetyLimit,
+                ContentNotice::DecodeFailed => ContentFailure::PictureDecodeFailed,
+                ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
+                notice => ContentFailure::Notice(notice),
+            }),
+            ContentDiff::Code(_) | ContentDiff::Binary(_) => {
+                unreachable!("non-text dispatch does not return standalone member content")
+            }
+        };
     }
-    let old_text = String::from_utf8_lossy(&old_bytes).into_owned();
-    let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
-
-    let language = language_for_path(&plan.new_path)
-        .or_else(|| language_for_path(&plan.old_path))
-        .ok_or(ContentFailure::Unsupported)?;
-    let diff = structural_diff(language, &old_text, &new_text).map_err(|error| match error {
+    if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {
+        return Err(ContentFailure::TextByteLimit);
+    }
+    let source = {
+        let _gate = may_rasterize_svg(plan, &old_bytes, &new_bytes).then(decode_gate);
+        compare_source(&plan.old_path, &plan.new_path, old_bytes, new_bytes)
+    }
+    .map_err(|error| match error {
         ContentError::Unsupported => ContentFailure::Unsupported,
         ContentError::Binary => ContentFailure::Binary,
         ContentError::OverBudget(_) => ContentFailure::OverBudget,
-        ContentError::ParseFailed => ContentFailure::ParseFailed,
     })?;
-
-    let file = synthesize_file(&plan.new_path, status, &diff, &old_text, &new_text);
-    Ok(ContentFile {
-        file: Arc::new(file),
-        diff: Arc::new(diff),
-        old_text: Arc::from(old_text),
-        new_text: Arc::from(new_text),
-    })
-}
-
-/// Package the structural blocks as a patch file: one hunk per display item,
-/// holding the block's inner lines in git order (removals before additions,
-/// context between). Header rows and source anchors are drawn by the content
-/// row builder from the structural model itself; their hunks are empty.
-fn synthesize_file(
-    path: &str,
-    status: FileStatus,
-    diff: &StructuralDiff,
-    old_text: &str,
-    new_text: &str,
-) -> FileDiff {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    let line_text = |lines: &[&str], no: u32| -> String {
-        lines
-            .get(no.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or_default()
-            .to_string()
-    };
-
-    let mut added = 0u32;
-    let mut removed = 0u32;
-    let mut hunks = Vec::with_capacity(diff.items.len());
-    for item in &diff.items {
-        let (old_span, new_span) = match item {
-            lyrel_content_diff::Item::Block(block) => (block.old, block.new),
-            lyrel_content_diff::Item::Source { old, .. } => (Some(*old), None),
-        };
-        let lines: Vec<DiffLine> = match item {
-            lyrel_content_diff::Item::Block(block) => block
-                .edits
-                .iter()
-                .map(|edit| {
-                    let (kind, text) = match edit.kind {
-                        EditKind::Context => (
-                            LineKind::Context,
-                            line_text(&new_lines, edit.new.unwrap_or(1)),
-                        ),
-                        EditKind::Removed => {
-                            removed += 1;
-                            (
-                                LineKind::Removed,
-                                line_text(&old_lines, edit.old.unwrap_or(1)),
-                            )
-                        }
-                        EditKind::Added => {
-                            added += 1;
-                            (
-                                LineKind::Added,
-                                line_text(&new_lines, edit.new.unwrap_or(1)),
-                            )
-                        }
-                    };
-                    DiffLine {
-                        kind,
-                        old_no: edit.old,
-                        new_no: edit.new,
-                        text,
-                    }
-                })
-                .collect(),
-            lyrel_content_diff::Item::Source { .. } => Vec::new(),
-        };
-        let header = match (old_span, new_span) {
-            (Some(old), Some(new)) => format!("@@ {} → {} @@", span_text(old), span_text(new)),
-            (None, Some(new)) => format!("@@ +{} @@", span_text(new)),
-            (Some(old), None) => format!("@@ -{} @@", span_text(old)),
-            (None, None) => String::new(),
-        };
-        hunks.push(Hunk { header, lines });
-    }
-    FileDiff {
-        path: path.to_string(),
-        old_path: None,
+    let file = |code| ContentFile {
+        code: CodeDiff::from_decoded(code),
         status,
-        added,
-        removed,
-        binary: false,
-        truncated: None,
-        hunks,
-    }
-}
-
-fn span_text(span: LineSpan) -> String {
-    match span.start == span.end {
-        true => span.start.to_string(),
-        false => format!("{}–{}", span.start, span.end),
-    }
-}
-
-/// The block-kind word for a header row.
-pub(crate) fn kind_label(kind: BlockKind) -> L10nKey {
-    match kind {
-        BlockKind::Moved | BlockKind::MovedEdited => L10nKey::DiffContentMoved,
-        BlockKind::Modified => L10nKey::DiffContentModified,
-        BlockKind::Added => L10nKey::DiffContentAdded,
-        BlockKind::Deleted => L10nKey::DiffContentDeleted,
-    }
-}
-
-/// The item-family word for a block header, localized.
-pub(crate) fn item_label(label: &str) -> L10nKey {
-    match label {
-        "function" => L10nKey::DiffContentItemFunction,
-        "method" => L10nKey::DiffContentItemMethod,
-        "class" => L10nKey::DiffContentItemClass,
-        "module" => L10nKey::DiffContentItemModule,
-        "struct" => L10nKey::DiffContentItemStruct,
-        "enum" => L10nKey::DiffContentItemEnum,
-        "trait" => L10nKey::DiffContentItemTrait,
-        "impl" => L10nKey::DiffContentItemImpl,
-        "type" => L10nKey::DiffContentItemType,
-        "constant" => L10nKey::DiffContentItemConstant,
-        "macro" => L10nKey::DiffContentItemMacro,
-        "key" => L10nKey::DiffContentItemKey,
-        "section" => L10nKey::DiffContentItemSection,
-        "import" => L10nKey::DiffContentItemImport,
-        "variable" => L10nKey::DiffContentItemVariable,
-        "array" => L10nKey::DiffContentItemArray,
-        "sequence" => L10nKey::DiffContentItemSequence,
-        "comment" => L10nKey::DiffContentItemComment,
-        _ => L10nKey::DiffContentItemItem,
-    }
+    };
+    Ok(match source {
+        SourceDiff::Code(code) => ContentResult::Code(file(code)),
+        SourceDiff::Svg(svg) => {
+            let (code, visual) = svg.into_parts();
+            ContentResult::Svg(file(code), visual.map(PicturePresentation::new))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -628,27 +789,50 @@ mod tests {
     #[test]
     fn a_failed_version_read_keeps_the_reason_it_found() {
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "the peer cannot send one version"
-            )),
+            ReadBudget::Text.failure(std::io::ErrorKind::Unsupported),
             ContentFailure::RemoteUnsupported,
             "a capability gap is not an ordinary read failure"
         );
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::FileTooLarge,
-                "over the budget"
-            )),
-            ContentFailure::OverBudget
+            ReadBudget::Text.failure(std::io::ErrorKind::FileTooLarge),
+            ContentFailure::TextByteLimit
         );
         assert_eq!(
-            git_read_failure(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "link down"
-            )),
+            ReadBudget::NonText.failure(std::io::ErrorKind::ConnectionReset),
             ContentFailure::ReadFailed
         );
+    }
+
+    #[test]
+    fn the_svg_sniff_covers_hints_roots_and_plain_text() {
+        let plan = |allow_non_text_budget| FetchPlan {
+            old_path: "a".into(),
+            new_path: "b".into(),
+            old: VersionSpec::Worktree,
+            new: VersionSpec::Worktree,
+            allow_non_text_budget,
+        };
+        assert!(may_rasterize_svg(&plan(true), b"text", b"text"));
+        assert!(may_rasterize_svg(
+            &plan(false),
+            b"",
+            b"  <svg viewBox='0 0 1 1'/>"
+        ));
+        assert!(may_rasterize_svg(
+            &plan(false),
+            b"\xef\xbb\xbf<svg></svg>",
+            b""
+        ));
+        assert!(!may_rasterize_svg(
+            &plan(false),
+            b"fn main() {}",
+            b"let svg = 1;"
+        ));
+        assert!(!may_rasterize_svg(
+            &plan(false),
+            b"<html><body/></html>",
+            b""
+        ));
     }
 
     #[test]
@@ -666,16 +850,12 @@ mod tests {
             L10nKey::DiffContentOverBudget
         );
         assert_eq!(
-            ContentFailure::ParseFailed.message(),
-            L10nKey::DiffContentParseFailed
-        );
-        assert_eq!(
             ContentFailure::RemoteUnsupported.message(),
             L10nKey::DiffContentRemoteUnsupported
         );
         assert_eq!(
             ContentFailure::Binary.message(),
-            L10nKey::DiffContentReadFailed
+            L10nKey::DiffContentUnknownBinary
         );
         assert_eq!(
             ContentFailure::ReadFailed.message(),
