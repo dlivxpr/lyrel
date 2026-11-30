@@ -29,8 +29,8 @@ use crate::ui::app::LyrelApp;
 #[cfg(test)]
 use crate::ui::content_diff::ContentFile;
 use crate::ui::content_diff::{
-    ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult,
-    ContentState, fetch_content, plan_for,
+    ContentCompletion, ContentFailure, ContentFetchKey, ContentRequest, ContentResult, ContentState,
+    fetch_content, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
 use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
@@ -1421,7 +1421,7 @@ impl LyrelApp {
                     oversized || file.binary,
                 )
             };
-            if !expanded || (supplied && file.binary) || overlay.content.contains_key(&file.path) {
+            if !expanded || overlay.content.contains_key(&file.path) {
                 continue;
             }
             let old_path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
@@ -6060,29 +6060,37 @@ mod content_view_tests {
         std::fs::write(root.join("blob.rs"), [0u8, 9, 8, 7, 6]).unwrap();
 
         let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
-        open_source(
-            &app,
-            &mut vcx,
-            &root,
-            DiffSource::Worktree,
-            Some("blob.rs"),
-            &["blob.rs"],
-        );
-        pump_until(&app, &mut vcx, |app| {
-            let overlay = app.tabs[app.tabs.active_index()].diff_overlay.as_ref();
-            matches!(
-                overlay.and_then(|overlay| overlay.content.get("blob.rs")),
-                Some(ContentState::Failed(ContentFailure::Binary))
-            )
-        });
+        open(&app, &mut vcx, &root, None, &[]);
+        pump_until(&app, &mut vcx, snapshot_ready);
         frame(&app, &mut vcx);
+        let before = rows(&app, &mut vcx);
+        let head = file_head(&before, "blob.rs");
+        assert!(head.binary && head.expandable && !head.expanded);
+        let header = ("diff-file-header", head.index);
+        app.update_in(&mut vcx, |app, _, _| {
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            assert!(!overlay.content.contains_key("blob.rs"));
+        });
+        vcx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window.click(header, cx);
+        });
+        pump_until(&app, &mut vcx, |app| {
+            content_failed(app, "blob.rs", ContentFailure::Binary)
+        });
         let rows = rows(&app, &mut vcx);
-        assert!(file_head(&rows, "blob.rs").binary);
-        assert!(
-            !rows
-                .iter()
-                .any(|row| matches!(row, DiffRow::ContentStatus(_))),
-            "a confirmed binary file uses its badge without a redundant notice"
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(
+                    row,
+                    DiffRow::ContentStatus(L10nKey::DiffContentUnknownBinary)
+                ))
+                .count(),
+            1
         );
     }
 
@@ -6235,7 +6243,7 @@ mod content_view_tests {
         pump_until(&app, &mut vcx, |app| overlay_ready(app, "code.rs"));
 
         // Git treats code.rs as binary, so the Host can send more than 2 MiB.
-        // The content-aware text budget must still apply to the decoded format.
+        // Unrecognized raster signatures still leave text subject to its own cap.
         let huge_text = "x".repeat(crate::ui::content_diff::TEXT_BYTES + 1);
         write_file(&root, "code.rs", &huge_text);
         open_source(

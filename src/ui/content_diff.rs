@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lyrel_content_diff::{ContentError, MAX_FILE_BYTES};
+use lyrel_content_diff::ContentError;
+use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text};
+use lyrel_content_diff::picture::MAX_PICTURE_BYTES;
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
@@ -351,9 +353,31 @@ pub(super) fn fetch_content(
     root: &Path,
     plan: &FetchPlan,
     status: FileStatus,
-) -> Result<ContentFile, ContentFailure> {
-    let old_bytes = read_side(host, root, &plan.old_path, &plan.old)?;
-    let new_bytes = read_side(host, root, &plan.new_path, &plan.new)?;
+) -> Result<ContentResult, ContentFailure> {
+    let budget = if plan.allow_non_text_budget {
+        ReadBudget::NonText
+    } else {
+        ReadBudget::Text
+    };
+    let old_bytes = read_side(host, root, &plan.old_path, &plan.old, budget)?;
+    let new_bytes = read_side(host, root, &plan.new_path, &plan.new, budget)?;
+    if let Some(content) = compare_non_text(&old_bytes, &new_bytes) {
+        return match content {
+            ContentDiff::Picture(picture) => {
+                Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
+            }
+            ContentDiff::Notice(reason) => Err(match reason {
+                ContentNotice::UnknownBinary => ContentFailure::Binary,
+                ContentNotice::OverBudget => ContentFailure::PictureSafetyLimit,
+                ContentNotice::DecodeFailed => ContentFailure::PictureDecodeFailed,
+                ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
+            }),
+            _ => unreachable!("still-raster dispatch produces only pictures or notices"),
+        };
+    }
+    if old_bytes.len() > TEXT_BYTES || new_bytes.len() > TEXT_BYTES {
+        return Err(ContentFailure::TextByteLimit);
+    }
     let code = CodeDiff::from_bytes(&plan.old_path, &plan.new_path, old_bytes, new_bytes).map_err(
         |error| match error {
             ContentError::Unsupported => ContentFailure::Unsupported,
@@ -361,7 +385,7 @@ pub(super) fn fetch_content(
             ContentError::OverBudget(_) => ContentFailure::OverBudget,
         },
     )?;
-    Ok(ContentFile { code, status })
+    Ok(ContentResult::Code(ContentFile { code, status }))
 }
 
 #[cfg(test)]

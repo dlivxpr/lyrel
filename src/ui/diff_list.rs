@@ -269,15 +269,8 @@ fn file_rows(
     let content_state = (mode == DiffViewMode::Content)
         .then(|| content.states.get(&file.path))
         .flatten();
-    let binary = file.binary && !matches!(content_state, Some(ContentState::Ready(_)));
-    let expandable = if mode == DiffViewMode::Content && file.binary {
-        !matches!(
-            content_state,
-            Some(ContentState::Failed(ContentFailure::Binary))
-        )
-    } else {
-        !binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget))
-    };
+    let expandable = mode == DiffViewMode::Content
+        || (!file.binary && (!file.hunks.is_empty() || file.truncated == Some(Truncation::Budget)));
     let shown_path = match &file.old_path {
         Some(old) => format!("{old} → {}", file.path),
         None => file.path.clone(),
@@ -289,7 +282,7 @@ fn file_rows(
         status: file.status,
         added: file.added,
         removed: file.removed,
-        binary,
+        binary: file.binary && (mode != DiffViewMode::Content || !expanded),
         magnitude: match content_state {
             Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
             _ => None,
@@ -361,8 +354,7 @@ fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow
     };
     match content.states.get(&file.path) {
         Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
-        Some(ContentState::Failed(ContentFailure::Binary)) if file.binary => Vec::new(),
-        None if file.binary => Vec::new(),
+        Some(ContentState::Picture(_)) => vec![DiffRow::ContentPicture(file.path.clone().into())],
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
             if *reason == ContentFailure::Binary {

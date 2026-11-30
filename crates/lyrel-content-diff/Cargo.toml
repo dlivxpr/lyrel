@@ -10,7 +10,6 @@ description = "GUI-free structural (content-aware) diff engine for Lyrel: tree-s
 image = { version = "0.25", default-features = false }
 lyrel-document = { path = "../lyrel-document", features = ["formats"] }
 serde = { workspace = true }
-lyrel-document = { path = "../lyrel-document" }
 # The same grammar versions the pinned gpui-component resolves, so the shared
 # Cargo.lock entries are reused unchanged. Grammars never enter the CLI or
 # protocol production graphs: the only production consumer is the desktop
