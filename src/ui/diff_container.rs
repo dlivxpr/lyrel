@@ -37,6 +37,7 @@ enum MemberInspection {
     Code(
         Arc<CodeDiff>,
         Option<lyrel_content_diff::svg::SvgVisualFailure>,
+        Option<Arc<PicturePresentation>>,
     ),
     Container(Arc<ContainerPresentation>),
     Notice(ContentNotice),
@@ -114,13 +115,18 @@ impl ContainerPresentation {
                         bytes += presentation.bytes();
                         MemberInspection::Animation(Arc::new(presentation))
                     }
-                    ContentDiff::Code(code) => {
+                    ContentDiff::Code(mut code) => {
                         let failure = code.svg_failure;
+                        let visual = code.svg_visual.take().map(|picture| {
+                            let picture = PicturePresentation::new(*picture);
+                            bytes += picture.bytes();
+                            Arc::new(picture)
+                        });
                         let code = CodeDiff::from_member(*code);
                         bytes += code.text(Side::Old).len()
                             + code.text(Side::New).len()
                             + code.pairs().len() * 320;
-                        MemberInspection::Code(Arc::new(code), failure)
+                        MemberInspection::Code(Arc::new(code), failure, visual)
                     }
                     ContentDiff::Container(container) => {
                         let presentation = Self::new(*container);
@@ -157,6 +163,8 @@ struct CodeInspection {
     code: Arc<CodeDiff>,
     rows: ListState,
     svg_failure: Option<lyrel_content_diff::svg::SvgVisualFailure>,
+    /// The rendered half of a dual SVG member and whether it is showing.
+    visual: Option<(gpui_kit::Entity<PictureInspection>, bool)>,
     syntax: Option<(
         Arc<gpui_kit::component::highlighter::HighlightTheme>,
         Arc<ContentDiffHighlights>,
@@ -190,6 +198,10 @@ impl Render for CodeInspection {
             None
         };
         let code = self.code.clone();
+        let show_visual = self
+            .visual
+            .as_ref()
+            .is_some_and(|(_, show_visual)| *show_visual);
         v_flex()
             .id("diff-container-code")
             .test_support()
@@ -204,14 +216,41 @@ impl Render for CodeInspection {
                         .child(t(super::diff_overlay::svg_failure_key(failure))),
                 )
             })
-            .child(
+            .when(self.visual.is_some(), |view| {
+                view.child(
+                    h_flex().gap_1().px_2().py_1().children(
+                        [
+                            ("diff-member-svg-code", L10nKey::DiffSvgCode, false),
+                            ("diff-member-svg-visual", L10nKey::DiffSvgVisual, true),
+                        ]
+                        .map(|(id, label, target)| {
+                            Button::new(id)
+                                .xsmall()
+                                .ghost()
+                                .label(t(label))
+                                .selected(show_visual == target)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some((_, show_visual)) = &mut this.visual {
+                                        *show_visual = target;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ),
+                )
+            })
+            .child(if show_visual {
+                let (inspection, _) = self.visual.as_ref().expect("a visual member");
+                inspection.clone().into_any_element()
+            } else {
                 list(self.rows.clone(), move |index, _, cx| {
                     member_code_row(&code, index, syntax.clone(), cx).into_any_element()
                 })
                 .flex_1()
                 .min_h_0()
-                .w_full(),
-            )
+                .w_full()
+                .into_any_element()
+            })
     }
 }
 
@@ -260,16 +299,22 @@ impl ContainerInspection {
                 cx.new(|_| PictureInspection::animated(animation.clone()))
                     .into(),
             ),
-            MemberInspection::Code(code, failure) => Some(
-                cx.new(|_| CodeInspection {
-                    path: member.id.clone(),
-                    code: code.clone(),
-                    rows: ListState::new(code.pairs().len(), ListAlignment::Top, px(256.)),
-                    svg_failure: *failure,
-                    syntax: None,
-                })
-                .into(),
-            ),
+            MemberInspection::Code(code, failure, visual) => {
+                let visual = visual
+                    .clone()
+                    .map(|picture| (cx.new(|_| PictureInspection::new(picture)), false));
+                Some(
+                    cx.new(|_| CodeInspection {
+                        path: member.id.clone(),
+                        code: code.clone(),
+                        rows: ListState::new(code.pairs().len(), ListAlignment::Top, px(256.)),
+                        svg_failure: *failure,
+                        visual,
+                        syntax: None,
+                    })
+                    .into(),
+                )
+            }
             _ => None,
         }
     }

@@ -111,3 +111,48 @@ fn archive_focused_overlay_selects_code_and_picture_members(cx: &mut TestAppCont
         );
     });
 }
+
+#[gpui_kit::test]
+fn archive_svg_member_switches_between_markup_and_visual(cx: &mut TestAppContext) {
+    let svg = |color| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8'><rect width='12' height='8' fill='{color}'/></svg>"
+        )
+    };
+    let (_temp, root) = empty_repo();
+    let path = "assets.zip";
+    std::fs::write(
+        root.join(path),
+        archive(&[("graphic.svg", svg("red").as_bytes())]),
+    )
+    .unwrap();
+    commit_all(&root, "before");
+    std::fs::write(
+        root.join(path),
+        archive(&[("graphic.svg", svg("blue").as_bytes())]),
+    )
+    .unwrap();
+
+    let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+    open(&app, &mut vcx, &root, Some(path), &[]);
+    pump_until(&app, &mut vcx, |app| has_container(app, path));
+    let _config = Config::lock_config_file();
+    vcx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window
+            .within("diff-container-members")
+            .click("graphic.svg", cx);
+        // The markup diff is the default member view, with the visual one
+        // click away, exactly like a top-level SVG comparison.
+        assert!(window.find("diff-container-code").visible());
+        assert!(window.find(("diff-member-code-new", 0usize)).visible());
+        window.click("diff-member-svg-visual", cx);
+        window.render_frame(cx);
+        assert!(window.find("diff-picture-before").visible());
+        assert!(window.find("diff-picture-after").visible());
+        window.click("diff-member-svg-code", cx);
+        window.render_frame(cx);
+        assert!(window.find(("diff-member-code-new", 0usize)).visible());
+    });
+}
