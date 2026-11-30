@@ -6,7 +6,9 @@ use std::sync::Arc;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AnyElement, Background, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Window, div, prelude::*, px, rems,
@@ -44,6 +46,9 @@ use crate::ui::scm::status::{status_color, status_glyph};
 use crate::ui::window_chrome::TitleStripRow as _;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt, t_plural};
 use lyrel_ui_base::rounding;
+
+mod code_review;
+use code_review::{CodeAnchor, CodeReview};
 
 pub(crate) enum DiffLoad {
     Loading,
@@ -99,6 +104,7 @@ pub(crate) struct DiffOverlayState {
     /// [`crate::ui::diff_list`]. Rebuilt only when [`RowsKey`] changes.
     pub(crate) rows: Rc<Vec<DiffRow>>,
     rows_key: Option<RowsKey>,
+    review: CodeReview,
     /// Per-overlay syntax-highlight cache for standard Git diffs and
     /// content-aware diffs; lazily populated per visible file and invalidated
     /// on theme or snapshot changes.
@@ -233,6 +239,7 @@ impl LyrelApp {
                 .with_uniform_item_height(DIFF_LINE_H),
             rows: Rc::new(Vec::new()),
             rows_key: None,
+            review: CodeReview::default(),
             highlight_cache: Rc::new(std::cell::RefCell::new(
                 crate::ui::diff_highlight::DiffHighlightCache::default(),
             )),
@@ -685,6 +692,7 @@ impl LyrelApp {
             // replaced. Bumping the epoch also fences late landings from
             // reads still out.
             overlay.content.clear();
+            overlay.review = CodeReview::default();
             overlay.highlight_cache.borrow_mut().clear();
             overlay.content_epoch = overlay.content_epoch.wrapping_add(1);
             // The rows it was drawn against are gone. A range that survived
@@ -845,6 +853,16 @@ impl LyrelApp {
                     let mods = ev.keystroke.modifiers;
                     if ev.keystroke.key.as_str() == "c" && mods.secondary(cx) && !mods.alt {
                         this.copy_diff_selection(cx);
+                    }
+                    if mods == gpui_kit::Modifiers::none()
+                        && let Some(next) = match ev.keystroke.key.as_str() {
+                            "n" => Some(true),
+                            "p" => Some(false),
+                            _ => None,
+                        }
+                        && this.step_code_change(next, window, cx)
+                    {
+                        cx.stop_propagation();
                     }
                 }))
                 // A drag that ends anywhere in the overlay ends here; one that
@@ -1088,6 +1106,36 @@ impl LyrelApp {
             )
             .when(subject.label.is_none() && !subject_takes_the_slack, |bar| {
                 bar.child(div().flex_1())
+            })
+            .when(view_mode(cx) == DiffViewMode::Content, |bar| {
+                let button = |id, icon, label, next| {
+                    Button::new(id)
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(icon)
+                        .tooltip(t(label))
+                        .disabled(!overlay.review.has_stops())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.step_code_change(next, window, cx);
+                        }))
+                };
+                bar.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .child(button(
+                            "diff-previous-change",
+                            IconName::ChevronUp,
+                            L10nKey::DiffPreviousChange,
+                            false,
+                        ))
+                        .child(button(
+                            "diff-next-change",
+                            IconName::ChevronDown,
+                            L10nKey::DiffNextChange,
+                            true,
+                        )),
+                )
             })
             .when(view_mode(cx) == DiffViewMode::Content, |bar| {
                 bar.child(self.content_preset_switch(cx))
@@ -1346,6 +1394,7 @@ impl LyrelApp {
             };
             if retired {
                 overlay.content.clear();
+                overlay.review = CodeReview::default();
                 overlay.highlight_cache.borrow_mut().clear();
                 overlay.content_epoch = overlay.content_epoch.wrapping_add(1);
                 invalidated = true;
@@ -1716,6 +1765,7 @@ impl LyrelApp {
             content: ContentViews {
                 states: &overlay.content,
                 inner,
+                expanded_context: Some(&overlay.review.expanded),
             },
         };
         let stale = overlay
@@ -1725,11 +1775,17 @@ impl LyrelApp {
         if stale {
             let rows = match (mode, from.preview, untracked) {
                 (DiffViewMode::Content, _, Some(path)) => match overlay.content.get(path) {
-                    Some(state) => crate::ui::diff_list::content_preview_rows(path, state, inner),
+                    Some(state) => crate::ui::diff_list::content_preview_rows(
+                        path,
+                        state,
+                        inner,
+                        overlay.review.expanded.get(path),
+                    ),
                     None => crate::ui::diff_list::content_preview_rows(
                         path,
                         &ContentState::Loading,
                         inner,
+                        None,
                     ),
                 },
                 (_, Some(file), _) => crate::ui::diff_list::preview_rows(file, from.mode),
@@ -1747,7 +1803,19 @@ impl LyrelApp {
                 .measurement
                 .as_ref()
                 .map_or(DIFF_LINE_H, DiffMeasurement::row_height);
+            let anchor = (mode == DiffViewMode::Content)
+                .then(|| CodeAnchor::at_top(&overlay.list, &overlay.rows))
+                .flatten();
             resync_list(&overlay.list, &overlay.rows, &rows, height);
+            if let Some((anchor, offset_in_item)) = anchor
+                && let Some(item_ix) = anchor.index(&rows)
+            {
+                overlay.list.scroll_to(gpui_kit::ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
+            overlay.review.update_stops(&rows, &overlay.content);
             overlay.rows = Rc::new(rows);
             overlay.rows_key = Some(key);
         } else if let Some(held) = overlay.rows_key.as_mut() {
@@ -2077,6 +2145,7 @@ impl DiffOverlayState {
                 .as_ref()
                 .and_then(|(_, file)| file.as_ref().map(Arc::clone)),
             content: self.content.clone(),
+            arrival: self.review.arrival().cloned(),
         }
     }
 }
@@ -2088,6 +2157,7 @@ struct DiffHighlightContext {
     cache: Rc<std::cell::RefCell<crate::ui::diff_highlight::DiffHighlightCache>>,
     preview: Option<Arc<FileDiff>>,
     content: HashMap<String, ContentState>,
+    arrival: Option<CodeAnchor>,
 }
 
 enum RowHighlights {
@@ -2130,6 +2200,10 @@ impl DiffHighlightContext {
             code: &content.code,
             syntax,
             preset: self.preset,
+            arrival: self
+                .arrival
+                .as_ref()
+                .filter(|arrival| arrival.in_file(&at.path)),
         })
     }
 }
@@ -2245,13 +2319,9 @@ fn diff_row_element(
                 .child(signature.clone())
                 .into_any_element(),
         ),
-        DiffRow::ContentElided { pairs, .. } => padded(note_row(
-            t_fmt(
-                L10nKey::DiffContentElided,
-                &[("count", &pairs.len().to_string())],
-            ),
-            cx,
-        )),
+        DiffRow::ContentElided { path, pairs } => {
+            padded(code_review::fold_button(path, pairs, app))
+        }
         DiffRow::ContentStatus(key) => padded(note_row(t(*key).to_string(), cx)),
         DiffRow::Truncated(reason) => {
             let note = match reason {
@@ -2531,6 +2601,7 @@ struct CodeRowPaint<'a> {
     code: &'a CodeDiff,
     syntax: Option<Arc<crate::ui::diff_highlight::ContentDiffHighlights>>,
     preset: DiffContentPreset,
+    arrival: Option<&'a CodeAnchor>,
 }
 
 impl CodeRowPaint<'_> {
@@ -2547,16 +2618,23 @@ impl CodeRowPaint<'_> {
             self.code.line(side, index),
             syntax,
             self.code.paint(self.preset, side, index),
+            self.arrival.and_then(|arrival| {
+                self.code
+                    .move_range_in_line(arrival.move_id(side)?, side, index)
+            }),
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
         gutters: impl IntoIterator<Item = Option<usize>>,
         index: usize,
         side: Side,
         selected: bool,
+        at: &RowAt,
+        app: &gpui_kit::WeakEntity<LyrelApp>,
         cx: &gpui_kit::App,
     ) -> gpui_kit::Div {
         let role = self.code.paint(self.preset, side, index).role;
@@ -2568,18 +2646,25 @@ impl CodeRowPaint<'_> {
             None => "",
         };
         let ink = role.map(|role| role.color(cx));
+        let arrived = self
+            .arrival
+            .is_some_and(|arrival| arrival.matches(at, side));
         let wash = if selected {
             Some(cx.theme().selection)
+        } else if arrived {
+            Some(ink.unwrap_or(cx.theme().primary).opacity(0.24))
         } else {
             ink.map(|color| color.opacity(0.10))
         };
         let text = expand_tabs(self.code.line(side, index));
         let runs = self.line_runs(index, side, cx);
         let styled = gpui_kit::StyledText::new(text).with_highlights(runs);
+        let moves = self.code.moves(side, index);
         h_flex()
             .flex_1()
             .min_w_0()
-            .items_center()
+            .items_start()
+            .min_h(rems(19. / 16.))
             .when_some(wash, |cell, wash| cell.bg(wash))
             .children(gutters.into_iter().map(|line| {
                 h_flex()
@@ -2595,13 +2680,28 @@ impl CodeRowPaint<'_> {
             }))
             .child(
                 div()
+                    .h(rems(19. / 16.))
                     .flex_shrink_0()
                     .w(px(14.))
                     .text_center()
                     .text_color(ink.unwrap_or(cx.theme().muted_foreground))
                     .child(marker),
             )
-            .child(div().flex_1().min_w_0().truncate().child(styled))
+            .child(div().flex_1().min_w_0().whitespace_normal().child(styled))
+            .when(!moves.is_empty(), |cell| {
+                cell.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .children(
+                            moves
+                                .iter()
+                                .map(|&jump| code_review::move_button(at, side, jump, app)),
+                        ),
+                )
+            })
     }
 }
 
@@ -2615,16 +2715,20 @@ fn content_code_row(
 ) -> gpui_kit::Div {
     let outer = h_flex()
         .w_full()
-        .h(DIFF_LINE_H)
+        // The overlay scrollbar sits above this edge. Reserve its lane so
+        // the trailing jump target remains clickable on long comparisons.
+        .pr_4()
+        .min_h(rems(19. / 16.))
         .items_stretch()
         .text_xs()
+        .line_height(rems(19. / 16.))
         .font_family(font.clone());
     match row {
         DiffRow::ContentSplit { old, new, at } => {
             let cell = |line, side| {
                 let selected = drag.covers(at, Some(side));
                 let cell = if let Some(index) = line {
-                    paint.cell([line], index, side, selected, cx)
+                    paint.cell([line], index, side, selected, at, app, cx)
                 } else {
                     div().flex_1().min_w_0().bg(if selected {
                         cx.theme().selection
@@ -2664,11 +2768,19 @@ fn content_code_row(
             .expect("a unified code row carries its source line");
             let selected = drag.covers(at, None);
             let cell = if *single_side {
-                paint.cell([Some(index)], index, *side, selected, cx)
+                paint.cell([Some(index)], index, *side, selected, at, app, cx)
             } else {
-                paint.cell([*old, *new], index, *side, selected, cx)
+                paint.cell([*old, *new], index, *side, selected, at, app, cx)
             };
-            outer.child(diff_row_drag(cell, at, None, drag, app))
+            let cell = diff_row_drag(cell, at, None, drag, app);
+            #[cfg(test)]
+            let cell = {
+                let side = *side;
+                cell.id((at.path.clone(), at.id.row))
+                    .test_support()
+                    .debug_selector(move || format!("diff-code-{side:?}-{index}").into())
+            };
+            outer.child(cell)
         }
         _ => unreachable!("only code lines have semantic paint"),
     }
@@ -4707,6 +4819,7 @@ mod selection_gpui_tests {
                     .with_uniform_item_height(DIFF_LINE_H),
                 rows: Rc::new(Vec::new()),
                 rows_key: None,
+                review: CodeReview::default(),
                 highlight_cache: Rc::new(std::cell::RefCell::new(
                     crate::ui::diff_highlight::DiffHighlightCache::default(),
                 )),
@@ -6329,11 +6442,119 @@ mod content_view_tests {
     }
 
     #[gpui_kit::test]
+    fn review_controls_follow_changes_and_move_endpoints(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (_temp, root) = empty_repo();
+        const PADDING: usize = 64;
+        let a = "fn first() { alpha(); }";
+        let b = "fn second() { beta(); }";
+        let c = "fn third() { gamma(); }";
+        let mut middle = String::new();
+        for index in 0..PADDING {
+            use std::fmt::Write as _;
+            writeln!(middle, "fn keep_{index}() {{ same_{index}(); }}").unwrap();
+        }
+        write_file(&root, "a.rs", &format!("{a}\n{b}\n{middle}{c}\n"));
+        git_ok(&root, &["add", "a.rs"]);
+        write_file(&root, "a.rs", &format!("{b}\n{middle}{c}\n{a}\n"));
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some("a.rs"), &["a.rs"]);
+        pump_until(&app, &mut vcx, |app| overlay_ready(app, "a.rs"));
+        vcx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
+        frame(&app, &mut vcx);
+        let before = "diff-move-a.rs-Old-0";
+        let after = "diff-move-a.rs-New-0";
+        vcx.update(|window, cx| {
+            assert!(window.find(before).visible());
+            assert!(window.find(after).visible());
+            window.click("diff-fold-a.rs-4", cx);
+            assert!(
+                window
+                    .try_find(after)
+                    .is_none_or(|move_control| !move_control.visible())
+            );
+        });
+
+        let arrival = |vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, _, _| {
+                let overlay = app.tabs[app.tabs.active_index()]
+                    .diff_overlay
+                    .as_ref()
+                    .unwrap();
+                let arrival = overlay.review.arrival().expect("a review target is active");
+                overlay
+                    .rows
+                    .iter()
+                    .find_map(|row| {
+                        let (at, old, new) = match row {
+                            DiffRow::ContentSplit { at, old, new }
+                            | DiffRow::ContentUnified { at, old, new, .. } => (at, old, new),
+                            _ => return None,
+                        };
+                        [(Side::Old, old), (Side::New, new)]
+                            .into_iter()
+                            .find_map(|(side, line)| {
+                                line.filter(|_| arrival.matches(at, side))
+                                    .map(|line| (side, line))
+                            })
+                    })
+                    .unwrap()
+            })
+        };
+
+        vcx.simulate_keystrokes("n");
+        assert_eq!(arrival(&mut vcx), (Side::Old, 0));
+        vcx.update(|window, cx| window.click("diff-next-change", cx));
+        assert_eq!(arrival(&mut vcx), (Side::New, PADDING + 2));
+        vcx.update(|window, _| assert!(window.find(after).visible()));
+        vcx.simulate_keystrokes("p");
+        assert_eq!(arrival(&mut vcx), (Side::Old, 0));
+        vcx.update(|window, cx| window.click("diff-previous-change", cx));
+        assert_eq!(arrival(&mut vcx), (Side::New, PADDING + 2));
+
+        vcx.update(|window, cx| window.click(after, cx));
+        assert_eq!(arrival(&mut vcx), (Side::Old, 0));
+        vcx.update(|window, _| assert!(window.find(before).visible()));
+        vcx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
+        frame(&app, &mut vcx);
+        assert_eq!(arrival(&mut vcx), (Side::Old, 0));
+        vcx.update(|window, cx| window.click(before, cx));
+        assert_eq!(arrival(&mut vcx), (Side::New, PADDING + 2));
+        vcx.update(|window, cx| window.click(after, cx));
+        assert_eq!(arrival(&mut vcx), (Side::Old, 0));
+        vcx.update(|window, cx| {
+            assert!(window.find(before).visible());
+            let app = app.read(cx);
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let at = overlay
+                .rows
+                .iter()
+                .find_map(|row| match row {
+                    DiffRow::ContentUnified {
+                        old: Some(0), at, ..
+                    } => Some(at),
+                    _ => None,
+                })
+                .unwrap();
+            let context = overlay.highlight_context(cx);
+            let paint = context.for_content(at).unwrap();
+            assert!(paint.line_runs(0, Side::Old, cx).iter().any(|(_, style)| {
+                style.background_color == Some(cx.theme().info.opacity(0.48))
+            }));
+        });
+    }
+
+    #[gpui_kit::test]
     fn copying_code_through_a_fold_preserves_raw_lines_from_one_column(cx: &mut TestAppContext) {
         let (_temp, root) = empty_repo();
         let middle = "\tkeep();\r\n".repeat(12);
-        let old = format!("fn example() {{\r\n\tlet a = 1;\r\n{middle}\tlet b = 2;\r\n}}\r\n");
-        let new = old.replace("a = 1", "a = 3").replace("b = 2", "b = 4");
+        let long = format!("\tlet a = \"{}\";", "abcdef中".repeat(23));
+        let old = format!("fn example() {{\r\n{long}\r\n{middle}\tlet b = 2;\r\n}}\r\n");
+        let new = old.replace(&long, "\tlet a = 3;").replace("b = 2", "b = 4");
         write_file(&root, "a.rs", &old);
         git_ok(&root, &["add", "a.rs"]);
         write_file(&root, "a.rs", &new);
@@ -6347,7 +6568,12 @@ mod content_view_tests {
             rows.iter()
                 .any(|row| matches!(row, DiffRow::ContentElided { .. }))
         );
-        let start = vcx.debug_bounds("diff-code-Old-1").unwrap().center();
+        let old_cell = vcx.debug_bounds("diff-code-Old-1").unwrap();
+        let new_cell = vcx.debug_bounds("diff-code-New-1").unwrap();
+        assert!(old_cell.size.height > DIFF_LINE_H);
+        assert_eq!(old_cell.top(), new_cell.top());
+        assert_eq!(old_cell.bottom(), new_cell.bottom());
+        let start = gpui_kit::point(old_cell.center().x, old_cell.bottom() - px(5.));
         let end = vcx.debug_bounds("diff-code-Old-14").unwrap().center();
         let modifiers = gpui_kit::Modifiers::none();
         vcx.simulate_event(MouseDownEvent {
@@ -6375,10 +6601,42 @@ mod content_view_tests {
             "ctrl-c"
         });
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
-        assert_eq!(
-            copied,
-            Some(format!("\tlet a = 1;\r\n{middle}\tlet b = 2;"))
-        );
+        assert_eq!(copied, Some(format!("{long}\r\n{middle}\tlet b = 2;")));
+        let fold = vcx.update(|window, _| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.find("diff-fold-a.rs-5").bounds().center()
+        });
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: fold,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui_kit::MouseUpEvent {
+            button: MouseButton::Left,
+            position: fold,
+            modifiers,
+            click_count: 1,
+        });
+        frame(&app, &mut vcx);
+        assert!(vcx.debug_bounds("diff-code-Old-5").is_some());
+        assert_eq!(vcx.debug_bounds("diff-code-Old-1").unwrap(), old_cell);
+        vcx.update(|_, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()))
+        });
+        vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied, Some(format!("{long}\r\n{middle}\tlet b = 2;")));
+
+        vcx.simulate_resize(gpui_kit::size(px(1000.), px(900.)));
+        frame(&app, &mut vcx);
+        assert!(vcx.debug_bounds("diff-code-Old-1").unwrap().size.height > DIFF_LINE_H);
+        assert!(vcx.debug_bounds("diff-code-New-5").is_some());
     }
 
     #[gpui_kit::test]
@@ -7108,6 +7366,7 @@ mod highlight_gpui_tests {
                         .with_uniform_item_height(DIFF_LINE_H),
                     rows: Rc::new(Vec::new()),
                     rows_key: None,
+                    review: CodeReview::default(),
                     highlight_cache: Rc::new(std::cell::RefCell::new(
                         crate::ui::diff_highlight::DiffHighlightCache::default(),
                     )),

@@ -1,6 +1,7 @@
 //! Source coordinates and paint for the continuous code diff. The projection
 //! is independent of Git and retains every row, including folded context.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use lyrel_content_diff::{
@@ -132,13 +133,20 @@ impl CodePair {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MoveJump {
+    pub(super) id: usize,
+    pub(super) peer_line: usize,
+}
+
 /// Reusable code presentation created from decoded texts, regardless of how
 /// they were obtained. Both presets share the same source/row coordinates.
 pub(super) struct CodeDiff {
     old: Source,
     new: Source,
     pairs: Vec<CodePair>,
-    operations: Vec<DiffOperation>,
+    moves: [BTreeMap<usize, Vec<MoveJump>>; 2],
+    move_ranges: Vec<[ByteRange; 2]>,
     magnitude: ChangeMagnitude,
 }
 
@@ -171,15 +179,33 @@ impl CodeDiff {
                 }
             }
         }
+        let mut moves: [BTreeMap<usize, Vec<MoveJump>>; 2] = Default::default();
+        let mut move_ranges = Vec::new();
+        for operation in &full.operations {
+            if let DiffOperation::Move { old: a, new: b } = operation {
+                let id = move_ranges.len();
+                move_ranges.push([a.range, b.range]);
+                let before = old.line_at(a.range.start);
+                let after = new.line_at(b.range.start);
+                moves[0].entry(before).or_default().push(MoveJump {
+                    id,
+                    peer_line: after,
+                });
+                moves[1].entry(after).or_default().push(MoveJump {
+                    id,
+                    peer_line: before,
+                });
+            }
+        }
         Ok(Self {
             old,
             new,
             pairs,
-            operations: full.operations,
+            moves,
+            move_ranges,
             magnitude: full.magnitude,
         })
     }
-
     fn source(&self, side: Side) -> &Source {
         match side {
             Side::Old => &self.old,
@@ -221,14 +247,13 @@ impl CodeDiff {
 
     pub(super) fn changed(&self, pair: CodePair) -> bool {
         !pair.equal
-            || (!self.operations().is_empty()
-                && [Side::Old, Side::New].into_iter().any(|side| {
-                    pair.line(side).is_some_and(|line| {
-                        self.paint(DiffContentPreset::Full, side, line)
-                            .role
-                            .is_some()
-                    })
-                }))
+            || [Side::Old, Side::New].into_iter().any(|side| {
+                pair.line(side).is_some_and(|line| {
+                    self.paint(DiffContentPreset::Full, side, line)
+                        .role
+                        .is_some()
+                })
+            })
     }
 
     pub(super) fn declaration(&self, shown: Range<usize>) -> Option<&str> {
@@ -250,10 +275,28 @@ impl CodeDiff {
         None
     }
 
-    // Keep the engine's exact paired Move endpoints for review controls.
-    // The row projection also uses their painted positions to keep both sides visible.
-    pub(super) fn operations(&self) -> &[DiffOperation] {
-        &self.operations
+    /// Controls only appear on the first source line of each paired move.
+    pub(super) fn moves(&self, side: Side, line: usize) -> &[MoveJump] {
+        self.moves[usize::from(side == Side::New)]
+            .get(&line)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn move_range_in_line(
+        &self,
+        id: usize,
+        side: Side,
+        line: usize,
+    ) -> Option<ByteRange> {
+        let source = self.source(side);
+        let start = source.starts[line];
+        let range = self.move_ranges.get(id)?[usize::from(side == Side::New)];
+        let from = range.start.max(start);
+        let to = range.end.min(start + source.line(line).len());
+        (from < to).then(|| ByteRange {
+            start: from - start,
+            end: to - start,
+        })
     }
 
     pub(super) fn copy(&self, selection: &DiffSelection) -> String {

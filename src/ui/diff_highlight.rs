@@ -202,19 +202,25 @@ pub(super) fn content_runs(
     raw: &str,
     syntax: &[HighlightRun],
     paint: &LinePaint,
+    emphasis: Option<lyrel_content_diff::ByteRange>,
     cx: &App,
 ) -> LineHighlights {
-    if paint.spans.is_empty() {
+    if paint.spans.is_empty() && emphasis.is_none() {
         return syntax.to_vec();
     }
-    let mut events = Vec::with_capacity(paint.spans.len() * 2);
+    let mut events = Vec::with_capacity((paint.spans.len() + usize::from(emphasis.is_some())) * 2);
     for span in &paint.spans {
-        events.push((span.range.start, span.role, true));
-        events.push((span.range.end, span.role, false));
+        events.push((span.range.start, span.role as usize, true));
+        events.push((span.range.end, span.role as usize, false));
+    }
+    const EMPHASIS: usize = 4;
+    if let Some(range) = emphasis {
+        events.push((range.start, EMPHASIS, true));
+        events.push((range.end, EMPHASIS, false));
     }
     events.sort_unstable();
     let mut events = events.into_iter().peekable();
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; EMPHASIS + 1];
     let roles = [
         PaintRole::Move,
         PaintRole::Insert,
@@ -249,9 +255,14 @@ pub(super) fn content_runs(
             let mut style = syntax
                 .peek()
                 .and_then(|(range, style)| range.contains(&position).then_some(*style));
-            if let Some(index) = counts.iter().rposition(|&count| count != 0) {
+            let emphasized = counts[EMPHASIS] != 0;
+            let role = counts[..EMPHASIS]
+                .iter()
+                .rposition(|&count| count != 0)
+                .map(|index| roles[index]);
+            if let Some(role) = role.or(emphasized.then_some(PaintRole::Move)) {
                 style.get_or_insert_with(Default::default).background_color =
-                    Some(roles[index].color(cx).opacity(0.28));
+                    Some(role.color(cx).opacity(if emphasized { 0.48 } else { 0.28 }));
             }
             if let Some(style) = style {
                 runs.push((position..end, style));
@@ -269,9 +280,9 @@ pub(super) fn content_runs(
             && let Some((_, role, starts)) = events.next()
         {
             if starts {
-                counts[role as usize] += 1;
+                counts[role] += 1;
             } else {
-                counts[role as usize] -= 1;
+                counts[role] -= 1;
             }
         }
     }
