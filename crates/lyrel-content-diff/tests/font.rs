@@ -77,7 +77,10 @@ fn compares_otf_cff_outlines_and_zlib_and_brotli_wrappers() {
     for (before, after) in [
         (fixture::opentype(&old, 240), fixture::opentype(&new, 400)),
         (fixture::woff1(&old), fixture::woff1(&new)),
-        (fixture::woff2(&old, 240, 600), fixture::woff2(&new, 400, 750)),
+        (
+            fixture::woff2(&old, 240, 600),
+            fixture::woff2(&new, 400, 750),
+        ),
         (fixture::woff1(&old), fixture::woff2(&new, 400, 750)),
     ] {
         let result = compare(&before, &after);
@@ -150,7 +153,6 @@ fn reports_invalid_incompatible_and_over_budget_fonts() {
     assert_eq!(compare(&font, &huge).notices, [ContentNotice::OverBudget]);
 }
 
-
 #[test]
 fn sfnt_magic_without_a_valid_directory_is_not_a_font() {
     // JSON literals, prose and damaged headers can open with these bytes;
@@ -179,4 +181,3 @@ fn sfnt_magic_without_a_valid_directory_is_not_a_font() {
         );
     }
 }
-

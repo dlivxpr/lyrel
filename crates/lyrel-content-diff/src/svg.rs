@@ -110,9 +110,7 @@ fn estimate_picture_work(before: Option<(u32, u32)>, after: Option<(u32, u32)>) 
         (Some(size), None) | (None, Some(size)) => crate::picture::single_dimensions(size),
         (None, None) => return 0,
     };
-    let pixels = |size: Option<(u32, u32)>| {
-        size.map_or(0, |(w, h)| w as usize * h as usize)
-    };
+    let pixels = |size: Option<(u32, u32)>| size.map_or(0, |(w, h)| w as usize * h as usize);
     4usize.saturating_mul(
         (canvas.0 as usize * canvas.1 as usize)
             .saturating_add(pixels(before))

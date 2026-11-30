@@ -369,11 +369,13 @@ pub(crate) fn estimate_work(before: &[u8], after: &[u8]) -> Option<usize> {
     };
     let canvas = canvas.0 as usize * canvas.1 as usize;
     Some(
-        steps.saturating_mul(4usize.saturating_mul(
-            canvas
-                .saturating_add(pixels(&sides[0]))
-                .saturating_add(pixels(&sides[1])),
-        )),
+        steps.saturating_mul(
+            4usize.saturating_mul(
+                canvas
+                    .saturating_add(pixels(&sides[0]))
+                    .saturating_add(pixels(&sides[1])),
+            ),
+        ),
     )
 }
 

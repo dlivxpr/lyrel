@@ -269,7 +269,10 @@ fn embedded_pdf_and_font_members_dispatch_to_their_containers() {
     let manual = &container.members[0];
     assert_eq!(manual.id, "doc/manual");
     let ContentDiff::Container(pdf) = &manual.content else {
-        panic!("an embedded PDF compares page by page: {:?}", manual.content);
+        panic!(
+            "an embedded PDF compares page by page: {:?}",
+            manual.content
+        );
     };
     assert_eq!(pdf.kind, ContainerKind::Pdf);
     assert_eq!(pdf.unchanged, 1);
@@ -282,7 +285,10 @@ fn embedded_pdf_and_font_members_dispatch_to_their_containers() {
     let font = &container.members[1];
     assert_eq!(font.id, "fonts/main");
     let ContentDiff::Container(font) = &font.content else {
-        panic!("an embedded WOFF2 compares glyph by glyph: {:?}", font.content);
+        panic!(
+            "an embedded WOFF2 compares glyph by glyph: {:?}",
+            font.content
+        );
     };
     assert_eq!(font.kind, ContainerKind::Font);
     assert!(

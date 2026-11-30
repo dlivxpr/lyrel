@@ -143,12 +143,20 @@ fn compare_member(
     if pdf::is_pdf(old) || pdf::is_pdf(new) {
         let container = pdf::compare(before.unwrap_or_default(), after.unwrap_or_default());
         let cost = container_work(&container);
-        return bounded_preview(ContentDiff::Container(Box::new(container)), cost, preview_work);
+        return bounded_preview(
+            ContentDiff::Container(Box::new(container)),
+            cost,
+            preview_work,
+        );
     }
     if font::is_font(old) || font::is_font(new) {
         let container = font::compare(old, new);
         let cost = container_work(&container);
-        return bounded_preview(ContentDiff::Container(Box::new(container)), cost, preview_work);
+        return bounded_preview(
+            ContentDiff::Container(Box::new(container)),
+            cost,
+            preview_work,
+        );
     }
     // Size and frame metadata price the comparison before any pixel is
     // decoded; an over-budget member degrades without doing the work.
@@ -252,12 +260,11 @@ fn container_work(container: &ContentContainer) -> usize {
     container.members.iter().fold(0usize, |work, member| {
         let member_work = match &member.content {
             ContentDiff::Picture(picture) => picture_work(picture),
-            ContentDiff::Animation(animation) => animation
-                .steps()
-                .iter()
-                .fold(0usize, |work, step| {
+            ContentDiff::Animation(animation) => {
+                animation.steps().iter().fold(0usize, |work, step| {
                     work.saturating_add(picture_work(step.picture()))
-                }),
+                })
+            }
             ContentDiff::Container(nested) => container_work(nested),
             ContentDiff::Code(code) => code.before.len() + code.after.len(),
             ContentDiff::Binary(_) | ContentDiff::Notice(_) => 0,

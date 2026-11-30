@@ -76,12 +76,7 @@ impl<'a> Outlines<'a> {
         self.draw_metered(id, pen, false)
     }
 
-    fn draw_metered(
-        &mut self,
-        id: GlyphId,
-        pen: &mut impl OutlinePen,
-        meter: bool,
-    ) -> Option<()> {
+    fn draw_metered(&mut self, id: GlyphId, pen: &mut impl OutlinePen, meter: bool) -> Option<()> {
         let Some(glyph) = self.glyphs.get(skrifa::GlyphId::new(u32::from(id.0))) else {
             // A glyph may be intentionally empty (for example a space).
             return self.glyphs.format().map(|_| ());

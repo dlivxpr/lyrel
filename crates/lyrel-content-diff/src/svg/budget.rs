@@ -91,8 +91,7 @@ mod tests {
     #[test]
     fn text_beyond_the_glyph_budget_is_refused_before_layout() {
         let text = "glyph".repeat(20_000);
-        let source =
-            format!("<svg xmlns='http://www.w3.org/2000/svg'><text>{text}</text></svg>");
+        let source = format!("<svg xmlns='http://www.w3.org/2000/svg'><text>{text}</text></svg>");
         let xml = roxmltree::Document::parse(&source).unwrap();
         assert_eq!(check_source(&xml), Err(SvgVisualFailure::SafetyLimit));
 
