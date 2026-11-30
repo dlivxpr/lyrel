@@ -2787,6 +2787,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchHeadingInstantDefinitionsTruncated => {
             "Definitions · Quick Match (truncated)"
         }
+        L10nKey::SearchHeadingInstantUsages => "Usages · Quick Match",
+        L10nKey::SearchHeadingInstantUsagesTruncated => "Usages · Quick Match (truncated)",
         L10nKey::CmdEditorGoBack => "Editor: Go Back",
         L10nKey::CmdEditorGoForward => "Editor: Go Forward",
         L10nKey::CmdEditorSplitRight => "Editor: Split Right",

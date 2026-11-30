@@ -166,6 +166,12 @@ impl EditorPanelState {
     }
 
     /// ⇧F12: every reference to the symbol under the cursor.
+    ///
+    /// Routes to the attached LSP server when it is ready and not indexing,
+    /// trusting its authoritative response (including empty results). Otherwise
+    /// serves Instant Navigation Find Usages immediately — while still
+    /// triggering `lsp_opt_in_if_on_demand` in parallel for `OnDemand`
+    /// workspaces.
     pub fn lsp_find_references(
         &mut self,
         code: &TabCode,
@@ -175,59 +181,117 @@ impl EditorPanelState {
         let Some(f) = self.active_lsp_file(code) else {
             return;
         };
-        let (text, offset) = {
+        self.lsp_opt_in_if_on_demand(&f, cx);
+        if let Some((f, doc)) = self.lsp_ready_for(code, LspCapability::References, window, cx) {
+            let (text, offset) = {
+                let state = f.input.read(cx);
+                (state.text().clone(), state.cursor())
+            };
+            self.lsp_references_task = None;
+            let request =
+                doc.client
+                    .request::<lsp_types::request::References>(lsp_types::ReferenceParams {
+                        text_document_position: lsp_types::TextDocumentPositionParams::new(
+                            lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
+                            convert::offset_to_lsp(&text, offset, doc.encoding),
+                        ),
+                        work_done_progress_params: Default::default(),
+                        partial_result_params: Default::default(),
+                        context: lsp_types::ReferenceContext {
+                            include_declaration: true,
+                        },
+                    });
+            let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
+            let sep = host.separator();
+            self.lsp_references_task = Some(cx.spawn_in(window, async move |editor, cx| {
+                let locations = match request.await {
+                    Ok(locations) => locations.unwrap_or_default(),
+                    Err(e) => {
+                        log::debug!("lsp: references: {e:#}");
+                        return;
+                    }
+                };
+                let places = locations
+                    .into_iter()
+                    .filter_map(|l| {
+                        Some((super::uri_to_path_for_host(&l.uri, sep)?, l.range.start))
+                    })
+                    .collect();
+                let _ = editor.update_in(cx, |editor, window, cx| {
+                    editor.lsp_show_places(
+                        host,
+                        L10nKey::SearchHeadingReferences,
+                        places,
+                        encoding,
+                        root,
+                        window,
+                        cx,
+                    )
+                });
+            }));
+            return;
+        }
+        self.instant_find_usages(code, f, window, cx);
+    }
+
+    pub(crate) fn instant_find_usages(
+        &mut self,
+        code: &TabCode,
+        f: crate::code_editor::LspFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, cursor) = {
             let state = f.input.read(cx);
             (state.text().clone(), state.cursor())
         };
-        let Some(doc) = LspStore::context_for_capability(
-            f.host.id(),
-            &f.path,
-            f.id,
-            LspCapability::References,
-            Freshen::Text(&text),
-            Some(window.window_handle()),
-            cx,
-        ) else {
+        let Some(symbol) = crate::instant_nav::symbol_at_cursor(&text, cursor, f.language.as_ref())
+        else {
             return;
         };
+        let current = crate::instant_nav::OpenBufferSnapshot {
+            path: f.path.clone(),
+            language: f.language.to_string(),
+            text,
+        };
+        let open_buffers = self.instant_nav_open_buffers(f.host.id(), cx);
+        let roots = self.instant_nav_roots(code, &f, cx);
+        let display_root = roots
+            .first()
+            .cloned()
+            .or_else(|| f.path.parent().map(PathBuf::from))
+            .unwrap_or_default();
+        let host = f.host.clone();
+        let limits = self.instant_nav_limits;
+
         self.lsp_references_task = None;
-        let request =
-            doc.client
-                .request::<lsp_types::request::References>(lsp_types::ReferenceParams {
-                    text_document_position: lsp_types::TextDocumentPositionParams::new(
-                        lsp_types::TextDocumentIdentifier::new(doc.uri.clone()),
-                        convert::offset_to_lsp(&text, offset, doc.encoding),
-                    ),
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: lsp_types::ReferenceContext {
-                        include_declaration: true,
-                    },
-                });
-        let (host, encoding, root) = (doc.host.clone(), doc.encoding, doc.root.clone());
-        let sep = host.separator();
         self.lsp_references_task = Some(cx.spawn_in(window, async move |editor, cx| {
-            let locations = match request.await {
-                Ok(locations) => locations.unwrap_or_default(),
-                Err(e) => {
-                    log::debug!("lsp: references: {e:#}");
-                    return;
-                }
+            let result = cx
+                .background_spawn(async move {
+                    crate::instant_nav::find_usages(
+                        &host,
+                        &roots,
+                        &current,
+                        &open_buffers,
+                        &symbol,
+                        &limits,
+                    )
+                })
+                .await;
+            if result.locations.is_empty() {
+                return;
+            }
+            let heading = if result.truncated {
+                L10nKey::SearchHeadingInstantUsagesTruncated
+            } else {
+                L10nKey::SearchHeadingInstantUsages
             };
-            let places = locations
-                .into_iter()
-                .filter_map(|l| Some((super::uri_to_path_for_host(&l.uri, sep)?, l.range.start)))
-                .collect();
-            let _ = editor.update_in(cx, |editor, window, cx| {
-                editor.lsp_show_places(
-                    host,
-                    L10nKey::SearchHeadingReferences,
-                    places,
-                    encoding,
-                    root,
-                    window,
-                    cx,
-                )
+            let _ = editor.update(cx, |_, cx| {
+                cx.emit(EditorPanelEvent::ShowLocations {
+                    heading,
+                    root: display_root,
+                    locations: result.locations,
+                });
             });
         }));
     }
