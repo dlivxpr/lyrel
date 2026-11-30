@@ -32,6 +32,45 @@ pub fn structured_diff(
     new: &str,
     preset: PaintingPreset,
 ) -> Result<StructuredDiff, ContentError> {
+    diff_presets(language, old, new, [preset]).map(|[diff]| diff)
+}
+
+/// Build both painting presets from one syntax parse and structural match.
+pub fn structured_diff_presets(
+    language: &str,
+    old: &str,
+    new: &str,
+) -> Result<[StructuredDiff; 2], ContentError> {
+    diff_presets(
+        language,
+        old,
+        new,
+        [PaintingPreset::Minimal, PaintingPreset::Full],
+    )
+}
+
+/// Exact line matches for a display projection. Alignment is monotonic and
+/// uses the same bounded sequence comparison as the structural matcher.
+pub fn aligned_lines(
+    old: &[&str],
+    new: &[&str],
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut matched = Vec::new();
+    Alignment::new().run(old, new, |op| {
+        let (tag, old, new) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            matched.push((old, new));
+        }
+    });
+    matched
+}
+
+fn diff_presets<const N: usize>(
+    language: &str,
+    old: &str,
+    new: &str,
+    presets: [PaintingPreset; N],
+) -> Result<[StructuredDiff; N], ContentError> {
     let spec = languages::spec(language).ok_or(ContentError::Unsupported)?;
     if old.len().max(new.len()) > MAX_STRUCTURED_BYTES {
         return Err(ContentError::OverBudget("2 MiB"));
@@ -42,16 +81,18 @@ pub fn structured_diff(
     {
         return Err(ContentError::OverBudget("20,000 lines"));
     }
-    let mut diff = StructuredDiff {
+    let output = |preset, magnitude, large_residual, operations| StructuredDiff {
         version: STRUCTURED_DIFF_VERSION,
         language: spec.name.to_owned(),
         preset,
-        magnitude: ChangeMagnitude::Unchanged,
-        large_residual: false,
-        operations: Vec::new(),
+        magnitude,
+        large_residual,
+        operations,
     };
     if old == new {
-        return Ok(diff);
+        return Ok(
+            presets.map(|preset| output(preset, ChangeMagnitude::Unchanged, false, Vec::new()))
+        );
     }
     let line_endings = crlf_bytes(old).eq(crlf_bytes(new));
     let blank = old.trim().is_empty() && new.trim().is_empty();
@@ -63,52 +104,55 @@ pub fn structured_diff(
         syntax::parse(&mut parser, old).and_then(|tree| Syntax::collect(&tree, spec, old));
     let new_syntax =
         syntax::parse(&mut parser, new).and_then(|tree| Syntax::collect(&tree, spec, new));
-    let mut painting = Painting::new(old, new, preset);
     let mut align = Alignment::new();
-    let magnitude = if let (Some(old), Some(new)) = (old_syntax, new_syntax) {
-        let matches = Matches::structural(&old, &new, &mut align);
+    let syntax = old_syntax.zip(new_syntax);
+    let (magnitude, large_residual, matched) = if let Some((old, new)) = &syntax {
+        let matches = Matches::structural(old, new, &mut align);
         let moves = matches
             .as_ref()
-            .map_or_else(Vec::new, |matches| matches.moves(&old, &new));
-        diff.large_residual = matches.is_none();
-        let mut matches = matches.unwrap_or_else(|| residual_matches(&old, &new, &mut align));
-        matches.reconcile_mapping_separators(&old, &new, &moves);
-        painting.syntax(&old, &new, &matches, &moves, &mut align);
-        magnitude(&old, &new, &matches, &moves)
+            .map_or_else(Vec::new, |matches| matches.moves(old, new));
+        let large_residual = matches.is_none();
+        let mut matches = matches.unwrap_or_else(|| residual_matches(old, new, &mut align));
+        matches.reconcile_mapping_separators(old, new, &moves);
+        (
+            magnitude(old, new, &matches, &moves),
+            large_residual,
+            Some((matches, moves)),
+        )
     } else {
-        diff.large_residual = !blank;
-        let a = DiffSide {
-            range: ByteRange {
-                start: 0,
-                end: old.len(),
-            },
-            declaration: None,
-        };
-        let b = DiffSide {
-            range: ByteRange {
-                start: 0,
-                end: new.len(),
-            },
-            declaration: None,
-        };
-        painting.segments(a, b, &mut align, true);
-        if blank {
-            ChangeMagnitude::WhitespaceOnly
-        } else {
-            ChangeMagnitude::Edited
-        }
+        (ChangeMagnitude::Edited, !blank, None)
     };
-    diff.magnitude = if line_endings {
+    let magnitude = if line_endings {
         ChangeMagnitude::LineEndingOnly
     } else if blank {
         ChangeMagnitude::WhitespaceOnly
     } else {
         magnitude
     };
-    diff.large_residual |= align.degraded;
-    diff.operations = painting.operations;
-    diff.operations.sort_unstable_by_key(operation_order);
-    Ok(diff)
+    Ok(presets.map(|preset| {
+        let mut paint_align = align;
+        let mut painting = Painting::new(old, new, preset);
+        if let (Some((old, new)), Some((matches, moves))) = (&syntax, &matched) {
+            painting.syntax(old, new, matches, moves, &mut paint_align);
+        } else {
+            let side = |text: &str| DiffSide {
+                range: ByteRange {
+                    start: 0,
+                    end: text.len(),
+                },
+                declaration: None,
+            };
+            painting.segments(side(old), side(new), &mut paint_align, true);
+        }
+        let mut operations = painting.operations;
+        operations.sort_unstable_by_key(operation_order);
+        output(
+            preset,
+            magnitude,
+            large_residual || paint_align.degraded,
+            operations,
+        )
+    }))
 }
 
 fn residual_matches(old: &Syntax<'_>, new: &Syntax<'_>, align: &mut Alignment) -> Matches {

@@ -384,6 +384,9 @@ pub struct Config {
     /// `diffEditor.renderSideBySide` makes.
     #[serde(default, deserialize_with = "de_lenient")]
     pub diff_view: DiffViewMode,
+    /// How much detail to paint in the content-aware code view.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub diff_content_preset: DiffContentPreset,
     /// How the code / diff surface shares the window with the terminal — for a
     /// tab that has not been told otherwise. The choice itself is per tab, made
     /// on the document header's context menu; this is the value a fresh tab
@@ -1165,6 +1168,7 @@ impl Default for Config {
             right_panel_width: default_right_panel_width(),
             right_panel_tab: RightPanelTab::Info,
             diff_view: DiffViewMode::Split,
+            diff_content_preset: DiffContentPreset::Minimal,
             document_layout: DocumentLayout::default(),
             document_ratio: default_document_ratio(),
             scm_graph_expanded: false,
@@ -2133,6 +2137,15 @@ pub enum DiffViewMode {
     Content,
 }
 
+/// The saved painting preference for Content-Aware Diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffContentPreset {
+    #[default]
+    Minimal,
+    Full,
+}
+
 /// The detail panel's resting width: the v4 design's 280px column, which is
 /// what its insets (12px lists, 20px text) and the tab row were drawn against.
 fn default_right_panel_width() -> f32 {
@@ -2411,6 +2424,36 @@ mod tests {
                     .motion_preference,
                 mode
             );
+        }
+    }
+
+    #[test]
+    fn diff_content_preset_defaults_and_round_trips_leniently() {
+        let default = Config::default();
+        assert_eq!(default.diff_view, DiffViewMode::Split);
+        assert_eq!(default.diff_content_preset, DiffContentPreset::Minimal);
+        for input in [
+            "{}",
+            r#"{"diff_content_preset": "future"}"#,
+            r#"{"diff_content_preset": 9}"#,
+        ] {
+            let config: Config = serde_json::from_str(input).unwrap();
+            assert_eq!(config.diff_content_preset, DiffContentPreset::Minimal);
+            assert_eq!(config.diff_view, DiffViewMode::Split);
+        }
+        for (preset, name) in [
+            (DiffContentPreset::Minimal, "minimal"),
+            (DiffContentPreset::Full, "full"),
+        ] {
+            let config = Config {
+                diff_content_preset: preset,
+                ..default.clone()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["diff_content_preset"], name);
+            let reloaded: Config = serde_json::from_value(json).unwrap();
+            assert_eq!(reloaded.diff_content_preset, preset);
+            assert_eq!(reloaded.diff_view, DiffViewMode::Split);
         }
     }
 

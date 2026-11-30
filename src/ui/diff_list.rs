@@ -12,17 +12,17 @@
 //! it takes an index, not a tree. So the tree is flattened here, once per
 //! change to what is on screen.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, ops::Range};
 
 use gpui_kit::SharedString;
 
-use crate::ui::content_diff::{ContentFailure, ContentFile, ContentState};
-use crate::ui::diff_rows::{RowId, SplitRow, UnifiedRow, split_hunk, unified_rows};
+use crate::ui::content_diff::{ContentFailure, ContentState};
+use crate::ui::diff_code::{CodeDiff, code_mode, code_row_id};
+use crate::ui::diff_rows::{RowId, Side, SplitRow, UnifiedRow, split_hunk, unified_rows};
 use crate::ui::scm::diff::{
-    AUTO_COLLAPSE_LINES, DiffLine, DiffSnapshot, FileDiff, FileStatus, LineKind,
-    MAX_RENDERED_FILES, Truncation,
+    AUTO_COLLAPSE_LINES, DiffSnapshot, FileDiff, FileStatus, MAX_RENDERED_FILES, Truncation,
 };
-use lyrel_content_diff::{BlockKind, Item, LineSpan};
+use lyrel_content_diff::ChangeMagnitude;
 use lyrel_core::core::config::DiffViewMode;
 use lyrel_ui_base::i18n::L10nKey;
 
@@ -41,6 +41,7 @@ pub(crate) struct FileHead {
     pub(crate) added: u32,
     pub(crate) removed: u32,
     pub(crate) binary: bool,
+    pub(crate) magnitude: Option<ChangeMagnitude>,
     pub(crate) expandable: bool,
     pub(crate) expanded: bool,
 }
@@ -97,68 +98,26 @@ pub(crate) enum DiffRow {
     MoreUntracked {
         rest: usize,
     },
-    /// A content-aware block header: what the block is, where it was, where
-    /// it is, and how to reach the other side.
-    ContentBlock(ContentHead),
-    /// An old-side position a block moved away from, jumpable to the block.
-    ContentAnchor(ContentAnchorHead),
-    /// A run of unchanged block lines the content view folded away.
+    ContentDeclaration(SharedString),
     ContentElided {
-        count: usize,
+        path: SharedString,
+        pairs: Range<usize>,
     },
-    /// One line of a content-aware block's inner diff, in either column.
     ContentSplit {
-        row: SplitRow,
+        old: Option<usize>,
+        new: Option<usize>,
         at: RowAt,
     },
-    /// One line of a content-aware block's inner diff, single-column.
     ContentUnified {
-        row: UnifiedRow,
+        old: Option<usize>,
+        new: Option<usize>,
+        side: Side,
+        single_side: bool,
         at: RowAt,
     },
     /// An aside in the content card: reading, or why the line diff is
     /// standing in for the structural view.
     ContentStatus(L10nKey),
-}
-
-/// Row id fields for the two non-line rows of a content item. Both live on
-/// the item's own hunk index; their `row` values are outside any real line
-/// index so a jump target can never collide with a selectable line.
-pub(crate) const CONTENT_HEADER_ROW: usize = usize::MAX;
-pub(crate) const CONTENT_ANCHOR_ROW: usize = usize::MAX - 1;
-
-/// Everything a content-aware block header draws.
-#[derive(PartialEq, Eq)]
-pub(crate) struct ContentHead {
-    /// Position in the file's structural items; the hunk index of its lines.
-    pub(crate) index: usize,
-    pub(crate) path: SharedString,
-    pub(crate) kind: BlockKind,
-    pub(crate) label: &'static str,
-    pub(crate) name: Option<String>,
-    pub(crate) old: Option<LineSpan>,
-    pub(crate) new: Option<LineSpan>,
-    /// Only formatting differs; the header says so instead of drawing lines.
-    pub(crate) formatting_only: bool,
-    /// How many inner rows follow; zero means a header-only block.
-    pub(crate) edits: usize,
-    /// The source anchor to jump to, for a block that left its old position.
-    pub(crate) jump: Option<RowId>,
-    /// The first row of the file's content sequence.
-    pub(crate) leads: bool,
-}
-
-/// An old-side anchor row for a block that moved away.
-#[derive(PartialEq, Eq)]
-pub(crate) struct ContentAnchorHead {
-    pub(crate) index: usize,
-    pub(crate) path: SharedString,
-    pub(crate) label: &'static str,
-    pub(crate) name: Option<String>,
-    pub(crate) old: LineSpan,
-    pub(crate) new_start: u32,
-    /// The block header this anchor jumps to.
-    pub(crate) jump: RowId,
 }
 
 /// Which rows a file's content-aware card draws.
@@ -168,8 +127,7 @@ pub(crate) struct ContentAnchorHead {
 pub(crate) struct ContentViews<'a> {
     /// Per-file structural state, keyed by path.
     pub(crate) states: &'a HashMap<String, ContentState>,
-    /// The layout the blocks' inner lines use: `Split` when the surface is
-    /// wide enough for a paired view, `Unified` in a narrow dock.
+    /// Split at ordinary widths and unified in a narrow dock.
     pub(crate) inner: DiffViewMode,
 }
 
@@ -245,17 +203,19 @@ pub(crate) fn preview_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> 
     file_rows(usize::MAX, file, true, mode, &ContentViews::default())
 }
 
-/// The content-aware card for a focused untracked file: the file header plus
-/// its structural blocks. `usize::MAX` keeps its element ids clear of the
-/// real list's, as [`preview_rows`] does.
+/// The continuous code view for a focused untracked file.
 pub(crate) fn content_preview_rows(
     path: &str,
     state: &ContentState,
     inner: DiffViewMode,
 ) -> Vec<DiffRow> {
-    let (added, removed) = match state {
-        ContentState::Ready(cf) => (cf.file.added, cf.file.removed),
-        _ => (0, 0),
+    let (added, status, magnitude) = match state {
+        ContentState::Ready(cf) => (
+            cf.code.line_count(Side::New) as u32,
+            cf.status,
+            Some(cf.code.magnitude()),
+        ),
+        _ => (0, FileStatus::Added, None),
     };
     // An untracked binary file has no textual comparison; the header's
     // binary badge is the existing indication, exactly as in the line view.
@@ -264,16 +224,17 @@ pub(crate) fn content_preview_rows(
         index: usize::MAX,
         path: path.to_string(),
         shown_path: path.to_string(),
-        status: FileStatus::Added,
+        status,
         added,
-        removed,
+        removed: 0,
         binary,
+        magnitude,
         expandable: false,
         expanded: true,
     })];
     match state {
         ContentState::Ready(cf) => {
-            rows.extend(content_rows(usize::MAX, path, cf, inner));
+            rows.extend(content_rows(path, &cf.code, inner));
         }
         ContentState::Failed(ContentFailure::Binary) => {}
         ContentState::Failed(reason) => {
@@ -316,12 +277,20 @@ fn file_rows(
         added: file.added,
         removed: file.removed,
         binary: file.binary,
+        magnitude: if mode == DiffViewMode::Content {
+            match content.states.get(&file.path) {
+                Some(ContentState::Ready(cf)) => Some(cf.code.magnitude()),
+                _ => None,
+            }
+        } else {
+            None
+        },
         expandable,
         expanded,
     })];
 
     if expanded && mode == DiffViewMode::Content {
-        rows.extend(content_file_rows(index, file, content));
+        rows.extend(content_file_rows(file, content));
         return rows;
     }
 
@@ -367,10 +336,8 @@ fn hunk_rows(file: &FileDiff, mode: DiffViewMode) -> Vec<DiffRow> {
     rows
 }
 
-/// One file's content-aware card: the block sequence, or the explanation and
-/// the ordinary line diff when the structural view cannot be produced. The
-/// configured mode is never changed by a fallback.
-fn content_file_rows(index: usize, file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow> {
+/// A structural code view, or the line diff with its fallback explanation.
+fn content_file_rows(file: &FileDiff, content: &ContentViews<'_>) -> Vec<DiffRow> {
     // A binary file has no textual versions to compare, and no content read
     // is dispatched for it: the file header's binary indication is the whole
     // card, exactly as in the line views. Without this the card would claim
@@ -383,7 +350,7 @@ fn content_file_rows(index: usize, file: &FileDiff, content: &ContentViews<'_>) 
         _ => DiffViewMode::Split,
     };
     match content.states.get(&file.path) {
-        Some(ContentState::Ready(cf)) => content_rows(index, &file.path, cf, inner),
+        Some(ContentState::Ready(cf)) => content_rows(&file.path, &cf.code, file_mode(file, inner)),
         Some(ContentState::Failed(reason)) => {
             let mut rows = vec![DiffRow::ContentStatus(reason.message())];
             // A supplied patch has no versions to read, so its fallback is
@@ -406,193 +373,99 @@ fn content_file_rows(index: usize, file: &FileDiff, content: &ContentViews<'_>) 
     }
 }
 
-/// The block sequence of one file's structural comparison.
-fn content_rows(index: usize, path: &str, cf: &ContentFile, inner: DiffViewMode) -> Vec<DiffRow> {
-    let _ = index;
-    let path = SharedString::from(path.to_string());
-    // A move is two items: the block at its new position and the source
-    // anchor at the position it left. Each side's jump names the OTHER
-    // item's index, so pair them before any row is built — the anchor by
-    // the new start it points at, the block by the old start it left. A
-    // miss is impossible by construction (the matcher emits the two
-    // together) and lands on a row no jump target matches, a no-op rather
-    // than a jump to the wrong block.
-    let mut block_at_new_start: HashMap<u32, usize> = HashMap::new();
-    let mut anchor_at_old_start: HashMap<u32, usize> = HashMap::new();
-    for (item_ix, item) in cf.diff.items.iter().enumerate() {
-        match item {
-            Item::Source { old, .. } => {
-                anchor_at_old_start.insert(old.start, item_ix);
-            }
-            Item::Block(block)
-                if matches!(block.kind, BlockKind::Moved | BlockKind::MovedEdited) =>
-            {
-                if let Some(new) = block.new {
-                    block_at_new_start.insert(new.start, item_ix);
-                }
-            }
-            Item::Block(_) => {}
-        }
-    }
-    let mut rows: Vec<DiffRow> = Vec::new();
-    for (item_ix, item) in cf.diff.items.iter().enumerate() {
-        match item {
-            Item::Source {
-                label,
-                name,
-                old,
-                new_start,
-            } => rows.push(DiffRow::ContentAnchor(ContentAnchorHead {
-                index: item_ix,
-                path: path.clone(),
-                label,
-                name: name.clone(),
-                old: *old,
-                new_start: *new_start,
-                jump: RowId {
-                    hunk: block_at_new_start
-                        .get(new_start)
-                        .copied()
-                        .unwrap_or(item_ix),
-                    row: CONTENT_HEADER_ROW,
-                },
-            })),
-            Item::Block(block) => {
-                let moved = matches!(block.kind, BlockKind::Moved | BlockKind::MovedEdited);
-                rows.push(DiffRow::ContentBlock(ContentHead {
-                    index: item_ix,
-                    path: path.clone(),
-                    kind: block.kind,
-                    label: block.label,
-                    name: block.name.clone(),
-                    old: block.old,
-                    new: block.new,
-                    formatting_only: block.formatting_only,
-                    edits: block.edits.len(),
-                    jump: moved.then(|| {
-                        let anchor = block
-                            .old
-                            .and_then(|old| anchor_at_old_start.get(&old.start).copied());
-                        RowId {
-                            hunk: anchor.unwrap_or(item_ix),
-                            row: CONTENT_ANCHOR_ROW,
-                        }
-                    }),
-                    leads: rows.is_empty(),
-                }));
-                if let Some(hunk) = cf.file.hunks.get(item_ix)
-                    && !hunk.lines.is_empty()
-                {
-                    rows.extend(content_line_rows(&hunk.lines, item_ix, &path, inner));
-                }
-            }
-        }
-    }
-    rows
-}
-
-/// How many unchanged lines the content view keeps at each end of a folded
-/// run — the same three lines of context git shows around a hunk.
+/// Leave three context lines on either end of each contiguous hunk. The
+/// folded intervals retain their full pair coordinates for later expansion.
 const CONTENT_CONTEXT: usize = 3;
 
-/// One block's inner rows, with long unchanged runs folded into a labelled
-/// marker. Row ids keep pointing at the hunk's own line indices, so copy
-/// reads the file's text rather than anything this fold invented.
-fn content_line_rows(
-    lines: &[DiffLine],
-    item_ix: usize,
-    path: &SharedString,
-    inner: DiffViewMode,
-) -> Vec<DiffRow> {
-    let elided = elided_context(lines);
-    let at = |row| RowAt {
-        path: path.clone(),
-        id: RowId { hunk: item_ix, row },
-    };
-    // Build the rows from the whole line list first: the pairing between
-    // removals and additions (and the `line` index each cell carries) is
-    // computed over the block as it really is, and the fold only removes
-    // whole unchanged rows afterwards.
-    let built: Vec<DiffRow> = match inner {
-        DiffViewMode::Unified => unified_rows(lines)
-            .into_iter()
-            .enumerate()
-            .map(|(r, row)| DiffRow::ContentUnified { row, at: at(r) })
-            .collect(),
-        _ => split_hunk(lines)
-            .into_iter()
-            .enumerate()
-            .map(|(r, row)| DiffRow::ContentSplit { row, at: at(r) })
-            .collect(),
-    };
-    let mut rows = Vec::with_capacity(built.len());
-    let mut pending = 0usize;
-    let mut kept_any = false;
-    for row in built {
-        let hidden = match &row {
-            DiffRow::ContentSplit { row, .. } => {
-                let line = row
-                    .left
-                    .as_ref()
-                    .filter(|cell| !cell.changed)
-                    .map(|cell| cell.line);
-                line.is_some_and(|line| elided.contains(&line))
-                    && row.right.as_ref().is_none_or(|cell| !cell.changed)
-            }
-            DiffRow::ContentUnified { row, .. } => {
-                row.kind == LineKind::Context && elided.contains(&row.line)
-            }
-            _ => false,
-        };
-        if hidden {
-            pending += 1;
+pub(super) fn content_rows(path: &str, code: &CodeDiff, inner: DiffViewMode) -> Vec<DiffRow> {
+    let path: SharedString = path.to_owned().into();
+    let pairs = code.pairs();
+    let single_side = code.single_side().is_some();
+    let split = code_mode(code, inner) == DiffViewMode::Split;
+    let mut hunks: Vec<Range<usize>> = Vec::new();
+    for (index, pair) in pairs.iter().copied().enumerate() {
+        if !code.changed(pair) {
             continue;
         }
-        // A marker only between drawn rows: the block header already names
-        // the span, so leading and trailing folds need no note of their own.
-        if pending > 0 && kept_any {
-            rows.push(DiffRow::ContentElided { count: pending });
+        let start = index.saturating_sub(CONTENT_CONTEXT);
+        let end = (index + CONTENT_CONTEXT + 1).min(pairs.len());
+        if let Some(hunk) = hunks.last_mut()
+            && hunk.end >= start
+        {
+            hunk.end = end;
+        } else {
+            hunks.push(start..end);
         }
-        pending = 0;
-        kept_any = true;
-        rows.push(row);
     }
-    rows
-}
-
-/// The context line indices a block's fold removes: the middle of every
-/// unchanged run longer than twice [`CONTENT_CONTEXT`], and all but the last
-/// (or first) few lines of a run that touches the block's start (or end).
-fn elided_context(lines: &[DiffLine]) -> HashSet<usize> {
-    let mut elided = HashSet::new();
-    let changed: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.kind != LineKind::Context)
-        .map(|(ix, _)| ix)
-        .collect();
-    let (Some(first), Some(last)) = (changed.first(), changed.last()) else {
-        return elided;
-    };
-    // Leading context: keep the last `CONTENT_CONTEXT` lines before the first
-    // change.
-    for ix in 0..first.saturating_sub(CONTENT_CONTEXT) {
-        elided.insert(ix);
-    }
-    // Trailing context: keep the first `CONTENT_CONTEXT` after the last.
-    for ix in (last + 1 + CONTENT_CONTEXT)..lines.len() {
-        elided.insert(ix);
-    }
-    // Runs between two changes.
-    for window in changed.windows(2) {
-        let (from, to) = (window[0] + 1, window[1]);
-        if to.saturating_sub(from) > CONTENT_CONTEXT * 2 {
-            for ix in (from + CONTENT_CONTEXT)..(to - CONTENT_CONTEXT) {
-                elided.insert(ix);
+    let mut rows = Vec::new();
+    let mut previous_end = 0;
+    for hunk in hunks {
+        if previous_end < hunk.start {
+            rows.push(DiffRow::ContentElided {
+                path: path.clone(),
+                pairs: previous_end..hunk.start,
+            });
+        }
+        if let Some(header) = code.declaration(hunk.clone()) {
+            let mut lines = header.lines().map(str::trim);
+            let mut signature = lines.next().unwrap_or_default().to_owned();
+            for line in lines {
+                signature.push(' ');
+                signature.push_str(line);
+            }
+            rows.push(DiffRow::ContentDeclaration(signature.into()));
+        }
+        previous_end = hunk.end;
+        for index in hunk {
+            let pair = pairs[index];
+            let at = |second| RowAt {
+                path: path.clone(),
+                id: code_row_id(index, second),
+            };
+            let (old, new) = (pair.old, pair.new);
+            if split {
+                rows.push(DiffRow::ContentSplit {
+                    old,
+                    new,
+                    at: at(false),
+                });
+            } else if !code.changed(pair) {
+                rows.push(DiffRow::ContentUnified {
+                    old,
+                    new,
+                    side: Side::New,
+                    single_side,
+                    at: at(false),
+                });
+            } else {
+                if old.is_some() {
+                    rows.push(DiffRow::ContentUnified {
+                        old,
+                        new: None,
+                        side: Side::Old,
+                        single_side,
+                        at: at(false),
+                    });
+                }
+                if new.is_some() {
+                    rows.push(DiffRow::ContentUnified {
+                        old: None,
+                        new,
+                        side: Side::New,
+                        single_side,
+                        at: at(old.is_some()),
+                    });
+                }
             }
         }
     }
-    elided
+    if previous_end < pairs.len() {
+        rows.push(DiffRow::ContentElided {
+            path,
+            pairs: previous_end..pairs.len(),
+        });
+    }
+    rows
 }
 
 fn untracked_rows(snap: &DiffSnapshot) -> Vec<DiffRow> {
@@ -765,8 +638,7 @@ mod tests {
                 DiffRow::UntrackedHeader { .. } => "untracked-header",
                 DiffRow::Untracked { .. } => "untracked",
                 DiffRow::MoreUntracked { .. } => "more-untracked",
-                DiffRow::ContentBlock(_) => "content-block",
-                DiffRow::ContentAnchor(_) => "content-anchor",
+                DiffRow::ContentDeclaration(_) => "content-declaration",
                 DiffRow::ContentElided { .. } => "content-elided",
                 DiffRow::ContentSplit { .. } => "content-split",
                 DiffRow::ContentUnified { .. } => "content-unified",

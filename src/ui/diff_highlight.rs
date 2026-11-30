@@ -9,12 +9,14 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::{HighlightStyle, StyledText};
+use gpui_kit::{App, HighlightStyle, Hsla, StyledText};
 use lyrel_workbench_editor::code_editor::{detect_language_from_shebang, language_for_path};
 use lyrel_workbench_editor::highlighter::{has_highlighter, highlight_code_lines};
 
 use crate::ui::content_diff::ContentFile;
+use crate::ui::diff_code::{LinePaint, PaintRole};
 use crate::ui::diff_rows::{Side, expand_tabs};
 use crate::ui::scm::diff::{FileDiff, Hunk, LineKind};
 
@@ -181,6 +183,99 @@ pub(crate) fn build_styled_diff_text(
     } else {
         StyledText::new(rendered_text).with_highlights(shifted)
     }
+}
+
+impl PaintRole {
+    pub(super) fn color(self, cx: &App) -> Hsla {
+        match self {
+            Self::Insert => cx.theme().success,
+            Self::Delete => cx.theme().danger,
+            Self::Update => cx.theme().warning,
+            Self::Move => cx.theme().info,
+        }
+    }
+}
+
+/// Compose backgrounds with syntax at the union of their boundaries. Move
+/// paint sits below any individual edit it contains.
+pub(super) fn content_runs(
+    raw: &str,
+    syntax: &[HighlightRun],
+    paint: &LinePaint,
+    cx: &App,
+) -> LineHighlights {
+    if paint.spans.is_empty() {
+        return syntax.to_vec();
+    }
+    let mut events = Vec::with_capacity(paint.spans.len() * 2);
+    for span in &paint.spans {
+        events.push((span.range.start, span.role, true));
+        events.push((span.range.end, span.role, false));
+    }
+    events.sort_unstable();
+    let mut events = events.into_iter().peekable();
+    let mut counts = [0usize; 4];
+    let roles = [
+        PaintRole::Move,
+        PaintRole::Insert,
+        PaintRole::Delete,
+        PaintRole::Update,
+    ];
+    let tab_extra = TAB_WIDTH - 1;
+    let mut raw_cursor = 0;
+    let mut extra = 0;
+    let mut position = 0;
+    let mut syntax = syntax.iter().peekable();
+    let mut runs = Vec::new();
+    while events.peek().is_some() || syntax.peek().is_some() {
+        let paint_boundary = events.peek().map_or(usize::MAX, |&(offset, _, _)| {
+            extra += raw.as_bytes()[raw_cursor..offset]
+                .iter()
+                .filter(|&&b| b == b'\t')
+                .count()
+                * tab_extra;
+            raw_cursor = offset;
+            offset + extra
+        });
+        let syntax_boundary = syntax.peek().map_or(usize::MAX, |(range, _)| {
+            if position < range.start {
+                range.start
+            } else {
+                range.end
+            }
+        });
+        let end = paint_boundary.min(syntax_boundary);
+        if position < end {
+            let mut style = syntax
+                .peek()
+                .and_then(|(range, style)| range.contains(&position).then_some(*style));
+            if let Some(index) = counts.iter().rposition(|&count| count != 0) {
+                style.get_or_insert_with(Default::default).background_color =
+                    Some(roles[index].color(cx).opacity(0.28));
+            }
+            if let Some(style) = style {
+                runs.push((position..end, style));
+            }
+            position = end;
+        }
+        if end == syntax_boundary
+            && syntax
+                .peek()
+                .is_some_and(|(range, _)| position == range.end)
+        {
+            syntax.next();
+        }
+        if end == paint_boundary
+            && let Some((_, role, starts)) = events.next()
+        {
+            if starts {
+                counts[role as usize] += 1;
+            } else {
+                counts[role as usize] -= 1;
+            }
+        }
+    }
+    runs
 }
 
 /// Highlights a full source text (used by content-aware Diff) into tab-expanded
@@ -487,8 +582,8 @@ impl DiffHighlightCache {
         }
         let computed = Arc::new(highlight_content_file(
             path,
-            &content.old_text,
-            &content.new_text,
+            content.code.text(Side::Old),
+            content.code.text(Side::New),
             theme.as_ref(),
         ));
         self.content.insert(key, Arc::clone(&computed));

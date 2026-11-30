@@ -6,6 +6,7 @@ use similar::{Algorithm, DiffOp, capture_diff_slices};
 const MYERS_WINDOW: usize = 24_000;
 const MYERS_TOTAL: usize = 2_000_000;
 
+#[derive(Clone, Copy)]
 pub(super) struct Alignment {
     remaining: usize,
     pub degraded: bool,

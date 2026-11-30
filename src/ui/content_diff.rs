@@ -12,14 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lyrel_content_diff::{
-    BlockKind, ContentError, EditKind, LineSpan, MAX_FILE_BYTES, StructuralDiff, language_for_path,
-    structural_diff,
-};
+use lyrel_content_diff::{ContentError, MAX_FILE_BYTES, language_for_path};
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
 
-use crate::ui::scm::diff::{DiffLine, DiffSource, FileDiff, FileStatus, Hunk, LineKind};
+use crate::ui::diff_code::CodeDiff;
+use crate::ui::scm::diff::{DiffSource, FileStatus};
 
 /// One version of the file on the owning Host.
 ///
@@ -93,8 +91,6 @@ pub(crate) enum ContentFailure {
     Binary,
     /// A byte, line, or item budget was exceeded.
     OverBudget,
-    /// The text did not parse cleanly.
-    ParseFailed,
     /// The Host could not supply the bytes.
     ReadFailed,
     /// The remote Host's server cannot send revision-addressed versions, so
@@ -109,25 +105,16 @@ impl ContentFailure {
             ContentFailure::PatchOnly => L10nKey::DiffContentPatchOnly,
             ContentFailure::Unsupported => L10nKey::DiffContentUnsupported,
             ContentFailure::OverBudget => L10nKey::DiffContentOverBudget,
-            ContentFailure::ParseFailed => L10nKey::DiffContentParseFailed,
             ContentFailure::Binary | ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
             ContentFailure::RemoteUnsupported => L10nKey::DiffContentRemoteUnsupported,
         }
     }
 }
 
-/// One file's structural comparison, ready to draw.
+/// A decoded comparison, ready to present.
 pub(crate) struct ContentFile {
-    /// The blocks' inner lines packaged as a patch file, so the row selection
-    /// and copy paths work unchanged. One hunk per [`Item`](lyrel_content_diff::Item),
-    /// in the same order, so a row id's `hunk` is the item index.
-    pub(crate) file: Arc<FileDiff>,
-    pub(crate) diff: Arc<StructuralDiff>,
-    /// The already-fetched full old and new file texts, retained so content-aware
-    /// Diff syntax highlighting preserves full-file multi-line context (comments,
-    /// strings) without issuing extra Git fetches.
-    pub(crate) old_text: Arc<str>,
-    pub(crate) new_text: Arc<str>,
+    pub(super) code: CodeDiff,
+    pub(super) status: FileStatus,
 }
 
 /// The content-aware state of one file in one overlay.
@@ -142,9 +129,7 @@ impl PartialEq for ContentState {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (ContentState::Loading, ContentState::Loading) => true,
-            (ContentState::Ready(a), ContentState::Ready(b)) => {
-                Arc::ptr_eq(a, b) || a.file == b.file
-            }
+            (ContentState::Ready(a), ContentState::Ready(b)) => Arc::ptr_eq(a, b),
             (ContentState::Failed(a), ContentState::Failed(b)) => a == b,
             _ => false,
         }
@@ -336,152 +321,22 @@ pub(crate) fn fetch_content(
     if is_binary(&old_bytes) || is_binary(&new_bytes) {
         return Err(ContentFailure::Binary);
     }
-    let old_text = String::from_utf8_lossy(&old_bytes).into_owned();
-    let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
+    let decode = |bytes| {
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    };
+    let old_text = decode(old_bytes);
+    let new_text = decode(new_bytes);
 
     let language = language_for_path(&plan.new_path)
         .or_else(|| language_for_path(&plan.old_path))
         .ok_or(ContentFailure::Unsupported)?;
-    let diff = structural_diff(language, &old_text, &new_text).map_err(|error| match error {
+    let code = CodeDiff::new(language, old_text, new_text).map_err(|error| match error {
         ContentError::Unsupported => ContentFailure::Unsupported,
         ContentError::Binary => ContentFailure::Binary,
         ContentError::OverBudget(_) => ContentFailure::OverBudget,
-        ContentError::ParseFailed => ContentFailure::ParseFailed,
     })?;
-
-    let file = synthesize_file(&plan.new_path, status, &diff, &old_text, &new_text);
-    Ok(ContentFile {
-        file: Arc::new(file),
-        diff: Arc::new(diff),
-        old_text: Arc::from(old_text),
-        new_text: Arc::from(new_text),
-    })
-}
-
-/// Package the structural blocks as a patch file: one hunk per display item,
-/// holding the block's inner lines in git order (removals before additions,
-/// context between). Header rows and source anchors are drawn by the content
-/// row builder from the structural model itself; their hunks are empty.
-fn synthesize_file(
-    path: &str,
-    status: FileStatus,
-    diff: &StructuralDiff,
-    old_text: &str,
-    new_text: &str,
-) -> FileDiff {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    let line_text = |lines: &[&str], no: u32| -> String {
-        lines
-            .get(no.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or_default()
-            .to_string()
-    };
-
-    let mut added = 0u32;
-    let mut removed = 0u32;
-    let mut hunks = Vec::with_capacity(diff.items.len());
-    for item in &diff.items {
-        let (old_span, new_span) = match item {
-            lyrel_content_diff::Item::Block(block) => (block.old, block.new),
-            lyrel_content_diff::Item::Source { old, .. } => (Some(*old), None),
-        };
-        let lines: Vec<DiffLine> = match item {
-            lyrel_content_diff::Item::Block(block) => block
-                .edits
-                .iter()
-                .map(|edit| {
-                    let (kind, text) = match edit.kind {
-                        EditKind::Context => (
-                            LineKind::Context,
-                            line_text(&new_lines, edit.new.unwrap_or(1)),
-                        ),
-                        EditKind::Removed => {
-                            removed += 1;
-                            (
-                                LineKind::Removed,
-                                line_text(&old_lines, edit.old.unwrap_or(1)),
-                            )
-                        }
-                        EditKind::Added => {
-                            added += 1;
-                            (
-                                LineKind::Added,
-                                line_text(&new_lines, edit.new.unwrap_or(1)),
-                            )
-                        }
-                    };
-                    DiffLine {
-                        kind,
-                        old_no: edit.old,
-                        new_no: edit.new,
-                        text,
-                    }
-                })
-                .collect(),
-            lyrel_content_diff::Item::Source { .. } => Vec::new(),
-        };
-        let header = match (old_span, new_span) {
-            (Some(old), Some(new)) => format!("@@ {} → {} @@", span_text(old), span_text(new)),
-            (None, Some(new)) => format!("@@ +{} @@", span_text(new)),
-            (Some(old), None) => format!("@@ -{} @@", span_text(old)),
-            (None, None) => String::new(),
-        };
-        hunks.push(Hunk { header, lines });
-    }
-    FileDiff {
-        path: path.to_string(),
-        old_path: None,
-        status,
-        added,
-        removed,
-        binary: false,
-        truncated: None,
-        hunks,
-    }
-}
-
-fn span_text(span: LineSpan) -> String {
-    match span.start == span.end {
-        true => span.start.to_string(),
-        false => format!("{}–{}", span.start, span.end),
-    }
-}
-
-/// The block-kind word for a header row.
-pub(crate) fn kind_label(kind: BlockKind) -> L10nKey {
-    match kind {
-        BlockKind::Moved | BlockKind::MovedEdited => L10nKey::DiffContentMoved,
-        BlockKind::Modified => L10nKey::DiffContentModified,
-        BlockKind::Added => L10nKey::DiffContentAdded,
-        BlockKind::Deleted => L10nKey::DiffContentDeleted,
-    }
-}
-
-/// The item-family word for a block header, localized.
-pub(crate) fn item_label(label: &str) -> L10nKey {
-    match label {
-        "function" => L10nKey::DiffContentItemFunction,
-        "method" => L10nKey::DiffContentItemMethod,
-        "class" => L10nKey::DiffContentItemClass,
-        "module" => L10nKey::DiffContentItemModule,
-        "struct" => L10nKey::DiffContentItemStruct,
-        "enum" => L10nKey::DiffContentItemEnum,
-        "trait" => L10nKey::DiffContentItemTrait,
-        "impl" => L10nKey::DiffContentItemImpl,
-        "type" => L10nKey::DiffContentItemType,
-        "constant" => L10nKey::DiffContentItemConstant,
-        "macro" => L10nKey::DiffContentItemMacro,
-        "key" => L10nKey::DiffContentItemKey,
-        "section" => L10nKey::DiffContentItemSection,
-        "import" => L10nKey::DiffContentItemImport,
-        "variable" => L10nKey::DiffContentItemVariable,
-        "array" => L10nKey::DiffContentItemArray,
-        "sequence" => L10nKey::DiffContentItemSequence,
-        "comment" => L10nKey::DiffContentItemComment,
-        _ => L10nKey::DiffContentItemItem,
-    }
+    Ok(ContentFile { code, status })
 }
 
 #[cfg(test)]
@@ -664,10 +519,6 @@ mod tests {
         assert_eq!(
             ContentFailure::OverBudget.message(),
             L10nKey::DiffContentOverBudget
-        );
-        assert_eq!(
-            ContentFailure::ParseFailed.message(),
-            L10nKey::DiffContentParseFailed
         );
         assert_eq!(
             ContentFailure::RemoteUnsupported.message(),

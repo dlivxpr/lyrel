@@ -176,7 +176,7 @@ pub(crate) struct DiffSelection {
 }
 
 impl DiffSelection {
-    fn range(&self) -> (RowId, RowId) {
+    pub(super) fn range(&self) -> (RowId, RowId) {
         match self.anchor <= self.head {
             true => (self.anchor, self.head),
             false => (self.head, self.anchor),
