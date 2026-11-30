@@ -6,7 +6,7 @@ mod zip;
 
 use super::{
     ContainerKind, ContentCode, ContentContainer, ContentDiff, ContentMember, ContentNotice,
-    MemberMagnitude, MemberSizes, MemberStatus, compare_pictures,
+    MemberMagnitude, MemberSizes, MemberStatus, compare_pictures, font, pdf,
 };
 use crate::svg::{SourceDiff, compare_source as compare_code_or_svg};
 use crate::{ChangeMagnitude, ContentError};
@@ -138,6 +138,18 @@ fn compare_member(
     if *preview_work == 0 {
         return ContentDiff::Notice(ContentNotice::ArchivePreviewLimit);
     }
+    // Containers recurse like nested archives, spending the same shared
+    // preview budget as every other member.
+    if pdf::is_pdf(old) || pdf::is_pdf(new) {
+        let container = pdf::compare(before.unwrap_or_default(), after.unwrap_or_default());
+        let cost = container_work(&container);
+        return bounded_preview(ContentDiff::Container(Box::new(container)), cost, preview_work);
+    }
+    if font::is_font(old) || font::is_font(new) {
+        let container = font::compare(old, new);
+        let cost = container_work(&container);
+        return bounded_preview(ContentDiff::Container(Box::new(container)), cost, preview_work);
+    }
     if let Some(content) = compare_pictures(old, new) {
         let cost = match &content {
             ContentDiff::Picture(picture) => picture_work(picture),
@@ -222,4 +234,24 @@ fn picture_work(picture: &crate::picture::Picture) -> usize {
             let (w, h) = side.original_dimensions();
             cost + display.max(w as usize * h as usize * 4)
         })
+}
+
+/// The retained presentation cost of a nested container, mirroring how the
+/// member previews charge the shared archive budget.
+fn container_work(container: &ContentContainer) -> usize {
+    container.members.iter().fold(0usize, |work, member| {
+        let member_work = match &member.content {
+            ContentDiff::Picture(picture) => picture_work(picture),
+            ContentDiff::Animation(animation) => animation
+                .steps()
+                .iter()
+                .fold(0usize, |work, step| {
+                    work.saturating_add(picture_work(step.picture()))
+                }),
+            ContentDiff::Container(nested) => container_work(nested),
+            ContentDiff::Code(code) => code.before.len() + code.after.len(),
+            ContentDiff::Binary(_) | ContentDiff::Notice(_) => 0,
+        };
+        work.saturating_add(member_work)
+    })
 }

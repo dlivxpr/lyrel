@@ -4,7 +4,12 @@ use flate2::{Compression, write::GzEncoder};
 
 use lyrel_content_diff::non_text::{ContainerKind, ContentContainer, ContentNotice};
 use lyrel_content_diff::non_text::{ContentDiff, MemberStatus, compare_non_text};
+use lyrel_document::pdf::fixtures::comparison_document;
 use zip::write::SimpleFileOptions;
+
+mod fixture {
+    include!("fixtures/font.rs");
+}
 
 fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -240,6 +245,50 @@ fn sibling_archives_share_the_member_bound() {
         panic!("second archive");
     };
     assert_eq!(second.notices, [ContentNotice::ArchiveCountLimit]);
+}
+
+#[test]
+fn embedded_pdf_and_font_members_dispatch_to_their_containers() {
+    let old_pdf = comparison_document(&[[1, 0, 0], [1, 0, 0]], 96);
+    let new_pdf = comparison_document(&[[1, 0, 0], [0, 0, 1]], 96);
+    let old_font = fixture::truetype("Before", &[(65, 240, 600)]);
+    let new_font = fixture::truetype("After", &[(65, 400, 600)]);
+    let before = zip(&[
+        ("doc/manual", &old_pdf),
+        ("fonts/main", &fixture::woff2(&old_font, 240, 600)),
+    ]);
+    let after = zip(&[
+        ("doc/manual", &new_pdf),
+        ("fonts/main", &fixture::woff2(&new_font, 400, 600)),
+    ]);
+    let container = compare(&before, &after);
+    assert!(container.notices.is_empty(), "{:?}", container.notices);
+    assert_eq!(container.members.len(), 2);
+
+    let manual = &container.members[0];
+    assert_eq!(manual.id, "doc/manual");
+    let ContentDiff::Container(pdf) = &manual.content else {
+        panic!("an embedded PDF compares page by page: {:?}", manual.content);
+    };
+    assert_eq!(pdf.kind, ContainerKind::Pdf);
+    assert_eq!(pdf.unchanged, 1);
+    assert!(
+        pdf.members
+            .iter()
+            .all(|page| matches!(page.content, ContentDiff::Picture(_)))
+    );
+
+    let font = &container.members[1];
+    assert_eq!(font.id, "fonts/main");
+    let ContentDiff::Container(font) = &font.content else {
+        panic!("an embedded WOFF2 compares glyph by glyph: {:?}", font.content);
+    };
+    assert_eq!(font.kind, ContainerKind::Font);
+    assert!(
+        font.members
+            .iter()
+            .any(|glyph| matches!(glyph.content, ContentDiff::Picture(_)))
+    );
 }
 
 #[test]
