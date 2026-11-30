@@ -6495,6 +6495,9 @@ mod content_view_tests {
         use gpui_kit::test::TestWindowExt as _;
 
         mod fixture {
+            // The shared engine fixture also serves suites needing its
+            // compressed-font builders; only truetype is used here.
+            #![allow(dead_code)]
             include!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/crates/lyrel-content-diff/tests/fixtures/font.rs"

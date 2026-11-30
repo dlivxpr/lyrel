@@ -4,6 +4,7 @@ use lyrel_content_diff::non_text::{
 
 mod fixture {
     include!("fixtures/font.rs");
+    include!("fixtures/font_compress.rs");
 }
 
 fn compare(before: &[u8], after: &[u8]) -> ContentContainer {
