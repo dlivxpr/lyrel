@@ -3304,6 +3304,19 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "The PDF exceeded the rendering limit. Some page previews are unavailable."
         }
         L10nKey::DiffContainerPdfPageUnavailable => "Some PDF pages could not be rendered.",
+        L10nKey::DiffContainerFontSummary => {
+            "Changed glyphs: {changed} · Unchanged: {unchanged} · Changed metadata tables: {metadata}"
+        }
+        L10nKey::DiffContainerFontMetadata => "Metadata · {table}",
+        L10nKey::DiffContainerFontGlyphId => "Glyph ID {id}",
+        L10nKey::DiffContainerFontIncompatible => "Only one version is a supported font.",
+        L10nKey::DiffContainerFontInvalid => {
+            "A font version is damaged or uses an unsupported format."
+        }
+        L10nKey::DiffContainerFontGlyphLimit => {
+            "Showing the first 500 changed glyphs. The rest were skipped."
+        }
+        L10nKey::DiffContainerFontGlyphUnavailable => "This glyph outline could not be rendered.",
         L10nKey::DiffPictureSideBySide => "Side by side",
         L10nKey::DiffPictureDifference => "Difference heatmap",
         L10nKey::DiffPictureChangedAreas => "Changed areas",

@@ -1,5 +1,6 @@
 //! Versioned, recursive content comparison for desktop consumers.
 
+mod font;
 mod pdf;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,9 @@ pub enum ContentNotice {
     PdfPageLimit,
     PdfRenderLimit,
     PdfPageUnavailable,
+    FontInvalid,
+    FontGlyphLimit,
+    FontGlyphUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -105,6 +109,7 @@ pub enum ContainerKind {
     #[default]
     Members,
     Pdf,
+    Font,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -144,6 +149,11 @@ impl ContentContainer {
 pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
     if pdf::is_pdf(before) || pdf::is_pdf(after) {
         return Some(ContentDiff::Container(Box::new(pdf::compare(
+            before, after,
+        ))));
+    }
+    if font::is_font(before) || font::is_font(after) {
+        return Some(ContentDiff::Container(Box::new(font::compare(
             before, after,
         ))));
     }
