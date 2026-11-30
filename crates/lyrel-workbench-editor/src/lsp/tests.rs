@@ -4531,7 +4531,7 @@ fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestA
         other => panic!("expected truncated ShowLocations, got {other:?}"),
     }
 
-    // 6. Zero timeout guard -> stops cleanly without hanging.
+    // 6. Zero timeout guard -> stops cleanly without hanging and surfaces truncation.
     win.update(cx, |_, _, cx| {
         panel.update(cx, |p, _| {
             p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
@@ -4545,8 +4545,17 @@ fn instant_nav_local_scoping_layered_search_and_truncation_guards(cx: &mut TestA
         panel.update(cx, |p, cx| p.lsp_go_to_definition(&code, window, cx));
     })
     .unwrap();
-    cx.executor().run_until_parked();
-    assert!(events.lock().unwrap().is_empty());
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantDefinitionsTruncated);
+            assert!(locations.is_empty());
+        }
+        other => panic!("expected empty truncated ShowLocations on zero timeout, got {other:?}"),
+    }
 }
 
 #[gpui_kit::test]
@@ -4829,7 +4838,7 @@ fn instant_find_usages_filters_lexically_scopes_locals_and_respects_caps(cx: &mu
         other => panic!("expected truncated ShowLocations, got {other:?}"),
     }
 
-    // 4. Zero timeout guard -> stops cleanly without hanging.
+    // 4. Zero timeout guard -> stops cleanly without hanging and surfaces truncation.
     win.update(cx, |_, _, cx| {
         panel.update(cx, |p, _| {
             p.set_instant_nav_limits(crate::instant_nav::InstantNavLimits {
@@ -4843,8 +4852,17 @@ fn instant_find_usages_filters_lexically_scopes_locals_and_respects_caps(cx: &mu
         panel.update(cx, |p, cx| p.lsp_find_references(&code, window, cx));
     })
     .unwrap();
-    cx.executor().run_until_parked();
-    assert!(events.lock().unwrap().is_empty());
+    pump_until(cx, |_| !events.lock().unwrap().is_empty());
+    let ev = events.lock().unwrap().remove(0);
+    match ev {
+        NavEvent::ShowLocations {
+            heading, locations, ..
+        } => {
+            assert_eq!(heading, L10nKey::SearchHeadingInstantUsagesTruncated);
+            assert!(locations.is_empty());
+        }
+        other => panic!("expected empty truncated ShowLocations on zero timeout, got {other:?}"),
+    }
 
     // 5. Remote mapped FileHost works identically over SharedHost.
     let remote_dir = canonical_tempdir();
