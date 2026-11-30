@@ -112,6 +112,293 @@ fn assert_structural_change(grammar: &str, old: &str) {
     assert_eq!(reconstructed, new, "{grammar}");
 }
 
+/// A nested declaration with an inner edit and an untouched sibling, per
+/// language: the update must stay exact in both presets, name its enclosing
+/// declaration where the grammar defines one, and leave the sibling alone.
+#[test]
+fn every_locked_grammar_matches_nested_declarations_in_both_presets() {
+    let corpus: &[(&str, &str, &str, &str, &str, Option<&str>)] = &[
+        (
+            "astro",
+            "<section>\n<div count={120}>keep</div>\n<p>anchor</p>\n</section>\n",
+            "<section>\n<div count={135}>keep</div>\n<p>anchor</p>\n</section>\n",
+            "120",
+            "135",
+            Some("<div"),
+        ),
+        (
+            "bash",
+            "show() {\n  echo 120\n}\n\nanchor() {\n  echo ok\n}\n",
+            "show() {\n  echo 135\n}\n\nanchor() {\n  echo ok\n}\n",
+            "120",
+            "135",
+            Some("show()"),
+        ),
+        (
+            "c",
+            "int count(void) {\n    return 120;\n}\n\nint anchor(void) {\n    return 1;\n}\n",
+            "int count(void) {\n    return 135;\n}\n\nint anchor(void) {\n    return 1;\n}\n",
+            "120",
+            "135",
+            Some("int count(void)"),
+        ),
+        (
+            "c_sharp",
+            "class Counter {\n    int Count() {\n        return 120;\n    }\n}\n\nclass Anchor {\n    int Id() {\n        return 1;\n    }\n}\n",
+            "class Counter {\n    int Count() {\n        return 135;\n    }\n}\n\nclass Anchor {\n    int Id() {\n        return 1;\n    }\n}\n",
+            "120",
+            "135",
+            Some("int Count()"),
+        ),
+        (
+            "cmake",
+            "function(count)\n  set(VALUE 120)\nendfunction()\n\nfunction(anchor)\n  set(OK 1)\nendfunction()\n",
+            "function(count)\n  set(VALUE 135)\nendfunction()\n\nfunction(anchor)\n  set(OK 1)\nendfunction()\n",
+            "120",
+            "135",
+            Some("function(count)"),
+        ),
+        (
+            "cpp",
+            "namespace example {\nint count() {\n    return 120;\n}\n}\n\nint anchor() {\n    return 1;\n}\n",
+            "namespace example {\nint count() {\n    return 135;\n}\n}\n\nint anchor() {\n    return 1;\n}\n",
+            "120",
+            "135",
+            Some("int count()"),
+        ),
+        (
+            "css",
+            ".example {\n    z-index: 120;\n}\n\n.anchor {\n    z-index: 1;\n}\n",
+            ".example {\n    z-index: 135;\n}\n\n.anchor {\n    z-index: 1;\n}\n",
+            "120",
+            "135",
+            // The nearest declaration kind is the property itself.
+            Some("z-index"),
+        ),
+        (
+            "diff",
+            "--- old\n+++ new\n@@ -1 +1 @@\n-count 99\n+count 120\n",
+            "--- old\n+++ new\n@@ -1 +1 @@\n-count 99\n+count 135\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "elixir",
+            "defmodule Counter do\n  def count(), do: 120\nend\n",
+            "defmodule Counter do\n  def count(), do: 135\nend\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "embedded_template",
+            "<p><%= 120 %></p>\n",
+            "<p><%= 135 %></p>\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "graphql",
+            "query Find {\n  node(id: 120) {\n    name\n  }\n}\n",
+            "query Find {\n  node(id: 135) {\n    name\n  }\n}\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "html",
+            "<div data-count=\"120\">keep</div>\n",
+            "<div data-count=\"135\">keep</div>\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "java",
+            "class Counter {\n    int count() {\n        return 120;\n    }\n}\n\nclass Anchor {\n    int id() {\n        return 1;\n    }\n}\n",
+            "class Counter {\n    int count() {\n        return 135;\n    }\n}\n\nclass Anchor {\n    int id() {\n        return 1;\n    }\n}\n",
+            "120",
+            "135",
+            Some("int count()"),
+        ),
+        (
+            "jsdoc",
+            "/** @param {Item120} item */\n",
+            "/** @param {Item135} item */\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "kotlin",
+            "fun count(): Int {\n    return 120\n}\n\nfun anchor(): Int {\n    return 1\n}\n",
+            "fun count(): Int {\n    return 135\n}\n\nfun anchor(): Int {\n    return 1\n}\n",
+            "120",
+            "135",
+            Some("fun count()"),
+        ),
+        (
+            "lua",
+            "local function count()\n  return 120\nend\n\nlocal function anchor()\n  return 1\nend\n",
+            "local function count()\n  return 135\nend\n\nlocal function anchor()\n  return 1\nend\n",
+            "120",
+            "135",
+            Some("function count()"),
+        ),
+        (
+            "make",
+            "all:\n\techo 120\n\nanchor:\n\techo ok\n",
+            "all:\n\techo 135\n\nanchor:\n\techo ok\n",
+            "120",
+            "135",
+            Some("all:"),
+        ),
+        (
+            "markdown",
+            "# Count 120\n\nanchor text\n",
+            "# Count 135\n\nanchor text\n",
+            "120",
+            "135",
+            Some("# Count"),
+        ),
+        (
+            "php",
+            "<?php\nfunction count_items() {\n    return 120;\n}\n\nfunction anchor() {\n    return 1;\n}\n",
+            "<?php\nfunction count_items() {\n    return 135;\n}\n\nfunction anchor() {\n    return 1;\n}\n",
+            "120",
+            "135",
+            Some("function count_items()"),
+        ),
+        (
+            "proto",
+            "syntax = \"proto3\";\nmessage Counter {\n  int32 count = 120;\n}\n\nmessage Anchor {\n  int32 id = 1;\n}\n",
+            "syntax = \"proto3\";\nmessage Counter {\n  int32 count = 135;\n}\n\nmessage Anchor {\n  int32 id = 1;\n}\n",
+            "120",
+            "135",
+            Some("message Counter"),
+        ),
+        (
+            "ruby",
+            "def count\n  120\nend\n\ndef anchor\n  1\nend\n",
+            "def count\n  135\nend\n\ndef anchor\n  1\nend\n",
+            "120",
+            "135",
+            Some("def count"),
+        ),
+        (
+            "scala",
+            "object Count {\n  def value: Int = 120\n}\n\nobject Anchor {\n  def id: Int = 1\n}\n",
+            "object Count {\n  def value: Int = 135\n}\n\nobject Anchor {\n  def id: Int = 1\n}\n",
+            "120",
+            "135",
+            Some("def value"),
+        ),
+        (
+            "sql",
+            "SELECT 120 FROM counter;\n",
+            "SELECT 135 FROM counter;\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "svelte",
+            "<div data-count=\"120\">keep</div>\n",
+            "<div data-count=\"135\">keep</div>\n",
+            "120",
+            "135",
+            None,
+        ),
+        (
+            "swift",
+            "func count() -> Int {\n    return 120\n}\n\nfunc anchor() -> Int {\n    return 1\n}\n",
+            "func count() -> Int {\n    return 135\n}\n\nfunc anchor() -> Int {\n    return 1\n}\n",
+            "120",
+            "135",
+            Some("func count()"),
+        ),
+        (
+            "zig",
+            "fn count() u32 {\n    return 120;\n}\n\nfn anchor() u32 {\n    return 1;\n}\n",
+            "fn count() u32 {\n    return 135;\n}\n\nfn anchor() u32 {\n    return 1;\n}\n",
+            "120",
+            "135",
+            Some("fn count()"),
+        ),
+        (
+            "php_only",
+            "function count_items() {\n    return 120;\n}\n\nfunction anchor() {\n    return 1;\n}\n",
+            "function count_items() {\n    return 135;\n}\n\nfunction anchor() {\n    return 1;\n}\n",
+            "120",
+            "135",
+            Some("function count_items()"),
+        ),
+        (
+            "markdown_inline",
+            "Keep **120** after\n",
+            "Keep **135** after\n",
+            "120",
+            "135",
+            None,
+        ),
+    ];
+    for &(grammar, old, new, from, to, header) in corpus {
+        for preset in [PaintingPreset::Minimal, PaintingPreset::Full] {
+            let diff = structured_diff(grammar, old, new, preset).unwrap();
+            assert_eq!(diff.language, grammar);
+            assert_eq!(
+                diff.magnitude,
+                ChangeMagnitude::Edited,
+                "{grammar} {preset:?}"
+            );
+            assert!(!diff.large_residual, "{grammar} {preset:?}");
+            let [DiffOperation::Update { old: a, new: b }] = diff.operations.as_slice() else {
+                panic!("{grammar} {preset:?}: {:?}", diff.operations)
+            };
+            let field = old.find(from).unwrap();
+            assert!(
+                a.range.start < field + from.len() && a.range.end > field,
+                "{grammar} {preset:?}"
+            );
+            let field = new.find(to).unwrap();
+            assert!(
+                b.range.start < field + to.len() && b.range.end > field,
+                "{grammar} {preset:?}"
+            );
+            match header {
+                Some(needle) => {
+                    let range = a
+                        .declaration
+                        .unwrap_or_else(|| panic!("{grammar} {preset:?}: no declaration"));
+                    assert!(
+                        old[range.start..range.end].contains(needle),
+                        "{grammar} {preset:?}: {:?}",
+                        &old[range.start..range.end]
+                    );
+                    let range = b
+                        .declaration
+                        .unwrap_or_else(|| panic!("{grammar} {preset:?}: no declaration"));
+                    assert!(
+                        new[range.start..range.end].contains(needle),
+                        "{grammar} {preset:?}: {:?}",
+                        &new[range.start..range.end]
+                    );
+                }
+                None => {
+                    assert!(a.declaration.is_none(), "{grammar} {preset:?}");
+                    assert!(b.declaration.is_none(), "{grammar} {preset:?}");
+                }
+            }
+            let mut reconstructed = old.to_owned();
+            reconstructed
+                .replace_range(a.range.start..a.range.end, &new[b.range.start..b.range.end]);
+            assert_eq!(reconstructed, new, "{grammar} {preset:?}");
+        }
+    }
+}
+
 #[test]
 fn extensionless_shebang_follows_the_interpreter() {
     for (header, path, language) in [
