@@ -160,10 +160,24 @@ impl CodeDiff {
     ) -> Result<Self, ContentError> {
         let ([old, new], [minimal, full]) =
             structured_diff_bytes(old_path, new_path, old, new)?.into_parts();
+        Ok(Self::from_parts(old, new, Some(&minimal), full))
+    }
+
+    pub(super) fn from_member(code: lyrel_content_diff::non_text::ContentCode) -> Self {
+        // Nested members carry one structural projection from the engine.
+        Self::from_parts(code.before, code.after, None, code.diff)
+    }
+
+    fn from_parts(
+        old: String,
+        new: String,
+        minimal: Option<&lyrel_content_diff::StructuredDiff>,
+        full: lyrel_content_diff::StructuredDiff,
+    ) -> Self {
         let mut old = Source::new(old);
         let mut new = Source::new(new);
         let pairs = align(&old, &new);
-        for (preset, operations) in [&minimal.operations, &full.operations]
+        for (preset, operations) in [&minimal.unwrap_or(&full).operations, &full.operations]
             .into_iter()
             .enumerate()
         {
@@ -211,7 +225,7 @@ impl CodeDiff {
             moves,
             move_ranges,
             magnitude: full.magnitude,
-        })
+        }
     }
     fn source(&self, side: Side) -> &Source {
         match side {

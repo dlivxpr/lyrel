@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lyrel_content_diff::ContentError;
-use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text};
+use lyrel_content_diff::non_text::{ContentDiff, ContentNotice, compare_non_text_owned};
 use lyrel_content_diff::picture::MAX_PICTURE_BYTES;
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use lyrel_ui_base::i18n::L10nKey;
@@ -103,6 +103,7 @@ pub(crate) enum ContentFailure {
     PictureCacheLimit,
     PictureDecodeFailed,
     PictureIncompatible,
+    Notice(ContentNotice),
     /// The Host could not supply the bytes.
     ReadFailed,
     /// The remote Host's server cannot send revision-addressed versions, so
@@ -126,6 +127,10 @@ impl ContentFailure {
             ContentFailure::PictureIncompatible => L10nKey::DiffPictureIncompatible,
             ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
             ContentFailure::RemoteUnsupported => L10nKey::DiffContentRemoteUnsupported,
+            ContentFailure::Notice(notice) => crate::ui::diff_container::notice_key(
+                notice,
+                lyrel_content_diff::non_text::ContainerKind::Members,
+            ),
         }
     }
 }
@@ -148,6 +153,7 @@ pub(crate) enum ContentState {
     Loading,
     Ready(Arc<ContentFile>),
     Picture(gpui_kit::Entity<PictureInspection>),
+    Container(gpui_kit::Entity<ContainerInspection>),
     Failed(ContentFailure),
 }
 
@@ -157,8 +163,19 @@ impl PartialEq for ContentState {
             (ContentState::Loading, ContentState::Loading) => true,
             (ContentState::Ready(a), ContentState::Ready(b)) => Arc::ptr_eq(a, b),
             (ContentState::Picture(a), ContentState::Picture(b)) => a == b,
+            (ContentState::Container(a), ContentState::Container(b)) => a == b,
             (ContentState::Failed(a), ContentState::Failed(b)) => a == b,
             _ => false,
+        }
+    }
+}
+
+impl ContentState {
+    pub(super) fn preview_bytes(&self, cx: &gpui_kit::App) -> Option<usize> {
+        match self {
+            Self::Picture(inspection) => Some(inspection.read(cx).bytes()),
+            Self::Container(inspection) => Some(inspection.read(cx).bytes()),
+            _ => None,
         }
     }
 }
@@ -360,9 +377,9 @@ pub(super) fn fetch_content(
     } else {
         ReadBudget::Text
     };
-    let old_bytes = read_side(host, root, &plan.old_path, &plan.old, budget)?;
-    let new_bytes = read_side(host, root, &plan.new_path, &plan.new, budget)?;
-    if let Some(content) = compare_non_text(&old_bytes, &new_bytes) {
+    let mut old_bytes = read_side(host, root, &plan.old_path, &plan.old, budget)?;
+    let mut new_bytes = read_side(host, root, &plan.new_path, &plan.new, budget)?;
+    if let Some(content) = compare_non_text_owned(&mut old_bytes, &mut new_bytes) {
         return match content {
             ContentDiff::Picture(picture) => {
                 Ok(ContentResult::Picture(PicturePresentation::new(*picture)))
@@ -375,6 +392,7 @@ pub(super) fn fetch_content(
                 ContentNotice::OverBudget => ContentFailure::PictureSafetyLimit,
                 ContentNotice::DecodeFailed => ContentFailure::PictureDecodeFailed,
                 ContentNotice::IncompatibleSides => ContentFailure::PictureIncompatible,
+                notice => ContentFailure::Notice(notice),
             }),
             _ => unreachable!("raster dispatch produces only pictures, animations or notices"),
         };

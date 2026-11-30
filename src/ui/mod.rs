@@ -13,6 +13,7 @@ pub mod content_diff;
 pub mod desktop_lookups;
 pub mod dialog;
 mod diff_code;
+mod diff_container;
 pub(crate) mod diff_highlight;
 pub mod diff_list;
 pub mod diff_overlay;

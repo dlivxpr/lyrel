@@ -35,6 +35,7 @@ use crate::ui::content_diff::{
     ContentState, fetch_content, plan_for,
 };
 use crate::ui::diff_code::{CodeDiff, PaintRole, code_mode, is_code_row};
+use crate::ui::diff_container::ContainerInspection;
 use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
 use crate::ui::diff_picture::PictureInspection;
 use crate::ui::diff_probe::{DiffProbeKey, ProbeCompletion, ProbeRequest};
@@ -1635,31 +1636,25 @@ impl LyrelApp {
                     if overlay.content_epoch != key.epoch {
                         continue;
                     }
-                    let state = match &state {
-                        ContentState::Picture(picture) => {
-                            if overlay.expanded.get(&key.path) == Some(&false) {
-                                overlay.content.remove(&key.path);
-                                touched = true;
-                                continue;
-                            }
-                            const PREVIEW_BYTES: usize = 192 * 1024 * 1024;
-                            let retained: usize = overlay
-                                .content
-                                .values()
-                                .filter_map(|state| match state {
-                                    ContentState::Picture(inspection) => {
-                                        Some(inspection.read(cx).bytes())
-                                    }
-                                    _ => None,
-                                })
-                                .sum();
-                            if retained + picture.read(cx).bytes() > PREVIEW_BYTES {
-                                ContentState::Failed(ContentFailure::PictureCacheLimit)
-                            } else {
-                                state.clone()
-                            }
+                    let state = if let Some(bytes) = state.preview_bytes(cx) {
+                        if overlay.expanded.get(&key.path) == Some(&false) {
+                            overlay.content.remove(&key.path);
+                            touched = true;
+                            continue;
                         }
-                        _ => state.clone(),
+                        const PREVIEW_BYTES: usize = 192 * 1024 * 1024;
+                        let retained: usize = overlay
+                            .content
+                            .values()
+                            .filter_map(|s| s.preview_bytes(cx))
+                            .sum();
+                        if retained + bytes > PREVIEW_BYTES {
+                            ContentState::Failed(ContentFailure::PictureCacheLimit)
+                        } else {
+                            state.clone()
+                        }
+                    } else {
+                        state.clone()
                     };
                     overlay.content.insert(key.path.clone(), state);
                     touched = true;
@@ -1765,9 +1760,12 @@ impl LyrelApp {
                         .map_or(inner, |f| crate::ui::diff_list::file_mode(f, inner)),
                 ))
             }
-            (DiffViewMode::Content, Some(ContentState::Ready(_) | ContentState::Picture(_))) => {
-                None
-            }
+            (
+                DiffViewMode::Content,
+                Some(
+                    ContentState::Ready(_) | ContentState::Picture(_) | ContentState::Container(_),
+                ),
+            ) => None,
             (_, _) if is_code_row(selection.anchor) => None,
             (DiffViewMode::Content, Some(ContentState::Failed(ContentFailure::PatchOnly))) => {
                 Some(DiffViewMode::Split)
@@ -2368,6 +2366,20 @@ fn diff_row_element(
             };
             padded(inspection.clone().into_any_element())
         }
+        DiffRow::ContentContainer(path) => {
+            let Some(ContentState::Container(inspection)) =
+                highlight_ctx.content.get(path.as_ref())
+            else {
+                unreachable!("container row is built from a ready inspection");
+            };
+            padded(
+                div()
+                    .id(path.clone())
+                    .w_full()
+                    .child(inspection.clone())
+                    .into_any_element(),
+            )
+        }
         DiffRow::Truncated(reason) => {
             let note = match reason {
                 Truncation::PerFile => t_fmt(
@@ -2561,6 +2573,7 @@ fn diff_file_header(
                                     overlay.content.get(&path),
                                     Some(
                                         ContentState::Picture(_)
+                                            | ContentState::Container(_)
                                             | ContentState::Failed(
                                                 ContentFailure::PictureCacheLimit
                                             )
@@ -2639,7 +2652,7 @@ fn diff_file_header(
     header.into_any_element()
 }
 
-fn magnitude_label(magnitude: ChangeMagnitude) -> Option<L10nKey> {
+pub(super) fn magnitude_label(magnitude: ChangeMagnitude) -> Option<L10nKey> {
     Some(match magnitude {
         ChangeMagnitude::Unchanged => L10nKey::DiffContentUnchanged,
         ChangeMagnitude::LineEndingOnly => L10nKey::DiffContentLineEnding,
@@ -6266,6 +6279,113 @@ mod content_view_tests {
             .as_ref()
             .is_some_and(|overlay| {
                 matches!(overlay.content.get(path), Some(ContentState::Picture(_)))
+            })
+    }
+
+    #[gpui_kit::test]
+    fn pdf_container_opens_changed_pages_from_list_and_grid(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_document::pdf::fixtures::comparison_document;
+
+        let (_temp, root) = empty_repo();
+        let path = "document.data";
+        let red = [1, 0, 0];
+        std::fs::write(root.join(path), comparison_document(&[red; 3], 96)).unwrap();
+        commit_all(&root, "before");
+        std::fs::write(
+            root.join(path),
+            comparison_document(&[red, [0, 0, 1], [0, 1, 0]], 96),
+        )
+        .unwrap();
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        open(&app, &mut vcx, &root, Some(path), &[]);
+        pump_until(&app, &mut vcx, |app| has_container(app, path));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let summary = t_fmt(
+                L10nKey::DiffContainerPdfSummary,
+                &[("changed", "2"), ("unchanged", "1")],
+            );
+            assert_eq!(
+                window.find("diff-container-summary").label(),
+                Some(summary.as_str())
+            );
+            let members = window.within("diff-container-members");
+            assert!(members.try_find("1").is_none());
+            assert_eq!(members.find("2").checked(), Some(true));
+            assert!(window.find("diff-picture-before").visible());
+            assert!(window.find("diff-picture-after").visible());
+
+            window.click("diff-container-grid-toggle", cx);
+            assert!(window.try_find("diff-container-detail").is_none());
+            let grid = window.within("diff-container-grid");
+            assert!(grid.find("2").visible());
+            assert!(grid.find("3").visible());
+            assert!(grid.try_find("1").is_none());
+            window.within("diff-container-grid").click("3", cx);
+            assert!(window.try_find("diff-container-grid").is_none());
+            assert_eq!(
+                window.within("diff-container-members").find("3").checked(),
+                Some(true)
+            );
+            window.click("diff-picture-difference", cx);
+            assert!(window.find("diff-picture-heatmap").visible());
+            window.within("diff-container-members").click("2", cx);
+            assert_eq!(
+                window.within("diff-container-members").find("2").checked(),
+                Some(true)
+            );
+            assert!(window.find("diff-picture-after").visible());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pdf_container_reports_unreadable_versions(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_content_diff::non_text::ContentNotice;
+        use lyrel_document::pdf::fixtures::{comparison_document, encrypted_reading_document};
+
+        let (_temp, root) = empty_repo();
+        let path = "document.pdf";
+        std::fs::write(root.join(path), comparison_document(&[[0, 1, 0]], 96)).unwrap();
+        commit_all(&root, "before");
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        for (bytes, notice, key) in [
+            (
+                encrypted_reading_document(),
+                ContentNotice::PdfLocked,
+                L10nKey::DiffContainerPdfLocked,
+            ),
+            (
+                b"%PDF-1.7\ninvalid\0".to_vec(),
+                ContentNotice::PdfInvalid,
+                L10nKey::DiffContainerPdfInvalid,
+            ),
+        ] {
+            std::fs::write(root.join(path), bytes).unwrap();
+            open(&app, &mut vcx, &root, Some(path), &[]);
+            pump_until(&app, &mut vcx, |app| has_container(app, path));
+            vcx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    window
+                        .find(("diff-container-notice", notice as usize))
+                        .label(),
+                    Some(t(key))
+                );
+                assert!(window.try_find("diff-container-members").is_none());
+            });
+            app.update_in(&mut vcx, |app, window, cx| app.close_diff_overlay(window, cx));
+        }
+    }
+
+    fn has_container(app: &LyrelApp, path: &str) -> bool {
+        app.tabs[app.tabs.active_index()]
+            .diff_overlay
+            .as_ref()
+            .is_some_and(|overlay| {
+                matches!(overlay.content.get(path), Some(ContentState::Container(_)))
             })
     }
 

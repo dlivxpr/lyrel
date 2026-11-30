@@ -1,5 +1,7 @@
 //! Versioned, recursive content comparison for desktop consumers.
 
+mod pdf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::StructuredDiff;
@@ -45,6 +47,11 @@ pub enum ContentNotice {
     OverBudget,
     DecodeFailed,
     IncompatibleSides,
+    PdfLocked,
+    PdfInvalid,
+    PdfPageLimit,
+    PdfRenderLimit,
+    PdfPageUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -92,10 +99,20 @@ impl ContentMember {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerKind {
+    #[default]
+    Members,
+    Pdf,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ContentContainer {
     pub version: u32,
+    #[serde(default)]
+    pub kind: ContainerKind,
     /// Added, deleted or modified members only.
     pub members: Vec<ContentMember>,
     pub unchanged: usize,
@@ -108,11 +125,17 @@ impl ContentContainer {
     pub fn new(members: Vec<ContentMember>, unchanged: usize) -> Self {
         Self {
             version: CONTENT_CONTAINER_VERSION,
+            kind: ContainerKind::default(),
             members,
             unchanged,
             magnitude: None,
             notices: Vec::new(),
         }
+    }
+
+    pub fn with_kind(mut self, kind: ContainerKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 
@@ -131,4 +154,16 @@ pub fn compare_non_text(before: &[u8], after: &[u8]) -> Option<ContentDiff> {
             PictureError::IncompatibleSides => ContentNotice::IncompatibleSides,
         }))
     })
+}
+
+/// Like [compare_non_text], transferring the underlying buffers to the PDF
+/// parser when needed. A text fallback keeps both buffers.
+pub fn compare_non_text_owned(before: &mut Vec<u8>, after: &mut Vec<u8>) -> Option<ContentDiff> {
+    if pdf::is_pdf(before) || pdf::is_pdf(after) {
+        return Some(ContentDiff::Container(Box::new(pdf::compare(
+            std::mem::take(before),
+            std::mem::take(after),
+        ))));
+    }
+    compare_non_text(before, after)
 }
