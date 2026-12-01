@@ -428,3 +428,71 @@ fn same_chapter_search_theme_and_reopen_keep_the_last_reading_blocks(tcx: &mut T
     });
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
+
+fn plain_zip_fixture(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    archive
+        .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(b"plain archive payload").unwrap();
+    archive.finish().unwrap();
+    path
+}
+
+#[gpui_kit::test]
+fn epub_and_non_epub_zip_fall_back_cleanly_when_open_read_is_unsupported(tcx: &mut TestAppContext) {
+    lyrel_ui_base::i18n::set_locale("en");
+    let dir = canonical_tempdir();
+    let epub_path = fixture(dir.path(), "legacy.epub", false);
+    let zip_path = plain_zip_fixture(dir.path(), "archive.zip");
+
+    for (host_id, is_machine_host) in [(HostId(52601), false), (HostId(52602), true)] {
+        let host = FileHost::new(host_id);
+        host.set_machine_host(is_machine_host);
+        host.set_open_read_supported(false);
+
+        let (app, mut cx, _streams) = harness_with_tabs(tcx, 1);
+        open(&app, &mut cx, host.clone(), &epub_path);
+        active(&app, &cx).read_with(&cx, |view, _| {
+            assert_eq!(view.chapter(), 0);
+            assert_eq!(view.block_text(0), Some("Spine first chapter"));
+        });
+
+        // Opening a non-EPUB `.zip` on the same host must route to binary-file
+        // handling (`EditorBinaryFile`) rather than failing with `EditorCantRead`.
+        let before = cx.update(|_, cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .len()
+        });
+        app.update_in(&mut cx, |app, window, cx| {
+            app.editor_open_on_host(host.clone(), &zip_path, window, cx);
+        });
+        until(&mut cx, |cx| {
+            cx.update(|_, cx| {
+                crate::ui::notification_history::history(cx)
+                    .read(cx)
+                    .records()
+                    .len()
+                    > before
+            })
+        });
+        let latest = cx.update(|_, cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .record_from_newest(0)
+                .map(|entry| entry.message().to_string())
+                .unwrap_or_default()
+        });
+        let expected_binary = lyrel_ui_base::i18n::t_fmt(
+            lyrel_ui_base::i18n::L10nKey::EditorBinaryFile,
+            &[("path", &zip_path.display().to_string())],
+        );
+        assert_eq!(
+            latest, expected_binary,
+            "non-EPUB .zip should route to binary handling instead of EditorCantRead; got {latest:?}"
+        );
+    }
+}

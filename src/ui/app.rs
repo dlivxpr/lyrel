@@ -1219,6 +1219,50 @@ impl LyrelApp {
         self.confirm_update_remote_server(target, label, window, cx);
     }
 
+    /// Updates the managed remote `lyrel-server` owning `host_id`. Never falls
+    /// back to `update_local_server`: an unmanaged pane adapter (`SftpHost`) or
+    /// local host cannot trigger a local daemon restart from a remote-server
+    /// upgrade affordance (#526).
+    pub(crate) fn update_remote_server_for_host(
+        &mut self,
+        host_id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if host_id.is_local() {
+            return;
+        }
+        if lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+            .is_some_and(|host| !host.is_machine_host())
+        {
+            return;
+        }
+        let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace)
+            .filter(|remote| remote.host_id() == host_id)
+            .or_else(|| {
+                WorkspaceStore::all(cx)
+                    .views
+                    .iter()
+                    .filter(|view| view.open)
+                    .filter_map(|view| view.host.as_ref())
+                    .find(|remote| remote.host_id() == host_id)
+                    .cloned()
+            })
+        else {
+            return;
+        };
+        let target = remote.target.clone();
+        let label = crate::ui::desktop_lookups::route_label(cx, &remote);
+        if !target.hosts_our_server() {
+            window.notify_app(
+                t_fmt(L10nKey::AppRestartServerNoServer, &[("label", &label)]),
+                cx,
+            );
+            return;
+        }
+        self.confirm_update_remote_server(target, label, window, cx);
+    }
+
     pub(crate) fn restart_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Two different actions wearing one name. Where the service can rewrite
         // itself in place, nothing in a pane is interrupted and promising the

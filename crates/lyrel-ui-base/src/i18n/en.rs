@@ -1889,6 +1889,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeContextHideDotfiles => "Hide Dotfiles",
         L10nKey::MarkdownImageChooseLocation => "Choose a save location before inserting the image",
         L10nKey::MarkdownInsertImage => "Insert image",
+        L10nKey::MarkdownInsertImageFromLocal => "Upload from Local",
         L10nKey::MarkdownImageLimit => {
             "The image exceeds the 32 MiB input, 16 megapixel or 256 MiB document image limit"
         }
@@ -2057,6 +2058,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorImageUndecodable => "This file could not be decoded as an image",
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "Couldn’t open this SQLite database",
+        L10nKey::EditorSqliteRequiresManagedRemote => {
+            "Browsing remote SQLite databases requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP."
+        }
+        L10nKey::EditorSqliteRemoteUnsupported => {
+            "This remote server lacks sqlite-browse-v1; update lyrel-server there to browse remote SQLite databases."
+        }
         L10nKey::EditorSqliteRefreshed => "Read view {view}",
         L10nKey::EditorSqliteCancelled => "Cancelled",
         L10nKey::EditorSqliteExpired => "This read view expired",
@@ -2858,6 +2865,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspCapsuleUnsupportedHint => {
             "Remote server lacks lsp-process-v1; update lyrel-server to enable remote LSP"
         }
+        L10nKey::LspCapsuleRequiresManagedRemote => {
+            "Remote LSP requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP"
+        }
         L10nKey::LspCapsuleUpdateRemoteServer => "Update Remote Server",
         L10nKey::LspCapsuleEnableWorkspace => "Enable LSP for this workspace",
         L10nKey::LspCapsuleDisableWorkspace => "Disable LSP for this workspace",
@@ -3298,6 +3308,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::DiffContentRemoteUnsupported => {
             "This remote Host can't send file versions for the content-aware view; update lyrel-server there, or keep using the line diff."
+        }
+        L10nKey::DiffContentRequiresManagedRemote => {
+            "Content-aware diff requires a Managed Remote Workspace (lyrel-server); showing the line diff."
         }
         L10nKey::DiffContentMinimal => "Minimal",
         L10nKey::DiffContentFull => "Full",

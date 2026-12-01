@@ -1818,7 +1818,9 @@ impl LyrelApp {
             EditorPanelEvent::OpenEditorSettings => {
                 self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
             }
-            EditorPanelEvent::UpdateRemoteServer => self.update_window_remote_server(window, cx),
+            EditorPanelEvent::UpdateRemoteServer(host_id) => {
+                self.update_remote_server_for_host(*host_id, window, cx)
+            }
             EditorPanelEvent::BrowseSaveAsDirectory { id, host, start } => {
                 let host_id = host.id();
                 let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
@@ -1832,6 +1834,31 @@ impl LyrelApp {
                     start_dir,
                     home,
                     crate::ui::remote_dir_browser::RemoteDirPurpose::EditorSaveAs { id: *id },
+                    window,
+                    cx,
+                );
+            }
+            EditorPanelEvent::BrowseRemoteImage {
+                id,
+                editor,
+                host,
+                start,
+            } => {
+                let host_id = host.id();
+                let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+                let start_dir = start
+                    .clone()
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.open_remote_dir_browser(
+                    host_id,
+                    host.clone(),
+                    start_dir,
+                    home,
+                    crate::ui::remote_dir_browser::RemoteDirPurpose::MarkdownInsertImage {
+                        id: *id,
+                        editor: *editor,
+                    },
                     window,
                     cx,
                 );

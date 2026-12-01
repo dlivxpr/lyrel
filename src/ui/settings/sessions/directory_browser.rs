@@ -202,12 +202,14 @@ impl SettingsWindow {
                 on_browse: Rc::new(|this: &mut Self, target, window, cx| {
                     this.browse_sessions_directory(target, window, cx);
                 }),
+                on_select_file: None,
                 on_cancel: Rc::new(|this: &mut Self, window, cx| {
                     this.cancel_sessions_directory(window, cx);
                 }),
                 on_confirm: Rc::new(|this: &mut Self, window, cx| {
                     this.confirm_sessions_directory(window, cx);
                 }),
+                secondary_action: None,
             },
             cx,
         ))

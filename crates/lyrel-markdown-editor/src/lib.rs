@@ -2775,12 +2775,14 @@ impl EditorState {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let item = cx.read_from_clipboard();
         if let Some(item) = item.as_ref()
-            && item.entries().iter().any(|entry| {
+            && (item.entries().iter().any(|entry| {
                 matches!(
                     entry,
                     gpui_kit::ClipboardEntry::Image(_) | gpui_kit::ClipboardEntry::ExternalPaths(_)
                 )
-            })
+            }) || item
+                .metadata()
+                .is_some_and(|meta| meta.starts_with("lyrel-file-copy:")))
         {
             cx.emit(EditorEvent::PasteAttachments(item.clone()));
             return;

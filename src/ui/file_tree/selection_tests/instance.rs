@@ -880,3 +880,200 @@ fn mixed_host_editor_tabs_surface_owning_host_label(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn remote_path_drag_copies_into_folder_row_and_empty_folder_note(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let remote_dir = temp();
+    std::fs::create_dir_all(remote_dir.path().join("repo/dest")).unwrap();
+    std::fs::create_dir_all(remote_dir.path().join("repo/empty_dest")).unwrap();
+    std::fs::write(remote_dir.path().join("repo/source.txt"), "remote payload").unwrap();
+    std::fs::write(remote_dir.path().join("repo/dest/existing.txt"), "keep").unwrap();
+
+    let host_id = other_target().host_id();
+    let host = NamespaceHost::new(host_id, remote_dir.path());
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+    activate(&app, &mut vcx, host);
+
+    let source_path = PathBuf::from("/repo/source.txt");
+    let dest_path = PathBuf::from("/repo/dest");
+    let empty_path = PathBuf::from("/repo/empty_dest");
+    until(&mut vcx, "remote tree rows rendered", |vcx| {
+        listed(&app, vcx, host_id, "source.txt")
+            && listed(&app, vcx, host_id, "dest")
+            && listed(&app, vcx, host_id, "empty_dest")
+            && vcx.update(|window, _| {
+                window.try_find(id(&source_path)).is_some()
+                    && window.try_find(id(&dest_path)).is_some()
+                    && window.try_find(id(&empty_path)).is_some()
+            })
+    });
+
+    // 1. Drag remote file onto a remote folder row.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let from = window.find(id(&source_path)).bounds().center();
+        let to = window.find(id(&dest_path)).bounds().center();
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            from + gpui_kit::point(px(6.), px(0.)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    until(&mut vcx, "remote file copied into folder row", |_| {
+        std::fs::read_to_string(remote_dir.path().join("repo/dest/source.txt"))
+            .is_ok_and(|text| text == "remote payload")
+    });
+    assert!(remote_dir.path().join("repo/source.txt").exists());
+
+    // 2. Expand empty_dest so its empty-folder note row is rendered, then drag onto it.
+    vcx.update(|window, cx| {
+        window.click_with_modifiers(id(&empty_path), Modifiers::none(), cx);
+    });
+    until(&mut vcx, "empty_dest expanded", |vcx| {
+        app.read_with(vcx, |app, cx| {
+            app.file_tree
+                .read(cx)
+                .children
+                .get(host_id, &empty_path)
+                .is_some()
+        })
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let from = window.find(id(&source_path)).bounds().center();
+        let empty_row = window.find(id(&empty_path)).bounds();
+        let note_pos = gpui_kit::point(
+            empty_row.center().x,
+            empty_row.bottom() + px(TREE_ROW_H / 2.),
+        );
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            from + gpui_kit::point(px(6.), px(0.)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(note_pos, Some(MouseButton::Left), cx);
+        window.pointer_up(note_pos, MouseButton::Left, cx);
+    });
+    until(
+        &mut vcx,
+        "remote file copied into empty folder note",
+        |_| {
+            std::fs::read_to_string(remote_dir.path().join("repo/empty_dest/source.txt"))
+                .is_ok_and(|text| text == "remote payload")
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn remote_sidebar_pins_remote_folder_drag_and_suppresses_external_paths_highlight(
+    cx: &mut TestAppContext,
+) {
+    let _serial = serial();
+    let remote_dir = temp();
+    std::fs::create_dir_all(remote_dir.path().join("repo/pinned_sub")).unwrap();
+    std::fs::write(remote_dir.path().join("repo/note.txt"), "hello").unwrap();
+
+    let host_id = other_target().host_id();
+    let host = NamespaceHost::new(host_id, remote_dir.path());
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+    activate(&app, &mut vcx, host);
+
+    let folder_path = PathBuf::from("/repo/pinned_sub");
+    let file_path = PathBuf::from("/repo/note.txt");
+    until(&mut vcx, "remote tree rows and sidebar rendered", |vcx| {
+        listed(&app, vcx, host_id, "pinned_sub")
+            && listed(&app, vcx, host_id, "note.txt")
+            && vcx.update(|window, _| {
+                window.try_find(id(&folder_path)).is_some()
+                    && window.try_find(id(&file_path)).is_some()
+                    && window.try_find("tab-sidebar-list").is_some()
+            })
+    });
+
+    // 1. ExternalPaths hovered over a remote sidebar must NOT paint a drop highlight.
+    let local_dir = temp();
+    let sidebar_bounds = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("tab-sidebar-list").bounds()
+    });
+    let sidebar_center = sidebar_bounds.center();
+    vcx.simulate_event(gpui_kit::FileDropEvent::Entered {
+        position: sidebar_center,
+        paths: ExternalPaths(vec![local_dir.path().to_path_buf()].into()),
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let scale = window.scale_factor();
+        let sample = gpui_kit::point(
+            gpui_kit::ScaledPixels(sidebar_center.x.as_f32() * scale),
+            gpui_kit::ScaledPixels(sidebar_center.y.as_f32() * scale),
+        );
+        let highlight = cx.theme().drag_border.opacity(0.06);
+        let has_highlight = window.painted_quads().iter().any(|quad| {
+            quad.bounds.contains(&sample) && quad.background.as_solid() == Some(highlight)
+        });
+        assert!(
+            !has_highlight,
+            "remote sidebar must not paint an ExternalPaths drop highlight"
+        );
+    });
+    vcx.simulate_event(gpui_kit::FileDropEvent::Exited);
+
+    // 2. Dragging a remote FILE onto the remote sidebar must NOT pin it.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let from = window.find(id(&file_path)).bounds().center();
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            from + gpui_kit::point(px(6.), px(0.)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(sidebar_center, Some(MouseButton::Left), cx);
+        window.pointer_up(sidebar_center, MouseButton::Left, cx);
+    });
+    vcx.background_executor.run_until_parked();
+    app.read_with(&vcx, |app, _| {
+        assert!(
+            app.sidebar_groups.pinned.is_empty(),
+            "dropping a remote file must not pin a folder group"
+        );
+    });
+
+    // 3. Dragging a remote FOLDER onto the remote sidebar pins it as a folder group.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let from = window.find(id(&folder_path)).bounds().center();
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            from + gpui_kit::point(px(6.), px(0.)),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(sidebar_center, Some(MouseButton::Left), cx);
+        window.pointer_up(sidebar_center, MouseButton::Left, cx);
+    });
+    vcx.background_executor.run_until_parked();
+    app.read_with(&vcx, |app, _| {
+        let folders: Vec<_> = app
+            .sidebar_groups
+            .pinned
+            .iter()
+            .map(|g| g.folder.as_deref())
+            .collect();
+        assert_eq!(
+            folders,
+            vec![Some("/repo/pinned_sub")],
+            "dropping a remote folder must pin it as a folder group"
+        );
+    });
+}

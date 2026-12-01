@@ -152,46 +152,72 @@ pub fn load(host: &dyn Host, path: PathBuf, meta: Meta) -> std::io::Result<BookO
             ),
         ));
     }
-    let mut reader = host.open_read(&path)?;
-    let bound = reader.meta();
-    if bound.len > limits.input_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::FileTooLarge,
-            format!(
-                "{} is {} bytes, over the {} byte preview budget",
-                path.display(),
-                bound.len,
-                limits.input_bytes
-            ),
-        ));
-    }
     let mut temp = tempfile::Builder::new()
         .prefix("lyrel-document-epub-")
         .tempfile()?;
     let mut hasher = Sha256::new();
-    let mut read = 0u64;
-    while read < bound.len {
-        let segment = reader.read_segment((bound.len - read).min(SEGMENT_BYTES))?;
-        if segment.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "the Host returned no bytes with {read} of {} read",
-                    bound.len
-                ),
-            ));
+    let mtime = match host.open_read(&path) {
+        Ok(mut reader) => {
+            let bound = reader.meta();
+            if bound.len > limits.input_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!(
+                        "{} is {} bytes, over the {} byte preview budget",
+                        path.display(),
+                        bound.len,
+                        limits.input_bytes
+                    ),
+                ));
+            }
+            let mut read = 0u64;
+            while read < bound.len {
+                let segment = reader.read_segment((bound.len - read).min(SEGMENT_BYTES))?;
+                if segment.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "the Host returned no bytes with {read} of {} read",
+                            bound.len
+                        ),
+                    ));
+                }
+                if segment.len() as u64 > bound.len - read {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the Host returned more bytes than the opened version holds",
+                    ));
+                }
+                hasher.update(&segment);
+                temp.as_file_mut().write_all(&segment)?;
+                read += segment.len() as u64;
+            }
+            drop(reader);
+            bound.mtime.or(meta.mtime)
         }
-        if segment.len() as u64 > bound.len - read {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the Host returned more bytes than the opened version holds",
-            ));
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            log::debug!(
+                "host cannot open a versioned read session; using bounded whole-file read for {}",
+                path.display()
+            );
+            let bytes = host.read_file(&path, limits.input_bytes)?;
+            if bytes.len() as u64 > limits.input_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!(
+                        "{} is {} bytes, over the {} byte preview budget",
+                        path.display(),
+                        bytes.len(),
+                        limits.input_bytes
+                    ),
+                ));
+            }
+            hasher.update(&bytes);
+            temp.as_file_mut().write_all(&bytes)?;
+            meta.mtime
         }
-        hasher.update(&segment);
-        temp.as_file_mut().write_all(&segment)?;
-        read += segment.len() as u64;
-    }
-    drop(reader);
+        Err(error) => return Err(error),
+    };
     temp.as_file_mut().flush()?;
     let digest = hasher.finalize();
     let mut fingerprint = String::with_capacity(digest.len() * 2);
@@ -212,7 +238,6 @@ pub fn load(host: &dyn Host, path: PathBuf, meta: Meta) -> std::io::Result<BookO
         &limits,
         &CancelToken::new(),
     );
-    let mtime = bound.mtime.or(meta.mtime);
     let record = read_record(host.id(), &path, &fingerprint);
     match result {
         Ok(book) => Ok(BookOpen::Book(Box::new(LoadedBook {
