@@ -675,7 +675,10 @@ impl LyrelApp {
                         this.child(el)
                     })
                     .children(self.render_switcher(window, cx))
-                    .when_some(self.search.view(), |this, search| this.child(search)),
+                    .when_some(self.search.view(), |this, search| this.child(search))
+                    .when_some(self.render_remote_dir_browser_overlay(cx), |this, el| {
+                        this.child(el)
+                    }),
             )
             .child(status_bar);
         let root = Self::with_editor_text_commands(root, cx);

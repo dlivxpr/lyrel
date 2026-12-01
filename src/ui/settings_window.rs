@@ -24,6 +24,10 @@ pub(crate) type SessionSources = Vec<(
 /// 不再直接触碰具体存储。
 pub(crate) struct SettingsContext {
     pub owner: gpui_kit::AnyWindowHandle,
+    /// Initial host for host-scoped Settings sections (Skills, Statistics,
+    /// Sessions, Integrations): the owning window's connected remote host, or
+    /// `HostId::LOCAL` when local or disconnected.
+    pub initial_host: lyrel_ui_base::host_ops::HostId,
     pub shells: Rc<dyn Fn(&App) -> Vec<crate::core::shells::DetectedShell>>,
     pub live_profiles: Rc<dyn Fn(&App) -> std::collections::HashSet<uuid::Uuid>>,
     pub session_sources: Rc<dyn Fn(lyrel_ui_base::host_ops::HostId, &App) -> SessionSources>,
