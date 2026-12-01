@@ -604,9 +604,13 @@ fn monitor_history_survives_being_offscreen(cx: &mut TestAppContext) {
 
     app.update_in(&mut vcx, |app, window, cx| {
         app.close_right_panel_tab(RightPanelTab::Monitor, window, cx);
+        let mut toolbar = cx.global::<lyrel_ui_base::config::Config>().toolbar;
+        toolbar.cpu = false;
+        toolbar.ram = false;
+        toolbar.gpu = false;
+        cx.global_mut::<lyrel_ui_base::config::Config>().toolbar = toolbar;
+        cx.notify();
     });
-    vcx.dispatch_action(EditorNewFile);
-    vcx.dispatch_action(ToggleDocumentFill);
     settle(&mut vcx);
     vcx.update(|window, _| {
         assert!(window.try_find("titlebar-metrics").is_none());
@@ -632,7 +636,14 @@ fn monitor_history_survives_being_offscreen(cx: &mut TestAppContext) {
 
     // Back on screen: the history is still there and sampling resumes,
     // leaving an honest local-time gap where nothing was collected.
-    vcx.update(|window, cx| window.click("editor-panel-close", cx));
+    app.update_in(&mut vcx, |_, _, cx| {
+        let mut toolbar = cx.global::<lyrel_ui_base::config::Config>().toolbar;
+        toolbar.cpu = true;
+        toolbar.ram = true;
+        toolbar.gpu = true;
+        cx.global_mut::<lyrel_ui_base::config::Config>().toolbar = toolbar;
+        cx.notify();
+    });
     settle(&mut vcx);
     vcx.update(|window, cx| window.click("titlebar-metric-cpu", cx));
     settle(&mut vcx);
@@ -866,11 +877,24 @@ fn host_samples_follow_workspace_and_recover_after_link_loss(cx: &mut TestAppCon
     vcx.simulate_resize(size(px(1440.), px(720.)));
     wait_sample(&mut vcx, true);
 
-    // A document workflow replaces, rather than duplicates, the terminal widgets.
+    // Opening a document (docked or filled) lives below the window chrome and
+    // must keep the title-bar metrics capsule visible.
     vcx.dispatch_action(EditorNewFile);
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        assert!(
+            window.find("titlebar-metrics").visible(),
+            "docked document must not hide titlebar metrics"
+        );
+    });
     vcx.dispatch_action(ToggleDocumentFill);
     settle(&mut vcx);
-    vcx.update(|window, _| assert!(window.try_find("titlebar-metrics").is_none()));
+    vcx.update(|window, _| {
+        assert!(
+            window.find("titlebar-metrics").visible(),
+            "filled document must not hide titlebar metrics"
+        );
+    });
     vcx.update(|window, cx| window.click("editor-panel-close", cx));
     wait_sample(&mut vcx, true);
 

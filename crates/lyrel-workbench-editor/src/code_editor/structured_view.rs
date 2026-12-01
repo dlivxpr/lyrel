@@ -1623,7 +1623,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
                         .overflow_scroll()
                         .px_2()
                         .pb_2()
-                        .font_family(cx.theme().mono_font_family.clone())
+                        .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
                         .text_xs()
                         .whitespace_normal()
                         .child(text),
@@ -1646,7 +1646,7 @@ impl<F: StructuredViewFormat> StructuredView<F> {
                 Editor::new(&self.source)
                     .appearance(false)
                     .gutter_style(super::editor_gutter_style(cx))
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
                     .text_size(cx.theme().mono_font_size)
                     .size_full(),
             )

@@ -981,7 +981,7 @@ impl EditorPanelState {
                 .bg(theme.danger.opacity(0.08))
                 .px_3()
                 .py_1()
-                .font_family(theme.mono_font_family.clone())
+                .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
                 .text_size(theme.mono_font_size)
                 .children(
                     text.split('\n')

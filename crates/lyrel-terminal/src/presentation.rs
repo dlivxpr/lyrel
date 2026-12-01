@@ -24,6 +24,10 @@ pub struct ParsePresentation {
     /// actually decodes and retains the image — never this build's own
     /// capability when a routed remote server does not have it.
     pub endpoint_sixel: bool,
+    /// Brief hold after a live `DaemonMsg::Size` while a foreground agent or
+    /// alternate-screen TUI is expected to answer `SIGWINCH`. Cleared on the
+    /// next output batch (where BSU takes over if present) or on deadline.
+    pub resize_hold_until: Option<std::time::Instant>,
     tab_stops: Vec<bool>,
 }
 
@@ -37,10 +41,16 @@ impl ParsePresentation {
             resize_images_revision: 0,
             pointer: None,
             endpoint_sixel: false,
+            resize_hold_until: None,
             tab_stops: Vec::new(),
         };
         facts.resize(cols);
         facts
+    }
+
+    pub fn is_resize_held(&self) -> bool {
+        self.resize_hold_until
+            .is_some_and(|deadline| deadline > std::time::Instant::now())
     }
 
     /// Records this pane's application pointer claim (OSC 22). Returns

@@ -216,7 +216,7 @@ impl TableDelegate for SqliteGrid {
         };
         div()
             .truncate()
-            .font_family(cx.theme().mono_font_family.clone())
+            .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
             .text_size(rems(0.8125))
             .when(muted_value, |cell| cell.text_color(muted))
             .child(text)

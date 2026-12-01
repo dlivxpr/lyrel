@@ -106,6 +106,7 @@ impl SettingsWindow {
         let font_bold = cfg.font_family_bold.clone();
         let font_italic = cfg.font_family_italic.clone();
         let ui_font = cfg.ui_font_family.clone();
+        let editor_font = cfg.editor_font_family.clone();
         let font_ligatures = cfg.font_features.as_ref().is_some_and(|features| {
             features.is_calt_enabled() == Some(true)
                 || features
@@ -144,6 +145,13 @@ impl SettingsWindow {
             Some(ui_font_default_label()),
             cx,
             |this, name, window, cx| this.commit_ui_font_family(name, window, cx),
+        );
+        let editor_font_control = self.font_dropdown(
+            "editor-font-family",
+            editor_font.as_deref(),
+            Some(ui_font_default_label()),
+            cx,
+            |this, name, window, cx| this.commit_editor_font_family(name, window, cx),
         );
         let font_size_control = self.stepper_control(
             "font-size",
@@ -344,6 +352,12 @@ impl SettingsWindow {
                         t(L10nKey::SettingsUiFontSize),
                         t(L10nKey::SettingsUiFontSizeDesc),
                         ui_font_size_control,
+                        cx,
+                    ),
+                    self.settings_row(
+                        t(L10nKey::SettingsEditorFontFamily),
+                        t(L10nKey::SettingsEditorFontFamilyDesc),
+                        editor_font_control,
                         cx,
                     ),
                 ]

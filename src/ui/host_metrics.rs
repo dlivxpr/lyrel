@@ -1853,9 +1853,6 @@ impl LyrelApp {
         if count == 0 {
             return None;
         }
-        if self.status_document_context(window, cx).is_some() {
-            return None;
-        }
         match self.titlebar_chrome_fit(window, cx) {
             crate::ui::window_chrome::TitlebarFit::Full => Some(true),
             crate::ui::window_chrome::TitlebarFit::NoCharts => Some(false),
@@ -1871,9 +1868,8 @@ impl LyrelApp {
     ) -> crate::ui::window_chrome::TitlebarFit {
         let toolbar = cx.global::<Config>().toolbar;
         let count = u8::from(toolbar.cpu) + u8::from(toolbar.ram) + u8::from(toolbar.gpu);
-        let document = self.status_document_context(window, cx).is_some();
         let rem = window.rem_size().as_f32();
-        let (full, compact) = if count == 0 || document {
+        let (full, compact) = if count == 0 {
             (0., 0.)
         } else {
             (
@@ -2006,10 +2002,7 @@ impl LyrelApp {
     ) -> Option<(AnyElement, f32)> {
         let toolbar = cx.global::<Config>().toolbar;
         let count = u8::from(toolbar.cpu) + u8::from(toolbar.ram) + u8::from(toolbar.gpu);
-        if count == 0
-            || self.status_document_context(window, cx).is_some()
-            || matches!(fit, crate::ui::window_chrome::TitlebarFit::HiddenMetrics)
-        {
+        if count == 0 || matches!(fit, crate::ui::window_chrome::TitlebarFit::HiddenMetrics) {
             return None;
         }
         let charts = fit.capsule_charts();

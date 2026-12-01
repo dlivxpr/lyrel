@@ -25,6 +25,9 @@ pub fn configure(editor: &mut EditorState, cx: &mut Context<EditorState>) {
     editor.set_labels(labels(), cx);
     cx.observe_global::<lyrel_ui_base::config::Config>(|editor, cx| {
         editor.set_labels(labels(), cx);
+        let style = syntax_style(cx);
+        editor.set_live_style(style.clone(), cx);
+        editor.set_markdown_style(style, cx);
     })
     .detach();
     writing::configure(editor, cx);
@@ -62,7 +65,7 @@ fn syntax_style(cx: &App) -> SyntaxStyle {
     style.popover_divider = theme.border;
     style.popover_danger = theme.danger;
     style.mono = gpui_kit::Font {
-        family: theme.mono_font_family.clone(),
+        family: lyrel_ui_base::presentation::editor_font_family(cx),
         ..Default::default()
     };
     style

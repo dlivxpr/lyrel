@@ -2932,7 +2932,7 @@ pub(super) fn member_code_row(
         .items_stretch()
         .text_xs()
         .line_height(rems(19. / 16.))
-        .font_family(cx.theme().mono_font_family.clone())
+        .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
         .child(cell(lines.old, Side::Old))
         .child(div().flex_shrink_0().w(HAIRLINE_W).bg(hunk_rule(cx)))
         .child(cell(lines.new, Side::New))

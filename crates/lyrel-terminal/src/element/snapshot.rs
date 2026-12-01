@@ -301,6 +301,16 @@ impl TerminalElement {
             if term.synchronized_output() {
                 return Err(SnapshotUnavailable::Synchronized);
             }
+            if has_previous
+                && self
+                    .view
+                    .read(cx)
+                    .terminal
+                    .presentation_facts()
+                    .is_resize_held()
+            {
+                return Err(SnapshotUnavailable::AwaitingSize);
+            }
             // A completed hold does not acknowledge a requested resize. Only
             // the ordered Size changes the VT addressing; its Wakeup will
             // publish the new frame without a contention retry loop.

@@ -355,8 +355,8 @@ impl TitlebarFit {
 
 /// The narrowing decision shared by paint and sampling. Microcharts go first,
 /// then the whole metrics capsule. Each capsule width includes its trailing gap.
-/// Both widths are zero when metrics are disabled or a filling document owns
-/// their space. The Park entry keeps its size wherever a terminal tab exists.
+/// Both widths are zero when metrics are disabled. The Park entry keeps its size
+/// wherever a terminal tab exists.
 pub(crate) fn titlebar_fit(
     viewport_width: f32,
     rem_size: f32,

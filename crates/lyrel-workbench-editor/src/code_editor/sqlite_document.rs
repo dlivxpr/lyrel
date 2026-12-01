@@ -2197,7 +2197,7 @@ impl SqliteView {
                             .overflow_y_scroll()
                             .px_2()
                             .pb_2()
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
                             .text_size(rems(0.75))
                             .text_color(cx.theme().foreground)
                             .children(definition.map(|definition| {

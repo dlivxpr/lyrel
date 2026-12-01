@@ -63,7 +63,7 @@ pub fn structure_row(
         .pl(rems(0.625 + data.depth.min(24) as f32 * 0.875))
         .pr_3()
         .text_sm()
-        .font_family(cx.theme().mono_font_family.clone())
+        .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
         .when(data.striped, |row| {
             row.bg(cx.theme().foreground.opacity(0.025))
         })
