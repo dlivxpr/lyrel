@@ -1787,7 +1787,9 @@ impl LyrelApp {
             EditorPanelEvent::OpenEditorSettings => {
                 self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
             }
-            EditorPanelEvent::UpdateRemoteServer => self.update_window_remote_server(window, cx),
+            EditorPanelEvent::UpdateRemoteServer(host_id) => {
+                self.update_remote_server_for_host(*host_id, window, cx)
+            }
             EditorPanelEvent::BrowseSaveAsDirectory { id, host, start } => {
                 let host_id = host.id();
                 let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);

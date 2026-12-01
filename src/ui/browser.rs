@@ -144,6 +144,10 @@ pub(crate) struct WebPage {
     /// Dropping the page releases its mount token and shuts down the
     /// loopback listener when no mounts remain.
     pub(crate) html_mount: Option<html_preview::HtmlPreviewMount>,
+    /// Live owning Host for HTML preview tabs opened from non-workspace hosts
+    /// such as `SftpHost`, which are registered in `HostRegistry` without a
+    /// persisted `RemoteRef` in `WorkspaceStore` (#526).
+    pub(crate) html_host_id: Option<HostId>,
     /// Current zoom level in percent (50..=200; 100 = 1.0x).
     pub(crate) zoom_pct: u16,
     /// In-page find bar state, allocated on first open.
@@ -483,6 +487,7 @@ impl WebPage {
             preview: None,
             next_capture: 0,
             html_mount: None,
+            html_host_id: None,
             zoom_pct: 100,
             find: None,
             picker_active: false,
@@ -1266,6 +1271,15 @@ impl LyrelApp {
         cx.notify();
     }
 
+    fn html_preview_host_id(&self, tab: &WebTab) -> HostId {
+        self.right_panel
+            .web_pages
+            .get(tab.id.as_str())
+            .and_then(|page| page.html_host_id)
+            .or_else(|| tab.host.as_ref().map(|host| host.host_id()))
+            .unwrap_or(HostId::LOCAL)
+    }
+
     /// Opens a local or remote HTML file in the Side Panel Browser (#420).
     ///
     /// Deduplicates by `(host, html_path)`: if an existing tab is already open
@@ -1281,10 +1295,18 @@ impl LyrelApp {
         if !lyrel_core::core::web::is_html_preview_path(path) {
             return;
         }
+        let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id) else {
+            self.notify_html_preview_error(t(L10nKey::BrowserHtmlHostDisconnected), cx);
+            return;
+        };
+        if !host.is_connected() {
+            self.notify_html_preview_error(t(L10nKey::BrowserHtmlHostDisconnected), cx);
+            return;
+        }
         let host_ref = if host_id.is_local() {
             None
         } else {
-            let found = lyrel_ui_base::session::WorkspaceStore::remote_ref(cx, self.workspace)
+            lyrel_ui_base::session::WorkspaceStore::remote_ref(cx, self.workspace)
                 .filter(|remote| remote.host_id() == host_id)
                 .or_else(|| {
                     lyrel_ui_base::session::WorkspaceStore::all(cx)
@@ -1294,12 +1316,7 @@ impl LyrelApp {
                         .filter_map(|view| view.host.as_ref())
                         .find(|remote| remote.host_id() == host_id)
                         .cloned()
-                });
-            if found.is_none() {
-                self.notify_html_preview_error("HTML preview Host is unavailable", cx);
-                return;
-            }
-            found
+                })
         };
         let clean_path = lyrel_core::core::path_spelling::spelling_on(host_id, path)
             .to_string_lossy()
@@ -1316,7 +1333,7 @@ impl LyrelApp {
             .web_tabs
             .iter()
             .find(|tab| {
-                tab.host == host_ref
+                self.html_preview_host_id(tab) == host_id
                     && tab
                         .html_path
                         .as_deref()
@@ -1348,6 +1365,7 @@ impl LyrelApp {
             .entry(tab_id)
             .or_insert_with(WebPage::new);
         page.display_url = clean_path;
+        page.html_host_id = (!host_id.is_local()).then_some(host_id);
         page.route = RouteState::Local;
         self.store_tool_layout(&layout, cx);
         cx.notify();
@@ -2441,11 +2459,7 @@ impl LyrelApp {
         };
         let page = self.right_panel.web_pages.get(tab_id);
         if let Some(path) = WebPage::html_preview_path(page, &tab) {
-            let host_id = tab
-                .host
-                .as_ref()
-                .map(|host| host.host_id())
-                .unwrap_or(HostId::LOCAL);
+            let host_id = self.html_preview_host_id(&tab);
             self.open_html_in_system_browser(host_id, std::path::Path::new(path), cx);
             return;
         }
@@ -2503,6 +2517,7 @@ impl LyrelApp {
                 tab.address.clone_from(&url);
                 if was_html && let Some(page) = self.right_panel.web_pages.get_mut(&tab_id) {
                     page.html_mount = None;
+                    page.html_host_id = None;
                     page.live_title.clear();
                     page.route = if bound {
                         RouteState::Unverified
@@ -2727,11 +2742,7 @@ impl LyrelApp {
             .web_tabs
             .into_iter()
             .filter_map(|tab| {
-                let tab_host_id = tab
-                    .host
-                    .as_ref()
-                    .map(|h| h.host_id())
-                    .unwrap_or(HostId::LOCAL);
+                let tab_host_id = self.html_preview_host_id(&tab);
                 if tab_host_id != host_id {
                     return None;
                 }
@@ -2914,11 +2925,7 @@ impl LyrelApp {
         if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
             page.display_url = html_path.clone();
         }
-        let host_id = tab
-            .host
-            .as_ref()
-            .map(|host| host.host_id())
-            .unwrap_or(HostId::LOCAL);
+        let host_id = self.html_preview_host_id(tab);
         let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id) else {
             if let Some(page) = self.right_panel.web_pages.get_mut(tab_id) {
                 page.html_mount = None;
@@ -2967,6 +2974,7 @@ impl LyrelApp {
                     .is_some_and(|page| page.route_epoch == epoch)
                     && app.web_tab(&async_tab_id).is_some_and(|current_tab| {
                         current_tab.host == expected_host
+                            && app.html_preview_host_id(&current_tab) == host_id
                             && current_tab.html_path == expected_html_start
                     });
                 if !current {

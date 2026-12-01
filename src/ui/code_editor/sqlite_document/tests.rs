@@ -1029,3 +1029,77 @@ fn a_wal_writer_shares_one_snapshot_until_the_view_refreshes(tcx: &mut TestAppCo
     );
     drop(writer);
 }
+
+#[gpui_kit::test]
+fn sftp_host_and_outdated_remote_host_sqlite_errors_distinguish_update_action(
+    tcx: &mut TestAppContext,
+) {
+    lyrel_ui_base::i18n::set_locale("en");
+    let dir = super::super::test_host::canonical_tempdir();
+    let db_path = people_database(dir.path(), "remote.sqlite", "Ada", 526);
+
+    // 1. Unmanaged SftpHost: explains Managed Remote Workspace is required, no Update Remote Server button.
+    let sftp_host = FileHost::new(HostId(52620));
+    sftp_host.set_machine_host(false);
+    sftp_host.set_sqlite_supported(false);
+    let (app, mut cx, _streams) = harness_with_tabs(tcx, 1);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor_open_on_host(sftp_host.clone(), &db_path, window, cx)
+    });
+    until(&mut cx, |cx| {
+        app.read_with(cx, |app, cx| {
+            app.active_editor_input(cx)
+                .and_then(|input| input.sqlite().cloned())
+                .is_some_and(|view| view.read(cx).error_text().is_some())
+        })
+    });
+    assert_eq!(
+        sqlite_view(&app, &cx)
+            .read_with(&cx, |view, _| view.error_text().map(|s| s.to_string()))
+            .as_deref(),
+        Some(lyrel_ui_base::i18n::t(
+            L10nKey::EditorSqliteRequiresManagedRemote,
+        ))
+    );
+    cx.update(|window, _| {
+        assert!(window.find("sqlite-failed").visible());
+        assert!(
+            window.try_find("sqlite-update-remote-server").is_none(),
+            "SftpHost SQLite error view must not show Update Remote Server"
+        );
+    });
+
+    // 2. Outdated managed RemoteHost: explains sqlite-browse-v1 is missing and renders clickable Update Remote Server.
+    let legacy_host = FileHost::new(HostId(52621));
+    legacy_host.set_machine_host(true);
+    legacy_host.set_sqlite_supported(false);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor_open_on_host(legacy_host.clone(), &db_path, window, cx)
+    });
+    until(&mut cx, |cx| {
+        app.read_with(cx, |app, cx| {
+            app.active_buffer(cx).is_some_and(|file| {
+                file.host.id() == HostId(52621)
+                    && file
+                        .input
+                        .sqlite()
+                        .is_some_and(|view| view.read(cx).error_text().is_some())
+            })
+        })
+    });
+    assert_eq!(
+        sqlite_view(&app, &cx)
+            .read_with(&cx, |view, _| view.error_text().map(|s| s.to_string()))
+            .as_deref(),
+        Some(lyrel_ui_base::i18n::t(
+            L10nKey::EditorSqliteRemoteUnsupported,
+        ))
+    );
+    cx.update(|window, _| {
+        assert!(window.find("sqlite-failed").visible());
+        assert!(
+            window.find("sqlite-update-remote-server").visible(),
+            "outdated managed RemoteHost SQLite error view should show clickable Update Remote Server"
+        );
+    });
+}

@@ -717,7 +717,10 @@ pub enum EditorPanelEvent {
     OpenEditorSettings,
     /// Trigger the remote `lyrel-server` update flow when the connected remote
     /// host does not support `lsp-process-v1`.
-    UpdateRemoteServer,
+    /// Trigger the remote server update flow for a specific managed remote
+    /// host lacking a required server capability (e.g. `lsp-process-v1` or
+    /// `sqlite-browse-v1`).
+    UpdateRemoteServer(HostId),
     /// The remote Save As bar asked to browse directories on the buffer's host.
     BrowseSaveAsDirectory {
         id: BufferId,
