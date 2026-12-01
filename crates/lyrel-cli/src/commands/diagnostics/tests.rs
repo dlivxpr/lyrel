@@ -164,3 +164,34 @@ fn doctor_with_machine_flag_separates_local_shell_env_from_remote_context() {
     assert_eq!(r.json["local_env"]["workspace"], serde_json::json!(true));
     assert_eq!(r.json["local_env"]["pane"], serde_json::json!(true));
 }
+
+#[test]
+fn doctor_with_machine_flag_reports_remote_hook_state_instead_of_local_only_message() {
+    use lyrel_protocol::core::agent_hooks::HookAgent;
+
+    let mut backend = doctor_backend();
+    backend.agent_hooks_states = HookAgent::ALL
+        .into_iter()
+        .map(|agent| match agent {
+            HookAgent::Pi => (agent, HooksState::Installed),
+            HookAgent::OhMyPi => (agent, HooksState::Outdated),
+            other => (other, HooksState::NotInstalled),
+        })
+        .collect();
+    let Outcome::Report(r) = run_cli(
+        &["lyrel", "-m", "devbox", "doctor"],
+        &Context::default(),
+        &mut backend,
+    ) else {
+        panic!("doctor reports");
+    };
+    assert!(
+        !r.human.contains("hooks are a local install"),
+        "remote doctor must not claim hooks are a local install: {}",
+        r.human
+    );
+    assert!(r.human.contains("Pi up to date"), "{}", r.human);
+    assert!(r.human.contains("OMP OUTDATED"), "{}", r.human);
+    assert_eq!(r.json["hooks"]["installed"], serde_json::json!(["pi"]));
+    assert_eq!(r.json["hooks"]["outdated"], serde_json::json!(["omp"]));
+}

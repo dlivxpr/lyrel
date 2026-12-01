@@ -3,6 +3,7 @@ use lyrel_protocol::core::agent_hooks::{HookAgent, HooksState};
 use lyrel_protocol::core::session::WorkspaceId;
 use lyrel_protocol::daemon::control::{ControlEvent, ControlHelloOk, ControlRequest, ReplyOk};
 use lyrel_protocol::daemon::protocol::{PaneInfo, PaneProcs, WinSize};
+use lyrel_protocol::host::SharedHost;
 
 mod real;
 
@@ -44,9 +45,16 @@ pub trait Backend {
     fn procs(&mut self, pane: u64) -> Result<PaneProcs>;
 
     /// The install state for an agent's status hooks on the machine this
-    /// backend addresses. Routed machines return `None`: their config belongs
-    /// to the remote host and must not be guessed from the local filesystem.
+    /// backend addresses. Local runs inspect the local filesystem; routed `-m`
+    /// runs inspect the remote host over `ControlClient`. Returns `None` when
+    /// the target cannot be inspected (e.g. an older remote peer without
+    /// `agent_environment`, or a missing local executable).
     fn agent_hooks_state(&mut self, agent: HookAgent) -> Option<HooksState>;
+
+    /// A [`lyrel_protocol::host::Host`] targeting the addressed machine:
+    /// `LocalHost` locally, or a `ControlHost` over the routed control link
+    /// when `-m <machine>` is set.
+    fn host(&mut self) -> Result<SharedHost>;
 
     /// Every pane the server is actually running, straight from its registry —
     /// including ones no workspace tree references. The machine tree cannot see
@@ -99,7 +107,7 @@ pub mod mock {
     };
     use lyrel_protocol::daemon::protocol::{PROTOCOL_VERSION, PaneInfo, PaneProcs};
 
-    use super::{Backend, CaptureSegment, RunSpec};
+    use super::{Backend, CaptureSegment, RunSpec, SharedHost};
     use crate::exec::{ExecEnd, ExecRun};
 
     pub struct MockBackend {
@@ -139,6 +147,7 @@ pub mod mock {
         pub read_file_error: Option<String>,
         pub local_gui_opens: Vec<WorkspaceId>,
         pub local_gui_open_result: bool,
+        pub host: Option<SharedHost>,
     }
 
     impl Default for MockBackend {
@@ -188,6 +197,7 @@ pub mod mock {
                 read_file_error: None,
                 local_gui_opens: Vec::new(),
                 local_gui_open_result: true,
+                host: None,
             }
         }
     }
@@ -260,6 +270,13 @@ pub mod mock {
             self.agent_hooks_states
                 .iter()
                 .find_map(|(candidate, state)| (*candidate == agent).then_some(*state))
+        }
+
+        fn host(&mut self) -> Result<SharedHost> {
+            Ok(self
+                .host
+                .clone()
+                .unwrap_or_else(|| lyrel_protocol::host::local::LocalHost::new()))
         }
 
         fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {

@@ -31,6 +31,8 @@ pub(super) fn handshake<R: Read>(
         feature::HOST_RPC.to_string(),
         feature::READ_LINK.to_string(),
         feature::FILE_RANGE.to_string(),
+        feature::FILE_WRITE.to_string(),
+        feature::HOST_COPY.to_string(),
         // The request is part of this server's control surface; a Host that
         // cannot answer refuses per request with `Unsupported`. Advertising
         // the name means an older peer is never sent the request.

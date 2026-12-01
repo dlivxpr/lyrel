@@ -28,6 +28,7 @@ use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 pub(crate) mod lifecycle;
 mod operations;
 pub(crate) mod selection;
+mod transfers;
 mod viewport;
 use viewport::{DerivedRows, PresentedRow, TreeLayout};
 
@@ -432,6 +433,12 @@ pub(crate) struct FileTree {
     /// Dirty-buffer checks for the row dots. Injected by the app at bootstrap
     /// so the tree never holds an `LyrelApp` reference.
     editor: Option<gpui_kit::WeakEntity<lyrel_workbench_editor::code_editor::EditorPanelState>>,
+    /// Active and recent streaming remote uploads/downloads with progress & cancel UI.
+    transfers: transfers::FileTransferTray,
+    #[cfg(test)]
+    reveal_hook: Option<Rc<dyn Fn(&Path)>>,
+    #[cfg(test)]
+    last_download_notice_click: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 impl gpui_kit::EventEmitter<FileTreeEvent> for FileTree {}
@@ -537,6 +544,11 @@ impl FileTree {
             reveal: None,
             view: FileTreeView::default(),
             editor: None,
+            transfers: transfers::FileTransferTray::default(),
+            #[cfg(test)]
+            reveal_hook: None,
+            #[cfg(test)]
+            last_download_notice_click: None,
         }
     }
 
@@ -1551,58 +1563,207 @@ impl FileTree {
         cx.notify();
     }
 
-    /// Copy a file of a remote tree into this machine's Downloads folder,
-    /// named and numbered the way the SFTP panel's Download does it.
+    pub(super) fn reveal_local_path(&self, path: &Path, cx: &mut App) {
+        let native = lyrel_ui_base::path_display::native_separators(path);
+        #[cfg(test)]
+        if let Some(hook) = &self.reveal_hook {
+            hook(&native);
+            return;
+        }
+        cx.reveal_path(&native);
+    }
+
+    pub(super) fn cancel_transfer(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        if self.transfers.cancel(job_id) {
+            cx.notify();
+        }
+    }
+
+    /// Resolve which remote paths Download should fetch: if the clicked row is
+    /// part of a multi-selection on this host, download all selected targets
+    /// (deduplicating nested descendants); otherwise download just the clicked row.
+    fn download_targets(&self, clicked: &Path) -> Vec<PathBuf> {
+        if self.selected.contains(self.view.host, clicked) {
+            let selected = self.targets(true);
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        vec![clicked.to_path_buf()]
+    }
+
+    /// Copy one or more selected paths of a remote tree into this machine's
+    /// Downloads folder using streaming transfers beyond 63 MiB.
     fn download(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.download_targets(path);
+        self.download_paths_to(targets, crate::ui::sftp::local_download_dir(), window, cx);
+    }
+
+    pub(crate) fn download_paths_to(
+        &mut self,
+        sources: Vec<PathBuf>,
+        download_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
         let Some(host) = self.active_host(cx) else {
             return;
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.display().to_string());
-        let src = path.to_path_buf();
-        // The toast names a destination on this machine; a download that
-        // outlived its connection says nothing rather than the wrong thing.
+        let label = match sources.as_slice() {
+            [one] => one
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| one.display().to_string()),
+            many => format!(
+                "{} (+{})",
+                many[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| many[0].display().to_string()),
+                many.len() - 1
+            ),
+        };
+        let (job_id, cancel) = self
+            .transfers
+            .start(transfers::FileTransferKind::Download, label.clone());
+        let (prog_tx, prog_rx) = smol::channel::unbounded::<file_copy::TransferProgress>();
+        cx.spawn_in(window, async move |tree, cx| {
+            while let Ok(mut update) = prog_rx.recv().await {
+                while let Ok(newer) = prog_rx.try_recv() {
+                    update = newer;
+                }
+                let ok = tree.update(cx, |this, cx| {
+                    this.transfers.update_progress(job_id, update);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+
         let authority = self.read_authority(&host);
+        let dir_for_worker = download_dir.clone();
         HostOps::run_in(
             host,
             window,
             cx,
             move |h| {
-                file_copy::download_path(
+                let mut emit = |p: file_copy::TransferProgress| {
+                    let _ = prog_tx.try_send(p);
+                };
+                file_copy::download_paths_streaming(
                     h,
-                    &src,
-                    &crate::ui::sftp::local_download_dir(),
-                    file_copy::REMOTE_FILE_MAX,
+                    &sources,
+                    &dir_for_worker,
+                    &cancel,
+                    &mut emit,
                 )
             },
-            move |tree: &mut FileTree, result: std::io::Result<PathBuf>, window, cx| {
+            move |tree: &mut FileTree, result: std::io::Result<Vec<PathBuf>>, window, cx| {
                 if !authority.is_current(tree, cx) {
+                    tree.transfers.remove(job_id);
+                    cx.notify();
                     return;
                 }
                 match result {
-                    Ok(local) => window.notify_app(
-                        t_fmt(
-                            L10nKey::FileTreeDownloaded,
-                            &[(
-                                "path",
-                                &lyrel_ui_base::path_display::native_separators(&local)
-                                    .display()
-                                    .to_string(),
-                            )],
-                        ),
-                        cx,
-                    ),
-                    Err(e) => HostOps::notify_err(
-                        window,
-                        cx,
-                        &t_fmt(L10nKey::FileTreeDownloadFailed, &[("name", &name)]),
-                        &e,
-                    ),
+                    Ok(landed) => {
+                        let reveal_target = if landed.len() == 1 {
+                            landed[0].clone()
+                        } else {
+                            download_dir.clone()
+                        };
+                        tree.transfers
+                            .finish_done(job_id, Some(reveal_target.clone()));
+                        let display_path =
+                            lyrel_ui_base::path_display::native_separators(&reveal_target)
+                                .display()
+                                .to_string();
+                        let message = if landed.len() == 1 {
+                            t_fmt(L10nKey::FileTreeDownloaded, &[("path", &display_path)])
+                        } else {
+                            t_fmt(
+                                L10nKey::FileTreeDownloadedMany,
+                                &[("n", &landed.len().to_string()), ("path", &display_path)],
+                            )
+                        };
+                        let tree_weak = cx.entity().downgrade();
+                        let reveal_for_click = reveal_target.clone();
+                        let on_click: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_w, cx| {
+                            if let Some(tree) = tree_weak.upgrade() {
+                                tree.update(cx, |this, cx| {
+                                    this.reveal_local_path(&reveal_for_click, cx);
+                                });
+                            } else {
+                                cx.reveal_path(&lyrel_ui_base::path_display::native_separators(
+                                    &reveal_for_click,
+                                ));
+                            }
+                        });
+                        #[cfg(test)]
+                        {
+                            tree.last_download_notice_click = Some(Rc::clone(&on_click));
+                        }
+                        let note = crate::ui::notification_history::Notification::info(message)
+                            .on_click(move |_, window, cx| on_click(window, cx));
+                        window.notify_app(note, cx);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        tree.transfers.finish_cancelled(job_id);
+                    }
+                    Err(e) => {
+                        tree.transfers
+                            .finish_error(job_id, lyrel_ui_base::host_ops::explain_io(&e));
+                        HostOps::notify_err(
+                            window,
+                            cx,
+                            &t_fmt(L10nKey::FileTreeDownloadFailed, &[("name", &label)]),
+                            &e,
+                        );
+                    }
                 }
+                cx.notify();
             },
         );
+    }
+
+    /// Open a local file or folder picker and upload the selected items into
+    /// `target_dir` on the active remote host using streaming transfers.
+    pub(crate) fn pick_upload(
+        &mut self,
+        directories: bool,
+        target_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = t(if directories {
+            L10nKey::SftpMenuUploadFolders
+        } else {
+            L10nKey::SftpMenuUploadFiles
+        });
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |tree, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = tree.update_in(cx, |this, window, cx| {
+                this.copy_into(paths, target_dir, false, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Copy what was dropped on the tree into `dir`.
@@ -1670,6 +1831,54 @@ impl FileTree {
             from: source.clone(),
             to: host.clone(),
         };
+        // Track streaming progress and cancellation in the transfer tray when
+        // uploading from local to a remote host (or copying across hosts).
+        let track_transfer = source.id() != host.id() && !host.id().is_local();
+        let transfer = track_transfer.then(|| {
+            let label = match sources.as_slice() {
+                [one] => one
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| one.display().to_string()),
+                many if !many.is_empty() => format!(
+                    "{} (+{})",
+                    many[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| many[0].display().to_string()),
+                    many.len() - 1
+                ),
+                _ => String::new(),
+            };
+            let (job_id, cancel) = self
+                .transfers
+                .start(transfers::FileTransferKind::Upload, label);
+            let (prog_tx, prog_rx) = smol::channel::unbounded::<file_copy::TransferProgress>();
+            cx.spawn_in(window, async move |tree, cx| {
+                while let Ok(mut update) = prog_rx.recv().await {
+                    while let Ok(newer) = prog_rx.try_recv() {
+                        update = newer;
+                    }
+                    let ok = tree.update(cx, |this, cx| {
+                        this.transfers.update_progress(job_id, update);
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.notify();
+            (job_id, cancel, prog_tx)
+        });
+        let job_id = transfer.as_ref().map(|(id, _, _)| *id);
+        let worker_cancel = transfer
+            .as_ref()
+            .map(|(_, c, _)| c.clone())
+            .unwrap_or_default();
+        let worker_tx = transfer.map(|(_, _, tx)| tx);
+
         // A copy that outlived its connection must not land its invalidation,
         // its replace prompt or its error toast on the adapter that replaced
         // the one it was sent to.
@@ -1679,17 +1888,46 @@ impl FileTree {
             window,
             cx,
             move |h| {
-                if source.id().is_local() {
-                    file_copy::copy_into_dir(h, &sources, &target, overwrite)
-                } else {
-                    file_copy::copy_between_hosts(source.as_ref(), h, &sources, &target, overwrite)
-                }
+                let mut emit = |p: file_copy::TransferProgress| {
+                    if let Some(tx) = &worker_tx {
+                        let _ = tx.try_send(p);
+                    }
+                };
+                file_copy::copy_between_hosts_streaming(
+                    source.as_ref(),
+                    h,
+                    &sources,
+                    &target,
+                    overwrite,
+                    &worker_cancel,
+                    &mut emit,
+                )
             },
             move |tree: &mut FileTree, report: file_copy::DropReport, window, cx| {
                 if !authority.is_current(tree, cx) {
+                    if let Some(job_id) = job_id {
+                        tree.transfers.remove(job_id);
+                    }
+                    cx.notify();
                     return;
                 }
                 tree.copied_into(id, &dir, &report);
+                if let Some(job_id) = job_id {
+                    if !report.conflicts.is_empty() {
+                        tree.transfers.remove(job_id);
+                    } else if report
+                        .errors
+                        .iter()
+                        .any(|(_, e)| e.kind() == std::io::ErrorKind::Interrupted)
+                    {
+                        tree.transfers.finish_cancelled(job_id);
+                    } else if let Some((_, e)) = report.errors.first() {
+                        tree.transfers
+                            .finish_error(job_id, lyrel_ui_base::host_ops::explain_io(e));
+                    } else {
+                        tree.transfers.finish_done(job_id, None);
+                    }
+                }
                 if !report.conflicts.is_empty() {
                     tree.confirm_replace(
                         replace_ends,
@@ -1700,10 +1938,15 @@ impl FileTree {
                         cx,
                     );
                 }
-                if let Some((name, e)) = report.errors.first() {
+                let non_cancel_errors: Vec<_> = report
+                    .errors
+                    .iter()
+                    .filter(|(_, e)| e.kind() != std::io::ErrorKind::Interrupted)
+                    .collect();
+                if let Some((name, e)) = non_cancel_errors.first() {
                     // One notification for the drop, not one per file: a folder
                     // of unreadable files would otherwise bury the screen.
-                    let context = match report.errors.len() {
+                    let context = match non_cancel_errors.len() {
                         1 => t_fmt(L10nKey::FileDropFailed, &[("name", name)]),
                         n => t_fmt(
                             L10nKey::FileDropFailedMany,
@@ -1751,7 +1994,7 @@ impl FileTree {
 }
 
 impl gpui_kit::Render for FileTree {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Expand first: newly opened ancestors belong to this frame's
         // projection. The reveal has to open its ancestors here rather than
         // where it was asked for: the roots above may only have just landed,
@@ -1897,11 +2140,18 @@ impl gpui_kit::Render for FileTree {
                     },
                 ))
             });
-        lyrel_ui_base::scrollbar::with_vertical_scrollbar(
+        let tree_body = lyrel_ui_base::scrollbar::with_vertical_scrollbar(
             "right-panel-tree-scrollbar",
             column,
             &self.list,
-        )
+        );
+        let tray = self.transfers.render(window, cx);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .child(tree_body)
+            .children(tray)
     }
 }
 
@@ -2434,13 +2684,41 @@ impl FileTree {
             // Finder, so the item that makes sense is the one that brings it
             // here — a folder comes down recursively. A local path is already
             // on this machine and gets Reveal.
-            menu = menu.item(PopupMenuItem::new(t(L10nKey::Download)).on_click({
-                let tree = tree.clone();
-                let p = p.clone();
-                move |_, window, cx| {
-                    let _ = tree.update(cx, |this, cx| this.download(&p, window, cx));
-                }
-            }));
+            let upload_dir = if is_dir {
+                p.clone()
+            } else {
+                p.parent().unwrap_or(&p).to_path_buf()
+            };
+            menu = menu
+                .item(PopupMenuItem::new(t(L10nKey::Download)).on_click({
+                    let tree = tree.clone();
+                    let p = p.clone();
+                    move |_, window, cx| {
+                        let _ = tree.update(cx, |this, cx| this.download(&p, window, cx));
+                    }
+                }))
+                .item(
+                    PopupMenuItem::new(t(L10nKey::SftpMenuUploadFiles)).on_click({
+                        let tree = tree.clone();
+                        let dir = upload_dir.clone();
+                        move |_, window, cx| {
+                            let _ = tree.update(cx, |this, cx| {
+                                this.pick_upload(false, dir.clone(), window, cx)
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t(L10nKey::SftpMenuUploadFolders)).on_click({
+                        let tree = tree.clone();
+                        let dir = upload_dir;
+                        move |_, window, cx| {
+                            let _ = tree.update(cx, |this, cx| {
+                                this.pick_upload(true, dir.clone(), window, cx)
+                            });
+                        }
+                    }),
+                );
         }
 
         menu = menu.separator().item(dotfiles_menu_item(show_hidden, tree));

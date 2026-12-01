@@ -141,11 +141,7 @@ impl ServerKey {
 /// Default persistence key for `Config::lsp_workspace_opt_in` when no custom
 /// host key string is supplied.
 pub fn default_host_key(host: HostId) -> String {
-    if host.is_local() {
-        "local".to_owned()
-    } else {
-        format!("host-{}", host.0)
-    }
+    lyrel_core::core::config::lsp_host_key(host)
 }
 
 /// Capability selector used for multi-server routing and aggregation.
@@ -919,7 +915,8 @@ impl LspStore {
                 continue;
             }
 
-            let new_specs = servers::effective_servers_for_language(&language, &cfg);
+            let new_specs =
+                servers::effective_servers_for_language_on_host(&language, host.id(), &cfg);
             let new_formatter = cfg
                 .lsp_languages
                 .get(&language)
@@ -1151,16 +1148,20 @@ impl LspStore {
     pub fn restart_server(key: &ServerKey, cx: &mut App) {
         Self::update(cx, |store, cx| {
             store.missing.remove(&(key.host, key.server_id.clone()));
-            let existing = store
-                .servers
-                .get(key)
-                .map(|s| (s.spec.clone(), s.host.clone()));
+            let cfg = cx
+                .try_global::<lyrel_ui_base::config::Config>()
+                .map(|c| c.0.clone())
+                .unwrap_or_default();
+            let refreshed_spec =
+                servers::effective_server_spec_for_host(&key.server_id, key.host, &cfg);
+            let existing = store.servers.get(key).map(|s| {
+                (
+                    refreshed_spec.clone().unwrap_or_else(|| s.spec.clone()),
+                    s.host.clone(),
+                )
+            });
             let spec_and_host = existing.or_else(|| {
-                let cfg = cx
-                    .try_global::<lyrel_ui_base::config::Config>()
-                    .map(|c| c.0.clone())
-                    .unwrap_or_default();
-                let spec = servers::effective_server_spec(&key.server_id, &cfg)?;
+                let spec = refreshed_spec?;
                 let host = store
                     .docs
                     .values()
@@ -1578,7 +1579,7 @@ impl LspStore {
         cx: &App,
     ) -> Option<WorkspaceLspSnapshot> {
         let cfg = cx.try_global::<lyrel_ui_base::config::Config>()?;
-        let specs = servers::effective_servers_for_language(language, &cfg.0);
+        let specs = servers::effective_servers_for_language_on_host(language, host_id, &cfg.0);
         if specs.is_empty() {
             return None;
         }
@@ -2174,7 +2175,11 @@ impl LspStore {
             .try_global::<lyrel_ui_base::config::Config>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let specs = servers::effective_servers_for_language(buffer.language.as_ref(), &cfg);
+        let specs = servers::effective_servers_for_language_on_host(
+            buffer.language.as_ref(),
+            buffer.host.id(),
+            &cfg,
+        );
         if specs.is_empty() {
             return;
         }

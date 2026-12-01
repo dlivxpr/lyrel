@@ -242,6 +242,8 @@ pub struct LyrelApp {
     pub(crate) session: SessionLifecycle,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) worktree_prompt: Option<crate::ui::worktree_prompt::WorktreePrompt>,
+    pub(crate) remote_dir_browser: Option<crate::ui::remote_dir_browser::WorkbenchDirBrowser>,
+    pub(crate) remote_dir_browser_seq: u64,
     /// The worktree removal confirmation, while it shows. Both Git menus —
     /// the Changes panel's branch menu and the status bar's checkout menu —
     /// open it for the checkout their removal entry names (#352).
@@ -779,6 +781,7 @@ impl LyrelApp {
         let previous_host = self.spawn_host(cx);
         if previous_host != WorkspaceStore::host_of(cx, id) || self.workspace != id {
             self.worktree_prompt = None;
+            self.remote_dir_browser = None;
         }
         self.workspace = id;
         self.adopt_tool_layout(id, cx);
@@ -4538,9 +4541,6 @@ impl LyrelApp {
                     .filter(|remote| remote.target.hosts_our_server())
                     .map(|remote| crate::ui::desktop_lookups::route_label(cx, &remote)),
             },
-            WorkspaceStore::all(cx)
-                .get(self.workspace)
-                .is_some_and(|w| w.is_remote()),
             self.unsaved_ssh_session(window, cx).is_some(),
         )
         .with_editor(self.editor_palette_items(cx), self.editor_can_dispatch(cx));
@@ -4836,7 +4836,7 @@ impl LyrelApp {
             RenameTab => self.start_rename(self.tabs.active_index(), window, cx),
             NewWorktreeTab => self.new_worktree_tab(self.tabs.active_index(), window, cx),
             NewGroup => self.new_empty_group(window, cx),
-            OpenFolderAsGroup => self.open_folder_as_group(cx),
+            OpenFolderAsGroup => self.open_folder_as_group(window, cx),
             CloseOtherTabs => self.close_other_tabs(self.tabs.active_index(), window, cx),
             CloseTabsToTheRight => self.close_tabs_right_of(self.tabs.active_index(), window, cx),
             CopyWorkingDirectory => self.copy_active_cwd(window, cx),

@@ -15,12 +15,12 @@ The application version, the control version, and the pane version are three ind
 
 | Protocol | Source constant | Current | When negotiated |
 | --- | --- | ---: | --- |
-| control | `CONTROL_VERSION` in `control.rs` | 25 | The HELLO checks the version and features before the request loop |
+| control | `CONTROL_VERSION` in `control.rs` | 27 | The HELLO checks the version and features before the request loop |
 | pane | `PROTOCOL_VERSION` in `protocol.rs` | 20 | The actual endpoint negotiates the version and graphics capacity before creating or attaching a session |
 
 Transports: local Unix uses a private Unix socket, Windows uses an authenticated loopback TCP connection, and remotes bridge the same byte streams over SSH/stdio. A frame is a little-endian `u32` length, a one-byte kind, then the payload; `MAX_FRAME` is 64 MiB.
 
-The remote server filename carries both versions — currently `lyrel-server-c25p20` (plus `.exe` on Windows). The number is also the only thing that makes a client replace the remote binary: a same-dialect install trusts whatever already sits at that path, so daemon-side fixes need a new filename to reach a remote host (the control v10 comment records this lesson).
+The remote server filename carries both versions — currently `lyrel-server-c27p20` (plus `.exe` on Windows). The number is also the only thing that makes a client replace the remote binary: a same-dialect install trusts whatever already sits at that path, so daemon-side fixes need a new filename to reach a remote host (the control v10 comment records this lesson).
 
 ## Versioning rules
 
@@ -60,6 +60,9 @@ Capability names currently defined in `control.rs`'s `feature` module (selected,
 | `agent-environment`, `agent-state-age`, `hermes-history-v1`, `hermes-statistics-v1`, `opencode-statistics-v1`, `antigravity-v1` | Agent environment, state age, and per-agent history/statistics |
 | `preview-html-v1` | `PreviewOpen` accepting workspace HTML paths |
 | `lsp-process-v1` | Controlled Host stdio child processes and executable resolution (v25, ADR-0003) |
+| `host-procs-v1` | Whole-host process listing and verified single-process termination (v26) |
+| `host-copy-v1` | Server-side same-host file/directory copy preserving permission bits (v27, `CopyPath`) |
+| `host-file-write-v1` | Chunked streaming file writes beyond the single-frame cap (v27, `OpenWrite`/`WriteChunk`/`CommitWrite`/`CancelWrite`) |
 
 The pane-side capability names (the `FEATURE_*` constants in `protocol.rs`) are: `pane-owner`, `spawn-claim`, `agent-results`, `agent-requests`, `agent-state-age`, `resize-echo`, `xtgettcap-owner`, `static-sixel`, `restore-scrollback`, `handoff`, `update-server`, `glyph-registry`, `glyph-state`, `glyph-support`, `pane-colors`, `program-status`, `validated-titles`, `observer-replay-end`. Each constant's comment states how a client must degrade when the feature is absent — for example, a client that does not see `static-sixel` must not advertise Sixel in its DA1 answer, and without `glyph-support` the `q`/`s` probes stay silent.
 

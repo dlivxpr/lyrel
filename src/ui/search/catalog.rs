@@ -16,17 +16,15 @@ pub(crate) struct ActionCatalog {
     chrome: ChromeState,
     editor_navigation: Vec<Item>,
     editor_dispatch: bool,
-    remote: bool,
     save_ssh: bool,
 }
 
 impl ActionCatalog {
-    pub(crate) fn new(chrome: ChromeState, remote: bool, save_ssh: bool) -> Self {
+    pub(crate) fn new(chrome: ChromeState, save_ssh: bool) -> Self {
         Self {
             chrome,
             editor_navigation: Vec::new(),
             editor_dispatch: false,
-            remote,
             save_ssh,
         }
     }
@@ -44,25 +42,22 @@ impl ActionCatalog {
         actions.extend(self.editor_navigation);
 
         // Groups are something the sidebar draws, so they are offered only
-        // while the tabs are in it. Opening a folder as a group asks the
-        // system picker, which browses this computer: a path picked there
-        // names nothing on a remote workspace's machine, where "Pin as
-        // Group" in the file tree is the way in instead.
+        // while the tabs are in it. Local workspaces use the native system
+        // folder picker; remote workspaces use the shared Host-backed remote
+        // directory browser.
         actions.push(
             Item::localized(L10nKey::CmdNewGroup, CommandKind::NewGroup)
                 .with_subtitle(t(L10nKey::CmdNewGroupSubtitle))
                 .in_group(CommandGroup::TabsPanes),
         );
-        if !self.remote {
-            actions.push(
-                Item::localized(
-                    L10nKey::CmdOpenFolderAsGroup,
-                    CommandKind::OpenFolderAsGroup,
-                )
-                .with_subtitle(t(L10nKey::CmdOpenFolderAsGroupSubtitle))
-                .in_group(CommandGroup::TabsPanes),
-            );
-        }
+        actions.push(
+            Item::localized(
+                L10nKey::CmdOpenFolderAsGroup,
+                CommandKind::OpenFolderAsGroup,
+            )
+            .with_subtitle(t(L10nKey::CmdOpenFolderAsGroupSubtitle))
+            .in_group(CommandGroup::TabsPanes),
+        );
 
         // The editor's text commands, while there is a buffer to run them on.
         if self.editor_dispatch {

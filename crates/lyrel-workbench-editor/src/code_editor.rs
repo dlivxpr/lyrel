@@ -719,6 +719,12 @@ pub enum EditorPanelEvent {
     /// Trigger the remote `lyrel-server` update flow when the connected remote
     /// host does not support `lsp-process-v1`.
     UpdateRemoteServer,
+    /// The remote Save As bar asked to browse directories on the buffer's host.
+    BrowseSaveAsDirectory {
+        id: BufferId,
+        host: SharedHost,
+        start: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy)]

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, IntoElement, MouseButton, SharedString, Window, div,
     px,
@@ -16,9 +16,9 @@ use super::shell::MenuEntry;
 use super::*;
 use crate::ui::dialog;
 use lyrel_core::core::config::{
-    BUILTIN_LSP_PRESETS, COMMON_LSP_LANGUAGES, LspActivationMode, LspServerConfig,
-    SemanticTokensMode, builtin_lsp_preset, candidate_servers_for_language,
-    default_primary_server_for_language, resolve_local_command_on_path,
+    BUILTIN_LSP_PRESETS, BuiltinLspPreset, COMMON_LSP_LANGUAGES, LspActivationMode,
+    LspServerConfig, LspServerHostOverride, SemanticTokensMode, builtin_lsp_preset,
+    candidate_servers_for_language, default_primary_server_for_language, lsp_host_key,
 };
 use lyrel_ui_base::config::CoreConfig;
 use lyrel_ui_base::host_registry::HostRegistry;
@@ -26,13 +26,32 @@ use lyrel_ui_base::host_registry::HostRegistry;
 /// Idle shutdown presets offered in the dropdown (`None` = Never).
 const LSP_IDLE_PRESETS: [Option<u64>; 5] = [Some(30), Some(60), Some(300), Some(900), None];
 
+/// Which host scope the Add / Edit language server dialog is currently editing
+/// for `command`, `args`, and `env`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LspServerOverrideScope {
+    /// Shared default (`LspServerConfig::command` / `args` / `env`).
+    Shared,
+    /// Local desktop override (`LspServerConfig::local`).
+    Local,
+    /// Default remote override (`LspServerConfig::remote`).
+    Remote,
+    /// Per-host override (`LspServerConfig::hosts[lsp_host_key(host_id)]`).
+    Host { host_id: HostId, label: String },
+}
+
 /// Section-local state for the Editor settings page.
 pub(crate) struct EditorSettingsState {
     /// Currently selected language id in the per-language server selector.
     pub(crate) selected_language: String,
-    /// Cached local `PATH` lookup results (command -> installed), refreshed on a
-    /// background thread so rendering never blocks the UI thread.
+    /// Selected host for LSP binary inspection and per-host override scoping.
+    pub(crate) host: HostId,
+    /// Cached `Host::resolve_executable` lookup results for `host`
+    /// (command -> installed), refreshed off the UI thread so rendering never
+    /// blocks.
     pub(crate) binary_status: BTreeMap<String, bool>,
+    /// Monotonic generation counter to drop stale background probe completions.
+    pub(crate) binary_status_seq: u64,
     /// Active Add / Edit language server dialog, when open.
     pub(crate) server_dialog: Option<LspServerDialogState>,
 }
@@ -41,6 +60,13 @@ pub(crate) struct LspServerDialogState {
     /// Existing server id being edited (`None` when adding a new custom server).
     pub(crate) editing_id: Option<String>,
     pub(crate) is_builtin: bool,
+    /// Which command/args/env scope is currently loaded in the form inputs.
+    pub(crate) scope: LspServerOverrideScope,
+    /// Optional connected remote host available as a per-host override target.
+    pub(crate) remote_host_option: Option<(HostId, String)>,
+    /// Working copy of the server configuration so edits across scopes are
+    /// preserved until the user clicks Save.
+    pub(crate) working_cfg: LspServerConfig,
     pub(crate) id_input: Entity<InputState>,
     pub(crate) languages_input: Entity<InputState>,
     pub(crate) command_input: Entity<InputState>,
@@ -50,13 +76,21 @@ pub(crate) struct LspServerDialogState {
     pub(crate) error: Option<String>,
 }
 
-impl Default for EditorSettingsState {
-    fn default() -> Self {
+impl EditorSettingsState {
+    pub(crate) fn new(initial_host: HostId) -> Self {
         Self {
             selected_language: COMMON_LSP_LANGUAGES[0].id.to_string(),
+            host: initial_host,
             binary_status: BTreeMap::new(),
+            binary_status_seq: 0,
             server_dialog: None,
         }
+    }
+}
+
+impl Default for EditorSettingsState {
+    fn default() -> Self {
+        Self::new(HostId::LOCAL)
     }
 }
 
@@ -97,18 +131,176 @@ fn parse_languages_csv(raw: &str) -> Vec<String> {
     langs
 }
 
-fn effective_server_command(id: &str, cfg: &Config) -> String {
+fn effective_server_command_for_host(id: &str, host: HostId, cfg: &Config) -> String {
     if let Some(cmd) = cfg
         .lsp_servers
         .get(id)
-        .and_then(|s| s.command.as_deref())
-        .filter(|c| !c.trim().is_empty())
+        .and_then(|s| s.effective_command(host))
     {
         return cmd.to_string();
     }
     builtin_lsp_preset(id)
         .map(|p| p.command.to_string())
         .unwrap_or_default()
+}
+
+fn active_override_badge(id: &str, host: HostId, cfg: &Config) -> Option<&'static str> {
+    let entry = cfg.lsp_servers.get(id)?;
+    if host.is_local() {
+        (!entry.local.is_empty()).then(|| t(L10nKey::SettingsEditorServerOverrideBadgeLocal))
+    } else {
+        let key = lsp_host_key(host);
+        if entry.hosts.get(&key).is_some_and(|ov| !ov.is_empty()) {
+            Some(t(L10nKey::SettingsEditorServerOverrideBadgeHost))
+        } else if !entry.remote.is_empty() {
+            Some(t(L10nKey::SettingsEditorServerOverrideBadgeRemote))
+        } else {
+            None
+        }
+    }
+}
+
+fn scope_fields_for_dialog(
+    scope: &LspServerOverrideScope,
+    preset: Option<&BuiltinLspPreset>,
+    entry: &LspServerConfig,
+) -> (String, String, String) {
+    match scope {
+        LspServerOverrideScope::Shared => {
+            let cmd = entry
+                .command
+                .clone()
+                .or_else(|| preset.map(|p| p.command.to_string()))
+                .unwrap_or_default();
+            let args = entry
+                .args
+                .as_ref()
+                .map(|a| super::arguments::join_shell_args(a))
+                .or_else(|| {
+                    preset.map(|p| {
+                        let owned: Vec<String> =
+                            p.default_args.iter().map(|s| (*s).to_string()).collect();
+                        super::arguments::join_shell_args(&owned)
+                    })
+                })
+                .unwrap_or_default();
+            let env = format_env_lines(&entry.env);
+            (cmd, args, env)
+        }
+        LspServerOverrideScope::Local => {
+            let cmd = entry.local.command.clone().unwrap_or_default();
+            let args = entry
+                .local
+                .args
+                .as_ref()
+                .map(|a| super::arguments::join_shell_args(a))
+                .unwrap_or_default();
+            let env = format_env_lines(&entry.local.env);
+            (cmd, args, env)
+        }
+        LspServerOverrideScope::Remote => {
+            let cmd = entry.remote.command.clone().unwrap_or_default();
+            let args = entry
+                .remote
+                .args
+                .as_ref()
+                .map(|a| super::arguments::join_shell_args(a))
+                .unwrap_or_default();
+            let env = format_env_lines(&entry.remote.env);
+            (cmd, args, env)
+        }
+        LspServerOverrideScope::Host { host_id, .. } => {
+            let key = lsp_host_key(*host_id);
+            let ov = entry.hosts.get(&key);
+            let cmd = ov.and_then(|o| o.command.clone()).unwrap_or_default();
+            let args = ov
+                .and_then(|o| o.args.as_ref())
+                .map(|a| super::arguments::join_shell_args(a))
+                .unwrap_or_default();
+            let env = ov.map(|o| format_env_lines(&o.env)).unwrap_or_default();
+            (cmd, args, env)
+        }
+    }
+}
+
+fn apply_scope_inputs_to_cfg(
+    scope: &LspServerOverrideScope,
+    preset: Option<&BuiltinLspPreset>,
+    cmd_raw: String,
+    args_raw: &str,
+    env_raw: &str,
+    cfg: &mut LspServerConfig,
+) -> Result<(), L10nKey> {
+    let parsed_args = super::arguments::split_shell_args(args_raw)
+        .map_err(|_| L10nKey::SettingsEditorServerErrorInvalidArgs)?;
+    let parsed_env =
+        parse_env_lines(env_raw).map_err(|()| L10nKey::SettingsEditorServerErrorInvalidEnv)?;
+
+    match scope {
+        LspServerOverrideScope::Shared => {
+            cfg.command = if preset.is_some_and(|p| cmd_raw.is_empty() || cmd_raw == p.command) {
+                None
+            } else {
+                (!cmd_raw.is_empty()).then_some(cmd_raw)
+            };
+            cfg.args = if preset.is_some_and(|p| {
+                parsed_args.len() == p.default_args.len()
+                    && parsed_args
+                        .iter()
+                        .zip(p.default_args.iter())
+                        .all(|(a, b)| a == b)
+            }) {
+                None
+            } else {
+                Some(parsed_args)
+            };
+            cfg.env = parsed_env;
+        }
+        LspServerOverrideScope::Local => {
+            let mut ov = LspServerHostOverride {
+                command: (!cmd_raw.is_empty()).then_some(cmd_raw),
+                args: (!args_raw.trim().is_empty()).then_some(parsed_args),
+                env: parsed_env,
+            };
+            ov.normalize();
+            cfg.local = ov;
+        }
+        LspServerOverrideScope::Remote => {
+            let mut ov = LspServerHostOverride {
+                command: (!cmd_raw.is_empty()).then_some(cmd_raw),
+                args: (!args_raw.trim().is_empty()).then_some(parsed_args),
+                env: parsed_env,
+            };
+            ov.normalize();
+            cfg.remote = ov;
+        }
+        LspServerOverrideScope::Host { host_id, .. } => {
+            let key = lsp_host_key(*host_id);
+            let mut ov = LspServerHostOverride {
+                command: (!cmd_raw.is_empty()).then_some(cmd_raw),
+                args: (!args_raw.trim().is_empty()).then_some(parsed_args),
+                env: parsed_env,
+            };
+            ov.normalize();
+            if ov.is_empty() {
+                cfg.hosts.remove(&key);
+            } else {
+                cfg.hosts.insert(key, ov);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_any_command(cfg: &LspServerConfig) -> bool {
+    let non_empty = |opt: Option<&str>| opt.is_some_and(|s| !s.trim().is_empty());
+    non_empty(cfg.command.as_deref())
+        || non_empty(cfg.local.command.as_deref())
+        || non_empty(cfg.remote.command.as_deref())
+        || cfg
+            .hosts
+            .values()
+            .any(|ov| non_empty(ov.command.as_deref()))
 }
 
 fn effective_server_enabled(id: &str, cfg: &Config) -> bool {
@@ -153,39 +345,75 @@ fn idle_shutdown_label(secs: Option<u64>) -> String {
 }
 
 impl SettingsWindow {
-    /// Kick off an off-UI-thread `PATH` probe for every built-in and configured
-    /// language server command so the Server Management list can display
-    /// accurate local installation status without blocking render.
-    pub(crate) fn refresh_editor_server_binary_status(&self, cx: &mut Context<Self>) {
+    /// Switch the host inspected by Settings -> Editor Server Management and
+    /// re-probe server binaries on that host off the UI thread.
+    pub(crate) fn select_editor_lsp_host(&mut self, host: HostId, cx: &mut Context<Self>) {
+        if let Some(s) = self.active_settings_mut() {
+            if s.editor.host == host {
+                return;
+            }
+            s.editor.host = host;
+            s.editor.binary_status.clear();
+        }
+        self.refresh_editor_server_binary_status(cx);
+        cx.notify();
+    }
+
+    /// Kick off an off-UI-thread `Host::resolve_executable` probe for every
+    /// built-in and configured language server command on the selected host so
+    /// the Server Management list can display accurate installation status
+    /// without blocking render.
+    pub(crate) fn refresh_editor_server_binary_status(&mut self, cx: &mut Context<Self>) {
+        let (host_id, seq) = match self.active_settings_mut() {
+            Some(s) => {
+                s.editor.binary_status_seq = s.editor.binary_status_seq.wrapping_add(1);
+                (s.editor.host, s.editor.binary_status_seq)
+            }
+            None => return,
+        };
+        let Some(host) = HostRegistry::get(cx, host_id).filter(|h| h.is_connected()) else {
+            if let Some(s) = self.active_settings_mut() {
+                s.editor.binary_status.clear();
+                cx.notify();
+            }
+            return;
+        };
         let cfg = cx.global::<Config>();
         let mut commands: Vec<String> = BUILTIN_LSP_PRESETS
             .iter()
-            .map(|p| effective_server_command(p.id, cfg))
+            .map(|p| effective_server_command_for_host(p.id, host_id, cfg))
+            .filter(|c| !c.trim().is_empty())
             .collect();
-        for (id, entry) in &cfg.lsp_servers {
-            if builtin_lsp_preset(id).is_none()
-                && let Some(cmd) = entry.command.as_ref().filter(|c| !c.trim().is_empty())
-            {
-                commands.push(cmd.clone());
+        for id in cfg.lsp_servers.keys() {
+            if builtin_lsp_preset(id).is_none() {
+                let cmd = effective_server_command_for_host(id, host_id, cfg);
+                if !cmd.trim().is_empty() {
+                    commands.push(cmd);
+                }
             }
         }
         commands.sort();
         commands.dedup();
         cx.spawn(async move |this, cx| {
-            let results: BTreeMap<String, bool> = cx
-                .background_executor()
-                .spawn(async move {
+            let results: Option<BTreeMap<String, bool>> =
+                lyrel_ui_base::host_ops::off_thread(move || {
                     commands
                         .into_iter()
                         .map(|cmd| {
-                            let found = resolve_local_command_on_path(&cmd).is_some();
+                            let found = host.resolve_executable(&cmd).ok().flatten().is_some();
                             (cmd, found)
                         })
                         .collect()
                 })
                 .await;
+            let Some(results) = results else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                if let Some(s) = this.active_settings_mut() {
+                if let Some(s) = this.active_settings_mut()
+                    && s.editor.binary_status_seq == seq
+                    && s.editor.host == host_id
+                {
                     s.editor.binary_status = results;
                     cx.notify();
                 }
@@ -611,28 +839,90 @@ impl SettingsWindow {
 
     fn render_editor_servers_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let tk = Tk::of(cx);
-        let binary_status = self
+        let (selected_host, binary_status) = self
             .active_settings()
-            .map(|s| s.editor.binary_status.clone())
-            .unwrap_or_default();
+            .map(|s| (s.editor.host, s.editor.binary_status.clone()))
+            .unwrap_or_else(|| (HostId::LOCAL, BTreeMap::new()));
+
+        let machines = self.agent_hooks_machines(cx);
+        let offline = self.agent_hooks_offline_count(cx);
+        let current_host_label = machines
+            .iter()
+            .find(|m| m.host == selected_host)
+            .map(|m| m.label.clone())
+            .unwrap_or_else(|| t(L10nKey::AppAgentHooksThisComputer).to_string());
+        let mut host_entries = vec![MenuEntry::Heading(
+            t(L10nKey::SettingsConnectedMachines).into(),
+        )];
+        for m in &machines {
+            let host = m.host;
+            host_entries.push(MenuEntry::item(
+                m.label.clone(),
+                host == selected_host,
+                move |this, _w, cx| this.select_editor_lsp_host(host, cx),
+            ));
+        }
+        if offline > 0 {
+            host_entries.push(MenuEntry::Separator);
+            host_entries.push(MenuEntry::Note(
+                t_plural(L10nKey::SettingsOfflineMachines, offline, &[]).into(),
+            ));
+        }
+        let machine_icon = Icon::empty()
+            .path(if selected_host.is_local() {
+                "icons/settings/machine-local.svg"
+            } else {
+                "icons/settings/machine-remote.svg"
+            })
+            .size(px(14.))
+            .text_color(tk.k6);
+        let host_picker = self.settings_dropdown(
+            "editor-lsp-host",
+            current_host_label,
+            Some(machine_icon.into_any_element()),
+            host_entries,
+            cx,
+        );
+        let host_row = self.settings_row(
+            t(L10nKey::SettingsEditorServersInspectHost),
+            t(L10nKey::SettingsEditorServersInspectHostDesc),
+            host_picker,
+            cx,
+        );
 
         // Snapshot built-in and custom server rows before borrowing `cx` mutably.
-        let server_rows: Vec<(String, String, bool, bool, String, Vec<String>)> = {
+        let server_rows: Vec<(
+            String,
+            String,
+            bool,
+            bool,
+            String,
+            Vec<String>,
+            Option<&'static str>,
+        )> = {
             let cfg = cx.global::<Config>();
-            let mut rows: Vec<(String, String, bool, bool, String, Vec<String>)> =
-                BUILTIN_LSP_PRESETS
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.id.to_string(),
-                            p.display_name.to_string(),
-                            true,
-                            effective_server_enabled(p.id, cfg),
-                            effective_server_command(p.id, cfg),
-                            effective_server_languages(p.id, cfg),
-                        )
-                    })
-                    .collect();
+            let mut rows: Vec<(
+                String,
+                String,
+                bool,
+                bool,
+                String,
+                Vec<String>,
+                Option<&'static str>,
+            )> = BUILTIN_LSP_PRESETS
+                .iter()
+                .map(|p| {
+                    (
+                        p.id.to_string(),
+                        p.display_name.to_string(),
+                        true,
+                        effective_server_enabled(p.id, cfg),
+                        effective_server_command_for_host(p.id, selected_host, cfg),
+                        effective_server_languages(p.id, cfg),
+                        active_override_badge(p.id, selected_host, cfg),
+                    )
+                })
+                .collect();
             for id in cfg.lsp_servers.keys() {
                 if builtin_lsp_preset(id).is_none() {
                     rows.push((
@@ -640,8 +930,9 @@ impl SettingsWindow {
                         id.clone(),
                         false,
                         effective_server_enabled(id, cfg),
-                        effective_server_command(id, cfg),
+                        effective_server_command_for_host(id, selected_host, cfg),
                         effective_server_languages(id, cfg),
+                        active_override_badge(id, selected_host, cfg),
                     ));
                 }
             }
@@ -669,10 +960,14 @@ impl SettingsWindow {
             .bg(tk.k04)
             .overflow_hidden();
 
-        for (idx, (id, display_name, is_builtin, enabled, cmd, langs)) in
+        for (idx, (id, display_name, is_builtin, enabled, cmd, langs, override_badge)) in
             server_rows.into_iter().enumerate()
         {
-            let installed = binary_status.get(&cmd).copied();
+            let installed = if cmd.is_empty() {
+                None
+            } else {
+                binary_status.get(&cmd).copied()
+            };
 
             let status_text = match installed {
                 Some(true) => t(L10nKey::SettingsEditorServerInstalled),
@@ -685,19 +980,20 @@ impl SettingsWindow {
                 None => tk.k45,
             };
 
-            let subtitle = format!(
-                "{} · {}",
-                if is_builtin {
-                    t(L10nKey::SettingsEditorServerBuiltin)
-                } else {
-                    t(L10nKey::SettingsEditorServerCustom)
-                },
-                if langs.is_empty() {
-                    cmd.clone()
-                } else {
-                    langs.join(", ")
-                }
-            );
+            let origin = if is_builtin {
+                t(L10nKey::SettingsEditorServerBuiltin)
+            } else {
+                t(L10nKey::SettingsEditorServerCustom)
+            };
+            let detail = if langs.is_empty() {
+                cmd.clone()
+            } else {
+                langs.join(", ")
+            };
+            let subtitle = match override_badge {
+                Some(badge) => format!("{origin} · {badge} · {detail}"),
+                None => format!("{origin} · {detail}"),
+            };
 
             let id_for_toggle = id.clone();
             let toggle = kit::switch(SharedString::from(format!(
@@ -799,6 +1095,7 @@ impl SettingsWindow {
             None,
             [
                 header_row.into_any_element(),
+                host_row.into_any_element(),
                 list.into_any_element(),
                 config_row.into_any_element(),
             ],
@@ -817,6 +1114,8 @@ impl SettingsWindow {
         };
         let is_editing = dlg.editing_id.is_some();
         let error = dlg.error.clone();
+        let current_scope = dlg.scope.clone();
+        let remote_host_option = dlg.remote_host_option.clone();
 
         let id_field = if is_editing {
             let id_val = dlg.id_input.read(cx).value().to_string();
@@ -851,31 +1150,91 @@ impl SettingsWindow {
             .into_any_element()
         };
 
+        let languages_input = dlg.languages_input.clone();
+        let command_input = dlg.command_input.clone();
+        let args_input = dlg.args_input.clone();
+        let env_input = dlg.env_input.clone();
+        let settings_input = dlg.settings_input.clone();
+
+        let mut scope_options: Vec<(LspServerOverrideScope, String)> = vec![
+            (
+                LspServerOverrideScope::Shared,
+                t(L10nKey::SettingsEditorServerScopeShared).to_string(),
+            ),
+            (
+                LspServerOverrideScope::Local,
+                t(L10nKey::SettingsEditorServerScopeLocal).to_string(),
+            ),
+            (
+                LspServerOverrideScope::Remote,
+                t(L10nKey::SettingsEditorServerScopeRemote).to_string(),
+            ),
+        ];
+        if let Some((host_id, label)) = remote_host_option {
+            scope_options.push((
+                LspServerOverrideScope::Host {
+                    host_id,
+                    label: label.clone(),
+                },
+                t_fmt(L10nKey::SettingsEditorServerScopeHost, &[("host", &label)]),
+            ));
+        }
+        let scope_ix = scope_options
+            .iter()
+            .position(|(sc, _)| *sc == current_scope)
+            .unwrap_or(0);
+        let scope_labels: Vec<&str> = scope_options.iter().map(|(_, l)| l.as_str()).collect();
+        let scope_values: Vec<LspServerOverrideScope> =
+            scope_options.iter().map(|(sc, _)| sc.clone()).collect();
+        let scope_ctrl = self.settings_choice(
+            "editor-lsp-dialog-scope",
+            &scope_labels,
+            scope_ix,
+            cx,
+            move |this, ix, window, cx| {
+                if let Some(target_scope) = scope_values.get(ix).cloned() {
+                    this.set_editor_server_dialog_scope(target_scope, window, cx);
+                }
+            },
+        );
+
+        let scope_field = v_flex()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(fs(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(L10nKey::SettingsEditorServerFieldScope)),
+            )
+            .child(scope_ctrl);
+
         let body = dialog::body()
             .child(id_field)
             .child(dialog::labelled(
                 t(L10nKey::SettingsEditorServerFieldLanguages),
-                Input::new(&dlg.languages_input),
+                Input::new(&languages_input),
                 cx,
             ))
+            .child(scope_field)
             .child(dialog::labelled(
                 t(L10nKey::SettingsEditorServerFieldCommand),
-                Input::new(&dlg.command_input),
+                Input::new(&command_input),
                 cx,
             ))
             .child(dialog::labelled(
                 t(L10nKey::SettingsEditorServerFieldArgs),
-                Input::new(&dlg.args_input),
+                Input::new(&args_input),
                 cx,
             ))
             .child(dialog::labelled(
                 t(L10nKey::SettingsEditorServerFieldEnv),
-                Input::new(&dlg.env_input),
+                Input::new(&env_input),
                 cx,
             ))
             .child(dialog::labelled(
                 t(L10nKey::SettingsEditorServerFieldSettings),
-                Input::new(&dlg.settings_input),
+                Input::new(&settings_input),
                 cx,
             ))
             .when_some(error, |b, err| {
@@ -1114,11 +1473,26 @@ impl SettingsWindow {
 
     // ---- Add / Edit Language Server dialog lifecycle ----
 
+    fn selected_remote_host_option(&self, cx: &mut Context<Self>) -> Option<(HostId, String)> {
+        let selected_host = self.active_settings().map(|s| s.editor.host)?;
+        if selected_host.is_local() {
+            return None;
+        }
+        let label = self
+            .agent_hooks_machines(cx)
+            .into_iter()
+            .find(|m| m.host == selected_host)
+            .map(|m| m.label)
+            .unwrap_or_else(|| t(L10nKey::AppAgentHooksRemoteMachine).to_string());
+        Some((selected_host, label))
+    }
+
     pub(crate) fn open_add_lsp_server_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let remote_host_option = self.selected_remote_host_option(cx);
         let id_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(L10nKey::SettingsEditorServerFieldIdPlaceholder))
@@ -1142,6 +1516,9 @@ impl SettingsWindow {
             s.editor.server_dialog = Some(LspServerDialogState {
                 editing_id: None,
                 is_builtin: false,
+                scope: LspServerOverrideScope::Shared,
+                remote_host_option,
+                working_cfg: LspServerConfig::default(),
                 id_input,
                 languages_input,
                 command_input,
@@ -1161,33 +1538,41 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cfg = cx.global::<Config>();
+        let remote_host_option = self.selected_remote_host_option(cx);
         let preset = builtin_lsp_preset(server_id);
-        let entry = cfg.lsp_servers.get(server_id).cloned().unwrap_or_default();
+        let entry = cx
+            .global::<Config>()
+            .lsp_servers
+            .get(server_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let initial_scope = match &remote_host_option {
+            Some((host_id, label)) => {
+                if entry.hosts.contains_key(&lsp_host_key(*host_id)) {
+                    LspServerOverrideScope::Host {
+                        host_id: *host_id,
+                        label: label.clone(),
+                    }
+                } else {
+                    LspServerOverrideScope::Remote
+                }
+            }
+            None => {
+                if !entry.local.is_empty() {
+                    LspServerOverrideScope::Local
+                } else {
+                    LspServerOverrideScope::Shared
+                }
+            }
+        };
 
         let langs_str = if !entry.languages.is_empty() {
             entry.languages.join(", ")
         } else {
             preset.map(|p| p.languages.join(", ")).unwrap_or_default()
         };
-        let cmd_str = entry
-            .command
-            .clone()
-            .or_else(|| preset.map(|p| p.command.to_string()))
-            .unwrap_or_default();
-        let args_str = entry
-            .args
-            .as_ref()
-            .map(|a| super::arguments::join_shell_args(a))
-            .or_else(|| {
-                preset.map(|p| {
-                    let owned: Vec<String> =
-                        p.default_args.iter().map(|s| (*s).to_string()).collect();
-                    super::arguments::join_shell_args(&owned)
-                })
-            })
-            .unwrap_or_default();
-        let env_str = format_env_lines(&entry.env);
+        let (cmd_str, args_str, env_str) = scope_fields_for_dialog(&initial_scope, preset, &entry);
         let settings_str = entry
             .settings
             .as_ref()
@@ -1226,6 +1611,9 @@ impl SettingsWindow {
             s.editor.server_dialog = Some(LspServerDialogState {
                 editing_id: Some(id_val),
                 is_builtin: preset.is_some(),
+                scope: initial_scope,
+                remote_host_option,
+                working_cfg: entry,
                 id_input,
                 languages_input,
                 command_input,
@@ -1237,6 +1625,67 @@ impl SettingsWindow {
         }
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Switch the active override scope in the Add / Edit language server dialog,
+    /// preserving edits made in the previous scope inside `working_cfg`.
+    pub(crate) fn set_editor_server_dialog_scope(
+        &mut self,
+        new_scope: LspServerOverrideScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (old_scope, editing_id, cmd_raw, args_raw, env_raw, cmd_in, args_in, env_in) = {
+            let Some(s) = self.active_settings() else {
+                return false;
+            };
+            let Some(dlg) = s.editor.server_dialog.as_ref() else {
+                return false;
+            };
+            if dlg.scope == new_scope {
+                return true;
+            }
+            (
+                dlg.scope.clone(),
+                dlg.editing_id.clone(),
+                dlg.command_input.read(cx).value().trim().to_string(),
+                dlg.args_input.read(cx).value().to_string(),
+                dlg.env_input.read(cx).value().to_string(),
+                dlg.command_input.clone(),
+                dlg.args_input.clone(),
+                dlg.env_input.clone(),
+            )
+        };
+        let preset = editing_id.as_deref().and_then(builtin_lsp_preset);
+        let next_fields = {
+            let Some(s) = self.active_settings_mut() else {
+                return false;
+            };
+            let Some(dlg) = s.editor.server_dialog.as_mut() else {
+                return false;
+            };
+            if let Err(err_key) = apply_scope_inputs_to_cfg(
+                &old_scope,
+                preset,
+                cmd_raw,
+                &args_raw,
+                &env_raw,
+                &mut dlg.working_cfg,
+            ) {
+                dlg.error = Some(t(err_key).to_string());
+                cx.notify();
+                return false;
+            }
+            dlg.scope = new_scope.clone();
+            dlg.error = None;
+            scope_fields_for_dialog(&new_scope, preset, &dlg.working_cfg)
+        };
+        let (next_cmd, next_args, next_env) = next_fields;
+        cmd_in.update(cx, |s, cx| s.set_value(next_cmd, window, cx));
+        args_in.update(cx, |s, cx| s.set_value(next_args, window, cx));
+        env_in.update(cx, |s, cx| s.set_value(next_env, window, cx));
+        cx.notify();
+        true
     }
 
     pub(crate) fn cancel_editor_server_dialog(
@@ -1261,7 +1710,18 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (editing_id, is_builtin, id_raw, langs_raw, cmd_raw, args_raw, env_raw, settings_raw) = {
+        let (
+            editing_id,
+            is_builtin,
+            scope,
+            mut working_cfg,
+            id_raw,
+            langs_raw,
+            cmd_raw,
+            args_raw,
+            env_raw,
+            settings_raw,
+        ) = {
             let Some(s) = self.active_settings() else {
                 return false;
             };
@@ -1271,6 +1731,8 @@ impl SettingsWindow {
             (
                 dlg.editing_id.clone(),
                 dlg.is_builtin,
+                dlg.scope.clone(),
+                dlg.working_cfg.clone(),
                 dlg.id_input.read(cx).value().trim().to_string(),
                 dlg.languages_input.read(cx).value().to_string(),
                 dlg.command_input.read(cx).value().trim().to_string(),
@@ -1288,33 +1750,25 @@ impl SettingsWindow {
             );
             return false;
         }
-        if !is_builtin && cmd_raw.is_empty() {
+        let preset = builtin_lsp_preset(&id);
+        if let Err(err_key) = apply_scope_inputs_to_cfg(
+            &scope,
+            preset,
+            cmd_raw,
+            &args_raw,
+            &env_raw,
+            &mut working_cfg,
+        ) {
+            self.set_editor_server_dialog_error(t(err_key).to_string(), cx);
+            return false;
+        }
+        if !is_builtin && !has_any_command(&working_cfg) {
             self.set_editor_server_dialog_error(
                 t(L10nKey::SettingsEditorServerErrorCommandRequired).to_string(),
                 cx,
             );
             return false;
         }
-        let parsed_args = match super::arguments::split_shell_args(&args_raw) {
-            Ok(args) => args,
-            Err(_) => {
-                self.set_editor_server_dialog_error(
-                    t(L10nKey::SettingsEditorServerErrorInvalidArgs).to_string(),
-                    cx,
-                );
-                return false;
-            }
-        };
-        let parsed_env = match parse_env_lines(&env_raw) {
-            Ok(env) => env,
-            Err(()) => {
-                self.set_editor_server_dialog_error(
-                    t(L10nKey::SettingsEditorServerErrorInvalidEnv).to_string(),
-                    cx,
-                );
-                return false;
-            }
-        };
         let parsed_settings = if settings_raw.is_empty() {
             None
         } else {
@@ -1336,44 +1790,24 @@ impl SettingsWindow {
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let preset = builtin_lsp_preset(&id);
         let parsed_langs = parse_languages_csv(&langs_raw);
 
-        let server_cfg = LspServerConfig {
-            enabled: existing.enabled,
-            languages: if preset.is_some_and(|p| {
-                parsed_langs.len() == p.languages.len()
-                    && parsed_langs
-                        .iter()
-                        .zip(p.languages.iter())
-                        .all(|(a, b)| a == b)
-            }) {
-                Vec::new()
-            } else {
-                parsed_langs
-            },
-            command: if preset.is_some_and(|p| cmd_raw.is_empty() || cmd_raw == p.command) {
-                None
-            } else {
-                (!cmd_raw.is_empty()).then_some(cmd_raw)
-            },
-            args: if preset.is_some_and(|p| {
-                parsed_args.len() == p.default_args.len()
-                    && parsed_args
-                        .iter()
-                        .zip(p.default_args.iter())
-                        .all(|(a, b)| a == b)
-            }) {
-                None
-            } else {
-                Some(parsed_args)
-            },
-            env: parsed_env,
-            settings: parsed_settings,
-            initialization_options: existing.initialization_options,
+        working_cfg.enabled = existing.enabled;
+        working_cfg.languages = if preset.is_some_and(|p| {
+            parsed_langs.len() == p.languages.len()
+                && parsed_langs
+                    .iter()
+                    .zip(p.languages.iter())
+                    .all(|(a, b)| a == b)
+        }) {
+            Vec::new()
+        } else {
+            parsed_langs
         };
+        working_cfg.settings = parsed_settings;
+        working_cfg.initialization_options = existing.initialization_options;
 
-        self.upsert_lsp_server(id, server_cfg, cx);
+        self.upsert_lsp_server(id, working_cfg, cx);
         if let Some(s) = self.active_settings_mut() {
             s.editor.server_dialog = None;
             let focus = s.focus_handle.clone();

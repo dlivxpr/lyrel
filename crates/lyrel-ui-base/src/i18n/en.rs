@@ -1873,6 +1873,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeRenameFailed => "Could not rename {name}",
         L10nKey::FileTreeDownloadFailed => "Could not download {name}",
         L10nKey::FileTreeDownloaded => "Downloaded to {path}",
+        L10nKey::FileTreeDownloadedMany => "Downloaded {n} items to {path}",
         L10nKey::FileTreeDownloadTooLarge => {
             "Larger than {limit} MB — fetch it with scp or rsync instead."
         }
@@ -2779,6 +2780,18 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Environment lines must use KEY=VALUE format."
         }
         L10nKey::SettingsEditorServerErrorInvalidJson => "Settings must be valid JSON.",
+        L10nKey::SettingsEditorServersInspectHost => "Inspect host",
+        L10nKey::SettingsEditorServersInspectHostDesc => {
+            "Check language server binary availability on this computer or a connected remote host."
+        }
+        L10nKey::SettingsEditorServerFieldScope => "Command & environment scope",
+        L10nKey::SettingsEditorServerScopeShared => "All hosts (default)",
+        L10nKey::SettingsEditorServerScopeLocal => "Local only",
+        L10nKey::SettingsEditorServerScopeRemote => "Remote hosts",
+        L10nKey::SettingsEditorServerScopeHost => "This remote host ({host})",
+        L10nKey::SettingsEditorServerOverrideBadgeLocal => "Local override",
+        L10nKey::SettingsEditorServerOverrideBadgeRemote => "Remote override",
+        L10nKey::SettingsEditorServerOverrideBadgeHost => "Host override",
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor",
         L10nKey::EditorNavigateBack => "Go Back",
@@ -2806,6 +2819,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorSaveAs => "Save as",
         L10nKey::EditorSaveAsAction => "Save As",
         L10nKey::EditorSaveAsPlaceholder => "Full path to save to",
+        L10nKey::EditorSaveAsBrowse => "Browse",
+        L10nKey::EditorSaveAsEmptyPath => "Enter a file path",
+        L10nKey::EditorSaveAsRelativePath => "Enter an absolute path",
         L10nKey::EditorReplaceExisting => "\"{path}\" already exists. Replace it?",
         L10nKey::EditorReplace => "Replace",
         L10nKey::EditorNewFile => "New File",
@@ -3687,6 +3703,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SwitcherConnectingTo => "Connecting to {machine}…",
         L10nKey::SwitcherFormName => "Name",
         L10nKey::SwitcherFormHost => "Host",
+        L10nKey::SwitcherFormFolder => "Folder",
+        L10nKey::SwitcherFormFolderPlaceholder => "Default (home)",
+        L10nKey::SwitcherFormFolderClear => "Clear",
+        L10nKey::RemoteDirChooseFolder => "Choose Folder",
         L10nKey::SwitcherFormNamePlaceholder => "Workspace name",
         L10nKey::SwitcherFormBack => "Back",
         L10nKey::SwitcherFormCreate => "Create",

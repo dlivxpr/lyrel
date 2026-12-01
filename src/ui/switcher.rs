@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -310,6 +311,8 @@ pub(crate) struct CreateForm {
     sel: usize,
     /// The picked host. `None` is this computer.
     chosen: Option<HostChoice>,
+    /// Optional initial directory on the chosen host.
+    directory: Option<std::path::PathBuf>,
 }
 
 impl CreateForm {
@@ -1194,14 +1197,33 @@ impl LyrelApp {
         cx.notify();
     }
 
+    /// Default host for the New Workspace form: the active window's remote host
+    /// when invoked from a remote workspace, or `None` (local) otherwise.
+    fn default_new_workspace_host(&self, cx: &App) -> Option<HostChoice> {
+        let remote = WorkspaceStore::remote_ref(cx, self.workspace)?;
+        let configured = crate::ui::desktop_lookups::available_hosts(cx);
+        configured
+            .into_iter()
+            .find(|choice| choice.target.host_id() == remote.host_id())
+            .or_else(|| {
+                Some(HostChoice {
+                    label: crate::ui::desktop_lookups::route_label(cx, &remote),
+                    detail: remote.target.to_string(),
+                    target: remote.target,
+                })
+            })
+    }
+
     /// `⌘⇧N` and the footer button. Raises the switcher if it is down and
-    /// flips the card to the create form, host defaulting to this computer —
-    /// so `⌘⇧N`, a name, then Enter is a fresh local workspace.
+    /// flips the card to the create form, defaulting the host to the current
+    /// remote workspace's host when invoked from a remote window, or this
+    /// computer locally.
     pub(crate) fn open_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.switcher.is_none() {
             self.open_switcher(window, cx);
         }
-        self.switcher_to_form(None, window, cx);
+        let default_host = self.default_new_workspace_host(cx);
+        self.switcher_to_form(default_host, window, cx);
     }
 
     fn switcher_to_form(
@@ -1247,6 +1269,7 @@ impl LyrelApp {
                 open: false,
                 sel: 0,
                 chosen,
+                directory: None,
             });
             sw._subs.push(sub);
             sw._subs.push(name_sub);
@@ -1332,6 +1355,11 @@ impl LyrelApp {
         if let Some(sw) = self.switcher.as_mut()
             && let Page::Create(form) = &mut sw.page
         {
+            let host_changed = form.chosen.as_ref().map(|h| h.target.host_id())
+                != chosen.as_ref().map(|h| h.target.host_id());
+            if host_changed {
+                form.directory = None;
+            }
             form.chosen = chosen;
             form.open = false;
             form.sel = 0;
@@ -1342,12 +1370,106 @@ impl LyrelApp {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn switcher_form_host_id(&self) -> Option<lyrel_ui_base::host_ops::HostId> {
+        let Page::Create(form) = &self.switcher.as_ref()?.page else {
+            return None;
+        };
+        form.chosen.as_ref().map(|h| h.target.host_id())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switcher_form_directory(&self) -> Option<&std::path::Path> {
+        let Page::Create(form) = &self.switcher.as_ref()?.page else {
+            return None;
+        };
+        form.directory.as_deref()
+    }
+
+    pub(crate) fn switcher_form_set_directory(
+        &mut self,
+        directory: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sw) = self.switcher.as_mut()
+            && let Page::Create(form) = &mut sw.page
+        {
+            form.directory = directory;
+            let name = form.name.clone();
+            name.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switcher_form_browse_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (chosen, existing) = {
+            let Some(sw) = self.switcher.as_ref() else {
+                return;
+            };
+            let Page::Create(form) = &sw.page else {
+                return;
+            };
+            (form.chosen.clone(), form.directory.clone())
+        };
+        match chosen {
+            Some(choice) => {
+                let host_id = choice.target.host_id();
+                let Some(connection) =
+                    lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+                        .filter(|host| host.is_connected())
+                else {
+                    return;
+                };
+                let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+                let start = existing
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| std::path::PathBuf::from("/"));
+                self.open_remote_dir_browser(
+                    host_id,
+                    connection,
+                    start,
+                    home,
+                    crate::ui::remote_dir_browser::RemoteDirPurpose::NewWorkspaceInitialDir,
+                    window,
+                    cx,
+                );
+            }
+            None => {
+                let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(t(L10nKey::RemoteDirChooseFolder).into()),
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(mut paths))) = rx.await
+                        && let Some(path) = paths.pop()
+                    {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.switcher.as_ref().is_some_and(|sw| {
+                                matches!(&sw.page, Page::Create(form) if form.chosen.is_none())
+                            }) {
+                                this.switcher_form_set_directory(Some(path), window, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
     /// Enter or Create on the form. Nothing happens until the name box says
     /// something. Local and already-connected machines create on the spot; a
     /// machine with no live link has to connect first — WindowConnection owns
     /// the create until a live link supplies its home directory.
     fn switcher_form_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, chosen) = {
+        let (name, chosen, directory) = {
             let Some(sw) = self.switcher.as_ref() else {
                 return;
             };
@@ -1357,19 +1479,30 @@ impl LyrelApp {
             let Some(name) = form.name(cx) else {
                 return;
             };
-            (Some(name), form.chosen.clone())
+            (Some(name), form.chosen.clone(), form.directory.clone())
         };
         match chosen {
             None => {
                 self.close_switcher(window, cx);
                 self.switch_workspace(None, window, cx);
                 self.name_fresh_workspace(name, window, cx);
+                if let Some(dir) = directory {
+                    self.new_tab_at(dir, window, cx);
+                }
             }
             Some(choice) => match HostLinks::home(cx, choice.target.host_id()) {
                 Some(home) => {
                     self.close_switcher(window, cx);
-                    self.create_remote_workspace(choice.target.clone(), home, window, cx);
+                    self.create_remote_workspace(
+                        choice.target.clone(),
+                        directory.clone().unwrap_or(home),
+                        window,
+                        cx,
+                    );
                     self.name_fresh_workspace(name, window, cx);
+                    if let Some(dir) = directory {
+                        self.new_tab_at(dir, window, cx);
+                    }
                 }
                 None => {
                     self.connect.queue_create(choice.target.clone(), name);
@@ -1969,7 +2102,8 @@ impl LyrelApp {
                     .child(Icon::new(IconName::Plus).size(px(10.)).text_color(muted))
                     .child(t(L10nKey::AppMenuNewWorkspace))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.switcher_to_form(None, window, cx);
+                        let default_host = this.default_new_workspace_host(cx);
+                        this.switcher_to_form(default_host, window, cx);
                     })),
             )
             .child(
@@ -2907,6 +3041,55 @@ impl LyrelApp {
             )
             .child(host_block);
 
+        let can_browse_dir = form.chosen.as_ref().is_none_or(|choice| {
+            lyrel_ui_base::host_registry::HostRegistry::lookup(cx, choice.target.host_id())
+                .is_some_and(|host| host.is_connected())
+        });
+        let folder_display = form
+            .directory
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned());
+        let folder_row = h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(label_col(t(L10nKey::SwitcherFormFolder)))
+            .child(
+                field(h_flex())
+                    .child(
+                        div()
+                            .id("switcher-form-folder-value")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(gpui_kit::rems(13. / 16.))
+                            .text_color(if folder_display.is_some() { fg } else { muted })
+                            .child(folder_display.unwrap_or_else(|| {
+                                t(L10nKey::SwitcherFormFolderPlaceholder).to_string()
+                            })),
+                    )
+                    .when(form.directory.is_some(), |row| {
+                        row.child(
+                            Button::new("switcher-form-clear-dir")
+                                .ghost()
+                                .xsmall()
+                                .label(t(L10nKey::SwitcherFormFolderClear))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switcher_form_set_directory(None, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("switcher-form-browse-dir")
+                            .ghost()
+                            .xsmall()
+                            .disabled(!can_browse_dir)
+                            .label(t(L10nKey::EditorSaveAsBrowse))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switcher_form_browse_directory(window, cx);
+                            })),
+                    ),
+            );
+
         // The same button row as the other cards. While the dropdown is open
         // Enter picks a host rather than creating, so the row says so.
         let footer = crate::ui::dialog::footer(cx)
@@ -2954,7 +3137,8 @@ impl LyrelApp {
                     .pb(px(18.))
                     .gap(px(10.))
                     .child(name_row)
-                    .child(host_row),
+                    .child(host_row)
+                    .child(folder_row),
             )
             .child(footer)
             .into_any_element()
