@@ -230,6 +230,7 @@ struct DrawioFlush {
     deadline: std::time::Instant,
     force: bool,
     target: Option<PathBuf>,
+    explicit: bool,
 }
 
 /// One open file, shared by every tab that shows it.
@@ -265,9 +266,11 @@ pub struct OpenFile {
     pub indent: Indent,
     pub disk_mtime: Option<MTime>,
     pub saving: bool,
+    saving_changes: bool,
     pub save_pending: bool,
     pub save_as_pending: Option<PathBuf>,
     pub auto_save_seq: u64,
+    edit_seq: u64,
     pub reload_seq: u64,
     pub reload_request: u64,
     /// A save deferred until the engine confirms its latest serialization
@@ -761,6 +764,9 @@ pub struct EditorPanelState {
     pub had_focus: Option<TabId>,
     window: gpui_kit::AnyWindowHandle,
     auto_save_delay: std::time::Duration,
+    /// Buffers with an open Save As path or overwrite prompt. The value
+    /// records whether cancelling must restore a deferred Auto Save.
+    save_as_prompts: HashMap<BufferId, bool>,
     format_on_save_timeout: std::time::Duration,
     /// Retained task handles for cancellable per-panel LSP requests so issuing
     /// a newer query drops the previous task and sends `$/cancelRequest`.
@@ -795,6 +801,7 @@ impl EditorPanelState {
             had_focus: None,
             window: window.window_handle(),
             auto_save_delay: saving::AUTO_SAVE_DELAY,
+            save_as_prompts: HashMap::new(),
             format_on_save_timeout: saving::FORMAT_ON_SAVE_TIMEOUT,
             lsp_nav_task: None,
             lsp_references_task: None,
@@ -822,6 +829,15 @@ impl EditorPanelState {
     }
 
     fn buffer_edited(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        // A multi-file close may still be waiting on another document after
+        // this one saved. Edits arriving in that interval retire the close.
+        if self
+            .buffers
+            .get(id)
+            .is_some_and(|file| file.dirty && !file.saving)
+        {
+            self.saves_failed(id);
+        }
         self.buffer_changed(id, cx);
         self.schedule_auto_save(id, cx);
     }
@@ -1884,7 +1900,7 @@ impl EditorPanelState {
             return;
         }
         code.active = pos;
-        self.dismiss_bar();
+        self.dismiss_bar(cx);
         self.focus_editor(tab, code, window, cx);
         cx.notify();
     }
@@ -2131,11 +2147,12 @@ impl EditorPanelState {
         }
         for (id, readiness) in self.buffers.take_drawio_flush_resolutions(cx) {
             match readiness {
-                crate::code_editor::buffers::DrawioFlushReadiness::Confirmed { force, target } => {
-                    // A confirmed flush takes the same Host write path as a
-                    // synchronous save: conflicts, prompts and identity
-                    // checks still apply to the bytes that are current now.
-                    self.save_at(id, force, target, root, window, cx);
+                crate::code_editor::buffers::DrawioFlushReadiness::Confirmed {
+                    force,
+                    target,
+                    explicit,
+                } => {
+                    self.save_flushed_drawio(id, (force, target, explicit), root, window, cx);
                 }
                 crate::code_editor::buffers::DrawioFlushReadiness::Rejected { reason } => {
                     // A page or HTTP refusal is request-scoped: the canvas
