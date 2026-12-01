@@ -24,11 +24,6 @@ export function siteUrl(path = '/') {
   return path === '/' ? `${SITE_BASE}/` : `${SITE_BASE}${path}`;
 }
 
-/** Absolute URL on the deployed origin, including the base path. */
-export function absoluteUrl(path = '/') {
-  return `${SITE_ORIGIN}${siteUrl(path)}`;
-}
-
 /**
  * Top-level sections (sidebar topics). `dir` is the directory under
  * src/content/docs/ holding the section landing page (index.mdx).
