@@ -1479,9 +1479,7 @@ impl LyrelApp {
                 .and_then(|t| t.group.get())
                 .is_some_and(|g| groups.contains(g))
         });
-        let workspace_is_local = !lyrel_ui_base::session::WorkspaceStore::all(cx)
-            .get(self.workspace)
-            .is_some_and(|w| w.is_remote());
+        let _ = self.workspace;
 
         // Session-row and disclosure motion. Membership was observed by
         // `observe_sidebar_motion` in the work-area render — whether or not
@@ -2776,15 +2774,7 @@ impl LyrelApp {
                     (Some(id), _) => {
                         let has_folder = pinned_folder.is_some();
                         bar.context_menu(move |menu, window, cx| {
-                            pinned_header_menu(
-                                menu,
-                                id,
-                                has_folder,
-                                workspace_is_local,
-                                &app,
-                                window,
-                                cx,
-                            )
+                            pinned_header_menu(menu, id, has_folder, &app, window, cx)
                         })
                         .into_any_element()
                     }
@@ -3583,10 +3573,42 @@ impl LyrelApp {
         id
     }
 
-    /// The palette's "Open Folder as Group…": pick a folder on this computer,
-    /// pin it, and open a tab in it — "open" is the promise, and an empty group
-    /// with nothing in it would not keep it.
-    pub(crate) fn open_folder_as_group(&mut self, cx: &mut Context<Self>) {
+    /// The palette's "Open Folder as Group": pick a folder on the workspace's
+    /// host (native picker locally, shared Host-backed directory browser on a
+    /// remote workspace), pin it, and open a tab in it.
+    pub(crate) fn open_folder_as_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host_id = lyrel_ui_base::session::WorkspaceStore::host_of(cx, self.workspace);
+        if !host_id.is_local() {
+            let Some(connection) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+                .filter(|host| host.is_connected())
+            else {
+                lyrel_ui_base::host_ops::HostOps::notify_err(
+                    window,
+                    cx,
+                    t(L10nKey::CmdOpenFolderAsGroup),
+                    &std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        t(L10nKey::BrowserHtmlHostDisconnected),
+                    ),
+                );
+                return;
+            };
+            let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+            let start = self
+                .active_tab_folder(window, cx)
+                .or_else(|| home.clone())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            self.open_remote_dir_browser(
+                host_id,
+                connection,
+                start,
+                home,
+                crate::ui::remote_dir_browser::RemoteDirPurpose::OpenFolderAsGroup,
+                window,
+                cx,
+            );
+            return;
+        }
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
             directories: true,
@@ -3671,10 +3693,50 @@ impl LyrelApp {
         });
     }
 
-    /// Ask for a folder for pinned group `id` with the system picker. Only
-    /// for a workspace on this machine: the picker browses this computer, and
-    /// a path picked here means nothing to a remote one.
-    pub(crate) fn pick_group_folder(&mut self, id: GroupId, cx: &mut Context<Self>) {
+    /// Ask for a folder for pinned group `id`: native system picker locally,
+    /// shared Host-backed remote directory browser on a remote workspace.
+    pub(crate) fn pick_group_folder(
+        &mut self,
+        id: GroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = lyrel_ui_base::session::WorkspaceStore::host_of(cx, self.workspace);
+        if !host_id.is_local() {
+            let Some(connection) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+                .filter(|host| host.is_connected())
+            else {
+                lyrel_ui_base::host_ops::HostOps::notify_err(
+                    window,
+                    cx,
+                    t(L10nKey::SidebarSetGroupFolder),
+                    &std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        t(L10nKey::BrowserHtmlHostDisconnected),
+                    ),
+                );
+                return;
+            };
+            let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+            let existing = self
+                .sidebar_groups
+                .get(id)
+                .and_then(|g| g.folder_path().map(Path::to_path_buf));
+            let start = existing
+                .or_else(|| self.active_tab_folder(window, cx))
+                .or_else(|| home.clone())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            self.open_remote_dir_browser(
+                host_id,
+                connection,
+                start,
+                home,
+                crate::ui::remote_dir_browser::RemoteDirPurpose::SetGroupFolder(id),
+                window,
+                cx,
+            );
+            return;
+        }
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
             directories: true,
@@ -4030,14 +4092,14 @@ fn menu_item(
 /// user's to change: its name, the folder it keeps, and whether it is kept at
 /// all. Deleting closes nothing — its tabs go back to auto grouping.
 ///
-/// "Set Folder…" asks the system picker, which browses this computer, so it
-/// is only offered for a workspace on it; "Use Current Tab's Folder" works
-/// anywhere, since the tab's cwd is on the workspace's own host.
+/// "Set Folder" uses the native system picker locally and the shared
+/// Host-backed remote directory browser on a connected remote workspace;
+/// "Use Current Tab's Folder" works anywhere, since the tab's cwd is on the
+/// workspace's own host.
 fn pinned_header_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     id: GroupId,
     has_folder: bool,
-    local: bool,
     app: &gpui_kit::WeakEntity<LyrelApp>,
     window: &Window,
     cx: &gpui_kit::App,
@@ -4045,18 +4107,25 @@ fn pinned_header_menu(
     let current = app
         .upgrade()
         .and_then(|a| a.read(cx).active_tab_folder(window, cx));
-    let mut menu = menu.min_w(px(200.)).item(menu_item(
-        L10nKey::SidebarRenameGroup,
-        app,
-        move |this, w, cx| this.start_group_rename(id, w, cx),
-    ));
-    if local {
-        menu = menu.item(menu_item(
-            L10nKey::SidebarSetGroupFolder,
+    let can_browse_folder = app.upgrade().is_some_and(|a| {
+        let host_id = lyrel_ui_base::session::WorkspaceStore::host_of(cx, a.read(cx).workspace);
+        host_id.is_local()
+            || lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+                .is_some_and(|h| h.is_connected())
+    });
+    let mut menu = menu
+        .min_w(px(200.))
+        .item(menu_item(
+            L10nKey::SidebarRenameGroup,
             app,
-            move |this, _, cx| this.pick_group_folder(id, cx),
-        ));
-    }
+            move |this, w, cx| this.start_group_rename(id, w, cx),
+        ))
+        .item(
+            menu_item(L10nKey::SidebarSetGroupFolder, app, move |this, w, cx| {
+                this.pick_group_folder(id, w, cx)
+            })
+            .disabled(!can_browse_folder),
+        );
     menu = menu.item(
         menu_item(
             L10nKey::SidebarUseCurrentTabFolder,

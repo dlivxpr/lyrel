@@ -62,6 +62,7 @@ pub(crate) mod program_status;
 pub(crate) mod program_summary;
 pub mod prompt;
 pub mod remote_connect;
+pub(crate) mod remote_dir_browser;
 pub mod remote_workspace;
 pub mod reorder;
 pub mod right_panel;

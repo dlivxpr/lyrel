@@ -36,7 +36,8 @@ impl SettingsWindow {
             self.build_shell_inputs(&mut subs, window, cx);
         let link_file_command_input = self.build_link_file_command_input(&mut subs, window, cx);
         let http_proxy_input = self.build_http_proxy_input(&mut subs, window, cx);
-        let skills = self.build_skills_state(&mut subs, window, cx);
+        let initial_host = self.workspace.initial_host;
+        let skills = self.build_skills_state(initial_host, &mut subs, window, cx);
         // One query box for whichever popover is open — a theme list or a
         // font list — since only one is ever open at a time.
         // Shared by every searchable dropdown on the page, so the hint is the
@@ -89,7 +90,7 @@ impl SettingsWindow {
 
         let shortcuts = shortcuts::ShortcutEditor::new(window, cx);
 
-        let sessions = sessions::SessionsState::new(window, cx);
+        let sessions = sessions::SessionsState::new(initial_host, window, cx);
         for input in [
             sessions.search.clone(),
             sessions.start.clone(),
@@ -140,7 +141,7 @@ impl SettingsWindow {
             menu_scroll: gpui_kit::ScrollHandle::new(),
             focused: std::cell::RefCell::new(None),
             ssh: ssh::SshSettings::new(window, cx, self.workspace.credentials.clone()),
-            agent_hooks_host: lyrel_ui_base::host_ops::HostId::LOCAL,
+            agent_hooks_host: initial_host,
             agent_hooks_states: crate::ui::settings::AgentHooksView::Loading,
             agent_hooks_seq: 0,
             agent_hooks_note: None,
@@ -149,7 +150,11 @@ impl SettingsWindow {
             agent_show_all: false,
             agent_touched: std::collections::HashSet::new(),
             agent_busy: std::collections::HashSet::new(),
-            statistics: crate::ui::settings::statistics::StatisticsState::new(window, cx),
+            statistics: crate::ui::settings::statistics::StatisticsState::new(
+                initial_host,
+                window,
+                cx,
+            ),
             sessions,
             _subs: subs,
         });

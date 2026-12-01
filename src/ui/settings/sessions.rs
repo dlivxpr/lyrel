@@ -235,10 +235,14 @@ const ROW_H: f32 = 46.;
 const AVATAR: f32 = 18.;
 
 impl SessionsState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
+    pub(crate) fn new(
+        initial_host: HostId,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Self {
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         Self {
-            host: HostId::LOCAL,
+            host: initial_host,
             bound: None,
             connection: None,
             listing: SessionListing::default(),
