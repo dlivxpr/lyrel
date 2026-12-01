@@ -7,6 +7,7 @@
 //! whole-host metrics sampling, the remote SSH host and the server listener.
 
 pub mod content_search;
+pub mod control;
 pub mod disk;
 mod file_version;
 pub mod local;

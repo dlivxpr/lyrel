@@ -5481,3 +5481,82 @@ fn remote_lsp_root_discovery_excludes_remote_home_with_git_marker(cx: &mut TestA
         "remote LSP root discovery must exclude remote $HOME even when .git exists there"
     );
 }
+
+#[gpui_kit::test]
+fn remote_lsp_launch_uses_remote_override_instead_of_local_windows_path(cx: &mut TestAppContext) {
+    use lyrel_core::core::config::{LspActivationMode, LspServerConfig, LspServerHostOverride};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let mut cfg = lyrel_core::core::config::Config::default();
+        cfg.lsp_remote_mode = LspActivationMode::Auto;
+        cfg.lsp_servers.insert(
+            "rust-analyzer".into(),
+            LspServerConfig {
+                enabled: true,
+                local: LspServerHostOverride {
+                    command: Some(r"C:\Users\dev\.cargo\bin\rust-analyzer.exe".into()),
+                    args: Some(vec!["--local-only".into()]),
+                    env: BTreeMap::from([("LOCAL_VAR".into(), "1".into())]),
+                },
+                remote: LspServerHostOverride {
+                    command: Some("/opt/rust/bin/rust-analyzer".into()),
+                    args: Some(vec!["--remote-arg".into()]),
+                    env: BTreeMap::from([("REMOTE_VAR".into(), "yes".into())]),
+                },
+                ..Default::default()
+            },
+        );
+        cx.set_global(lyrel_ui_base::config::Config(cfg));
+    });
+
+    let backing = canonical_tempdir();
+    std::fs::create_dir_all(backing.path().join("repo/src")).unwrap();
+    std::fs::write(
+        backing.path().join("repo/Cargo.toml"),
+        "[package]\nname = \"remote_proj\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        backing.path().join("repo/src/lib.rs"),
+        "pub fn hello() {}\n",
+    )
+    .unwrap();
+
+    let host = FileHost::mapped(HostId(77), backing.path());
+    // Only the remote override binary exists on this remote host — the local Windows path does not.
+    host.register_executable(
+        "/opt/rust/bin/rust-analyzer",
+        PathBuf::from("/opt/rust/bin/rust-analyzer"),
+    );
+    let spawned = install_spawner(&host);
+    let file = PathBuf::from("/repo/src/lib.rs");
+
+    let (_win, input, _popups, buf) =
+        make_buffer(cx, host.clone(), file, "rust", "pub fn hello() {}\n");
+    let app_id = input.entity_id();
+    cx.update(|cx| {
+        LspStore::sync_window(app_id, vec![buf], cx);
+    });
+
+    pump_until(cx, |_| !spawned.lock().unwrap().is_empty());
+
+    let guard = spawned.lock().unwrap();
+    assert_eq!(guard.len(), 1);
+    let (spec, _) = &guard[0];
+    assert_eq!(spec.program, "/opt/rust/bin/rust-analyzer");
+    assert_eq!(spec.args, vec!["--remote-arg".to_string()]);
+    assert!(
+        spec.env
+            .iter()
+            .any(|(k, v)| k == "REMOTE_VAR" && v == "yes"),
+        "expected REMOTE_VAR=yes in spawned env, got {:?}",
+        spec.env
+    );
+    assert!(
+        !spec.env.iter().any(|(k, _)| k == "LOCAL_VAR"),
+        "local-only env var must not leak to remote host: {:?}",
+        spec.env
+    );
+}

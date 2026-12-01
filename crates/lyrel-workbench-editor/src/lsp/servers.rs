@@ -16,7 +16,7 @@ use lyrel_core::core::lsp::{
     BUILTIN_LSP_PRESETS, BuiltinLspPreset, LspServerConfig, builtin_lsp_preset,
     default_primary_server_for_language,
 };
-use lyrel_core::host::Host;
+use lyrel_core::host::{Host, HostId};
 
 /// Markers every server falls back on when its own are nowhere to be found.
 const FALLBACK_MARKERS: &[&str] = &[".git", ".hg", ".jj"];
@@ -58,20 +58,27 @@ impl EffectiveServerSpec {
         preset: &BuiltinLspPreset,
         override_cfg: Option<&LspServerConfig>,
     ) -> Option<Self> {
+        Self::from_preset_for_host(preset, override_cfg, HostId::LOCAL)
+    }
+
+    pub fn from_preset_for_host(
+        preset: &BuiltinLspPreset,
+        override_cfg: Option<&LspServerConfig>,
+        host: HostId,
+    ) -> Option<Self> {
         if override_cfg.is_some_and(|c| !c.enabled) {
             return None;
         }
         let command = override_cfg
-            .and_then(|c| c.command.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|c| c.effective_command(host))
             .unwrap_or(preset.command)
             .to_owned();
         if command.is_empty() {
             return None;
         }
         let args = override_cfg
-            .and_then(|c| c.args.clone())
+            .and_then(|c| c.effective_args(host))
+            .map(|a| a.to_vec())
             .unwrap_or_else(|| {
                 preset
                     .default_args
@@ -79,7 +86,9 @@ impl EffectiveServerSpec {
                     .map(|s| (*s).to_owned())
                     .collect()
             });
-        let env = override_cfg.map(|c| c.env.clone()).unwrap_or_default();
+        let env = override_cfg
+            .map(|c| c.effective_env(host))
+            .unwrap_or_default();
         let languages = override_cfg
             .filter(|c| !c.languages.is_empty())
             .map(|c| c.languages.clone())
@@ -119,13 +128,14 @@ impl EffectiveServerSpec {
     }
 
     pub fn from_custom(id: &str, cfg: &LspServerConfig) -> Option<Self> {
+        Self::from_custom_for_host(id, cfg, HostId::LOCAL)
+    }
+
+    pub fn from_custom_for_host(id: &str, cfg: &LspServerConfig, host: HostId) -> Option<Self> {
         if !cfg.enabled {
             return None;
         }
-        let command = cfg.command.as_deref()?.trim();
-        if command.is_empty() {
-            return None;
-        }
+        let command = cfg.effective_command(host)?;
         let settings = cfg
             .settings
             .clone()
@@ -138,8 +148,11 @@ impl EffectiveServerSpec {
             id: id.to_owned(),
             display_name: id.to_owned(),
             command: command.to_owned(),
-            args: cfg.args.clone().unwrap_or_default(),
-            env: cfg.env.clone(),
+            args: cfg
+                .effective_args(host)
+                .map(|a| a.to_vec())
+                .unwrap_or_default(),
+            env: cfg.effective_env(host),
             languages: cfg.languages.clone(),
             root_markers: Vec::new(),
             outer_markers: Vec::new(),
@@ -149,18 +162,35 @@ impl EffectiveServerSpec {
     }
 }
 
-/// Resolve a single server id against built-in presets and global `Config`.
-/// Returns `None` when disabled, unknown, or missing a command.
+/// Resolve a single server id against built-in presets and global `Config` for
+/// the local host. Returns `None` when disabled, unknown, or missing a command.
 pub fn effective_server_spec(id: &str, cfg: &Config) -> Option<EffectiveServerSpec> {
+    effective_server_spec_for_host(id, HostId::LOCAL, cfg)
+}
+
+/// Resolve a single server id against built-in presets and global `Config` for
+/// `host`. Returns `None` when disabled, unknown, or missing a command.
+pub fn effective_server_spec_for_host(
+    id: &str,
+    host: HostId,
+    cfg: &Config,
+) -> Option<EffectiveServerSpec> {
     let override_cfg = cfg.lsp_servers.get(id);
     if let Some(preset) = builtin_lsp_preset(id) {
-        EffectiveServerSpec::from_preset(preset, override_cfg)
+        EffectiveServerSpec::from_preset_for_host(preset, override_cfg, host)
     } else {
-        override_cfg.and_then(|c| EffectiveServerSpec::from_custom(id, c))
+        override_cfg.and_then(|c| EffectiveServerSpec::from_custom_for_host(id, c, host))
     }
 }
 
-/// The ordered list of enabled language servers configured for `language`.
+/// The ordered list of enabled language servers configured for `language` on
+/// the local host.
+pub fn effective_servers_for_language(language: &str, cfg: &Config) -> Vec<EffectiveServerSpec> {
+    effective_servers_for_language_on_host(language, HostId::LOCAL, cfg)
+}
+
+/// The ordered list of enabled language servers configured for `language` on
+/// `host`.
 ///
 /// Order:
 /// 1. Configured `lsp_languages[language].primary`, or the built-in default
@@ -168,7 +198,11 @@ pub fn effective_server_spec(id: &str, cfg: &Config) -> Option<EffectiveServerSp
 ///    server declaring `language` when no built-in primary exists).
 /// 2. Configured `lsp_languages[language].additional` in declared order.
 /// 3. Configured `lsp_languages[language].formatter` if not already included.
-pub fn effective_servers_for_language(language: &str, cfg: &Config) -> Vec<EffectiveServerSpec> {
+pub fn effective_servers_for_language_on_host(
+    language: &str,
+    host: HostId,
+    cfg: &Config,
+) -> Vec<EffectiveServerSpec> {
     let lang_cfg = cfg.lsp_languages.get(language);
     let mut ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -201,7 +235,7 @@ pub fn effective_servers_for_language(language: &str, cfg: &Config) -> Vec<Effec
     }
 
     ids.into_iter()
-        .filter_map(|id| effective_server_spec(&id, cfg))
+        .filter_map(|id| effective_server_spec_for_host(&id, host, cfg))
         .collect()
 }
 
@@ -629,5 +663,79 @@ mod tests {
         assert_eq!(specs[0].id, "nixd");
         assert_eq!(specs[0].command, "nixd");
         assert_eq!(specs[0].args, vec!["--inlay-hints=false"]);
+    }
+
+    #[test]
+    fn effective_server_spec_for_host_resolves_local_remote_and_per_host_overrides() {
+        use lyrel_core::core::config::{LspServerHostOverride, lsp_host_key};
+
+        let mut cfg = Config::default();
+        cfg.lsp_servers.insert(
+            "rust-analyzer".into(),
+            LspServerConfig {
+                enabled: true,
+                env: BTreeMap::from([("BASE".into(), "1".into())]),
+                local: LspServerHostOverride {
+                    command: Some(r"C:\Users\dev\.cargo\bin\rust-analyzer.exe".into()),
+                    args: Some(vec!["--local".into()]),
+                    env: BTreeMap::from([("SIDE".into(), "local".into())]),
+                },
+                remote: LspServerHostOverride {
+                    command: Some("/opt/rust/bin/rust-analyzer".into()),
+                    args: Some(vec!["--remote".into()]),
+                    env: BTreeMap::from([("SIDE".into(), "remote".into())]),
+                },
+                hosts: BTreeMap::from([(
+                    lsp_host_key(HostId(99)),
+                    LspServerHostOverride {
+                        command: Some("/srv/special/rust-analyzer".into()),
+                        args: None,
+                        env: BTreeMap::from([("SIDE".into(), "host99".into())]),
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+
+        let local = effective_server_spec_for_host("rust-analyzer", HostId::LOCAL, &cfg).unwrap();
+        assert_eq!(local.command, r"C:\Users\dev\.cargo\bin\rust-analyzer.exe");
+        assert_eq!(local.args, vec!["--local"]);
+        assert_eq!(local.env.get("SIDE").map(String::as_str), Some("local"));
+        assert_eq!(local.env.get("BASE").map(String::as_str), Some("1"));
+
+        let generic_remote =
+            effective_server_spec_for_host("rust-analyzer", HostId(42), &cfg).unwrap();
+        assert_eq!(generic_remote.command, "/opt/rust/bin/rust-analyzer");
+        assert_eq!(generic_remote.args, vec!["--remote"]);
+        assert_eq!(
+            generic_remote.env.get("SIDE").map(String::as_str),
+            Some("remote")
+        );
+
+        let special_remote =
+            effective_server_spec_for_host("rust-analyzer", HostId(99), &cfg).unwrap();
+        assert_eq!(special_remote.command, "/srv/special/rust-analyzer");
+        assert_eq!(special_remote.args, vec!["--remote"]);
+        assert_eq!(
+            special_remote.env.get("SIDE").map(String::as_str),
+            Some("host99")
+        );
+
+        // When only a local override is set on a built-in preset, remote hosts fall back to preset default.
+        let mut local_only_cfg = Config::default();
+        local_only_cfg.lsp_servers.insert(
+            "rust-analyzer".into(),
+            LspServerConfig {
+                enabled: true,
+                local: LspServerHostOverride {
+                    command: Some(r"C:\tools\rust-analyzer.exe".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let remote_default =
+            effective_server_spec_for_host("rust-analyzer", HostId(55), &local_only_cfg).unwrap();
+        assert_eq!(remote_default.command, "rust-analyzer");
     }
 }
