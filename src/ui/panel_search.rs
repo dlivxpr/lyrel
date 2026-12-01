@@ -723,7 +723,16 @@ impl LyrelApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.open_linked_file(&path, Some(line), Some(column), false, window, cx);
+                    let host_id = this.spawn_host(cx);
+                    this.open_linked_file(
+                        host_id,
+                        &path,
+                        Some(line),
+                        Some(column),
+                        false,
+                        window,
+                        cx,
+                    );
                 }),
             )
             .into_any_element()

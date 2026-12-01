@@ -147,14 +147,14 @@ impl LyrelApp {
     /// What the Files tab opens on: the last walk, if it was of the folders
     /// the panes are in now.
     pub(crate) fn file_list_now(&self, cx: &App) -> FileList {
+        let Some(host) = self.active_host(cx).filter(|host| host.is_connected()) else {
+            return FileList::Disconnected;
+        };
         let key = self.file_index_key(cx);
         if key.cwds().is_empty() {
             return FileList::NoRoots;
         }
-        if !self
-            .active_host(cx)
-            .is_some_and(|host| self.file_tree.read(cx).host_matches(&host))
-        {
+        if !self.file_tree.read(cx).host_matches(&host) {
             return FileList::Indexing;
         }
         self.file_tree.read(cx).file_list(&key)
@@ -177,7 +177,7 @@ impl LyrelApp {
     /// `FileTreeEvent::FileIndexLanded`.
     pub(crate) fn refresh_file_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.file_index_key(cx);
-        let Some(host) = self.active_host(cx) else {
+        let Some(host) = self.active_host(cx).filter(|host| host.is_connected()) else {
             return;
         };
         self.file_tree_sync_host(&host, cx);

@@ -340,12 +340,12 @@ impl LyrelApp {
         } = self.editor.read(cx).breadcrumb_facts(id, tab, group, cx)?;
         // A picture has no caret to chain symbols from.
         let caret = caret?;
+        let on_workspace_host = host == self.spawn_host(cx);
         let segments: Vec<String> = if untitled {
             vec![label.to_string()]
         } else {
             let roots = self.tab_code().map(|c| c.roots.as_slice()).unwrap_or(&[]);
-            let local = host == self.spawn_host(cx);
-            match local {
+            match on_workspace_host {
                 true => path_segments(
                     &self.file_tree.read(cx).project_spelling(host, roots, &path),
                     roots,
@@ -403,13 +403,17 @@ impl LyrelApp {
             .flex_shrink(1.)
             .min_w_0()
             .overflow_hidden()
-            .cursor_pointer()
+            .when(on_workspace_host && file.is_some(), |d| d.cursor_pointer())
             .child(path_row)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if let Some(file) = &file {
-                    this.file_tree_reveal_path(file, cx);
-                }
-            }));
+            .when(on_workspace_host, |d| {
+                d.on_click(cx.listener(move |this, _, _window, cx| {
+                    if let Some(file) = &file
+                        && host == this.spawn_host(cx)
+                    {
+                        this.file_tree_reveal_path(file, cx);
+                    }
+                }))
+            });
 
         let symbols = supported.then(|| {
             let mut row = h_flex().min_w_0().overflow_hidden().items_center();
