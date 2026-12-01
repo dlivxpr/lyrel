@@ -65,6 +65,8 @@ pub const HANDOFF_FLAG: &str = "--handoff";
 /// at all.
 pub const SEAT_FLAG: &str = "--handoff-seat";
 
+const MACHINE_WRITER_FLAG: &str = "--handoff-machine-writer";
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     /// Where the new image resumes naming panes. Ids have to keep climbing:
@@ -124,6 +126,7 @@ struct PaneRecord {
 pub struct Inheritance {
     pub blob_fd: RawFd,
     pub seat_fd: Option<RawFd>,
+    pub machine_writer_fd: Option<RawFd>,
 }
 
 pub fn requested() -> Option<Inheritance> {
@@ -131,6 +134,7 @@ pub fn requested() -> Option<Inheritance> {
     Some(Inheritance {
         blob_fd: fd_arg(&args, HANDOFF_FLAG)?,
         seat_fd: fd_arg(&args, SEAT_FLAG),
+        machine_writer_fd: fd_arg(&args, MACHINE_WRITER_FLAG),
     })
 }
 
@@ -168,6 +172,7 @@ pub fn take_over(
     panes: Vec<Carried>,
     next_pane_id: u64,
     seat_fd: Option<RawFd>,
+    machine_writer_fd: Option<RawFd>,
 ) -> anyhow::Error {
     let blob = match stage(&panes, next_pane_id) {
         Ok(blob) => blob,
@@ -185,6 +190,7 @@ pub fn take_over(
     let blob_fd = std::os::fd::AsRawFd::as_raw_fd(&blob);
     let kept: Vec<RawFd> = std::iter::once(blob_fd)
         .chain(seat_fd)
+        .chain(machine_writer_fd)
         .chain(panes.iter().map(|p| p.master_fd))
         .collect();
     for (i, fd) in kept.iter().enumerate() {
@@ -204,6 +210,9 @@ pub fn take_over(
     cmd.arg(HANDOFF_FLAG).arg(blob_fd.to_string());
     if let Some(seat) = seat_fd {
         cmd.arg(SEAT_FLAG).arg(seat.to_string());
+    }
+    if let Some(writer) = machine_writer_fd {
+        cmd.arg(MACHINE_WRITER_FLAG).arg(writer.to_string());
     }
 
     log::info!(
@@ -601,17 +610,23 @@ mod tests {
 
         let master = std::fs::File::open("/dev/null").expect("a stand-in master");
         let seat = std::fs::File::open("/dev/null").expect("a stand-in seat");
+        let machine_writer = std::fs::File::open("/dev/null").expect("a stand-in tree lock");
         let err = take_over(
             Path::new("/nonexistent/lyrel-that-cannot-exec"),
             vec![carried(1, master.as_raw_fd(), b"output")],
             2,
             Some(seat.as_raw_fd()),
+            Some(machine_writer.as_raw_fd()),
         );
         assert!(
             err.to_string().contains("could not exec"),
             "the failure was {err}"
         );
-        for (name, fd) in [("master", master.as_raw_fd()), ("seat", seat.as_raw_fd())] {
+        for (name, fd) in [
+            ("master", master.as_raw_fd()),
+            ("seat", seat.as_raw_fd()),
+            ("machine writer", machine_writer.as_raw_fd()),
+        ] {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert!(
                 flags >= 0 && flags & libc::FD_CLOEXEC != 0,

@@ -1776,6 +1776,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SshPromptTypeYesToOverride => "输入 yes 才能启用“覆盖”。",
         L10nKey::EditorCantOpen => "无法打开 {path}：{e}",
         L10nKey::EditorCantRead => "无法读取 {path}：{e}",
+        L10nKey::EditorReloadFailed => "重新加载 {name} 失败",
+        L10nKey::EditorReloadVersionChanged => "文件在重新加载期间发生了变化。请重试。",
+        L10nKey::EditorReloadVersionUnavailable => {
+            "主机无法验证文件版本。若要保留编辑，请另存为副本。"
+        }
         L10nKey::EditorNotUtf8 => "“{path}”不是有效的 UTF-8",
         L10nKey::EditorSaveFailed => "保存 {name} 失败",
         L10nKey::EditorUnsavedChanges => "“{name}”有未保存的更改",

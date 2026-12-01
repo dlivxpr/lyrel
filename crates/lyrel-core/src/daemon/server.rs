@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
+use crate::core::machine::MachineStore;
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::pane::subscriptions::capacity::GraphicsCapacityLease;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, RemoteKind};
@@ -484,10 +485,16 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    let machine = MachineStore::shared()?;
+
     let registry = Arc::new(Registry::new());
 
     #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
+        let mut services = machine_services(machine.clone());
+        #[cfg(windows)]
         let mut services = control_services();
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
@@ -545,6 +552,12 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
         startup_note!("lyrel-server: handed over without a seat descriptor; serving unprotected");
     }
 
+    let machine = match inheritance.machine_writer_fd {
+        // SAFETY: Handoff transfers the still-locked store descriptor to this image.
+        Some(fd) => unsafe { MachineStore::adopt_writer(fd) }?,
+        None => MachineStore::shared()?,
+    };
+
     let registry = Arc::new(Registry::new());
 
     match crate::daemon::handoff::adopt(inheritance.blob_fd) {
@@ -582,7 +595,7 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
     }
 
     {
-        let mut services = control_services();
+        let mut services = machine_services(machine.clone());
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::shared(),
@@ -635,7 +648,8 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 
     // The tree is what the window rebuilds itself from when it reconnects, and
     // the reconnect happens milliseconds from now.
-    if let Some(store) = crate::core::machine::observed_store() {
+    let machine = crate::core::machine::observed_store();
+    if let Some(store) = &machine {
         store.flush();
     }
 
@@ -644,6 +658,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         carried,
         registry.alloc_id(),
         crate::daemon::singleton::held_fd(),
+        machine.as_deref().and_then(MachineStore::writer_fd),
     )
 }
 
@@ -669,19 +684,19 @@ fn reaper(registry: Arc<Registry>, id: u64) -> impl FnOnce() + Send + 'static {
 }
 
 pub fn control_services() -> crate::host::server::Services {
-    use crate::core::machine::MachineStore;
-    crate::core::machine::adopt_legacy_data_dir();
     match MachineStore::shared() {
-        Ok(machine) => {
-            startup_note!("machine tree at {}", machine.path().display());
-            crate::core::machine::publish_observations(&machine);
-            crate::host::server::Services::with_machine(machine)
-        }
+        Ok(machine) => machine_services(machine),
         Err(e) => {
-            startup_note!("no machine tree ({e}); serving files and panes only");
+            startup_note!("no machine tree ({e}); serving Host operations only");
             crate::host::server::Services::none()
         }
     }
+}
+
+fn machine_services(machine: Arc<MachineStore>) -> crate::host::server::Services {
+    startup_note!("machine tree at {}", machine.path().display());
+    crate::core::machine::publish_observations(&machine);
+    crate::host::server::Services::with_machine(machine)
 }
 
 /// `alone` says this process holds the single-server seat. It decides how the
