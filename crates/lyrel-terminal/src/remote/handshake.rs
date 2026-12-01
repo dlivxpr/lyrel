@@ -248,6 +248,27 @@ impl PaneHandshake {
         cell_h: u16,
         pane_id: u64,
     ) -> anyhow::Result<RemoteTerminal> {
+        Self::attach(route, size, cell_w, cell_h, pane_id, None)
+    }
+
+    pub fn attach_native_ssh(
+        size: TermSize,
+        cell_w: u16,
+        cell_h: u16,
+        pane_id: u64,
+        spec: &NativeSshSpec,
+    ) -> anyhow::Result<RemoteTerminal> {
+        Self::attach(&PaneRoute::Local, size, cell_w, cell_h, pane_id, Some(spec))
+    }
+
+    fn attach(
+        route: &PaneRoute,
+        size: TermSize,
+        cell_w: u16,
+        cell_h: u16,
+        pane_id: u64,
+        native: Option<&NativeSshSpec>,
+    ) -> anyhow::Result<RemoteTerminal> {
         let Self {
             mut stream,
             images,
@@ -258,7 +279,10 @@ impl PaneHandshake {
         ClientMsg::Attach {
             pane_id,
             size: win,
-            allow_remote_clipboard_write: route.allow_remote_clipboard_write(),
+            allow_remote_clipboard_write: native.map_or_else(
+                || route.allow_remote_clipboard_write(),
+                |spec| spec.remote_clipboard_write,
+            ),
         }
         .encode(&mut stream)?;
         let buffered = attach_reply_prefix_with_images(
@@ -271,11 +295,19 @@ impl PaneHandshake {
             stream,
             size,
             buffered,
-            PtySource::for_route(route),
+            if native.is_some() {
+                PtySource::Raw
+            } else {
+                PtySource::for_route(route)
+            },
             true,
             images,
             Some(version),
         )?;
+        if let Some(spec) = native {
+            term.ssh_endpoint = Some((spec.host.clone(), spec.port));
+            term.ssh_user = Some(spec.user.clone());
+        }
         term.connection.finish_spawn(route.clone(), None);
         Ok(term)
     }

@@ -2629,6 +2629,7 @@ l10n_keys! {
     DiffPictureReplaced,
     PendingConnecting,
     PendingUnreachable,
+    PendingAttachFailed,
     WorktreePromptNeedsName,
     WorktreePromptTitle,
     WorktreePromptName,

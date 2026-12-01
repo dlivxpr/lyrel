@@ -189,6 +189,7 @@ pub struct NativeSshParts {
     terminal: RemoteTerminal,
     pane_id: u64,
     persist: Box<lyrel_core::daemon::protocol::NativeSshSpec>,
+    owner: Option<lyrel_ui_base::session::WorkspaceId>,
 }
 
 impl NativeSshParts {
@@ -196,11 +197,13 @@ impl NativeSshParts {
         terminal: RemoteTerminal,
         pane_id: u64,
         persist: Box<lyrel_core::daemon::protocol::NativeSshSpec>,
+        owner: Option<lyrel_ui_base::session::WorkspaceId>,
     ) -> Self {
         Self {
             terminal,
             pane_id,
             persist,
+            owner,
         }
     }
     pub fn pane_id(&self) -> u64 {
@@ -712,6 +715,7 @@ impl TerminalView {
             view.title = name.to_string();
         }
         view.ssh_spec = Some(parts.persist);
+        view.owner_workspace = parts.owner;
         view
     }
 

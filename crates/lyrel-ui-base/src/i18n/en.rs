@@ -3428,6 +3428,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffPictureReplaced => "Replaced",
         L10nKey::PendingConnecting => "Connecting to {machine}…",
         L10nKey::PendingUnreachable => "Could not reach {machine}",
+        L10nKey::PendingAttachFailed => {
+            "Could not reattach to pane {pane}. It may still be running. Use Try Again to reconnect."
+        }
         L10nKey::WorktreePromptNeedsName => "The worktree needs a name",
         L10nKey::WorktreePromptTitle => "New Worktree",
         L10nKey::WorktreePromptName => "Worktree Name",
