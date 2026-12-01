@@ -29,6 +29,7 @@ pub const FIXTURE_IDENTITY_FILES: &[&str] = &[
     "crates/lyrel-test-support/src/main.rs",
     "crates/lyrel-test-support/build.rs",
     "crates/lyrel-test-support/Cargo.toml",
+    "Cargo.toml",
     "Cargo.lock",
     "assets/windows/conpty/manifest.json",
 ];
@@ -117,10 +118,7 @@ fn collect_files(
 mod tests {
     use super::*;
 
-    #[test]
-    fn protocol_source_changes_invalidate_a_prebuilt_fixture() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let root = sandbox.path();
+    fn write_fixture_inputs(root: &Path) -> PathBuf {
         for relative in FIXTURE_IDENTITY_FILES {
             let path = root.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -130,6 +128,29 @@ mod tests {
         let protocol = root.join("crates/lyrel-protocol/src/daemon/protocol.rs");
         std::fs::create_dir_all(protocol.parent().unwrap()).unwrap();
         std::fs::write(&protocol, b"original wire implementation").unwrap();
+        protocol
+    }
+
+    #[test]
+    fn workspace_manifest_changes_invalidate_a_prebuilt_fixture() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        write_fixture_inputs(root);
+        let manifest = root.join("Cargo.toml");
+        std::fs::write(&manifest, b"[profile.dev]\nopt-level = 0\n").unwrap();
+        let built = fixture_source_identity(root).unwrap();
+        assert_eq!(built, fixture_source_identity(root).unwrap());
+
+        // Change a workspace build setting without affecting Cargo.lock.
+        std::fs::write(&manifest, b"[profile.dev]\nopt-level = 1\n").unwrap();
+        assert_ne!(built, fixture_source_identity(root).unwrap());
+    }
+
+    #[test]
+    fn protocol_source_changes_invalidate_a_prebuilt_fixture() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let protocol = write_fixture_inputs(root);
         let built = fixture_source_identity(root).unwrap();
 
         std::fs::write(&protocol, b"updated wire implementation").unwrap();

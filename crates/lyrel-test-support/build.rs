@@ -18,12 +18,10 @@ fn main() {
     println!("cargo:rustc-env=LYREL_GRAPHICS_FIXTURE_ID={identity}");
     // The embedded value must change with every input `fixture_identity.rs`
     // hashes. Cargo re-runs this script only for the paths named here.
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=src");
+    for relative in identity::FIXTURE_IDENTITY_FILES {
+        println!("cargo:rerun-if-changed=../../{relative}");
+    }
     for relative in identity::FIXTURE_IDENTITY_CRATES {
         println!("cargo:rerun-if-changed=../../{relative}");
     }
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
-    println!("cargo:rerun-if-changed=../../assets/windows/conpty/manifest.json");
 }
