@@ -83,7 +83,7 @@ fn history_aggregates_peaks_per_slot_and_leaves_unsampled_slots_blank() {
         .latest()
         .map(|arrival| arrival.arrived_millis)
         .unwrap();
-    let buckets = history.buckets(MetricsRange::QuarterHour, anchor);
+    let buckets = history.buckets(MetricsRange::QuarterHour, anchor, None);
     assert_eq!(buckets.len(), BUCKET_COUNT);
     // The readings are the freshest thing in the window, so they occupy the
     // last slot — and two readings in one slot keep the peak.
@@ -144,6 +144,7 @@ fn gpu_readout_shows_a_percent_a_reason_or_an_honest_dash() {
     let ready = readout(
         &State::Ready(snapshot(sample_at(0, 10., 8, 16).with_gpu(42.25))),
         false,
+        None,
     );
     assert_eq!(ready.gpu_text(), "42%");
     assert_eq!(ready.gpu_status(), None);
@@ -155,6 +156,7 @@ fn gpu_readout_shows_a_percent_a_reason_or_an_honest_dash() {
             sample_at(0, 10., 8, 16).with_gpu_unavailable("no GPU engine performance counters"),
         )),
         false,
+        None,
     );
     assert_eq!(unavailable.gpu_text(), "—");
     assert_eq!(
@@ -165,14 +167,57 @@ fn gpu_readout_shows_a_percent_a_reason_or_an_honest_dash() {
 
     // A daemon that predates GPU sampling still parses: the slot shows the
     // down marker without inventing a reason.
-    let legacy = readout(&State::Ready(snapshot(sample_at(0, 10., 8, 16))), false);
+    let legacy = readout(
+        &State::Ready(snapshot(sample_at(0, 10., 8, 16))),
+        false,
+        None,
+    );
     assert_eq!(legacy.gpu_text(), "—");
     assert_eq!(legacy.gpu_status(), None);
 
     // Whole-sample pending words are shared with the GPU slot.
-    let waiting = readout(&State::Waiting, false);
+    let waiting = readout(&State::Waiting, false, None);
     assert_eq!(waiting.gpu_text(), "…");
     assert!(waiting.gpu_status().is_some());
+}
+
+#[test]
+fn selected_gpu_drives_readout_vram_and_trend_buckets() {
+    let devices = vec![
+        GpuDeviceSample {
+            id: "GPU-0".into(),
+            name: "GPU 0 · A100".into(),
+            utilization_percent: 82.0,
+            memory_used_bytes: Some(40 * 1_073_741_824),
+            memory_total_bytes: Some(80 * 1_073_741_824),
+        },
+        GpuDeviceSample {
+            id: "GPU-1".into(),
+            name: "GPU 1 · A100".into(),
+            utilization_percent: 14.0,
+            memory_used_bytes: Some(8 * 1_073_741_824),
+            memory_total_bytes: Some(80 * 1_073_741_824),
+        },
+    ];
+    let sample = sample_at(0, 10., 8, 16).with_gpu(82.0).with_gpus(devices);
+    let state = State::Ready(HostMetrics::new(
+        "a100",
+        "inst",
+        MetricsState::Sample(sample.clone()),
+    ));
+
+    let picked = readout(&state, false, Some("GPU-1"));
+    assert_eq!(picked.gpu_text(), "14%");
+    assert_eq!(picked.gpu_memory_text().as_deref(), Some("8 / 80 GB"));
+    assert_eq!(picked.selected_gpu_id.as_deref(), Some("GPU-1"));
+
+    let mut history = SampleHistory::default();
+    history.push(sample, "inst");
+    let anchor = history.latest().unwrap().arrived_millis;
+    let buckets_gpu1 = history.buckets(MetricsRange::TwoMinutes, anchor, Some("GPU-1"));
+    assert_eq!(buckets_gpu1[BUCKET_COUNT - 1].unwrap().gpu, Some(14.0));
+    let buckets_auto = history.buckets(MetricsRange::TwoMinutes, anchor, None);
+    assert_eq!(buckets_auto[BUCKET_COUNT - 1].unwrap().gpu, Some(82.0));
 }
 
 #[test]
@@ -182,12 +227,12 @@ fn history_buckets_keep_gpu_peaks_and_blank_slots_without_gpu() {
     history.push(sample_at(0, 50., 8, 16).with_gpu(90.), "instance-a");
     history.push(sample_at(0, 60., 8, 16), "instance-a");
     let anchor = history.latest().unwrap().arrived_millis;
-    let buckets = history.buckets(MetricsRange::QuarterHour, anchor);
+    let buckets = history.buckets(MetricsRange::QuarterHour, anchor, None);
     assert_eq!(buckets[BUCKET_COUNT - 1].unwrap().gpu, Some(90.));
     let mut history = SampleHistory::default();
     history.push(sample_at(0, 5., 8, 16), "instance-a");
     let anchor = history.latest().unwrap().arrived_millis;
-    let buckets = history.buckets(MetricsRange::TwoMinutes, anchor);
+    let buckets = history.buckets(MetricsRange::TwoMinutes, anchor, None);
     assert_eq!(buckets[BUCKET_COUNT - 1].unwrap().gpu, None);
 }
 
@@ -210,7 +255,7 @@ fn history_keeps_network_peaks_without_letting_missing_readings_zero_them() {
         .latest()
         .map(|arrival| arrival.arrived_millis)
         .unwrap();
-    let buckets = history.buckets(MetricsRange::QuarterHour, anchor);
+    let buckets = history.buckets(MetricsRange::QuarterHour, anchor, None);
     let peak_rx = buckets
         .iter()
         .flatten()
@@ -269,7 +314,7 @@ fn sample_state(with_network: bool) -> State {
 fn network_rates_render_per_state_and_never_as_quiet_zeros() {
     // A supporting peer with a reading: both rates formatted, no state word,
     // and the hover detail names the host with both values.
-    let ready = readout(&sample_state(true), true);
+    let ready = readout(&sample_state(true), true, None);
     assert!(ready.network_ready());
     assert_eq!(ready.network_rx_text(), "↓ 2.1 MB/s");
     assert_eq!(ready.network_tx_text(), "↑ 240 KB/s");
@@ -284,7 +329,7 @@ fn network_rates_render_per_state_and_never_as_quiet_zeros() {
 
     // Supporting peer, reading missing (fresh baseline, counter reset): the
     // waiting family, explicitly not a zero.
-    let waiting = readout(&sample_state(false), true);
+    let waiting = readout(&sample_state(false), true, None);
     assert!(!waiting.network_ready());
     assert_eq!(waiting.network_rx_text(), "↓ …");
     assert_eq!(waiting.network_tx_text(), "↑ …");
@@ -292,7 +337,7 @@ fn network_rates_render_per_state_and_never_as_quiet_zeros() {
 
     // A peer without the capability never carries the field: unsupported,
     // not an endless wait.
-    let unsupported = readout(&sample_state(false), false);
+    let unsupported = readout(&sample_state(false), false, None);
     assert!(!unsupported.network_ready());
     assert_eq!(unsupported.network_rx_text(), "↓ —");
     assert_eq!(unsupported.network_tx_text(), "↑ —");
@@ -302,9 +347,9 @@ fn network_rates_render_per_state_and_never_as_quiet_zeros() {
     );
 
     // Whole-sampler states drag both series into their marker family.
-    let pending = readout(&State::Connecting, false);
+    let pending = readout(&State::Connecting, false, None);
     assert_eq!(pending.network_rx_text(), "↓ …");
-    let down = readout(&State::Disconnected, true);
+    let down = readout(&State::Disconnected, true, None);
     assert_eq!(down.network_rx_text(), "↓ —");
     assert_eq!(
         down.network_status,
@@ -1123,7 +1168,7 @@ fn titlebar_ram_and_monitor_pair_carry_their_unit() {
             1_700_000_000_000,
         )),
     ));
-    let reading = readout(&state, false);
+    let reading = readout(&state, false, None);
     assert_eq!(reading.memory_text(), "13.1 GB");
     assert_eq!(reading.memory_total_text().as_deref(), Some("/ 32 GB"));
 }

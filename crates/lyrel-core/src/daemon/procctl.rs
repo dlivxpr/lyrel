@@ -209,6 +209,66 @@ pub(crate) fn execute(shell_pid: u32, scope: &[ProcIdentity]) -> Vec<EndProcessO
     outcomes
 }
 
+/// Terminate one verified host-level process by `(pid, started)` without
+/// requiring pane-tree ownership, while keeping the same atomic birth-stamp
+/// check and refusing to terminate the daemon/server itself.
+pub(crate) fn execute_host(id: &ProcIdentity) -> EndProcessOutcome {
+    if !bind::ATOMIC_BIND {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::Unverifiable,
+        };
+    }
+    if id.pid == std::process::id() {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::NotOwned,
+        };
+    }
+    let Some(started) = id.started else {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::Unverifiable,
+        };
+    };
+    let Some(bound) = bind::Bound::open(id.pid) else {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::Exited,
+        };
+    };
+    if bound.exited() {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::Exited,
+        };
+    }
+    if bound.started() != Some(started) {
+        return EndProcessOutcome {
+            pid: id.pid,
+            name: live_name(id.pid),
+            state: EndProcessState::Stale,
+        };
+    }
+    let name = live_name(id.pid);
+    bound.signal();
+    let state = if bound.wait_gone(EXEC_BUDGET) {
+        EndProcessState::Ended
+    } else {
+        EndProcessState::Failed
+    };
+    EndProcessOutcome {
+        pid: id.pid,
+        name,
+        state,
+    }
+}
+
 /// The pre-signal half of `execute`, factored out so the batch loop reads as
 /// verify-then-signal-then-wait.
 fn verify(shell_pid: u32, id: &ProcIdentity) -> Result<(bind::Bound, String), SignalRefusal> {

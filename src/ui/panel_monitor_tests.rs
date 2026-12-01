@@ -232,9 +232,44 @@ fn install_monitor_host(
 
 fn open_monitor(app: &gpui_kit::Entity<crate::ui::app::LyrelApp>, vcx: &mut VisualTestContext) {
     app.update_in(vcx, |app, window, cx| {
+        app.monitor.scope = crate::ui::panel_monitor::MonitorProcScope::Pane;
         app.set_right_panel_tab(RightPanelTab::Monitor, window, cx);
     });
     settle(vcx);
+}
+
+#[gpui_kit::test]
+fn monitor_defaults_to_host_scope_and_switches_to_pane(cx: &mut TestAppContext) {
+    let fixture = Fixture::default();
+    fixture.procs.lock().unwrap().insert(1, Some(tree_one()));
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+    install_monitor_host(&app, &mut vcx, &fixture);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.set_right_panel_tab(RightPanelTab::Monitor, window, cx);
+    });
+    settle(&mut vcx);
+
+    app.read_with(&vcx, |app, _| {
+        assert_eq!(
+            app.monitor.scope,
+            crate::ui::panel_monitor::MonitorProcScope::Host
+        );
+    });
+    vcx.update(|window, cx| {
+        assert!(window.find("monitor-scope-host").visible());
+        assert!(window.find("monitor-scope-pane").visible());
+        window.click("monitor-scope-pane", cx);
+    });
+    settle(&mut vcx);
+    app.read_with(&vcx, |app, _| {
+        assert_eq!(
+            app.monitor.scope,
+            crate::ui::panel_monitor::MonitorProcScope::Pane
+        );
+    });
+    vcx.update(|window, _| {
+        assert!(window.find(row_id(1, 100, 1000)).visible());
+    });
 }
 
 fn set_filter(

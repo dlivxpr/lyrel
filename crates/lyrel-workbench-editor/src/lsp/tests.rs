@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1839,10 +1841,10 @@ fn semantic_tokens_full_only_server_caches_and_refreshes(cx: &mut TestAppContext
     }));
     let reply = loop {
         cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["id"] == 99 {
-                break msg;
-            }
+        if let Some(msg) = srv.try_next()
+            && msg["id"] == 99
+        {
+            break msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -2314,10 +2316,10 @@ fn document_highlight_decorates_matching_symbol_occurrences_and_clears(cx: &mut 
 
     let req1 = loop {
         cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/documentHighlight" {
-                break msg;
-            }
+        if let Some(msg) = srv.try_next()
+            && msg["method"] == "textDocument/documentHighlight"
+        {
+            break msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -2360,10 +2362,10 @@ fn document_highlight_decorates_matching_symbol_occurrences_and_clears(cx: &mut 
 
     let req2 = loop {
         cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/documentHighlight" {
-                break msg;
-            }
+        if let Some(msg) = srv.try_next()
+            && msg["method"] == "textDocument/documentHighlight"
+        {
+            break msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -2672,10 +2674,10 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
         .unwrap();
     let fmt_req = loop {
         cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/formatting" {
-                break msg;
-            }
+        if let Some(msg) = srv.try_next()
+            && msg["method"] == "textDocument/formatting"
+        {
+            break msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -2709,10 +2711,10 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
         .unwrap();
     let _timeout_req = loop {
         cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/formatting" {
-                break msg;
-            }
+        if let Some(msg) = srv.try_next()
+            && msg["method"] == "textDocument/formatting"
+        {
+            break msg;
         }
         std::thread::sleep(Duration::from_millis(5));
     };

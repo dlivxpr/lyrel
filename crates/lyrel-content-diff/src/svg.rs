@@ -14,6 +14,7 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const MAX_XML_NODES: u32 = 20_000;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum SourceDiff {
     Code(DecodedCodeDiff),
     Svg(Box<SvgDiff>),

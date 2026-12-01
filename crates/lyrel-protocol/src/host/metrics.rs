@@ -73,6 +73,17 @@ pub enum MetricsState {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GpuDeviceSample {
+    pub id: String,
+    pub name: String,
+    pub utilization_percent: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostSample {
     cpu_percent: f32,
     memory_used_bytes: u64,
@@ -82,6 +93,8 @@ pub struct HostSample {
     // them as absent, and peers without a GPU reading send them unset.
     gpu_percent: Option<f32>,
     gpu_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpus: Option<Vec<GpuDeviceSample>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network: Option<NetworkThroughput>,
 }
@@ -101,6 +114,7 @@ impl HostSample {
             sampled_at_millis,
             gpu_percent: None,
             gpu_unavailable_reason: None,
+            gpus: None,
             network: None,
         }
     }
@@ -108,6 +122,12 @@ impl HostSample {
     /// Attach a validated whole-host GPU utilization reading (0–100).
     pub fn with_gpu(mut self, gpu_percent: f32) -> Self {
         self.gpu_percent = Some(gpu_percent);
+        self
+    }
+
+    /// Attach per-GPU device readings alongside the headline GPU reading.
+    pub fn with_gpus(mut self, gpus: Vec<GpuDeviceSample>) -> Self {
+        self.gpus = (!gpus.is_empty()).then_some(gpus);
         self
     }
 
@@ -124,6 +144,16 @@ impl HostSample {
 
     pub fn network(&self) -> Option<&NetworkThroughput> {
         self.network.as_ref()
+    }
+
+    /// Per-GPU device readings reported by this host, if any.
+    pub fn gpus(&self) -> &[GpuDeviceSample] {
+        self.gpus.as_deref().unwrap_or(&[])
+    }
+
+    /// Look up one GPU device by its stable identifier.
+    pub fn gpu_device(&self, id: &str) -> Option<&GpuDeviceSample> {
+        self.gpus().iter().find(|gpu| gpu.id == id)
     }
 
     /// Whole-machine busy time, normalized to 0–100 across all logical CPUs.
@@ -230,5 +260,37 @@ mod tests {
             decoded.gpu_unavailable_reason(),
             Some("no GPU engine counters")
         );
+    }
+
+    #[test]
+    fn gpus_field_round_trips_and_stays_ignorable() {
+        let sample = HostSample::new(12.5, 8, 16, 1_700_000_000_000);
+        let legacy = serde_json::to_value(&sample).unwrap();
+        assert!(legacy.get("gpus").is_none());
+        let decoded_legacy: HostSample = serde_json::from_value(legacy).unwrap();
+        assert!(decoded_legacy.gpus().is_empty());
+
+        let devices = vec![
+            GpuDeviceSample {
+                id: "GPU-aaaa".into(),
+                name: "NVIDIA A100-SXM4-80GB".into(),
+                utilization_percent: 68.0,
+                memory_used_bytes: Some(42_000_000_000),
+                memory_total_bytes: Some(85_899_345_920),
+            },
+            GpuDeviceSample {
+                id: "GPU-bbbb".into(),
+                name: "NVIDIA A100-SXM4-80GB".into(),
+                utilization_percent: 12.0,
+                memory_used_bytes: Some(1_073_741_824),
+                memory_total_bytes: Some(85_899_345_920),
+            },
+        ];
+        let measured = sample.with_gpu(68.0).with_gpus(devices.clone());
+        let decoded: HostSample =
+            serde_json::from_value(serde_json::to_value(&measured).unwrap()).unwrap();
+        assert_eq!(decoded.gpus(), devices.as_slice());
+        assert_eq!(decoded.gpu_device("GPU-bbbb"), Some(&devices[1]));
+        assert_eq!(decoded.gpu_device("missing"), None);
     }
 }

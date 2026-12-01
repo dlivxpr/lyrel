@@ -127,13 +127,13 @@ pub(super) fn compare<T: AsRef<[u8]> + Into<Vec<u8>>>(before: T, after: T) -> Co
             }
             _ => ContentDiff::Notice(ContentNotice::PdfRenderLimit),
         };
-        if let ContentDiff::Notice(notice) = content {
-            if !result.notices.contains(&notice) {
-                result.notices.push(notice);
-            }
+        if let ContentDiff::Notice(notice) = content
+            && !result.notices.contains(&notice)
+        {
             // The fingerprint already established this page changed; only the
             // render failed. Keep the member with its notice so the list does
             // not report a known edit as "0 changed".
+            result.notices.push(notice);
         }
         result
             .members

@@ -194,6 +194,24 @@ impl Host for RemoteHost {
         self.client.host_metrics()
     }
 
+    fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+        guard_off_ui();
+        self.client.host_procs()
+    }
+
+    fn has_host_procs(&self) -> bool {
+        self.peer()
+            .has_feature(crate::daemon::control::feature::HOST_PROCS)
+    }
+
+    fn host_end_process(
+        &self,
+        target: crate::daemon::protocol::ProcIdentity,
+    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        guard_off_ui();
+        self.client.host_end_process(target)
+    }
+
     fn disk_usage(&self, dir: &Path) -> io::Result<crate::host::disk::DiskUsage> {
         guard_off_ui();
         self.client.disk_usage(&dir.to_string_lossy())
@@ -3861,18 +3879,23 @@ mod tests {
     }
 
     #[test]
-    fn loopback_server_negotiates_v25_and_passes_stdio_conformance() {
+    fn loopback_server_negotiates_v26_and_passes_stdio_conformance() {
         let (host, server) = loopback_server_host();
         assert_eq!(
             host.peer().control_version,
             crate::daemon::control::CONTROL_VERSION
         );
-        assert_eq!(host.peer().control_version, 25);
+        assert_eq!(host.peer().control_version, 26);
         assert!(
             host.peer()
                 .has_feature(crate::daemon::control::feature::LSP_PROCESS_V1)
         );
+        assert!(
+            host.peer()
+                .has_feature(crate::daemon::control::feature::HOST_PROCS)
+        );
         assert!(host.supports_lsp_process());
+        assert!(host.has_host_procs());
 
         let sandbox = TempSandbox(tempfile::TempDir::new().unwrap());
         crate::host::conformance::resolve_executable_finds_present_and_missing(&*host, &sandbox);

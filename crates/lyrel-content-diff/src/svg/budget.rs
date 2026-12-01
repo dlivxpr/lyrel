@@ -84,26 +84,6 @@ pub(super) fn check_tree(tree: &usvg::Tree) -> Result<(), SvgVisualFailure> {
     .group(tree.root(), Transform::identity(), 0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_beyond_the_glyph_budget_is_refused_before_layout() {
-        let text = "glyph".repeat(20_000);
-        let source = format!("<svg xmlns='http://www.w3.org/2000/svg'><text>{text}</text></svg>");
-        let xml = roxmltree::Document::parse(&source).unwrap();
-        assert_eq!(check_source(&xml), Err(SvgVisualFailure::SafetyLimit));
-
-        let source = format!(
-            "<svg xmlns='http://www.w3.org/2000/svg'><text>{}</text></svg>",
-            "ok".repeat(100)
-        );
-        let xml = roxmltree::Document::parse(&source).unwrap();
-        assert!(check_source(&xml).is_ok());
-    }
-}
-
 struct RenderBudget {
     nodes: u32,
     pixels: f32,
@@ -174,5 +154,25 @@ impl RenderBudget {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_beyond_the_glyph_budget_is_refused_before_layout() {
+        let text = "glyph".repeat(20_000);
+        let source = format!("<svg xmlns='http://www.w3.org/2000/svg'><text>{text}</text></svg>");
+        let xml = roxmltree::Document::parse(&source).unwrap();
+        assert_eq!(check_source(&xml), Err(SvgVisualFailure::SafetyLimit));
+
+        let source = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'><text>{}</text></svg>",
+            "ok".repeat(100)
+        );
+        let xml = roxmltree::Document::parse(&source).unwrap();
+        assert!(check_source(&xml).is_ok());
     }
 }

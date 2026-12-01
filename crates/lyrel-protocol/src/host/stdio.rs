@@ -429,6 +429,7 @@ fn windows_pathext() -> Vec<String> {
     exts
 }
 
+#[allow(clippy::needless_bool)]
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;

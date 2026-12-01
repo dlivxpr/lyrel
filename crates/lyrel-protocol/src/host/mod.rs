@@ -366,6 +366,32 @@ pub trait Host: Send + Sync + 'static {
         false
     }
 
+    /// Top whole-host processes ordered by CPU/memory usage.
+    fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host processes are unavailable on this transport",
+        ))
+    }
+
+    /// Whether [`Host::host_procs`] is backed by a real sampler on this host.
+    fn has_host_procs(&self) -> bool {
+        false
+    }
+
+    /// Terminate one verified host process by its (pid, birth-stamp) identity.
+    fn host_end_process(
+        &self,
+        _target: crate::daemon::protocol::ProcIdentity,
+    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host process termination is unavailable on this transport",
+        ))
+    }
+
     /// Size of a bounded directory walk and capacity of its containing volume,
     /// computed on the owning host. Run on the Host executor.
     fn disk_usage(&self, _dir: &Path) -> io::Result<disk::DiskUsage> {

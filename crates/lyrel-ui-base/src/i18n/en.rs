@@ -2856,6 +2856,18 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::PanelSessionsTitle => "Session History",
         L10nKey::PanelMonitorTitle => "Activity Monitor",
         L10nKey::MonitorScopeCurrentPane => "Current pane",
+        L10nKey::MonitorScopeHost => "Host",
+        L10nKey::MonitorProcsTitle => "Processes",
+        L10nKey::MonitorGpuAuto => "Auto (busiest)",
+        L10nKey::MonitorGpuAutoShort => "Auto",
+        L10nKey::MonitorGpuVram => "VRAM",
+        L10nKey::MonitorHostProcsUnavailable => "Host processes are unavailable.",
+        L10nKey::MonitorHostProcsUnavailableHint => {
+            "Update the remote server or reconnect to inspect host processes."
+        }
+        L10nKey::MonitorConfirmEndHostProcessBody => {
+            "End {name} (PID {pid})? The process identity is re-verified before anything is signaled."
+        }
         L10nKey::MonitorFilterPlaceholder => "Filter by name or PID",
         L10nKey::MonitorColName => "Name",
         L10nKey::MonitorColPid => "PID",

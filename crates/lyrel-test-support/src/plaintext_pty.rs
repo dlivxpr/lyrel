@@ -47,7 +47,7 @@ fn produce(dir: &Path, rate: u32) -> io::Result<()> {
     let start = Instant::now();
     let mut bytes = [0; LINE * BATCH];
     for first in (1..=LINES).step_by(BATCH) {
-        for (offset, line) in bytes.chunks_exact_mut(LINE).enumerate() {
+        for (offset, line) in bytes.as_chunks_mut::<LINE>().0.iter_mut().enumerate() {
             line.copy_from_slice(&numbered_line(first + offset));
         }
         let scheduled = Duration::from_secs_f64((first - 1) as f64 / f64::from(rate));

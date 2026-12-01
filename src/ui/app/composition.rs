@@ -533,6 +533,7 @@ impl LyrelApp {
         // Keeps the Lyrel component-usage sampler alive only while the
         // monitor's resource section is on screen.
         self.sync_lyrel_usage(window, cx);
+        self.sync_host_procs(window, cx);
         self.sync_host_disk(window, cx);
         let lifted = crate::ui::pane_drag::lifted(&self.pane_drag).is_some();
         if (!window.is_window_active()

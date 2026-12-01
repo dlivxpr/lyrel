@@ -130,6 +130,7 @@ pub fn match_positions(label: &str, query: &str) -> Vec<Range<usize>> {
             {
                 let start = label_chars[start_ix].0;
                 let end = label_chars[start_ix + query_chars.len() - 1].1;
+                #[allow(clippy::single_range_in_vec_init)]
                 return vec![start..end];
             }
         }
