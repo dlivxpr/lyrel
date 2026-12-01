@@ -6361,7 +6361,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -6423,7 +6423,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-cli"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6439,7 +6439,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-content-diff"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "brotli",
  "flate2",
@@ -6495,7 +6495,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async_zip",
@@ -6537,7 +6537,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-document"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "csv",
  "encoding_rs",
@@ -6566,7 +6566,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-insights"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -6600,7 +6600,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-markdown-editor"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "gpui-kit",
  "image",
@@ -6618,7 +6618,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-protocol"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6648,7 +6648,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-server"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "chrono",
  "libc",
@@ -6666,7 +6666,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-terminal"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6707,7 +6707,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-test-support"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "fs2",
  "libc",
@@ -6721,7 +6721,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-ui-base"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6742,7 +6742,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-updater"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "async_zip",
  "libc",
@@ -6757,7 +6757,7 @@ dependencies = [
 
 [[package]]
 name = "lyrel-workbench-editor"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
