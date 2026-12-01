@@ -703,6 +703,12 @@ pub trait Host: Send + Sync + 'static {
                 "OpenCode history Host is disconnected",
             ));
         }
+        if !self.id().is_local() {
+            return Err(error(
+                SessionErrorKind::Unsupported,
+                "OpenCode history requires its data-owning Host transport",
+            ));
+        }
         let mut request = request.clone();
         if request.cwd.as_os_str().is_empty() {
             request.cwd = std::env::current_dir().map_err(|_| {
@@ -1159,5 +1165,99 @@ mod tests {
         fn takes_dyn(_h: &dyn Host) {}
         let h: SharedHost = local::LocalHost::new();
         takes_dyn(&*h);
+    }
+
+    #[test]
+    fn default_opencode_sessions_fails_closed_on_non_local_host() {
+        struct NonLocalStub(HostId);
+        impl Host for NonLocalStub {
+            fn id(&self) -> HostId {
+                self.0
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                p.to_string_lossy().starts_with('/')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                panic!("non-local default opencode_sessions must not touch filesystem")
+            }
+            fn stat(&self, _: &Path) -> io::Result<Meta> {
+                panic!("non-local default opencode_sessions must not stat local paths")
+            }
+            fn exists(&self, _: &Path) -> bool {
+                panic!("non-local default opencode_sessions must not probe paths")
+            }
+            fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+                panic!("non-local default opencode_sessions must not read files")
+            }
+            fn canonicalize(&self, _: &Path) -> io::Result<PathBuf> {
+                panic!("non-local default opencode_sessions must not canonicalize")
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                panic!("non-local default opencode_sessions must not search")
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                panic!("non-local default opencode_sessions must not search content")
+            }
+            fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+                panic!("non-local default opencode_sessions must not write")
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not create files")
+            }
+            fn create_dir(&self, _: &Path, _: bool) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not create dirs")
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not remove")
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not rename")
+            }
+            fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+                panic!("non-local default opencode_sessions must not probe repo_root")
+            }
+            fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+                panic!("non-local default opencode_sessions must not run git")
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                panic!("non-local default opencode_sessions must not query shells")
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                panic!("non-local default opencode_sessions must not watch")
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+        }
+
+        let host = NonLocalStub(HostId(7));
+        let request = session_operations::SessionOperation {
+            agent: crate::core::cli_agent::CLIAgent::OpenCode,
+            kind: session_operations::SessionOperationKind::Resume,
+            expected_host: 7,
+            source_id: String::new(),
+            cwd: PathBuf::new(),
+            launch_argv: Vec::new(),
+            scope: session_operations::SessionScope::default(),
+        };
+        let err = host
+            .opencode_sessions(&request)
+            .expect_err("non-local default opencode_sessions must fail closed");
+        assert_eq!(err.kind, session_operations::SessionErrorKind::Unsupported);
     }
 }

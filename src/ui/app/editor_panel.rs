@@ -153,6 +153,7 @@ impl LyrelApp {
     /// is only ever the tree.
     pub(crate) fn open_linked_file(
         &mut self,
+        host_id: lyrel_core::host::HostId,
         path: &Path,
         line: Option<u32>,
         column: Option<u32>,
@@ -161,11 +162,15 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         if is_dir {
-            self.file_tree_show(path, window, cx);
+            self.file_tree_show_on_host(host_id, path, window, cx);
             return;
         }
-        self.open_file_in_editor_at(path, line, column, window, cx);
-        self.file_tree_reveal_path(path, cx);
+        if let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id) {
+            self.open_file_in_editor_on_host_at(host, path, line, column, window, cx);
+        }
+        if host_id == self.spawn_host(cx) {
+            self.file_tree_reveal_path(path, cx);
+        }
     }
 
     /// [`Self::open_file_in_editor`], landing the cursor on a line the caller
@@ -181,6 +186,20 @@ impl LyrelApp {
         let Some(host) = self.active_host(cx) else {
             return;
         };
+        self.open_file_in_editor_on_host_at(host, path, line, column, window, cx);
+    }
+
+    /// [`Self::open_file_in_editor_at`] against an explicit owning host so
+    /// cross-host panes and `SftpHost` buffers never fall back to `active_host`.
+    pub(crate) fn open_file_in_editor_on_host_at(
+        &mut self,
+        host: SharedHost,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cursor = line.map(|line| Position {
             line: line.saturating_sub(1),
             character: column.unwrap_or(1).saturating_sub(1),
@@ -1745,8 +1764,20 @@ impl LyrelApp {
             EditorPanelEvent::GoToLineRequested { id, line, column } => {
                 self.editor_go_to_line_landed(*id, *line, *column, window, cx);
             }
-            EditorPanelEvent::OpenLocationAt { path, line, column } => {
-                self.open_file_in_editor_at(path, Some(*line), Some(*column), window, cx);
+            EditorPanelEvent::OpenLocationAt {
+                host,
+                path,
+                line,
+                column,
+            } => {
+                self.open_file_in_editor_on_host_at(
+                    host.clone(),
+                    path,
+                    Some(*line),
+                    Some(*column),
+                    window,
+                    cx,
+                );
             }
             EditorPanelEvent::ShowLocations {
                 heading,

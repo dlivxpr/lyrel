@@ -510,6 +510,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchPlaceholderFiles => "按名称转到文件，加上 :行号 可直接跳转…",
         L10nKey::SearchFilesNoRoots => "没有可搜索的项目",
         L10nKey::SearchFilesNoRootsHint => "文件在终端所在的项目中查找。cd 进入一个项目即可搜索。",
+        L10nKey::SearchFilesDisconnected => "远程主机已断开连接",
+        L10nKey::SearchFilesDisconnectedHint => "重新连接到此远程工作区即可搜索其中的文件。",
         L10nKey::SearchFilesIndexing => "正在索引文件…",
         L10nKey::SearchFilesFailed => "无法列出这个项目的文件。",
         L10nKey::SearchFilesGoToLine => "第 {line} 行",

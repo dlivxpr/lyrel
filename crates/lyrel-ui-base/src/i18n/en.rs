@@ -567,6 +567,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchFilesNoRootsHint => {
             "Files are found in the project your terminal is in. cd into one to search it."
         }
+        L10nKey::SearchFilesDisconnected => "Remote host disconnected",
+        L10nKey::SearchFilesDisconnectedHint => {
+            "Reconnect to this remote workspace to search its files."
+        }
         L10nKey::SearchFilesIndexing => "Indexing files…",
         L10nKey::SearchFilesFailed => "The project's files could not be listed.",
         L10nKey::SearchFilesGoToLine => "line {line}",

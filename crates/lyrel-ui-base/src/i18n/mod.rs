@@ -486,6 +486,8 @@ l10n_keys! {
     SearchPlaceholderFiles,
     SearchFilesNoRoots,
     SearchFilesNoRootsHint,
+    SearchFilesDisconnected,
+    SearchFilesDisconnectedHint,
     SearchFilesIndexing,
     SearchFilesFailed,
     SearchFilesGoToLine,

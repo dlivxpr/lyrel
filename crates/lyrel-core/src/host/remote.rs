@@ -194,6 +194,27 @@ impl Host for RemoteHost {
         self.client.host_metrics()
     }
 
+    fn lyrel_usage(&self) -> io::Result<crate::host::lyrel_usage::LyrelUsage> {
+        guard_off_ui();
+        if !self.has_lyrel_usage() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Lyrel usage is unavailable on this transport",
+            ));
+        }
+        self.host_metrics()?.lyrel_usage().cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Lyrel usage is unavailable on this transport",
+            )
+        })
+    }
+
+    fn has_lyrel_usage(&self) -> bool {
+        self.peer()
+            .has_feature(crate::daemon::control::feature::LYREL_USAGE)
+    }
+
     fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
         guard_off_ui();
         self.client.host_procs()
@@ -3950,5 +3971,51 @@ mod tests {
             matches!(event, None | Some(StdioProcessEvent::Exited { code: None })),
             "expected EOF or Exited(None) after disconnect, got {event:?}"
         );
+    }
+
+    #[test]
+    fn loopback_server_exposes_lyrel_usage_matching_local_host() {
+        let (host, server) = loopback_server_host();
+        assert!(
+            host.peer()
+                .has_feature(crate::daemon::control::feature::LYREL_USAGE)
+        );
+        assert!(host.has_lyrel_usage());
+
+        let remote_usage = host
+            .lyrel_usage()
+            .expect("RemoteHost with LYREL_USAGE must return a LyrelUsage snapshot");
+        let metrics_usage = host
+            .host_metrics()
+            .expect("host_metrics succeeds")
+            .lyrel_usage()
+            .cloned()
+            .expect("host_metrics carries lyrel_usage");
+        assert_eq!(remote_usage.instance(), metrics_usage.instance());
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_host_without_lyrel_usage_feature_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_host = lyrel_protocol::host::local::LocalHost::new();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = crate::host::server::serve(sock, server_host);
+        });
+        let client_sock = TcpStream::connect(addr).unwrap();
+        let hello = ControlHello::host_rpc("loopback-no-usage-test", "localhost");
+        let host = RemoteHost::over_tcp(client_sock, "tcp:loopback-no-usage", &hello).unwrap();
+        assert!(!host.has_lyrel_usage());
+        let err = host
+            .lyrel_usage()
+            .expect_err("peer without LYREL_USAGE must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        host.client().close();
+        server.join().unwrap();
     }
 }

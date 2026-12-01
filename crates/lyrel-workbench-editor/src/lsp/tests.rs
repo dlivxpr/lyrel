@@ -1992,7 +1992,10 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         .update(cx, |_, window, cx| {
             let panel = cx.new(|cx| EditorPanelState::new(window, cx));
             cx.subscribe(&panel, move |_, _, ev: &EditorPanelEvent, _| {
-                if let EditorPanelEvent::OpenLocationAt { path, line, column } = ev {
+                if let EditorPanelEvent::OpenLocationAt {
+                    path, line, column, ..
+                } = ev
+                {
                     opened_clone
                         .lock()
                         .unwrap()
@@ -4076,7 +4079,12 @@ fn open_panel_with_files(
             cx.subscribe(
                 &panel,
                 move |_, _, event: &crate::code_editor::EditorPanelEvent, _| match event {
-                    crate::code_editor::EditorPanelEvent::OpenLocationAt { path, line, column } => {
+                    crate::code_editor::EditorPanelEvent::OpenLocationAt {
+                        path,
+                        line,
+                        column,
+                        ..
+                    } => {
                         events_sub.lock().unwrap().push(NavEvent::OpenLocationAt {
                             path: path.clone(),
                             line: *line,
