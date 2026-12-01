@@ -18,7 +18,7 @@ log.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 # CPU and memory for host and component sampling; already locked through the desktop stack.
-sysinfo = { version = "=0.40.1", default-features = false, features = ["system", "network"] }
+sysinfo = { version = "=0.40.4", default-features = false, features = ["system", "network"] }
 
 # SSH connection-manager data layer (`core::ssh_profile` / `core::keychain`) and
 # workspace identity (`core::session`). `uuid` mints stable ids (v4) and
@@ -46,7 +46,7 @@ sha2 = "0.11.1"
 # budget and the read-only authorizer; no extension, backup, serialize or
 # write features are enabled. `default-features = false` avoids the unused
 # statement cache; the GUI crate's own declaration keeps its defaults.
-rusqlite = { version = "0.42.0", default-features = false, features = ["bundled", "hooks"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
 
 # Private temporary files for PTY fixtures and shell integration.
 tempfile = "3"
