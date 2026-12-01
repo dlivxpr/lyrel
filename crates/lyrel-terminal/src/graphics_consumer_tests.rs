@@ -3081,3 +3081,160 @@ fn glyph_daemon_frames_a_query_to_its_controller() {
         }
     }
 }
+
+/// On a remote SSH pane with a coding agent running, opening a docked document
+/// narrows the terminal and sends `ClientMsg::Resize`. The remote daemon echoes
+/// `DaemonMsg::Size` immediately upon `TIOCSWINSZ`, before the agent's
+/// `SIGWINCH` redraw arrives over SSH. The pane must keep presenting its clean
+/// committed picture instead of flashing the intermediate Rio-reflowed grid,
+/// then swap atomically when the agent's redraw arrives (or release after the
+/// settle timeout if the agent stays quiet).
+#[gpui_kit::test]
+fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut TestAppContext) {
+    use lyrel_core::core::cli_agent::CLIAgent;
+    use lyrel_core::daemon::protocol::{DaemonMsg, WinSize};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        cx.set_global(Config::default());
+    });
+    let (client, _unused) = test_stream_pair();
+    let (view, window) = graphics_build_rooted_consumer_at(
+        cx,
+        191,
+        client,
+        Vec::new(),
+        TermSize::new(80, 24),
+        PtySource::Raw,
+    );
+    let (client, mut sender) = test_stream_pair();
+    view.update(cx, |view, cx| {
+        view.adopt_relink(
+            client,
+            Vec::new(),
+            &lyrel_ui_base::route::PaneRoute::Remote {
+                header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
+                    "ssh-agent-resize",
+                )),
+                resize_echo: true,
+            },
+            crate::remote::RelinkLayout {
+                size: TermSize::new(80, 24),
+                cell_w: 10,
+                cell_h: 20,
+            },
+            cx,
+        )
+        .unwrap();
+    });
+    DaemonMsg::Agent(Some(CLIAgent::OhMyPi))
+        .encode(&mut sender)
+        .unwrap();
+    let wide_line = format!("\x1b[2J\x1b[H{}\x1b[2;1Hagent-status", "=".repeat(80));
+    DaemonMsg::Output(wide_line.into_bytes())
+        .encode(&mut sender)
+        .unwrap();
+    graphics_recovery_wait(cx, "agent frame was not painted", |cx| {
+        view.read_with(cx, |view, _| {
+            view.grid_snap.is_some()
+                && view.terminal.foreground_agent() == Some(CLIAgent::OhMyPi)
+                && sync_presented_row(view, 1).starts_with("agent-status")
+        })
+    });
+
+    // Narrow the terminal (simulating opening a docked document column).
+    let narrow = graphics_window_geometry(window, &view, cx, TermSize::new(40, 24)).0;
+    cx.simulate_window_resize(window, narrow);
+    window
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+    // Remote daemon echoes Size immediately before the agent's SIGWINCH redraw.
+    DaemonMsg::Size(WinSize {
+        cols: 40,
+        rows: 24,
+        cell_w: 10,
+        cell_h: 20,
+    })
+    .encode(&mut sender)
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while view.read_with(cx, |view, _| view.terminal.term.lock().columns() != 40) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon Size echo was not parsed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Repaint right after Size arrived, before the agent has redrawn: the old
+    // committed 80-col picture must remain held instead of flashing the
+    // intermediate Rio-reflowed 40-col wrap.
+    window
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    view.read_with(cx, |view, _| {
+        let geom = view.cell_geom.expect("cell_geom");
+        assert_eq!(
+            (geom.cols, geom.rows),
+            (80, 24),
+            "must hold the previous committed geometry until the agent redraws"
+        );
+        assert!(
+            view.grid_snap.as_ref().unwrap().held,
+            "frame must stay held during the Size -> SIGWINCH redraw gap"
+        );
+        assert!(
+            sync_presented_row(view, 1).starts_with("agent-status"),
+            "previous committed content must not be replaced by garbled reflow"
+        );
+    });
+
+    // Now the agent's SIGWINCH redraw arrives wrapped in BSU/ESU.
+    DaemonMsg::Output(b"\x1b[?2026h\x1b[2J\x1b[Hredrawn-40\x1b[?2026l".to_vec())
+        .encode(&mut sender)
+        .unwrap();
+    graphics_recovery_wait(cx, "agent redraw did not release the resize hold", |cx| {
+        view.read_with(cx, |view, _| {
+            view.cell_geom
+                .is_some_and(|geom| (geom.cols, geom.rows) == (40, 24))
+                && !view.grid_snap.as_ref().unwrap().held
+                && sync_presented_row(view, 0).starts_with("redrawn-40")
+        })
+    });
+
+    // Second resize where the agent stays quiet: the hold must still expire
+    // promptly so the pane never wedges on the old frame.
+    let wider = graphics_window_geometry(window, &view, cx, TermSize::new(60, 24)).0;
+    cx.simulate_window_resize(window, wider);
+    window
+        .update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    DaemonMsg::Size(WinSize {
+        cols: 60,
+        rows: 24,
+        cell_w: 10,
+        cell_h: 20,
+    })
+    .encode(&mut sender)
+    .unwrap();
+    graphics_recovery_wait(cx, "quiet agent resize hold did not expire", |cx| {
+        view.read_with(cx, |view, _| {
+            view.cell_geom
+                .is_some_and(|geom| (geom.cols, geom.rows) == (60, 24))
+                && !view.grid_snap.as_ref().unwrap().held
+        })
+    });
+    graphics_recovery_destroy(view, window, cx);
+}

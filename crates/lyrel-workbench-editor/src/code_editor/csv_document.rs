@@ -2079,7 +2079,7 @@ impl CsvView {
                 Editor::new(&self.source)
                     .appearance(false)
                     .gutter_style(super::editor_gutter_style(cx))
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
                     .text_size(cx.theme().mono_font_size)
                     .size_full(),
             )

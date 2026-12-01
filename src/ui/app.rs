@@ -6051,6 +6051,38 @@ mod ui_font_gpui_tests {
             );
         });
     }
+
+    #[gpui_kit::test]
+    fn clearing_the_editor_font_puts_the_stock_mono_face_back(cx: &mut TestAppContext) {
+        let (app, mut vcx) = harness(cx);
+        let stock = vcx.update(|_, cx| Theme::global(cx).mono_font_family.clone());
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.commit_editor_font_family("JetBrains Mono".to_string(), window, cx);
+        });
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.global::<Config>().editor_font_family.as_deref(),
+                Some("JetBrains Mono")
+            );
+            assert_eq!(
+                lyrel_ui_base::presentation::editor_font_family(cx).as_ref(),
+                "JetBrains Mono"
+            );
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.commit_editor_font_family(ui_font_default_label().to_string(), window, cx);
+        });
+        vcx.update(|_, cx| {
+            assert_eq!(cx.global::<Config>().editor_font_family, None);
+            assert_eq!(
+                lyrel_ui_base::presentation::editor_font_family(cx),
+                stock,
+                "Default has to hand the editor back to the theme mono face"
+            );
+        });
+    }
 }
 
 #[cfg(test)]

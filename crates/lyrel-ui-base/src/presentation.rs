@@ -72,6 +72,17 @@ pub fn effective_preset_id(cx: &App) -> String {
     }
 }
 
+/// The font family used by document/code editors and diff views: the user's
+/// configured `editor_font_family` when set, otherwise the theme's monospace face.
+pub fn editor_font_family(cx: &gpui_kit::App) -> gpui_kit::SharedString {
+    cx.try_global::<Config>()
+        .and_then(|cfg| cfg.editor_font_family.as_deref())
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+        .map(|family| gpui_kit::SharedString::from(family.to_owned()))
+        .unwrap_or_else(|| cx.theme().mono_font_family.clone())
+}
+
 struct StockUiFont(gpui_kit::SharedString);
 
 impl gpui_kit::Global for StockUiFont {}

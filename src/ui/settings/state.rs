@@ -10,6 +10,7 @@ impl SettingsWindow {
         for configured in [
             Some(&cfg.font_family),
             cfg.ui_font_family.as_ref(),
+            cfg.editor_font_family.as_ref(),
             cfg.font_family_bold.as_ref(),
             cfg.font_family_italic.as_ref(),
         ]

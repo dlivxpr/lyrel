@@ -313,6 +313,9 @@ pub struct Config {
     /// out as `null` rather than dropped, so the file still lists what can be
     /// set by hand.
     pub ui_font_family: Option<String>,
+    /// The face code/document editors are drawn in; `None` falls back to the
+    /// theme's default monospace face.
+    pub editor_font_family: Option<String>,
     pub theme: String,
     pub theme_preset: String,
     pub theme_follow_system: bool,
@@ -1142,6 +1145,7 @@ impl Default for Config {
             line_height: 1.4,
             ui_font_size: default_ui_font_size(),
             ui_font_family: None,
+            editor_font_family: None,
             theme: "light".to_string(),
             theme_preset: "light".to_string(),
             theme_follow_system: false,
@@ -1520,6 +1524,11 @@ impl Config {
             && family.trim().is_empty()
         {
             self.ui_font_family = None;
+        }
+        if let Some(family) = &self.editor_font_family
+            && family.trim().is_empty()
+        {
+            self.editor_font_family = None;
         }
         self.scrollback_limit = self.scrollback_limit.clamp(100, MAX_SCROLLBACK);
         if !self.mouse_scroll_multiplier.is_finite() || self.mouse_scroll_multiplier <= 0.0 {
@@ -2806,6 +2815,21 @@ mod tests {
         let mut cfg: Config = serde_json::from_str(r#"{"ui_font_family": "Inter"}"#).unwrap();
         cfg.sanitize();
         assert_eq!(cfg.ui_font_family, Some("Inter".to_string()));
+    }
+
+    #[test]
+    fn editor_font_family_defaults_to_none_and_sanitizes_blank_to_none() {
+        let cfg: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(cfg.editor_font_family, None);
+
+        let mut cfg: Config = serde_json::from_str(r#"{"editor_font_family": "  "}"#).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.editor_font_family, None);
+
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"editor_font_family": "JetBrains Mono"}"#).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.editor_font_family, Some("JetBrains Mono".to_string()));
     }
 
     #[test]

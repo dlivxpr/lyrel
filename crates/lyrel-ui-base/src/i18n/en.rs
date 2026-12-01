@@ -970,6 +970,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsUiFontSizeDesc => "Text size for tabs, panels and settings.",
         L10nKey::SettingsUiFontFamily => "Interface font",
         L10nKey::SettingsUiFontFamilyDesc => "For tabs, sidebars, dialogs and settings.",
+        L10nKey::SettingsEditorFontFamily => "Editor font",
+        L10nKey::SettingsEditorFontFamilyDesc => {
+            "For code, source Markdown, structured files and diffs."
+        }
         L10nKey::SettingsLineHeight => "Line height",
         L10nKey::SettingsLineHeightDesc => "Row spacing as a multiple of the font size.",
         L10nKey::SettingsFontFamily => "Terminal font",
@@ -1671,6 +1675,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchLineHeightKeywords => "typography leading spacing",
         L10nKey::SettingsSearchUiFontFamilyKeywords => {
             "interface font family ui typeface typography chrome sidebar tab"
+        }
+        L10nKey::SettingsSearchEditorFontFamilyKeywords => {
+            "editor font family code monospace typeface typography document diff"
         }
         L10nKey::SettingsSearchNewTabPositionKeywords => "tabs order end after current",
         L10nKey::SettingsSearchConfirmCloseKeywords => {

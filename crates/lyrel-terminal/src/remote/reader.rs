@@ -297,6 +297,12 @@ impl FrameReader {
                     .presentation
                     .lock()
                     .unwrap()
+                    .resize_hold_until = None;
+                proxy
+                    .parse_state
+                    .presentation
+                    .lock()
+                    .unwrap()
                     .set_pointer(None);
                 term.end_sync_update();
                 term.exit();
@@ -432,6 +438,12 @@ impl FrameReader {
                                 }
                             }
                         });
+                        proxy
+                            .parse_state
+                            .presentation
+                            .lock()
+                            .unwrap()
+                            .resize_hold_until = None;
                         proxy.send(PaneEvent::Wakeup);
                         out_batch.clear();
                         if proxy
@@ -509,29 +521,46 @@ impl FrameReader {
                         let shell_redraws = !replaying_state
                             && !local_conpty.load(Ordering::Relaxed)
                             && shell.lock().is_ok_and(|s| s.active && s.at_prompt);
+                        let has_agent = agent.lock().is_ok_and(|g| g.is_some())
+                            || agent_session.lock().is_ok_and(|g| g.state.is_some());
                         let conpty = local_conpty.load(Ordering::Relaxed);
-                        {
+                        let hold_redraw = {
                             let mut term = term.lock();
                             if quit.load(Ordering::SeqCst) {
                                 return;
                             }
+                            let new_size = TermSize::new(ws.cols as usize, ws.rows as usize);
+                            let geometry_changed = (term.columns(), term.screen_lines())
+                                != (new_size.cols, new_size.rows);
+                            let alt_screen = term.mode().contains(Mode::ALT_SCREEN);
+                            let hold_redraw =
+                                !replaying_state && geometry_changed && (has_agent || alt_screen);
                             crate::prompt_reflow::resize(
                                 &mut term,
-                                TermSize::new(ws.cols as usize, ws.rows as usize),
+                                new_size,
                                 shell_redraws,
                                 conpty,
                             );
                             let mut facts = proxy.parse_state.presentation.lock().unwrap();
                             facts.cursor = None;
                             facts.resize(term.columns());
+                            facts.resize_hold_until =
+                                hold_redraw.then(|| std::time::Instant::now() + RESIZE_REDRAW_HOLD);
+                            hold_redraw
+                        };
+                        if !hold_redraw {
+                            proxy.send(PaneEvent::Wakeup);
                         }
-                        proxy.send(PaneEvent::Wakeup);
                     }
                     DaemonMsg::Snapshot(bytes) => {
                         flush_batch!();
                         cursor_scan.reset();
                         parked_cursor.reset();
-                        proxy.parse_state.presentation.lock().unwrap().cursor = None;
+                        {
+                            let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                            facts.cursor = None;
+                            facts.resize_hold_until = None;
+                        }
                         proxy.parse_state.replaying.store(true, Ordering::Relaxed);
                         // The replay carries the command marks too, so
                         // a pane reattached after `nvim` exited in it
@@ -889,13 +918,15 @@ impl FrameReader {
                             // Back at a prompt, whatever the command asked
                             // for goes with it — including a pointer claim
                             // it never released itself.
-                            let pointer_released = proxy
-                                .parse_state
-                                .presentation
-                                .lock()
-                                .unwrap()
-                                .set_pointer(None);
-                            if released || !resets.is_empty() || pointer_released {
+                            let (pointer_released, resize_released) = {
+                                let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                (
+                                    facts.set_pointer(None),
+                                    facts.resize_hold_until.take().is_some(),
+                                )
+                            };
+                            if released || resize_released || !resets.is_empty() || pointer_released
+                            {
                                 proxy.send(PaneEvent::Wakeup);
                             }
                         }
@@ -988,14 +1019,38 @@ impl FrameReader {
                     return;
                 }
                 let now = rio_vt::time::Instant::now();
-                if expire_presentation(&mut term, now) {
+                let wall_now = std::time::Instant::now();
+                let resize_expired = {
+                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                    if facts
+                        .resize_hold_until
+                        .is_some_and(|deadline| deadline <= wall_now)
+                    {
+                        facts.resize_hold_until = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if expire_presentation(&mut term, now) || resize_expired {
                     drop(term);
                     proxy.send(PaneEvent::Wakeup);
                     continue;
                 }
-                presentation_deadline(&term)
-                    .map(|deadline| deadline.saturating_duration_since(now).min(QUIT_POLL))
-                    .unwrap_or(QUIT_POLL)
+                let sync_wait = presentation_deadline(&term)
+                    .map(|deadline| deadline.saturating_duration_since(now).min(QUIT_POLL));
+                let resize_wait = proxy
+                    .parse_state
+                    .presentation
+                    .lock()
+                    .unwrap()
+                    .resize_hold_until
+                    .map(|deadline| deadline.saturating_duration_since(wall_now).min(QUIT_POLL));
+                match (sync_wait, resize_wait) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => QUIT_POLL,
+                }
             };
             let _ = stream.set_read_timeout(Some(timeout));
             if trace && tr_last.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1153,6 +1208,7 @@ fn pointer_cuts(tok: &mut OscTokenizer, bytes: &[u8], cuts: &mut Vec<(usize, Rea
 }
 
 const PRESENTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+const RESIZE_REDRAW_HOLD: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Rio's terminal owns BSU/ESU/restart state. Its default deadline is 1000 ms;
 /// the embedding reader retains lyrel's established 150 ms fail-safe instead.

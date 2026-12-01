@@ -875,6 +875,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsUiFontSizeDesc => "标签页、面板、设置等非终端文字的大小。",
         L10nKey::SettingsUiFontFamily => "界面字体",
         L10nKey::SettingsUiFontFamilyDesc => "用于标签页、侧栏、弹窗和设置。",
+        L10nKey::SettingsEditorFontFamily => "编辑器字体",
+        L10nKey::SettingsEditorFontFamilyDesc => {
+            "用于代码编辑器、Markdown 源码、结构化文件与差异视图。"
+        }
         L10nKey::SettingsLineHeight => "行高",
         L10nKey::SettingsLineHeightDesc => "行间距为字号的倍数。",
         L10nKey::SettingsFontFamily => "终端字体",
@@ -1502,6 +1506,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchUiFontFamilyKeywords => {
             "界面 字体族 UI 字体 标签页 侧栏 interface font family ui typeface"
+        }
+        L10nKey::SettingsSearchEditorFontFamilyKeywords => {
+            "编辑器 字体 字体族 代码 文档 差异 editor font family code monospace typeface"
         }
         L10nKey::SettingsSearchNewTabPositionKeywords => {
             "新标签页位置 标签页 顺序 末尾 当前之后 new tab position tabs order end after current"

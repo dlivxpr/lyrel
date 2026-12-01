@@ -548,6 +548,11 @@ impl SettingsWindow {
                 window,
                 cx,
             ),
+            L10nKey::SettingsEditorFontFamily => self.commit_editor_font_family(
+                crate::ui::settings::ui_font_default_label().to_string(),
+                window,
+                cx,
+            ),
             L10nKey::SettingsSyncWithSystem => {
                 self.set_theme_follow_system(defaults.theme_follow_system, window, cx)
             }
@@ -712,6 +717,27 @@ impl SettingsWindow {
         self.persist_settings_config(cx);
         // The interface font changes the rem size, so every open window has
         // to re-lay-out, not just this one.
+        cx.emit(SettingsEvent::ApplyTheme {
+            persist: false,
+            refresh_windows: true,
+            rebuild_editor: true,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_editor_font_family(
+        &mut self,
+        name: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let family = (name != crate::ui::settings::ui_font_default_label()).then_some(name);
+        let cfg = cx.global_mut::<Config>();
+        if cfg.editor_font_family == family {
+            return;
+        }
+        cfg.editor_font_family = family;
+        self.persist_settings_config(cx);
         cx.emit(SettingsEvent::ApplyTheme {
             persist: false,
             refresh_windows: true,
