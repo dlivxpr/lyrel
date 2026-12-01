@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2296,6 +2296,7 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn bytes(steps: &[Step]) -> Vec<&[u8]> {
         steps.iter().map(|s| s.bytes.as_slice()).collect()
