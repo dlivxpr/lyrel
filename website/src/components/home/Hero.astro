@@ -1,11 +1,11 @@
 ---
 import { homeHref } from './home-links.mjs';
 
-interface Props {
-  locale?: 'zh' | 'en';
-}
-
-const { locale = 'zh' } = Astro.props;
+// Starlight `Hero` component override (wired in astro.config.mjs). Only pages
+// with `hero` frontmatter render it — currently just the two homepages (#500),
+// so docs pages keep the default PageTitle. The h1 must keep id="_top"
+// (Starlight's PAGE_TITLE_ID): the skip link and deep links target it.
+const locale = Astro.locals.starlightRoute.locale === 'en' ? 'en' : 'zh';
 
 const copy = {
   zh: {
@@ -28,7 +28,7 @@ const copy = {
 ---
 
 <section class="lh-hero">
-  <h1 class="lh-hero-title">{copy.title}</h1>
+  <h1 id="_top" data-page-title class="lh-hero-title">{copy.title}</h1>
   <p class="lh-hero-sub">{copy.sub}</p>
   <div class="lh-hero-entries">
     <div class="lh-entry">

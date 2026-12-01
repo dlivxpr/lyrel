@@ -116,6 +116,11 @@ export default defineConfig({
       },
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/dlivxpr/lyrel' }],
       customCss: ['./src/styles/custom.css'],
+      components: {
+        // Homepage hero (#500): only pages with `hero` frontmatter render it,
+        // which is just the two homepages; docs pages keep the default.
+        Hero: './src/components/home/Hero.astro',
+      },
       plugins: [starlightSidebarTopics(topics), topicPaginationPlugin],
     }),
   ],

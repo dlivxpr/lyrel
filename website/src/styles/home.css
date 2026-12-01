@@ -14,12 +14,15 @@
 }
 
 /* --- Hero ------------------------------------------------------------ */
+/* The hero is a Starlight component override rendered above the markdown
+   content (direct child of .sl-container), so its rules are scoped to
+   .lh-hero rather than .lh-home. */
 
 .lh-hero {
-  margin-top: 2.5rem;
+  margin-top: 1.5rem;
 }
 
-.lh-home .lh-hero-title {
+.lh-hero .lh-hero-title {
   margin: 0;
   max-width: 46rem;
   font-size: clamp(2.25rem, 5vw, 3.5rem);
@@ -29,7 +32,7 @@
   color: var(--sl-color-white);
 }
 
-.lh-home .lh-hero-sub {
+.lh-hero .lh-hero-sub {
   margin: 1.25rem 0 0;
   max-width: 40rem;
   font-size: 1.125rem;
@@ -50,12 +53,12 @@
   gap: 0.5rem;
 }
 
-.lh-home .lh-entry-label {
+.lh-hero .lh-entry-label {
   font-size: 0.8125rem;
   color: var(--sl-color-gray-3);
 }
 
-.lh-home .lh-btn {
+.lh-hero .lh-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -68,31 +71,32 @@
   text-decoration: none;
 }
 
-.lh-home .lh-btn-primary {
+.lh-hero .lh-btn-primary {
   background: var(--sl-color-accent);
   color: var(--sl-color-bg);
 }
 
-.lh-home .lh-btn-primary:hover {
+.lh-hero .lh-btn-primary:hover {
   background: var(--sl-color-accent);
   color: var(--sl-color-bg);
   filter: brightness(1.1);
 }
 
-.lh-home .lh-btn-outline {
+.lh-hero .lh-btn-outline {
   border: 1px solid var(--sl-color-gray-5);
   color: var(--sl-color-white);
 }
 
-.lh-home .lh-btn-outline:hover {
-  background: var(--lh-hover-surface);
+.lh-hero .lh-btn-outline:hover {
+  background: var(--lh-hover-surface, var(--sl-color-bg-sidebar));
   color: var(--sl-color-white);
 }
 
 /* --- Showcase -------------------------------------------------------- */
 
 .lh-showcase {
-  margin: 3.5rem 0 0;
+  /* .sl-container adds 1.5rem between the hero override and the content. */
+  margin: 2rem 0 0;
 }
 
 .lh-showcase-frame {
@@ -110,16 +114,19 @@
   border: 0;
 }
 
-/* Mirror custom.css: dark is the default theme, light is opt-in. */
-.lh-showcase-img-light {
+/* Exactly one of the pair is visible. Dark is the default theme (custom.css),
+   so the light image stays hidden unless [data-theme='light'] is set. The
+   hide rules repeat the .lh-home scope and come after the base rule so they
+   win the cascade in every theme. */
+.lh-home .lh-showcase-img-light {
   display: none;
 }
 
-:root[data-theme='light'] .lh-showcase-img-light {
+:root[data-theme='light'] .lh-home .lh-showcase-img-light {
   display: block;
 }
 
-:root[data-theme='light'] .lh-showcase-img-dark {
+:root[data-theme='light'] .lh-home .lh-showcase-img-dark {
   display: none;
 }
 

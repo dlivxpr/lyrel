@@ -1,6 +1,5 @@
 ---
 import '../../styles/home.css';
-import Hero from './Hero.astro';
 import Showcase from './Showcase.astro';
 import Install from './Install.astro';
 import Capabilities from './Capabilities.astro';
@@ -27,8 +26,9 @@ const {
 } = Astro.props;
 ---
 
-<div class="lh-home">
-  <Hero locale={locale} />
+{/* not-content: exempt the homepage from Starlight's markdown sibling-margin
+    rules so CTA rows and hairline grids stay aligned (see home.css). */}
+<div class="lh-home not-content">
   <Showcase
     locale={locale}
     light={showcaseLight}
