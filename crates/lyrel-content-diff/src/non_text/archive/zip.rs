@@ -38,7 +38,10 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Inventory, Conte
     for index in 0..count {
         let raw = archive.by_index_raw(index).map_err(|_| INVALID)?;
         let header = usize::try_from(raw.header_start()).map_err(|_| INVALID)?;
-        let data = usize::try_from(raw.data_start()).map_err(|_| INVALID)?;
+        let data = raw
+            .data_start()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(INVALID)?;
         let length = usize::try_from(raw.compressed_size()).map_err(|_| INVALID)?;
         let end = data
             .checked_add(length)
@@ -74,7 +77,8 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Inventory, Conte
         if raw.name_raw() != local_name {
             return Err(INVALID);
         }
-        if let Some(path) = safe_path(raw.name(), directory)? {
+        let name = raw.name().map_err(|_| INVALID)?;
+        if let Some(path) = safe_path(&name, directory)? {
             // Keep only the canonical path when relinquishing the raw reader.
             let path = path.to_owned();
             drop(raw);

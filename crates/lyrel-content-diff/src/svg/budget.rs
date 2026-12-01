@@ -109,8 +109,9 @@ impl RenderBudget {
             return Err(SvgVisualFailure::SafetyLimit);
         }
         let transform = transform.pre_concat(group.transform());
-        if group.should_isolate() {
-            let bounds = group.layer_bounding_box();
+        if group.should_isolate()
+            && let Some(bounds) = group.layer_bounding_box()
+        {
             let (sx, sy) = transform.get_scale();
             let primitives: usize = group.filters().iter().map(|f| f.primitives().len()).sum();
             // Reserve scratch planes for layer compositing, clip/mask and filters.

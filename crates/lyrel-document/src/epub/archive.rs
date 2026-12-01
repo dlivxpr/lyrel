@@ -56,8 +56,12 @@ impl<R: Read + Seek> Archive<R> {
                 },
             })?;
             if file.encrypted() {
+                let entry_name = file
+                    .name()
+                    .map(|name| name.into_owned())
+                    .unwrap_or_else(|_| format!("#{index}"));
                 return Err(EpubError::Protected {
-                    detail: format!("ZIP entry {} is encrypted", file.name()),
+                    detail: format!("ZIP entry {entry_name} is encrypted"),
                 });
             }
             total = total.saturating_add(file.size());
@@ -72,7 +76,9 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.zip.file_names().any(|entry| entry == name)
+        self.zip
+            .file_names()
+            .any(|entry| entry.is_ok_and(|entry| entry == name))
     }
 
     /// Reads one member under `limit` uncompressed bytes.
