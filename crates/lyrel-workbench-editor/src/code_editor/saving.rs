@@ -1249,34 +1249,21 @@ fn suggested_save_as_name(file: &OpenFile) -> String {
 }
 
 fn remote_path_parent(path: &str, windows_paths: bool) -> Option<PathBuf> {
-    let is_sep = |c: char| c == '/' || (windows_paths && c == '\\');
-    let trimmed = path.trim_end_matches(is_sep);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let index = trimmed.rfind(is_sep)?;
-    let drive_root = windows_paths
-        && index == 2
-        && trimmed.as_bytes()[0].is_ascii_alphabetic()
-        && trimmed.as_bytes()[1] == b':';
-    let end = if index == 0 || drive_root {
-        index + 1
-    } else {
-        index
-    };
-    Some(PathBuf::from(&trimmed[..end]))
+    let sep = if windows_paths { '\\' } else { '/' };
+    lyrel_protocol::host::path::parent(Path::new(path), sep)
 }
 
 fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
-    let is_sep = |c: char| c == '/' || (windows_paths && c == '\\');
-    if path.is_empty() || path.ends_with(is_sep) {
+    let sep = if windows_paths { '\\' } else { '/' };
+    if path.is_empty()
+        || path
+            .chars()
+            .next_back()
+            .is_some_and(|c| lyrel_protocol::host::path::is_sep(c, sep))
+    {
         return None;
     }
-    let name = match path.rfind(is_sep) {
-        Some(index) => &path[index + 1..],
-        None => path,
-    };
-    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
+    lyrel_protocol::host::path::file_name(Path::new(path), sep)
 }
 
 enum SaveOutcome {

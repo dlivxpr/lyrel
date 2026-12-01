@@ -1361,6 +1361,7 @@ l10n_keys! {
     SftpTransferError,
     SftpTransferListFailed,
     SftpPasteUploadFailed,
+    SftpPasteRemoteHostFallback,
     LinkFileOpenFailed,
     ForwardDisconnected,
     ForwardDisconnectedFrom,

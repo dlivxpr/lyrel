@@ -1661,16 +1661,13 @@ impl FileTree {
         if sources.is_empty() {
             return;
         }
+        let host_sep = host.separator();
         let label = match sources.as_slice() {
-            [one] => one
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
+            [one] => lyrel_core::host::path::file_name(one, host_sep)
                 .unwrap_or_else(|| one.display().to_string()),
             many => format!(
                 "{} (+{})",
-                many[0]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
+                lyrel_core::host::path::file_name(&many[0], host_sep)
                     .unwrap_or_else(|| many[0].display().to_string()),
                 many.len() - 1
             ),
@@ -1912,16 +1909,13 @@ impl FileTree {
         // uploading from local to a remote host (or copying across hosts).
         let track_transfer = source.id() != host.id() && !host.id().is_local();
         let transfer = track_transfer.then(|| {
+            let src_sep = source.separator();
             let label = match sources.as_slice() {
-                [one] => one
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
+                [one] => lyrel_core::host::path::file_name(one, src_sep)
                     .unwrap_or_else(|| one.display().to_string()),
                 many if !many.is_empty() => format!(
                     "{} (+{})",
-                    many[0]
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
+                    lyrel_core::host::path::file_name(&many[0], src_sep)
                         .unwrap_or_else(|| many[0].display().to_string()),
                     many.len() - 1
                 ),
@@ -2253,6 +2247,7 @@ struct RowMenuContext<'a> {
     // here — silently opening nothing, or the wrong thing if a local path
     // happens to collide.
     paths_are_local: bool,
+    host_sep: char,
 }
 
 impl FileTree {
@@ -2268,6 +2263,9 @@ impl FileTree {
         let selected = self.selected.contains(self.view.host, &path);
         let muted = cx.theme().muted_foreground;
         let paths_are_local = self.view.host.is_local();
+        let host_sep = self
+            .active_host(cx)
+            .map_or(std::path::MAIN_SEPARATOR, |h| h.separator());
 
         // A placeholder standing in for children that are not there. Not a
         // file, so it takes none of the row machinery below — no hover, no
@@ -2548,7 +2546,8 @@ impl FileTree {
             .on_drop(cx.listener({
                 let dir = match is_dir {
                     true => path.clone(),
-                    false => path.parent().unwrap_or(&path).to_path_buf(),
+                    false => lyrel_core::host::path::parent(&path, host_sep)
+                        .unwrap_or_else(|| path.clone()),
                 };
                 move |this, paths: &ExternalPaths, window, cx| {
                     this.drop_paths(paths.paths().to_vec(), dir.clone(), window, cx);
@@ -2558,7 +2557,8 @@ impl FileTree {
             .on_drop(cx.listener({
                 let dir = match is_dir {
                     true => path.clone(),
-                    false => path.parent().unwrap_or(&path).to_path_buf(),
+                    false => lyrel_core::host::path::parent(&path, host_sep)
+                        .unwrap_or_else(|| path.clone()),
                 };
                 move |this, drag: &RemotePathDrag, window, cx| {
                     this.drop_remote_path(drag, dir.clone(), window, cx);
@@ -2578,6 +2578,7 @@ impl FileTree {
                             is_root,
                             show_hidden,
                             paths_are_local,
+                            host_sep,
                         },
                         &tree,
                         cx,
@@ -2621,6 +2622,7 @@ impl FileTree {
             is_root,
             show_hidden,
             paths_are_local,
+            host_sep,
         } = row;
         let mut menu = menu.min_w(px(200.));
         let p = path.to_path_buf();
@@ -2794,7 +2796,7 @@ impl FileTree {
             let upload_dir = if is_dir {
                 p.clone()
             } else {
-                p.parent().unwrap_or(&p).to_path_buf()
+                lyrel_core::host::path::parent(&p, host_sep).unwrap_or_else(|| p.clone())
             };
             menu = menu
                 .item(PopupMenuItem::new(t(L10nKey::Download)).on_click({

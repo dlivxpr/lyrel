@@ -292,6 +292,7 @@ impl LyrelApp {
     /// [`Self::file_tree_reveal_path`], with the panel brought up to show it.
     /// For a link to a directory, where the tree is the whole answer and
     /// revealing it behind a closed panel would be the click doing nothing.
+    #[cfg(test)]
     pub(crate) fn file_tree_show(
         &mut self,
         path: &Path,
@@ -302,10 +303,11 @@ impl LyrelApp {
         self.file_tree_show_on_host(host_id, path, window, cx);
     }
 
-    /// [`Self::file_tree_show`] scoped to the link's owning host. A directory
-    /// link from a different host (such as a Native SSH pane inside a local
-    /// workspace) never reveals against the workspace's File Tree and never
-    /// hands a remote path to the local OS file manager.
+    /// Reveal a directory in the File Tree (opening the panel if needed),
+    /// scoped to the link's owning host. A directory link from a different host
+    /// (such as a Native SSH pane inside a local workspace) never reveals
+    /// against the workspace's File Tree and never hands a remote path to the
+    /// local OS file manager.
     pub(crate) fn file_tree_show_on_host(
         &mut self,
         host_id: lyrel_core::host::HostId,

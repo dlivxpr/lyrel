@@ -651,6 +651,7 @@ pub fn stage_via_host(
     host.create_dir(&paste_dir, true)
         .map_err(|e| format!("could not create {}: {e}", paste_dir.display()))?;
 
+    let local_host = lyrel_core::host::local::LocalHost::new();
     let mut results = Vec::with_capacity(sources.len());
     for local in sources {
         let outcome = (|| -> Result<String, String> {
@@ -660,7 +661,7 @@ pub fn stage_via_host(
                 .filter(|n| lyrel_core::daemon::ssh::sftp::safe_local_name(n))
                 .ok_or_else(|| format!("{} has no file name", local.display()))?;
             let target = host.join(&paste_dir, &name);
-            stage_local_entry_to_host(host, local, &target, 0)?;
+            stage_local_entry_to_host(&*local_host, host, local, &target, 0)?;
             Ok(target.to_string_lossy().into_owned())
         })();
         results.push((local.clone(), outcome));
@@ -669,14 +670,17 @@ pub fn stage_via_host(
 }
 
 fn stage_local_entry_to_host(
+    local_host: &dyn lyrel_core::host::Host,
     host: &dyn lyrel_core::host::Host,
     local: &Path,
     remote: &Path,
     depth: usize,
 ) -> Result<(), String> {
     const MAX_DEPTH: usize = 64;
-    let meta = std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
-    if meta.is_dir() {
+    let meta = local_host
+        .stat(local)
+        .map_err(|e| format!("{}: {e}", local.display()))?;
+    if meta.is_dir {
         if depth >= MAX_DEPTH {
             return Err(format!(
                 "directory nesting exceeds limit: {}",
@@ -685,15 +689,16 @@ fn stage_local_entry_to_host(
         }
         host.create_dir(remote, true)
             .map_err(|e| format!("{}: {e}", remote.display()))?;
-        let entries = std::fs::read_dir(local).map_err(|e| format!("{}: {e}", local.display()))?;
+        let entries = local_host
+            .read_dir(local, None)
+            .map_err(|e| format!("{}: {e}", local.display()))?;
         for entry in entries {
-            let entry = entry.map_err(|e| format!("{}: {e}", local.display()))?;
-            let child_name = entry.file_name().to_string_lossy().into_owned();
-            if !lyrel_core::daemon::ssh::sftp::safe_local_name(&child_name) {
+            if !lyrel_core::daemon::ssh::sftp::safe_local_name(&entry.name) {
                 continue;
             }
-            let child_remote = host.join(remote, &child_name);
-            stage_local_entry_to_host(host, &entry.path(), &child_remote, depth + 1)?;
+            let child_local = local_host.join(local, &entry.name);
+            let child_remote = host.join(remote, &entry.name);
+            stage_local_entry_to_host(local_host, host, &child_local, &child_remote, depth + 1)?;
         }
         return Ok(());
     }
@@ -702,23 +707,41 @@ fn stage_local_entry_to_host(
     // still stage cleanly; fall back to `write_file` on older peers.
     match host.open_write(remote) {
         Ok(mut writer) => {
-            use std::io::Read as _;
-            let mut file =
-                std::fs::File::open(local).map_err(|e| format!("{}: {e}", local.display()))?;
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = writer.write_segment(&buf[..n]) {
+            let segment_bytes = lyrel_core::host::transfer::SEGMENT_BYTES;
+            match local_host.open_read(local) {
+                Ok(mut reader) => loop {
+                    match reader.read_segment(segment_bytes) {
+                        Ok(segment) if segment.is_empty() => break,
+                        Ok(segment) => {
+                            if let Err(e) = writer.write_segment(&segment) {
+                                writer.cancel();
+                                return Err(format!("{}: {e}", remote.display()));
+                            }
+                        }
+                        Err(e) => {
+                            writer.cancel();
+                            return Err(format!("{}: {e}", local.display()));
+                        }
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    let bytes = match local_host.read_file(local, u64::MAX) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            writer.cancel();
+                            return Err(format!("{}: {e}", local.display()));
+                        }
+                    };
+                    for chunk in bytes.chunks(segment_bytes as usize) {
+                        if let Err(e) = writer.write_segment(chunk) {
                             writer.cancel();
                             return Err(format!("{}: {e}", remote.display()));
                         }
                     }
-                    Err(e) => {
-                        writer.cancel();
-                        return Err(format!("{}: {e}", local.display()));
-                    }
+                }
+                Err(e) => {
+                    writer.cancel();
+                    return Err(format!("{}: {e}", local.display()));
                 }
             }
             writer
@@ -727,7 +750,9 @@ fn stage_local_entry_to_host(
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            let bytes = std::fs::read(local).map_err(|e| format!("{}: {e}", local.display()))?;
+            let bytes = local_host
+                .read_file(local, u64::MAX)
+                .map_err(|e| format!("{}: {e}", local.display()))?;
             host.write_file(remote, &bytes)
                 .map_err(|e| format!("{}: {e}", remote.display()))?;
             Ok(())

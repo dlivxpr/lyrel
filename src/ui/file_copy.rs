@@ -98,6 +98,7 @@ impl DropReport {
 ///
 /// Two passes: name and vet every source first, then write. That is what lets
 /// the panel ask about name collisions before anything has been overwritten.
+#[cfg(test)]
 pub(crate) fn copy_into_dir(
     host: &dyn Host,
     sources: &[PathBuf],
@@ -108,6 +109,7 @@ pub(crate) fn copy_into_dir(
     copy_between_hosts(local.as_ref(), host, sources, dir, overwrite)
 }
 
+#[cfg(test)]
 pub(crate) fn copy_between_hosts(
     source: &dyn Host,
     host: &dyn Host,
@@ -138,8 +140,9 @@ pub(crate) fn copy_between_hosts_streaming(
     let mut report = DropReport::default();
     let mut planned: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
+    let src_sep = source.separator();
     for src in sources {
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        let Some(name) = lyrel_core::host::path::file_name(src, src_sep) else {
             // A root directory, or a path ending in `..`: nothing to name the
             // copy after.
             continue;
@@ -148,10 +151,14 @@ pub(crate) fn copy_between_hosts_streaming(
         // — since every row is both a drag source and a drop target — on
         // itself, which is where an abandoned drag lands. Both are misses, and
         // a miss is not worth a notification.
-        if source.id() == host.id() && (src.parent() == Some(dir) || dir == src) {
+        let same_parent =
+            lyrel_core::host::path::parent(src, src_sep).is_some_and(|parent| parent == dir);
+        if source.id() == host.id() && (same_parent || dir == src) {
             continue;
         }
-        if source.id() == host.id() && dir.starts_with(src) {
+        if source.id() == host.id()
+            && lyrel_core::host::path::strip_prefix_slash(dir, src, src_sep).is_some()
+        {
             report.fail(&name, t(L10nKey::FileDropIntoItself).to_string());
             continue;
         }
@@ -593,6 +600,7 @@ fn stream_reader_to_file(
 /// `max` is the ceiling on the file; over it, nothing is transferred. For a
 /// remote host that is [`REMOTE_FILE_MAX`], since `read_file` answers in a
 /// single control frame just as `write_file` asks in one.
+#[cfg(test)]
 pub(crate) fn download_path(
     host: &dyn Host,
     src: &Path,
@@ -646,10 +654,7 @@ fn download_one_path(
     tracker: &mut TransferTracker<'_>,
 ) -> io::Result<PathBuf> {
     tracker.check_cancel()?;
-    let name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let name = lyrel_core::host::path::file_name(src, host.separator()).unwrap_or_default();
     // A remote name is whatever the far side's filesystem allows, which can be
     // a path on this one.
     if !crate::daemon::ssh::sftp::safe_local_name(&name) {
@@ -1153,5 +1158,148 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(dest.join("top.txt")).unwrap(), "t");
         }
+    }
+
+    struct FakeWindowsRemoteHost {
+        id: lyrel_core::host::HostId,
+        root: PathBuf,
+        local: lyrel_core::host::SharedHost,
+    }
+
+    impl FakeWindowsRemoteHost {
+        fn map(&self, p: &Path) -> PathBuf {
+            let raw = p.to_string_lossy();
+            let stripped = raw
+                .strip_prefix("C:\\")
+                .or_else(|| raw.strip_prefix("C:/"))
+                .unwrap_or(&raw);
+            let mut out = self.root.clone();
+            for part in stripped.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                out.push(part);
+            }
+            out
+        }
+    }
+
+    impl Host for FakeWindowsRemoteHost {
+        fn id(&self) -> lyrel_core::host::HostId {
+            self.id
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn separator(&self) -> char {
+            '\\'
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            lyrel_core::host::path::is_absolute(p, '\\')
+        }
+        fn read_dir(
+            &self,
+            dir: &Path,
+            root: Option<&Path>,
+        ) -> io::Result<Vec<lyrel_core::host::Entry>> {
+            self.local
+                .read_dir(&self.map(dir), root.map(|r| self.map(r)).as_deref())
+        }
+        fn stat(&self, p: &Path) -> io::Result<lyrel_core::host::Meta> {
+            self.local.stat(&self.map(p))
+        }
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            self.local.read_file(&self.map(p), max_bytes)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.local.canonicalize(&self.map(p))
+        }
+        fn search(
+            &self,
+            _roots: &[PathBuf],
+            _query: &str,
+            _limit: usize,
+            _max_dirs: usize,
+            _show_hidden: bool,
+        ) -> io::Result<Vec<lyrel_core::host::SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn search_content(
+            &self,
+            _roots: &[PathBuf],
+            _query: &lyrel_core::host::ContentQuery,
+            _limits: &lyrel_core::host::ContentLimits,
+        ) -> io::Result<lyrel_core::host::ContentResults> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<lyrel_core::host::Meta> {
+            self.local.write_file(&self.map(p), bytes)
+        }
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.local.create_file_new(&self.map(p))
+        }
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.local.create_dir(&self.map(p), recursive)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.local.rename(&self.map(from), &self.map(to))
+        }
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.local.remove(&self.map(p), recursive)
+        }
+        fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<lyrel_core::host::Output> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn shells(&self) -> io::Result<lyrel_core::host::ShellInventory> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn watch(&self, _dirs: &[PathBuf]) -> io::Result<lyrel_core::host::WatchSub> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+    }
+
+    #[test]
+    fn windows_remote_paths_extract_leaf_and_parent_across_os() {
+        let root = scratch("win-remote");
+        write(&root.join("work").join("a.txt"), "payload");
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let remote = FakeWindowsRemoteHost {
+            id: lyrel_core::host::HostId(9901),
+            root: root.clone(),
+            local: LocalHost::new(),
+        };
+
+        let src = PathBuf::from(r"C:\work\a.txt");
+        // Dropping onto its own parent is a silent no-op.
+        let noop = copy_between_hosts(
+            &remote,
+            &remote,
+            std::slice::from_ref(&src),
+            Path::new(r"C:\work"),
+            false,
+        );
+        assert!(noop.copied.is_empty());
+        assert!(noop.errors.is_empty());
+
+        // Copying to another folder extracts `a.txt` via Windows separator rules.
+        let report = copy_between_hosts(
+            &remote,
+            &remote,
+            std::slice::from_ref(&src),
+            Path::new(r"C:\dest"),
+            false,
+        );
+        assert_eq!(report.copied, ["a.txt"]);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("dest").join("a.txt")).unwrap(),
+            "payload"
+        );
+
+        // Downloading extracts `a.txt` as the local filename.
+        let downloads = root.join("downloads");
+        let landed = download_path(&remote, &src, &downloads, 1024).unwrap();
+        assert_eq!(landed, downloads.join("a.txt"));
+        assert_eq!(std::fs::read_to_string(&landed).unwrap(), "payload");
     }
 }

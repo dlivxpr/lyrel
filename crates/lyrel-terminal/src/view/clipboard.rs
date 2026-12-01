@@ -398,7 +398,12 @@ impl TerminalView {
                 .workspace
                 .as_ref()
                 .and_then(|w| w.label.clone())
-                .unwrap_or_else(|| "remote".to_string());
+                .unwrap_or_else(|| {
+                    lyrel_ui_base::i18n::t(
+                        lyrel_ui_base::i18n::L10nKey::SftpPasteRemoteHostFallback,
+                    )
+                    .to_string()
+                });
             cx.spawn(async move |this, cx| {
                 Self::stage_via_host_fallback(
                     &this,
@@ -503,11 +508,13 @@ impl TerminalView {
         host_label: &str,
     ) {
         let sources_owned = sources.to_vec();
-        let staged = cx
-            .background_spawn(async move {
-                crate::paste::stage_via_host(&*remote_host, &remote_home, &sources_owned)
-            })
-            .await;
+        let Some(staged) = lyrel_ui_base::host_ops::off_thread(move || {
+            crate::paste::stage_via_host(&*remote_host, &remote_home, &sources_owned)
+        })
+        .await
+        else {
+            return;
+        };
         match staged {
             Ok(results) => {
                 let mut spelled = Vec::with_capacity(results.len());

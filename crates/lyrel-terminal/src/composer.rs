@@ -876,12 +876,14 @@ fn file_index_contains(index: &FileIndex, candidate: &str, cwd: Option<&Path>) -
     }
     let normalized = candidate.replace('\\', "/");
     let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let cwd_sep = cwd.map(|c| lyrel_core::host::path::detect_separator(&c.to_string_lossy()));
     index.files.iter().any(|f| {
         if f.rel.replace('\\', "/") == normalized {
             return true;
         }
-        cwd.and_then(|c| f.path.strip_prefix(c).ok())
-            .is_some_and(|rel| rel.to_string_lossy().replace('\\', "/") == normalized)
+        cwd.zip(cwd_sep)
+            .and_then(|(c, sep)| lyrel_core::host::path::strip_prefix_slash(&f.path, c, sep))
+            .is_some_and(|rel| rel == normalized)
     })
 }
 
@@ -3345,5 +3347,29 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn file_index_contains_matches_windows_remote_paths_relative_to_cwd() {
+        let index = lyrel_ui_base::file_search::build_index(
+            &[PathBuf::from(r"C:\work")],
+            vec![PathBuf::from(r"C:\work\src\main.rs")],
+            false,
+        );
+        assert!(file_index_contains(
+            &index,
+            "main.rs",
+            Some(Path::new(r"C:\work\src")),
+        ));
+        assert!(file_index_contains(
+            &index,
+            "./main.rs",
+            Some(Path::new(r"c:\WORK\src")),
+        ));
+        assert!(!file_index_contains(
+            &index,
+            "other.rs",
+            Some(Path::new(r"C:\work\src")),
+        ));
     }
 }

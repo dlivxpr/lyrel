@@ -191,23 +191,8 @@ impl RemoteDirectoryBrowser {
 /// Never interprets remote paths with local-OS `std::path::Path::parent`.
 /// Windows hosts recognize both `/` and `\`; POSIX hosts recognize only `/`.
 pub(crate) fn host_parent(path: &Path, windows_paths: bool) -> Option<PathBuf> {
-    let path = path.to_string_lossy();
-    let is_sep = |c: char| c == '/' || (windows_paths && c == '\\');
-    let trimmed = path.trim_end_matches(is_sep);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let index = trimmed.rfind(is_sep)?;
-    let drive_root = windows_paths
-        && index == 2
-        && trimmed.as_bytes()[0].is_ascii_alphabetic()
-        && trimmed.as_bytes()[1] == b':';
-    let end = if index == 0 || drive_root {
-        index + 1
-    } else {
-        index
-    };
-    Some(PathBuf::from(&trimmed[..end]))
+    let sep = if windows_paths { '\\' } else { '/' };
+    lyrel_core::host::path::parent(path, sep)
 }
 
 /// Callbacks that connect the shared directory browser overlay to its owner
@@ -800,6 +785,11 @@ mod tests {
         assert_eq!(
             host_parent(Path::new("C:/Users/dev"), true).as_deref(),
             Some(Path::new("C:/Users"))
+        );
+        assert_eq!(host_parent(Path::new(r"\\server\share"), true), None);
+        assert_eq!(
+            host_parent(Path::new(r"\\server\share\dir"), true).as_deref(),
+            Some(Path::new(r"\\server\share"))
         );
     }
 
