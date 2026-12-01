@@ -567,6 +567,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchFilesNoRootsHint => {
             "Files are found in the project your terminal is in. cd into one to search it."
         }
+        L10nKey::SearchFilesDisconnected => "Remote host disconnected",
+        L10nKey::SearchFilesDisconnectedHint => {
+            "Reconnect to this remote workspace to search its files."
+        }
         L10nKey::SearchFilesIndexing => "Indexing files…",
         L10nKey::SearchFilesFailed => "The project's files could not be listed.",
         L10nKey::SearchFilesGoToLine => "line {line}",
@@ -2779,6 +2783,18 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Environment lines must use KEY=VALUE format."
         }
         L10nKey::SettingsEditorServerErrorInvalidJson => "Settings must be valid JSON.",
+        L10nKey::SettingsEditorServersInspectHost => "Inspect host",
+        L10nKey::SettingsEditorServersInspectHostDesc => {
+            "Check language server binary availability on this computer or a connected remote host."
+        }
+        L10nKey::SettingsEditorServerFieldScope => "Command & environment scope",
+        L10nKey::SettingsEditorServerScopeShared => "All hosts (default)",
+        L10nKey::SettingsEditorServerScopeLocal => "Local only",
+        L10nKey::SettingsEditorServerScopeRemote => "Remote hosts",
+        L10nKey::SettingsEditorServerScopeHost => "This remote host ({host})",
+        L10nKey::SettingsEditorServerOverrideBadgeLocal => "Local override",
+        L10nKey::SettingsEditorServerOverrideBadgeRemote => "Remote override",
+        L10nKey::SettingsEditorServerOverrideBadgeHost => "Host override",
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor",
         L10nKey::EditorNavigateBack => "Go Back",

@@ -606,3 +606,277 @@ fn host_instance_reconnect_watch_keeps_real_external_changes_fresh(cx: &mut Test
         })
     });
 }
+
+#[gpui_kit::test]
+fn quick_open_disconnected_remote_shows_offline_state_and_recovers_on_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let _serial = serial();
+    let remote_dir = backing("remote-file.txt");
+    let target = other_target();
+    let remote_id = target.host_id();
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+
+    // Bind the window to a remote workspace whose host is NOT in HostRegistry
+    // (simulating a disconnected remote workspace).
+    app.update_in(&mut vcx, |app, window, cx| {
+        let pane = app.tabs[0]
+            .pane
+            .first_leaf()
+            .unwrap()
+            .terminal()
+            .unwrap()
+            .clone();
+        let workspace = WorkspaceId::new();
+        let view = WindowView::on_remote(RemoteRef::new(target.clone(), workspace));
+        app.workspace = view.id;
+        let mut views = WorkspaceStore::all(cx).clone();
+        views.views.push(view);
+        WorkspaceStore::install_for_test(cx, views);
+        pane.update(cx, |pane, _| {
+            pane.set_workspace(Some(PaneWorkspace {
+                workspace,
+                target: target.clone(),
+                spec: None,
+                label: None,
+                resize_echo: false,
+            }));
+            pane.set_git_status_cwd_for_test(Some(PathBuf::from("/repo")));
+        });
+        HostRegistry::remove(cx, remote_id);
+        app.quick_open_file(window, cx);
+    });
+    vcx.run_until_parked();
+
+    app.read_with(&vcx, |app, cx| {
+        assert!(
+            matches!(app.file_list_now(cx), FileList::Disconnected),
+            "disconnected remote workspace must report FileList::Disconnected, not Indexing"
+        );
+        app.search
+            .view()
+            .expect("quick open visible")
+            .read(cx)
+            .assert_files_disconnected(cx);
+    });
+
+    // Reconnect: register the remote host and notify the app via file_tree_host_rebound.
+    let remote_host = NamespaceHost::new(remote_id, remote_dir.path());
+    app.update_in(&mut vcx, |app, window, cx| {
+        HostRegistry::insert(cx, remote_host.clone());
+        app.file_tree_host_rebound(window, cx);
+    });
+
+    until(&mut vcx, "quick-open recovers after reconnect", |vcx| {
+        index_names(&app, vcx) == ["remote-file.txt"]
+    });
+}
+
+#[gpui_kit::test]
+fn mixed_host_terminal_link_opens_on_ev_host_and_never_opens_local_os_for_remote_dir(
+    cx: &mut TestAppContext,
+) {
+    let _serial = serial();
+    let local_dir = backing("local-only.txt");
+    let remote_dir = backing("remote-only.txt");
+    std::fs::create_dir(remote_dir.path().join("repo").join("remote-sub")).unwrap();
+    let target = other_target();
+    let remote_id = target.host_id();
+    let local_host = NamespaceHost::new(HostId::LOCAL, local_dir.path());
+    let remote_host = NamespaceHost::new(remote_id, remote_dir.path());
+
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+    activate(&app, &mut vcx, local_host.clone());
+    until(&mut vcx, "local tree ready", |vcx| {
+        listed(&app, vcx, HostId::LOCAL, "local-only.txt")
+    });
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        HostRegistry::insert(cx, remote_host.clone());
+        // Emit a file link owned by the foreign remote host while the workspace is local.
+        app.open_linked_file(
+            remote_id,
+            Path::new("/repo/remote-only.txt"),
+            Some(1),
+            Some(1),
+            false,
+            window,
+            cx,
+        );
+    });
+
+    until(
+        &mut vcx,
+        "remote file opened in editor on its owning host",
+        |vcx| {
+            app.read_with(vcx, |app, cx| {
+                app.editor_active_location(cx).is_some_and(|(host, path)| {
+                    host == remote_id && path == Path::new("/repo/remote-only.txt")
+                })
+            })
+        },
+    );
+
+    // Clicking a remote directory link from a foreign-host pane must not reveal
+    // in the local File Tree and must not invoke the local OS file manager.
+    app.update_in(&mut vcx, |app, window, cx| {
+        if app.right_panel_open(cx) {
+            app.toggle_right_panel(cx);
+        }
+        app.open_linked_file(
+            remote_id,
+            Path::new("/repo/remote-sub"),
+            None,
+            None,
+            true,
+            window,
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    app.read_with(&vcx, |app, cx| {
+        assert!(
+            !app.right_panel_open(cx),
+            "foreign-host directory link must not open the local workspace File Tree"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn cross_host_open_location_at_and_breadcrumb_click_stay_on_owning_host(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let local_dir = backing("local.rs");
+    let foreign_dir = backing("foreign_def.rs");
+    let foreign_id = HostId(99_525);
+    let local_host = NamespaceHost::new(HostId::LOCAL, local_dir.path());
+    // Intentionally NOT inserted into HostRegistry (matching SftpHost's contract).
+    let foreign_host: SharedHost = NamespaceHost::new(foreign_id, foreign_dir.path());
+
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+    activate(&app, &mut vcx, local_host.clone());
+    until(&mut vcx, "local tree ready", |vcx| {
+        listed(&app, vcx, HostId::LOCAL, "local.rs")
+    });
+
+    // Trigger OpenLocationAt from the foreign host; the shell must open the
+    // target on foreign_host rather than falling back to active_host (local).
+    let editor = app.read_with(&vcx, |app, _| app.editor.clone());
+    vcx.update(|_window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.open_location_at(
+                foreign_host.clone(),
+                PathBuf::from("/repo/foreign_def.rs"),
+                1,
+                1,
+                cx,
+            );
+        });
+    });
+
+    until(
+        &mut vcx,
+        "OpenLocationAt opened target on foreign owning host",
+        |vcx| {
+            app.read_with(vcx, |app, cx| {
+                app.editor_active_location(cx).is_some_and(|(host, path)| {
+                    host == foreign_id && path == Path::new("/repo/foreign_def.rs")
+                })
+            })
+        },
+    );
+
+    // Render breadcrumbs and click the breadcrumb path for the foreign-host
+    // buffer: it must NOT attempt to reveal the foreign path in the local tree.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    vcx.update(|window, cx| {
+        if window
+            .try_find(("editor-breadcrumb-path", 0usize))
+            .is_some()
+        {
+            window.click(("editor-breadcrumb-path", 0usize), cx);
+        }
+    });
+    vcx.run_until_parked();
+    app.read_with(&vcx, |app, cx| {
+        assert!(
+            !app.file_tree
+                .read(cx)
+                .selected()
+                .contains(HostId::LOCAL, Path::new("/repo/foreign_def.rs")),
+            "clicking breadcrumb of a foreign-host buffer must not reveal in local File Tree"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn mixed_host_editor_tabs_surface_owning_host_label(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let local_dir = backing("hosts");
+    let remote_dir = backing("hosts");
+    let target = other_target();
+    let remote_id = target.host_id();
+    let local_host: SharedHost = NamespaceHost::new(HostId::LOCAL, local_dir.path());
+    let remote_host: SharedHost = NamespaceHost::new(remote_id, remote_dir.path());
+
+    let (app, mut vcx, _stream) = window_at_repo(cx);
+    activate(&app, &mut vcx, local_host.clone());
+    app.update_in(&mut vcx, |app, window, cx| {
+        crate::ui::desktop_lookups::HostLinks::note_target(cx, remote_id, target.clone());
+        app.editor_open_on_host(local_host.clone(), Path::new("/repo/hosts"), window, cx);
+        app.editor_open_on_host(remote_host.clone(), Path::new("/repo/hosts"), window, cx);
+    });
+
+    until(&mut vcx, "both identically named buffers open", |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.tab_code().is_some_and(|code| code.files.len() == 2)
+        })
+    });
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+
+    app.read_with(&vcx, |app, cx| {
+        let code = app.tab_code().expect("tab code");
+        assert_eq!(code.files.len(), 2);
+        let editor = app.editor.read(cx);
+        let labels: Vec<String> = code
+            .files
+            .iter()
+            .map(|id| {
+                let buf = editor.buffers().get(*id).expect("buffer");
+                app.editor_buffer_host_label(&buf.host, cx)
+            })
+            .collect();
+        assert_ne!(
+            labels[0], labels[1],
+            "identically named buffers from different hosts must have distinct host labels: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "instance-fence-other-host"),
+            "expected remote host alias label in {labels:?}"
+        );
+    });
+
+    // Both rendered editor tab cells must expose their host label element.
+    let ids: Vec<u64> = app.read_with(&vcx, |app, _| {
+        app.tab_code()
+            .expect("tab code")
+            .files
+            .iter()
+            .map(|id| id.as_u64())
+            .collect()
+    });
+    vcx.update(|window, _| {
+        for id in ids {
+            assert!(
+                window.try_find(("editor-file-tab-host", id)).is_some(),
+                "expected host label element on mixed-host editor tab {id}"
+            );
+        }
+    });
+}

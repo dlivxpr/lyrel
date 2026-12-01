@@ -131,7 +131,7 @@ impl SettingsWindow {
             link_file_command_input,
             http_proxy_input,
             theme: sections::theme_edit::ThemeEditing::default(),
-            editor: sections::editor::EditorSettingsState::default(),
+            editor: sections::editor::EditorSettingsState::new(initial_host),
             preset_preview: None,
             save_error: None,
             saved_config: cx.global::<Config>().clone(),

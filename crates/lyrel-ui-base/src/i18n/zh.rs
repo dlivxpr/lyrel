@@ -510,6 +510,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchPlaceholderFiles => "按名称转到文件，加上 :行号 可直接跳转…",
         L10nKey::SearchFilesNoRoots => "没有可搜索的项目",
         L10nKey::SearchFilesNoRootsHint => "文件在终端所在的项目中查找。cd 进入一个项目即可搜索。",
+        L10nKey::SearchFilesDisconnected => "远程主机已断开连接",
+        L10nKey::SearchFilesDisconnectedHint => "重新连接到此远程工作区即可搜索其中的文件。",
         L10nKey::SearchFilesIndexing => "正在索引文件…",
         L10nKey::SearchFilesFailed => "无法列出这个项目的文件。",
         L10nKey::SearchFilesGoToLine => "第 {line} 行",
@@ -2503,6 +2505,18 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorServerErrorInvalidArgs => "参数存在未闭合的引号。",
         L10nKey::SettingsEditorServerErrorInvalidEnv => "环境变量每行需使用 KEY=VALUE 格式。",
         L10nKey::SettingsEditorServerErrorInvalidJson => "设置必须是有效的 JSON。",
+        L10nKey::SettingsEditorServersInspectHost => "检查主机",
+        L10nKey::SettingsEditorServersInspectHostDesc => {
+            "在本机或已连接的远程主机上检查语言服务器二进制文件是否可用。"
+        }
+        L10nKey::SettingsEditorServerFieldScope => "命令与环境变量作用域",
+        L10nKey::SettingsEditorServerScopeShared => "所有主机（默认）",
+        L10nKey::SettingsEditorServerScopeLocal => "仅本机",
+        L10nKey::SettingsEditorServerScopeRemote => "远程主机",
+        L10nKey::SettingsEditorServerScopeHost => "当前远程主机（{host}）",
+        L10nKey::SettingsEditorServerOverrideBadgeLocal => "本机覆盖",
+        L10nKey::SettingsEditorServerOverrideBadgeRemote => "远程覆盖",
+        L10nKey::SettingsEditorServerOverrideBadgeHost => "主机覆盖",
         L10nKey::EditorGoToLinePlaceholder => "行号，或 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "跳转到编辑器中的符号",
         L10nKey::EditorNavigateBack => "后退",

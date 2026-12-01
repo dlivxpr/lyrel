@@ -451,7 +451,9 @@ impl LyrelApp {
                 if view.read(cx).host_id() == ev.host_id
                     && app.focus_pane_command_target(view.entity_id(), window, cx)
                 {
-                    app.open_linked_file(&ev.path, ev.line, ev.column, ev.is_dir, window, cx);
+                    app.open_linked_file(
+                        ev.host_id, &ev.path, ev.line, ev.column, ev.is_dir, window, cx,
+                    );
                 }
             },
         )
