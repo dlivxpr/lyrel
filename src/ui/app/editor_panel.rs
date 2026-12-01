@@ -1924,10 +1924,22 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !host_id.is_local()
-            || !self.can_spawn_locally(cx)
-            || lyrel_workbench_editor::code_editor::is_program(path)
-        {
+        if !host_id.is_local() {
+            let download_path = path.to_path_buf();
+            let message = t_fmt(
+                L10nKey::EditorBinaryFile,
+                &[("path", &path.display().to_string())],
+            );
+            let note = crate::ui::notification_history::Notification::info(message)
+                .title(t(L10nKey::Download))
+                .autohide(false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.download_remote_path(host_id, download_path.clone(), window, cx);
+                }));
+            window.notify_app(note, cx);
+            return;
+        }
+        if lyrel_workbench_editor::code_editor::is_program(path) {
             window.notify_app(
                 t_fmt(
                     L10nKey::EditorBinaryFile,

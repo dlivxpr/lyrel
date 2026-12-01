@@ -290,3 +290,178 @@ fn double_click_opens_the_editor_and_enter_submits(cx: &mut TestAppContext) {
         );
     });
 }
+
+fn drain_terminal_input(stream: &mut Stream) -> String {
+    use crate::daemon::protocol::ClientMsg;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut out = Vec::new();
+    while let Ok(msg) = ClientMsg::read(stream) {
+        if let ClientMsg::Input(bytes) = msg {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[gpui_kit::test]
+fn sftp_rows_support_remote_drag_subfolder_drop_and_context_actions(cx: &mut TestAppContext) {
+    use lyrel_core::daemon::protocol::SftpEntryKind;
+
+    let (app, mut vcx, mut stream) = sftp_harness(cx);
+    let local_drop = tempfile::tempdir().expect("tempdir");
+    let drop_file = local_drop.path().join("upload.txt");
+    std::fs::write(&drop_file, "hello sftp").unwrap();
+
+    // Seed SFTP directory entries: a subfolder `sub` and a file `app.rs`.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.sftp_panel.nav_gen += 1;
+        app.sftp_panel.error = None;
+        app.sftp_panel.cwd = "/srv/repo".to_string();
+        app.sftp_panel.entries = vec![
+            SftpEntry {
+                name: "sub".into(),
+                kind: SftpEntryKind::Dir,
+                size: 0,
+                mtime: 0,
+                permissions: 0o755,
+                target_is_dir: false,
+            },
+            SftpEntry {
+                name: "app.rs".into(),
+                kind: SftpEntryKind::File,
+                size: 42,
+                mtime: 0,
+                permissions: 0o644,
+                target_is_dir: false,
+            },
+        ];
+        app.sftp_panel.loading = false;
+        cx.notify();
+    });
+    settle(&mut vcx);
+
+    // 1. SFTP row acts as a RemotePathDrag drag source and drops onto the terminal.
+    let _ = drain_terminal_input(&mut stream);
+    let file_center = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find_by_label("app.rs").bounds().center()
+    });
+    let drag_target = point(px(300.), px(300.));
+    vcx.update(|window, cx| {
+        window.pointer_move(file_center, None, cx);
+        window.pointer_down(file_center, MouseButton::Left, cx);
+        window.pointer_move(drag_target, Some(MouseButton::Left), cx);
+        assert!(
+            cx.has_active_drag(),
+            "dragging an SFTP row must start an active RemotePathDrag"
+        );
+        window.pointer_up(drag_target, MouseButton::Left, cx);
+    });
+    settle(&mut vcx);
+    let drop_input = drain_terminal_input(&mut stream);
+    assert!(
+        drop_input.contains("/srv/repo/app.rs"),
+        "dropping SFTP RemotePathDrag onto terminal must insert remote path, got {drop_input:?}"
+    );
+
+    // 2. Dropping desktop files onto a subfolder row uploads into that subfolder.
+    let sub_center = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find_by_label("sub").bounds().center()
+    });
+    vcx.simulate_event(gpui_kit::FileDropEvent::Entered {
+        position: sub_center,
+        paths: ExternalPaths(vec![drop_file.clone()].into()),
+    });
+    vcx.simulate_event(gpui_kit::FileDropEvent::Submit {
+        position: sub_center,
+    });
+    settle(&mut vcx);
+    let specs = app.read_with(&vcx, |app, _| app.sftp_panel.last_upload_specs.clone());
+    assert_eq!(
+        specs.len(),
+        1,
+        "dropping onto subfolder row must trigger exactly one upload, got {specs:?}"
+    );
+    assert_eq!(
+        specs[0].remote, "/srv/repo/sub/upload.txt",
+        "dropping onto subfolder row must upload into that subfolder"
+    );
+
+    // Clear the expected headless daemon-absent transfer error so rows remain visible for step 3.
+    app.update_in(&mut vcx, |app, _, cx| {
+        app.sftp_panel.error = None;
+        cx.notify();
+    });
+    settle(&mut vcx);
+
+    // 3. Subfolder row context menu exposes Cd Here and Pin as Group.
+    let _ = drain_terminal_input(&mut stream);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let pos = window.find_by_label("sub").bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Right, cx);
+        window.pointer_up(pos, MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+    click_label(&mut vcx, t(L10nKey::FileTreeContextCdHere));
+    let cd_input = drain_terminal_input(&mut stream);
+    assert!(
+        cd_input.contains("cd ") && cd_input.contains("/srv/repo/sub"),
+        "Cd Here must run cd in the active terminal, got {cd_input:?}"
+    );
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let pos = window.find_by_label("sub").bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Right, cx);
+        window.pointer_up(pos, MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+    click_label(&mut vcx, t(L10nKey::FileTreeContextPinAsGroup));
+    let pinned = app.read_with(&vcx, |app, _| {
+        app.sidebar_groups
+            .pinned
+            .iter()
+            .any(|g| g.folder.as_deref() == Some("/srv/repo/sub"))
+    });
+    assert!(pinned, "Pin as Group must pin /srv/repo/sub as a group");
+
+    // 4. File row context menu exposes Insert Path and Attach to Agent.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let pos = window.find_by_label("app.rs").bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Right, cx);
+        window.pointer_up(pos, MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+    click_label(&mut vcx, t(L10nKey::FileTreeContextInsertPath));
+    let insert_input = drain_terminal_input(&mut stream);
+    assert!(
+        insert_input.contains("/srv/repo/app.rs"),
+        "Insert Path must paste the remote path into the terminal, got {insert_input:?}"
+    );
+
+    // Mark a running coding agent on the active pane so Attach to Agent pastes `@path `.
+    DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Pi))
+        .encode(&mut stream)
+        .unwrap();
+    settle(&mut vcx);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let pos = window.find_by_label("app.rs").bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Right, cx);
+        window.pointer_up(pos, MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+    click_label(&mut vcx, t(L10nKey::FileTreeContextAttachAgent));
+    let attach_input = drain_terminal_input(&mut stream);
+    assert!(
+        attach_input.contains("@/srv/repo/app.rs"),
+        "Attach to Agent must paste @path into the running agent pane, got {attach_input:?}"
+    );
+}
