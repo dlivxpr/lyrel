@@ -678,7 +678,7 @@ impl LyrelApp {
     }
 
     fn render_editor_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.editor.read(cx).render_bar(cx)
+        self.editor.update(cx, |editor, cx| editor.render_bar(cx))
     }
 
     fn render_editor_empty(&self, cx: &mut Context<Self>) -> gpui_kit::Div {

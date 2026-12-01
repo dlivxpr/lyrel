@@ -25,6 +25,13 @@ impl DeathReporter {
         }
     }
 
+    pub(in crate::daemon::pane) fn probe_exit_code(
+        &self,
+        probe: impl FnMut() -> Option<i32> + Send + 'static,
+    ) {
+        *self.exit_code.lock().unwrap() = Some(Box::new(probe));
+    }
+
     pub(super) fn probe_child(&self, child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
         *self.exit_code.lock().unwrap() = Some(Box::new(move || {
             let deadline = std::time::Instant::now() + EXIT_CODE_PROBE_WINDOW;

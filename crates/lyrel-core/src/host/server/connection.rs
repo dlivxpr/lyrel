@@ -14,6 +14,7 @@ use super::output::Sink;
 use super::read_sessions::ReadSessions;
 use super::stdio_processes::StdioProcesses;
 use super::subscriptions::subscribe_machine;
+use super::write_sessions::WriteSessions;
 use super::{Conn, GitStreams, Pool, Requests, Services, Watches, negotiation};
 
 pub fn serve<D: Duplex>(link: D, host: SharedHost) -> io::Result<()> {
@@ -84,6 +85,7 @@ where
         watches: Watches::new(),
         git_streams: GitStreams::new(),
         read_sessions: ReadSessions::default(),
+        write_sessions: WriteSessions::default(),
         stdio_processes: StdioProcesses::default(),
         sqlite_views: Mutex::new(HashSet::new()),
         pool: Pool::new(),
@@ -125,6 +127,7 @@ where
     conn.pool.close();
     conn.watches.clear();
     conn.read_sessions.clear();
+    conn.write_sessions.clear();
     conn.stdio_processes.clear();
     conn.close_sqlite_views();
     conn.identity.release_all(conn.machine.as_deref());

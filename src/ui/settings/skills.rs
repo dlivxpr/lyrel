@@ -28,7 +28,7 @@ mod view;
 pub(crate) struct SkillsState {
     session: u64,
     generation: u64,
-    host: HostId,
+    pub(crate) host: HostId,
     project: Option<PathBuf>,
     project_input: Entity<InputState>,
     query: Entity<InputState>,
@@ -84,6 +84,7 @@ fn state_key(state: DiscoveryState) -> L10nKey {
 impl SettingsWindow {
     pub(crate) fn build_skills_state(
         &self,
+        initial_host: HostId,
         subs: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -113,7 +114,7 @@ impl SettingsWindow {
         SkillsState {
             session: SESSION.fetch_add(1, Ordering::Relaxed),
             generation: 0,
-            host: HostId::LOCAL,
+            host: initial_host,
             project: None,
             project_input,
             query,

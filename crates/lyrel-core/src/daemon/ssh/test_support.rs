@@ -29,11 +29,19 @@ pub(crate) enum Exec {
     /// Success, a line of output, exit status 0, EOF and CLOSE: a command
     /// that ran and finished, after which the server closes first.
     Exits,
+    /// Success, a line of output, the given exit status, EOF and CLOSE.
+    ExitStatus(u32),
     /// Success and nothing more: a command that never finishes. The server
     /// never closes, so only the client can.
     Hangs,
     /// The login shell refused the launch before a daemon could be started.
     Refuses,
+    /// Responds with a fixed stdout payload and exit status 0, or a non-zero
+    /// failure for `PROBE_COMMAND` followed by a Nushell probe response.
+    Probe(&'static [u8]),
+    /// Rejects `PROBE_COMMAND` with exit 1 (as Nushell does for `$SHELL`) and
+    /// answers `NU_PROBE_COMMAND` with the given payload.
+    NushellProbe(&'static [u8]),
 }
 
 /// How the server answers a request for the `sftp` subsystem.
@@ -158,7 +166,7 @@ impl server::Handler for Sshd {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _command: &[u8],
+        command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
@@ -167,9 +175,27 @@ impl server::Handler for Sshd {
                 session.data(channel, &b"ok\n"[..])?;
                 session.exit_status_request(channel, 0)?;
             }
+            Exec::ExitStatus(code) => {
+                session.data(channel, &b"bye\n"[..])?;
+                session.exit_status_request(channel, code)?;
+            }
             Exec::Refuses => {
                 session.extended_data(channel, 1, &b"fixture shell: launch denied\n"[..])?;
                 session.exit_status_request(channel, 126)?;
+            }
+            Exec::Probe(payload) => {
+                session.data(channel, payload)?;
+                session.exit_status_request(channel, 0)?;
+            }
+            Exec::NushellProbe(payload) => {
+                if command == crate::daemon::shell_integration::remote::NU_PROBE_COMMAND.as_bytes()
+                {
+                    session.data(channel, payload)?;
+                    session.exit_status_request(channel, 0)?;
+                } else {
+                    session.extended_data(channel, 1, &b"Error: Variable not found\n"[..])?;
+                    session.exit_status_request(channel, 1)?;
+                }
             }
             Exec::Hangs => return Ok(()),
         }

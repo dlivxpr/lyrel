@@ -383,3 +383,182 @@ fn a_command_recorded_while_history_loads_remains_searchable(cx: &mut TestAppCon
 mod native_ssh_history_consumer_tests {
     include!("native_ssh_history_consumer_tests.rs");
 }
+
+#[gpui_kit::test]
+fn local_wsl_pane_seeds_history_from_distro_shell_history_files(cx: &mut TestAppContext) {
+    use lyrel_core::host::local::LocalHost;
+    use lyrel_core::host::{Entry, Host, HostId, Meta, Output, SearchHit, SharedHost, WatchSub};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct WslShareTestHost {
+        inner: SharedHost,
+        distro_root: PathBuf,
+        distro: String,
+    }
+
+    impl WslShareTestHost {
+        fn map_wsl_path(&self, p: &Path) -> Option<PathBuf> {
+            let raw = p.to_string_lossy();
+            let prefix = format!(r"\\wsl$\{}\", self.distro);
+            let rest = raw.strip_prefix(&prefix)?;
+            let mut mapped = self.distro_root.clone();
+            for part in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                mapped.push(part);
+            }
+            Some(mapped)
+        }
+    }
+
+    impl Host for WslShareTestHost {
+        fn id(&self) -> HostId {
+            HostId::LOCAL
+        }
+        fn separator(&self) -> char {
+            self.inner.separator()
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            self.inner.is_absolute(p)
+        }
+        fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
+            if let Some(mapped) = self.map_wsl_path(dir) {
+                return self.inner.read_dir(&mapped, root);
+            }
+            self.inner.read_dir(dir, root)
+        }
+        fn stat(&self, p: &Path) -> io::Result<Meta> {
+            if let Some(mapped) = self.map_wsl_path(p) {
+                return self.inner.stat(&mapped);
+            }
+            self.inner.stat(p)
+        }
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            if let Some(mapped) = self.map_wsl_path(p) {
+                return self.inner.read_file(&mapped, max_bytes);
+            }
+            self.inner.read_file(p, max_bytes)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn search(
+            &self,
+            roots: &[PathBuf],
+            query: &str,
+            limit: usize,
+            max_dirs: usize,
+            show_hidden: bool,
+        ) -> io::Result<Vec<SearchHit>> {
+            self.inner.search(roots, query, limit, max_dirs, show_hidden)
+        }
+        fn search_content(
+            &self,
+            roots: &[PathBuf],
+            query: &lyrel_core::host::ContentQuery,
+            limits: &lyrel_core::host::ContentLimits,
+        ) -> io::Result<lyrel_core::host::ContentResults> {
+            self.inner.search_content(roots, query, limits)
+        }
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
+            self.inner.write_file(p, bytes)
+        }
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_file_new(p)
+        }
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.create_dir(p, recursive)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.inner.remove(p, recursive)
+        }
+        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+            self.inner.repo_root(p)
+        }
+        fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+            self.inner.git(cwd, args)
+        }
+        fn shells(&self) -> io::Result<lyrel_core::host::ShellInventory> {
+            self.inner.shells()
+        }
+        fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub> {
+            self.inner.watch(dirs)
+        }
+    }
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+
+    let distro = format!("Ubuntu-Test-{}", std::process::id());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home").join("alice");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".bash_history"),
+        b"echo wsl_seeded_from_distro_527\n",
+    )
+    .unwrap();
+
+    let (window, mut daemon) = harness(cx);
+    cx.update(|cx| {
+        lyrel_ui_base::host_registry::HostRegistry::insert(
+            cx,
+            Arc::new(WslShareTestHost {
+                inner: LocalHost::shared(),
+                distro_root: temp.path().to_path_buf(),
+                distro: distro.clone(),
+            }),
+        );
+    });
+
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::Wsl,
+        argv: vec!["wsl.exe".into(), "-d".into(), distro.clone()],
+        target: distro,
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    for _ in 0..200 {
+        if window
+            .update(cx, |view, _, _| view.remote_context().is_some())
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, _, cx| view.follow_history_scope(cx))
+        .unwrap();
+
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let loaded = window
+            .update(cx, |view, _, _| {
+                view.history
+                    .entries()
+                    .iter()
+                    .any(|e| e == "echo wsl_seeded_from_distro_527")
+            })
+            .unwrap();
+        if loaded {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, _, cx| {
+            view.handle_editor_key(&key("up"), false, cx);
+            assert_eq!(
+                view.input.editor().text(),
+                "echo wsl_seeded_from_distro_527",
+                "local wsl.exe pane must seed shell history from the distro's history files"
+            );
+        })
+        .unwrap();
+}

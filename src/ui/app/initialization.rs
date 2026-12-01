@@ -422,6 +422,8 @@ impl LyrelApp {
             session: SessionLifecycle::default(),
             renaming: None,
             worktree_prompt: None,
+            remote_dir_browser: None,
+            remote_dir_browser_seq: 0,
             worktree_removal: None,
             status_checkout_focus: cx.focus_handle().tab_stop(true),
             maximized: None,

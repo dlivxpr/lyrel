@@ -545,3 +545,78 @@ fn death_reporter_fires_on_dead_at_most_once() {
     assert!(dead_rx.try_recv().is_ok(), "unattached death → on_dead");
     assert!(dead_rx.try_recv().is_err(), "on_dead must fire only once");
 }
+
+#[test]
+fn native_ssh_channel_exit_status_is_recorded_in_pane_state() {
+    use crate::daemon::ssh::session::{BridgeEnds, drive_channel, make_bridge};
+    use crate::daemon::ssh::test_support::{Exec, FakeSshd};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    for expected in [0u32, 7u32] {
+        let state = Arc::new(Mutex::new(test_state(true)));
+        let (sub_tx, sub_rx) = mpsc::channel();
+        attach_subscriber(&mut state.lock().unwrap(), sub_tx);
+        drain(&sub_rx);
+
+        let BridgeEnds {
+            reader,
+            writer: _writer,
+            handle: _handle,
+            data_tx,
+            cmd_rx,
+            exit_code,
+        } = make_bridge();
+
+        let probed = exit_code.clone();
+        let death = Arc::new(DeathReporter::new(|| {}));
+        death.probe_exit_code(move || *probed.lock().unwrap());
+
+        let reader_handle = DaemonPane::spawn_reader(
+            state.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(OutputGate::new()),
+            ReaderEnds {
+                reader: Box::new(reader),
+                writer: null_writer(),
+            },
+            || false,
+            ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: |_| Some(true),
+            },
+            death,
+        );
+
+        rt.block_on(async {
+            let sshd = FakeSshd::connect(Exec::ExitStatus(expected), None).await;
+            let channel = sshd
+                .conn
+                .open_session_channel()
+                .await
+                .expect("open session channel");
+            channel.exec(true, "run").await.expect("exec");
+            drive_channel(channel, data_tx, cmd_rx, exit_code, sshd.conn.clone()).await;
+        });
+
+        reader_handle.join().expect("reader exits on channel EOF");
+
+        let st = state.lock().unwrap();
+        assert!(!st.alive);
+        assert_eq!(st.exit_code, Some(expected as i32));
+        let exited: Vec<Option<i32>> = sub_rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                DaemonMsg::Exited { code } => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exited, vec![Some(expected as i32)]);
+    }
+}

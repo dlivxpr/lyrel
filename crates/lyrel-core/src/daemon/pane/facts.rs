@@ -401,7 +401,17 @@ fn agent_facts_changed(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_signals(st: &mut PaneFacts, signals: SniffSignals, emit: &mut dyn FnMut(DaemonMsg)) {
+    apply_signals_with(st, signals, true, emit);
+}
+
+fn apply_signals_with(
+    st: &mut PaneFacts,
+    signals: SniffSignals,
+    detect_agent_from_shell_mark: bool,
+    emit: &mut dyn FnMut(DaemonMsg),
+) {
     let progress = signals.progress.apply(st.progress);
     if progress != st.progress {
         st.progress = progress;
@@ -419,8 +429,7 @@ fn apply_signals(st: &mut PaneFacts, signals: SniffSignals, emit: &mut dyn FnMut
         st.osc_title = (!title.is_empty()).then_some(title);
     }
     for shell in signals.shell {
-        #[cfg(windows)]
-        if shell_mark_capture_changed(&st.shell, &shell) {
+        if detect_agent_from_shell_mark && shell_mark_capture_changed(&st.shell, &shell) {
             apply_agent(
                 st,
                 agent_from_shell_mark(&shell, &crate::core::config::agent_detection_aliases()),
@@ -451,12 +460,10 @@ fn apply_signals(st: &mut PaneFacts, signals: SniffSignals, emit: &mut dyn FnMut
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn shell_mark_capture_changed(prev: &ShellState, next: &ShellState) -> bool {
     prev.command != next.command
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 fn agent_from_shell_mark(
     shell: &ShellState,
     custom: &std::collections::HashMap<String, String>,
