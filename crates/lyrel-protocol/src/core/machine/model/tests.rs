@@ -48,6 +48,7 @@ fn a_tree_without_the_list_loads_and_an_empty_list_is_not_written() {
         tab: Tab::leaf(3),
         closed_at: NOON,
         reopening_since: None,
+        reopen_attempt: None,
     };
     let ws = Workspace {
         closed: vec![entry.clone()],

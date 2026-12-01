@@ -1,9 +1,7 @@
 use super::super::test_support::*;
 use super::*;
 use crate::core::group_key::GroupId;
-use crate::core::machine::{
-    Axis, CLOSED_TAB_TTL, MAX_CLOSED_TABS, PaneSeed, TabCloseReason, TabId,
-};
+use crate::core::machine::{Axis, CLOSED_TAB_TTL, MAX_CLOSED_TABS, TabCloseReason, TabId};
 
 #[test]
 fn a_client_minted_tab_id_is_kept_and_a_duplicate_is_refused_anywhere() {
@@ -273,7 +271,7 @@ fn panes_the_tree_never_recorded_in_the_tab_are_strays() {
 }
 
 /// A selection leaves the layout recoverable until it is accepted. A new
-/// command after acceptance can then select the next entry.
+/// command after the accepted result is applied can select the next entry.
 #[test]
 fn reopening_walks_back_through_closed_tabs_after_each_acceptance() {
     let (store, _dir, ws, first) = store_with_tab();
@@ -294,11 +292,23 @@ fn reopening_walks_back_through_closed_tabs_after_each_acceptance() {
     assert_eq!(reopened.closed_at, NOON + 5);
     assert_eq!(reopened.panes.len(), 1);
     assert_eq!(reopened.panes[0].cwd.as_deref(), Some("/second"));
-    store.tab_accept_reopen(ws, second.id, 0, None).unwrap();
+    store
+        .tab_accept_reopen(ws, second.id, reopened.attempt, 0, NOON + 10, None)
+        .unwrap();
+    store.tab_finish_reopen(ws, reopened.attempt, None).unwrap();
 
     let (older, _) = store.tab_reopen(ws, None, NOON + 10, None).unwrap();
-    assert_eq!(older.unwrap().tab.id, first.id);
-    store.tab_accept_reopen(ws, first.id, 0, None).unwrap();
+    let older = older.unwrap();
+    assert_eq!(older.tab.id, first.id);
+    store
+        .tab_accept_reopen(ws, first.id, older.attempt, 0, NOON + 10, None)
+        .unwrap();
+    // The previous client's lost finish reply may be retried after a new
+    // acceptance, but it must release only its own receipt.
+    store.tab_finish_reopen(ws, reopened.attempt, None).unwrap();
+    let (retry, _) = store.tab_reopen(ws, None, NOON + 10, None).unwrap();
+    assert_eq!(retry.unwrap().attempt, older.attempt);
+    store.tab_finish_reopen(ws, older.attempt, None).unwrap();
     let (none, _) = store.tab_reopen(ws, None, NOON + 10, None).unwrap();
     assert!(none.is_none());
     assert!(store.machine().workspaces[0].closed.is_empty());
@@ -316,18 +326,54 @@ fn accepted_reopen_is_not_subject_to_closed_entry_expiry() {
             .unwrap();
     }
     let day = CLOSED_TAB_TTL.as_secs();
-    store.tab_reopen(ws, None, NOON + day - 1, None).unwrap();
+    let (reserved, _) = store.tab_reopen(ws, None, NOON + day - 1, None).unwrap();
+    let attempt = reserved.unwrap().attempt;
     assert_eq!(store.expire_closed_tabs(NOON + day), vec![2]);
 
-    let accepted = store.tab_accept_reopen(ws, tab.id, 0, None).unwrap();
-    assert_eq!(accepted, tab);
+    let accepted = store
+        .tab_accept_reopen(ws, tab.id, attempt, 0, NOON + day, None)
+        .unwrap();
+    assert_eq!(accepted.tab, tab);
     assert!(store.expire_closed_tabs(NOON + 2 * day).is_empty());
     assert_eq!(store.workspace(ws).unwrap().tabs, vec![tab]);
     assert_eq!(store.pane(1).unwrap().cwd.as_deref(), Some("/work"));
 
-    store.pane_replace(ws, 1, seed(3, "/work"), None).unwrap();
+    store
+        .pane_replace(ws, 1, seed(3, "/work"), None, |_, _| Ok(()))
+        .unwrap();
     assert!(store.pane(1).is_none());
-    assert_eq!(store.tab_close(ws, accepted.id, None).unwrap(), vec![3]);
+    assert_eq!(store.tab_close(ws, accepted.tab.id, None).unwrap(), vec![3]);
+}
+
+#[test]
+fn an_abandoned_reservation_expires_without_extending_on_retry() {
+    let (store, dir, ws, abandoned) = store_with_tab();
+    let day = CLOSED_TAB_TTL.as_secs();
+    store
+        .tab_close_remembered(ws, abandoned.id, &[1], NOON, None)
+        .unwrap();
+    let (reserved, _) = store.tab_reopen(ws, None, NOON + 1, None).unwrap();
+    let reserved = reserved.unwrap();
+    let fresh = store
+        .tab_create(ws, None, seed(2, "/new"), None, None)
+        .unwrap();
+    store
+        .tab_close_remembered(ws, fresh.id, &[2], NOON + day - 1, None)
+        .unwrap();
+    drop(store);
+
+    let store = MachineStore::open(dir.path().join(MACHINE_FILE));
+    let (retry, _) = store.tab_reopen(ws, None, NOON + day, None).unwrap();
+    assert_eq!(retry.unwrap(), reserved);
+    assert_eq!(store.expire_closed_tabs(NOON + day + 1), vec![1]);
+    assert!(store.pane(1).is_none());
+    assert!(
+        store
+            .tab_accept_reopen(ws, abandoned.id, reserved.attempt, 0, NOON + day + 1, None)
+            .is_err()
+    );
+    let (next, _) = store.tab_reopen(ws, None, NOON + day + 1, None).unwrap();
+    assert_eq!(next.unwrap().tab.id, fresh.id);
 }
 
 /// A closed tab's panes are the tree's until the entry goes: an ordinary

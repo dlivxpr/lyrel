@@ -231,6 +231,7 @@ pub struct LyrelApp {
     /// `ui::theme::replay_window_backdrop_on_scale_change`.
     _bounds_watch: Subscription,
     _git_status_watch: Subscription,
+    _diff_scm_watch: Subscription,
     _pane_liveness_watch: Subscription,
     _caffeine_watch: Subscription,
     _appearance_watch: Subscription,
@@ -850,6 +851,7 @@ impl LyrelApp {
         let host = WorkspaceStore::host_of(cx, owner);
         let insert_at = self.new_tab_insert_at(cx);
         cx.spawn_in(window, async move |this, cx| {
+            let finish_client = client.clone();
             // The close being undone may still be queued for the machine.
             // Asking before it lands would reopen the tab closed before it.
             for _ in 0..REOPEN_SETTLE_POLLS {
@@ -871,7 +873,7 @@ impl LyrelApp {
             }
             let Some(answer) = lyrel_ui_base::host_ops::off_thread(move || {
                 use lyrel_core::daemon::control::{ControlRequest, ReplyOk};
-                let mut reopened = match client.call(ControlRequest::TabReopen {
+                let selected = match client.call(ControlRequest::TabReopen {
                     workspace: machine_ws,
                     tab: None,
                 })? {
@@ -885,30 +887,28 @@ impl LyrelApp {
                 };
                 match client.call(ControlRequest::TabAcceptReopen {
                     workspace: machine_ws,
-                    tab: reopened.tab.id,
+                    tab: selected.tab.id,
+                    attempt: selected.attempt,
                     at: insert_at as u64,
                 })? {
-                    ReplyOk::TabTree(tab) => reopened.tab = *tab,
-                    other => {
-                        return Err(std::io::Error::other(format!(
-                            "TabAcceptReopen answered {other:?}"
-                        )));
-                    }
+                    ReplyOk::ReopenedTab(Some(reopened)) => Ok(Some(reopened)),
+                    other => Err(std::io::Error::other(format!(
+                        "TabAcceptReopen answered {other:?}"
+                    ))),
                 }
-                Ok(Some(reopened))
             })
             .await
             else {
                 let _ = this.update(cx, |app, _| app.session.finish_reopen());
                 return;
             };
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.session.finish_reopen();
+            let applied = this.update_in(cx, |app, window, cx| {
                 if app.workspace != owner || WorkspaceStore::host_of(cx, owner) != host {
-                    return;
+                    return None;
                 }
                 match answer {
                     Ok(Some(reopened)) => {
+                        let attempt = reopened.attempt;
                         let existing = app.tabs.iter().position(|tab| tab.id() == reopened.tab.id);
                         if let Some(ix) = existing {
                             app.remember_active_pane(window, cx);
@@ -916,14 +916,18 @@ impl LyrelApp {
                             app.tabs.select(ix);
                             app.focus_active(window, cx);
                             cx.notify();
-                            return;
+                            return Some(attempt);
                         }
-                        let at = insert_at.min(app.tabs.len());
+                        let at = reopened.position.unwrap_or(insert_at as u64) as usize;
+                        let at = at.min(app.tabs.len());
                         let st = crate::ui::tree_sync::session_tab_from_reopened(&reopened);
                         crate::ui::tree_sync::note_reopened(
                             cx, owner, host, machine_ws, at, *reopened,
                         );
-                        let _ = app.put_back_closed_tab(st, at, window, cx);
+                        return app
+                            .put_back_closed_tab(st, at, window, cx)
+                            .ok()
+                            .map(|()| attempt);
                     }
                     Ok(None) => app.reopen_closed_here(window, cx),
                     Err(error) => {
@@ -936,7 +940,23 @@ impl LyrelApp {
                         );
                     }
                 }
+                None
             });
+            if let Ok(Some(attempt)) = applied {
+                let finished = lyrel_ui_base::host_ops::off_thread(move || {
+                    finish_client.call(
+                        lyrel_core::daemon::control::ControlRequest::TabFinishReopen {
+                            workspace: machine_ws,
+                            attempt,
+                        },
+                    )
+                })
+                .await;
+                if let Some(Err(error)) = finished {
+                    log::warn!("could not confirm delivery of reopened tab: {error}");
+                }
+            }
+            let _ = this.update(cx, |app, _| app.session.finish_reopen());
         })
         .detach();
     }

@@ -42,7 +42,11 @@ fn a_refused_operation_changes_nothing_and_notifies_nobody() {
             .pane_set_ratio(ws, tab.id, vec![], f32::NAN, None)
             .is_err()
     );
-    assert!(store.pane_replace(ws, 999, seed(9, "/x"), None).is_err());
+    assert!(
+        store
+            .pane_replace(ws, 999, seed(9, "/x"), None, |_, _| Ok(()))
+            .is_err()
+    );
 
     assert_eq!(store.machine(), before);
     assert!(heard.lock().unwrap().is_empty());

@@ -2258,6 +2258,8 @@ mod tests {
         shell_pane.cwd = Some("/srv".into());
         let reopened = ReopenedTab {
             tab: tab.clone(),
+            attempt: uuid::Uuid::nil(),
+            position: Some(0),
             closed_at: 1,
             panes: vec![shell_pane, agent_pane],
         };

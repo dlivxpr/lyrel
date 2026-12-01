@@ -109,6 +109,10 @@ pub struct Workspace {
     /// this way reads the same to a build that predates the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<ClosedTab>,
+    /// An accepted reopen remains the implicit retry target until the window
+    /// confirms it has applied the result, or the receipt expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_reopen: Option<AcceptedReopen>,
     /// A local owning-daemon projection of a mixed remote workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_view: Option<crate::core::pane_sidecar::ForeignWorkspace>,
@@ -127,6 +131,17 @@ pub struct ClosedTab {
     /// The durable start of a reopen, measured by the same clock as `closed_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopening_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_attempt: Option<uuid::Uuid>,
+}
+
+/// A bounded receipt for a layout already present in the open workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedReopen {
+    pub tab: TabId,
+    pub attempt: uuid::Uuid,
+    pub closed_at: u64,
+    pub accepted_at: u64,
 }
 
 /// What `lyrel_core::core::machine::MachineStore::tab_reopen` hands back: the closed tab and the
@@ -134,6 +149,9 @@ pub struct ClosedTab {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReopenedTab {
     pub tab: Tab,
+    pub attempt: uuid::Uuid,
+    /// The current position of an accepted tab. A selection has no position yet.
+    pub position: Option<u64>,
     #[serde(default)]
     pub closed_at: u64,
     #[serde(default)]
@@ -167,6 +185,7 @@ impl Default for Workspace {
             attachment: None,
             groups: WorkspaceGroups::default(),
             closed: Vec::new(),
+            accepted_reopen: None,
             foreign_view: None,
         }
     }

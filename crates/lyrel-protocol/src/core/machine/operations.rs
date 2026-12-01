@@ -104,6 +104,10 @@ pub fn prune_closed(m: &mut Machine, now: u64) -> Vec<u64> {
     let ttl = CLOSED_TAB_TTL.as_secs();
     let mut dropped = Vec::new();
     for ws in &mut m.workspaces {
+        ws.accepted_reopen = ws.accepted_reopen.filter(|receipt| {
+            now.saturating_sub(receipt.accepted_at) < ttl
+                && ws.tabs.iter().any(|tab| tab.id == receipt.tab)
+        });
         ws.closed.retain(|c| {
             let keep = now.saturating_sub(c.reopening_since.unwrap_or(c.closed_at)) < ttl;
             if !keep {

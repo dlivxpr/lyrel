@@ -276,6 +276,7 @@ impl MachineMirrors {
                     tab,
                     closed_at: now,
                     reopening_since: None,
+                    reopen_attempt: None,
                 });
             }
             let ordinary = ws
