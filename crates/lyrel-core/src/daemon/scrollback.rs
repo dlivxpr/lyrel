@@ -287,6 +287,27 @@ pub fn load(pane_id: u64) -> Option<(Vec<Segment>, Option<String>)> {
     }
 }
 
+/// Keep the accepted pane's original screen available under the successor's
+/// ID before the tree forgets the predecessor. Snapshots are replaced by
+/// rename, so later writes to either ID do not change the other copy.
+pub(crate) fn retain_for_successor(predecessor: u64, successor: u64) -> std::io::Result<()> {
+    let (Some(from), Some(to)) = (path_for(predecessor), path_for(successor)) else {
+        return Ok(());
+    };
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn forget(pane_id: u64) {
     if let Some(path) = path_for(pane_id) {
         let _ = std::fs::remove_file(path);

@@ -11,7 +11,8 @@ use crate::core::machine::operations::{
     references, refuse, register_pane,
 };
 use crate::core::machine::{
-    ClosedTab, LayoutDelta, PaneSeed, Remembered, ReopenedTab, Tab, TabCloseReason, TabId,
+    AcceptedReopen, CLOSED_TAB_TTL, ClosedTab, LayoutDelta, Machine, PaneSeed, Remembered,
+    ReopenedTab, Tab, TabCloseReason, TabId,
 };
 
 impl MachineStore {
@@ -67,6 +68,7 @@ impl MachineStore {
                 .position(|t| t.id == tab)
                 .ok_or_else(|| not_found(format!("workspace {workspace} has no tab {tab}")))?;
             ws.tabs.remove(index);
+            ws.accepted_reopen = ws.accepted_reopen.filter(|receipt| receipt.tab != tab);
             let mut deltas = vec![(
                 workspace,
                 LayoutDelta::TabClosed {
@@ -111,6 +113,7 @@ impl MachineStore {
                 .position(|t| t.id == tab)
                 .ok_or_else(|| not_found(format!("workspace {workspace} has no tab {tab}")))?;
             let mut closed = ws.tabs.remove(index);
+            ws.accepted_reopen = ws.accepted_reopen.filter(|receipt| receipt.tab != tab);
             // A tab closed asleep comes back awake: reopening is itself the
             // wake, through the same restore.
             closed.hibernated = false;
@@ -119,6 +122,7 @@ impl MachineStore {
                 tab: closed,
                 closed_at: now,
                 reopening_since: None,
+                reopen_attempt: None,
             });
             let mut deltas = vec![(
                 workspace,
@@ -136,6 +140,7 @@ impl MachineStore {
             // would otherwise wait on a closed one forever.
             for record in m.panes.iter_mut().filter(|p| stopped.contains(&p.id)) {
                 record.live = false;
+                record.reopening = false;
             }
             let outgrown = prune_closed(m, now);
             let orphans = collect_orphan_panes(m);
@@ -179,6 +184,16 @@ impl MachineStore {
                 .filter(|p| orphans.contains(p))
                 .collect();
             let ws = find_workspace(m, workspace)?;
+            if let Some(receipt) = ws.accepted_reopen {
+                if tab.is_some_and(|id| id != receipt.tab) {
+                    return Err(refuse("another reopened tab is awaiting confirmation"));
+                }
+                let position = ws.tabs.iter().position(|t| t.id == receipt.tab).unwrap();
+                let tab = ws.tabs[position].clone();
+                let reopened =
+                    reopen_result(m, tab, receipt.attempt, receipt.closed_at, Some(position));
+                return Ok(((Some(reopened), dropped), Vec::new()));
+            }
             let at = match tab {
                 Some(id) => ws.closed.iter().rposition(|c| c.tab.id == id),
                 None => ws
@@ -197,20 +212,10 @@ impl MachineStore {
             }
             let entry = &mut ws.closed[at];
             entry.reopening_since.get_or_insert(now);
+            let attempt = *entry.reopen_attempt.get_or_insert_with(uuid::Uuid::new_v4);
             let tab = entry.tab.clone();
             let closed_at = entry.closed_at;
-            let ids = tab.root.pane_ids();
-            let panes = m
-                .panes
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .cloned()
-                .collect();
-            let reopened = ReopenedTab {
-                tab,
-                closed_at,
-                panes,
-            };
+            let reopened = reopen_result(m, tab, attempt, closed_at, None);
             Ok(((Some(reopened), dropped), Vec::new()))
         })
     }
@@ -219,25 +224,54 @@ impl MachineStore {
         &self,
         workspace: WorkspaceId,
         tab: TabId,
+        attempt: uuid::Uuid,
         at: usize,
+        now: u64,
         origin: Option<SubscriberId>,
-    ) -> io::Result<Tab> {
+    ) -> io::Result<ReopenedTab> {
         self.mutate(origin, |m| {
             let ws = find_workspace(m, workspace)?;
-            if let Some(open) = ws.tabs.iter().find(|t| t.id == tab) {
-                return Ok((open.clone(), Vec::new()));
+            if let Some(receipt) = ws.accepted_reopen {
+                if receipt.tab == tab
+                    && receipt.attempt == attempt
+                    && let Some(position) = ws.tabs.iter().position(|t| t.id == tab)
+                {
+                    let open = ws.tabs[position].clone();
+                    return Ok((
+                        reopen_result(m, open, attempt, receipt.closed_at, Some(position)),
+                        Vec::new(),
+                    ));
+                }
+                if now.saturating_sub(receipt.accepted_at) < CLOSED_TAB_TTL.as_secs()
+                    && ws.tabs.iter().any(|t| t.id == receipt.tab)
+                {
+                    return Err(refuse("another reopened tab is awaiting confirmation"));
+                }
             }
             let closed = ws
                 .closed
                 .iter()
-                .position(|c| c.tab.id == tab && c.reopening_since.is_some())
+                .position(|c| {
+                    c.tab.id == tab
+                        && c.reopen_attempt == Some(attempt)
+                        && c.reopening_since.is_some_and(|since| {
+                            now.saturating_sub(since) < CLOSED_TAB_TTL.as_secs()
+                        })
+                })
                 .ok_or_else(|| {
                     not_found(format!("workspace {workspace} has no reserved tab {tab}"))
                 })?;
-            let restored = ws.closed.remove(closed).tab;
+            let closed = ws.closed.remove(closed);
+            let restored = closed.tab;
             let at = at.min(ws.tabs.len());
             ws.tabs.insert(at, restored.clone());
             ws.active_tab = Some(tab);
+            ws.accepted_reopen = Some(AcceptedReopen {
+                tab,
+                attempt,
+                closed_at: closed.closed_at,
+                accepted_at: now,
+            });
             for record in m.panes.iter_mut().filter(|p| restored.root.contains(p.id)) {
                 record.reopening = true;
             }
@@ -251,7 +285,25 @@ impl MachineStore {
                 ),
                 (workspace, LayoutDelta::ActiveTabChanged { tab }),
             ];
-            Ok((restored, deltas))
+            Ok((
+                reopen_result(m, restored, attempt, closed.closed_at, Some(at)),
+                deltas,
+            ))
+        })
+    }
+
+    pub fn tab_finish_reopen(
+        &self,
+        workspace: WorkspaceId,
+        attempt: uuid::Uuid,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<()> {
+        self.mutate(origin, |m| {
+            let ws = find_workspace(m, workspace)?;
+            ws.accepted_reopen = ws
+                .accepted_reopen
+                .filter(|receipt| receipt.attempt != attempt);
+            Ok(((), Vec::new()))
         })
     }
 
@@ -375,5 +427,27 @@ impl MachineStore {
                 )],
             ))
         })
+    }
+}
+
+fn reopen_result(
+    m: &Machine,
+    tab: Tab,
+    attempt: uuid::Uuid,
+    closed_at: u64,
+    position: Option<usize>,
+) -> ReopenedTab {
+    let panes = m
+        .panes
+        .iter()
+        .filter(|p| tab.root.contains(p.id))
+        .cloned()
+        .collect();
+    ReopenedTab {
+        tab,
+        attempt,
+        closed_at,
+        position: position.map(|at| at as u64),
+        panes,
     }
 }

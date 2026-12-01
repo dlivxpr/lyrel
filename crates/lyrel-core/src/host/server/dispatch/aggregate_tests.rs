@@ -564,10 +564,15 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
         .call(ControlRequest::TabAcceptReopen {
             workspace: ws.id,
             tab: tab.id,
+            attempt: reopened.attempt,
             at: 0,
         })
         .unwrap();
-    assert_eq!(accepted, ReplyOk::TabTree(Box::new(reopened.tab.clone())));
+    let ReplyOk::ReopenedTab(Some(accepted)) = accepted else {
+        panic!("expected a durable reopen");
+    };
+    assert_eq!(accepted.tab, reopened.tab);
+    assert_eq!(accepted.attempt, reopened.attempt);
     let ReplyOk::MachineTree(machine) = second.call(ControlRequest::MachineGet).unwrap() else {
         panic!("expected a fresh machine tree");
     };
@@ -576,6 +581,12 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
         machine.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
         vec![7, 8]
     );
+    client
+        .call(ControlRequest::TabFinishReopen {
+            workspace: ws.id,
+            attempt: reopened.attempt,
+        })
+        .unwrap();
 
     let again = client
         .call(ControlRequest::TabReopen {
