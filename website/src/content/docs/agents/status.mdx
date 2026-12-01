@@ -1,0 +1,322 @@
+---
+title: "状态与通知"
+description: "安装钩子、识别智能体与一般程序状态，以及在需要处理时收到通知。"
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+一个已工作两分钟的智能体，与一个九十秒前就已停下、正在等待权限的智能体，
+从外部看起来并无区别。lyrel 让智能体主动报告自己的状态，从而解决这个问题。
+
+<a id="installing-the-hooks"></a>
+## 安装钩子
+
+**设置 → 集成**列出了所有能够报告状态的智能体，每个智能体旁边都有一个
+**安装**按钮：
+
+| 智能体 | |
+|---|---|
+| omp · Kimi Code · pi · OpenCode 2.x | 已有集成管理入口，完整状态语义按正式版本实跑验收 |
+| Hermes | 同一 opt-in plain CLI observer 提供身份、请求与有判决字段的轮次结果；历史经 Host 原生协议查询，完整运行验收仍未通过 |
+| Antigravity | 全局 `hooks.json` 注册表中的 lyrel 具名条目，报告会话身份、Working 与确定结束的 Done；普通工具调用从不显示为 Waiting，真实轮次语义仍待实跑验收 |
+
+安装会将钩子写入该智能体自己的配置目录。安装后，该行会新增一个
+**卸载**按钮，原来的按钮则变为**重新安装**；当 lyrel 提供更新版本的钩子时，
+该行会显示**已过期**状态，原来的按钮则变为**更新**。
+
+集成设置中的常规诊断随界面语言显示英文或简体中文；上游技术错误、路径和命令保留原文。
+核心只提供诊断类别与参数，CLI 的操作错误仍为英文。状态 `Done` 仅表示本轮结束，
+不等于成功；收到真实结果后，桌面通知和已打开的输入框工具栏显示成功、失败、中断或拒绝及其原因。
+所有实际携带 `result` 的 hooks 都要求 daemon 支持 `agent-results`，不仅限于 OpenCode；
+旧 daemon 会明确拒绝，必须更新或重新连接，不能静默丢弃失败原因。当前 control 为 16，pane 仍为 7；呈现请求不改变智能体状态协议。
+
+### pi 1.3.0
+
+pi 使用独立的 `@earendil-works/pi-coding-agent@1.3.0` 扩展，不与 omp 共用生命周期模板。
+扩展写入所选 Host 的有效 `PI_CODING_AGENT_DIR/extensions/lyrel/index.ts`；未设时使用该
+Host 的 `.pi/agent`。安装、更新和卸载只操作 lyrel 自有桥，保留用户条目。
+旧远端不支持环境作用域查询、配置根是无法确定基准的相对路径时，明确报错，不写到本机或猜测目录。
+设置和 CLI 诊断使用已配置的原生 launch 命令中的非凭据作用域覆盖，与 Host 默认环境合并；
+复杂 shell／不明确包装器不会被执行或回退到默认根。
+`pi --offline`、`-ne` 等已确认的原生开关不会阻断安装、更新或卸载；禁用扩展发现仍会阻止运行中的状态报告，不会被安装动作自动解除。
+
+原生终端启动使用位置任务及 `--` 参数边界，多行、中文和以 `-` 开头的首条任务作为单个参数提交。
+自定义 `--print`／JSON／RPC 模式不被偷偷改成 TUI；携带交互首条任务时会明确拒绝这种模式。
+pi 即使在 `--` 后仍将前导 `@` 解释为附件，因此这种正文当前不能通过该 CLI 接口原样投递，会明确报错。
+
+`agent_settled` 是最终结束的唯一依据，包括首轮；`agent_end` 只是一次尝试结束，重试、
+压缩与排队续跑不会提前显示完成。`agent_before_settle.outcome` 和实际 `aborted` 保留成功、失败、
+中断结果，普通工具失败不结束整轮。会话 start／shutdown 使用真实身份；不从子进程终端内容猜 ID。
+`before_agent_start` 报告启动阶段的实际工作；桥只接受正式 `ctx.mode === "tui"` 的事件，
+继承 owner 标记的子 Pi 不注册主窗格桥，RPC／print／JSON 子进程不覆盖前台 TUI 的身份。
+
+`ui_prompt_start`／`ui_prompt_end` 进入共享请求集合；回答一个不同身份的问题不会清除另一个。
+pi 正式 TUI 事件没有请求 ID 和批准／拒绝值：桥按生命周期分配稳定 ID，
+若同时出现相同 kind／title、无法无歧义对应的提示，会保留未决项并报告诊断，
+不冒称已经批准或拒绝。拒绝、超时和程序化取消的真实模型／TUI 时序仍需集中实跑。
+
+`--no-extensions`／`-ne` 会禁用发现的桥；`--no-session` 禁用历史、恢复和分叉；
+项目未信任、运行时加载失败等应结合 pi 自身诊断处理，不自动批准资源。
+集成诊断说明这些限制；“文件已安装”不等于“桥已加载”，没有事件不等于完成。
+完整原生 TUI、模型、远端和并发的证明范围见[验收状态与已知限制](/agents/sessions/#acceptance-status)，静态接口与确定性回归不代替运行证明。
+
+### omp 18.12.1
+
+omp 与 pi 使用独立的正式扩展，不共享结束事件假设。omp 的 `agent_end` 只有在
+`willContinue` 与 `awaitingAsyncWork` 均不为 `true` 时才报告本轮结束；重试、压缩续跑、
+后台任务等待及系统 turn 保持工作状态。不注册 pi 专属的 `agent_settled`，也不以固定
+静默时间、Escape／Ctrl+C 后的等待时间或程序退出推定成功。
+
+工具审批、`ask` 提问及计划审阅以稳定请求 ID 分别打开／解决。一个权限答复或普通
+工具完成不会清空其他未决请求；在空闲时打开的选择框关闭后仍为空闲。未提供可关联
+ID 的真实人工请求保持等待并显示关联受限诊断，不静默忽略。运行状态与结果分离：
+`done` 仅表示最终结束，结果另存为成功、失败、中断或拒绝及实际原因；普通工具失败
+不直接结束整轮。子代理以正式 `ctx.agent.kind` 排除，不能覆盖主会话身份。
+
+安装位置按所选 Host 的有效 `HOME`／`USERPROFILE`、`PI_CONFIG_DIR`、
+`OMP_PROFILE`／`PI_PROFILE` 与 `PI_CODING_AGENT_DIR` 解析。命名 profile 使用自己的
+`profiles/<name>/agent/extensions/lyrel/index.ts`，忽略默认 profile 的 agent-dir 覆盖；
+显式空 `OMP_PROFILE` 选择默认 profile，不继承 `PI_PROFILE`。旧远端未提供环境能力、
+profile 无效或相对覆盖目录缺少原生启动工作目录时明确报错，不回退本地或默认目录。
+
+安装／更新／卸载只处理 lyrel 标记的扩展文件，保留用户文件。`--no-extensions`、
+`disabledExtensions` 或 `--trusted-extension` allowlist 可排除状态桥，lyrel 不修改这些
+策略或绕过同意；“已安装”不保证当前窗格已加载。桥的加载／传输限制会保留诊断，
+缺少 `agent-requests` 能力的旧 daemon 被明确拒绝，需更新／重连。
+
+窗格启动时由所属 daemon 注入当前可用的 `LYREL_AGENT_HOOK_EXE`，桥优先使用它，再使用安装时记录的路径；更新或移动本机安装后，不再仅因扩展保留旧绝对路径而失联。Windows GUI helper 以无控制台进程读取 hook 管道，避免把继承的 ConPTY 标准输入误作普通管道。真正失败仍显示原因，不压制 `lyrel OMP status bridge unavailable`；旧桥需在所选 Host 的集成设置中更新，并重启对应 omp 会话。
+
+恢复、切换及重命名会话时，桥从正式 `SessionManager` 读取非空会话标题并同步终端标题。未命名会话不写占位标题；元数据未变化时不重复覆盖其他程序的终端标题，子代理不能修改主窗格名称。
+
+以上是当前适配契约，不能据此推定真实 GUI／PTY、模型调用或跨平台验收均已通过；
+实际证明范围见[验收状态与已知限制](/agents/sessions/#acceptance-status)。
+
+### OpenCode 2.x
+
+本次适配固定官方 `@opencode/cli@2.0.32`；可执行名称为 `opencode` 和
+`opencode2`。裸启动保持原生 TUI，首条任务使用正式 `--prompt` 参数；不在启动前
+强制探测版本，不自动升级程序，也不强制 `--standalone` 或关闭默认共享服务。
+
+桥接安装到 `$XDG_CONFIG_HOME/opencode/plugins/lyrel/tui.ts`，未设置
+`XDG_CONFIG_HOME` 时使用 `~/.config`。这是本地 TUI 插件，不是共享服务插件：
+当前 route 决定前台会话 ID，当前客户端 tabs 及其会话 family 决定聚合集合。
+后台 tab 的执行与未决权限／表单也会影响状态；同一会话的多个视图可以共同报告，
+不会由最后收到的服务事件抢占唯一归属。
+
+正式 execution、permission 和 form 事件触发权威快照刷新；首次连接、重连和定期
+同步重新读取 active、outcome 及未决请求，不依赖 live-only 事件重放。
+失败、中断与拒绝保留为独立结果；客户端关闭或同步失败不等于服务端执行成功。
+`done` 仅表示本客户端聚合的执行已结束，不等于 `succeeded`。
+
+安装／更新／卸载仍按所选本地或已连接远端 Host 执行，仅替换带 lyrel 归属标记的
+文件，不改用户 `cli.json`、共享服务模式或插件授权。旧 lyrel 自有 `plugins/lyrel.js`
+在授权更新时迁移；不删除用户自有同名文件。`cli.json` 中禁用 `lyrel` 或匹配通配符
+会显示诊断，安装不会解除禁用。JSONC、项目级覆盖和运行时加载限制应结合
+`opencode plugin list` 与原生 TUI 插件提示诊断；“文件已安装”不是“插件已加载”。
+旧 daemon 缺少 `agent-results` 能力时，桥接明确失败，需更新／重连 daemon。
+
+Windows 的私有客户端注册目录关闭外部权限继承，仅允许当前用户与 SYSTEM 访问；
+插件设置权限和 Host 核验权限均直接使用系统 .NET ACL API，不依赖继承环境中的
+`Microsoft.PowerShell.Security` 模块。遇到旧插件的
+`lyrel: cannot protect private client registration DACL` 时，在集成设置中更新插件并重启
+对应 OpenCode TUI；不要通过放宽目录权限绕过保护。Windows 真实注册、权限拒绝与
+退出清理已有回归验证，不代表完整 OpenCode TUI／模型流程均已验收。
+`client.json` 先独占创建为空文件，显式将 owner 设为当前用户，再写入注册 token；
+文件 owner 不随目录 DACL 继承，不能依赖提升权限进程可能采用的 Administrators 默认 owner。
+
+代码与确定性状态回归不能替代正式智能体和 GUI 实测；双窗格、多个 tabs、同会话双视图、
+服务先启动、真实模型执行和断线重连须分别验证，参见[验收边界](/agents/sessions/#acceptance-status)。
+
+
+
+### Hermes 0.22.2 的 plain CLI observer
+
+安装仅准备有效 Hermes home 下 `plugins/lyrel/__init__.py` 和 `plugin.yaml` 两个自有文件；
+home 由所选 Host 的非凭据环境元数据解析：显式 `HERMES_HOME` 优先；Windows 默认
+`$LOCALAPPDATA/hermes`（缺省为 `~/AppData/Local/hermes`），Unix 默认为 `~/.hermes`，
+并保留正式 `HERMES_DATA_DIR_SUFFIX`。配置 `agent_launch.hermes` 的显式 `--profile`／`-p` 优先；未显式选择时，root home 跟随只读 `active_profile` 选择器，
+不创建缺失、已删除或没有身份标记的 named profile；读取 `.env`／`auth.json` 等身份标记时只查询元数据，不读取凭据内容。
+旧远端缺少 `agent-environment` 元数据时明确诊断并拒绝写入，不拿 GUI 本地环境猜路径。
+更新与卸载只处理带 lyrel 归属标记的文件，保留同目录用户文件、配置及授权。
+**文件已安装不等于用户已同意执行插件**：须在同一个 home/profile 中自行运行
+`hermes plugins enable lyrel`，然后以 `hermes plugins list` 检查启用状态。
+lyrel 不写 `plugins.enabled`、shell-hook allowlist，不添加 `--accept-hooks`，也不解除安全模式。
+`HERMES_SAFE_MODE`、禁用插件或运行时依赖未就绪会阻止桥加载；诊断与原生启动错误必须保留，
+不能用缺失事件推断任务已结束。该插件只使用覆盖 plain CLI 的正式 observer，
+不将 messaging-only `session:start` 等 gateway hooks 冒充终端接口。
+
+身份报告只携带真实 ID、目录和非凭据作用域选择器。`pre_llm_call` 报告主轮次开始；
+`on_session_end` 的 `completed`／`failed`／`interrupted` 与 `turn_exit_reason` 分别决定结果与原因。
+`post_llm_call`、单次 API 错误、普通工具失败、`on_session_finalize` 和静默都不是最终成功。
+同一 `turn_id` 内压缩后的持久化 ID 可更新恢复目标；迟到的旧轮次、子代理及其他平台事件不结束主窗格。
+原生 `on_human_input_request`／`on_human_input_resolved` 的 UUID 映射为独立未决权限／问题；
+空会话身份的 CLI 请求不伪造身份，解决一个请求不清除其他请求，不传出提示词、命令、密码或回答。
+自动审批的 `pre_approval_request` 不另建 Waiting；异步子代理尚未完成时，主轮次结束不产生 Done，
+子代理完成也不冒充其后系统续跑的结果，等待原生主续跑轮次的最终事件。
+
+**已知协议缺口仍在范围内**：正式 `turn_facade` 的 lease 拒绝、`conversation_loop` 的部分早退错误／
+压缩超时以及独立 `codex_runtime` 可以绕过 `on_session_end`；不能把最后一次 API 错误或无事件改成 Done。
+后台进程完成队列与插件 observer 没有同一完整最终态契约，尚未证明覆盖全部后台／系统任务。
+未提交首轮、`/resume`／`/branch` 切换后下一条命令或 turn 前的即时身份仍缺正式事件。
+这些情况保留原状态或明确诊断，不使用内部 breadcrumb、数据库轮询或屏幕猜测补造事实；该协议缺口仍未关闭。
+
+### Antigravity（agy）全局 hooks.json observer
+
+安装只在所选 Host 的 `~/.gemini/config/hooks.json` 中写入或移除一个名为 `lyrel` 的具名条目；
+其他具名条目、条目内的用户 `enabled` 偏好和 `~/.gemini/settings.json` 状态栏配置完全保留。
+具名条目按事件使用上游定义的形状：工具事件（`PostToolUse`）为分组 `matcher`/`hooks`，
+`SessionStart`／`PreInvocation`／`PostInvocation`／`Stop` 为直接处理器列表（上游
+google-antigravity/antigravity-cli#925：非工具事件不接受分组形式）。
+
+`PreInvocation` 与 `PostInvocation` 报告 Working；`Stop` 仅在 `fullyIdle: true` 时报告
+确定结束的 Done，`fullyIdle` 缺失或为 `false` 时保持 Working，绝不从静默或缺失事件推断完成。
+`terminationReason` 只在 `ERROR`／`USER_CANCELED` 时分别携带 `failed`／`interrupted` 及原因；
+`NO_TOOL_CALL`、`MAX_INVOCATIONS` 等仅表示循环终止的原因，不冒充成功或失败结论。
+`PostToolUse` 只计入活动，不打开 Waiting；lyrel 不安装 `PreToolUse`，普通工具调用从不显示为
+Waiting，也不会获得 `Waiting` 诊断。所有事件的 `conversationId` 是权威会话身份，`cwd`、`modelName`
+与 `transcriptPath` 用于会话作用域；`lastUserInput` 不进入报告。
+
+每个处理器都以 `decision: allow`（`PreToolUse`/`Stop`）或 `{}` 应答 `agy` 的标准输出，
+委托给下一个钩子或默认策略：observer 不裁决工具调用、不阻止停止，即使状态投递失败也
+不改变 `agy` 的退出码。钩子以 `agent-hook antigravity <上游事件名>` 直接调用 lyrel，
+不写额外桥接文件；用户移动 lyrel 处理器到其它事件时，报告以载荷 `hookEventName` 为准。
+
+**已知待验**：目标 `agy` 版本的钩子形状、`fullyIdle`／continuation 语义、会话身份在恢复与
+切换时的一致性，以及 `lyrel agents`／自动 Caffeine 的消费路径仍待真实轮次验收；
+无事件不推断 Working、Waiting 或 Done。OSC 7501 一般程序状态继续走既有程序路由，
+与 rich hooks 分属不同记录。
+
+
+<Aside type="note">
+  这些钩子仅在 lyrel 内生效。在其他终端中运行同一个智能体不会受到影响。
+</Aside>
+
+钩子按机器分别安装。关联第二台[机器](/remote/workspaces/)后，
+表格上方会出现一排标签，用于选择要查看的机器，表格随后会显示该机器上的智能体——
+因此，你可以在同一个界面中，以相同的方式为开发机安装钩子。
+
+<a id="the-status-dot"></a>
+## 状态圆点
+
+每个标签页标签和侧边栏行都会显示一个圆点：
+
+| 圆点 | 含义 |
+|---|---|
+| 🔵 **蓝色** | 工作中 |
+| 🟠 **琥珀色** | 需要你的输入——例如权限提示或提问 |
+| ⚪ **中性灰色** | 当前轮次已结束；不表示执行成功 |
+
+
+这三种状态也对应 `lyrel agents` 报告的 `working` / `waiting` /
+`done`，并且是 [`lyrel wait`](/agents/orchestration/) 阻塞等待时依据的状态。
+第四种状态 `idle` 不显示圆点——它表示智能体尚未开始一个轮次。
+
+Unix 前景进程名探针只是识别线索：已由 rich hooks 建立的会话，不会仅因包装器或启动时序使探针暂未识别到 agent 而消失。shell 返回提示符或正向识别到其他 agent 时仍更新原会话归属；轮次结果继续以 hooks 为准，不从进程名或静默时间推断。
+
+状态事件的可选 `request` 为单个增量更新：
+`{"id":"上游稳定身份","kind":"permission|question|plan-review","resolved":false}`；
+`resolved: true` 只解决同类型与同 ID 的请求。可选 `requests` 数组为当前会话的权威
+快照，空数组明确清空，字段缺省则不改变集合。重连快照与增量共用
+`AgentSessionState.pending_requests`；OpenCode 的客户端权威聚合也同步这一集合。
+可选 `result` 为 `{"outcome":"succeeded|failed|interrupted|rejected","reason":"实际原因"}`。
+
+
+<a id="program-status"></a>
+## 一般程序状态（OSC 7501）
+
+没有 Lyrel 专属钩子的程序可以通过 OSC 7501 报告 `idle`、`working`、`done`、`blocked`、`error` 或 `clear`。这些记录与一般 shell 命令结果、编程智能体会话分开；现有 rich hooks 仍是智能体身份、请求和轮次结果的权威。
+
+### 当前记录与生命周期
+
+pane 所属 daemon 是唯一记录所有者和实时能力查询应答者，GUI／CLI 镜像、observer 与历史回放都不应答。支持 `program-status` 能力的端点在附着时提供当前快照，再提供有序更新；没有 GUI 时仍保留存活 pane 的当前记录。受支持的同会话 handoff 保留记录、生命周期身份和版本，新 shell 不继承旧记录；记录不写入配置、机器树、磁盘回滚或新的历史存储。旧端点不提供该能力，既有会话继续运行，不自动替换、重启或终止。
+
+每个 pane 最多保留 256 条记录，超出时淘汰最久未更新的记录。根记录与层级子记录相互独立；每份报告整体替换所寻址记录，省略字段会移除旧值，`app` 可从最近的当前祖先继承。`clear` 清除指定子树，不带 `id` 时清空全部记录；新提示符或附着进程退出会移除 `idle`、`working`、`blocked`，保留 `done`／`error`，主备屏切换和 DECSTR 保留记录，RIS 清空记录。
+
+状态摘要使用 daemon 的当前记录，不从输出文字、标题、进程名或静默时间猜测。标签页汇总覆盖其全部逻辑 pane，包括隐藏和停放叶子，优先级为 `blocked` > `error` > `working` > `done` > `idle`，同级取最近更新记录；活动 pane 的当前消息显示在既有状态栏。悬停卡显示代表记录及最多 6 条其他记录，并标注来源 pane／program 和剩余数量，不新增任务树窗口，也不覆盖 OSC 9;4 或智能体信息。
+
+`blocked` 可说明 `permission`、`question` 或 `auth`，`working`／`blocked` 可携带百分比或未定量进度。所有 program 文本都按来源归属显示为不可信纯文本，方向覆盖和不可见格式不会变成界面标记、命令或凭据提示。**`blocked` 只表示程序报告等待，不代表你已授予权限、回答问题、批准认证或允许 Lyrel 接管会话。**
+
+### 程序提醒与每窗口已读
+
+进入 `blocked`、`error`、`done`，或 `blocked` 原因种类发生变化时，按「程序活动」对应行的开关决定是否发送系统横幅或播放提示音。相同报告及普通文本／进度刷新不产生新提醒。独立的 program／shell／agent 事件分别投递，同一窗格、时间接近或文本相同不足以关联两条通知。OSC 7501 的系统提醒不进入应用通知收件箱。
+
+未读提醒按每个查看窗口／client 分别跟踪，依据 session／pane／record 身份和 daemon 的 result version，而不是进程级已读开关。只有 pane 在前台窗口中实际活动、可见且持有焦点时，才把该窗口已观察到的 `done`／`error`／`blocked` 版本标为已读；隐藏、停放和后台窗口不算查看。此操作不清除 daemon 记录，不影响其他窗口，也不会解决 `blocked` 状态。
+
+冷附着快照只建立静默观察基线，不重放历史通知或伪造未读。重连保留该 client 的版本游标，普通消息刷新不会让同一结果重新未读；断线后的 `working` → 同内容 `done` 仍有新版本，会重新未读但不重放 OS 通知。同会话 handoff 保留已读身份，新 shell 生命周期不继承。
+
+<a id="notifications"></a>
+## 通知
+
+通知有两种，都遵循你在**设置 → 常规 → 通知**中设定的策略：
+
+- **“需要你的许可……”**：智能体因等待你处理而阻塞时立即发送
+- **“已完成，耗时 42 秒”**：在一个轮次结束时发送
+
+这意味着，在默认的*未聚焦时*策略下，一旦你成为流程瓶颈，就会立即收到通知；
+而当你正在查看时，则不会受到打扰。
+
+普通命令完成通知使用 shell 上报的权威退出事实：退出码 `0` 表示成功，已知非零退出码表示失败并显示该代码，缺失退出码则明确显示「退出状态未知」。缺少数据不会被推断为成功，也不会从 OSC 7501 生成命令退出结果。
+
+这条通知保留**设置 → 常规 → 通知**中的模式、耗时阈值、OSC 133 归属过滤、嵌套 shell／SSH relay 过滤及 rich-hook 去重。普通命令结果只走既有 OS 通知路由，不进入应用通知收件箱，不新增历史、开关或第二条完成生命周期。
+
+程序也可以使用 OSC 9、OSC 777（`notify;title;body`）或 kitty 的 OSC 99
+发送自己的通知。lyrel 按照相同的策略显示这些通知，仅在你正在查看该窗格时暂不显示。
+平台支持通知点击激活时，点击通知会返回对应窗格。该通用终端能力不受内置智能体名单限制；如果窗格中的受支持智能体已通过 lyrel 的 hooks 报告状态，则会跳过重复通知。
+
+首次重新附加到 daemon 保留的窗格时，应用把既有完成状态作为基线，不会将历史结果
+重新标为未读。当前应用已经看过的窗格则使用按 Host 与 daemon pane 身份保存的
+read mark：切换工作区或重建视图不等于读过结果，断线期间完成的新轮次仍会标为未读。
+是否读到新结果取决于窗口中的实际焦点，而不是视图缓存的聚焦标志。
+
+完成通知保持既有的 1.5 秒稳定等待；智能体在此期间恢复工作时取消该通知，等待输入
+通知仍立即发送，不增加新的通知策略。实现由 `crates/lyrel-terminal/src/agent_activity.rs` 的
+`AgentActivity` 持有检测、会话转换、read mark、未读及取消状态；`TerminalView`
+只适配 GPUI 事件、计时任务和保留的实体身份。`crates/lyrel-terminal/src/desktop_notification.rs`
+独立负责平台投递、文本清理、通知标识和点击路由，不依赖终端连接或 reader。
+点击路由使用 GPUI entity 身份而非 daemon pane 编号；旧通知不会跳到新进程复用的同编号窗格。
+Windows 安装包注册通知中心的点击处理器。即使 Windows 将点击交给另一个进程，也只会将其转发给发出通知且仍运行的实例；原窗格已关闭时不会切换焦点。
+便携版和开发构建仍可投递通知，并保留 Windows 提供即时横幅回调时的点击处理；不借用另一份安装的点击处理器，也不保证能从通知中心回到窗格。Windows 与 macOS 的系统点击激活需分别实测。
+
+<a id="the-tray-icon"></a>
+## 托盘图标
+
+lyrel 会在系统托盘（macOS 上为菜单栏）中保留一个状态图标。
+只要任何位置的*任意*智能体需要输入，它就会立即切换为需要关注的状态，
+因此即使窗口不在前台，你也能看到。
+
+它的菜单列出了每个智能体窗格，并显示相应的品牌头像和状态圆点——
+点击其中一项即可显示对应窗格——菜单中还提供通知策略切换选项和
+**退出并停止服务器**。
+等待输入的窗格还会显示连续等待时长（如“已等待 3 分钟”），工作区切换器显示相同信息。
+旧 daemon 没有时间戳时不显示推测的时长。
+
+可通过**设置 → 常规 → 显示托盘图标**将其关闭
+（`show_tray_icon: false`）。
+
+## 跳到需要处理的智能体
+
+在随处搜索中执行 **Agent：跳到下一个需要处理的 agent**，或按 Windows 的
+<kbd>Ctrl ⇧ U</kbd>、macOS 的 <kbd>⌘ ⇧ U</kbd>。操作名为
+`FocusNextAgentNeedingAttention`，可在设置中重新绑定；已有自定义快捷键优先。
+操作会定位已打开窗口中等待最久的窗格，必要时切换标签页和窗口，不创建新会话。
+连续按键依次浏览等待队列，然后浏览未读的已完成回合，再循环回队首。
+没有时间戳的等待项排在有时间戳的等待项之后，但仍先于已完成未读项。
+查看完成回合沿用已有未读标记；查看等待项不会解决它的人工请求。
+同状态的重复 hook 不重置等待时间；离开状态后再次进入，即使发生在同批输出中，也开始新的计时。
+队列为空时显示的信息提示同样保存在状态栏铃铛的应用通知历史中，可稍后打开详情并复制，不会创建智能体会话。
+
+<a id="sending-an-agent-some-context"></a>
+## 向智能体发送上下文
+
+“全局搜索”中的两个操作可以将你面前的内容整理成现成的提示词，
+交给窗格中正在运行的智能体：
+
+| 命令 | 发送内容 |
+|---|---|
+| **智能体：发送选中内容** | 当前终端中选中的内容 |
+| **智能体：发送 Git 差异以供审查** | 仓库的 `git diff` |
+
+如果没有可识别的智能体正在运行，lyrel 会提示 *"No running coding agent found"*，
+而不会将内容输入到你的 shell 中。

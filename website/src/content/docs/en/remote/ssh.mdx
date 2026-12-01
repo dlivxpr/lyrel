@@ -1,0 +1,455 @@
+---
+title: "SSH"
+description: "A native Rust SSH stack: quick connect, saved profiles, keychain credentials, and jump hosts."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Lyrel speaks SSH through [russh](https://github.com/Eugeny/russh) and never falls back to the system `ssh` automatically when a connection fails. When a `ProxyCommand` is configured, Lyrel executes the transport program it names directly.
+
+That is what makes the following possible: storing credentials in the operating system's keychain, using
+[SFTP](/en/remote/sftp/) in the side panel, adding [port forwarding](/en/remote/port-forwarding/)
+mid-session, and showing authentication prompts as overlays inside the pane instead of echoing passwords into the shell.
+
+The protocol layer uses `russh 0.63.3` and `russh-sftp 2.4.0` from the official registry, with exact identities pinned by
+`Cargo.lock`. Dependency upgrades do not change the host-key trust model: OpenSSH host certificates are not negotiated,
+and bare keys from certificates are never automatically trusted; CA trust is currently unsupported.
+
+Host keys are still verified against `known_hosts`. Unknown or changed keys are the user's decision to accept or remember;
+declining or cancelling writes no new trust. Keys marked `@revoked` are refused even with ordinary host-key verification off.
+When the user accepts and remembers a replacement key, the superseded trust record is removed first, so the old key cannot remain trusted.
+
+<a id="four-ways-to-connect"></a>
+## Four ways to connect
+
+<details>
+<summary>Quick connect — type an address</summary>
+
+Open Search Everywhere (<kbd>⌘ P</kbd>) and type the address. IPv6 addresses need
+square brackets.
+
+```
+me@devbox
+me@devbox:2222
+me@[2001:db8::1]:22
+```
+</details>
+
+<details>
+<summary>Saved profiles</summary>
+
+Profiles live under **Settings → SSH → Hosts**. Start typing a name in Search Everywhere's
+"Hosts" tab, or open the *SSH: Manage Profiles…* command.
+</details>
+
+<details>
+<summary>Aliases from ~/.ssh/config</summary>
+
+Type an existing alias and Lyrel resolves it natively—best-effort on the common fields—then connects through russh.
+**Settings → SSH → Import from ~/.ssh/config** converts aliases into real profiles.
+
+<Aside type="note">
+  `Match`, `canonicalize*`, and GSSAPI directives are not supported; encountering them
+  does not fall back to the system `ssh` either.
+</Aside>
+</details>
+
+<details>
+<summary>Remote workspaces</summary>
+
+The same connection can carry not just a single shell but an entire workspace on the remote machine.
+[Remote workspaces →](/en/remote/workspaces/)
+</details>
+
+<a id="profiles"></a>
+## Profiles
+
+**Settings → SSH → Hosts** holds the complete connection configuration. The basic fields:
+
+| Field | |
+|---|---|
+| **Name** | A label for this connection |
+| **Host** | Hostname or IP address |
+| **User** | The login user—leave empty to decide at connect time |
+| **Authentication** | *Automatic* (tries every applicable method), *GSSAPI*, *Password*, *Key*, *Agent*, or *Two-factor* |
+| **Jump host** | Another profile, or a `ProxyJump` chain |
+| **Port forwarding** | Rules enabled as the connection is established |
+
+**Defaults** at the top of the list are inherited by every host, so settings that apply globally only need to be configured once.
+
+Right-clicking an SSH tab opens that connection's host form—for a saved connection the menu item is **Edit Host**;
+for a connection made by typing an address manually, it is **Save as SSH Host**. The same items appear in the workspace switcher's machine menu,
+so when you spot a typo in the hostname or password, you can fix it right from the current tab.
+Menu actions target the tab whose menu was opened, not the currently focused pane. When saving, the form opens based on
+the entire active connection—including proxy, keys, port forwards, and address—so the host you end up saving is
+the one you are currently connected to.
+
+Saved hosts live in `servers.json`, next to `config.json`, rather than inside
+`config.json`, so syncing `config.json` between machines does not carry them along.
+Passwords and key passphrases go into the **operating system keychain**—never into either file, never onto disk in
+plaintext. **Forget Password** in the profile menu removes the stored password.
+
+Deleting a profile deletes its keychain credentials and removes the remote-workspace entries connected through it—
+the confirmation dialog counts those entries first. The sessions on the machine itself keep running;
+[what happens to those entries →](/en/remote/workspaces/#deleting-a-profile)
+
+<a id="advanced"></a>
+### Advanced
+
+A profile's **Advanced** options are grouped as follows:
+
+| Group | Fields |
+|---|---|
+| **Authentication** | Identity files (one path per line, `%h`/`%r` expansion supported), agent forwarding |
+| **Proxy** | ProxyCommand (executes the program and arguments directly, substituting `%h`/`%p`/`%r`, never interpreting shell syntax automatically), SOCKS5 proxy, HTTP proxy |
+| **Algorithms** | KEX algorithms, ciphers, MACs, host-key algorithms, compression |
+| **Connection** | Keepalive interval and count, connection timeout, X11 forwarding |
+| **Session** | Shell integration, login script, skip banner |
+| **Security** | Host-key verification, remote clipboard image writing |
+
+Every field left empty means "use the library default", so you only fill in what you actually need to override.
+
+<a id="inline-images"></a>
+## Inline images in the terminal
+
+Native SSH workspaces reuse the local pane's Kitty image protocol, placements, Unicode placeholders, and restore state—
+no separate SSH image model is built. Remote applications should prefer transferring pixels or PNG directly; file/shared-memory requests are read by
+the remote daemon that owns the PTY, according to its own capabilities and paths—never looked up by the same name on the desktop filesystem.
+This is different from the OSC 5522 **clipboard** feature below and does not require enabling remote clipboard permission.
+
+Local and remote ends use the same [IPC versioning and negotiation rules](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc). Animation frames, partial edits, composition, single-frame deletion, parent-child images, and playback are managed by the surviving daemon that owns the pane. The desktop re-samples the viewport after taking the grid lock and re-reports after the first Screen or a reconnect. When image resources run short, the owning daemon verifies each consumer's protection state before returning a result to the requester.
+
+The remote daemon's encoded resources, metadata, and partial/verification work are accounted separately from the desktop's sources, derived pixels,
+decode work, and atlas/GPU; an SSH reconnect exempts none of the budgets. Restore is limited to what the same surviving daemon
+still retains—deleted/evicted pixels are not restored, and no on-disk image persistence is added.
+[Budget and history-hint rules →](/en/getting-started/concepts/)
+
+<a id="native-ssh-tests"></a>
+### Reproducing the real SSH regressions
+
+The following opt-in cases go through the production SSH engine, the native router, real Linux PTYs, and the same pane protocol—
+they are not local-socket stand-ins. Maintainers must first prepare an independent Linux account or an SSH service with an isolated HOME,
+pre-deploy a `lyrel-server` matching the current version/dialect, and provide Linux Node 22.19+.
+The HOME reported by shell/control and the SFTP `Realpath(".")` must belong to the same isolated directory;
+modifying `HOME` only inside the shell is not enough to isolate SFTP. Never point these at a real working account's HOME.
+
+`lyrel-server`'s `native_ssh_graphics`, `native_ssh_lifecycle`, `native_ssh_surface`, and `remote_interrupt` only compile into ordinary test commands when `native-ssh-tests` is explicitly enabled. With a real endpoint available, pick targets as below and run with `--ignored`.
+
+The local and remote ends must genuinely satisfy the path-isolation premise: an absolute-path sentinel created locally should not exist remotely. When a Linux client connects to a loopback SSH with the same UID and filesystem, an isolated HOME alone does not satisfy this; verify the sentinel's invisibility over real SSH before running the locality cases. This round used an unprivileged user/mount namespace with propagation set to private, **mounting a bounded 256 MiB tmpfs only on the newly created task-owned local `TMPDIR`**; sshd and the remote daemon stayed outside the namespace, and that owned mount was unmounted afterwards. No global `/tmp` was mounted, and no sysctl, accounts, system sshd, or personal configuration were modified; when the kernel does not allow this approach, the premise blockage is recorded honestly—assertions are never disabled and failures never recorded as passes.
+
+Remote `regular` files still go in the owned producer directory; the positive handoff for `t=t` uses `fs.mkdtempSync(path.join(os.tmpdir(), 'lyrel-media-'))` to create a genuinely unique temporary directory, keeping the `tty-graphics-protocol` basename and `finally` cleanup. Never call an arbitrary HOME subdirectory eligible temp, and never loosen the daemon's deletion scope or disguise HOME as `TMPDIR` just to pass the fixture.
+
+First build `cargo build --locked -p lyrel-server`, then set these in the environment of the process launching the tests:
+
+| Environment variable | Contents |
+| --- | --- |
+| `LYREL_TEST_SSH_HOST` | The dedicated test service's host address |
+| `LYREL_TEST_SSH_PORT` | The SSH port; must be provided explicitly |
+| `LYREL_TEST_SSH_USER` | The isolated test account |
+| `LYREL_TEST_SSH_IDENTITY` | The local absolute path of the dedicated private key; never write the key body into commands or logs |
+| `LYREL_TEST_SSH_KNOWN_HOSTS` | A file containing exactly one pinned `ssh-ed25519` public-key record for that endpoint; use `[host]:port` for non-22 ports |
+| `LYREL_TEST_SSH_REMOTE_HOME` | The absolute path of the isolated Linux HOME shared by shell/control/SFTP |
+| `LYREL_TEST_SSH_NODE` | The absolute path of the Node executable on that Linux host |
+| `LYREL_TEST_SSH_LOCAL_SERVER` | The absolute path of the same-commit local `lyrel-server` required by rooted GPUI cases |
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests --test native_ssh_graphics native_ssh_graphics_ \
+  -- --ignored --nocapture --test-threads=1 --skip nested_ssh
+cargo test --locked -p lyrel --lib native_ssh_consumer_ \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The fixture uses a temporary local configuration, a pinned host public key, and explicit test identities; unknown hosts are never auto-accepted,
+and missing prerequisites fail the explicit cases. On completion, only the panes created this run and the unique producer directory are removed;
+the remote daemon is managed by the test endpoint's maintainer—the cases never stop it or delete the entire remote HOME.
+
+This transport target separately covers basic restore/stress, actual network pixel counts of loaded frames, admission refusal/partial-grant cancellation/observer control/incompatible dialects, and positive reads and lifecycle of Linux regular file/eligible temp/POSIX shm. The rooted consumer additionally checks actual BGRA of full/partial/edit/compose/frame delete, direct/relative/Unicode same-version images, hidden multiple consumers, changes with genuinely no consumers, fresh restore, and replay/live cutover. They are execution entries, not pass claims.
+
+The nested cases additionally require a dedicated second-level endpoint on the Linux host plus `LYREL_TEST_SSH_NESTED_HOST`, `LYREL_TEST_SSH_NESTED_PORT`, `LYREL_TEST_SSH_NESTED_IDENTITY`, and `LYREL_TEST_SSH_NESTED_KNOWN_HOSTS`. The latter two are absolute paths **on Linux**; desktop private keys must not be uploaded, personal SSH configurations borrowed, or pinned verification disabled. The second level uses a real `/usr/bin/ssh -tt -F /dev/null`; indirect media must return `ENOTSUPPORTED`, and direct RGBA must still succeed. Without this set of prerequisites, run the non-nested cases separately first; a filtered-out nested case must never be recorded as passed.
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests --test native_ssh_graphics \
+  native_ssh_graphics_nested_ssh_refuses_indirect_and_preserves_direct \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+This loopback nested fixture requires the second-level endpoint to reach the same isolated Linux filesystem as the first level, with the existing fixture script paths and owned media directories valid on both levels; it proves locality revocation by a real SSH foreground process and does not claim support for arbitrary cross-host file mapping. regular/temp/shm and the desktop sentinel use the same unique basename with different pixels; merely checking that EBADF refuses a nonexistent Linux path is no substitute for this isolation proof.
+
+With both levels' prerequisites in place, the full headless entry does not skip nested; Linux runs neither the root desktop package nor the rooted GUI commands:
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests --test native_ssh_graphics \
+  -- --ignored --nocapture --test-threads=1
+cargo test --locked -p lyrel-server --features native-ssh-tests --test native_ssh_lifecycle \
+  -- --ignored --nocapture --test-threads=1
+```
+
+**2026-11-05 Linux headless upgrade acceptance ([#173](https://github.com/dlivxpr/lyrel/issues/173)):** the above real native SSH `5` cases and shell-channel lifecycle `1` case at `31712d8e` all exited `0`, with nested unfiltered. Both sides used the production router/daemon with real Linux PTYs, pinned ed25519 pins, and independent two-level keys; the production server of the same surviving remote daemon was the `5df2f286` Release (that follow-up commit only fixed test fixtures; production source identical), actually `0.3.0`, pane `17`/control `16`, with remote Node `22.22.1`. Coverage included refusal/cancellation/observer/incompatible peer, image restore and ordering, regular/eligible temp/POSIX-shm lifecycle, and nested indirect media fail-closed with direct RGBA succeeding. Loaded frames recorded `initial_resource_pixel_bytes=16`, `steady_resource_pixel_bytes=0`, `steady_select_packets=21`; Select packet counts are not treated as FPS.
+
+In the same round, production SFTP `Realpath(".")` matched the control HOME; an independent OpenSSH SFTP oracle completed upload/rename/download of a `4122`-byte UTF-8/binary payload with identical SHA-256 before and after, cleaning up only this run's objects. That oracle does not impersonate full production SFTP operation coverage; the complete stdio Host contract was separately run in the Linux all-feature suite. The first same-filesystem `2` failures and the isolated temp-fixture `1` failure are both preserved; the passes above were only recorded after fixing the real premises/fixtures. This proves only Linux headless/real-SSH behavior—not GUI GPU, real Kerberos authentication, or Windows/macOS native acceptance.
+
+### Connection, history, and workspace-ownership acceptance
+
+History must check two production paths separately: a remote-daemon workspace reads its HOME through the corresponding `Host`;
+a single native SSH shell-channel pane reads remote history through its own SFTP connection.
+After running `ssh` again inside a workspace, the workspace host's or the local machine's history must not be seeded into the inner scope.
+These scenarios are independent of workspace-reconnect ownership and cannot be replaced by one successful SSH connection.
+
+The following rooted consumers reuse the above pinned key/pin, isolated HOME, and same-commit local-server prerequisites.
+Each command must start its own test process, because configuration overrides are process-level and written only once; the inner-hop cases also need the above
+`LYREL_TEST_SSH_NESTED_*` and never use personal SSH configurations.
+The native shell-channel history cases enable shell integration and first confirm the real connection and prompt editor are active;
+a pane connected with shell integration off proves nothing about Lyrel's history seeding.
+The isolated SSH service's reported `SHELL` must match the actual executor; a fixture advertising bash but forcing fish cannot be used to judge a product failure.
+After correcting the server-side shell premise, use a fresh owned local router daemon for acceptance; the same daemon caches shell probes for the same connection key, and closing a tab or toggling a profile switch does not count as re-probing.
+
+```sh
+cargo test --locked -p lyrel --lib native_ssh_connected_shell_seeds_remote_history -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p lyrel --lib native_ssh_workspace_history_uses_remote_home_and_isolates_inner_hop -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p lyrel --lib native_ssh_workspace_reconnect_yields_to_active_client -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p lyrel --lib native_ssh_host_menu_disconnect_preserves_other_window -- --ignored --test-threads=1 --nocapture
+```
+
+The ownership case has another real control client take the workspace after a real transport interruption, then lets the rooted workbench perform the production reconnect,
+checking whether the workspace still belongs to the active client, whether the window shows the takeover, and whether an explicit **Take Back** can still retake control.
+This is not acceptance of two independent native GUI processes. The menu case goes through the production workspace-row overflow menu with real pointer down/up,
+checking that an unrelated rooted window's workspaces and tabs remain valid after a disconnect; native windows still need the same journey separately.
+Test entries and fixtures being ready does not mean these scenarios have passed; rooted, real-SSH, and native-window evidence must be recorded separately.
+
+### Dual-route foreground interrupt and remote-workspace reconnect (#433)
+
+Reuse the above `LYREL_TEST_SSH_*` pinned pins, isolated HOME, and Node environment. The remote side must also provide Linux `/proc`, `/bin/bash`, `/usr/bin/env`, and `stty`. The endpoint maintainer pre-provides a Release server matching the commit under test and a dedicated daemon. Run only on authorized dedicated endpoints, keeping the existing OpenSSH, host-key, and account configuration. Missing configuration fails explicitly.
+
+Complete the following builds and test compilation outside the sampling window. Keep one Release test driver. Pick the matching remote Release server per round's version, and set `LYREL_TEST_SSH_INTERRUPT_LOCAL_SERVER` to that version's local Release `lyrel-server` absolute path. When unset, the local server built with the driver is used. Record both ends' binary SHA-256. Alternate runs on the same pair of reserved machines, pausing other builds, tests, and GPU workloads.
+
+```bash
+cargo test --release --locked -p lyrel-server --features native-ssh-tests --test remote_interrupt --no-run
+LYREL_TEST_SSH_INTERRUPT_SAMPLES=25 cargo test --release --locked -p lyrel-server \
+  --features native-ssh-tests --test remote_interrupt ssh_interrupt_and_workspace_reconnect \
+  -- --ignored --exact --nocapture --test-threads=1 > "$LYREL_SSH433_LOG" 2>&1
+```
+
+```powershell
+pwsh scripts/cargo-windows.ps1 test --release --locked -p lyrel-server --features native-ssh-tests --test remote_interrupt --no-run
+$env:LYREL_TEST_SSH_INTERRUPT_SAMPLES = '25'
+pwsh scripts/cargo-windows.ps1 test --release --locked -p lyrel-server --features native-ssh-tests --test remote_interrupt ssh_interrupt_and_workspace_reconnect -- --ignored --exact --nocapture --test-threads=1 > $env:LYREL_SSH433_LOG 2>&1
+```
+
+Each run specifies its own `LYREL_SSH433_LOG` path, preserving complete output and the real exit code. Each route runs 1 warmup, then `LYREL_TEST_SSH_INTERRUPT_SAMPLES` samples; the default `1` serves minimal functional acceptance. Formal comparison keeps every sample and p95 per round, plus ranges and failure counts across rounds. Record both ends' `git rev-parse HEAD`, system and hardware, Node/OpenSSH versions, daemon PIDs, and network conditions. Under the same conditions, first record the actual network RTT; an independently measured RTT median in milliseconds can go into `LYREL_TEST_SSH_INTERRUPT_NETWORK_RTT_MS`. `ssh_control_rtt_*` is the round-trip time of 12 production SSH control `Ping`s, including IPC and processing overhead. When no network RTT is provided, `null` is output.
+
+- Both routes use the same Linux foreground task and an `80×24` grid. The normal native SSH shell channel and the remote-daemon-held workspace PTY each run the same script. The script writes 128 lines every 16 ms, 64 bytes per line including CRLF, targeting 512,000 PTY bytes/s. The client verifies numbering and payload, and after reading line 3,072 sends `0x03` through the production pane `Input`. The isolated PTY enables `ISIG` and `NOFLSH` so Ctrl-C triggers a real SIGINT while preserving already-written output. Record each round's actual throughput and the output rate computed by the remote monotonic clock.
+- `input_to_ack_ms` is measured from just before the local `Input` send to receiving the task's ACK line. Verify every line before the ACK is complete, consecutive, and duplicate-free, the ACK's line count matches what was received, the task stops outputting after the ACK, and Bash returns status 130. Then keep waiting for the real Bash prompt and send a new command; only when its result arrives is the pane counted as usable. The metric boundary is the production pane-protocol layer.
+- `remote_receipt` comes from an independent file in this round's private remote directory. The task reads the Linux remote monotonic clock at the SIGINT callback entry and saves the file after writing the ACK. The callback time includes scheduling latency from kernel delivery to the Node callback starting. Differences are only taken within the remote clock domain; times the client obtains from terminal ACKs remain round-trip quantities. The file also records the foreground process group, task PID, and line count at handling time, verified item by item by the client.
+- Native SSH disconnects the pane client on the same local router, reattaches the same pane, and verifies the Bash PID. The remote workspace additionally does one hard reconnect: restart only this run's own local router, confirm the old stream broke, then establish new real SSH control and pane routes, verifying the same remote daemon instance/PID, workspace, tab, pane, and Bash PID. Both routes use `Snapshot` to verify the finished task's numbered lines, ACK, exit status, and probe results, then verify the new command succeeds through live `Output`. The remote workspace's `restore_to_usable_prompt_ms` includes local router rebuild, pinned reconnection, the fixture's SFTP HOME verification, replay verification, and the new command round-trip. The native shell channel's attach metric applies to the same still-running router.
+- `SSH433` JSON lines record samples, summaries, and process identities. The remote Node's `resourceUsage` includes process CPU time (µs) and peak RSS (KiB). Formal runs additionally collect CPU and memory of the local router, remote daemon, and dedicated sshd session processes by PID with OS counters. On Linux, run `pidstat -u -r -p <PID list> 1`. On Windows, poll `Get-Process -Id <PID>`'s `CPU`, `WorkingSet64`, `PrivateMemorySize64`. Preserve raw data of sampling intervals, units, and idle and loaded phases, and compare under equal workloads. GPU metrics are not applicable to this headless process chain. Actual desktop keystrokes, auto-reconnect status bars, and presented pixels must be recorded separately in a dedicated native window.
+- Native-window supplementary verification uses the same `crates/lyrel-server/tests/fixtures/remote_interrupt.mjs`. The dedicated endpoint maintainer prepares the script and private temporary directory, uses existing verified SSH configurations, and opens a native SSH pane and a remote-workspace pane through an isolated ordinary `lyrel-app`. On each route, start `stty isig intr '^C' noflsh; node <absolute task script path> 001 <new evidence file in the private directory>`, press Ctrl-C while numbered lines scroll, and check the ACK, the immediately following prompt, and the new command's output. Exit and reopen the same isolated window to verify the native SSH pane's local router attachment. When reconnecting the remote workspace, keep the remote daemon alive and check the original pane, the task's last lines, the ACK, and the new command's echo. Manual keystrokes and automated samples precise to line 3,072 are recorded separately.
+
+The current entry provides the run method. Real two-end networking, CPU/memory, native windows, and baseline/candidate comparisons still await sampling in authorized reserved environments.
+
+<a id="docker-ssh-traffic-437"></a>
+### Remote files and forwarding load in Docker (#437)
+
+Reuse #433's `LYREL_TEST_SSH_*` environment variables, pinned host key, and Release server. Use a dedicated Linux OpenSSH container with the SSH service exposed only on loopback. The Windows client uses the port mapped to `127.0.0.1`. If the client also runs in Docker, have the client container share the test-endpoint container's network namespace, and configure the `known_hosts` entry for the same public key per the SSH listen port inside it. The Linux side needs Node, Bash, `stty`, `getconf`, and `/proc`, and the test account needs a writable dedicated HOME.
+
+```bash
+cargo test --release --locked -p lyrel-server --features native-ssh-tests \
+  --test remote_interrupt traffic::ssh_workspace_traffic_during_pty_input \
+  -- --ignored --exact --nocapture --test-threads=1 > "$LYREL_SSH437_LOG" 2>&1
+```
+
+On Windows, replace `cargo test` with `pwsh scripts/cargo-windows.ps1 test`; the remaining arguments are identical. The driver warms up the native SSH pane and the remote-workspace pane once each, taking one sample each by default. Use `LYREL_TEST_SSH_TRAFFIC_SAMPLES` for the formal per-route sample size (1–25) and `LYREL_TEST_SSH_TRAFFIC_REVISION` to record both ends under test. Alternating runs on the same machine serve as the comparison, with each end's server file digest verified separately.
+
+Each round lists directories and watches through the production `RemoteHost`, verifying named change notifications and file bytes. The two production SFTP routes verify 32 MiB uploads and downloads respectively. The managed loopback forward checks the echoed 1 MiB of data chunk by chunk. While the background load runs, commands are sent through the real pane protocol and their unique echoes verified. JSONL records load overlap, throughput, SSH control round-trips, and resource snapshots of the local router, remote daemon, SSH shell parent process, and remote echo process. CPU and memory measurement spans the whole round, including the verification phase. A single sample is only a reference for correctness and time magnitude. Desktop display, GUI resources, and applicable WSL paths are sampled separately.
+
+### Standard native desktop and dual-pane full-size entry
+
+`native_ssh_surface` is an opt-in test executor; it adds no shipping feature, GUI argument, test renderer, or fake protocol. It creates a unique workspace, tab, and two-pane split tree through real remote control requests, writes standard `servers.json`/`views.json` under this run's temporary configuration, and then launches an ordinary `lyrel-app --config-dir ...`. The actual window goes through the standard machine/workspace/RootApp/TerminalView path.
+
+In addition to the SSH prerequisites in the table above, provide:
+
+| Environment variable | Contents |
+| --- | --- |
+| `LYREL_TEST_SSH_NATIVE_APP` | The absolute path of the same-commit, already-built local `lyrel-app` |
+| `LYREL_TEST_SSH_NATIVE_OUTPUT` | An existing absolute evidence directory owned by this task; the executor only creates a unique subdirectory under it |
+| `LYREL_TEST_SSH_NATIVE_SCENE` | `frames`/`partial`/`playback`/`mutations`/`relative`/`capacity` |
+
+Obtain desktop-operation permission first, then execute; this command opens a real window and waits up to 1800 seconds:
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests --test native_ssh_surface \
+  native_ssh_graphics_standard_app_surface -- --ignored --exact --nocapture --test-threads=1
+```
+
+`NATIVE_SSH_SURFACE` outputs the unique evidence directory; `session.json` records the exact daemon instance/PID, build/dialect, endpoint conditions, workspace/panes, and the local isolated HOME. Never treat the manifest's "launch succeeded" as pixel evidence. Control **only these two owned panes** by atomically writing `request.json` into that directory, incrementing `serial` each time and waiting for the corresponding `ack.json` confirmation:
+
+```json
+{"serial":1,"action":"input","pane":0,"input":"load\n"}
+```
+
+- `input` sends the specified `pane: 0|1` command verbatim; after both panes' loads complete, send `start\n` to each. `capacity` uploads and runs `scripts/kitty-capacity.mjs --pane 0|1` verbatim, a fixed 60 distinct `1920×1080` raw RGBA frames per pane, including fixed seed/frame-ID barcodes. No smaller substitute may be passed. Read the real `KITTY_CAPACITY_STATE` in `pane-0.pty.log`/`pane-1.pty.log`, requiring `uploads=60` and `rawBytes=497664000` on both sides; any `ENOSPC` is an acceptance failure.
+- `sample` plus `label` (ASCII alphanumeric or `-`) writes the actual SSH pane-protocol cumulative counters: `graphics_bytes`, `resource_pixel_bytes`, `resource_packets`, `select_packets`. Sample `before-load` before loading starts, `loaded` after both panes finish loading, and `steady` after playback stabilizes; the steady delta must show no new Resource pixels while Select keeps growing. It measures the graphics-protocol payload in the real SSH channel, does not claim to include TCP bytes with encryption framing, and never substitutes sender stdout counts for network observation.
+
+`partial` and `frames` reuse the same `scripts/kitty-frames.mjs`, sending `partial\n`, `edit\n`, `root-edit\n` in sequence—not another shrunken media implementation; `mutations` reuses #143's `compose`/`replace`/`edit`/`current-delete`/`delete-first`/`delete-last`/`delete-only`/`loading`/`append` commands.
+- The sampler is a read-only Observe, reporting only `rows=0`; it controls no resize and keeps no graphics visible; a pause after closing all ordinary GUIs is never disguised by the sampler as visible. Hidden panes, tab/screen switches, scrolling out and back, relative/virtual chains, and remaining intervals must still be observed item by item through the normal UI path.
+- `reopen` restarts the ordinary app only after the old owned GUI process has genuinely exited; it does not restart the sender. After sending `quit\n`, the wrapper keeps the shell of the same real PTY, making it easy to verify the sender has stopped and recovery still comes from the same daemon. You can then send `restart-router` followed by `reopen` to check the local router's hard rebuild; this operation does not stop the Linux daemon.
+- `stop` ends the executor, retiring only the GUI/workspace/panes/producer directory and local router it created; the evidence directory is kept. Never deliver commands to a user's installed windows, daemons, or HOME.
+
+Native records must also include the Windows/macOS versions, Linux/OpenSSH/Node and both builds, the window's display/scaling/font, connection conditions, actual image identities and cards/geometry, and the full-GUI-close and fresh-reopen process. Record the time spans of initial loading and steady, CPU/GPU/memory peaks, and the actual presentation cadence; static screenshots, headless paint claims, and Select packet counts prove nothing about ~60 fps. MacBook Air M5 and official-agent cross-SSH combinations keep their own prerequisites and cannot be substituted by ordinary graphics results from Windows/WSL; the second-level nested endpoint must be run for real with independent credentials/pinned pins, as this time—`--skip nested_ssh` never counts as passing.
+
+**2026-10-31 pre-upgrade integration record:** Windows `10.0.26300` connected through the production native SSH router to a dedicated OpenSSH endpoint on WSL2 Linux `6.18.54.1-microsoft-standard-WSL2`; both sides were `0.3.0`, pane `17`/control `16`, with remote Node `22.22.1`. Four basic transport and four rooted consumer cases all passed, covering animation/partial/compose/delete, relative/Unicode shared versions, hidden and detached changes, fresh restore, capacity/cancellation/incompatible peer, and Linux file/temp/POSIX-shm. Then, with an independent private key/pinned pin on Linux and a real `/usr/bin/ssh -tt -F /dev/null` second-level endpoint, `native_ssh_graphics_nested_ssh_refuses_indirect_and_preserves_direct` was executed explicitly: all indirect media fail-closed, direct RGBA succeeded, and the desktop's same-named file was unchanged. The standard GUI's relative scene actually displayed direct/relative/crop/virtual-child; after closing, a fresh GUI restored the same graphics with no increase in wire Resource pixels. The mutations scene actually displayed the green composed rectangle, the blue replaced rectangle, delete-all, and the loading append.
+
+The capacity scene had two remote Linux PTYs each accept 60 raw RGBA frames of 1920×1080, displayed simultaneously by the Windows standard GUI. Each pane started at `resource_packets=60`, `resource_pixel_bytes=497664000`; steady and fresh-steady showed only Select growth, with Resource packets and pixels both flat. After closing the entire GUI, a fresh process restored both images after full replay/decoding, and both disappeared after delete. What this proves is retained-frame wire behavior and native display; Select counts are not treated as SSH 60 fps presentation proof. For the local Windows WGC image-change rate and the still-missing PresentMon evidence, see [capacity and native presentation measurement](/en/getting-started/concepts/#dual-pane-1080p-capacity-and-native-presentation-measurement-146). An empty graphics replay carries no `Screen`; the sampler confirms subscription via the first real PTY Snapshot/Output and never injects fake graphics messages. The second-level nested endpoint passed as described above; official-agent cross-SSH combinations were not executed, and macOS (#152) is deferred.
+
+The following `0.2.1`/pane `15` entries are historical baselines and cannot replace the current results above.
+
+**2026-10-25 verified pane `15` automation:** Windows `10.0.26300` → WSL2 Ubuntu
+`26.04.1 LTS` (Linux `6.18.54.1-microsoft-standard-WSL2`, Node `22.23.4`);
+local and remote servers both `0.2.1`, actually negotiating pane `15`/control `16`.
+One real transport case and two rooted GPUI consumer cases passed, covering direct placement,
+Unicode placeholders, crop/replace/delete, scrolling and screen, limited-budget refusal/history hints,
+fresh restore after a local router restart, and the same remote daemon/producer with unchanged send counts.
+Ordinary input remained usable after over-limit requests; remote files/shared memory never misread local same-named paths.
+This round re-executed the same code against integration `a75257d`: transport 1 case and rooted consumer 2 cases all passed; remote state checks confirmed `0.2.1`/pane `15`/control `16`, then this round's isolated daemon and SSH service were stopped.
+
+A plain SSH started directly inside a local terminal also cannot borrow a local parent process in the same process group to read local image paths. An independent Linux CLI/PTY/real-OpenSSH smoke verified: under the same foreground process group, the local query succeeded, the remote query with a command returned `ENOTSUPPORTED:Host-local transfer unavailable`, and an independent local query after the SSH exit succeeded again; when the source cannot be determined, indirect media is refused. Remote programs should still prefer transferring pixels or PNG directly; this is not a compatibility guarantee for arbitrary multi-level proxy chains.
+
+The rooted automation above is not native GPU evidence. Separately, in an isolated native window on Windows `10.0.26300`/RTX 5080 at 100% display scaling/`Consolas 15`, the production native SSH router connected to a dedicated OpenSSH endpoint on WSL2 Linux (pinned ed25519 fingerprint, temporary HOME/SFTP/keys, no system service installed). Both ends were `0.2.1`/pane `15`/control `16`, and the Windows GUI included this round's decode-capacity fix; it actually displayed direct/Unicode/alpha images, colors updated after a complete upload-and-placement replacement, and no ghosting remained after deletion.
+
+After closing the GUI and stopping the local router, a new GUI PID `56088` resumed the same remote daemon PID `33649`/shell PID `33736`; the sender had exited, the send record was still `67 bytes`, and both original images were restored with no retransmission. Separately, on a real remote PTY, `node kitty-pressure.mjs --images 24 --width 3840 --height 2160 --path mixed --mode history --delay 100` was executed; the window showed the trailing images, and ordinary input was reachable afterwards. Remote CPU/GPU peaks were not sampled this round. macOS → Linux, remote official omp, and complete platform acceptance remain unfinished; #46/#47 are not closed on this basis.
+tmux/screen, multi-level relaying, Linux desktop UI, and mobile access are outside this compatibility commitment.
+
+<a id="copying-a-remote-image-to-this-machine"></a>
+## Copying a remote image to this machine
+
+Programs on an SSH host can use the OSC 5522 clipboard protocol to write PNG, JPEG, GIF, or WebP images
+into the system clipboard of the machine running Lyrel. Enable
+**Advanced → Security → Remote clipboard images** for that saved host first. This feature is off by default; otherwise any program that can output
+terminal content could replace your clipboard contents.
+
+You can install the following Python script on the remote host as `lyrel-copy-image`:
+
+```python
+#!/usr/bin/env python3
+import base64
+import os
+import pathlib
+import re
+import select
+import secrets
+import sys
+import termios
+import time
+import tty
+
+path = pathlib.Path(sys.argv[1])
+mime = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}.get(path.suffix.lower())
+if mime is None:
+    raise SystemExit("supported formats: png, jpg, jpeg, gif, webp")
+
+data = path.read_bytes()
+if len(data) > 16 * 1024 * 1024:
+    raise SystemExit("image exceeds lyrel's 16 MiB clipboard limit")
+
+osc, st = b"\x1b]5522;", b"\x1b\\"
+encoded_mime = base64.b64encode(mime.encode())
+request_id = secrets.token_hex(8)
+out = sys.stdout.buffer
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+status = None
+try:
+    tty.setraw(fd)
+    rid = request_id.encode()
+    out.write(osc + b"type=write:id=" + rid + st)
+    for offset in range(0, len(data), 4096):
+        chunk = base64.b64encode(data[offset:offset + 4096])
+        out.write(
+            osc + b"type=wdata:id=" + rid + b":mime=" + encoded_mime + b";" + chunk + st
+        )
+    out.write(osc + b"type=wdata:id=" + rid + st)
+    out.flush()
+
+    reply = bytearray()
+    pattern = re.compile(
+        rb"\x1b\]5522;type=write:status=([A-Z]+):id=" + rid + rb"\x1b\\"
+    )
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], deadline - time.monotonic())
+        if not ready:
+            break
+        reply.extend(os.read(fd, 4096))
+        match = pattern.search(reply)
+        if match:
+            status = match.group(1).decode()
+            break
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+if status != "DONE":
+    raise SystemExit(f"clipboard write failed: {status or 'timeout'}")
+```
+
+Run `lyrel-copy-image screenshot.png`. Protocol-conforming senders can include an OSC 5522
+request ID and wait for Lyrel's `DONE`, `EPERM`, `EINVAL`, or `ENOSYS` response.
+Clipboard control packets are never kept in the scrollback buffer and never replayed after reconnecting.
+
+<a id="authentication-prompts"></a>
+## Authentication prompts
+
+Password, key-passphrase, and two-factor prompts appear as overlays inside the pane, with a
+**Remember (Keychain)** option where applicable.
+
+Manual SSH text is parsed by `ssh_connect::input`; `ssh_connect`'s window adapter handles alias overriding, credential handoff, and native pane opening—
+the parser never dials, never saves configuration, and never becomes part of the workbench root module. Whole-workspace connections to already-known remote machines are owned by
+`remote_workspace::connection::WindowConnection`, which holds window-level attempt identities, separate from a single native SSH pane's session lifecycle.
+Both entries continue to reuse the existing `SshPrompt`, and shared machine connections remain supervised by `RemoteLinks`; cancelling authentication never creates a second connection or terminal.
+
+
+GSSAPI is only available in Unix builds with the `gssapi` feature enabled, using the system Kerberos credentials;
+tickets are never stored in the Lyrel configuration or keychain. Linux source builds need the Kerberos development libraries
+(Ubuntu's `libkrb5-dev`), and `LIBGSSAPI_IMPL=mit` explicitly selects the MIT implementation.
+Verification needs a real SSH service with `gssapi-with-mic` enabled and valid local tickets; ordinary unit tests or
+ignored cases do not prove this path works. Maintainers can set `LYREL_LIVE_SSH_HOST`, `LYREL_LIVE_SSH_USER`, and `LYREL_LIVE_SSH_PORT`
+in an isolated `KRB5_CONFIG`/`KRB5CCNAME` environment to explicitly run the existing live case:
+
+```bash
+cargo test --locked -p lyrel-core --features gssapi \
+  daemon::ssh::tests::live_gssapi_connects_and_opens_a_channel -- --ignored --exact
+```
+
+That live case disables ordinary host-key verification and is only suitable for maintainer-controlled isolated services; it cannot be used as
+host-trust-policy proof. Security regressions complete the real handshake matrix with a temporary `known_hosts` separately.
+
+<a id="host-keys"></a>
+## Host keys
+
+By default, host keys are verified against `known_hosts`. On first connect you are asked to confirm the fingerprint;
+if a key **changes**, a more prominent prompt requires typing `yes` to override—
+because a changed key deserves exactly that caution.
+
+**Settings → SSH → Security → Verify Host Keys** turns off ordinary key matching and the first-trust prompt,
+but it does not exempt `@revoked` revocation records. Verification is on by default; declining or cancelling writes no new trust.
+
+Under "Security" there is also an option: the **warn before closing** toggle for active connections, off by default.
+
+<a id="reconnecting"></a>
+## Reconnecting
+
+<kbd>⌘ ⇧ R</kbd>—or *SSH: Reconnect* in Search Everywhere—restarts the session in the current pane.
+Handy after your laptop sleeps or the network changes.
+
+<a id="what-is-not-supported"></a>
+## What is not supported
+
+- No fallback to the system `ssh` binary
+- No `Match` or `canonicalize*` directives from `~/.ssh/config`
+- GSSAPI directives in `~/.ssh/config` are unsupported. Unix builds with the `gssapi` feature can choose **GSSAPI** in the "Authentication" field, using the system Kerberos credentials.

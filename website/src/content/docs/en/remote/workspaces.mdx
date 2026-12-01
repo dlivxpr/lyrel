@@ -1,0 +1,222 @@
+---
+title: "Remote Workspaces"
+description: "The whole workspace lives on another machine—files, repositories, panes, and git all stay there."
+sidebar:
+  order: 4
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+An SSH pane runs a shell on a remote machine. A **remote workspace** goes further: Lyrel runs a server on the remote machine and points the entire workbench at it. Tabs, splits, the file tree, the git panel, diff overlays, the process list—everything comes from the remote machine and is rendered here.
+
+Nothing is synced or copied. The repository stays where it is.
+
+### Whole-machine CPU / memory
+
+The global status bar of the terminal workflow shows the whole-machine CPU/MEM of the remote host the current workspace belongs to.
+The desktop requests the remote daemon through the already-established `RemoteHost` control connection; Windows, macOS, and Linux servers all sample in the background on their own hosts,
+never reading desktop processes or pane process trees. CPU is the busy rate across all logical cores normalized to 0–100%; MEM is the system-defined ratio of used physical RAM, excluding swap.
+Hover to see the actual hostname reported by the server and the used/total GiB.
+
+The first sample needs to establish a CPU baseline; connecting, reconnecting, disconnected, server-without-metrics, and sampling-failure all have explicit states—never replaced by 0% or local data.
+When switching from local to remote, back from remote to local, or between two remote machines, the old host's numbers never hang under the new host's name.
+Switching tabs, focusing the PiP, or focusing a terminal pane within the same workspace does not change what is measured. Multiple windows on the same host share sampling, and polling stops after the last terminal workflow for it is gone.
+
+The metrics use the `host-metrics-v1` capability and messages available since control v16; control is currently v24. The pane protocol evolves independently and is currently v20. For the protocol split, see [Architecture](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc).
+Reconnecting re-verifies the server instance and rejects results that arrive late from the old connection. When the capability is missing, the normal control connection is kept and only the metrics are marked unavailable.
+
+
+<a id="connecting"></a>
+## Connecting
+
+<Steps>
+1. **Open the "New Workspace" form**
+
+   Press <kbd>⌘ ⇧ N</kbd>, or click the button at the bottom of the switcher (<kbd>⌘ ⇧ O</kbd>). The form's host dropdown lists *This Machine*, every saved SSH profile, aliases from `~/.ssh/config`, and all WSL distributions on Windows—when the list is long, type to filter it.
+2. **Choose a machine**
+
+   Lyrel connects with the same SSH stack as everything else, so profiles, keychain credentials, and jump hosts all apply. For a machine not yet connected, the connection is established first, then a workspace is created in its home directory.
+3. **Approve the first install when prompted**
+
+   If the target already has a usable matching program or a same-protocol server that can be taken over, Lyrel reuses it. When a first install is needed, Lyrel selects and verifies the assets first, then shows the target path, version, size, source, and SHA-256. When SSH lacks a matching bundled asset, the download may happen before confirmation. Only after you confirm are the installation files written to the target host.
+
+   No sudo is needed. Later upgrades can reuse the earlier install consent. When no matching asset exists, installation stops and shows the reason.
+4. **Open the workspace**
+
+   From then on, that machine's workspaces appear in the switcher's flat list alongside local ones, each row carrying the machine name and connection state; opening a new workspace works exactly as it does locally.
+</Steps>
+
+### Window connection vs. machine connection responsibilities
+
+`WindowConnection` in `src/ui/remote_workspace/connection.rs` owns the state and transitions of a window's manual connections and deferred workspace creation.
+The `connect_to_host` entry captures the `HostChoice` and a non-reused `AttemptId`; connection results and install/authentication polling only affect the attempt still waiting.
+The switcher only reads `ConnectionState` to display progress, errors, and the target machine, and ends the window flow through directed retirement/error-close interfaces—
+it never rewrites connection state directly. Closing the switcher still only clears failure displays without interrupting an ongoing attempt; entering a remote workspace or disconnecting a specified machine ends the corresponding window flow.
+
+The connection adapter still uses the original route, background SSH dialing, and install-consent paths. Successful results reuse `HostLinks`, the workspace-list mirror, and the existing store sync
+without rebuilding existing terminals; failures keep the original error and protocol-mismatch handling. For attempts already retired or replaced, late results cannot replace the current target,
+consume another machine's creation intent, or reopen workspaces; install progress is still cleaned up when the background task ends.
+
+`RemoteLinks` continues to exclusively own supervision, reconnection, takeover, and pane reattachment of shared machine connections, and is not replaced when any window flow ends.
+Authentication still reuses `SshPrompt`, the shared machine-level `AuthSheetQueue`, and the original abandoned-request checks; answering, cancelling, and focus return all travel the same path.
+The window-connection owner builds no separate authentication queue, stores no credentials, and never receives the entire mutable workbench as a capability interface.
+
+### The deferred-creation lifecycle
+
+The switcher keeps exclusive ownership of filtering, host selection, the form, and display; when there is no connection yet, it hands the user-confirmed target machine and name to
+`WindowConnection::queue_create`. The owner privately holds pending/parked intents; no second copy is kept in the window root or the switcher.
+A successful `complete` first verifies the `AttemptId`, then consumes only one intent for the same target, pending before parked;
+the returned `ConnectionOutcome::Connected` hands the consumed intent to the existing workspace creation, naming, and focus adaptation.
+Workspace identity is still assigned at the original creation entry; pane placement, session lifecycle, and tree sync are not rebuilt by the connection owner.
+
+When actual dialing fails, an ordinary failure discards the matching pending; a protocol-dialect mismatch moves it to parked, awaiting a server replacement.
+A route precheck failure before dialing still only records the connection failure without discarding the creation request. `server_replaced` returns the reconnect choice only for the same machine's parked intent;
+unrelated connections and late results can neither consume nor clear the current intent, and no new retry policy is added.
+Changing the form selection itself never rewrites an already-submitted target. The single pending/single parked slots remain: explicitly submitting a new B replaces pending;
+if B itself hits a dialect rejection, parked is replaced by the original rule rather than implicitly growing a multi-machine creation queue.
+
+Closing the switcher only clears failure displays—it neither stops an ongoing attempt nor deletes parked intents. Entering a remote workspace still only retires the current attempt;
+explicitly disconnecting the target machine clears that machine's pending/parked together, and explicitly dismissing the rejection prompt abandons that machine's parked intent.
+Late or duplicate results cannot re-consume intents; machine recovery, shared reconnection, and pane reattachment remain entirely `RemoteLinks`' responsibility.
+
+Pane creation and waiting workspace creation are two different lifecycles: `WindowConnection` accepts only machine connections and creation intents
+and never replaces `PendingPane`'s spawn/attach owner. The window's `app/pane_binding.rs` receives the already-determined workspace route,
+owner, and target slot, and starts the original pending flow through a weak window lease; result collection is still verified by `take_installation` against the workspace and slot Entity.
+Switching tabs does not redirect a pane being created; after closing or replacing a slot or leaving its workspace, late results are not allowed to land in the new position.
+A legitimate background landing only replaces its own slot; only while that pending slot still holds focus does the root hand focus to the new terminal.
+Failures keep showing the original recovery controls, and attach-only only attaches to an existing pane; shared reconnection, session identity, and resume policy have not moved into the window adapter.
+
+
+
+<a id="what-gets-installed"></a>
+## What gets installed
+
+| | |
+|---|---|
+| **Contents** | Unix/WSL: a standalone `lyrel-server`; Windows: the server, the pinned paired ConPTY, and required licenses |
+| **Unix/WSL location** | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
+| **Windows OpenSSH location** | `AppData\Local\lyrel\bin\lyrel-server-c<control>p<protocol>.exe` under the user profile directory |
+| **Permissions** | No extra privileges. No sudo, and nothing is written outside the home directory |
+| **Hosts** | Linux (x86-64 or aarch64), macOS (Apple silicon), and Windows OpenSSH (x64) |
+
+The Linux binary is fully statically linked against musl, so it runs on any distribution regardless of glibc version. The macOS binary only links libraries every Mac already has. Either way, nothing else is installed.
+
+Binaries are named after the communication protocol version they speak. When client and server protocols mismatch, Lyrel installs the matching version. The app version does not reset IPC protocols; control is currently v24 and pane v20, corresponding to `lyrel-server-c24p20`, plus `.exe` on Windows. Control connections use `--stdio`, pane connections use `--stdio --pane`, and both bridge to the daemon that owns the sessions.
+
+SSH prefers bundled programs next to the client: `server/`, the client directory itself, and macOS's `Resources/server/`; only when no matching asset exists does it download from `https://github.com/dlivxpr/lyrel/releases/download/v<version>/`. The Linux assets are `lyrel-server-linux-x86_64-musl` or `lyrel-server-linux-aarch64-musl`, macOS is `lyrel-server-macos-aarch64` (Apple silicon only), and Windows is `lyrel-server-windows-x86_64.zip` (x64 hosts only; ARM64 hosts are refused). Downloads must pass the same release's `checksums.txt` SHA-256 verification; a missing release, matching package, checksum, or a failed verification all abort the install—no guessing other platforms' assets, no falling back upstream. The uploaded temporary program must also report the matching control/pane protocols before it is published to the final path and started.
+
+The Windows ZIP's flat contents are fixed as `lyrel-server.exe`, `conpty.dll`, `OpenConsole.exe`, `LICENSE-ConPTY.txt`, and `LICENSE.txt`. The client rejects missing pieces, extra files, unsafe paths, links, duplicates, or decompression-integrity errors; the complete temporary content is uploaded first and the program protocol verified, then the companion files and the server are placed into the same `bin/` directory in order. An old single-exe install or missing companions triggers repair; a running daemon needs a restart before it can use the new companions. The daemon re-verifies the official pinned digests before creating panes and never falls back to the system terminal host.
+
+The Windows stable package's `server/` ships only the x86-64 Linux musl server. WSL takes assets only from the local machine. When another supported architecture is needed, `LYREL_BUNDLED_SERVER_DIR` can point to a local directory containing the matching asset names. When the matching file is missing, `MissingBundled` is reported along with the search locations.
+
+Windows OpenSSH probing, uploading, and launching use Windows paths and PowerShell adaptations and require no POSIX tools; SFTP and the login shell must see the same filesystem. If OpenSSH's `DefaultShell` runs WSL while SFTP points at Windows, installation refuses that mixed layout and explains why.
+
+A Unix SSH host's login shell may be fish. The installer hands startup, running-daemon probing, and stop scripts to `sh`; single quotes and backslashes in paths are preserved across the login shell and the inner scripts; the user's login shell and startup configuration are never modified. A restart only selects lyrel servers with a standalone `--daemon` argument, skips the same program's `--stdio`/pane bridges, and stops daemons left over from old protocol dialects. If the login shell refuses to launch the command at all, the error immediately preserves the remote exit status and shell stderr instead of waiting for a not-yet-started daemon to time out; failures of an already-started process still use the existing launch-log diagnostics.
+Hosts without `/proc` identify the standalone `--daemon` argument via `ps`. Other options may appear between the program path and the argument, such as `lyrel-server-c24p20 --config-dir <default config directory> --daemon`. `--daemonish` and same-named fragments inside paths are not daemon arguments.
+
+The Windows background server is still started off the SSH session via WMI: when PowerShell 7 or newer is found on the target host's PATH, its absolute path runs the supervisor; when an app execution alias or shim carries no version metadata, the actual runtime version and install directory are queried first, so an installed PowerShell 7 is not mistaken for absent. When no 7+ is found, the system Windows PowerShell 5.1 is used and no extra runtime is installed. The hidden `cmd.exe` created by WMI only invokes this chosen interpreter, preserving the launch log, exit code, and original session environment; entry-resolution or post-selection launch failures error explicitly, with no silent retry of other interpreters and no changes to system security policy.
+
+Lyrel uses independent configuration, credentials, sessions, launch logs, temporary files, and process identities. Connecting, restarting, replacing, and cleaning up only ever touch Lyrel; it never looks for or imports other products' data, nor terminates processes by other products' server names. Refreshing remote agent hooks only recognizes Lyrel program entries; other products and user hooks in shared agent configurations are preserved and never taken over just because they also use the `agent-hook` subcommand.
+
+<a id="reattaching"></a>
+## Reattaching
+
+Remote workspaces double the value of persistence: panes keep running on the remote machine whether or not your laptop is awake, and you can reconnect from another client.
+
+The status bar at the top of the window shows the connection's current state—*Connecting*, *Reconnecting (attempt 3)*, *Disconnected*, or *Taken over by someone else*. Reconnecting happens automatically; if the workspace has been taken over by another client, the interface clearly shows the taker's name instead of fighting for control.
+
+Automatic reconnection only retakes control when nobody holds the workspace; your window having stayed open does not mean you can reclaim a workspace another client is using.
+To take control actively, use **Take Back**. Explicitly disconnecting a machine and connecting again, or closing the workspace window and reopening it, still counts as a user-initiated takeover.
+
+### Layout-sync responsibilities
+
+The layout in a window is first projected by `src/ui/tree_sync/projection.rs`, which projects the borrowed tab set, active positions, and workspace identity into
+`desired.rs`'s `DesiredTab`/`DesiredNode`. The projection reads real panes and dormant layouts; it holds neither the whole workbench
+nor a copy of the machine snapshot. Client-native SSH panes in a remote window never enter the remote machine tree; their presentation is still kept by the existing scoped sidecar.
+
+The existing `diff` in `reconcile.rs` is the only ordered-operation planning entry: it updates the passed-in window-level `WsMirror` directly,
+preserving the existing order—migrate panes first, then handle old tabs, finally create new tabs—as well as the existing rules for presentation restore and split materialization.
+Only `Full` may remove explicitly closed tabs and sync the complete ordering/active page; `Additive` keeps tabs the window has not yet learned about.
+Tabs still being created or that failed to rebuild are held, and tabs absent from the window but not explicitly closed are never treated as deleted.
+
+`lifecycle.rs`'s `WindowSync` exclusively owns the window-sync private state and transition rules: the queue, in-flight batches, epochs, restore obligations,
+retry counts, explicit closes/retirements, and unrebuilt tabs. It only receives desired projections, identities, and real rebuild results—
+never the whole mutable workbench. `tree_sync.rs` handles the existing control connection and GPUI window adaptation: scheduling background requests,
+handing accepted restore results to the real window, and feeding the actually rebuilt tab identities back to the owner.
+
+Each in-flight batch independently holds the retirements it has issued; a late failure still processes that batch's machine-unaccepted closes
+but cannot empty a new epoch's queue. Restoring and re-entering the same workspace use non-reused epochs;
+old primes, restore results, and retries no longer have any right to change subsequent requests. New tabs or local pane/presentation saves during a restore
+make `Replace` yield to the user's new work; coordination triggered only by connections or retries is never treated as a local edit.
+Restore failure, partial rebuilds, stale links, unrebuilt tabs, and still-spawning panes all grant no delete permission;
+only explicitly closed intents allow closing the corresponding machine tab, and held still constrains ordering and active-page sync.
+
+`MachineMirrors` continues to independently hold machine-level mirrors and local-write replay under in-flight snapshots; it is not merged with window-level mirrors
+and is not a second planner. The primary's machine identity and the scoped-sidecar identities of client-native SSH panes
+continue to be distinguished by the original projection/presentation channels; reconnect and restore never promote a sidecar pane to a primary pane.
+
+### Isolated multi-client and reconnection acceptance
+
+The following steps are for actual acceptance runs; they do not claim to have been executed or passed. Record the commit, platform, config directory, and the observed pane/tab identities.
+
+1. Set `LYREL_CONFIG_DIR` to a fresh temporary directory so the GUI, CLI, and daemon of the same acceptance run all point at it.
+   Start `lyrel-server --daemon --config-dir <temp dir>`, then
+   `lyrel-app --config-dir <temp dir>`; do not use an installed instance or existing user sessions.
+2. In the GUI, create two named tabs, split them, adjust the ratios, and set one pane to picture-in-picture or parked.
+   From a second client in the same isolated environment, run `lyrel --json ls` and record the workspaces', tabs', and panes' identities and counts.
+   Close the GUI and reopen it; verify the same panes reattach, names/order/presentation persist, and actually type commands to check focus.
+3. Connect a dedicated remote test account to an isolated server, temporarily interrupt that test connection, then restore it.
+   While the restore is in progress, create a new tab and modify an existing pane's presentation; confirm the late restore did not replace the new work
+   and the second client still sees every machine tab not explicitly closed. Switching workspaces during a restore must not delete un-rebuilt layouts.
+4. On this dedicated test server, perform the restart operation offered by the interface; confirm recovery works after the daemon instance changes
+   and that the old batch's failure does not empty new edits. Restarting ends the shells hosted by that test server—never substitute a production account.
+   Also check a window mixing remote/native SSH panes to confirm primary and scoped-sidecar pane identities are not crossed.
+5. Explicitly close a tab from the GUI and reopen it; confirm normal close/remember-close behavior is not blocked by restore protection.
+   Record separately the items that succeeded, failed, were not covered on the platform, or lacked real-SSH prerequisites; finally, only exit the isolated processes started for this run.
+
+<a id="deleting-a-profile"></a>
+## Deleting a profile
+
+Deleting an SSH profile removes every local workspace entry connected through that profile. The confirmation dialog shows the profile's endpoint and the number of entries that will be removed together; the profile's keychain credentials are deleted too. Only bookmarks on this machine are affected—sessions on the remote machine keep running; after reconnecting to that machine with a new profile, its workspaces reappear in the switcher from the machine's own list.
+
+Entries with an active connection or one being established are not removed immediately; they enter a parked state once the connection drops: they no longer auto-reconnect, keep the connection-route name that created them instead of falling back to an internal id, and their switcher entries offer a **Remove Entry** action. The corresponding sessions are still running on the remote machine, waiting to be reached through a new profile.
+
+<a id="keeping-the-server-current"></a>
+## Keeping the server current
+
+You may run into these two dialogs:
+
+<details>
+<summary>Update the Lyrel server on “devbox”?</summary>
+
+That machine is serving sessions with a build whose protocol this client cannot use. When this dialog appears, Lyrel has already installed the matching server, but your sessions are still hosted by the server that was already running. **Update Server** replaces it and **ends every session it hosts**—including sessions not shown in the current window. Cancelling leaves the machine as it is.
+</details>
+
+<details>
+<summary>Restart the Lyrel server on “devbox”?</summary>
+
+This deliberately has the same consequence: every shell hosted by that server on the machine ends. Workspaces and layouts are preserved and come back with new shells after recovery.
+</details>
+
+<Aside type="caution">
+  If several people share Lyrel through the same remote account, both operations terminate the sessions hosted by that account's server. Lyrel states the consequences explicitly before either operation—read them carefully. Other products' servers are out of scope for these operations.
+</Aside>
+
+<a id="what-a-remote-pane-cannot-do"></a>
+## What a remote pane cannot do
+
+- **Fork an agent session.** Fork commands run against *local* agents, so Lyrel does not offer this operation.
+- **Transfer oversized files through the file panel.** Drag files onto the file tree to upload them; right-click a file or folder → **Download** to copy it into this machine's Downloads folder (directories download recursively, with numbering to avoid overwrites, same as [SFTP](/en/remote/sftp/)). Transfers in both directions are limited by the single control-frame capacity, roughly 63 MB per file; beyond that, the panel explains why and points you to SFTP, `scp`, or `rsync`.
+
+<a id="from-the-cli"></a>
+## From the CLI
+
+```bash
+lyrel machine ls              # this machine and every connection the server holds
+lyrel -m devbox ls            # route any command to a connected machine
+lyrel -m devbox run -- cargo test
+```
+
+`-m` matches either the full connection key (`me@devbox:22`) or just the hostname. It uses connections the local server *already* holds—it never creates one; when nothing matches, it tells you plainly instead of guessing. Connect from the switcher first.
+
+[CLI overview →](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/overview.mdx)
