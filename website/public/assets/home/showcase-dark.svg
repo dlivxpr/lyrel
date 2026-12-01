@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" role="img" aria-labelledby="lyrel-showcase-title">
+  <title id="lyrel-showcase-title">Lyrel workbench structural overview: tab rail, split terminal panes, side panel, status bar</title>
+  <rect width="1200" height="760" fill="#18181A"/>
+  <rect x="0" y="48" width="216" height="668" fill="#1E1E20"/>
+
+  <!-- hairlines -->
+  <line x1="0" y1="48.5" x2="1200" y2="48.5" stroke="#ECECED" stroke-opacity="0.16"/>
+  <line x1="216.5" y1="48" x2="216.5" y2="716" stroke="#ECECED" stroke-opacity="0.16"/>
+  <line x1="952.5" y1="48" x2="952.5" y2="716" stroke="#ECECED" stroke-opacity="0.16"/>
+  <line x1="0" y1="716.5" x2="1200" y2="716.5" stroke="#ECECED" stroke-opacity="0.16"/>
+  <line x1="584.5" y1="48" x2="584.5" y2="716" stroke="#ECECED" stroke-opacity="0.10"/>
+  <line x1="952" y1="84.5" x2="1200" y2="84.5" stroke="#ECECED" stroke-opacity="0.10"/>
+
+  <!-- window chrome -->
+  <path transform="translate(18 13) scale(0.115)" fill="#ECECED" d="M28 25H49V64C49 85 58 97 75 97S101 85 101 64V25H122V65C122 98 104 119 75 119S28 98 28 65Z M67 26H83V76H67Z"/>
+  <g fill="none" stroke="#ECECED" stroke-opacity="0.38">
+    <rect x="48" y="16" width="16" height="16" rx="4"/>
+    <rect x="74" y="16" width="16" height="16" rx="4"/>
+    <rect x="100" y="16" width="16" height="16" rx="4"/>
+    <rect x="1114" y="16" width="16" height="16" rx="4"/>
+    <rect x="1140" y="16" width="16" height="16" rx="4"/>
+    <rect x="1166" y="16" width="16" height="16" rx="4"/>
+  </g>
+
+  <!-- left rail: workspace switcher -->
+  <circle cx="30" cy="76" r="10" fill="none" stroke="#ECECED" stroke-opacity="0.42"/>
+  <rect x="48" y="71.5" width="88" height="9" rx="4.5" fill="#ECECED" fill-opacity="0.30"/>
+
+  <!-- left rail: group 1 -->
+  <rect x="20" y="116" width="56" height="6" rx="3" fill="#ECECED" fill-opacity="0.22"/>
+  <g>
+    <circle cx="27" cy="144" r="6" fill="#ECECED" fill-opacity="0.26"/>
+    <rect x="41" y="140" width="96" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+  </g>
+  <g>
+    <rect x="12" y="156" width="192" height="24" rx="7" fill="#ECECED" fill-opacity="0.08"/>
+    <circle cx="27" cy="168" r="6" fill="#ECECED" fill-opacity="0.34"/>
+    <rect x="41" y="164" width="110" height="8" rx="4" fill="#ECECED" fill-opacity="0.42"/>
+    <circle cx="192" cy="168" r="3" fill="#4CC27A"/>
+  </g>
+  <g>
+    <circle cx="27" cy="192" r="6" fill="#ECECED" fill-opacity="0.26"/>
+    <rect x="41" y="188" width="84" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+  </g>
+
+  <!-- left rail: group 2 -->
+  <rect x="20" y="240" width="64" height="6" rx="3" fill="#ECECED" fill-opacity="0.22"/>
+  <g>
+    <circle cx="27" cy="268" r="6" fill="#ECECED" fill-opacity="0.26"/>
+    <rect x="41" y="264" width="104" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+  </g>
+  <g>
+    <circle cx="27" cy="292" r="6" fill="#ECECED" fill-opacity="0.26"/>
+    <rect x="41" y="288" width="78" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+  </g>
+
+  <!-- pane A -->
+  <rect x="240" y="76" width="20" height="8" rx="4" fill="#ECECED" fill-opacity="0.46"/>
+  <rect x="268" y="76" width="128" height="8" rx="4" fill="#ECECED" fill-opacity="0.46"/>
+  <rect x="240" y="100" width="300" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="240" y="120" width="248" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="240" y="140" width="312" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="240" y="160" width="180" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="240" y="192" width="20" height="8" rx="4" fill="#ECECED" fill-opacity="0.46"/>
+  <rect x="268" y="188" width="9" height="16" rx="2" fill="#78A8F5"/>
+  <rect x="240" y="220" width="264" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="240" y="240" width="208" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+
+  <!-- pane B -->
+  <rect x="600" y="76" width="120" height="8" rx="4" fill="#ECECED" fill-opacity="0.32"/>
+  <rect x="600" y="100" width="280" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="120" width="222" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="140" width="300" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="160" width="164" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="196" width="90" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.24"/>
+  <rect x="706" y="196" width="140" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="216" width="90" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.24"/>
+  <rect x="706" y="216" width="118" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="600" y="236" width="90" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.24"/>
+  <rect x="706" y="236" width="152" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+
+  <!-- right panel: tool tabs -->
+  <rect x="968" y="62" width="46" height="9" rx="4.5" fill="#ECECED" fill-opacity="0.46"/>
+  <rect x="1026" y="62" width="46" height="9" rx="4.5" fill="#ECECED" fill-opacity="0.18"/>
+  <rect x="1084" y="62" width="46" height="9" rx="4.5" fill="#ECECED" fill-opacity="0.18"/>
+
+  <!-- right panel: info section -->
+  <rect x="968" y="104" width="58" height="6" rx="3" fill="#ECECED" fill-opacity="0.22"/>
+  <rect x="968" y="124" width="52" height="6" rx="3" fill="#ECECED" fill-opacity="0.20"/>
+  <rect x="1032" y="123" width="104" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.32"/>
+  <rect x="968" y="146" width="52" height="6" rx="3" fill="#ECECED" fill-opacity="0.20"/>
+  <rect x="1032" y="145" width="88" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.32"/>
+  <rect x="968" y="168" width="52" height="6" rx="3" fill="#ECECED" fill-opacity="0.20"/>
+  <rect x="1032" y="167" width="120" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.32"/>
+  <rect x="968" y="190" width="52" height="6" rx="3" fill="#ECECED" fill-opacity="0.20"/>
+  <rect x="1032" y="189" width="76" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.32"/>
+
+  <!-- right panel: second section -->
+  <rect x="968" y="226" width="44" height="6" rx="3" fill="#ECECED" fill-opacity="0.22"/>
+  <rect x="968" y="248" width="180" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="968" y="268" width="148" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="968" y="288" width="196" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+  <rect x="968" y="308" width="132" height="7" rx="3.5" fill="#ECECED" fill-opacity="0.16"/>
+
+  <!-- status bar -->
+  <rect x="20" y="730" width="14" height="14" rx="3" fill="none" stroke="#ECECED" stroke-opacity="0.38"/>
+  <rect x="46" y="733" width="64" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+  <rect x="122" y="733" width="150" height="8" rx="4" fill="#ECECED" fill-opacity="0.18"/>
+  <rect x="1112" y="730" width="14" height="14" rx="3" fill="none" stroke="#ECECED" stroke-opacity="0.38"/>
+  <rect x="1138" y="733" width="44" height="8" rx="4" fill="#ECECED" fill-opacity="0.30"/>
+</svg>
