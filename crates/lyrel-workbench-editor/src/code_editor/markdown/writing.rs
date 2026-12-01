@@ -3,7 +3,7 @@ use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     color_picker::{ColorPickerState, ColorSelect},
-    dialog::{DialogClose, DialogFooter},
+    dialog::{DialogAction, DialogClose, DialogFooter},
     menu::{PopupMenu, PopupMenuItem},
 };
 use gpui_kit::component::{input::Input, v_flex};
@@ -250,18 +250,12 @@ fn open_color(
                     )
                     .child(DialogClose::new().trigger(|button| button.label(t(L10nKey::Cancel))))
                     .child(
-                        Button::new("writing-color-apply")
-                            .debug_selector(|| "writing-color-apply".into())
-                            .primary()
-                            .label(t(L10nKey::MarkdownApplyColor))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(gpui_kit::component::dialog::Confirm {
-                                        secondary: false,
-                                    }),
-                                    cx,
-                                );
-                            }),
+                        DialogAction::new().child(
+                            Button::new("writing-color-apply")
+                                .debug_selector(|| "writing-color-apply".into())
+                                .primary()
+                                .label(t(L10nKey::MarkdownApplyColor)),
+                        ),
                     ),
             )
             .on_ok(move |_, window, cx| {
