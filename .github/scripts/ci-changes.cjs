@@ -296,7 +296,8 @@ function isDesktopAndLinuxOnly(file) {
 
 function isServerInput(file) {
   return CARGO_INPUT.test(file) || file.startsWith('crates/lyrel-server/src/') ||
-    file === '.github/scripts/assert-static.sh' || file === '.github/scripts/assert-macho.sh';
+    file === '.github/scripts/assert-static.sh' || file === '.github/scripts/assert-macho.sh' ||
+    file === '.github/scripts/build-macos-server.sh';
 }
 
 function classify(files) {

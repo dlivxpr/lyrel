@@ -394,6 +394,7 @@ for (const [name, files, expected] of [
   ['unknown and embedded skill inputs are not treated as documentation', { 'skills/example/SKILL.md': '# Skill' }, [true, true, false, false]],
   ['shared binary assertions also validate the release pipeline', { '.github/scripts/assert-static.sh': 'exit 1' }, [true, true, true, true]],
   ['Mach-O assertions validate the standalone server and release packaging', { '.github/scripts/assert-macho.sh': 'exit 1' }, [true, true, true, true]],
+  ['standalone macOS server build changes trigger server validation', { '.github/scripts/build-macos-server.sh': 'exit 1' }, [true, true, true, false]],
   ['desktop SDK selection also validates release packaging', { '.github/scripts/select-macos-sdk.sh': 'exit 1' }, [true, true, false, true]],
   ['agent notes are not build inputs', { '.agent/pr-123.md': '# notes', '.agent/config.json': '{}' }, [false, false, false, false]],
   ['documentation site content is not a build input', { 'website/astro.config.mjs': 'export default {}', 'website/package-lock.json': '{}', 'website/src/content/docs/guide/index.mdx': '# Guide' }, [false, false, false, false]],
