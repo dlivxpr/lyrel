@@ -49,6 +49,7 @@ pub enum GridLink {
 struct Location {
     host: HostId,
     cwd: Option<PathBuf>,
+    home: Option<PathBuf>,
     local_paths: bool,
     files: bool,
 }
@@ -115,10 +116,18 @@ impl Default for LinkInteraction {
 }
 
 impl LinkInteraction {
-    pub fn retarget(&mut self, host: HostId, cwd: Option<PathBuf>, local_paths: bool, files: bool) {
+    pub fn retarget(
+        &mut self,
+        host: HostId,
+        cwd: Option<PathBuf>,
+        home: Option<PathBuf>,
+        local_paths: bool,
+        files: bool,
+    ) {
         let location = Location {
             host,
             cwd,
+            home,
             local_paths,
             files,
         };
@@ -268,8 +277,12 @@ impl LinkInteraction {
         }
         LinkRoots {
             dirs,
+            home: location.home.clone(),
             local_home: location.host.is_local(),
-            style: link_path_style(location.local_paths, location.cwd.as_deref()),
+            style: link_path_style(
+                location.local_paths,
+                location.cwd.as_deref().or(location.home.as_deref()),
+            ),
         }
     }
 
@@ -375,7 +388,10 @@ impl LinkInteraction {
                     if !files {
                         return LinkAt::None;
                     }
-                    let style = link_path_style(location.local_paths, location.cwd.as_deref());
+                    let style = link_path_style(
+                        location.local_paths,
+                        location.cwd.as_deref().or(location.home.as_deref()),
+                    );
                     let Some((path, line, column)) = search::file_target_from_url(&uri, style)
                     else {
                         return LinkAt::None;

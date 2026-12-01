@@ -1501,7 +1501,6 @@ impl TerminalView {
             return;
         };
         let host_id = self.host_id();
-        let local = host_id.is_local();
         let cwd = self.files_cwd();
         let Some(c) = self.composer.as_mut() else {
             return;
@@ -1532,9 +1531,7 @@ impl TerminalView {
                 if !matches!(c.files, Files::Ready(..)) {
                     c.files = Files::Walking;
                 }
-                let home = local
-                    .then(|| std::env::var_os("HOME").map(PathBuf::from))
-                    .flatten();
+                let home = lyrel_ui_base::desktop_lookups::home_for_host(cx, host_id);
                 HostOps::run(
                     host,
                     cx,
@@ -2948,5 +2945,155 @@ mod tests {
             items[0].insert, "@/repo/README.md",
             "outside the cwd: in full"
         );
+    }
+
+    #[gpui_kit::test]
+    fn remote_composer_at_menu_excludes_remote_home_and_walks_project(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::daemon::control::ControlHello;
+        use lyrel_core::host::remote::RemoteHost;
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let remote_home = lyrel_core::core::path_spelling::local_spelling_buf(
+            std::fs::canonicalize(temp.path()).unwrap(),
+        );
+        let project_dir = remote_home.join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(remote_home.join("dotfile.txt"), "home").unwrap();
+        std::fs::write(project_dir.join("app.rs"), "fn main() {}\n").unwrap();
+
+        let target = RemoteTarget::Alias {
+            alias: "composer-remote-home-524".into(),
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let thread = std::thread::spawn(move || {
+            lyrel_core::host::server::serve(server, lyrel_core::host::local::LocalHost::new())
+                .unwrap();
+        });
+        let host = RemoteHost::over_tcp(
+            stream,
+            &target.connection_key(),
+            &ControlHello::host_rpc("composer-remote-home-524", "test-window"),
+        )
+        .unwrap();
+        let host_id = target.host_id();
+        let pane_workspace = PaneWorkspace {
+            workspace: WorkspaceId::new(),
+            target,
+            spec: None,
+            label: None,
+            resize_echo: false,
+        };
+
+        let (window, _daemon) = crate::view::test_support::harness(cx);
+        window
+            .update(cx, |view, window, cx| {
+                HostRegistry::insert(cx, host.clone());
+                lyrel_ui_base::desktop_lookups::publish_remote_home(
+                    cx,
+                    host_id,
+                    Some(remote_home.clone()),
+                );
+                view.set_workspace(Some(pane_workspace));
+                view.set_git_status_cwd_for_test(Some(remote_home.clone()));
+                view.ensure_composer(window, cx);
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| state.insert("@dot", window, cx));
+                assert!(
+                    view.composer_trigger(cx).is_some(),
+                    "inserting @dot should activate the @ trigger"
+                );
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = window
+                .update(cx, |view, _, cx| {
+                    let c = view.composer.as_ref().unwrap();
+                    if matches!(c.files, Files::Unwalked | Files::Walking) {
+                        return false;
+                    }
+                    assert!(
+                        !matches!(c.files, Files::Ready(..)),
+                        "Composer @ menu in remote $HOME must not index home directory"
+                    );
+                    assert!(
+                        view.composer_menu(cx).is_none(),
+                        "Composer @ menu in remote $HOME should return no file items"
+                    );
+                    true
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Composer @ warmup in remote $HOME"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // In a project subdirectory under remote $HOME, Composer @ menu indexes normally.
+        window
+            .update(cx, |view, window, cx| {
+                view.set_git_status_cwd_for_test(Some(project_dir.clone()));
+                view.composer.as_mut().unwrap().files = Files::Unwalked;
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.insert("@app", window, cx);
+                });
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = window
+                .update(cx, |view, _, cx| {
+                    let c = view.composer.as_ref().unwrap();
+                    if matches!(c.files, Files::Unwalked | Files::Walking) {
+                        return false;
+                    }
+                    let (_, items) = view
+                        .composer_menu(cx)
+                        .expect("expected Composer @ menu items in project subdirectory");
+                    assert!(
+                        items.iter().any(|item| item.insert == "@app.rs"),
+                        "expected @app.rs in Composer @ menu, got {items:?}"
+                    );
+                    true
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Composer @ warmup in project subdirectory"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        window
+            .update(cx, |_, _, cx| {
+                lyrel_ui_base::desktop_lookups::publish_remote_home(cx, host_id, None);
+            })
+            .unwrap();
+        host.client().close();
+        thread.join().unwrap();
     }
 }
