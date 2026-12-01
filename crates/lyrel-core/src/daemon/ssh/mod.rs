@@ -378,6 +378,13 @@ impl SshManager {
             true => self.remote_bootstrap(&conn, remote_start_dir).await,
             false => None,
         };
+        if remote_start_dir.is_some() && bootstrap.is_none() {
+            return Err(if spec.shell_integration {
+                "the remote shell does not support starting in the recorded directory".into()
+            } else {
+                "enable SSH shell integration to start in the recorded directory".into()
+            });
+        }
         match bootstrap {
             Some(script) => channel
                 .exec(true, script)

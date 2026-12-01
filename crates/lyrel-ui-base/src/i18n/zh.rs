@@ -3035,6 +3035,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffPictureReplaced => "画面替换",
         L10nKey::PendingConnecting => "正在连接 {machine}…",
         L10nKey::PendingUnreachable => "无法连接到 {machine}",
+        L10nKey::PendingAttachFailed => {
+            "无法重新附着到窗格 {pane}。窗格可能仍在运行，请选择「重试」重新连接。"
+        }
         L10nKey::WorktreePromptNeedsName => "worktree 需要一个名称",
         L10nKey::WorktreePromptTitle => "新建工作树",
         L10nKey::WorktreePromptName => "worktree 名称",

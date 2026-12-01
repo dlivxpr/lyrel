@@ -1,6 +1,4 @@
-use super::{
-    leaf_shares_the_window_daemon, native_ssh_pane_alive, pane_free_for, split_machine_held,
-};
+use super::{leaf_shares_the_window_daemon, pane_free_for, split_machine_held};
 /// The machine stops the panes it holds; a native SSH pane in a remote
 /// window lives in this computer's daemon and is ended from here, because
 /// nothing on the window's machine could.
@@ -109,20 +107,6 @@ fn a_native_ssh_leaf_in_a_remote_window_is_not_looked_up_in_the_remote_daemon() 
     assert!(leaf_shares_the_window_daemon(true, false));
     assert!(leaf_shares_the_window_daemon(false, true));
     assert!(leaf_shares_the_window_daemon(false, false));
-}
-#[test]
-fn a_native_ssh_pane_the_server_no_longer_has_is_dialled_again() {
-    let mut alive = std::collections::HashMap::new();
-    alive.insert(4u64, None);
-    assert!(native_ssh_pane_alive(Some(&alive), 4));
-    assert!(
-        !native_ssh_pane_alive(Some(&alive), 9),
-        "gone: dial, don't attach"
-    );
-    assert!(
-        !native_ssh_pane_alive(None, 4),
-        "no listing: dial, don't guess"
-    );
 }
 #[gpui_kit::test]
 fn a_connecting_pane_saves_the_agent_it_is_rebuilding(cx: &mut gpui_kit::TestAppContext) {

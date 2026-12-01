@@ -41,6 +41,7 @@ pub enum DrawioFlushReadiness {
     Confirmed {
         force: bool,
         target: Option<PathBuf>,
+        explicit: bool,
     },
     Rejected {
         reason: SharedString,
@@ -285,8 +286,14 @@ impl EditorBuffers {
 
     pub fn note_edit(&mut self, id: BufferId, cx: &gpui_kit::App) {
         let Some(file) = self.get_mut(id) else { return };
-        // A read-only image has no edits to compare: it is never unsaved, so
-        // closing it never asks, and Save has nothing to write.
+        if file.input.is_savable() {
+            file.edit_seq = file.edit_seq.wrapping_add(1);
+            file.reload_seq = file.reload_seq.wrapping_add(1);
+            Self::refresh_dirty(file, cx);
+        }
+    }
+
+    pub(super) fn refresh_dirty(file: &mut OpenFile, cx: &gpui_kit::App) {
         if file.input.drawio().is_some() {
             // Engine commits already landed on the document; its content
             // digest carries undo-to-saved semantics, so editing back to the
@@ -299,15 +306,11 @@ impl EditorBuffers {
                     .input
                     .drawio_document(cx)
                     .is_some_and(|document| document.fingerprint() != file.saved);
-            file.reload_seq = file.reload_seq.wrapping_add(1);
             return;
         }
         let Some(text) = file.input.text() else {
             return;
         };
-        // Edits retire source applicability, not the read request's identity:
-        // a completed owning read must still surface a conflict without overwriting input.
-        file.reload_seq = file.reload_seq.wrapping_add(1);
         let input = text.read(cx);
         let text = input.text();
         let len = text.len();
@@ -409,6 +412,7 @@ impl EditorBuffers {
                     DrawioFlushReadiness::Confirmed {
                         force: flush.force,
                         target: flush.target,
+                        explicit: flush.explicit,
                     },
                 ));
             } else {
@@ -697,6 +701,8 @@ impl EditorBuffers {
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -760,6 +766,8 @@ impl EditorBuffers {
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -822,6 +830,8 @@ impl EditorBuffers {
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -880,6 +890,8 @@ impl EditorBuffers {
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -938,6 +950,8 @@ impl EditorBuffers {
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -1260,6 +1274,8 @@ impl EditorBuffers {
             indent,
             disk_mtime: mtime,
             saving: false,
+            saving_changes: false,
+            edit_seq: 0,
             save_pending: false,
             save_as_pending: None,
             auto_save_seq: 0,
@@ -1808,6 +1824,7 @@ impl EditorBuffers {
             } else {
                 to.join(rest)
             };
+            file.auto_save_seq = file.auto_save_seq.wrapping_add(1);
             file.reload_seq = file.reload_seq.wrapping_add(1);
             file.reload_request = file.reload_request.wrapping_add(1);
             file.input.set_highlighter(file.language().to_owned(), cx);

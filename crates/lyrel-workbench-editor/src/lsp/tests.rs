@@ -2228,7 +2228,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
     );
 
     // 2. Dismiss bar and trigger prepareRename returning null -> rejected, bar stays closed.
-    cx.update(|cx| panel.update(cx, |panel, _| panel.dismiss_bar()));
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.dismiss_bar(cx)));
     assert!(!cx.update(|cx| panel.read(cx).has_bar()));
 
     window
