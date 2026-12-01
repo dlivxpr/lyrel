@@ -134,12 +134,13 @@ pub(super) fn doctor(
     Ok(Outcome::Report(report))
 }
 
-/// Where every installable status hook stands on this machine.
+/// Where every installable status hook stands on the addressed machine.
 ///
 /// Agents whose state cannot be read at all are left out rather than guessed
-/// at: the backend answers `None` both for a `-m` run (hooks are a local
-/// install, and this is a local check) and when the app itself cannot be found,
-/// and neither is the same as "not installed".
+/// at: the backend answers `None` when the target cannot be inspected (for
+/// example, an older remote server without `agent_environment`, or when the
+/// local app binary cannot be found), and neither is the same as "not
+/// installed".
 fn hook_survey(backend: &mut dyn Backend) -> Vec<(HookAgent, HooksState)> {
     HookAgent::ALL
         .into_iter()
@@ -149,7 +150,7 @@ fn hook_survey(backend: &mut dyn Backend) -> Vec<(HookAgent, HooksState)> {
 
 fn hooks_summary(hooks: &[(HookAgent, HooksState)]) -> String {
     if hooks.is_empty() {
-        return "unknown — hooks are a local install, and this check could not read them".into();
+        return "unknown — this check could not read agent hook state on the target machine".into();
     }
     let named = |want: HooksState| -> Vec<&'static str> {
         hooks
