@@ -53,6 +53,7 @@ pub const SNAPSHOT_CAP: usize = 256 * 1024;
 pub const SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 const MAGIC: &[u8; 9] = b"LYRELSB\x01\x00";
+const STAGING_NONCE_LEN: usize = 16;
 
 /// One geometry-homogeneous run of pane output, the unit the replay ring is
 /// segmented into: replaying a segment means telling the client the size those
@@ -237,43 +238,102 @@ pub fn save(pane_id: u64, segments: &[Segment], title: Option<&str>) {
     let Some(path) = path_for(pane_id) else {
         return;
     };
-    let Some(parent) = path.parent().map(|p| p.to_path_buf()) else {
-        return;
-    };
-    if let Err(e) = std::fs::create_dir_all(&parent) {
+    let parent = path.parent().expect("a snapshot path is under scrollback/");
+    if let Err(e) = std::fs::create_dir_all(parent) {
         log::warn!("no scrollback directory ({e}); pane {pane_id} is not persisted");
         return;
     }
-    let temp = parent.join(format!("{pane_id}.{}.tmp", std::process::id()));
-    if let Err(e) = write_private(&temp, &encode(segments, title)) {
-        log::warn!("could not stage pane {pane_id}'s scrollback: {e}");
-        let _ = std::fs::remove_file(&temp);
-        return;
-    }
-    if let Err(e) = std::fs::rename(&temp, &path) {
+    let staged = match stage_snapshot(parent, pane_id, &encode(segments, title)) {
+        Ok(staged) => staged,
+        Err(e) => {
+            log::warn!("could not stage pane {pane_id}'s scrollback: {e}");
+            return;
+        }
+    };
+    if let Err(e) = staged.persist(path) {
         log::warn!("could not store pane {pane_id}'s scrollback: {e}");
-        let _ = std::fs::remove_file(&temp);
     }
+}
+
+fn stage_snapshot(
+    dir: &Path,
+    pane_id: u64,
+    bytes: &[u8],
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+
+    // A name belongs to one write. A subsequent writer (even with a reused
+    // PID) cannot publish through a path a sweep has marked for deletion.
+    let mut staged = tempfile::Builder::new()
+        .prefix(&format!("{pane_id}.{}.", std::process::id()))
+        .rand_bytes(STAGING_NONCE_LEN)
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    staged.write_all(bytes)?;
+    Ok(staged)
+}
+
+fn canonical_decimal<T: std::str::FromStr>(input: &str) -> Option<T> {
+    if !input.as_bytes().iter().all(u8::is_ascii_digit)
+        || (input.len() > 1 && input.starts_with('0'))
+    {
+        return None;
+    }
+    input.parse().ok()
+}
+
+fn staging_writer(name: &str) -> Option<u32> {
+    let (pane, writer) = name.strip_suffix(".tmp")?.split_once('.')?;
+    canonical_decimal::<u64>(pane)?;
+    // Older builds used just <pane>.<pid>.tmp. Accept both exact formats.
+    let pid = if let Some((pid, nonce)) = writer.split_once('.') {
+        if nonce.len() != STAGING_NONCE_LEN
+            || !nonce.as_bytes().iter().all(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+        pid
+    } else {
+        writer
+    };
+    canonical_decimal(pid).filter(|&pid| pid != 0)
 }
 
 #[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
+fn writer_retired(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: the PID is positive. Signal zero checks existence without
+    // sending a signal. Permission failures leave the stage in place.
+    let missing = unsafe { libc::kill(pid, 0) == -1 };
+    missing && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    // Windows inherits the config directory's ACL, which is already per-user.
-    std::fs::write(path, bytes)
+#[cfg(windows)]
+fn writer_retired(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: the handle is used only for a nonblocking wait and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            // A nonzero PID has no process. Access denied is inconclusive.
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let retired = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        CloseHandle(process);
+        retired
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn writer_retired(_: u32) -> bool {
+    false
 }
 
 pub fn load(pane_id: u64) -> Option<(Vec<Segment>, Option<String>)> {
@@ -314,12 +374,10 @@ pub fn forget(pane_id: u64) {
     }
 }
 
-/// Drop snapshots for panes that nothing refers to any more.
+/// Drop snapshots no pane can restore and staging copies whose writer retired.
 ///
-/// Called with the set of pane ids the machine tree still names. A file outside
-/// it belongs to a pane that was closed, or that lived in a workspace since
-/// deleted; either way nobody can ask to restore it, so keeping it is only a
-/// way to leave terminal output on disk indefinitely.
+/// The set of pane ids protects published snapshots. A stage is never a
+/// restorable snapshot, and may be removed only once its writer has exited.
 pub fn sweep(keep: &HashSet<u64>) {
     let Some(dir) = dir() else {
         return;
@@ -328,19 +386,21 @@ pub fn sweep(keep: &HashSet<u64>) {
 }
 
 fn sweep_in(dir: &Path, keep: &HashSet<u64>) {
+    // A linked scrollback directory can point at another instance.
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(id) = name
-            .strip_suffix(".bin")
-            .and_then(|stem| stem.parse::<u64>().ok())
-        else {
-            continue;
+        let Some(name) = name.to_str() else { continue };
+        let remove = match name.strip_suffix(".bin").and_then(canonical_decimal) {
+            Some(id) => !keep.contains(&id),
+            None => staging_writer(name).is_some_and(writer_retired),
         };
-        if !keep.contains(&id) {
+        if remove && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -485,6 +545,97 @@ mod tests {
             "nobody can ask to restore a pane no tree refers to, so its output must not sit on disk"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_sweep_reclaims_only_abandoned_staging_files() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::process::{Command, Stdio};
+
+        const WRITER_DIR: &str = "LYREL_TEST_SCROLLBACK_WRITER_DIR";
+        const PANE: u64 = 90_006;
+        const READY: &str = "lyrel-scrollback-staged";
+        let output = encode(&[seg(80, b"synthetic staged output")], None);
+
+        if let Some(dir) = std::env::var_os(WRITER_DIR) {
+            let dir = PathBuf::from(dir);
+            let legacy = dir.join(format!("{PANE}.{}.tmp", std::process::id()));
+            std::fs::write(legacy, &output).unwrap();
+            let staged = stage_snapshot(&dir, PANE, &output).unwrap();
+            let name = staged.path().file_name().unwrap().to_str().unwrap();
+            println!("{READY} {name}");
+            // Hold the writer between staging and publication until the parent ends it.
+            let _ = std::io::stdin().read(&mut [0]);
+            drop(staged);
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("instance/scrollback");
+        let other_dir = root.path().join("other-instance/scrollback");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let spawn_writer = || {
+            let mut writer = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(WRITER_DIR, &dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let release = writer.stdin.take().unwrap();
+            let marker = format!("{READY} ");
+            let mut messages = BufReader::new(writer.stdout.take().unwrap());
+            let staged_name = messages
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| line.split_once(&marker).map(|(_, name)| name.to_owned()))
+                .expect("the child must finish staging before the sweep");
+            let legacy = dir.join(format!("{PANE}.{}.tmp", writer.id()));
+            (writer, release, messages, [dir.join(staged_name), legacy])
+        };
+        let (mut writer, _release_on_unwind, _writer_output, retired) = spawn_writer();
+        let (mut active_writer, release_active, _active_output, active) = spawn_writer();
+        let other_staging = other_dir.join(retired[0].file_name().unwrap());
+        std::fs::write(&other_staging, &output).unwrap();
+        let unknown = dir.join(format!("0{PANE}.{}.tmp", writer.id()));
+        std::fs::write(&unknown, b"unrelated").unwrap();
+        let final_path = dir.join(format!("{PANE}.bin"));
+        let screen = vec![seg(80, b"previous published screen")];
+        std::fs::write(&final_path, encode(&screen, None)).unwrap();
+        let keep = HashSet::from([PANE]);
+
+        sweep_in(&dir, &keep);
+        for staged in retired.iter().chain(&active) {
+            assert_eq!(std::fs::read(staged).unwrap(), output);
+        }
+
+        writer.kill().unwrap();
+        assert!(!writer.wait().unwrap().success());
+        assert!(retired.iter().all(|path| path.is_file()), "no publication");
+        for _ in 0..2 {
+            sweep_in(&dir, &keep);
+            for staged in &retired {
+                assert!(!staged.exists(), "a retired writer leaves no staged copy");
+            }
+            for staged in &active {
+                assert_eq!(std::fs::read(staged).unwrap(), output);
+            }
+            assert_eq!(std::fs::read(&other_staging).unwrap(), output);
+            assert_eq!(std::fs::read(&unknown).unwrap(), b"unrelated");
+            assert_eq!(
+                decode(&std::fs::read(&final_path).unwrap()),
+                Some((screen.clone(), None))
+            );
+        }
+        drop(release_active);
+        assert!(active_writer.wait().unwrap().success());
     }
 
     #[cfg(unix)]

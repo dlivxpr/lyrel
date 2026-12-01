@@ -484,7 +484,14 @@ mod gpui_tests {
         inner: SharedHost,
         id: HostId,
         diff_calls: AtomicUsize,
-        gate: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>, mpsc::Sender<()>)>>,
+        gate: std::sync::Mutex<Option<ArmedRead>>,
+    }
+
+    struct ArmedRead {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        finished: mpsc::Sender<()>,
+        after_read: bool,
     }
 
     impl ProbeGateHost {
@@ -499,10 +506,23 @@ mod gpui_tests {
 
         /// Arm the one-shot gate the next `git diff` call blocks on.
         fn arm(&self) -> ReadGate {
+            self.arm_at(false)
+        }
+
+        fn arm_after_read(&self) -> ReadGate {
+            self.arm_at(true)
+        }
+
+        fn arm_at(&self, after_read: bool) -> ReadGate {
             let (entered_tx, entered) = mpsc::channel();
             let (release, release_rx) = mpsc::channel();
             let (finished_tx, finished) = mpsc::channel();
-            *self.gate.lock().unwrap() = Some((entered_tx, release_rx, finished_tx));
+            *self.gate.lock().unwrap() = Some(ArmedRead {
+                entered: entered_tx,
+                release: release_rx,
+                finished: finished_tx,
+                after_read,
+            });
             ReadGate {
                 entered,
                 release,
@@ -574,27 +594,22 @@ mod gpui_tests {
             self.inner.repo_root(p)
         }
         fn git(&self, p: &Path, args: &[&str]) -> io::Result<Output> {
-            if args.contains(&"diff") {
-                self.diff_calls.fetch_add(1, Ordering::SeqCst);
-                // Hold before the read itself, so what the probe eventually
-                // returns is the tree as it stands at release time — that is
-                // what makes a late landing observably different from the
-                // fresh snapshot it must not overwrite.
-                let gate = self.gate.lock().unwrap().take();
-                if let Some((entered, release, finished)) = gate {
-                    let _ = entered.send(());
-                    if release.recv_timeout(Duration::from_secs(30)).is_err() {
-                        return Err(io::Error::other("the test gate was never released"));
-                    }
-                    let out = self.inner.git(p, args);
-                    // Worker-side proof the read finished; the landing task
-                    // follows on the UI thread and is given pump rounds by
-                    // the test's `settle`.
-                    let _ = finished.send(());
-                    return out;
-                }
+            if !args.contains(&"--no-ext-diff") {
+                return self.inner.git(p, args);
             }
-            self.inner.git(p, args)
+            self.diff_calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().take();
+            let Some(gate) = gate else {
+                return self.inner.git(p, args);
+            };
+            let captured = gate.after_read.then(|| self.inner.git(p, args));
+            let _ = gate.entered.send(());
+            if gate.release.recv_timeout(Duration::from_secs(30)).is_err() {
+                return Err(io::Error::other("the test gate was never released"));
+            }
+            let result = captured.unwrap_or_else(|| self.inner.git(p, args));
+            let _ = gate.finished.send(());
+            result
         }
         fn shells(&self) -> io::Result<lyrel_core::core::shells::ShellInventory> {
             self.inner.shells()
@@ -617,6 +632,55 @@ mod gpui_tests {
         assert!(output.status.success());
         std::fs::write(root.join("before.txt"), "before\n").unwrap();
         (temp, root)
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(root: &Path) -> String {
+        git(root, &["add", "--", "before.txt"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Diff Test",
+                "-c",
+                "user.email=diff@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        );
+        git(root, &["rev-parse", "HEAD"])
+    }
+
+    fn patch_adds(snap: &crate::ui::scm::diff::DiffSnapshot, text: &str) -> bool {
+        use crate::ui::scm::diff::LineKind;
+
+        snap.files
+            .iter()
+            .flat_map(|file| &file.hunks)
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.kind == LineKind::Added && line.text == text)
+    }
+
+    fn overlay_adds(app: &LyrelApp, text: &str) -> bool {
+        app.tabs[app.tabs.active_index()]
+            .diff_overlay
+            .as_ref()
+            .is_some_and(
+                |overlay| matches!(&overlay.load, DiffLoad::Ready(snap) if patch_adds(snap, text)),
+            )
     }
 
     fn pump_until(
@@ -945,5 +1009,119 @@ mod gpui_tests {
             app.update_in(&mut vcx, |app, _, _| app.diff_probes.inflight.is_empty()),
             "nothing is left in flight"
         );
+    }
+
+    #[gpui_kit::test]
+    fn head_overlay_coalesces_normal_scm_changes_without_publishing_a_superseded_patch(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, root) = repository();
+        commit(&root);
+        let file = root.join("before.txt");
+        std::fs::write(&file, "first\n").unwrap();
+        let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+        let host = ProbeGateHost::new(HostId::from_connection_key("head-diff-generation"));
+        vcx.update(|_, cx| {
+            HostRegistry::insert(cx, host.clone());
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_diff_overlay(host.id(), root.clone(), window, cx);
+        });
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "first"));
+
+        let old = host.arm_after_read();
+        std::fs::write(&file, "intermediate\n").unwrap();
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.scm_invalidate(host.id(), &root, cx)
+        });
+        old.wait_for_probe(&mut vcx);
+
+        std::fs::write(&file, "latest\n").unwrap();
+        for _ in 0..3 {
+            app.update_in(&mut vcx, |app, _, cx| {
+                app.scm_invalidate(host.id(), &root, cx)
+            });
+        }
+        assert_eq!(host.diff_count(), 2);
+
+        let latest = host.arm();
+        old.release();
+        latest.wait_for_probe(&mut vcx);
+        assert!(app.update_in(&mut vcx, |app, _, _| overlay_adds(app, "first")));
+        latest.release();
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "latest"));
+
+        for _ in 0..3 {
+            app.update_in(&mut vcx, |app, _, cx| app.maybe_refresh_diff_overlay(cx));
+            settle(&mut vcx);
+        }
+        assert!(app.update_in(&mut vcx, |app, _, _| {
+            !app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap()
+                .loading
+        }));
+        assert_eq!(
+            host.diff_count(),
+            3,
+            "one follow-up covers the entire burst"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn scm_changes_refresh_staged_and_worktree_overlays_without_reprobing_a_commit(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, root) = repository();
+        let file = root.join("before.txt");
+        commit(&root);
+        std::fs::write(&file, "committed\n").unwrap();
+        let rev = commit(&root);
+        std::fs::write(&file, "uncommitted\n").unwrap();
+        git(&root, &["add", "--", "before.txt"]);
+        std::fs::write(&file, "before\n").unwrap();
+
+        let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+        let host = ProbeGateHost::new(HostId::from_connection_key("diff-mutable-sources"));
+        vcx.update(|_, cx| {
+            HostRegistry::insert(cx, host.clone());
+        });
+        let open = |source, vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, window, cx| {
+                app.open_diff_overlay(host.id(), root.clone(), source, None, window, cx);
+            });
+        };
+        let changed = |vcx: &mut VisualTestContext| {
+            app.update_in(vcx, |app, _, cx| app.scm_invalidate(host.id(), &root, cx));
+        };
+
+        open(DiffSource::Worktree, &mut vcx);
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "before"));
+        std::fs::write(&file, "edited\n").unwrap();
+        changed(&mut vcx);
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "edited"));
+
+        open(DiffSource::Staged, &mut vcx);
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "uncommitted"));
+        git(&root, &["add", "--", "before.txt"]);
+        changed(&mut vcx);
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "edited"));
+
+        open(DiffSource::commit(rev), &mut vcx);
+        pump_until(&app, &mut vcx, |app| overlay_adds(app, "committed"));
+        assert_eq!(host.diff_count(), 5);
+        std::fs::write(&file, "later\n").unwrap();
+        changed(&mut vcx);
+        settle(&mut vcx);
+        assert!(app.update_in(&mut vcx, |app, _, _| {
+            overlay_adds(app, "committed")
+                && !app.tabs[app.tabs.active_index()]
+                    .diff_overlay
+                    .as_ref()
+                    .unwrap()
+                    .loading
+        }));
+        assert_eq!(host.diff_count(), 5);
     }
 }

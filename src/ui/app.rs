@@ -231,6 +231,7 @@ pub struct LyrelApp {
     /// `ui::theme::replay_window_backdrop_on_scale_change`.
     _bounds_watch: Subscription,
     _git_status_watch: Subscription,
+    _diff_scm_watch: Subscription,
     _pane_liveness_watch: Subscription,
     _caffeine_watch: Subscription,
     _appearance_watch: Subscription,
