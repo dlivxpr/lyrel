@@ -1869,6 +1869,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeRenameFailed => "Could not rename {name}",
         L10nKey::FileTreeDownloadFailed => "Could not download {name}",
         L10nKey::FileTreeDownloaded => "Downloaded to {path}",
+        L10nKey::FileTreeDownloadedMany => "Downloaded {n} items to {path}",
         L10nKey::FileTreeDownloadTooLarge => {
             "Larger than {limit} MB — fetch it with scp or rsync instead."
         }

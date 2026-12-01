@@ -7,6 +7,7 @@
 //! whole-host metrics sampling, the remote SSH host and the server listener.
 
 pub mod content_search;
+pub mod control;
 pub mod disk;
 mod file_version;
 pub mod local;
@@ -331,6 +332,24 @@ pub trait HostRead: Send {
     fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>>;
 }
 
+/// One streaming file write session staged on its Host.
+///
+/// Segments are written sequentially (each at most `transfer::SEGMENT_BYTES_MAX`),
+/// and the target path is only updated when [`HostWrite::commit`] succeeds.
+/// Dropping or calling [`HostWrite::cancel`] removes any temporary staging file
+/// and releases the server-side session without touching the target path.
+pub trait HostWrite: Send {
+    /// Append `bytes` (at most `transfer::SEGMENT_BYTES_MAX`) to the staged file.
+    fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Flush and publish the staged file at its target path, returning the
+    /// resulting metadata.
+    fn commit(self: Box<Self>) -> io::Result<Meta>;
+
+    /// Abort the write session and remove its staging file.
+    fn cancel(self: Box<Self>);
+}
+
 pub trait Host: Send + Sync + 'static {
     fn id(&self) -> HostId;
 
@@ -563,6 +582,30 @@ pub trait Host: Send + Sync + 'static {
     ) -> io::Result<ContentResults>;
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta>;
+
+    /// Open a streaming write session targeting `p` on this Host, or report
+    /// that this transport does not support chunked writes. Never falls back
+    /// silently to [`Host::write_file`]; callers decide whether a bounded
+    /// whole-file write is acceptable when this returns `Unsupported`.
+    fn open_write(&self, _p: &Path) -> io::Result<Box<dyn HostWrite>> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support streaming file writes",
+        ))
+    }
+
+    /// Copy a file or directory tree from `from` to `to` directly on this Host,
+    /// preserving permission bits without transferring payload bytes through
+    /// the caller. Fails closed with `Unsupported` on transports that do not
+    /// implement server-side copy.
+    fn copy_path(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support server-side copy",
+        ))
+    }
 
     fn create_file_new(&self, p: &Path) -> io::Result<()>;
 

@@ -35,6 +35,12 @@ pub const MAX_READ_SESSIONS: usize = 64;
 /// 读取会话空闲多久后被回收。连接退出会立即清空全部会话，不等这个时限。
 pub const READ_SESSION_IDLE: Duration = Duration::from_secs(120);
 
+/// 每条 control 连接同时打开的流式写入会话上限；超过先回收空闲会话，再拒绝。
+pub const MAX_WRITE_SESSIONS: usize = 64;
+
+/// 流式写入会话空闲多久后被回收并删除临时文件。连接退出会立即清空全部会话。
+pub const WRITE_SESSION_IDLE: Duration = Duration::from_secs(120);
+
 /// 预算超限时的消费者可见行为。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetEffect {
@@ -114,6 +120,20 @@ pub const BUDGETS: &[Budget] = &[
         unit: "seconds",
         effect: BudgetEffect::Timeout,
         description: "an idle open file is closed and its handle released",
+    },
+    Budget {
+        name: "transfer.max_write_sessions",
+        value: MAX_WRITE_SESSIONS as u64,
+        unit: "sessions",
+        effect: BudgetEffect::Reject,
+        description: "open write sessions per control connection; idle ones are reclaimed first",
+    },
+    Budget {
+        name: "transfer.write_session_idle_secs",
+        value: WRITE_SESSION_IDLE.as_secs(),
+        unit: "seconds",
+        effect: BudgetEffect::Timeout,
+        description: "an idle open write session is aborted and its staging file removed",
     },
 ];
 

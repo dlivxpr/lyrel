@@ -169,3 +169,24 @@ fn agents_for_column_keeps_missing_age_unknown_and_future_clocks_non_negative() 
     assert_eq!(cells[1], ["%7", "-", "waiting", "-", "-"]);
     assert_eq!(cells[2], ["%8", "-", "done", "0s", "-"]);
 }
+
+#[test]
+fn agents_with_machine_flag_reports_remote_hook_diagnostics() {
+    let mut backend = mock();
+    detect_agent(&mut backend, 1, CLIAgent::Pi);
+    backend.agent_hooks_states = vec![(HookAgent::Pi, HooksState::Outdated)];
+    backend.replies.push_back(ReplyOk::AgentStates(Vec::new()));
+
+    let Outcome::Report(report) = run_cli(
+        &["lyrel", "-m", "devbox", "agents"],
+        &Context::default(),
+        &mut backend,
+    ) else {
+        panic!("agents should report");
+    };
+    assert!(report.human.contains("Pi is running"), "{}", report.human);
+    assert!(report.human.contains("outdated"), "{}", report.human);
+    assert_eq!(report.json["diagnostics"][0]["agent"], "pi");
+    assert_eq!(report.json["diagnostics"][0]["hooks_state"], "outdated");
+    assert_eq!(report.json["diagnostics"][0]["action"], "update");
+}
