@@ -65,6 +65,7 @@ fn consumer_rejects_stale_fixtures_after_only_the_workspace_manifest_changes() {
         );
     });
     std::fs::write(&manifest, original).expect("put the disposable manifest back");
+    std::fs::copy(&stale, fixture).expect("put the original fixture back for other consumers");
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
