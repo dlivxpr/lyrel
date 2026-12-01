@@ -901,7 +901,7 @@ const EMPTY: &str = "—";
 /// varies by whole ones is noise dressed as measurement. Past a second the
 /// millisecond stops mattering and the second is the unit anyone would say it
 /// in.
-fn format_rtt(rtt: std::time::Duration) -> String {
+pub(crate) fn format_rtt(rtt: std::time::Duration) -> String {
     let ms = rtt.as_secs_f64() * 1000.;
     if ms < 1. {
         // Loopback and a peer on the same LAN both land here. Rounding to

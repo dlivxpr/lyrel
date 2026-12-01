@@ -1794,6 +1794,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorLnCol => "行 {line}，列 {column}",
         L10nKey::EditorToggleLineEnding => "在 LF 与 CRLF 换行符之间切换",
         L10nKey::StatusRemoteHost => "远端主机 {id}",
+        L10nKey::StatusRemoteConnected => "已连接",
+        L10nKey::StatusRemoteDegraded => "连接较慢",
+        L10nKey::StatusRemoteDisconnected => "已断开",
         L10nKey::ProgramSource => "程序",
         L10nKey::ProgramIdle => "空闲",
         L10nKey::ProgramWorking => "工作中",
@@ -3126,6 +3129,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteActionConnect => "连接",
         L10nKey::RemoteActionRetry => "重试",
         L10nKey::RemoteActionRemoveEntry => "移除条目",
+        L10nKey::RemoteActionConfigureHosts => "配置主机",
         L10nKey::RemoteNoConnectionDetails => {
             "此窗口是 {machine} 上的工作区，但 lyrel 没有它的连接信息了——检查其 SSH 配置或 ~/.ssh/config 条目是否还在。"
         }
@@ -3222,6 +3226,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteServerRestartFailed => "无法重启 {machine} 上的 lyrel server：{error}",
         L10nKey::RemoteNoRouteToHost => "lyrel 已无法到达 {machine}",
         L10nKey::RemoteMachineTreeUnexpectedReply => "获取机器树时收到意外响应：{reply}",
+        L10nKey::RemoteWorkspaceAttachUnexpectedReply => "挂载工作区时收到意外响应：{reply}",
         L10nKey::RemoteMismatchVersionFromExe => "{version}（来自 {exe}）",
         L10nKey::AppNoRunningCodingAgent => {
             "未找到运行中的编码 agent——请先在某个窗格中启动一个（claude、codex 等）。"
@@ -3247,6 +3252,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherOpenToManage => "打开这个工作区后才能重命名或停止它。",
         L10nKey::SwitcherConnectToUse => "连接这台机器后才能在上面新建工作区。",
         L10nKey::SwitcherOrphanPanes => "后台窗格——仍在运行、但不属于任何窗口的 shell：",
+        L10nKey::SwitcherRemoteOrphanPanes => {
+            "{machine} 上的远程后台窗格——仍在运行、但不属于任何窗口的 shell："
+        }
         L10nKey::SwitcherTabCount => "{n} 个标签页",
         L10nKey::SwitcherTabCountOne => "1 个标签页",
         L10nKey::SwitcherActiveTab => "当前",
@@ -3286,6 +3294,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::IoReadOnly => "目标位置是只读的。",
         L10nKey::IoBusy => "它正被其他程序占用。",
         L10nKey::IoTimedOut => "对方没有在规定时间内响应。",
+        L10nKey::IoNotConnected => "远程主机未连接。",
+        L10nKey::IoBrokenPipe => "连接意外中断。",
+        L10nKey::IoConnectionReset => "连接被远程主机重置。",
+        L10nKey::IoConnectionRefused => "远程主机拒绝了连接。",
+        L10nKey::IoUnexpectedEof => "响应尚未完成，连接已断开。",
         L10nKey::TreeWindowOpenedEmpty => {
             "lyrel server 尚未返回这个窗口的标签页，所以窗口暂时是空的。会话没有丢失，server 响应后会自动恢复；如果长时间没有恢复，请在命令面板中执行“重启 lyrel server”。"
         }

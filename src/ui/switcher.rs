@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -228,10 +229,10 @@ pub(crate) struct OrphanPane {
     pub owner: Option<String>,
 }
 
-/// Every pane id the local machine's workspaces hold — what the registry
+/// Every pane id the given machine's workspaces hold — what the registry
 /// listing is measured against to find the orphans (#596).
-fn held_local_pane_ids(cx: &App) -> HashSet<u64> {
-    crate::ui::machine_mirror::MachineMirrors::machine(cx, lyrel_ui_base::session::HostId::LOCAL)
+fn held_pane_ids_for_host(cx: &App, host: lyrel_ui_base::session::HostId) -> HashSet<u64> {
+    crate::ui::machine_mirror::MachineMirrors::machine(cx, host)
         .map(|machine| {
             machine
                 .workspaces
@@ -241,6 +242,35 @@ fn held_local_pane_ids(cx: &App) -> HashSet<u64> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn held_local_pane_ids(cx: &App) -> HashSet<u64> {
+    held_pane_ids_for_host(cx, lyrel_ui_base::session::HostId::LOCAL)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteOrphanGroup {
+    pub host: lyrel_ui_base::session::HostId,
+    pub label: String,
+    pub target: RemoteTarget,
+    pub panes: Vec<OrphanPane>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Local(WorkspaceId),
+    Remote {
+        host: lyrel_ui_base::session::HostId,
+        workspace: WorkspaceId,
+    },
+}
+
+impl RenameTarget {
+    fn workspace_id(self) -> WorkspaceId {
+        match self {
+            RenameTarget::Local(id) | RenameTarget::Remote { workspace: id, .. } => id,
+        }
+    }
 }
 
 /// The registry's live panes minus the ones a workspace holds. Dead entries
@@ -327,7 +357,7 @@ impl CreateForm {
 pub(crate) struct Switcher {
     pub query: Entity<InputState>,
     page: Page,
-    renaming: Option<(WorkspaceId, Entity<InputState>)>,
+    renaming: Option<(RenameTarget, Entity<InputState>)>,
     /// Panes the local daemon runs that no workspace holds (#596). Filled
     /// asynchronously after the panel opens; empty both while the listing is
     /// in flight and when there is nothing to reap.
@@ -336,6 +366,10 @@ pub(crate) struct Switcher {
     /// orphan's own line: a Close that fails in silence reads as a dead
     /// button.
     orphan_failures: HashMap<u64, String>,
+    /// Panes connected remote daemons run that no remote workspace holds.
+    remote_orphans: Vec<RemoteOrphanGroup>,
+    /// Why the last Close on a remote orphan did not take, by `(host, pane_id)`.
+    remote_orphan_failures: HashMap<(lyrel_ui_base::session::HostId, u64), String>,
     column: Column,
     left_sel: usize,
     right_sel: usize,
@@ -515,6 +549,8 @@ impl LyrelApp {
             renaming: None,
             orphans: Vec::new(),
             orphan_failures: HashMap::new(),
+            remote_orphans: Vec::new(),
+            remote_orphan_failures: HashMap::new(),
             column,
             left_sel: 0,
             right_sel: 0,
@@ -543,12 +579,10 @@ impl LyrelApp {
         self.refresh_orphan_panes(cx);
     }
 
-    /// List the local daemon's panes and keep the ones no workspace holds.
-    /// The query is blocking daemon I/O, so it runs off the UI thread; the
-    /// filter runs back on it, where the machine mirror lives.
-    ///
-    /// Local on purpose: a remote machine's orphans belong to its own daemon,
-    /// and routing a listing per host is what the CLI's reaper already does.
+    /// List the local daemon's panes and connected remote daemons' panes,
+    /// keeping the ones no workspace holds. The queries are blocking daemon
+    /// I/O, so they run off the UI thread; the filters run back on it, where
+    /// the machine mirrors live.
     fn refresh_orphan_panes(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let listed = cx
@@ -568,6 +602,109 @@ impl LyrelApp {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+
+        let remote_targets: Vec<_> = HostLinks::connected_targets(cx)
+            .into_iter()
+            .map(|(host, target)| {
+                let label = crate::ui::desktop_lookups::target_label(cx, &target);
+                let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
+                (host, label, target, route)
+            })
+            .collect();
+        if remote_targets.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    let mut out = Vec::new();
+                    for (host, label, target, route) in remote_targets {
+                        match lyrel_terminal::RemoteTerminal::try_list_panes_on(&route) {
+                            Ok(listed) => out.push((host, label, target, listed)),
+                            Err(e) => {
+                                log::warn!(
+                                    target: "lyrel::switcher",
+                                    "remote orphan pane listing failed for {label}: {e}"
+                                );
+                            }
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mut groups = Vec::new();
+                for (host, label, target, listed) in results {
+                    let held = held_pane_ids_for_host(cx, host);
+                    let panes = orphan_panes_of(listed, &held);
+                    if !panes.is_empty() {
+                        groups.push(RemoteOrphanGroup {
+                            host,
+                            label,
+                            target,
+                            panes,
+                        });
+                    }
+                }
+                groups.sort_by(|a, b| a.label.cmp(&b.label));
+                if let Some(sw) = this.switcher.as_mut() {
+                    sw.remote_orphans = groups;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_remote_orphan_pane(
+        &mut self,
+        host: lyrel_ui_base::session::HostId,
+        target: RemoteTarget,
+        pane_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    lyrel_terminal::RemoteTerminal::try_kill_pane_on(&route, pane_id)?;
+                    lyrel_terminal::RemoteTerminal::try_list_panes_on(&route)
+                })
+                .await;
+            match result {
+                Ok(listed) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let held = held_pane_ids_for_host(cx, host);
+                        let remaining = orphan_panes_of(listed, &held);
+                        if let Some(sw) = this.switcher.as_mut() {
+                            sw.remote_orphan_failures.remove(&(host, pane_id));
+                            if remaining.is_empty() {
+                                sw.remote_orphans.retain(|g| g.host != host);
+                            } else if let Some(group) =
+                                sw.remote_orphans.iter_mut().find(|g| g.host == host)
+                            {
+                                group.panes = remaining;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    log::warn!(
+                        target: "lyrel::switcher",
+                        "closing remote orphan %{pane_id} on {host:?} failed: {e}"
+                    );
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(sw) = this.switcher.as_mut() {
+                            sw.remote_orphan_failures
+                                .insert((host, pane_id), e.to_string());
+                        }
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -995,6 +1132,55 @@ impl LyrelApp {
             }
             if let Some(snapshot) = self.host_snapshots.get(&id) {
                 group.merge(&snapshot.rows, now);
+                if matches!(group.link, Link::Connected) {
+                    let home = home_for_host(cx, id);
+                    for row in &mut group.rows {
+                        if row.adopt.is_none() {
+                            continue;
+                        }
+                        if let Some((name, path)) =
+                            crate::ui::machine_mirror::workspace_summary_for_machine(cx, id, row.id)
+                        {
+                            row.name = name;
+                            if let Some(p) = path {
+                                row.path = crate::ui::home::display_path(
+                                    std::path::Path::new(&p),
+                                    home.as_deref(),
+                                );
+                            }
+                        }
+                        if let Some((views, active)) =
+                            crate::ui::machine_mirror::tab_views_for_machine(cx, id, row.id)
+                        {
+                            row.tabs = Self::tab_rows_from_views(Some(id), views, active, cx);
+                        }
+                        let pane_ids =
+                            crate::ui::machine_mirror::pane_ids_for_machine(cx, id, row.id);
+                        if !pane_ids.is_empty() {
+                            let cached = cx
+                                .try_global::<crate::ui::pane_liveness::PaneLivenessCache>()
+                                .map(|cache| cache.liveness(id, &pane_ids))
+                                .unwrap_or(Liveness::Unknown);
+                            row.live = match cached {
+                                Liveness::Unknown => {
+                                    let any_live =
+                                        crate::ui::machine_mirror::MachineMirrors::machine(cx, id)
+                                            .is_some_and(|m| {
+                                                m.panes
+                                                    .iter()
+                                                    .any(|p| p.live && pane_ids.contains(&p.id))
+                                            });
+                                    if any_live {
+                                        Liveness::Alive
+                                    } else {
+                                        Liveness::Stopped
+                                    }
+                                }
+                                other => other,
+                            };
+                        }
+                    }
+                }
             }
         }
         groups
@@ -1055,13 +1241,22 @@ impl LyrelApp {
         let Some((views, active)) = crate::ui::machine_mirror::tab_views_for(cx, id) else {
             return Vec::new();
         };
+        let host = WorkspaceStore::all(cx).get(id).map(|w| w.host_id());
+        Self::tab_rows_from_views(host, views, active, cx)
+    }
+
+    fn tab_rows_from_views(
+        host: Option<lyrel_ui_base::session::HostId>,
+        views: Vec<crate::ui::machine_mirror::TabView>,
+        active: Option<TabId>,
+        cx: &App,
+    ) -> Vec<TabRow> {
         // Git state is cached globally per (host, cwd) and outlives the panes
         // that filled it, so a workspace this window recently left still has
         // its branches on hand. Read-only on purpose: probing every cwd of
         // every workspace to populate a panel that closes in a second would
         // cost a git invocation each, and a round trip each when the host is
         // remote.
-        let host = WorkspaceStore::all(cx).get(id).map(|w| w.host_id());
         let git = |cwd: Option<&str>| -> Option<lyrel_core::core::git::GitStatus> {
             let (host, cwd) = (host?, cwd?);
             cx.try_global::<crate::ui::scm::status_cache::GitStatusCache>()?
@@ -1151,6 +1346,32 @@ impl LyrelApp {
 
     fn switcher_rename(&mut self, id: WorkspaceId, window: &mut Window, cx: &mut Context<Self>) {
         let current = crate::ui::machine_mirror::display_name_for(cx, id).unwrap_or_default();
+        self.begin_switcher_rename(RenameTarget::Local(id), current, window, cx);
+    }
+
+    fn switcher_rename_remote(
+        &mut self,
+        host: lyrel_ui_base::session::HostId,
+        workspace: WorkspaceId,
+        current: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_switcher_rename(
+            RenameTarget::Remote { host, workspace },
+            current,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_switcher_rename(
+        &mut self,
+        target: RenameTarget,
+        current: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = Self::rename_box(current, window, cx);
         let sub = cx.subscribe_in(
             &input,
@@ -1163,21 +1384,53 @@ impl LyrelApp {
             },
         );
         if let Some(sw) = self.switcher.as_mut() {
-            sw.renaming = Some((id, input));
+            sw.renaming = Some((target, input));
             sw._subs.push(sub);
         }
         cx.notify();
     }
 
     fn switcher_commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, input)) = self.switcher.as_mut().and_then(|sw| sw.renaming.take()) else {
+        let Some((target, input)) = self.switcher.as_mut().and_then(|sw| sw.renaming.take()) else {
             return;
         };
         let value = input.read(cx).value().trim().to_string();
-        crate::ui::tree_sync::rename_workspace(cx, id, (!value.is_empty()).then_some(value));
-        crate::ui::windows::refresh_menu(cx);
-        if id == self.workspace {
-            self.sync_window_title(window, cx);
+        let next_name = (!value.is_empty()).then_some(value);
+        match target {
+            RenameTarget::Local(id) => {
+                crate::ui::tree_sync::rename_workspace(cx, id, next_name);
+                crate::ui::windows::refresh_menu(cx);
+                if id == self.workspace {
+                    self.sync_window_title(window, cx);
+                }
+            }
+            RenameTarget::Remote { host, workspace } => {
+                crate::ui::machine_mirror::rename_workspace_in_mirror(
+                    cx,
+                    host,
+                    workspace,
+                    next_name.clone(),
+                );
+                if let Some(snapshot) = self.host_snapshots.get_mut(&host)
+                    && let Some(row) = snapshot.rows.iter_mut().find(|r| r.id == workspace)
+                    && let Some(name) = &next_name
+                {
+                    row.name = name.clone();
+                }
+                if let Some(link) = HostLinks::get(cx, host) {
+                    let client = std::sync::Arc::clone(link.client());
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = client.call(
+                                lyrel_core::daemon::control::ControlRequest::WorkspaceRename {
+                                    workspace,
+                                    name: next_name,
+                                },
+                            );
+                        })
+                        .detach();
+                }
+            }
         }
         if let Some(sw) = self.switcher.as_ref() {
             sw.query.update(cx, |state, cx| state.focus(window, cx));
@@ -1185,7 +1438,79 @@ impl LyrelApp {
         cx.notify();
     }
 
-    fn switcher_disconnect(&mut self, target: &RemoteTarget, cx: &mut Context<Self>) {
+    fn stop_remote_unadopted_workspace(
+        &mut self,
+        target: RemoteTarget,
+        workspace: WorkspaceId,
+        cx: &mut Context<Self>,
+    ) {
+        let host = target.host_id();
+        let ids = crate::ui::machine_mirror::pane_ids_for_machine(cx, host, workspace);
+        if !ids.is_empty() {
+            let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
+            cx.background_executor()
+                .spawn(async move {
+                    for pane_id in ids {
+                        lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
+                    }
+                })
+                .detach();
+        }
+        if cx
+            .try_global::<crate::ui::pane_liveness::PaneLivenessCache>()
+            .is_some()
+        {
+            cx.update_global::<crate::ui::pane_liveness::PaneLivenessCache, _>(|cache, _| {
+                cache.invalidate(host);
+            });
+        }
+        cx.notify();
+    }
+
+    fn delete_remote_unadopted_workspace(
+        &mut self,
+        target: RemoteTarget,
+        workspace: WorkspaceId,
+        cx: &mut Context<Self>,
+    ) {
+        let host = target.host_id();
+        let ids = crate::ui::machine_mirror::pane_ids_for_machine(cx, host, workspace);
+        crate::ui::machine_mirror::remove_workspace_from_mirror(cx, host, workspace);
+        if let Some(snapshot) = self.host_snapshots.get_mut(&host) {
+            snapshot.rows.retain(|r| r.id != workspace);
+        }
+        if let Some(link) = HostLinks::get(cx, host) {
+            let client = std::sync::Arc::clone(link.client());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = client.call(
+                        lyrel_core::daemon::control::ControlRequest::WorkspaceRemove { workspace },
+                    );
+                })
+                .detach();
+        }
+        if !ids.is_empty() {
+            let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
+            cx.background_executor()
+                .spawn(async move {
+                    for pane_id in ids {
+                        lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
+                    }
+                })
+                .detach();
+        }
+        if cx
+            .try_global::<crate::ui::pane_liveness::PaneLivenessCache>()
+            .is_some()
+        {
+            cx.update_global::<crate::ui::pane_liveness::PaneLivenessCache, _>(|cache, _| {
+                cache.invalidate(host);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switcher_disconnect(&mut self, target: &RemoteTarget, cx: &mut Context<Self>) {
         // Deferred: the disconnect detaches the panes of every window on that
         // machine, and reads each window's app to find them — this one among
         // them, which is mid-update right here. Reading it now panics inside
@@ -1778,15 +2103,22 @@ impl LyrelApp {
         let (sel, column, right_sel) = (sw.left_sel, sw.column, sw.right_sel);
         if column == Column::Right {
             let query = sw.text(cx);
-            let Some(row) = layout.subject_row(sel) else {
+            let Some(&(g, r)) = layout.nav.get(sel) else {
                 return;
             };
+            let group = &layout.groups[g];
+            let row = &group.rows[r];
             let Some(tab) = visible_tabs(row, &query)
                 .get(right_sel)
                 .and_then(|i| row.tabs.get(*i))
             else {
                 return;
             };
+            if row.adopt.is_some() {
+                let row_ref = RowRef::of(group, row);
+                self.switcher_open(row_ref, new_window, window, cx);
+                return;
+            }
             let (ws, id) = (row.id, tab.id);
             self.switcher_open_tab(ws, id, new_window, window, cx);
             return;
@@ -1926,7 +2258,7 @@ impl LyrelApp {
         // is simply where a user looking for them finds them (#596). A search
         // narrows the panel to workspaces, and the box steps out of the way
         // for one.
-        if !sw.orphans.is_empty() && sw.text(cx).is_empty() {
+        if (!sw.orphans.is_empty() || !sw.remote_orphans.is_empty()) && sw.text(cx).is_empty() {
             list = list.child(self.render_orphan_panes(cx));
         }
 
@@ -2354,64 +2686,184 @@ impl LyrelApp {
                 )
             })
             .collect();
-        let mut list = v_flex().gap(px(2.));
-        for (pane_id, line, failure) in lines {
-            list = list.child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    // The text takes the slack and gives it back: without
-                    // `min_w_0` a flex child refuses to shrink below its
-                    // content, and one long cwd pushed the Close button past
-                    // the edge of the card — the row named a pane the user
-                    // then had no way to stop.
+        let remote_groups: Vec<(
+            lyrel_ui_base::session::HostId,
+            String,
+            RemoteTarget,
+            Vec<(u64, String, Option<String>)>,
+        )> = switcher
+            .remote_orphans
+            .iter()
+            .filter(|group| !group.panes.is_empty())
+            .map(|group| {
+                let rows = group
+                    .panes
+                    .iter()
+                    .map(|orphan| {
+                        let mut bits = vec![format!("%{}", orphan.pane_id)];
+                        if let Some(owner) = &orphan.owner {
+                            bits.push(owner_label(owner, workspace_name_of(owner, cx)));
+                        }
+                        if let Some(cwd) = &orphan.cwd {
+                            bits.push(cwd.clone());
+                        } else if !orphan.title.is_empty() {
+                            bits.push(orphan.title.clone());
+                        }
+                        (
+                            orphan.pane_id,
+                            bits.join(" · "),
+                            switcher
+                                .remote_orphan_failures
+                                .get(&(group.host, orphan.pane_id))
+                                .cloned(),
+                        )
+                    })
+                    .collect();
+                (group.host, group.label.clone(), group.target.clone(), rows)
+            })
+            .collect();
+
+        let mut container = v_flex().gap(px(4.));
+        if !lines.is_empty() {
+            let mut list = v_flex().gap(px(2.));
+            for (pane_id, line, failure) in lines {
+                list = list.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        // The text takes the slack and gives it back: without
+                        // `min_w_0` a flex child refuses to shrink below its
+                        // content, and one long cwd pushed the Close button past
+                        // the edge of the card — the row named a pane the user
+                        // then had no way to stop.
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(gpui_kit::rems(11. / 16.))
+                                .text_color(theme.foreground)
+                                .child(line)
+                                .when_some(failure, |el, failure| {
+                                    el.child(
+                                        div().truncate().text_color(theme.danger).child(failure),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "switcher-close-orphan:{pane_id}"
+                                )))
+                                .label(t(L10nKey::Close))
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(
+                                    move |this, _, _window, cx| {
+                                        this.close_orphan_pane(pane_id, cx);
+                                    },
+                                )),
+                            ),
+                        ),
+                );
+            }
+            container = container.child(
+                v_flex()
+                    .gap(px(4.))
+                    .mx(px(4.))
+                    .mt(px(6.))
+                    .mb(px(2.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
+                    .border_1()
+                    .border_color(theme.border)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
                             .text_size(gpui_kit::rems(11. / 16.))
-                            .text_color(theme.foreground)
-                            .child(line)
-                            .when_some(failure, |el, failure| {
-                                el.child(div().truncate().text_color(theme.danger).child(failure))
-                            }),
+                            .text_color(theme.muted_foreground)
+                            .child(t(L10nKey::SwitcherOrphanPanes)),
                     )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Button::new(gpui_kit::SharedString::from(format!(
-                                "switcher-close-orphan:{pane_id}"
-                            )))
-                            .label(t(L10nKey::Close))
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(
-                                move |this, _, _window, cx| {
-                                    this.close_orphan_pane(pane_id, cx);
-                                },
-                            )),
-                        ),
-                    ),
+                    .child(list),
             );
         }
-        v_flex()
-            .gap(px(4.))
-            .mx(px(4.))
-            .mt(px(6.))
-            .mb(px(2.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_size(gpui_kit::rems(11. / 16.))
-                    .text_color(theme.muted_foreground)
-                    .child(t(L10nKey::SwitcherOrphanPanes)),
-            )
-            .child(list)
+
+        for (host, label, target, remote_lines) in remote_groups {
+            let mut list = v_flex().gap(px(2.));
+            for (pane_id, line, failure) in remote_lines {
+                let target_for_close = target.clone();
+                list = list.child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(gpui_kit::rems(11. / 16.))
+                                .text_color(theme.foreground)
+                                .child(line)
+                                .when_some(failure, |el, failure| {
+                                    el.child(
+                                        div().truncate().text_color(theme.danger).child(failure),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new(gpui_kit::SharedString::from(format!(
+                                    "switcher-close-remote-orphan:{:016x}:{pane_id}",
+                                    host.0
+                                )))
+                                .label(t(L10nKey::Close))
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(
+                                    move |this, _, _window, cx| {
+                                        this.close_remote_orphan_pane(
+                                            host,
+                                            target_for_close.clone(),
+                                            pane_id,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                        ),
+                );
+            }
+            container = container.child(
+                v_flex()
+                    .id(gpui_kit::SharedString::from(format!(
+                        "switcher-remote-orphans:{:016x}",
+                        host.0
+                    )))
+                    .test_support()
+                    .gap(px(4.))
+                    .mx(px(4.))
+                    .mt(px(6.))
+                    .mb(px(2.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_size(gpui_kit::rems(11. / 16.))
+                            .text_color(theme.muted_foreground)
+                            .child(t_fmt(
+                                L10nKey::SwitcherRemoteOrphanPanes,
+                                &[("machine", &label)],
+                            )),
+                    )
+                    .child(list),
+            );
+        }
+        container
     }
 
     /// The parked group's notice (#485): no retry button — nothing it could
@@ -2522,8 +2974,8 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(sw) = self.switcher.as_ref()
-            && let Some((id, input)) = sw.renaming.as_ref()
-            && *id == row.id
+            && let Some((target, input)) = sw.renaming.as_ref()
+            && target.workspace_id() == row.id
         {
             return h_flex()
                 .id(("switcher-rename", row.id.element_key() as usize))
@@ -3165,9 +3617,12 @@ impl LyrelApp {
                 .into_any_element()
         };
 
-        let Some(row) = layout.subject_row(sel) else {
+        let Some(&(g, r)) = layout.nav.get(sel) else {
             return note(t(L10nKey::SwitcherPickAWorkspace).to_string());
         };
+        let group = &layout.groups[g];
+        let row = &group.rows[r];
+        let row_ref_for_tabs = RowRef::of(group, row);
         if row.tabs.is_empty() {
             // A remote workspace this client has never opened has no tab
             // mirror to read — "no tabs" would be a claim nobody checked.
@@ -3319,9 +3774,27 @@ impl LyrelApp {
                                 .when(!dot_on, |d| d.opacity(0.25)),
                         )
                     })
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        this.switcher_open_tab(ws, id, ev.modifiers().secondary(cx), window, cx)
-                    }))
+                    .on_click({
+                        let adopt_row = row_ref_for_tabs.clone();
+                        cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            if adopt_row.adopt.is_some() {
+                                this.switcher_open(
+                                    adopt_row.clone(),
+                                    ev.modifiers().secondary(cx),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.switcher_open_tab(
+                                    ws,
+                                    id,
+                                    ev.modifiers().secondary(cx),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                    })
                     // Mid-gesture a click arrives as a right press on macOS. It
                     // aims the cursor; releasing Ctrl is what commits.
                     .when(holding, |line| {
@@ -3505,15 +3978,63 @@ fn row_menu(
     app: gpui_kit::WeakEntity<LyrelApp>,
 ) -> gpui_kit::component::menu::PopupMenu {
     let (a1, a2, a3, a4) = (app.clone(), app.clone(), app.clone(), app.clone());
-    let (id, adopt) = (row.id, row.adopt.is_some());
+    let id = row.id;
     let stoppable = row.live;
-    // Every workspace verb addresses the row by its local id, and a remote
-    // this client has never adopted has none yet. That greyed them all out at
-    // once, which reads as broken rather than as not-yet. Say what would make
-    // them work, the way the tab pane already says it for the same rows.
-    let menu = match adopt {
-        true => menu.item(PopupMenuItem::label(t(L10nKey::SwitcherOpenToManage))),
-        false => menu
+    let menu = match &row.adopt {
+        Some((target, remote)) if matches!(host.link, Link::Connected) => {
+            let host_id = target.host_id();
+            let remote_id = remote.id;
+            let remote_name = remote.name.clone();
+            let open_target = target.clone();
+            let open_remote = (**remote).clone();
+            let stop_target = target.clone();
+            let delete_target = target.clone();
+            menu.item(PopupMenuItem::new(t(L10nKey::SwitcherRename)).on_click(
+                move |_, window, cx| {
+                    let remote_name = remote_name.clone();
+                    let _ = a1.update(cx, |this, cx| {
+                        this.switcher_rename_remote(host_id, remote_id, remote_name, window, cx);
+                    });
+                },
+            ))
+            .item(
+                PopupMenuItem::new(t(L10nKey::SwitcherOpenInNewWindow)).on_click(
+                    move |_, window, cx| {
+                        let open_target = open_target.clone();
+                        let open_remote = open_remote.clone();
+                        let _ = a2.update(cx, |this, cx| {
+                            this.close_switcher(window, cx);
+                            this.open_remote_workspace(open_target, open_remote, window, cx);
+                        });
+                    },
+                ),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t(L10nKey::AppMenuStopWorkspace))
+                    .disabled(!stoppable)
+                    .on_click(move |_, window, cx| {
+                        let stop_target = stop_target.clone();
+                        let _ = a3.update(cx, |this, cx| {
+                            this.close_switcher(window, cx);
+                            this.stop_remote_unadopted_workspace(stop_target, remote_id, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(t(L10nKey::AppMenuDeleteWorkspace))
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        let delete_target = delete_target.clone();
+                        let _ = a4.update(cx, |this, cx| {
+                            this.close_switcher(window, cx);
+                            this.delete_remote_unadopted_workspace(delete_target, remote_id, cx);
+                        });
+                    }),
+            )
+        }
+        Some(_) => menu.item(PopupMenuItem::label(t(L10nKey::SwitcherOpenToManage))),
+        None => menu
             .item(
                 PopupMenuItem::new(t(L10nKey::SwitcherRename)).on_click(move |_, window, cx| {
                     let _ = a1.update(cx, |this, cx| this.switcher_rename(id, window, cx));
@@ -4883,6 +5404,165 @@ mod gpui_tests {
                 sw.hold.is_none(),
                 "a release over another window never reaches us"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unadopted_remote_workspace_on_connected_server_previews_tabs_and_supports_management(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::remote_connect::RemoteWorkspaceRow;
+        use lyrel_core::core::machine::{Machine, PaneNode, PaneRecord, Tab, TabId, Workspace};
+        use lyrel_core::core::session::{RemoteTarget, WorkspaceId};
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let target = RemoteTarget::Direct {
+            user: "dev".into(),
+            host: "remote-box".into(),
+            port: 22,
+        };
+        let host_id = target.host_id();
+        let remote_ws = WorkspaceId::new();
+        let remote_tab_id = TabId::new();
+
+        // Populate remote machine mirror with an unadopted workspace containing a named tab.
+        let mut machine = Machine::default();
+        machine.workspaces.push(Workspace {
+            id: remote_ws,
+            name: Some("api-service".into()),
+            tabs: vec![Tab {
+                id: remote_tab_id,
+                name: Some("server-logs".into()),
+                root: PaneNode::Leaf { pane: 42 },
+                group: None,
+                last_auto: None,
+                presentation: Default::default(),
+                hibernated: false,
+            }],
+            active_tab: Some(remote_tab_id),
+            ..Default::default()
+        });
+        machine.panes.push(PaneRecord {
+            cwd: Some("/srv/api".into()),
+            live: true,
+            ..PaneRecord::new(42)
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            crate::ui::remote_workspace::RemoteLinks::set_attached_for_test(cx, host_id);
+            crate::ui::machine_mirror::MachineMirrors::install(cx, host_id, machine);
+            app.host_snapshots.insert(
+                host_id,
+                super::HostSnapshot {
+                    target: target.clone(),
+                    rows: vec![RemoteWorkspaceRow {
+                        id: remote_ws,
+                        name: "api-service".into(),
+                        panes: 1,
+                        last_active: 100,
+                    }],
+                },
+            );
+            app.open_switcher(window, cx);
+        });
+        vcx.run_until_parked();
+
+        // Verify the unadopted remote row has tab previews and live status.
+        app.update_in(&mut vcx, |app, window, cx| {
+            let layout = app.switcher_layout(cx);
+            let group = layout
+                .groups
+                .iter()
+                .find(|g| g.target.as_ref() == Some(&target))
+                .expect("connected remote group present");
+            assert_eq!(group.link, super::Link::Connected);
+            let row = group
+                .rows
+                .iter()
+                .find(|r| r.id == remote_ws)
+                .expect("unadopted remote workspace row present");
+            assert!(row.adopt.is_some());
+            assert_eq!(row.tabs.len(), 1);
+            assert_eq!(row.tabs[0].label, "server-logs");
+
+            // Rename updates both mirror and snapshot.
+            app.switcher_rename_remote(host_id, remote_ws, row.name.clone(), window, cx);
+            let input = app
+                .switcher
+                .as_ref()
+                .and_then(|sw| sw.renaming.as_ref())
+                .map(|(_, input)| input.clone())
+                .expect("rename input active");
+            input.update(cx, |state, cx| state.set_value("api-v2", window, cx));
+            app.switcher_commit_rename(window, cx);
+
+            assert_eq!(
+                app.host_snapshots
+                    .get(&host_id)
+                    .and_then(|s| s.rows.iter().find(|r| r.id == remote_ws))
+                    .map(|r| r.name.as_str()),
+                Some("api-v2")
+            );
+            assert_eq!(
+                crate::ui::machine_mirror::workspace_summary_for_machine(cx, host_id, remote_ws)
+                    .map(|(n, _)| n),
+                Some("api-v2".into())
+            );
+
+            // Delete removes the unadopted workspace from both mirror and snapshot.
+            app.delete_remote_unadopted_workspace(target.clone(), remote_ws, cx);
+            assert!(
+                app.host_snapshots
+                    .get(&host_id)
+                    .is_some_and(|s| s.rows.iter().all(|r| r.id != remote_ws))
+            );
+            assert!(
+                crate::ui::machine_mirror::tab_views_for_machine(cx, host_id, remote_ws).is_none()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remote_orphan_panes_render_under_machine_header_with_close_button(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_core::core::session::RemoteTarget;
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        let target = RemoteTarget::Direct {
+            user: "dev".into(),
+            host: "orphan-box".into(),
+            port: 22,
+        };
+        let host_id = target.host_id();
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_switcher(window, cx);
+            if let Some(sw) = app.switcher.as_mut() {
+                sw.remote_orphans = vec![super::RemoteOrphanGroup {
+                    host: host_id,
+                    label: "orphan-box".into(),
+                    target: target.clone(),
+                    panes: vec![super::OrphanPane {
+                        pane_id: 99,
+                        title: "bash".into(),
+                        cwd: Some("/srv/leaked".into()),
+                        owner: None,
+                    }],
+                }];
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.run_until_parked();
+
+        vcx.update(|window, _| {
+            let group_id = format!("switcher-remote-orphans:{:016x}", host_id.0);
+            let close_id = format!("switcher-close-remote-orphan:{:016x}:99", host_id.0);
+            assert!(window.try_find(group_id).is_some());
+            assert!(window.try_find(close_id).is_some());
         });
     }
 }

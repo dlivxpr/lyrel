@@ -553,21 +553,46 @@ impl LyrelApp {
         // remote workspace, and its label must not switch to this client
         // while the tiles beside it say Disconnected.
         let pane = self.context_pane(window, cx);
-        let pane_is_remote = pane
-            .as_ref()
-            .is_some_and(|leaf| !leaf.read(cx).host_id().is_local());
+        let pane_is_remote = pane.as_ref().is_some_and(|leaf| {
+            let view = leaf.read(cx);
+            !view.host_id().is_local() || view.ssh_spec().is_some()
+        });
         let (host_label, host_remote) = match pane_is_remote {
             true => {
                 let label = pane
                     .as_ref()
                     .and_then(|leaf| {
                         let view = leaf.read(cx);
-                        view.workspace().map(|w| {
-                            WorkspaceStore::remote_ref(cx, w.workspace)
-                                .map(|remote| crate::ui::desktop_lookups::route_label(cx, &remote))
-                                .or_else(|| w.label.clone())
-                                .unwrap_or_else(|| w.target.to_string())
-                        })
+                        view.workspace()
+                            .map(|w| {
+                                WorkspaceStore::remote_ref(cx, w.workspace)
+                                    .map(|remote| {
+                                        crate::ui::desktop_lookups::route_label(cx, &remote)
+                                    })
+                                    .or_else(|| w.label.clone())
+                                    .unwrap_or_else(|| w.target.to_string())
+                            })
+                            .or_else(|| {
+                                view.ssh_spec().map(|spec| {
+                                    spec.display_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            if spec.user.is_empty() {
+                                                spec.host.clone()
+                                            } else {
+                                                format!("{}@{}", spec.user, spec.host)
+                                            }
+                                        })
+                                })
+                            })
+                            .or_else(|| {
+                                view.remote_context()
+                                    .map(|rc| rc.target)
+                                    .filter(|t| !t.trim().is_empty())
+                            })
                     })
                     .unwrap_or_else(|| t(L10nKey::MonitorScopeCurrentPane).to_string());
                 (label, true)
