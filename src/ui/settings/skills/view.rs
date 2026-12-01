@@ -442,9 +442,32 @@ impl SettingsWindow {
             .active_settings()
             .and_then(|s| s.skills.browser.as_ref())
         {
+            let windows_paths =
+                HostRegistry::lookup(cx, host_id).is_some_and(|h| h.separator() == '\\');
+            let parent = crate::ui::remote_dir_browser::host_parent(directory, windows_paths);
             content.push(
-                div()
-                    .child(directory.to_string_lossy().into_owned())
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when_some(parent, |row, parent| {
+                        row.child(
+                            Button::new("skill-browser-up")
+                                .ghost()
+                                .xsmall()
+                                .icon(gpui_kit::component::IconName::ArrowUp)
+                                .label("..")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.skills_browse(host_id, parent.clone(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(directory.to_string_lossy().into_owned()),
+                    )
                     .into_any_element(),
             );
             for entry in entries {

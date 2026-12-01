@@ -439,6 +439,8 @@ pub(crate) struct FileTree {
     reveal_hook: Option<Rc<dyn Fn(&Path)>>,
     #[cfg(test)]
     last_download_notice_click: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    #[cfg(test)]
+    test_download_dir: Option<PathBuf>,
 }
 
 impl gpui_kit::EventEmitter<FileTreeEvent> for FileTree {}
@@ -549,7 +551,22 @@ impl FileTree {
             reveal_hook: None,
             #[cfg(test)]
             last_download_notice_click: None,
+            #[cfg(test)]
+            test_download_dir: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_download_dir(&mut self, dir: PathBuf) {
+        self.test_download_dir = Some(dir);
+    }
+
+    pub(crate) fn resolved_download_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.test_download_dir {
+            return dir.clone();
+        }
+        crate::ui::sftp::local_download_dir()
     }
 
     /// The editor entity, injected at bootstrap, for the row dirty dots.
@@ -589,6 +606,12 @@ impl FileTree {
         }
         self.roots = roots;
         self.selected.clear();
+        if let Some((path, _)) = self.reveal.clone() {
+            let path = self.project_spelling(self.view.host, &self.roots, &path);
+            if self.roots.iter().any(|r| path.starts_with(r)) {
+                self.selected.single(self.view.host, path);
+            }
+        }
         self.invalidate_all();
         cx.emit(FileTreeEvent::ViewStateChanged);
         true
@@ -663,6 +686,18 @@ impl FileTree {
     /// outlives the render that fills them in.
     pub(crate) fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let host = self.view.host;
+        self.reveal_path_on_host(host, path, cx)
+    }
+
+    pub(crate) fn reveal_path_on_host(
+        &mut self,
+        host: HostId,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.view.host != host {
+            self.view.host = host;
+        }
         let roots = self.roots.clone();
         let path = &self.project_spelling(host, &roots, path);
         if !roots.is_empty() && !roots.iter().any(|root| path.starts_with(root)) {
@@ -1596,7 +1631,8 @@ impl FileTree {
     /// Downloads folder using streaming transfers beyond 63 MiB.
     fn download(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.download_targets(path);
-        self.download_paths_to(targets, crate::ui::sftp::local_download_dir(), window, cx);
+        let dir = self.resolved_download_dir();
+        self.download_paths_to(targets, dir, window, cx);
     }
 
     pub(crate) fn download_paths_to(
@@ -1606,12 +1642,25 @@ impl FileTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if sources.is_empty() {
-            return;
-        }
         let Some(host) = self.active_host(cx) else {
             return;
         };
+        self.download_paths_from_host(host, sources, download_dir, window, cx);
+    }
+
+    /// Stream one or more paths from an explicit `SharedHost` into `download_dir`
+    /// with transfer-tray progress, cancellation, and click-to-reveal completion.
+    pub(crate) fn download_paths_from_host(
+        &mut self,
+        host: SharedHost,
+        sources: Vec<PathBuf>,
+        download_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
         let label = match sources.as_slice() {
             [one] => one
                 .file_name()
@@ -1647,7 +1696,7 @@ impl FileTree {
         .detach();
         cx.notify();
 
-        let authority = self.read_authority(&host);
+        let expected_host = host.clone();
         let dir_for_worker = download_dir.clone();
         HostOps::run_in(
             host,
@@ -1666,7 +1715,9 @@ impl FileTree {
                 )
             },
             move |tree: &mut FileTree, result: std::io::Result<Vec<PathBuf>>, window, cx| {
-                if !authority.is_current(tree, cx) {
+                let still_current = HostRegistry::lookup(cx, expected_host.id())
+                    .is_some_and(|live| Arc::ptr_eq(&live, &expected_host));
+                if !still_current {
                     tree.transfers.remove(job_id);
                     cx.notify();
                     return;

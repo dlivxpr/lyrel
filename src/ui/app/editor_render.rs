@@ -1370,7 +1370,7 @@ impl LyrelApp {
                         }
                     }),
                 );
-        } else if local && self.can_spawn_locally(cx) && !code_editor::is_program(&path) {
+        } else if local && !code_editor::is_program(&path) {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::AppMenuOpenLinkWithDefaultApp)).on_click({
                     let app = app.clone();
@@ -1397,6 +1397,16 @@ impl LyrelApp {
                     }
                 }),
             );
+        } else {
+            menu = menu.item(PopupMenuItem::new(t(L10nKey::Download)).on_click({
+                let app = app.clone();
+                let path = path.clone();
+                move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.download_remote_path(host_id, path.clone(), window, cx);
+                    });
+                }
+            }));
         }
         let copy = |label: L10nKey, text: String| {
             PopupMenuItem::new(t(label)).on_click(move |_, _window, cx| {

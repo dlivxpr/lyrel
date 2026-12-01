@@ -140,6 +140,8 @@ pub(crate) struct SftpPanelState {
     revealed_cwd: Option<String>,
     transfers_scroll: gpui_kit::ScrollHandle,
     _subs: Vec<Subscription>,
+    #[cfg(test)]
+    pub(crate) last_upload_specs: Vec<SftpTransferSpec>,
 }
 
 impl SftpPanelState {
@@ -196,6 +198,8 @@ impl SftpPanelState {
             revealed_cwd: None,
             transfers_scroll: gpui_kit::ScrollHandle::new(),
             _subs: vec![sub],
+            #[cfg(test)]
+            last_upload_specs: Vec::new(),
         }
     }
 }
@@ -351,6 +355,25 @@ pub(crate) fn free_local_path(
 
 /// What a row's context menu needs beyond the menu it extends: the entry it
 /// belongs to, the flags derived from that entry, and the state its items act on.
+struct SftpDragGhost {
+    name: String,
+}
+
+impl gpui_kit::Render for SftpDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(ROW_FILL_RADIUS)
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_size(rems(TEXT))
+            .text_color(cx.theme().foreground)
+            .child(self.name.clone())
+    }
+}
+
 struct SftpRowMenuContext<'a> {
     entry: &'a tree::SftpTarget,
     dir_like: bool,
@@ -1043,8 +1066,28 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clashes = Self::sftp_upload_clashes(&paths, &self.sftp_panel.entries);
-        self.sftp_confirm_upload(paths, self.sftp_panel.cwd.clone(), clashes, window, cx);
+        let dir = self.sftp_panel.cwd.clone();
+        self.sftp_upload_paths_to(paths, dir, window, cx);
+    }
+
+    pub(crate) fn sftp_upload_paths_to(
+        &mut self,
+        paths: Vec<PathBuf>,
+        directory: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = if directory == self.sftp_panel.cwd {
+            self.sftp_panel.entries.as_slice()
+        } else {
+            self.sftp_panel
+                .children
+                .get(&directory)
+                .and_then(|res| res.as_deref().ok())
+                .unwrap_or(&[])
+        };
+        let clashes = Self::sftp_upload_clashes(&paths, entries);
+        self.sftp_confirm_upload(paths, directory, clashes, window, cx);
     }
 
     fn sftp_upload_clashes(paths: &[PathBuf], entries: &[SftpEntry]) -> Vec<String> {
@@ -1123,6 +1166,8 @@ impl LyrelApp {
                 remote: remote_join(&cwd, &name),
                 recursive,
             };
+            #[cfg(test)]
+            self.sftp_panel.last_upload_specs.push(spec.clone());
             match SftpClient::transfer_start(&self.sftp_route(), spec) {
                 Ok(job_id) => {
                     self.sftp_panel.uploads_awaiting_listing.insert(job_id);
@@ -1854,6 +1899,9 @@ impl LyrelApp {
         let menu_entry = entry.clone();
         let select_entry = entry.clone();
         let context_entry = entry.clone();
+        let drag_path = PathBuf::from(&entry.path);
+        let drag_name = entry.name.clone();
+        let drop_dir = entry.path.clone();
         let menu_parent = remote_parent(path);
         let app = cx.entity().downgrade();
 
@@ -1907,6 +1955,29 @@ impl LyrelApp {
                     cx.notify();
                 }),
             )
+            .on_drag(
+                lyrel_ui_base::file_drag::RemotePathDrag { path: drag_path },
+                move |_, _, _, cx| {
+                    let name = drag_name.clone();
+                    cx.new(|_| SftpDragGhost { name })
+                },
+            )
+            .when(dir_like, |row| {
+                row.drag_over::<ExternalPaths>(|s, _, _, cx| {
+                    s.bg(cx.theme().drag_border.opacity(0.14))
+                })
+                .on_drop(cx.listener(
+                    move |this, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.sftp_upload_paths_to(
+                            paths.paths().to_vec(),
+                            drop_dir.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                ))
+            })
             .child(
                 div()
                     .w(rems(TRAY_CHEVRON / 16.))
@@ -2015,6 +2086,28 @@ impl LyrelApp {
             }
         }));
         if dir_like {
+            let dir_path = PathBuf::from(&entry.path);
+            menu = menu
+                .item(
+                    PopupMenuItem::new(t(L10nKey::FileTreeContextCdHere)).on_click({
+                        let app = app.clone();
+                        let dir = dir_path.clone();
+                        move |_, window, cx| {
+                            let _ = app.update(cx, |this, cx| this.file_tree_cd(&dir, window, cx));
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t(L10nKey::FileTreeContextPinAsGroup)).on_click({
+                        let app = app.clone();
+                        let dir = dir_path;
+                        move |_, _window, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.pin_folder(dir.clone(), cx);
+                            });
+                        }
+                    }),
+                );
             for (label, directories) in [
                 (L10nKey::SftpMenuUploadFiles, false),
                 (L10nKey::SftpMenuUploadFolders, true),
@@ -2027,6 +2120,31 @@ impl LyrelApp {
                     });
                 }));
             }
+        }
+        {
+            let entry_path = PathBuf::from(&entry.path);
+            menu = menu
+                .item(
+                    PopupMenuItem::new(t(L10nKey::FileTreeContextInsertPath)).on_click({
+                        let app = app.clone();
+                        let path = entry_path.clone();
+                        move |_, window, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.file_tree_insert_path(&path, window, cx)
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t(L10nKey::FileTreeContextAttachAgent)).on_click({
+                        let app = app.clone();
+                        let path = entry_path;
+                        move |_, _window, cx| {
+                            let _ =
+                                app.update(cx, |this, cx| this.attach_path_to_agent(&path, "", cx));
+                        }
+                    }),
+                );
         }
 
         // Editing is the double-click now, but a copy in ~/Downloads is still
