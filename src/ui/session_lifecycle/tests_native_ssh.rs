@@ -69,7 +69,7 @@ fn restore_tab(
     };
     app.update_in(view, |app, window, cx| {
         let (tabs, _, dropped) =
-            SessionRestore::tabs(None, app.workspace, 14., Some(session), window, cx);
+            SessionRestore::tabs(None, app.workspace, Some(session), 14., window, cx);
         assert_eq!(dropped, 0);
         for tab in tabs {
             app.tabs.push(tab);
@@ -97,7 +97,7 @@ fn native_ssh_recovery_child(cx: &mut TestAppContext) {
         _ => panic!("expected a recovery case"),
     };
     let config = tempfile::tempdir().unwrap();
-    crate::core::config::set_config_dir(config.path().to_path_buf());
+    lyrel_core::core::config::set_config_dir(config.path().to_path_buf());
     let (app, mut view) = harness(cx);
     let listener = transport::bind().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -226,7 +226,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
         std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("matching local server"),
     );
     let fixture = NativeSshFixture::start(&binary);
-    crate::core::config::set_config_dir(fixture.local_config_dir());
+    lyrel_core::core::config::set_config_dir(fixture.local_config_dir());
     let (app, mut view) = harness(cx);
 
     let mut spec = fixture.spec();
@@ -297,13 +297,13 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
     .unwrap();
     let workspace = app.read_with(&view, |app, _| app.workspace);
     control
-        .call(ControlRequest::WorkspaceCreate {
+        .request(ControlRequest::WorkspaceCreate {
             name: None,
             workspace: Some(workspace),
         })
         .unwrap();
     let ReplyOk::TabTree(tab) = control
-        .call(ControlRequest::TabCreate {
+        .request(ControlRequest::TabCreate {
             workspace,
             at: None,
             pane: PaneSeed {
@@ -325,7 +325,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
         assert!(super::SessionLifecycle::sleep(&mut app.tabs, 0, window, cx));
     });
     assert!(matches!(
-        control.call(ControlRequest::TabSetHibernated { workspace, tab, hibernated: true }).unwrap(),
+        control.request(ControlRequest::TabSetHibernated { workspace, tab, hibernated: true }).unwrap(),
         ReplyOk::Panes(retired) if retired == [pane_id]
     ));
     assert!(panes().is_empty());
