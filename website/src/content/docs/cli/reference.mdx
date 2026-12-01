@@ -14,7 +14,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 | 标志 | 效果 |
 |---|---|
-| `-m, --machine <MACHINE>` | 通过本地服务器已有的连接，将请求路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或仅主机名（`devbox`）。仅支持 SSH 连接；如果连接已断开，或存在跳板/代理链，则会拒绝请求并说明原因，而不是重新建立连接。 |
+| `-m, --machine <MACHINE>` | 通过本地服务器已有的连接，将请求路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或仅主机名（`devbox`）。仅支持已建立的机器连接；连接断开时拒绝请求并说明原因，不会自行拨号。传入 `-m` 时会自动忽略本机终端的 `$LYREL_PANE` 和 `$LYREL_WS`，需要目标地址的命令须显式传入 `%pane`、`@tab` 或工作区。 |
 | `--json` | 在 stdout 上输出一个 JSON 对象，而不是供人阅读的表格。 |
 | `-q, --quiet` | 成功时不输出任何内容。错误仍输出到 stderr。 |
 
@@ -109,7 +109,7 @@ JSON：`{"pane","exit","exit_code_known","kept"}`，在流式输出**之后**打
 创建工作区及其首个标签页和 shell；如果提供了 `PATH`，则在该路径下创建。
 打印工作区 id。JSON：`{"id","pane","opened"}`。
 
-如果本机正在运行 GUI，`--open` 还会打开窗口显示该工作区。
+如果本机正在运行 GUI，`--open` 还会打开窗口显示该工作区；配合 `-m <machine>` 使用且远端本身没有 GUI 时，请求会回传给已连接的本机桌面 GUI（需要 `gui-open-remote-v1`）以直接打开该远程工作区。
 不带此选项时，工作区仍会出现在切换器中，只是等待打开。
 
 <a id="lyrel-split-pane---v--h---ratio-r"></a>
@@ -331,11 +331,12 @@ JSON 返回 `pane`、`status`、`matched`、`stale`、`activity`、`message`、`
 
 钩子这一行可以解释一个常见疑问：没有钩子，代理就不会报告任何状态，
 所以 `lyrel agents` 显示它一直不动，`lyrel wait` 则一直等待直到超时。
-过时的钩子也会以同样无声的方式失效。钩子安装在本地，
-因此使用 `-m` 时，这一行显示为 `unknown`。
+过时的钩子也会以同样无声的方式失效。使用 `-m <machine>` 时，`doctor` 和 `agents`
+都会经控制通道检查该远程机器上的钩子状态，并在表与提示中标明本机 `$LYREL_WS`／`$LYREL_PANE`
+已被忽略。
 
-JSON：`{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}`。
-其中 context 字段是布尔值，而不是具体值；每个 `hooks` 字段都是代理 slug 的列表。
+JSON：`{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}`（使用 `-m` 时 `context` 附带 `"machine"`，顶层另附 `"local_env":{"workspace","pane"}`）。
+其中 context 的布尔字段反映本次命令实际生效的上下文；每个 `hooks` 字段都是代理 slug 的列表。
 
 <a id="ws--workspaces"></a>
 ## `ws` — 工作区
@@ -409,7 +410,8 @@ JSON 包含分组的 `id`、`name` 和 `folder`（或 `null`）。
 
 创建与 GUI 的**新建工作树**相同的工作树
 （参见[工作树](/git/worktrees/)），供脚本使用，
-也供代理将任务交给其他代理。仅在本机运行 git；不接受 `-m`。
+也供代理将任务交给其他代理。支持本机以及已连接的远程机器（`-m <machine>`）：
+在远程机器上执行时，必须显式传入 `--repo <PATH>` 指定远端仓库路径（本机当前目录不在远端机器上），所有 Git 与文件操作均经控制通道在远端 Host 执行。
 
 | 命令 | 效果 | JSON |
 |---|---|---|
@@ -476,11 +478,11 @@ lyrel worktree new --agent opencode --task "修复不稳定的登录测试"
 
 | 命令 | 效果 |
 |---|---|
-| `server status` | 与 `lyrel status` 相同 |
-| `server logs` | 打印日志路径和末尾最多 40 行，然后退出。默认日志级别为 `info`，`LYREL_LOG=off` 可禁用 |
-| `server start` | 在本机启动服务器 |
-| `server stop` | 停止服务器：**本机上的所有窗格都会终止** |
-| `server restart [--hard]` | 端点支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话。`--hard` 或端点不支持 handoff 时会停止再启动，结束原会话 |
+| `server status` | 与 `lyrel status` 相同（支持 `-m`） |
+| `server logs` | 打印日志路径和末尾最多 40 行，然后退出（支持 `-m` 读取远端 `lyrel.log`）。默认日志级别为 `info`，`LYREL_LOG=off` 可禁用 |
+| `server start` | 在本机启动服务器（仅限本机，不接受 `-m`） |
+| `server stop` | 停止服务器：**本机上的所有窗格都会终止**（仅限本机，不接受 `-m`） |
+| `server restart [--hard]` | 端点支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话；`--hard` 或端点不支持 handoff 时会停止再启动，结束原会话。支持配合 `-m` 重启已连接的远程 `lyrel-server` |
 
 自动化应检查 JSON 的 `sessions_kept`。原位重启被拒绝时会报告错误。如果 daemon 在 handoff 期间退出，CLI 会尝试启动新的 daemon。
 

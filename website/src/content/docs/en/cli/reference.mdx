@@ -14,7 +14,7 @@ May appear anywhere on the command line, before or after the subcommand.
 
 | Flag | Effect |
 |---|---|
-| `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local server already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). SSH connections only; if the connection is down, or there is a jump/proxy chain, the request is refused with an explanation rather than reconnecting. |
+| `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local server already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). Uses only already-connected machine links; if the connection is down, the request is refused with an explanation rather than reconnecting. When `-m` is specified, local `$LYREL_PANE` and `$LYREL_WS` from your local shell are ignored; pass an explicit `%pane`, `@tab`, or workspace for address commands. |
 | `--json` | Print one JSON object on stdout instead of a human-readable table. |
 | `-q, --quiet` | Print nothing on success. Errors still go to stderr. |
 
@@ -109,7 +109,7 @@ The combined output stream is not valid JSON — read the last line.
 Creates a workspace with its first tab and shell, under `PATH` when one is given.
 Prints the workspace id. JSON: `{"id","pane","opened"}`.
 
-If a GUI is running on this machine, `--open` also opens a window showing the workspace.
+If a GUI is running on this machine, `--open` also opens a window showing the workspace; with `-m <machine>` when no GUI is running on the remote host itself, the request routes back to a connected local desktop GUI (requiring `gui-open-remote-v1`) to open the remote workspace.
 Without it the workspace still appears in the switcher, just waiting to be opened.
 
 <a id="lyrel-split-pane---v--h---ratio-r"></a>
@@ -331,11 +331,12 @@ If you are not inside a lyrel shell, a note saying so is added.
 
 The hooks line explains a common confusion: without hooks an agent reports no status at all,
 so `lyrel agents` shows it sitting still and `lyrel wait` waits until it times out.
-Outdated hooks fail in the same silent way. Hooks are installed locally,
-so with `-m` this line shows `unknown`.
+Outdated hooks fail in the same silent way. With `-m <machine>`, both `doctor` and `agents`
+inspect agent hook state on that remote machine over the control connection, and `doctor`
+explicitly notes that local `$LYREL_WS`/`$LYREL_PANE` are ignored for `-m`.
 
-JSON: `{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}`.
-The context fields are booleans, not values; each `hooks` field is a list of agent slugs.
+JSON: `{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}` (with `-m`, `context` also includes `"machine"` and the top-level object adds `"local_env":{"workspace","pane"}`).
+The context booleans reflect the effective context for this command; each `hooks` field is a list of agent slugs.
 
 <a id="ws--workspaces"></a>
 ## `ws` — workspaces
@@ -409,7 +410,8 @@ otherwise the agent running in the tab, then the last segment of the working dir
 
 Creates the same kind of worktree as the GUI's **New Worktree**
 (see [worktrees](/en/git/worktrees/)), for scripts
-and for agents handing tasks to other agents. Git runs on this machine only; `-m` is not accepted.
+and for agents handing tasks to other agents. Works both locally and on connected remote machines (`-m <machine>`):
+when targeting a remote machine, `--repo <PATH>` is required because the local current directory is not on that host, and all Git and file operations run on the remote Host over the control connection.
 
 | Command | Effect | JSON |
 |---|---|---|
@@ -476,11 +478,11 @@ so `pane ls --all --json` can quickly find "the pane running X".
 
 | Command | Effect |
 |---|---|
-| `server status` | Same as `lyrel status` |
-| `server logs` | Print the log path and up to the last 40 lines, then exit. Default log level is `info`; `LYREL_LOG=off` disables logging |
-| `server start` | Start the server on this machine |
-| `server stop` | Stop the server: **every pane on this machine dies** |
-| `server restart [--hard]` | When the endpoint supports handoff, tries an in-place restart by default, which can keep local PTY sessions. With `--hard`, or when the endpoint does not support handoff, stops and starts, ending the original sessions |
+| `server status` | Same as `lyrel status` (supports `-m`) |
+| `server logs` | Print the log path and up to the last 40 lines, then exit (supports `-m` to read remote `lyrel.log`). Default log level is `info`; `LYREL_LOG=off` disables logging |
+| `server start` | Start the server on this machine (local only; does not accept `-m`) |
+| `server stop` | Stop the server: **every pane on this machine dies** (local only; does not accept `-m`) |
+| `server restart [--hard]` | When the endpoint supports handoff, tries an in-place restart by default, which can keep local PTY sessions; with `--hard`, or when the endpoint does not support handoff, stops and starts, ending the original sessions. Supports `-m` to restart a connected remote `lyrel-server` |
 
 Automation should check the JSON's `sessions_kept`. A refused in-place restart is reported as an error. If the daemon exits during handoff, the CLI tries to start a new one.
 

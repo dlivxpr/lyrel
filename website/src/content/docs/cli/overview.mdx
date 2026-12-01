@@ -134,9 +134,13 @@ lyrel events          # 流式输出服务器事件，直到被中断
 ```bash
 lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
+lyrel -m devbox new /srv/app --open
+lyrel -m devbox worktree new --repo /srv/app --agent opencode
+lyrel -m devbox server logs
+lyrel -m devbox doctor
 ```
 
-`-m` 通过本地服务器已有的连接进行路由。它不会建立新连接——请先从 GUI 连接。
+`-m` 通过本地服务器已有的连接进行路由，不会建立新连接——请先从 GUI 连接。指定 `-m` 时，CLI 会自动忽略本机终端继承的 `$LYREL_PANE` 与 `$LYREL_WS`，避免把本机窗格误当作远端目标；需要目标地址的命令请显式传入 `%pane`、`@tab` 或工作区。
 [远程工作区 →](/remote/workspaces/)
 
 <Card title="完整命令参考" icon="open-book">
@@ -157,8 +161,8 @@ CLI 的参数与别名由 `crates/lyrel-cli/src/cli.rs` 定义；
 | `execution.rs` | `run` 的流式执行与保留，以及 `exec` 的 shell-integration 结果和退出码解释 |
 | `send.rs`、`capture.rs` | 输入目标消歧、按键／粘贴投递，以及原始／网格回放、尾行和进程查询 |
 | `wait.rs`、`agents.rs` | 等待状态、远端 freeness 判断，以及代理状态和缺失 hooks 的诊断 |
-| `server.rs`、`diagnostics.rs` | 服务器／机器查询、事件流、本机生命周期操作约束，以及 `doctor` |
-| `worktree.rs`、`launch.rs` | 本机 Git worktree 工作流，以及本机 GUI 路径解析和投递 |
+| `server.rs`、`diagnostics.rs` | 服务器／机器查询、事件流、本机与远端 `restart`/`logs` 操作，以及 `doctor`（含远端钩子诊断与 `-m` 环境隔离） |
+| `worktree.rs`、`launch.rs` | 本机及远端（`-m`）Git worktree 工作流，以及本机 GUI 路径解析和投递 |
 | `target.rs` | 共用的机器快照读取与工作区目标解析，不保存第二份机器状态 |
 
 每个能力的执行契约测试位于相邻的 `<能力>/tests.rs`，仍通过真实参数解析和

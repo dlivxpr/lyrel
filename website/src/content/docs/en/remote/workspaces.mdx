@@ -31,7 +31,7 @@ Connections reuse existing SSH profiles, system credentials, and jump hosts. Sta
 
 Bundled client assets are preferred. Only missing assets are downloaded from the corresponding project Release. Downloads and uploads must pass SHA-256 and actual control/pane protocol checks. Missing or invalid packages stop installation rather than selecting a different platform.
 
-The current combination is `lyrel-server-c25p20`. App and IPC versions evolve independently.
+The current combination is `lyrel-server-c27p20`. App and IPC versions evolve independently.
 
 <a id="reattaching"></a>
 ## Reconnecting and takeover
@@ -72,6 +72,10 @@ When protocols differ, Lyrel offers a matching server update. Installing a new p
 lyrel machine ls
 lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
+lyrel -m devbox new /srv/app --open
+lyrel -m devbox worktree ls --repo /srv/app
+lyrel -m devbox server logs
+lyrel -m devbox doctor
 ```
 
-`-m` only uses a connection the local daemon **already holds**; it does not dial a new one. Connect to the target through the workspace switcher first.
+`-m` only uses a connection the local daemon **already holds**; it does not dial a new one, and it ignores your local shell's `$LYREL_PANE` and `$LYREL_WS`. Connect to the target through the workspace switcher first; see the [command reference](/en/cli/reference/) for every remote subcommand.

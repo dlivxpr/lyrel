@@ -20,9 +20,9 @@ A terminal that can only see bytes cannot tell a prompt from output, nor whether
 | **bash** | Uses an rcfile that loads your own configuration files first. |
 | **fish** | Uses a `-C` initialization command. |
 | **PowerShell** | Uses an encoded initialization command that wraps the existing `prompt` function and PSReadLine's line reader. |
-| **nushell** | Uses a `--config` wrapper whose `config.nu` loads your configuration first, then adds lyrel's hooks. Local panes only. |
-| **WSL** *(Windows)* | Bootstraps the distribution's shell with the same scripts. |
-| **Remote panes** | Bootstraps zsh, Bash, fish, or a detected PowerShell over SSH; there is no remote Nushell bootstrap. Toggle under **Settings → SSH →** a profile **→ Advanced → Session → Shell Integration**. |
+| **nushell** | Locally uses a `--config` wrapper whose `config.nu` loads your configuration first and then adds lyrel's hooks; remote login shells are probed over SSH and bootstrapped inline via `-l -e`. |
+| **WSL** *(Windows)* | Bootstraps the distribution's shell with the same scripts, and forwards `TERM_PROGRAM=lyrel`, `TERM_PROGRAM_VERSION`, `COLORTERM=truecolor`, `FORCE_HYPERLINK=1`, and `LYREL` via `WSLENV`. |
+| **Remote panes** | Probes and bootstraps zsh, Bash, fish, PowerShell (Windows OpenSSH default Windows PowerShell/`pwsh`, plus Unix `pwsh` login shells when `$env:SHELL` points to an absolute `pwsh`), and Nushell over SSH; Windows OpenSSH's default `cmd.exe` is intentionally left as a plain shell. Also exports `TERM_PROGRAM=lyrel`, `TERM_PROGRAM_VERSION`, `COLORTERM=truecolor`, and `FORCE_HYPERLINK=1`. Toggle under **Settings → SSH →** a profile **→ Advanced → Session → Shell Integration**. |
 
 Once enabled, the integration sets `LYREL_SHELL_INTEGRATION` to prevent double injection when shells nest. It does not carry the integration into nested shells — [shells you start yourself](#shells-you-start-yourself) get no integration.
 
@@ -46,7 +46,7 @@ The recognizer never treats a pipeline, compound command, substitution, or arbit
 
 PowerShell 5.1 has no trailing `&` background operator; use `Start-Job`/`Wait-Job` and provide the target agent's command scope explicitly inside the job (an arbitrary scriptblock is not auto-recognized as a direct launch). Real PTY consumers generate the job's local environment through the production launch encoder and check that restoration inside the job does not leak into the parent prompt; pwsh 7 additionally keeps checks for the automatic scope of a direct `omp ... &` and next-prompt restoration. `AmpersandNotAllowed` in old logs was a parse failure, not evidence of a valid background launch.
 
-Local Nushell does not guess launches from `pre_execution` without command text; instead it defines small `def --wrapped` wrappers for the six official names, invoking the external program of the same name via `with-env`. Arguments stay a list, and `^` preserves external executable/PATH resolution; there is no PATH shim and no substitute binary. Absolute paths, `^omp`, your own same-named commands/aliases, or complex wrappers should use explicit `with-env`; no remote Nushell auto-integration is claimed.
+Nushell does not guess launches from `pre_execution` without command text; instead it defines small `def --wrapped` wrappers for the six official names, invoking the external program of the same name via `with-env`. Arguments stay a list, and `^` preserves external executable/PATH resolution; there is no PATH shim and no substitute binary. Absolute paths, `^omp`, your own same-named commands/aliases, or complex wrappers should use explicit `with-env`.
 
 Quick launch, `agent_launch`, explicit `agent_commands` mappings, resume/fork, and connecting panes all carry the same defaults through the known agent's launch preparation, preserving the chosen Host/shell and explicit non-sensitive selectors. A connecting pane keeps its agent intent separately; Hermes's default marker is only added when the target shell executes, so an existing non-empty/empty marker is never overwritten by the client. Wrapper script contents are not parsed, and credential scope is not widened. Custom launch commands should be a literal executable and argv (a wrapper may be any user script); launches that need a shell expression show why they are unsupported instead of guessing replay semantics.
 

@@ -266,8 +266,27 @@ impl LyrelApp {
     }
 
     pub(crate) fn file_tree_reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let host = self.spawn_host(cx);
         self.file_tree
-            .update(cx, |tree, cx| tree.reveal_path(path, cx))
+            .update(cx, |tree, cx| tree.reveal_path_on_host(host, path, cx))
+    }
+
+    /// Stream a remote file or directory from `host_id` into this machine's
+    /// Downloads folder using the File Tree's streaming transfer pipeline.
+    pub(crate) fn download_remote_path(
+        &mut self,
+        host_id: HostId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = HostRegistry::lookup(cx, host_id) else {
+            return;
+        };
+        let download_dir = self.file_tree.read(cx).resolved_download_dir();
+        self.file_tree.update(cx, |tree, cx| {
+            tree.download_paths_from_host(host, vec![path], download_dir, window, cx);
+        });
     }
 
     /// [`Self::file_tree_reveal_path`], with the panel brought up to show it.
@@ -463,7 +482,7 @@ impl LyrelApp {
         });
     }
 
-    fn file_tree_cd(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn file_tree_cd(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(leaf) = self
             .tabs
             .get(self.tabs.active_index())
@@ -477,7 +496,12 @@ impl LyrelApp {
         self.focus_active(window, cx);
     }
 
-    fn file_tree_insert_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn file_tree_insert_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(leaf) = self
             .tabs
             .get(self.tabs.active_index())
