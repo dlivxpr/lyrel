@@ -1,12 +1,13 @@
 #![cfg(unix)]
 
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lyrel_core::core::machine::{Axis, LayoutDelta, MACHINE_FILE, PaneNode, PaneSeed};
+use lyrel_core::core::machine::{Axis, LayoutDelta, MACHINE_FILE, PaneNode, PaneSeed, TabId};
 use lyrel_core::daemon::control::{
     ControlClient, ControlEvent, ControlHello, ControlRequest, LinkShutdown, ReplyOk, WorkspaceId,
     feature,
@@ -24,6 +25,12 @@ impl LinkShutdown for ServerProcess {
         let _ = child.kill();
         let _ = child.wait();
         Ok(())
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.shutdown_link();
     }
 }
 
@@ -67,8 +74,23 @@ impl Client {
 }
 
 fn connect(data_dir: &Path, token: &str) -> Client {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lyrel-server"))
-        .args(["--stdio", "--serve"])
+    connect_stdio(data_dir, data_dir, token, None)
+}
+
+fn connect_stdio(
+    config_dir: &Path,
+    data_dir: &Path,
+    token: &str,
+    fallback: Option<&Path>,
+) -> Client {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lyrel-server"));
+    command.args(["--stdio", "--config-dir"]).arg(config_dir);
+    if let Some(missing_socket) = fallback {
+        command.arg("--control-sock").arg(missing_socket);
+    } else {
+        command.arg("--serve");
+    }
+    let mut child = command
         .env("LYREL_DATA_DIR", data_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -114,6 +136,215 @@ fn seed(pane: u64, cwd: &str) -> PaneSeed {
         cwd: Some(cwd.to_string()),
         ..PaneSeed::bare(pane)
     }
+}
+
+#[test]
+fn daemon_writer_refuses_standalone_tree_mutations_but_keeps_host_operations() {
+    use std::os::unix::fs::symlink;
+
+    let dir = data_dir();
+    let data = dir.path().join("data");
+    let daemon_config = dir.path().join("daemon");
+    let stdio_config = dir.path().join("stdio");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&data).unwrap();
+    symlink(&data, &alias).unwrap();
+
+    let daemon = start_daemon(&daemon_config, &data);
+    let writer = await_daemon_control(&daemon_config);
+    let workspace = create_workspace(&writer, "kept workspace");
+    let original = create_tab(&writer, workspace, 1);
+    rename_tab(&writer, workspace, original, "original").unwrap();
+    let missing_socket = dir.path().join("missing.sock");
+    for (name, fallback, pane) in [
+        ("serve", None, 2),
+        ("auto", Some(missing_socket.as_path()), 3),
+    ] {
+        let contender = connect_stdio(&stdio_config, &alias, name, fallback);
+        let added = create_tab(&writer, workspace, pane);
+        // The contender's old snapshot has `original` but not `added`. A
+        // successful rename from that snapshot would overwrite an acked tab.
+        let error = rename_tab(&contender.control, workspace, original, "refused").unwrap_err();
+        assert!(error.to_string().contains("machine tree"), "{error}");
+        assert!(
+            !contender
+                .peer_features
+                .iter()
+                .any(|f| f == feature::MACHINE_TREE),
+            "a Host-only connection must not advertise the tree"
+        );
+
+        let marker = dir.path().join(name);
+        let path = marker.to_str().unwrap().to_owned();
+        contender
+            .control
+            .call_with_blob(
+                ControlRequest::WriteFile { path: path.clone() },
+                name.as_bytes(),
+            )
+            .expect("standalone Host can still write files");
+        assert_eq!(std::fs::read(&marker).unwrap(), name.as_bytes());
+        let response = contender
+            .control
+            .call_full(
+                ControlRequest::ReadFile {
+                    path,
+                    max_bytes: 32,
+                },
+                &[],
+            )
+            .expect("standalone Host can still read files");
+        assert_eq!(response.blob, name.as_bytes());
+
+        rename_tab(&writer, workspace, added, name).expect("writer acknowledges the tab rename");
+    }
+
+    drop(writer);
+    drop(daemon);
+    let successor = connect_stdio(&stdio_config, &alias, "successor", Some(&missing_socket));
+    assert_tab_names(
+        &successor.control,
+        workspace,
+        &["original", "serve", "auto"],
+    );
+    let tab = create_tab(&successor.control, workspace, 4);
+    rename_tab(&successor.control, workspace, tab, "successor")
+        .expect("successor acknowledges a new change");
+    successor.control.close();
+
+    let fresh = connect_stdio(&stdio_config, &data, "fresh", None);
+    assert_tab_names(
+        &fresh.control,
+        workspace,
+        &["original", "serve", "auto", "successor"],
+    );
+}
+
+#[test]
+fn standalone_writer_refuses_a_competing_daemon_and_a_successor_keeps_its_tree() {
+    let data = data_dir();
+    let daemon_config = data_dir();
+    let writer = connect(data.path(), "standalone-writer");
+    let workspace = create_workspace(&writer.control, "kept workspace");
+    let tab = create_tab(&writer.control, workspace, 1);
+
+    let contender = start_daemon(daemon_config.path(), data.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = contender
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap();
+        if let Some(status) = status {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "competing daemon did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !status.success(),
+        "competing daemon reported a successful startup"
+    );
+    rename_tab(&writer.control, workspace, tab, "before exit").unwrap();
+    writer.control.close();
+
+    let _successor = start_daemon(daemon_config.path(), data.path());
+    let successor = await_daemon_control(daemon_config.path());
+    assert_tab_names(&successor, workspace, &["before exit"]);
+    rename_tab(&successor, workspace, tab, "after exit").unwrap();
+    let fresh = await_daemon_control(daemon_config.path());
+    assert_tab_names(&fresh, workspace, &["after exit"]);
+}
+
+fn start_daemon(config: &Path, data: &Path) -> ServerProcess {
+    let child = Command::new(env!("CARGO_BIN_EXE_lyrel-server"))
+        .args(["--daemon", "--config-dir"])
+        .arg(config)
+        .env("LYREL_DATA_DIR", data)
+        .env("LYREL_CONTROL_SOCK", config.join("control.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start lyrel-server --daemon");
+    ServerProcess {
+        child: Mutex::new(Some(child)),
+    }
+}
+
+fn await_daemon_control(config: &Path) -> ControlClient {
+    let control_socket = config.join("control.sock");
+    let hello = ControlHello::host_rpc("daemon-client", "test");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let connected = UnixStream::connect(&control_socket)
+            .and_then(|socket| ControlClient::over_unix(socket, &hello, Box::new(|_| {})));
+        match connected {
+            Ok(client) => return client,
+            Err(error) if Instant::now() >= deadline => panic!("start daemon control: {error}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn rename_tab(
+    control: &ControlClient,
+    workspace: WorkspaceId,
+    tab: TabId,
+    name: &str,
+) -> io::Result<ReplyOk> {
+    control.call(ControlRequest::TabRename {
+        workspace,
+        tab,
+        name: Some(name.into()),
+    })
+}
+
+fn create_workspace(control: &ControlClient, name: &str) -> WorkspaceId {
+    match control
+        .call(ControlRequest::WorkspaceCreate {
+            name: Some(name.into()),
+            workspace: None,
+        })
+        .expect("create workspace")
+    {
+        ReplyOk::WorkspaceTree(workspace) => workspace.id,
+        other => panic!("expected WorkspaceTree, got {other:?}"),
+    }
+}
+
+fn create_tab(control: &ControlClient, workspace: WorkspaceId, pane: u64) -> TabId {
+    match control
+        .call(ControlRequest::TabCreate {
+            workspace,
+            at: None,
+            pane: PaneSeed::bare(pane),
+            tab: None,
+        })
+        .expect("create tab")
+    {
+        ReplyOk::TabTree(tab) => tab.id,
+        other => panic!("expected TabTree, got {other:?}"),
+    }
+}
+
+fn assert_tab_names(control: &ControlClient, workspace: WorkspaceId, expected: &[&str]) {
+    let ReplyOk::WorkspaceTree(tree) = control
+        .call(ControlRequest::WorkspaceTree { workspace })
+        .expect("read persisted workspace")
+    else {
+        panic!("expected WorkspaceTree");
+    };
+    let names: Vec<_> = tree
+        .tabs
+        .iter()
+        .map(|tab| tab.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, expected);
 }
 
 #[test]

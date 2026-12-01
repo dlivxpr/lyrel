@@ -973,6 +973,238 @@ fn external_writes_scenario(cx: &mut TestAppContext, markdown: bool) {
 }
 
 #[gpui_kit::test]
+fn text_reload_uses_the_version_it_displays_as_the_save_baseline(cx: &mut TestAppContext) {
+    use lyrel_ui_base::actions::EditorSave;
+    use std::fs::{File, FileTimes};
+    use std::time::UNIX_EPOCH;
+
+    let dir = canonical_tempdir();
+    let path = dir.path().join("reload-baseline.mdx");
+    let replacement = dir.path().join("replacement.tmp");
+    // UTF-16LE with BOM and mixed CRLF/LF. Set distinct write times up front
+    // so the test does not depend on clock resolution or thread scheduling.
+    let first = b"\xff\xfeA\0\r\0\n\0a\0\n\0";
+    let second = b"\xff\xfeB\0\r\0\n\0b\0\n\0";
+    for (file, bytes, seconds) in [
+        (&path, first, 1_700_000_000),
+        (&replacement, second, 1_700_000_002),
+    ] {
+        std::fs::write(file, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    }
+    let host = FileHost::new(HostId(2044));
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(host.clone(), &path, window, cx)
+    });
+    wait_until(&mut vcx, |vcx| active_id(&app, vcx).is_some());
+
+    // Start with a visible edit so the return to A proves reload completion.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-end", cx);
+        window.input("local", cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).unwrap().dirty)
+    });
+    let release = host.pause_next_read_after_bytes();
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_reload_from_disk(app.active_buffer(cx).unwrap().id(), window, cx)
+    });
+    wait_until(&mut vcx, |_| host.entered.load(Ordering::SeqCst));
+    std::fs::rename(replacement, &path).unwrap();
+    release.send(()).unwrap();
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| {
+            app.active_buffer(cx).is_some_and(|file| {
+                !file.dirty && file.input.text().unwrap().read(cx).text().to_string() == "A\na\n"
+            })
+        })
+    });
+
+    vcx.update(|window, cx| {
+        window.press("ctrl-end", cx);
+        window.input("new", cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).unwrap().dirty)
+    });
+    vcx.dispatch_action(EditorSave);
+    wait_until(&mut vcx, |vcx| vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), second);
+    app.read_with(&vcx, |app, cx| {
+        let file = app.active_buffer(cx).unwrap();
+        assert!(file.dirty);
+        assert_eq!(
+            file.input.text().unwrap().read(cx).text().to_string(),
+            "A\na\nnew"
+        );
+    });
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_reload_from_disk(app.active_buffer(cx).unwrap().id(), window, cx)
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| {
+            let file = app.active_buffer(cx).unwrap();
+            !file.dirty && file.input.text().unwrap().read(cx).text().to_string() == "B\nb\n"
+        })
+    });
+    vcx.update(|window, cx| {
+        window.press("ctrl-end", cx);
+        window.input("x", cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).unwrap().dirty)
+    });
+    vcx.dispatch_action(EditorSave);
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| {
+            let file = app.active_buffer(cx).unwrap();
+            !file.dirty && !file.saving
+        })
+    });
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"\xff\xfeB\0\r\0\n\0b\0\n\0x\0"
+    );
+}
+
+#[gpui_kit::test]
+fn text_reload_keeps_a_local_edit_made_during_the_read(cx: &mut TestAppContext) {
+    let dir = canonical_tempdir();
+    let path = dir.path().join("edited-during-reload.txt");
+    std::fs::write(&path, "A\n").unwrap();
+    let host = FileHost::new(HostId(2045));
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(host.clone(), &path, window, cx)
+    });
+    wait_until(&mut vcx, |vcx| active_id(&app, vcx).is_some());
+
+    std::fs::write(&path, "B\n").unwrap();
+    let release = host.pause_next_read_after_bytes();
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_reload_from_disk(app.active_buffer(cx).unwrap().id(), window, cx)
+    });
+    wait_until(&mut vcx, |_| host.entered.load(Ordering::SeqCst));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-a", cx);
+        window.input("local edit", cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).unwrap().dirty)
+    });
+    release.send(()).unwrap();
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| {
+            matches!(
+                app.active_buffer(cx).unwrap().conflict,
+                Some(DiskConflict::Changed(_))
+            )
+        })
+    });
+    app.read_with(&vcx, |app, cx| {
+        let file = app.active_buffer(cx).unwrap();
+        assert!(file.dirty);
+        assert_eq!(
+            file.input.text().unwrap().read(cx).text().to_string(),
+            "local edit"
+        );
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"B\n");
+}
+
+#[gpui_kit::test]
+fn text_reload_reports_external_replacement_before_the_read_can_finish(cx: &mut TestAppContext) {
+    let dir = canonical_tempdir();
+    let path = dir.path().join("replaced-during-reload.txt");
+    let replacement = dir.path().join("replacement.tmp");
+    std::fs::write(&path, "A\n").unwrap();
+    std::fs::write(&replacement, "B\n").unwrap();
+    let host = FileHost::new(HostId(2046));
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(host.clone(), &path, window, cx)
+    });
+    wait_until(&mut vcx, |vcx| active_id(&app, vcx).is_some());
+    let release = host.pause_next_segment();
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_reload_from_disk(app.active_buffer(cx).unwrap().id(), window, cx)
+    });
+    wait_until(&mut vcx, |_| host.entered.load(Ordering::SeqCst));
+    std::fs::rename(replacement, &path).unwrap();
+    release.send(()).unwrap();
+    wait_for_reload_error(&mut vcx, &path, L10nKey::EditorReloadVersionChanged);
+    app.read_with(&vcx, |app, cx| {
+        let file = app.active_buffer(cx).unwrap();
+        assert_eq!(
+            file.input.text().unwrap().read(cx).text().to_string(),
+            "A\n"
+        );
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"B\n");
+}
+
+#[gpui_kit::test]
+fn text_reload_reports_missing_versioned_reads_and_keeps_unsaved_text(cx: &mut TestAppContext) {
+    let dir = canonical_tempdir();
+    let path = dir.path().join("unversioned-reload.txt");
+    std::fs::write(&path, "A\n").unwrap();
+    let host = FileHost::without_versioned_reads(HostId(2047));
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(host, &path, window, cx)
+    });
+    wait_until(&mut vcx, |vcx| active_id(&app, vcx).is_some());
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-a", cx);
+        window.input("keep my edit", cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).unwrap().dirty)
+    });
+    std::fs::write(&path, "B\n").unwrap();
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_reload_from_disk(app.active_buffer(cx).unwrap().id(), window, cx)
+    });
+    wait_for_reload_error(&mut vcx, &path, L10nKey::EditorReloadVersionUnavailable);
+    app.read_with(&vcx, |app, cx| {
+        let file = app.active_buffer(cx).unwrap();
+        assert!(file.dirty);
+        assert_eq!(
+            file.input.text().unwrap().read(cx).text().to_string(),
+            "keep my edit"
+        );
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"B\n");
+}
+
+fn wait_for_reload_error(vcx: &mut VisualTestContext, path: &Path, reason: L10nKey) {
+    let filename = path.file_name().unwrap().to_str().unwrap();
+    wait_until(vcx, |vcx| {
+        vcx.read(|cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .any(|record| {
+                    record.message().contains(filename) && record.message().contains(t(reason))
+                })
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn markdown_reload_started_before_composition_reports_conflict_without_losing_input(
     cx: &mut TestAppContext,
 ) {
