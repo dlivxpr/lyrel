@@ -52,6 +52,7 @@ struct Location {
     home: Option<PathBuf>,
     local_paths: bool,
     files: bool,
+    wsl_distro: Option<String>,
 }
 
 pub struct CapturedLink {
@@ -83,6 +84,14 @@ impl CapturedLink {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingLinkClick {
+    pub col: usize,
+    pub row: usize,
+    pub shift: bool,
+    pub epoch: u64,
+}
+
 pub struct LinkInteraction {
     location: Option<Location>,
     epoch: u64,
@@ -95,6 +104,7 @@ pub struct LinkInteraction {
     hovered: Option<HoveredLink>,
     menu: Option<CapturedLink>,
     menu_allowed: bool,
+    pending_click: Option<PendingLinkClick>,
 }
 
 impl Default for LinkInteraction {
@@ -111,6 +121,7 @@ impl Default for LinkInteraction {
             hovered: None,
             menu: None,
             menu_allowed: true,
+            pending_click: None,
         }
     }
 }
@@ -123,6 +134,7 @@ impl LinkInteraction {
         home: Option<PathBuf>,
         local_paths: bool,
         files: bool,
+        wsl_distro: Option<String>,
     ) {
         let location = Location {
             host,
@@ -130,6 +142,7 @@ impl LinkInteraction {
             home,
             local_paths,
             files,
+            wsl_distro,
         };
         if self.location.as_ref() == Some(&location) {
             return;
@@ -142,12 +155,40 @@ impl LinkInteraction {
         self.probes.retarget(host);
     }
 
+    pub fn uses_async_probes(&self) -> bool {
+        self.location
+            .as_ref()
+            .is_some_and(|loc| !loc.host.is_local() || loc.wsl_distro.is_some())
+    }
+
     pub fn invalidate_geometry(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.clear_hover();
+        self.pending_click = None;
         // Retired work cannot leave a path permanently in flight.
         self.probes.cancel_pending();
         self.root_pending = false;
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn queue_click(&mut self, col: usize, row: usize, shift: bool) {
+        self.pending_click = Some(PendingLinkClick {
+            col,
+            row,
+            shift,
+            epoch: self.epoch,
+        });
+    }
+
+    pub fn pending_click(&self) -> Option<PendingLinkClick> {
+        self.pending_click
+    }
+
+    pub fn cancel_pending_click(&mut self) {
+        self.pending_click = None;
     }
 
     pub fn cached_hover(&self, col: usize, row: usize, armed: bool) -> Option<bool> {
@@ -278,11 +319,16 @@ impl LinkInteraction {
         LinkRoots {
             dirs,
             home: location.home.clone(),
-            local_home: location.host.is_local(),
-            style: link_path_style(
-                location.local_paths,
-                location.cwd.as_deref().or(location.home.as_deref()),
-            ),
+            local_home: location.host.is_local() && location.wsl_distro.is_none(),
+            style: if location.wsl_distro.is_some() {
+                PathStyle::Posix
+            } else {
+                link_path_style(
+                    location.local_paths,
+                    location.cwd.as_deref().or(location.home.as_deref()),
+                )
+            },
+            wsl_distro: location.wsl_distro.clone(),
         }
     }
 
@@ -388,19 +434,18 @@ impl LinkInteraction {
                     if !files {
                         return LinkAt::None;
                     }
-                    let style = link_path_style(
-                        location.local_paths,
-                        location.cwd.as_deref().or(location.home.as_deref()),
-                    );
-                    let Some((path, line, column)) = search::file_target_from_url(&uri, style)
+                    let roots = self.roots();
+                    let Some((path, line, column)) =
+                        search::file_target_from_url(&uri, roots.style)
                     else {
                         return LinkAt::None;
                     };
-                    let local = location.host.is_local();
-                    let answer = if local {
-                        search::local_probe(&path, line.is_some())
-                    } else {
+                    let path = roots.map_path(path);
+                    let use_async = self.uses_async_probes();
+                    let answer = if use_async {
                         self.probes.probe(&path, line.is_some())
+                    } else {
+                        search::local_probe(&path, line.is_some())
                     };
                     return match answer {
                         search::Probe::Hit { is_dir } => LinkAt::Found(
@@ -442,7 +487,10 @@ impl LinkInteraction {
             return LinkAt::None;
         };
         let files = include_files && location.files;
-        if files && let Some(cwd) = location.cwd.as_deref() {
+        if files
+            && location.wsl_distro.is_none()
+            && let Some(cwd) = location.cwd.as_deref()
+        {
             self.root_wanted = true;
             if self.repo_root.is_none()
                 && !self.root_pending
@@ -456,13 +504,13 @@ impl LinkInteraction {
         } else {
             LinkRoots::default()
         };
-        let local = location.host.is_local();
+        let use_async = self.uses_async_probes();
         let mut pending = false;
         let mut probe = |path: &Path, require_file: bool| {
-            let answer = if local {
-                search::local_probe(path, require_file)
-            } else {
+            let answer = if use_async {
                 self.probes.probe(path, require_file)
+            } else {
+                search::local_probe(path, require_file)
             };
             pending |= matches!(answer, search::Probe::Unknown);
             answer

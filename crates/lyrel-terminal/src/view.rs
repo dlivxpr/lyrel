@@ -271,11 +271,8 @@ struct FrameFacts {
     display_offset: usize,
 }
 
-fn cwd_is_on_host(pane_runs_remotely: bool, host_is_local: bool) -> bool {
-    match pane_runs_remotely {
-        false => host_is_local,
-        true => !host_is_local,
-    }
+fn cwd_is_on_host(remote_context: Option<&RemoteContext>) -> bool {
+    remote_context.is_none()
 }
 
 pub struct TerminalView {
@@ -356,6 +353,7 @@ pub struct TerminalView {
     /// which cell it is over.
     pub cell_geom: Option<super::element::CellGeom>,
     pub links: LinkInteraction,
+    pending_link_click_window: Option<gpui_kit::AnyWindowHandle>,
     /// The scrollback bar's end of the grid: where it thinks the viewport is,
     /// and where it has asked for it to go. See [`super::scrollbar`].
     pub scroll_handle: TerminalScrollHandle,
@@ -768,13 +766,18 @@ impl TerminalView {
                     } else {
                         view.input.forget_keys();
                         view.input.unmark();
+                        view.cancel_pending_link_click();
                     }
                     view.report_focus_change(focused);
                 },
                 foreground: |view, window, cx| view.poll_foreground(window, cx),
-                deactivate: |view| view.input.forget_keys(),
+                deactivate: |view| {
+                    view.input.forget_keys();
+                    view.cancel_pending_link_click();
+                },
                 detach: |view| {
                     view.input.forget_keys();
+                    view.cancel_pending_link_click();
                     view.grid_snap = None;
                     view.selection_scroll.clear_scrollback();
                     view.terminal.detach_link();
@@ -827,6 +830,7 @@ impl TerminalView {
             cell_geom: None,
             report_mouse,
             links: LinkInteraction::default(),
+            pending_link_click_window: None,
             scroll_handle: TerminalScrollHandle::default(),
             search: TerminalSearch::default(),
             dim: 1.,
@@ -1005,6 +1009,57 @@ impl TerminalView {
         self.host_id
     }
 
+    pub fn is_native_ssh(&self) -> bool {
+        self.remote_context()
+            .is_some_and(|ctx| ctx.kind == lyrel_core::daemon::protocol::RemoteKind::NativeSsh)
+    }
+
+    /// The host that owns file links opened from this pane.
+    ///
+    /// For Native SSH panes, file links resolve and open over the pane's
+    /// `SftpHost` rather than the local workspace host.
+    pub fn link_host_id(&self) -> lyrel_ui_base::host_ops::HostId {
+        if self.is_native_ssh() {
+            let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+            lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key())
+        } else {
+            self.host_id
+        }
+    }
+
+    pub fn owns_link_host(&self, host_id: lyrel_ui_base::host_ops::HostId) -> bool {
+        host_id == self.host_id || host_id == self.link_host_id()
+    }
+
+    pub(super) fn link_host(
+        &self,
+        cx: &mut gpui_kit::App,
+    ) -> Option<lyrel_ui_base::host_ops::SharedHost> {
+        if self.is_native_ssh() {
+            let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+            let id = lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key());
+            return Some(
+                lyrel_ui_base::host_registry::HostRegistry::lookup(cx, id).unwrap_or_else(|| {
+                    let host: lyrel_ui_base::host_ops::SharedHost =
+                        std::sync::Arc::new(crate::sftp_host::SftpHost::new(route));
+                    lyrel_ui_base::host_registry::HostRegistry::insert(cx, host.clone());
+                    host
+                }),
+            );
+        }
+        self.host(cx)
+    }
+
+    pub(super) fn local_wsl_distro(&self) -> Option<String> {
+        self.host_id.is_local().then(|| {
+            wsl_share_distro(
+                self.remote_context().as_ref(),
+                self.workspace.as_ref(),
+                true,
+            )
+        })?
+    }
+
     pub fn workspace(&self) -> Option<&lyrel_ui_base::route::PaneWorkspace> {
         self.workspace.as_ref()
     }
@@ -1102,7 +1157,7 @@ impl TerminalView {
     }
 
     fn cwd_is_on_host(&self) -> bool {
-        cwd_is_on_host(!self.paths_are_local(), self.host_id.is_local())
+        cwd_is_on_host(self.remote_context().as_ref())
     }
 
     pub fn agent(&self) -> Option<lyrel_core::core::cli_agent::CLIAgent> {
@@ -2981,11 +3036,20 @@ mod tests {
 
     #[test]
     fn only_a_matching_host_may_answer_for_a_panes_paths() {
-        assert!(cwd_is_on_host(false, true));
-        assert!(cwd_is_on_host(true, false));
+        use lyrel_core::daemon::protocol::{RemoteContext, RemoteKind};
 
-        assert!(!cwd_is_on_host(true, true));
-        assert!(!cwd_is_on_host(false, false));
+        assert!(cwd_is_on_host(None));
+        assert!(!cwd_is_on_host(Some(&wsl_context("Ubuntu-24.04"))));
+        assert!(!cwd_is_on_host(Some(&RemoteContext {
+            kind: RemoteKind::Ssh,
+            argv: vec!["ssh".into(), "box".into()],
+            target: "box".into(),
+        })));
+        assert!(!cwd_is_on_host(Some(&RemoteContext {
+            kind: RemoteKind::NativeSsh,
+            argv: vec!["ssh".into(), "box".into()],
+            target: "box".into(),
+        })));
     }
 
     #[test]

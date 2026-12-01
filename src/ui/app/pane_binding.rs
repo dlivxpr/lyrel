@@ -448,7 +448,7 @@ impl LyrelApp {
             |app, view, ev: &lyrel_ui_base::desktop_file::OpenFileRequested, window, cx| {
                 // The popup can outlive focus changes. Resolve its retained pane,
                 // never the workspace that happened to receive the later action.
-                if view.read(cx).host_id() == ev.host_id
+                if view.read(cx).owns_link_host(ev.host_id)
                     && app.focus_pane_command_target(view.entity_id(), window, cx)
                 {
                     app.open_linked_file(
@@ -501,7 +501,7 @@ impl LyrelApp {
             view,
             window,
             |app, view, ev: &lyrel_ui_base::web_preview::OpenHtmlPreviewRequested, _window, cx| {
-                if view.read(cx).host_id() != ev.host_id {
+                if !view.read(cx).owns_link_host(ev.host_id) {
                     return;
                 }
                 match ev.destination {

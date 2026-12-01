@@ -21,10 +21,26 @@ use lyrel_ui_base::web_preview::{
     OpenHtmlPreviewRequested, OpenWebPageRequested, WebOpenDestination,
 };
 
-enum LoopbackOpen {
-    Forwarded(String),
-    ForwardFailed(String),
-    NotLoopback,
+type EnsureLoopbackFn = std::sync::Arc<
+    dyn Fn(&lyrel_ui_base::route::ForwardRoute, &str, u16) -> anyhow::Result<u16> + Send + Sync,
+>;
+
+#[cfg(test)]
+struct TestLoopbackForwarder(EnsureLoopbackFn);
+
+#[cfg(test)]
+impl gpui_kit::Global for TestLoopbackForwarder {}
+
+fn ensure_loopback_fn(cx: &App) -> EnsureLoopbackFn {
+    #[cfg(test)]
+    if let Some(custom) = cx.try_global::<TestLoopbackForwarder>() {
+        return custom.0.clone();
+    }
+    let _ = cx;
+    std::sync::Arc::new(|route, remote_host, remote_port| {
+        crate::forward_client::ForwardClient::ensure_loopback(route, remote_host, remote_port)
+            .map(|forward| forward.local_port)
+    })
 }
 
 impl TerminalView {
@@ -81,6 +97,7 @@ impl TerminalView {
         } else {
             WebOpenDestination::Browser
         };
+        self.cancel_pending_link_click();
         match self.resolve_link_at(col, row, true, true, cx) {
             LinkAt::Found(LinkTarget::Url(url), ..) => {
                 self.open_url_with_destination(&url, destination, window, cx)
@@ -94,27 +111,115 @@ impl TerminalView {
                 },
                 ..,
             ) => {
-                if is_lineless_html_file(&path, line, column, is_dir)
-                    && LinkInteraction::file_open_mode(
-                        self.host_id,
-                        cx.global::<Config>().file_open_mode(),
-                    ) != LinkFileOpen::Command
-                {
-                    cx.emit(OpenHtmlPreviewRequested {
-                        host_id: self.host_id,
-                        path,
-                        destination,
-                    });
-                } else {
-                    self.open_file_link(path, line, column, is_dir, window, cx);
-                }
+                self.open_resolved_file_link(path, line, column, is_dir, destination, window, cx);
             }
             LinkAt::Unresolved { candidate, pending } => {
-                return self.report_unresolved_link(&candidate, pending, window, cx);
+                if pending {
+                    self.links.queue_click(col, row, shift);
+                    self.pending_link_click_window = Some(window.window_handle());
+                    return true;
+                }
+                return self.report_unresolved_link(&candidate, false, window, cx);
             }
             LinkAt::None => return false,
         }
         true
+    }
+
+    fn open_resolved_file_link(
+        &mut self,
+        path: std::path::PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+        is_dir: bool,
+        destination: WebOpenDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = self.link_host_id();
+        if is_lineless_html_file(&path, line, column, is_dir)
+            && LinkInteraction::file_open_mode(host_id, cx.global::<Config>().file_open_mode())
+                != LinkFileOpen::Command
+        {
+            cx.emit(OpenHtmlPreviewRequested {
+                host_id,
+                path,
+                destination,
+            });
+        } else {
+            self.open_file_link(path, line, column, is_dir, window, cx);
+        }
+    }
+
+    pub(super) fn cancel_pending_link_click(&mut self) {
+        self.links.cancel_pending_click();
+        self.pending_link_click_window = None;
+    }
+
+    fn schedule_pending_link_click(&mut self, cx: &mut Context<Self>) {
+        if self.links.pending_click().is_none() {
+            return;
+        }
+        let Some(window_handle) = self.pending_link_click_window else {
+            return;
+        };
+        let entity = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    view.complete_pending_link_click(window, cx);
+                });
+            });
+        });
+    }
+
+    fn complete_pending_link_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.links.pending_click() else {
+            return;
+        };
+        if !self.focus_handle.is_focused(window) || pending.epoch != self.links.epoch() {
+            self.cancel_pending_link_click();
+            return;
+        }
+        if !cx.global::<Config>().link_url {
+            self.cancel_pending_link_click();
+            return;
+        }
+        let destination = if pending.shift {
+            WebOpenDestination::SystemBrowser
+        } else {
+            WebOpenDestination::Browser
+        };
+        match self.resolve_link_at(pending.col, pending.row, true, true, cx) {
+            LinkAt::Found(LinkTarget::Url(url), ..) => {
+                self.cancel_pending_link_click();
+                self.open_url_with_destination(&url, destination, window, cx);
+            }
+            LinkAt::Found(
+                LinkTarget::File {
+                    path,
+                    line,
+                    column,
+                    is_dir,
+                },
+                ..,
+            ) => {
+                self.cancel_pending_link_click();
+                self.open_resolved_file_link(path, line, column, is_dir, destination, window, cx);
+            }
+            LinkAt::Unresolved {
+                candidate,
+                pending: still_pending,
+            } => {
+                if !still_pending {
+                    self.cancel_pending_link_click();
+                    self.report_unresolved_link(&candidate, false, window, cx);
+                }
+            }
+            LinkAt::None => {
+                self.cancel_pending_link_click();
+            }
+        }
     }
 
     /// Latches the link under a right mouse-down for the context menu.
@@ -269,8 +374,8 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mode =
-            LinkInteraction::file_open_mode(self.host_id, cx.global::<Config>().file_open_mode());
+        let host_id = self.link_host_id();
+        let mode = LinkInteraction::file_open_mode(host_id, cx.global::<Config>().file_open_mode());
         self.deliver_file_link(
             LinkTarget::File {
                 path,
@@ -278,7 +383,7 @@ impl TerminalView {
                 column,
                 is_dir,
             },
-            self.host_id,
+            host_id,
             mode,
             window,
             cx,
@@ -391,24 +496,10 @@ impl TerminalView {
         let plan = self.loopback_plan(cx);
         match destination {
             WebOpenDestination::Browser => {
-                if matches!(plan, LoopbackPlan::ForwardOnPane(_)) && loopback.is_some() {
-                    match self.forwarded_loopback_url(&normalized, cx) {
-                        LoopbackOpen::Forwarded(forwarded) => {
-                            cx.emit(OpenWebPageRequested {
-                                address: forwarded,
-                                destination: WebOpenDestination::Browser,
-                            });
-                        }
-                        LoopbackOpen::NotLoopback => {
-                            cx.emit(OpenWebPageRequested {
-                                address: normalized,
-                                destination: WebOpenDestination::Browser,
-                            });
-                        }
-                        LoopbackOpen::ForwardFailed(reason) => {
-                            self.notify_link_info(reason, window, cx);
-                        }
-                    }
+                if matches!(plan, LoopbackPlan::ForwardOnPane(_))
+                    && let Some(loopback) = loopback
+                {
+                    self.open_pane_loopback_async(loopback, destination, window, cx);
                     return;
                 }
                 cx.emit(OpenWebPageRequested {
@@ -424,14 +515,10 @@ impl TerminalView {
                     });
                     return;
                 }
-                if matches!(plan, LoopbackPlan::ForwardOnPane(_)) && loopback.is_some() {
-                    match self.forwarded_loopback_url(&normalized, cx) {
-                        LoopbackOpen::Forwarded(forwarded) => cx.open_url(&forwarded),
-                        LoopbackOpen::NotLoopback => cx.open_url(&normalized),
-                        LoopbackOpen::ForwardFailed(reason) => {
-                            self.notify_link_info(reason, window, cx);
-                        }
-                    }
+                if matches!(plan, LoopbackPlan::ForwardOnPane(_))
+                    && let Some(loopback) = loopback
+                {
+                    self.open_pane_loopback_async(loopback, destination, window, cx);
                     return;
                 }
                 cx.open_url(&normalized);
@@ -439,50 +526,82 @@ impl TerminalView {
         }
     }
 
-    fn forwarded_loopback_url(&self, url: &str, cx: &mut Context<Self>) -> LoopbackOpen {
-        let plan = self.loopback_plan(cx);
-        if matches!(plan, LoopbackPlan::Direct) {
-            return LoopbackOpen::NotLoopback;
-        }
-        let Some(loopback) = crate::loopback::parse_loopback_url(url) else {
-            return LoopbackOpen::NotLoopback;
-        };
-        if matches!(plan, LoopbackPlan::NoForwardNeeded) {
-            return LoopbackOpen::NotLoopback;
-        }
-
-        let forwarded = match &plan {
-            LoopbackPlan::ForwardOnPane(_) | LoopbackPlan::ForwardOnWorkspace(_) => {
-                crate::forward_client::ForwardClient::ensure_loopback(
-                    &self.forward_route(),
-                    loopback.forward_host(),
-                    loopback.port,
-                )
-            }
-            LoopbackPlan::Direct | LoopbackPlan::NoForwardNeeded => unreachable!("handled above"),
-        };
-        match forwarded {
-            Ok(forward) => LoopbackOpen::Forwarded(loopback.forwarded_url(forward.local_port)),
-            Err(e) => {
-                log::warn!("failed to forward loopback URL {url}: {e}");
-                LoopbackOpen::ForwardFailed(t_fmt(
-                    L10nKey::LoopbackForwardFailed,
-                    &[
-                        ("port", &loopback.port.to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ))
-            }
-        }
+    fn open_pane_loopback_async(
+        &self,
+        loopback: crate::loopback::LoopbackUrl,
+        destination: WebOpenDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let route = self.forward_route();
+        let forwarder = ensure_loopback_fn(cx);
+        let remote_host = loopback.forward_host();
+        let remote_port = loopback.port;
+        let display_url = loopback.normalized();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = lyrel_ui_base::host_ops::off_thread(move || {
+                forwarder(&route, remote_host, remote_port).map_err(|e| e.to_string())
+            })
+            .await;
+            let Some(result) = result else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| match result {
+                Ok(local_port) => {
+                    let forwarded = loopback.forwarded_url(local_port);
+                    match destination {
+                        WebOpenDestination::Browser => cx.emit(OpenWebPageRequested {
+                            address: forwarded,
+                            destination: WebOpenDestination::Browser,
+                        }),
+                        WebOpenDestination::SystemBrowser => cx.open_url(&forwarded),
+                    }
+                }
+                Err(error) => {
+                    log::warn!("failed to forward loopback URL {display_url}: {error}");
+                    view.notify_link_info(
+                        t_fmt(
+                            L10nKey::LoopbackForwardFailed,
+                            &[("port", &remote_port.to_string()), ("error", &error)],
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn sync_link_location(&mut self, cx: &App) {
+        if self.is_native_ssh() {
+            let host = self.link_host_id();
+            let cwd = self
+                .terminal
+                .agent_session()
+                .and_then(|s| s.cwd)
+                .or_else(|| self.cwd());
+            let home = lyrel_ui_base::desktop_lookups::home_for_host(cx, host);
+            self.links.retarget(host, cwd, home, false, true, None);
+            return;
+        }
+        if let Some(distro) = self.local_wsl_distro() {
+            let cwd = self
+                .terminal
+                .agent_session()
+                .and_then(|s| s.cwd)
+                .or_else(|| self.cwd());
+            self.links
+                .retarget(self.host_id, cwd, None, false, true, Some(distro));
+            return;
+        }
         self.links.retarget(
             self.host_id,
             self.effective_host_cwd(),
             self.display_home(cx),
             self.paths_are_local(),
             self.cwd_is_on_host(),
+            None,
         );
     }
 
@@ -614,7 +733,7 @@ impl TerminalView {
             return;
         }
         // Do not mark work in flight until there is a Host to carry it.
-        let Some(host) = self.host(cx) else {
+        let Some(host) = self.link_host(cx) else {
             return;
         };
         if let Some((epoch, cwd)) = self.links.request_root() {
@@ -626,6 +745,7 @@ impl TerminalView {
                     view.sync_link_location(cx);
                     if view.links.land_root(epoch, root) {
                         view.recompute_link_hover(cx);
+                        view.schedule_pending_link_click(cx);
                     }
                 },
             );
@@ -633,10 +753,10 @@ impl TerminalView {
     }
 
     fn flush_link_probes(&mut self, cx: &mut Context<Self>) {
-        if self.host_id.is_local() {
+        if !self.links.uses_async_probes() {
             return;
         }
-        let Some(host) = self.host(cx) else {
+        let Some(host) = self.link_host(cx) else {
             return;
         };
         let (epoch, wanted) = self.links.take_probes();
@@ -664,6 +784,7 @@ impl TerminalView {
                 view.sync_link_location(cx);
                 if view.links.land_probes(epoch, answers) {
                     view.recompute_link_hover(cx);
+                    view.schedule_pending_link_click(cx);
                 }
             },
         );

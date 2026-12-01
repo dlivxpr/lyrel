@@ -1141,6 +1141,8 @@ pub struct LinkRoots {
     pub local_home: bool,
     /// How the pane's host spells the paths it prints.
     pub style: PathStyle,
+    /// Local WSL distro name when resolving POSIX paths through `\\wsl$\<distro>`.
+    pub wsl_distro: Option<String>,
 }
 
 impl LinkRoots {
@@ -1153,6 +1155,7 @@ impl LinkRoots {
             home: None,
             local_home: true,
             style: PathStyle::NATIVE,
+            wsl_distro: None,
         }
     }
 
@@ -1160,6 +1163,22 @@ impl LinkRoots {
     /// read out of.
     pub fn cwd(&self) -> Option<&Path> {
         self.dirs.first().map(PathBuf::as_path)
+    }
+
+    /// Translates a resolved POSIX path into its `\\wsl$\<distro>\...` UNC
+    /// equivalent when this pane is a local WSL session.
+    pub fn map_path(&self, path: PathBuf) -> PathBuf {
+        let Some(distro) = self.wsl_distro.as_deref() else {
+            return path;
+        };
+        if distro.is_empty() || distro.contains(['\\', '/']) {
+            return path;
+        }
+        let raw = path.to_string_lossy();
+        let Some(rest) = raw.strip_prefix('/') else {
+            return path;
+        };
+        PathBuf::from(format!(r"\\wsl$\{distro}\{}", rest.replace('/', "\\")))
     }
 }
 
@@ -1178,19 +1197,20 @@ pub fn link_at(
             if !include_files {
                 return None;
             }
-            if let Some((path, line, column)) = file_target_from_url(&url, roots.style)
-                && let Probe::Hit { is_dir } = probe(&path, line.is_some())
-            {
-                return Some(LinkMatch {
-                    start,
-                    end,
-                    target: LinkTarget::File {
-                        path,
-                        line: if is_dir { None } else { line },
-                        column: if is_dir { None } else { column },
-                        is_dir,
-                    },
-                });
+            if let Some((path, line, column)) = file_target_from_url(&url, roots.style) {
+                let path = roots.map_path(path);
+                if let Probe::Hit { is_dir } = probe(&path, line.is_some()) {
+                    return Some(LinkMatch {
+                        start,
+                        end,
+                        target: LinkTarget::File {
+                            path,
+                            line: if is_dir { None } else { line },
+                            column: if is_dir { None } else { column },
+                            is_dir,
+                        },
+                    });
+                }
             }
             return None;
         }
@@ -1284,11 +1304,11 @@ impl FileCandidate {
             return Vec::new();
         }
         if let Some(rooted) = roots.style.rooted(&expanded) {
-            return vec![PathBuf::from(rooted)];
+            return vec![roots.map_path(PathBuf::from(rooted))];
         }
         let mut out: Vec<PathBuf> = Vec::new();
         for root in &roots.dirs {
-            let joined = roots.style.join(root, &expanded);
+            let joined = roots.map_path(roots.style.join(root, &expanded));
             if !out.contains(&joined) {
                 out.push(joined);
             }
@@ -2475,6 +2495,7 @@ mod tests {
             home: None,
             local_home: true,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         assert_eq!(
             expand_home("~/clone/lyrel/src/main.rs", &roots),
@@ -2492,6 +2513,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         assert_eq!(expand_home("~/.zshrc", &elsewhere("/srv/app")), None);
         assert_eq!(
@@ -2755,6 +2777,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         for line in ["open /etc/hosts now", "open ~/.zshrc now"] {
             let candidate = file_candidate_at(line, 6).expect("candidate");
@@ -2800,6 +2823,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         let candidate = file_candidate_at("open /etc/hosts now", 6).expect("candidate");
         assert_eq!(
@@ -2816,6 +2840,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         assert_eq!(candidate.paths(&roots), vec![PathBuf::from("/etc/hosts")]);
     }
@@ -2830,6 +2855,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         let paths = file_candidate_at("see src/lib.rs here", 5)
             .expect("candidate")
@@ -2854,6 +2880,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         let paths = file_candidate_at("open ~/.zshrc now", 6)
             .expect("candidate")
@@ -2871,6 +2898,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         assert!(
             file_candidate_at("open ~/.zshrc now", 6)
@@ -3170,6 +3198,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Windows,
+            wsl_distro: None,
         }
     }
 
@@ -3322,6 +3351,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         let line = "[notes](docs/notes.md)";
         let (link, asked) = link_with(line, "docs", &posix, "/home/u/proj/docs/notes.md");
@@ -3407,6 +3437,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         };
         let want = "/mnt/c/Users/me/a.png";
         for written in ["c:/Users/me/a.png", r"C:\Users\me\a.png"] {
@@ -3473,6 +3504,7 @@ mod tests {
             home: None,
             local_home: false,
             style: PathStyle::Posix,
+            wsl_distro: None,
         }
     }
 

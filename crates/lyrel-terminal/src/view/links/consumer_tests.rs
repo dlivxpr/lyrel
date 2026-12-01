@@ -1603,3 +1603,844 @@ fn remote_tilde_link_resolves_against_published_home_outside_standard_home_dirs(
         ]
     );
 }
+
+struct RecordingLinkHost {
+    id: lyrel_ui_base::host_ops::HostId,
+    files: std::collections::HashSet<std::path::PathBuf>,
+    probed: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
+    gate: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+}
+
+impl lyrel_ui_base::host_ops::Host for RecordingLinkHost {
+    fn id(&self) -> lyrel_ui_base::host_ops::HostId {
+        self.id
+    }
+
+    fn separator(&self) -> char {
+        if self.id.is_local() && cfg!(windows) {
+            '\\'
+        } else {
+            '/'
+        }
+    }
+
+    fn is_absolute(&self, path: &std::path::Path) -> bool {
+        let s = path.to_string_lossy();
+        s.starts_with('/') || s.starts_with(r"\\") || path.is_absolute()
+    }
+
+    fn stat(&self, path: &std::path::Path) -> std::io::Result<lyrel_ui_base::host_ops::Meta> {
+        if let Some(gate) = &self.gate {
+            let (lock, cvar) = &**gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+        }
+        self.probed.lock().unwrap().push(path.to_path_buf());
+        if self.files.contains(path) {
+            Ok(lyrel_ui_base::host_ops::Meta {
+                is_dir: false,
+                is_symlink: false,
+                len: 1,
+                mtime: None,
+                readonly: false,
+            })
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not found",
+            ))
+        }
+    }
+
+    fn canonicalize(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
+    fn read_dir(
+        &self,
+        _: &std::path::Path,
+        _: Option<&std::path::Path>,
+    ) -> std::io::Result<Vec<lyrel_ui_base::host_ops::Entry>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn read_file(&self, _: &std::path::Path, _: u64) -> std::io::Result<Vec<u8>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn write_file(
+        &self,
+        _: &std::path::Path,
+        _: &[u8],
+    ) -> std::io::Result<lyrel_ui_base::host_ops::Meta> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn create_file_new(&self, _: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn create_dir(&self, _: &std::path::Path, _: bool) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn remove(&self, _: &std::path::Path, _: bool) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn rename(&self, _: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn watch(
+        &self,
+        _: &[std::path::PathBuf],
+    ) -> std::io::Result<lyrel_ui_base::host_ops::WatchSub> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn repo_root(&self, _: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn git(
+        &self,
+        _: &std::path::Path,
+        _: &[&str],
+    ) -> std::io::Result<lyrel_ui_base::host_ops::Output> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn search(
+        &self,
+        _: &[std::path::PathBuf],
+        _: &str,
+        _: usize,
+        _: usize,
+        _: bool,
+    ) -> std::io::Result<Vec<lyrel_ui_base::host_ops::SearchHit>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn search_content(
+        &self,
+        _: &[std::path::PathBuf],
+        _: &lyrel_core::host::ContentQuery,
+        _: &lyrel_core::host::ContentLimits,
+    ) -> std::io::Result<lyrel_core::host::ContentResults> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+
+    fn shells(&self) -> std::io::Result<lyrel_core::host::ShellInventory> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unused",
+        ))
+    }
+}
+
+#[gpui_kit::test]
+fn nested_ssh_in_remote_workspace_does_not_probe_intermediate_host(cx: &mut TestAppContext) {
+    let (window, mut daemon) = harness(cx);
+    let line = b"see /etc/hosts and \x1b]8;;file:///etc/hosts\x1b\\hosts\x1b]8;;\x1b\\\r\n";
+    DaemonMsg::Output(line.to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    DaemonMsg::Cwd(std::path::PathBuf::from("/srv/app"))
+        .encode(&mut daemon)
+        .unwrap();
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::Ssh,
+        argv: vec!["ssh".into(), "third-box".into()],
+        target: "third-box".into(),
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |view, _, _| {
+                view.remote_context().is_some()
+                    && view.terminal.term.lock().grid[Line(0)][Column(4)].c() == '/'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host_id = window
+        .update(cx, |view, _, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+            let id = view.host_id;
+            let host = std::sync::Arc::new(RecordingLinkHost {
+                id,
+                files: [std::path::PathBuf::from("/etc/hosts")]
+                    .into_iter()
+                    .collect(),
+                probed: probed.clone(),
+                gate: None,
+            });
+            lyrel_ui_base::host_registry::HostRegistry::insert(cx, host);
+
+            assert!(
+                !view.cwd_is_on_host(),
+                "a nested ssh hop inside a remote workspace does not belong to the workspace host"
+            );
+            assert!(!view.hover_link_at(5, 0, true, cx));
+            let osc8_col = "see /etc/hosts and ".len();
+            assert!(!view.hover_link_at(osc8_col, 0, true, cx));
+            id
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    assert!(
+        probed.lock().unwrap().is_empty(),
+        "hovering paths during a nested ssh hop must not issue stat probes to the intermediate host"
+    );
+    window
+        .update(cx, |_, _, cx| {
+            lyrel_ui_base::host_registry::HostRegistry::remove(cx, host_id);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_ssh_pane_links_plain_paths_and_osc8_file_urls_via_sftp_host(cx: &mut TestAppContext) {
+    let (window, mut daemon) = harness(cx);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    window
+        .update(cx, |_, _, cx| {
+            let view = cx.entity();
+            cx.subscribe(&view, move |_, _, ev: &OpenFileRequested, _| {
+                seen.borrow_mut().push((
+                    ev.host_id,
+                    ev.path.clone(),
+                    ev.line,
+                    ev.column,
+                    ev.is_dir,
+                ));
+            })
+            .detach();
+        })
+        .unwrap();
+
+    let line =
+        b"see src/main.rs:12:4 and \x1b]8;;file:///srv/app/README.md\x1b\\readme\x1b]8;;\x1b\\\r\n";
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::NativeSsh,
+        argv: vec!["ssh".into(), "prod-box".into()],
+        target: "prod-box".into(),
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::Cwd(std::path::PathBuf::from("/srv/app"))
+        .encode(&mut daemon)
+        .unwrap();
+    DaemonMsg::Output(line.to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |view, _, _| {
+                view.remote_context().is_some()
+                    && view.cwd().is_some()
+                    && view.terminal.term.lock().grid[Line(0)][Column(4)].c() == 's'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sftp_host_id = window
+        .update(cx, |view, _, cx| {
+            let route =
+                lyrel_ui_base::route::SftpRoute::new(view.pane_id, view.workspace().cloned());
+            let id = lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key());
+            let host = std::sync::Arc::new(RecordingLinkHost {
+                id,
+                files: [
+                    std::path::PathBuf::from("/srv/app/src/main.rs"),
+                    std::path::PathBuf::from("/srv/app/README.md"),
+                ]
+                .into_iter()
+                .collect(),
+                probed: probed.clone(),
+                gate: None,
+            });
+            lyrel_ui_base::host_registry::HostRegistry::insert(cx, host);
+
+            // Initial hovers kick off async SftpHost::stat probes.
+            let _ = view.hover_link_at(5, 0, true, cx);
+            let osc8_col = "see src/main.rs:12:4 and ".len();
+            let _ = view.hover_link_at(osc8_col, 0, true, cx);
+            id
+        })
+        .unwrap();
+
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let ready = window
+            .update(cx, |view, _, cx| {
+                let osc8_col = "see src/main.rs:12:4 and ".len();
+                view.hover_link_at(5, 0, true, cx) && view.hover_link_at(osc8_col, 0, true, cx)
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, window, cx| {
+            let osc8_col = "see src/main.rs:12:4 and ".len();
+            assert!(
+                view.hover_link_at(5, 0, true, cx),
+                "plain relative path in Native SSH pane should hover via SftpHost (probed: {:?})",
+                probed.lock().unwrap()
+            );
+            assert!(view.open_link_at(5, 0, window, cx));
+
+            assert!(
+                view.hover_link_at(osc8_col, 0, true, cx),
+                "OSC 8 file:// hyperlink in Native SSH pane should hover via SftpHost"
+            );
+            assert!(view.open_link_at(osc8_col, 0, window, cx));
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    assert_eq!(
+        &*opened.borrow(),
+        &[
+            (
+                sftp_host_id,
+                std::path::PathBuf::from("/srv/app/src/main.rs"),
+                Some(12),
+                Some(4),
+                false
+            ),
+            (
+                sftp_host_id,
+                std::path::PathBuf::from("/srv/app/README.md"),
+                None,
+                None,
+                false
+            ),
+        ]
+    );
+    window
+        .update(cx, |_, _, cx| {
+            lyrel_ui_base::host_registry::HostRegistry::remove(cx, sftp_host_id);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn local_wsl_pane_links_plain_paths_and_osc8_file_urls_via_wsl_share(cx: &mut TestAppContext) {
+    let (window, mut daemon) = harness(cx);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    window
+        .update(cx, |_, _, cx| {
+            let view = cx.entity();
+            cx.subscribe(&view, move |_, _, ev: &OpenFileRequested, _| {
+                seen.borrow_mut().push((
+                    ev.host_id,
+                    ev.path.clone(),
+                    ev.line,
+                    ev.column,
+                    ev.is_dir,
+                ));
+            })
+            .detach();
+        })
+        .unwrap();
+
+    let line = b"see src/lib.rs:5:1 /etc/hosts \x1b]8;;file:///home/alice/proj/README.md\x1b\\readme\x1b]8;;\x1b\\\r\n";
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::Wsl,
+        argv: vec!["wsl.exe".into(), "-d".into(), "Ubuntu-24.04".into()],
+        target: "Ubuntu-24.04".into(),
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::Cwd(std::path::PathBuf::from("/home/alice/proj"))
+        .encode(&mut daemon)
+        .unwrap();
+    DaemonMsg::Output(line.to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |view, _, _| {
+                view.remote_context().is_some()
+                    && view.cwd().is_some()
+                    && view.terminal.term.lock().grid[Line(0)][Column(4)].c() == 's'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let expected_rel = std::path::PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\alice\proj\src\lib.rs");
+    let expected_abs = std::path::PathBuf::from(r"\\wsl$\Ubuntu-24.04\etc\hosts");
+    let expected_osc8 = std::path::PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\alice\proj\README.md");
+
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prev_local = window
+        .update(cx, |view, _, cx| {
+            let host = std::sync::Arc::new(RecordingLinkHost {
+                id: lyrel_ui_base::host_ops::HostId::LOCAL,
+                files: [
+                    expected_rel.clone(),
+                    expected_abs.clone(),
+                    expected_osc8.clone(),
+                ]
+                .into_iter()
+                .collect(),
+                probed: probed.clone(),
+                gate: None,
+            });
+            let prev = lyrel_ui_base::host_registry::HostRegistry::insert(cx, host);
+
+            let abs_col = "see src/lib.rs:5:1 ".len();
+            let osc8_col = "see src/lib.rs:5:1 /etc/hosts ".len();
+            let _ = view.hover_link_at(5, 0, true, cx);
+            let _ = view.hover_link_at(abs_col, 0, true, cx);
+            let _ = view.hover_link_at(osc8_col, 0, true, cx);
+            prev
+        })
+        .unwrap();
+
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let ready = window
+            .update(cx, |view, _, cx| {
+                let abs_col = "see src/lib.rs:5:1 ".len();
+                let osc8_col = "see src/lib.rs:5:1 /etc/hosts ".len();
+                view.hover_link_at(5, 0, true, cx)
+                    && view.hover_link_at(abs_col, 0, true, cx)
+                    && view.hover_link_at(osc8_col, 0, true, cx)
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, window, cx| {
+            let abs_col = "see src/lib.rs:5:1 ".len();
+            let osc8_col = "see src/lib.rs:5:1 /etc/hosts ".len();
+
+            assert!(
+                view.hover_link_at(5, 0, true, cx),
+                "relative path in local WSL pane should hover via \\\\wsl$ (probed: {:?})",
+                probed.lock().unwrap()
+            );
+            assert!(view.open_link_at(5, 0, window, cx));
+
+            assert!(
+                view.hover_link_at(abs_col, 0, true, cx),
+                "absolute POSIX path in local WSL pane should hover via \\\\wsl$"
+            );
+            assert!(view.open_link_at(abs_col, 0, window, cx));
+
+            assert!(
+                view.hover_link_at(osc8_col, 0, true, cx),
+                "OSC 8 file:// hyperlink in local WSL pane should hover via \\\\wsl$"
+            );
+            assert!(view.open_link_at(osc8_col, 0, window, cx));
+
+            if let Some(prev) = prev_local {
+                lyrel_ui_base::host_registry::HostRegistry::insert(cx, prev);
+            }
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    assert_eq!(
+        &*opened.borrow(),
+        &[
+            (
+                lyrel_ui_base::host_ops::HostId::LOCAL,
+                expected_rel,
+                Some(5),
+                Some(1),
+                false
+            ),
+            (
+                lyrel_ui_base::host_ops::HostId::LOCAL,
+                expected_abs,
+                None,
+                None,
+                false
+            ),
+            (
+                lyrel_ui_base::host_ops::HostId::LOCAL,
+                expected_osc8,
+                None,
+                None,
+                false
+            ),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn remote_fast_click_queues_while_stat_in_flight_and_cancels_on_blur_or_epoch_change(
+    cx: &mut TestAppContext,
+) {
+    let (window, mut daemon) = harness(cx);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    window
+        .update(cx, |_, _, cx| {
+            let view = cx.entity();
+            cx.subscribe(&view, move |_, _, ev: &OpenFileRequested, _| {
+                seen.borrow_mut().push((
+                    ev.host_id,
+                    ev.path.clone(),
+                    ev.line,
+                    ev.column,
+                    ev.is_dir,
+                ));
+            })
+            .detach();
+        })
+        .unwrap();
+
+    DaemonMsg::Output(
+        b"see src/main.rs:8:3\r\nsee src/other.rs:2:1\r\nsee src/third.rs:4:5\r\n".to_vec(),
+    )
+    .encode(&mut daemon)
+    .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |view, _, _| {
+                view.terminal.term.lock().grid[Line(2)][Column(4)].c() == 's'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let host_id = window
+        .update(cx, |view, window, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+            view.set_git_status_cwd_for_test(Some("/srv/app".into()));
+            window.focus(&view.focus_handle, cx);
+            let id = view.host_id;
+            let host = std::sync::Arc::new(RecordingLinkHost {
+                id,
+                files: [
+                    std::path::PathBuf::from("/srv/app/src/main.rs"),
+                    std::path::PathBuf::from("/srv/app/src/other.rs"),
+                    std::path::PathBuf::from("/srv/app/src/third.rs"),
+                ]
+                .into_iter()
+                .collect(),
+                probed: probed.clone(),
+                gate: Some(gate.clone()),
+            });
+            lyrel_ui_base::host_registry::HostRegistry::insert(cx, host);
+
+            // A: Immediate Cmd/Ctrl+Click while stat probe is paused queues the click.
+            assert!(
+                view.open_link_at(5, 0, window, cx),
+                "fast click on in-flight remote file link should be accepted and queued"
+            );
+            id
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    assert!(
+        opened.borrow().is_empty(),
+        "file must not open before the paused stat probe resolves"
+    );
+
+    // Release the gate and verify the queued click opens the file.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if !opened.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        &*opened.borrow(),
+        &[(
+            host_id,
+            std::path::PathBuf::from("/srv/app/src/main.rs"),
+            Some(8),
+            Some(3),
+            false
+        )],
+        "queued fast click should open once the async stat probe lands"
+    );
+    opened.borrow_mut().clear();
+
+    // B: Focus loss while probe is in flight cancels the queued click.
+    *gate.0.lock().unwrap() = false;
+    window
+        .update(cx, |view, window, cx| {
+            assert!(view.open_link_at(5, 1, window, cx));
+            window.blur(cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if probed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == std::path::Path::new("/srv/app/src/other.rs"))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    assert!(
+        opened.borrow().is_empty(),
+        "losing focus while probe is in flight must cancel the queued click"
+    );
+
+    // C: Generation/epoch change while probe is in flight cancels the queued click.
+    *gate.0.lock().unwrap() = false;
+    window
+        .update(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            assert!(view.open_link_at(5, 2, window, cx));
+            view.links.invalidate_geometry();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if probed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == std::path::Path::new("/srv/app/src/third.rs"))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    assert!(
+        opened.borrow().is_empty(),
+        "generation/epoch change while probe is in flight must cancel the queued click"
+    );
+
+    window
+        .update(cx, |_, _, cx| {
+            lyrel_ui_base::host_registry::HostRegistry::remove(cx, host_id);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_ssh_loopback_link_forwards_off_ui_thread(cx: &mut TestAppContext) {
+    let (window, view, mut daemon) = rooted_harness(cx);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    window
+        .update(cx, |_, _, cx| {
+            cx.subscribe(&view, move |_, _, ev: &OpenWebPageRequested, _| {
+                seen.borrow_mut().push((ev.address.clone(), ev.destination));
+            })
+            .detach();
+        })
+        .unwrap();
+
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::NativeSsh,
+        argv: vec!["ssh".into(), "prod-box".into()],
+        target: "prod-box".into(),
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::Output(b"open http://localhost:3000/app now\r\n".to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..200 {
+        let ready = window
+            .update(cx, |_, _, cx| {
+                let v = view.read(cx);
+                v.remote_context().is_some()
+                    && v.terminal.term.lock().grid[Line(0)][Column(5)].c() == 'h'
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let ui_thread = std::thread::current().id();
+    let worker_thread = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let worker_thread_clone = worker_thread.clone();
+    let gate_clone = gate.clone();
+
+    window
+        .update(cx, |_, window, cx| {
+            cx.set_global(TestLoopbackForwarder(std::sync::Arc::new(
+                move |_route, host, port| {
+                    assert_eq!(host, "localhost");
+                    assert_eq!(port, 3000);
+                    *worker_thread_clone.lock().unwrap() = Some(std::thread::current().id());
+                    let (lock, cvar) = &*gate_clone;
+                    let mut open = lock.lock().unwrap();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(200);
+                    while !*open {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = cvar.wait_timeout(open, remaining).unwrap();
+                        open = guard;
+                    }
+                    Ok(45678)
+                },
+            )));
+
+            view.update(cx, |view, cx| {
+                assert!(view.open_link_at_with_modifiers(8, 0, false, window, cx));
+            });
+        })
+        .unwrap();
+
+    // Must return immediately without blocking for the gated forwarder.
+    assert!(
+        opened.borrow().is_empty(),
+        "Native SSH loopback forwarding must not resolve synchronously on the GPUI UI thread"
+    );
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if !opened.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert_ne!(
+        *worker_thread.lock().unwrap(),
+        Some(ui_thread),
+        "loopback forwarding must execute off the GPUI UI thread"
+    );
+    assert_eq!(
+        &*opened.borrow(),
+        &[(
+            "http://127.0.0.1:45678/app".to_string(),
+            WebOpenDestination::Browser
+        )]
+    );
+
+    // Error path: failed async forward notifies without emitting OpenWebPageRequested.
+    opened.borrow_mut().clear();
+    let err_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let err_called_clone = err_called.clone();
+    window
+        .update(cx, |_, window, cx| {
+            cx.set_global(TestLoopbackForwarder(std::sync::Arc::new(
+                move |_route, _host, _port| {
+                    err_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(anyhow::anyhow!("ssh channel refused"))
+                },
+            )));
+            view.update(cx, |view, cx| {
+                assert!(view.open_link_at_with_modifiers(8, 0, false, window, cx));
+            });
+        })
+        .unwrap();
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if err_called.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    assert!(
+        opened.borrow().is_empty(),
+        "failed loopback forward must not emit OpenWebPageRequested"
+    );
+}
