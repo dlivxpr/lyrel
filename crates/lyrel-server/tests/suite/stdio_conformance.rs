@@ -25,11 +25,14 @@ impl LinkShutdown for ServerProcess {
     }
 }
 
-struct TempSandbox(tempfile::TempDir);
+struct TempSandbox {
+    _root: tempfile::TempDir,
+    files: std::path::PathBuf,
+}
 
 impl Sandbox for TempSandbox {
     fn path(&self) -> &Path {
-        self.0.path()
+        &self.files
     }
 
     fn symlink(&self, target: &Path, link: &Path) -> Option<io::Result<()>> {
@@ -46,10 +49,14 @@ impl Sandbox for TempSandbox {
 }
 
 fn stdio_host() -> (SharedHost, TempSandbox) {
-    let sandbox = TempSandbox(tempfile::TempDir::new().unwrap());
+    let root = tempfile::TempDir::new().unwrap();
+    let data = root.path().join("data");
+    let files = root.path().join("files");
+    std::fs::create_dir(&files).unwrap();
+    let sandbox = TempSandbox { _root: root, files };
     let mut child = Command::new(env!("CARGO_BIN_EXE_lyrel-server"))
         .args(["--stdio", "--serve"])
-        .env("LYREL_DATA_DIR", sandbox.path())
+        .env("LYREL_DATA_DIR", &data)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

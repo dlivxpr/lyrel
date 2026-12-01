@@ -254,9 +254,8 @@ impl MachineStore {
                 .position(|c| {
                     c.tab.id == tab
                         && c.reopen_attempt == Some(attempt)
-                        && c.reopening_since.is_some_and(|since| {
-                            now.saturating_sub(since) < CLOSED_TAB_TTL.as_secs()
-                        })
+                        && c.reopening_since.is_some()
+                        && crate::core::machine::operations::closed_tab_is_retained(c, now)
                 })
                 .ok_or_else(|| {
                     not_found(format!("workspace {workspace} has no reserved tab {tab}"))

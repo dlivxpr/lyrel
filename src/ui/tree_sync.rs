@@ -253,9 +253,8 @@ pub(crate) fn newest_remembered_close(cx: &App, client_ws: WorkspaceId) -> Optio
     let machine_ws = tree_workspace_id(cx, client_ws);
     let ws = machine.workspaces.iter().find(|w| w.id == machine_ws)?;
     let now = crate::ui::home::now_secs();
-    let ttl = lyrel_core::core::machine::CLOSED_TAB_TTL.as_secs();
     let eligible = |c: &&lyrel_core::core::machine::ClosedTab| {
-        now.saturating_sub(c.reopening_since.unwrap_or(c.closed_at)) < ttl
+        lyrel_core::core::machine::operations::closed_tab_is_retained(c, now)
     };
     let entry = ws
         .closed

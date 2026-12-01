@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -21,6 +22,52 @@ fn consumer_resolves_current_fixture() {
 
     assert_resolved_fixture(&configured, Some(&configured));
     assert_resolved_fixture(fixture, None);
+}
+
+#[test]
+#[ignore = "rebuilds the fixture in an explicitly designated disposable checkout"]
+fn consumer_rejects_stale_fixtures_after_only_the_workspace_manifest_changes() {
+    let root = workspace_root().canonicalize().unwrap();
+    let sandbox_checkout = PathBuf::from(
+        std::env::var_os("LYREL_TEST_GRAPHICS_FIXTURE_MANIFEST_SANDBOX")
+            .expect("set LYREL_TEST_GRAPHICS_FIXTURE_MANIFEST_SANDBOX to this disposable checkout"),
+    );
+    assert_eq!(sandbox_checkout.canonicalize().unwrap(), root);
+
+    let fixture = Path::new(env!("CARGO_BIN_EXE_lyrel-graphics-fixture"));
+    assert_resolved_fixture(fixture, None);
+    let sandbox = tempfile::tempdir().unwrap();
+    let stale = sandbox.path().join(fixture.file_name().unwrap());
+    std::fs::copy(fixture, &stale).unwrap();
+    let old = fixture_source_identity(&root).unwrap();
+
+    let manifest = root.join("Cargo.toml");
+    let original = std::fs::read(&manifest).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap()
+            .write_all(b"\n# lyrel graphics fixture manifest acceptance\n")
+            .unwrap();
+
+        // Auto-discovery must replace the stale production binary. A stale
+        // configured binary must yield to the rebuilt default, and subsequent
+        // auto-discovery must resolve that same verified path.
+        assert_resolved_fixture(fixture, None);
+        assert_ne!(fixture_source_identity(&root).unwrap(), old);
+        let rebuilt = std::fs::metadata(fixture).unwrap().modified().unwrap();
+        assert_resolved_fixture(fixture, Some(&stale));
+        assert_resolved_fixture(fixture, None);
+        assert_eq!(
+            std::fs::metadata(fixture).unwrap().modified().unwrap(),
+            rebuilt
+        );
+    });
+    std::fs::write(&manifest, original).expect("put the disposable manifest back");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn assert_resolved_fixture(expected: &Path, configured: Option<&Path>) {
@@ -51,13 +98,17 @@ fn assert_resolved_fixture(expected: &Path, configured: Option<&Path>) {
 }
 
 fn probe_fixture() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest.parent().unwrap().parent().unwrap();
+    let root = workspace_root();
     let path = graphics_fixture::bin();
     let output = Command::new(path).arg("identity").output().unwrap();
     let identity = successful_stdout(&output).trim();
     assert_eq!(identity, fixture_source_identity(root).unwrap());
     println!("fixture: {}", path.display());
+}
+
+fn workspace_root() -> &'static Path {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().unwrap().parent().unwrap()
 }
 
 fn successful_stdout(output: &Output) -> &str {

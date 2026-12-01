@@ -147,7 +147,8 @@ const HEADER: usize = 5;
 /// paint a different size, so mixed builds are rejected instead: the daemon
 /// answers its version and closes, and the client reports the update.
 /// v20 assigns explicit OSC notices an occurrence ID in the owning daemon.
-pub const PROTOCOL_VERSION: u32 = 20;
+/// v21 carries the predecessor on native SSH spawns to resume a tab reopen.
+pub const PROTOCOL_VERSION: u32 = 21;
 
 pub const FEATURE_PANE_OWNER: &str = "pane-owner";
 /// Spawn remains provisional until its requester attaches on the same connection.
@@ -1451,6 +1452,10 @@ pub enum ClientMsg {
         cwd: Option<PathBuf>,
         size: WinSize,
         spec: Box<NativeSshSpec>,
+        restore: Option<RestoreFrom>,
+        /// A lost reply may only be retried if the daemon has an accepted
+        /// reopen for this predecessor.
+        reopen_retry: bool,
     },
     AuthResponse {
         request_id: u64,
@@ -1998,9 +2003,17 @@ impl ClientMsg {
             ClientMsg::EnsureLoopbackForward(req) => {
                 write_frame(w, kind::ENSURE_LOOPBACK_FORWARD, &to_json(req)?)
             }
-            ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
-                write_frame(w, kind::SPAWN_NATIVE_SSH, &to_json(&(cwd, size, spec))?)
-            }
+            ClientMsg::SpawnNativeSsh {
+                cwd,
+                size,
+                spec,
+                restore,
+                reopen_retry,
+            } => write_frame(
+                w,
+                kind::SPAWN_NATIVE_SSH,
+                &to_json(&(cwd, size, spec, restore, reopen_retry))?,
+            ),
             ClientMsg::AuthResponse {
                 request_id,
                 response,
@@ -2172,8 +2185,14 @@ impl ClientMsg {
             },
             kind::ENSURE_LOOPBACK_FORWARD => ClientMsg::EnsureLoopbackForward(from_json(&payload)?),
             kind::SPAWN_NATIVE_SSH => {
-                let (cwd, size, spec) = from_json(&payload)?;
-                ClientMsg::SpawnNativeSsh { cwd, size, spec }
+                let (cwd, size, spec, restore, reopen_retry) = from_json(&payload)?;
+                ClientMsg::SpawnNativeSsh {
+                    cwd,
+                    size,
+                    spec,
+                    restore,
+                    reopen_retry,
+                }
             }
             kind::AUTH_RESPONSE => {
                 let (request_id, response) = from_json(&payload)?;
@@ -3639,6 +3658,11 @@ mod tests {
                 cwd: Some(PathBuf::from("/work")),
                 size: SIZE,
                 spec: Box::new(sample_native_spec()),
+                restore: Some(RestoreFrom {
+                    pane_id: 19,
+                    banner: Some("new remote shell".into()),
+                }),
+                reopen_retry: true,
             },
             ClientMsg::AuthResponse {
                 request_id: 7,
@@ -3785,6 +3809,8 @@ mod tests {
             cwd: None,
             size: SIZE,
             spec: Box::new(sample_native_spec()),
+            restore: None,
+            reopen_retry: false,
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();

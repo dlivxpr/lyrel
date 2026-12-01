@@ -147,9 +147,20 @@ fn native_ssh_recovery_child(cx: &mut TestAppContext) {
                         }
                         break;
                     }
-                    ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
+                    ClientMsg::SpawnNativeSsh {
+                        cwd,
+                        size,
+                        spec,
+                        restore,
+                        reopen_retry,
+                    } => {
                         assert_eq!((spec.host.as_str(), spec.port), ("recorded.test", 2222));
                         assert!(spec.password.is_none());
+                        assert_eq!(
+                            restore.as_ref().map(|restore| restore.pane_id),
+                            Some(ORIGINAL)
+                        );
+                        assert!(!reopen_retry);
                         spawn_count.0 += 1;
                         requests.send(Request::NativeSsh(cwd)).unwrap();
                         DaemonMsg::Spawned { pane_id: SUCCESSOR }
@@ -239,6 +250,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
         17,
         None,
         Box::new(spec.clone()),
+        None,
     )
     .unwrap();
     wait_for_window(&app, &mut view, |_, _| original.at_prompt());

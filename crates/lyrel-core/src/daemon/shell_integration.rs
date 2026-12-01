@@ -2307,11 +2307,11 @@ fi
             assert_eq!(out.status.code(), Some(7), "{stdout}\n{stderr}");
         }
 
-        /// The start directory line in a real pwsh: it lands in a directory
-        /// that is there, and says nothing and stays put for one that is gone.
+        /// A real pwsh enters an existing directory and names a missing one
+        /// in its error while leaving the shell in the login directory.
         #[cfg(unix)]
         #[test]
-        fn a_real_pwsh_lands_in_the_start_dir_and_stays_quiet_without_it() {
+        fn a_real_pwsh_lands_in_the_start_dir_and_reports_a_missing_dir() {
             let root = tempfile::tempdir().expect("tempdir");
             let root = root.path().canonicalize().expect("canonical tempdir");
             let home = root.join("home");
@@ -2336,11 +2336,13 @@ fi
                     String::from_utf8_lossy(&out.stdout).trim_end(),
                     want.to_str().unwrap()
                 );
-                assert!(
-                    out.stderr.is_empty(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if dir == &missing {
+                    assert!(stderr.contains(missing.to_str().unwrap()), "{stderr}");
+                    assert!(stderr.contains("Set-Location"), "{stderr}");
+                } else {
+                    assert!(stderr.is_empty(), "{stderr}");
+                }
             }
         }
     }

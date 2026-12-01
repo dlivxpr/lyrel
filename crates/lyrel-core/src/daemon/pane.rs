@@ -354,6 +354,18 @@ pub struct Restore {
     pub title: Option<String>,
 }
 
+fn initial_screen(size: WinSize, restore: Option<Restore>) -> (ReplayRing, Option<String>) {
+    let Some(restore) = restore else {
+        return (ReplayRing::new(size), None);
+    };
+    let mut ring = ReplayRing::seeded(restore.segments, size);
+    if let Some(title) = restore.title.as_deref() {
+        ring.append(&retitle(title));
+    }
+    ring.append(&restore_preamble(restore.banner.as_deref()));
+    (ring, restore.title)
+}
+
 /// The OSC that puts a restored pane's title back.
 ///
 /// BEL-terminated rather than ST so the sequence contains no ESC of its own,
@@ -673,17 +685,7 @@ impl DaemonPane {
 
         let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
 
-        let (ring, restored_title) = match restore {
-            Some(restore) => {
-                let mut ring = ReplayRing::seeded(restore.segments, spec.size);
-                if let Some(title) = restore.title.as_deref() {
-                    ring.append(&retitle(title));
-                }
-                ring.append(&restore_preamble(restore.banner.as_deref()));
-                (ring, restore.title)
-            }
-            None => (ReplayRing::new(spec.size), None),
-        };
+        let (ring, restored_title) = initial_screen(spec.size, restore);
 
         Ok(Self::over_pty(
             parts,
@@ -903,6 +905,7 @@ impl DaemonPane {
         size: WinSize,
         spec: Box<NativeSshSpec>,
         remote_start_dir: Option<String>,
+        restore: Option<Restore>,
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         let allow_remote_clipboard_write = spec.remote_clipboard_write;
@@ -923,10 +926,11 @@ impl DaemonPane {
             argv: Vec::new(),
             target,
         };
+        let (ring, restored_title) = initial_screen(size, restore);
 
         let state = Arc::new(Mutex::new(PaneState {
             id,
-            ring: ReplayRing::new(size),
+            ring,
             graphics: Some(GraphicsState::new(size).with_program_status()),
             glyphs: None,
             glyph_queries: PendingQueries::default(),
@@ -936,7 +940,7 @@ impl DaemonPane {
                 allow_remote_clipboard_write,
                 Some(allow_remote_clipboard_write),
             ),
-            facts: PaneFacts::new(None, None, None, Some(remote)),
+            facts: PaneFacts::new(None, restored_title, None, Some(remote)),
             program: crate::core::program_status::ProgramStatusStore::new(),
             pending_prompt_signals: 0,
             ssh_phase: None,

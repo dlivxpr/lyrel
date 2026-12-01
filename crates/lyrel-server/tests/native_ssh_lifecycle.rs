@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fixture::{NativeSshFixture, STREAM_WITHIN, win_size};
+use lyrel_core::client::ControlClient;
 use lyrel_core::client::PaneClient;
-use lyrel_core::daemon::protocol::{self, ClientMsg, DaemonMsg, SshPhase};
+use lyrel_core::core::machine::PaneSeed;
+use lyrel_core::daemon::control::{ControlHello, ControlRequest, ReplyOk};
+use lyrel_core::daemon::protocol::{self, ClientMsg, DaemonMsg, RestoreFrom, SshPhase};
 use lyrel_core::daemon::transport::{self, Stream};
 
 struct NativePane {
@@ -15,33 +18,47 @@ struct NativePane {
     stream: Stream,
 }
 
+fn endpoint(fixture: &NativeSshFixture, name: &str) -> PathBuf {
+    let ext = if cfg!(windows) { "port" } else { "sock" };
+    fixture.local_config_dir().join(format!("{name}.{ext}"))
+}
+
+fn send_spawn(
+    fixture: &NativeSshFixture,
+    restore: Option<RestoreFrom>,
+    reopen_retry: bool,
+) -> Stream {
+    let endpoint = endpoint(fixture, "daemon");
+    let mut stream = transport::connect_endpoint_at(&endpoint).unwrap();
+    stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+    protocol::negotiate_pane(&mut stream).unwrap();
+    ClientMsg::GraphicsCapacity {
+        encoded_bytes: 64 << 20,
+        decoded_bytes: 128 << 20,
+        offers: false,
+    }
+    .encode(&mut stream)
+    .unwrap();
+    let mut spec = fixture.spec();
+    spec.shell_integration = true;
+    // The literal ready marker never appears in terminal input echo.
+    spec.login_script = vec!["stty -echo; printf 'LIFECYCLE_%s\\n' READY".into()];
+    ClientMsg::SpawnNativeSsh {
+        cwd: Some(fixture.remote_home().into()),
+        size: win_size(),
+        spec: Box::new(spec),
+        restore,
+        reopen_retry,
+    }
+    .encode(&mut stream)
+    .unwrap();
+    stream
+}
+
 impl NativePane {
     fn spawn(fixture: &NativeSshFixture) -> Self {
-        let endpoint = fixture.local_config_dir().join(if cfg!(windows) {
-            "daemon.port"
-        } else {
-            "daemon.sock"
-        });
-        let mut stream = transport::connect_endpoint_at(&endpoint).unwrap();
-        stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
-        protocol::negotiate_pane(&mut stream).unwrap();
-        ClientMsg::GraphicsCapacity {
-            encoded_bytes: 64 << 20,
-            decoded_bytes: 128 << 20,
-            offers: false,
-        }
-        .encode(&mut stream)
-        .unwrap();
-        let mut spec = fixture.spec();
-        // The literal ready marker never appears in terminal input echo.
-        spec.login_script = vec!["stty -echo; printf 'LIFECYCLE_%s\\n' READY".into()];
-        ClientMsg::SpawnNativeSsh {
-            cwd: Some(fixture.remote_home().into()),
-            size: win_size(),
-            spec: Box::new(spec),
-        }
-        .encode(&mut stream)
-        .unwrap();
+        let endpoint = endpoint(fixture, "daemon");
+        let mut stream = send_spawn(fixture, None, false);
         let id = match DaemonMsg::read(&mut stream).unwrap() {
             DaemonMsg::Spawned { pane_id } => pane_id,
             other => panic!("expected native shell-channel pane, got {other:?}"),
@@ -164,4 +181,148 @@ fn native_shell_channel_drains_final_output_and_intentional_shutdown_is_silent()
     let mut intentional = NativePane::spawn(&fixture);
     intentional.kill();
     intentional.assert_no_competing_exit();
+}
+
+#[test]
+#[ignore = "requires explicit isolated SSH endpoint, public host pin, identity and Linux fixture; run alone"]
+fn native_reopen_reuses_the_shell_after_an_unread_spawned_reply() {
+    let fixture = NativeSshFixture::start(Path::new(env!("CARGO_BIN_EXE_lyrel-server")));
+    let mut original = NativePane::spawn(&fixture);
+    let panes = PaneClient::at(original.endpoint.clone());
+    let control = ControlClient::connect_at(
+        &endpoint(&fixture, "control"),
+        &ControlHello::host_rpc("native-reopen", "native-reopen"),
+    )
+    .unwrap();
+    let ReplyOk::WorkspaceTree(workspace) = control
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a workspace");
+    };
+    let workspace = workspace.id;
+    let ReplyOk::TabTree(tab) = control
+        .request(ControlRequest::TabCreate {
+            workspace,
+            at: None,
+            pane: PaneSeed::bare(original.id),
+            tab: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a tab");
+    };
+
+    ClientMsg::Input(b"printf 'NATIVE_REOPEN_%s\\n' OLD_SCREEN\n".to_vec())
+        .encode(&mut original.stream)
+        .unwrap();
+    collect_native_until(&mut original.stream, b"NATIVE_REOPEN_OLD_SCREEN");
+    control
+        .request(ControlRequest::TabCloseRemembered {
+            workspace,
+            tab: tab.id,
+            panes: vec![original.id],
+        })
+        .unwrap();
+    let ReplyOk::ReopenedTab(Some(reopen)) = control
+        .request(ControlRequest::TabReopen {
+            workspace,
+            tab: Some(tab.id),
+        })
+        .unwrap()
+    else {
+        panic!("expected a reserved tab");
+    };
+    let restore = RestoreFrom {
+        pane_id: original.id,
+        banner: Some("New remote shell".into()),
+    };
+    let mut unaccepted = send_spawn(&fixture, Some(restore.clone()), true);
+    assert!(matches!(
+        DaemonMsg::read(&mut unaccepted).unwrap(),
+        DaemonMsg::Error(message) if message.contains("no accepted tab reopen")
+    ));
+    drop(unaccepted);
+    control
+        .request(ControlRequest::TabAcceptReopen {
+            workspace,
+            tab: tab.id,
+            attempt: reopen.attempt,
+            at: 0,
+        })
+        .unwrap();
+
+    let unread = send_spawn(&fixture, Some(restore.clone()), false);
+    // Use a separate production client as the publication barrier. Discard
+    // the original connection without reading any byte of its Spawned reply.
+    let deadline = Instant::now() + STREAM_WITHIN;
+    let offered = loop {
+        if let Some(pane) = panes
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|pane| pane.alive && pane.pane_id != original.id)
+        {
+            break pane.pane_id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native successor was not published"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(unread);
+
+    let mut retry = send_spawn(&fixture, Some(restore), true);
+    assert_eq!(
+        DaemonMsg::read(&mut retry).unwrap(),
+        DaemonMsg::Spawned { pane_id: offered }
+    );
+    let output = collect_native_until(&mut retry, b"LIFECYCLE_READY");
+    // The old shell printed the same ready marker. Wait for a new command's
+    // reply before counting or checking the complete recovery baseline.
+    ClientMsg::Input(
+        b"lyrel_reopen=survived; printf 'NATIVE_%s:%s\\n' \"$lyrel_reopen\" \"$$\"\n".to_vec(),
+    )
+    .encode(&mut retry)
+    .unwrap();
+    let later = collect_native_until(&mut retry, b"NATIVE_survived:");
+    let output = [output, later].concat();
+    assert_eq!(
+        output
+            .windows(b"NATIVE_REOPEN_OLD_SCREEN".len())
+            .filter(|w| *w == b"NATIVE_REOPEN_OLD_SCREEN")
+            .count(),
+        1
+    );
+    assert!(contains(&output, b"New remote shell"));
+    assert_eq!(
+        panes
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|pane| pane.alive)
+            .map(|pane| pane.pane_id)
+            .collect::<Vec<_>>(),
+        [offered],
+    );
+}
+
+fn collect_native_until(stream: &mut Stream, marker: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    while !contains(&output, marker) {
+        match DaemonMsg::read(stream).unwrap() {
+            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+            DaemonMsg::Exited { code } => panic!("native pane exited before the marker: {code:?}"),
+            DaemonMsg::SshStatus {
+                phase: SshPhase::Failed { reason },
+            } => panic!("native SSH failed: {reason}"),
+            DaemonMsg::AuthPrompt { .. } => panic!("fixed key/pin fixture must never prompt"),
+            _ => {}
+        }
+    }
+    output
 }

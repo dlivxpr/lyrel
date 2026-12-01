@@ -655,6 +655,61 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
         panic!("expected a successor offer");
     };
     drop(unclaimed);
+    #[cfg(unix)]
+    {
+        // The layout still names the predecessor. Put a value in the live
+        // successor's shell, then replace the daemon image before PaneReplace.
+        let panes = instance.panes();
+        let mut original = panes.attach(offered, size()).unwrap();
+        original.set_recv_timeout(Some(STREAM_WITHIN)).unwrap();
+        original
+            .input(b"lyrel_reopen=survived; echo lyrel_before_$lyrel_reopen\r")
+            .unwrap();
+        let mut output = Vec::new();
+        while !windows_contain(&output, b"lyrel_before_survived") {
+            match original.recv().unwrap() {
+                DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+                DaemonMsg::Exited { code } => panic!("successor exited: {code:?}"),
+                _ => {}
+            }
+        }
+        drop(original);
+        let before = panes.version().unwrap().instance;
+        panes
+            .hand_off(std::path::Path::new(env!("CARGO_BIN_EXE_lyrel-server")))
+            .unwrap();
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if panes
+                .version()
+                .is_ok_and(|version| version.instance != before)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the new daemon image did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    let retry = {
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if let Ok(client) = ControlClient::connect_at(
+                &instance.control_endpoint(),
+                &ControlHello::host_rpc("reopen-after-handoff", "reopen"),
+            ) {
+                break client;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "control did not resume after handoff"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let (successor, screen) = instance.spawn_restoring(dead);
     assert_ne!(successor, dead, "the process started in a fresh pane");
     assert!(windows_contain(&screen, MARKER));
@@ -663,6 +718,19 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
         successor, offered,
         "a lost pane connection cannot start a second shell"
     );
+    #[cfg(unix)]
+    {
+        assert!(windows_contain(&screen, b"lyrel_before_survived"));
+        let live = instance.panes().list().unwrap();
+        assert_eq!(
+            live.iter()
+                .filter(|pane| pane.alive)
+                .map(|pane| pane.pane_id)
+                .collect::<Vec<_>>(),
+            vec![offered],
+            "a retry after a handoff keeps exactly one live successor"
+        );
+    }
     retry
         .request(ControlRequest::PaneReplace {
             workspace,

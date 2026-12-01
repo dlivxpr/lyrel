@@ -142,6 +142,17 @@ impl PendingSpawn {
         if cancellation.cancelled() {
             anyhow::bail!("pane creation cancelled");
         }
+        // Launch preparation and replay remain daemon-owned for both kinds of
+        // pane. A successor request carries the same predecessor on retry.
+        let restore = self
+            .restore_pane
+            .map(|pane_id| crate::daemon::protocol::RestoreFrom {
+                pane_id,
+                banner: Some(
+                    lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::PaneRestoredScreenBanner)
+                        .to_string(),
+                ),
+            });
         if let Some(mut spec) = native {
             let persist = Box::new(spec.without_secrets());
             if let Some(pane_id) = self.restore_pane {
@@ -184,6 +195,7 @@ impl PendingSpawn {
                 17,
                 self.working_directory,
                 spec,
+                restore,
             )?;
             return Ok(CreatedTerminal::Native {
                 parts: NativeSshParts::new(terminal, pane_id, persist, None),
@@ -207,19 +219,6 @@ impl PendingSpawn {
                 if cancellation.cancelled() {
                     anyhow::bail!("pane creation cancelled");
                 }
-                // Launch preparation and replay remain daemon-owned. This is
-                // only the existing restore request, not another replay path.
-                let restore =
-                    self.restore_pane
-                        .map(|pane_id| crate::daemon::protocol::RestoreFrom {
-                            pane_id,
-                            banner: Some(
-                                lyrel_ui_base::i18n::t(
-                                    lyrel_ui_base::i18n::L10nKey::PaneRestoredScreenBanner,
-                                )
-                                .to_string(),
-                            ),
-                        });
                 let (terminal, pane) =
                     PaneHandshake::spawn_on(&lyrel_terminal::remote::handshake::SpawnRequest {
                         route,

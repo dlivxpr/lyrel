@@ -279,20 +279,7 @@ impl MachineMirrors {
                     reopen_attempt: None,
                 });
             }
-            let ordinary = ws
-                .closed
-                .iter()
-                .filter(|c| c.reopening_since.is_none())
-                .count();
-            let mut excess = ordinary.saturating_sub(lyrel_core::core::machine::MAX_CLOSED_TABS);
-            ws.closed.retain(|c| {
-                if excess > 0 && c.reopening_since.is_none() {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            lyrel_core::core::machine::operations::trim_closed_tab_capacity(&mut ws.closed, |_| {});
         });
     }
 
@@ -742,6 +729,59 @@ mod tests {
             );
             assert!(ws(cx).closed.is_empty());
             assert_eq!(ws(cx).tabs, vec![kept, closed]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn replaying_a_close_keeps_the_reserved_slot_and_trims_the_oldest_ordinary_close(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::core::machine::{ClosedTab, MAX_CLOSED_TABS};
+
+        cx.update(|cx| {
+            let mut workspace = Workspace::default();
+            let reserved = leaf_tab(1);
+            let new_close = leaf_tab(2);
+            let now = crate::ui::home::now_secs();
+            workspace.tabs.push(new_close.clone());
+            workspace.closed.push(ClosedTab {
+                tab: reserved.clone(),
+                closed_at: now,
+                reopening_since: Some(now),
+                reopen_attempt: Some(uuid::Uuid::new_v4()),
+            });
+            workspace
+                .closed
+                .extend((0..MAX_CLOSED_TABS).map(|i| ClosedTab {
+                    tab: leaf_tab(i as u64 + 3),
+                    closed_at: now,
+                    reopening_since: None,
+                    reopen_attempt: None,
+                }));
+            let id = workspace.id;
+            let expected: Vec<_> = std::iter::once(reserved.id)
+                .chain(workspace.closed.iter().skip(2).map(|entry| entry.tab.id))
+                .chain(std::iter::once(new_close.id))
+                .collect();
+            let stale_pull = machine_with(workspace);
+            let closed_ids = |cx: &App| {
+                MachineMirrors::machine(cx, HostId::LOCAL)
+                    .unwrap()
+                    .workspaces[0]
+                    .closed
+                    .iter()
+                    .map(|entry| entry.tab.id)
+                    .collect::<Vec<_>>()
+            };
+            MachineMirrors::install(cx, HostId::LOCAL, stale_pull.clone());
+            cx.default_global::<MachineMirrors>()
+                .since_pull
+                .insert(HostId::LOCAL, Vec::new());
+            MachineMirrors::note_remembered_closes(cx, HostId::LOCAL, id, vec![new_close.id]);
+            assert_eq!(closed_ids(cx), expected);
+
+            MachineMirrors::finish_pull(cx, HostId::LOCAL, Some(stale_pull));
+            assert_eq!(closed_ids(cx), expected);
         });
     }
 

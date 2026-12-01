@@ -38,6 +38,7 @@
 //!   cannot be handed to another process. There the daemon still stops and
 //!   starts, and `scrollback` is what softens it.
 
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,8 @@ struct Manifest {
     /// number to a different pane would attach a window to a stranger.
     next_pane_id: u64,
     panes: Vec<PaneRecord>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    reopen_successors: HashMap<u64, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,6 +161,7 @@ fn fd_arg(args: &[std::ffi::OsString], flag: &str) -> Option<RawFd> {
 pub struct Adopted {
     pub panes: Vec<Carried>,
     pub next_pane_id: u64,
+    pub reopen_successors: HashMap<u64, u64>,
 }
 
 /// Become the new daemon: write down what the panes are, then `execve`.
@@ -171,10 +175,11 @@ pub fn take_over(
     exe: &Path,
     panes: Vec<Carried>,
     next_pane_id: u64,
+    reopen_successors: &HashMap<u64, u64>,
     seat_fd: Option<RawFd>,
     machine_writer_fd: Option<RawFd>,
 ) -> anyhow::Error {
-    let blob = match stage(&panes, next_pane_id) {
+    let blob = match stage(&panes, next_pane_id, reopen_successors) {
         Ok(blob) => blob,
         Err(e) => return anyhow::anyhow!("could not stage the handoff: {e}"),
     };
@@ -246,7 +251,11 @@ pub fn take_over(
 /// carries is reachable only through this descriptor and is freed the moment
 /// the last copy of it closes. A crash between here and the exec leaves nothing
 /// behind on disk.
-fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File> {
+fn stage(
+    panes: &[Carried],
+    next_pane_id: u64,
+    reopen_successors: &HashMap<u64, u64>,
+) -> std::io::Result<std::fs::File> {
     let mut records = Vec::with_capacity(panes.len());
     let mut data = Vec::new();
     let mut glyph_data = Vec::new();
@@ -287,6 +296,7 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
     let manifest = serde_json::to_vec(&Manifest {
         next_pane_id,
         panes: records,
+        reopen_successors: reopen_successors.clone(),
     })
     .map_err(std::io::Error::other)?;
 
@@ -432,6 +442,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
     Some(Adopted {
         panes,
         next_pane_id: manifest.next_pane_id,
+        reopen_successors: manifest.reopen_successors,
     })
 }
 
@@ -486,6 +497,7 @@ mod tests {
                 carried(9, 32, b"second pane"),
             ],
             10,
+            &HashMap::new(),
         )
         .expect("stage the blob");
 
@@ -512,7 +524,7 @@ mod tests {
     fn a_pane_keeps_the_modes_its_ring_no_longer_holds() {
         let mut tui = carried(5, 21, b"long after startup");
         tui.head_modes = Some(b"\x1b[>1u\x1b[?2031h".to_vec());
-        let staged = stage(&[tui], 6).expect("stage");
+        let staged = stage(&[tui], 6, &HashMap::new()).expect("stage");
         let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("read back");
         assert_eq!(
             adopted.panes[0].head_modes.as_deref(),
@@ -525,7 +537,7 @@ mod tests {
         use crate::daemon::protocol::{PaneProgress, ProgressKind};
         let mut pane = carried(271, 21, b"only unrelated text remains");
         pane.progress = Some(PaneProgress::new(ProgressKind::Paused, Some(61)));
-        let staged = stage(&[pane], 272).unwrap();
+        let staged = stage(&[pane], 272, &HashMap::new()).unwrap();
         let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).unwrap();
         assert_eq!(
             adopted.panes[0].progress,
@@ -537,7 +549,7 @@ mod tests {
     fn a_pane_that_printed_nothing_still_crosses() {
         let mut empty = carried(3, 20, b"");
         empty.ring.clear();
-        let staged = stage(&[empty], 4).expect("stage");
+        let staged = stage(&[empty], 4, &HashMap::new()).expect("stage");
         let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).expect("read back");
         assert_eq!(
             adopted.panes.len(),
@@ -569,6 +581,7 @@ mod tests {
                 carried(9, 32, b"and this pane's too"),
             ],
             10,
+            &HashMap::new(),
         )
         .expect("stage the blob");
 
@@ -615,6 +628,7 @@ mod tests {
             Path::new("/nonexistent/lyrel-that-cannot-exec"),
             vec![carried(1, master.as_raw_fd(), b"output")],
             2,
+            &HashMap::new(),
             Some(seat.as_raw_fd()),
             Some(machine_writer.as_raw_fd()),
         );
@@ -676,7 +690,7 @@ mod tests {
     #[test]
     fn retired_and_unknown_identities_keep_the_inherited_pane() {
         for identity in ["Claude", "FutureAgent"] {
-            let staged = stage(&[carried(7, 31, b"work continues")], 8).unwrap();
+            let staged = stage(&[carried(7, 31, b"work continues")], 8, &HashMap::new()).unwrap();
             let mut raw = Vec::new();
             let mut staged = staged;
             staged.read_to_end(&mut raw).unwrap();
