@@ -31,6 +31,7 @@ fn hello_ok(separator: char) -> ControlHelloOk {
         build: "test".into(),
         separator,
         home: "/home/me".into(),
+        os: None,
         agent_environment: None,
         features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
         instance: "test-instance".into(),

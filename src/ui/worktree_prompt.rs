@@ -435,15 +435,19 @@ impl LyrelApp {
             false => name_now.as_str(),
         };
         let preview = p
-            .dir
-            .join(if effective.is_empty() {
-                "…"
-            } else {
-                effective
-            })
+            .host
+            .join(
+                &p.dir,
+                if effective.is_empty() {
+                    "…"
+                } else {
+                    effective
+                },
+            )
             .display()
             .to_string();
-        let preview = lyrel_ui_base::path_display::readable_path(&preview).into_owned();
+        let preview =
+            lyrel_ui_base::path_display::readable_path_for_os(&preview, p.host.os()).into_owned();
         let mono = cx.theme().mono_font_family.clone();
         let meta = move |text: String| {
             div()

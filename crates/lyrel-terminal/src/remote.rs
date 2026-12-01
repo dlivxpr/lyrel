@@ -350,6 +350,17 @@ impl PtySource {
             _ => PtySource::Raw,
         }
     }
+
+    /// The source a pane spawned or attached on `route` reads from, consulting
+    /// the negotiated daemon version first so a remote Windows `lyrel-server`
+    /// advertising [`FEATURE_CONPTY`] receives ConPTY cursor, reflow, and input
+    /// handling even from a macOS client (#537).
+    pub(crate) fn for_handshake(route: &PaneRoute, version: Option<&DaemonVersion>) -> PtySource {
+        if version.is_some_and(|v| v.has_feature(lyrel_core::daemon::protocol::FEATURE_CONPTY)) {
+            return PtySource::LocalConpty;
+        }
+        Self::for_route(route)
+    }
 }
 
 #[derive(Clone)]
@@ -661,6 +672,10 @@ impl RemoteTerminal {
     ) -> anyhow::Result<()> {
         self.connection.retire(&self.images);
         self.pane_version = version;
+        let is_conpty = self.ssh_endpoint.is_none()
+            && PtySource::for_handshake(route, self.pane_version.as_ref())
+                == PtySource::LocalConpty;
+        self.local_conpty.store(is_conpty, Ordering::Relaxed);
         if !self.pane_version.as_ref().is_some_and(|version| {
             version.has_feature(lyrel_core::daemon::protocol::FEATURE_PROGRAM_STATUS)
         }) {

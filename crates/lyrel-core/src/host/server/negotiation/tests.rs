@@ -120,6 +120,7 @@ fn the_client_refuses_a_mismatched_peer() {
             build: "other".into(),
             separator: '/',
             home: "/root".into(),
+            os: None,
             agent_environment: None,
             features: vec![],
             instance: "other-instance".into(),

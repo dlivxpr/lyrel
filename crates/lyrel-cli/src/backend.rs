@@ -235,6 +235,7 @@ pub mod mock {
                 build: "mock".into(),
                 separator: self.hello_separator,
                 home: self.hello_home.clone(),
+                os: None,
                 agent_environment: None,
                 features,
                 instance: "mock-instance".into(),

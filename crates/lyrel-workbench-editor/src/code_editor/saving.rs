@@ -710,12 +710,12 @@ impl EditorPanelState {
         } else {
             PathBuf::from(file.label().to_string())
         };
-        let dir = file
-            .path
-            .parent()
-            .filter(|_| file.untitled.is_none())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.to_path_buf());
+        let dir = if file.untitled.is_none() {
+            lyrel_core::host::path::parent(&file.path, file.host.separator())
+                .unwrap_or_else(|| root.to_path_buf())
+        } else {
+            root.to_path_buf()
+        };
         if !file.host.id().is_local() {
             let initial = if dir.as_os_str().is_empty() {
                 suggested

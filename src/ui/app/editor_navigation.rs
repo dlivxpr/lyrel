@@ -23,7 +23,7 @@ use crate::ui::search::{CommandKind, Item, SearchTab};
 use lyrel_workbench_editor::code_editor::outline::{self, SymbolKind};
 use lyrel_workbench_editor::code_editor::{
     BreadcrumbFacts, BufferId, CURSOR_SCROLL_ATTEMPTS, NavOpen, PICKER_LIST_MAX_H, PICKER_ROW_H,
-    PICKER_W, TabCode, path_segments, place_cursor,
+    PICKER_W, TabCode, path_segments_for_sep, place_cursor,
 };
 use lyrel_workbench_editor::lsp::{Found, WorkspaceHit};
 
@@ -336,6 +336,7 @@ impl LyrelApp {
             untitled,
             language,
             host,
+            separator,
             caret,
         } = self.editor.read(cx).breadcrumb_facts(id, tab, group, cx)?;
         // A picture has no caret to chain symbols from.
@@ -346,11 +347,12 @@ impl LyrelApp {
         } else {
             let roots = self.tab_code().map(|c| c.roots.as_slice()).unwrap_or(&[]);
             match on_workspace_host {
-                true => path_segments(
+                true => path_segments_for_sep(
                     &self.file_tree.read(cx).project_spelling(host, roots, &path),
                     roots,
+                    separator,
                 ),
-                false => path_segments(&path, &[]),
+                false => path_segments_for_sep(&path, &[], separator),
             }
         };
         let file = (!untitled).then(|| path.clone());

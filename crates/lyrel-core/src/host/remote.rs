@@ -238,22 +238,16 @@ impl Host for RemoteHost {
         self.client.disk_usage(&dir.to_string_lossy())
     }
 
+    fn os(&self) -> Option<&str> {
+        self.client.hello().os.as_deref()
+    }
+
     fn separator(&self) -> char {
         self.separator
     }
 
     fn is_absolute(&self, p: &Path) -> bool {
-        let s = p.to_string_lossy();
-        if self.separator == '\\' {
-            let mut c = s.chars();
-            let drive = matches!(
-                (c.next(), c.next(), c.next()),
-                (Some(a), Some(':'), Some('\\' | '/')) if a.is_ascii_alphabetic()
-            );
-            drive || s.starts_with("\\\\") || s.starts_with('\\') || s.starts_with('/')
-        } else {
-            s.starts_with('/')
-        }
+        crate::host::path::is_absolute(p, self.separator)
     }
 
     fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
@@ -1974,6 +1968,7 @@ mod tests {
             build: "test".into(),
             separator,
             home: "/home/me".into(),
+            os: None,
             agent_environment: None,
             features: vec![
                 crate::daemon::control::feature::CONTROL.into(),

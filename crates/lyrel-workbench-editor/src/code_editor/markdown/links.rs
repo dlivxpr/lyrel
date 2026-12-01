@@ -17,28 +17,12 @@ pub enum Target {
 }
 
 pub fn parent(host: &dyn Host, path: &Path) -> io::Result<PathBuf> {
-    if host.separator() == '/' {
-        let path = path.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t(L10nKey::MarkdownLinkInvalidDestination),
-            )
-        })?;
-        let (parent, _) = path.rsplit_once('/').ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t(L10nKey::MarkdownLinkSaveFirst),
-            )
-        })?;
-        Ok(PathBuf::from(if parent.is_empty() { "/" } else { parent }))
-    } else {
-        path.parent().map(Path::to_path_buf).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                t(L10nKey::MarkdownLinkSaveFirst),
-            )
-        })
-    }
+    lyrel_core::host::path::parent(path, host.separator()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            t(L10nKey::MarkdownLinkSaveFirst),
+        )
+    })
 }
 
 pub fn resolve(host: &dyn Host, document: Option<&Path>, raw: &str) -> Result<Target, L10nKey> {
@@ -88,7 +72,7 @@ pub fn resolve(host: &dyn Host, document: Option<&Path>, raw: &str) -> Result<Ta
     } else {
         let document = document.ok_or(L10nKey::MarkdownLinkSaveFirst)?;
         let dir = parent(host, document).map_err(|_| L10nKey::MarkdownLinkInvalidDestination)?;
-        host.join(&dir, &path)
+        lyrel_core::host::path::resolve_relative(&dir, &path, host.separator())
     };
     Ok(Target::File(path, anchor.map(decode).transpose()?))
 }
@@ -173,4 +157,116 @@ pub fn locate_anchor(host: &dyn Host, path: &Path, anchor: &str) -> io::Result<P
             t(L10nKey::MarkdownLinkAnchorNotFound),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyrel_core::host::{
+        ContentLimits, ContentQuery, ContentResults, Entry, Meta, Output, SearchHit,
+        ShellInventory, WatchSub,
+    };
+
+    struct WindowsRemoteStub;
+    impl Host for WindowsRemoteStub {
+        fn id(&self) -> HostId {
+            HostId::from_connection_key("ssh-direct:win@box:22")
+        }
+        fn os(&self) -> Option<&str> {
+            Some("windows")
+        }
+        fn separator(&self) -> char {
+            '\\'
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            lyrel_core::host::path::is_absolute(p, '\\')
+        }
+        fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+            unimplemented!()
+        }
+        fn stat(&self, _: &Path) -> io::Result<Meta> {
+            unimplemented!()
+        }
+        fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            Ok(p.to_path_buf())
+        }
+        fn search(
+            &self,
+            _: &[PathBuf],
+            _: &str,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> io::Result<Vec<SearchHit>> {
+            unimplemented!()
+        }
+        fn search_content(
+            &self,
+            _: &[PathBuf],
+            _: &ContentQuery,
+            _: &ContentLimits,
+        ) -> io::Result<ContentResults> {
+            unimplemented!()
+        }
+        fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+            unimplemented!()
+        }
+        fn create_file_new(&self, _: &Path) -> io::Result<()> {
+            unimplemented!()
+        }
+        fn create_dir(&self, _: &Path, _: bool) -> io::Result<()> {
+            unimplemented!()
+        }
+        fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+            unimplemented!()
+        }
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+            unimplemented!()
+        }
+        fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+            unimplemented!()
+        }
+        fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+            unimplemented!()
+        }
+        fn shells(&self) -> io::Result<ShellInventory> {
+            unimplemented!()
+        }
+        fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn resolves_markdown_relative_links_against_windows_remote_host() {
+        let host = WindowsRemoteStub;
+        let doc = Path::new(r"C:\work\proj\docs\guide.md");
+
+        match resolve(&host, Some(doc), "../src/lib.rs").expect("resolve parent link") {
+            Target::File(path, anchor) => {
+                assert_eq!(path, PathBuf::from(r"C:\work\proj\src\lib.rs"));
+                assert_eq!(anchor, None);
+            }
+            _ => panic!("expected file target"),
+        }
+
+        match resolve(&host, Some(doc), "sub/page.md#intro").expect("resolve child link") {
+            Target::File(path, anchor) => {
+                assert_eq!(path, PathBuf::from(r"C:\work\proj\docs\sub\page.md"));
+                assert_eq!(anchor.as_deref(), Some("intro"));
+            }
+            _ => panic!("expected file target"),
+        }
+
+        match resolve(&host, Some(doc), r"D:\other\README.md").expect("resolve abs drive link") {
+            Target::File(path, anchor) => {
+                assert_eq!(path, PathBuf::from(r"D:\other\README.md"));
+                assert_eq!(anchor, None);
+            }
+            _ => panic!("expected file target"),
+        }
+    }
 }

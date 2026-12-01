@@ -13,6 +13,7 @@ mod file_version;
 pub mod local;
 pub mod lyrel_usage;
 pub mod metrics;
+pub mod path;
 pub mod read;
 mod read_lease;
 pub mod session_operations;
@@ -427,6 +428,14 @@ pub trait Host: Send + Sync + 'static {
     /// "peer" is this process's own daemon over a Unix socket — and from a
     /// remote one whose link is down or has not answered a ping yet.
     fn link_rtt(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Operating system identifier of the host (`std::env::consts::OS`, e.g.
+    /// `"windows"`, `"macos"`, `"linux"`), when known. Used by display helpers
+    /// such as `readable_path_for_os` so cross-OS formatting follows the target
+    /// host rather than the desktop client.
+    fn os(&self) -> Option<&str> {
         None
     }
 
@@ -1030,12 +1039,7 @@ pub fn is_content_change(kind: &notify::EventKind) -> bool {
 }
 
 pub fn default_join(dir: &Path, name: &str, sep: char) -> PathBuf {
-    let mut s = dir.to_string_lossy().into_owned();
-    if !s.is_empty() && !s.ends_with(sep) && !s.ends_with('/') {
-        s.push(sep);
-    }
-    s.push_str(name);
-    PathBuf::from(s)
+    path::join(dir, name, sep)
 }
 
 pub type SharedHost = Arc<dyn Host>;

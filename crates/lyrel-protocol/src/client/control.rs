@@ -156,6 +156,7 @@ mod tests {
             build: "unit".into(),
             separator: '/',
             home: "/home/unit".into(),
+            os: None,
             agent_environment: None,
             features: vec![feature::CONTROL.into()],
             instance: "unit-instance".into(),

@@ -523,6 +523,7 @@ pub struct BreadcrumbFacts {
     pub untitled: bool,
     pub language: gpui_kit::SharedString,
     pub host: HostId,
+    pub separator: char,
     /// The caret in the text presentation the symbols chain from; `None`
     /// for a picture, which has no breadcrumb row at all.
     pub caret: Option<Position>,
@@ -1018,6 +1019,7 @@ impl EditorPanelState {
             untitled: f.untitled.is_some(),
             language: f.language().to_owned().into(),
             host: f.host.id(),
+            separator: f.host.separator(),
             caret,
         })
     }
@@ -1026,23 +1028,29 @@ impl EditorPanelState {
 /// A path as the breadcrumbs spell it: from inside the project root it is in,
 /// with the root's own name first, or whole when it is in none.
 pub fn path_segments(path: &Path, roots: &[PathBuf]) -> Vec<String> {
-    let (lead, rel) = match roots
+    let sep = lyrel_core::host::path::detect_separator(&path.to_string_lossy());
+    path_segments_for_sep(path, roots, sep)
+}
+
+/// [`path_segments`] using the owning host's path separator so cross-OS remote
+/// paths (e.g. `C:\work\proj\src\lib.rs` on a macOS desktop) split cleanly.
+pub fn path_segments_for_sep(path: &Path, roots: &[PathBuf], sep: char) -> Vec<String> {
+    if let Some((root, rel)) = roots
         .iter()
-        .find_map(|r| Some((r, path.strip_prefix(r).ok()?)))
+        .find_map(|r| lyrel_core::host::path::strip_prefix_slash(path, r, sep).map(|rel| (r, rel)))
     {
-        Some((root, rel)) => (
-            root.file_name().map(|n| n.to_string_lossy().to_string()),
-            rel.to_path_buf(),
-        ),
-        None => (None, path.to_path_buf()),
-    };
-    lead.into_iter()
-        .chain(rel.components().filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => None,
-            _ => None,
-        }))
-        .collect()
+        let mut out = Vec::new();
+        if let Some(name) = lyrel_core::host::path::file_name(root, sep) {
+            out.push(name);
+        }
+        out.extend(
+            rel.split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(str::to_string),
+        );
+        return out;
+    }
+    lyrel_core::host::path::segments(path, sep)
 }
 
 #[cfg(test)]
@@ -1385,6 +1393,16 @@ mod tests {
         assert_eq!(
             path_segments(Path::new("/etc/hosts"), &roots),
             ["etc", "hosts"]
+        );
+
+        let win_roots = [PathBuf::from(r"C:\work\proj")];
+        assert_eq!(
+            path_segments_for_sep(Path::new(r"C:\work\proj\src\lib.rs"), &win_roots, '\\'),
+            ["proj", "src", "lib.rs"]
+        );
+        assert_eq!(
+            path_segments_for_sep(Path::new(r"D:\other\file.rs"), &win_roots, '\\'),
+            ["other", "file.rs"]
         );
     }
 }

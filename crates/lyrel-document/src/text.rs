@@ -694,9 +694,36 @@ fn parse_editorconfig(contents: &str) -> ParsedConfig {
     ParsedConfig { root, sections }
 }
 
-/// `file` relative to `dir`, `/`-separated whatever the platform, or `None`
-/// when the file is not below that directory.
+/// Whether `raw` uses Windows path syntax (drive prefix, UNC prefix, or
+/// backslash separator on a non-POSIX-rooted path).
+fn looks_like_windows_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    has_drive || raw.starts_with("\\\\") || (!raw.starts_with('/') && raw.contains('\\'))
+}
+
+/// `file` relative to `dir`, `/`-separated whatever the platform or target
+/// host OS, or `None` when the file is not below that directory.
 fn relative_glob_path(file: &Path, dir: &Path) -> Option<String> {
+    let file_str = file.to_str()?;
+    let dir_str = dir.to_str()?;
+    if looks_like_windows_path(file_str) || looks_like_windows_path(dir_str) {
+        let f_norm = file_str.replace('\\', "/");
+        let d_norm = dir_str.replace('\\', "/");
+        let f_trim = f_norm.trim_end_matches('/');
+        let d_trim = d_norm.trim_end_matches('/');
+        let f_lower = f_trim.to_ascii_lowercase();
+        let d_lower = d_trim.to_ascii_lowercase();
+        if !f_lower.starts_with(&d_lower) || f_lower.len() <= d_lower.len() {
+            return None;
+        }
+        let rest = f_trim[d_lower.len()..].strip_prefix('/')?;
+        let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.is_empty() || parts.iter().any(|p| *p == "." || *p == "..") {
+            return None;
+        }
+        return Some(parts.join("/"));
+    }
     let relative = file.strip_prefix(dir).ok()?;
     let mut parts = Vec::new();
     for component in relative.components() {
@@ -1290,6 +1317,25 @@ mod tests {
         let cfg = editorconfig_for(Path::new("/p/sub/a.rs"), &cfgs);
         assert_eq!(cfg.indent_size, None);
         assert_eq!(cfg.end_of_line, None);
+    }
+
+    #[test]
+    fn windows_remote_paths_match_editorconfig_globs_cross_os() {
+        let cfgs = configs(&[
+            (r"C:\work\proj\src", "[*.rs]\nindent_size = 2\n"),
+            (
+                r"C:\work\proj",
+                "root = true\n[src/*.rs]\nend_of_line = crlf\n[src/lib.rs]\ntrim_trailing_whitespace = true\n",
+            ),
+        ]);
+        let cfg = editorconfig_for(Path::new(r"C:\work\proj\src\lib.rs"), &cfgs);
+        assert_eq!(cfg.indent_size, Some(2));
+        assert_eq!(cfg.end_of_line, Some(LineEnding::CrLf));
+        assert_eq!(cfg.trim_trailing_whitespace, Some(true));
+
+        // Unrelated drive/directory does not match.
+        let outside = editorconfig_for(Path::new(r"D:\other\src\lib.rs"), &cfgs);
+        assert_eq!(outside, EditorConfig::default());
     }
 
     #[test]

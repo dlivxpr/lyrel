@@ -1363,6 +1363,10 @@ pub struct ControlHelloOk {
     pub build: String,
     pub separator: char,
     pub home: String,
+    /// Target host OS (`std::env::consts::OS`: `"windows"`, `"macos"`, `"linux"`).
+    /// Additive optional field so older servers decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_environment: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -2339,6 +2343,7 @@ mod tests {
                 build: "test".into(),
                 separator: '/',
                 home: "/home/me".into(),
+                os: None,
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test-instance".into(),
@@ -2890,6 +2895,7 @@ mod tests {
             build: "26.7.5".into(),
             separator: '/',
             home: "/home/me".into(),
+            os: None,
             agent_environment: None,
             features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
             instance: "test-instance".into(),

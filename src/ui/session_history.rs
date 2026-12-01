@@ -1876,9 +1876,13 @@ impl LyrelApp {
             SessionDirectory::Worktree(path) => Some(path.clone()),
             SessionDirectory::FollowCwd => None,
         };
-        let shown: gpui_kit::SharedString = crate::ui::home::display_path(dir, home).into();
+        let bound_host =
+            lyrel_ui_base::host_registry::HostRegistry::lookup(cx, self.session_history.bound.host);
+        let host_os = bound_host.as_deref().and_then(|h| h.os());
+        let shown: gpui_kit::SharedString =
+            crate::ui::home::display_path_for_os(dir, home, host_os).into();
         let full_path: gpui_kit::SharedString =
-            lyrel_ui_base::path_display::readable_path(&dir.to_string_lossy())
+            lyrel_ui_base::path_display::readable_path_for_os(&dir.to_string_lossy(), host_os)
                 .into_owned()
                 .into();
         let worktrees: Vec<(PathBuf, gpui_kit::SharedString)> = self
@@ -1889,7 +1893,7 @@ impl LyrelApp {
             .map(|wt| {
                 (
                     wt.path.clone(),
-                    crate::ui::home::display_path(&wt.path, home).into(),
+                    crate::ui::home::display_path_for_os(&wt.path, home, host_os).into(),
                 )
             })
             .collect();
