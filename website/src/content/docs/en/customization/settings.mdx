@@ -1,0 +1,636 @@
+---
+title: "Settings"
+description: "What each section contains, and how the settings file works."
+sidebar:
+  order: 1
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+Click the settings icon at the far left of the global status bar at the bottom of the window, or press <kbd>⌘ ,</kbd> (<kbd>Ctrl ,</kbd> on Windows), to open the existing standalone Settings window. The entry remains available when the sidebar is collapsed and when a document is filling the window. The search box at the top of Settings matches setting names and keywords — usually faster than remembering which section a setting lives in.
+
+The macOS Settings window uses the native traffic lights in the top-left corner and no longer draws an extra close button at the top right; Escape and the native close still go through the unsaved-settings check. Windows keeps the in-page close entry.
+
+The tab navigation is fixed on the left, and the window's six common buttons are always visible; the two settings for tab-bar position and show-title-bar-buttons-on-hover have been removed. Upgrading only deletes those two dead configuration keys — other settings and data are preserved, and the Settings window's sections and behavior are unchanged.
+
+The agent lists on the SSH hosts and Integrations pages scroll independently when their content exceeds the list height. While the pointer is inside a list and the list can still move in the current direction, the wheel only moves the list; once a scroll reaches the edge, the next outward scroll is handed to the settings page. Scrolling in reverse returns to the list first; short lists and empty results never trap the outer page's scrolling.
+
+The bell at the far right of the status bar opens the local app-notification history. Success, info, warning, and error Toasts (including those from the standalone Settings window)
+keep their brief on-screen display and are also written to an inbox shared by all workspace windows. Coverage includes app notifications received by the GUI, agent waiting and
+settled outcomes (sessions reported through lyrel hooks), OSC desktop notifications actively emitted by programs (OSC 9/99/777), and ordinary command results whose runtime
+reached the command-finished notification threshold (including failures and unknown exit states). Each event is recorded once: deduplication uses a process-level event identity across windows, view rebuilds,
+and state replays; the desktop-notification time-of-day mode only affects banners, not collection. Records keep only length-capped safe text — the system notification center is never read, and no terminal output, credentials, or raw data streams are stored or synced to a remote machine. The latest 500
+records and their read/unread state persist across GUI restarts in `notifications.json` in the config directory.
+Opening the inbox marks existing notifications as read; when the source still exists you can jump to the corresponding workspace/tab/pane — a closed source is never recreated.
+
+The **Notifications** group in the **General** section controls when you may be interrupted: the notification timing keeps the "Never / When unfocused / Always" choice, and the minimum command
+runtime decides how long an ordinary command must run to count as "long". Desktop notifications for command results and for explicit program requests (OSC 9/99/777) have independent switches;
+turning off the desktop channel does not stop the events above from being written to the inbox. The **Program activity** group is a channel matrix: structured
+states reported by programs/agents (OSC 7501 records, agent sessions) decide, across four rows — running, waiting, finished, failed — the tab marker, desktop banner,
+platform sound, and system icon badge; running has only the tab column, and a single outcome is either finished or failed, never both. Sound is off by default;
+tab and desktop are on by default, the waiting and failed badges are on by default, and the finished badge is off by default. The system badge counts, per app, the distinct terminal tabs
+needing attention: multiple waiting or failed panes in the same tab count once, summed across windows; the bell still counts unread records, and a zero total clears the badge. macOS uses the Dock numeric badge; Windows shows a `1`–`9` or `9+`
+overlay icon on supported system taskbar configurations, applied to every app window button (consistent within a group when buttons are grouped). After Explorer rebuilds the taskbar buttons, lyrel re-applies the same total within about
+a second; whether the overlay icon is ultimately drawn is still decided by the Windows taskbar configuration — the app cannot force it.
+The tray's waiting indicator is unchanged.
+
+Each inbox record offers **Full content** and **Copy message**. The detail body is shown as raw text — selectable, copyable, and scrollable to the bottom; Markdown markup, angle brackets, line breaks, and full paths are never interpreted as formatting, nor lost to list-preview truncation. The back and copy buttons do not scroll away with long bodies. The collection note at the bottom of the list states the coverage above; warnings drawn by programs such as omp inside the terminal, messages sent only to the system notification center, and raw logs do not automatically appear here.
+
+Choosing **Clear notification history** in the inbox immediately clears the history and unread count of every local window — no confirmation, and no new success toast.
+Real notifications received afterwards are recorded as usual. Use Tab to operate the buttons; Escape closes the inbox and returns to the previous focus.
+
+<a id="the-seven-sections"></a>
+## The settings sections
+
+<CardGrid>
+  <Card title="General" icon="setting">
+    Interface language, default terminal, launch window, window size and layout restore, tray icon, where new tabs are inserted, sidebar auto-grouping, and command-finished notifications.
+  </Card>
+  <Card title="Appearance" icon="seti:image">
+    Themes and colors, motion, interface and terminal fonts, cursor, background image, transparency, and inactive panes. [Themes →](/en/customization/themes/)
+  </Card>
+  <Card title="Toolbar" icon="bars">
+    Show or hide the top bar's CPU, RAM, and GPU metrics and the status-bar components individually. Changes apply immediately and are written to `config.json`. The settings shortcut still works after the settings entry is hidden. Hiding Caffeine releases the local wake request and resets the mode to Off.
+  </Card>
+  <Card title="Terminal" icon="forward-slash">
+    Shell and starting directory, prompt editor, completions and command history, scrollback buffer, scrolling, bell, and how links and files open.
+  </Card>
+  <Card title="Keyboard & Mouse" icon="desktop">
+    Keyboard shortcuts, Option as Meta, mouse behavior, selection, and clipboard. [Keyboard shortcuts →](/en/customization/keybindings/)
+  </Card>
+  <Card title="SSH" icon="server">
+    Recent and saved hosts, opened and edited right here, plus host-key security settings. [SSH →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)
+  </Card>
+  <Card title="Integrations" icon="puzzle">
+    AI agent hooks on each machine, and the lyrel command on PATH. [Integrations →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)
+  </Card>
+  <Card title="Skills" icon="open-book">
+    Browse sources on an explicitly chosen machine and project; install GitHub skills after review, check for and protectively update shared installations, and safely remove them — with precise link cleanup — after confirming exact paths.
+  </Card>
+  <Card title="Statistics" icon="analytics">
+    Choose the local machine or a connected remote explicitly, and see Token, cost, and active-main-session overviews of native omp/pi/Kimi Code/OpenCode/Hermes history.
+  </Card>
+  <Card title="Sessions" icon="clock">
+    View one machine's saved agent sessions at a time, filtered by agent, recent activity, directory, and title/native ID; click a title for details or to copy the ID, and use per-row checkboxes to hide or re-show sessions in Lyrel in bulk.
+  </Card>
+  <Card title="Usage" icon="database">
+    Manage Kimi Code, Command Code, StepFun Plan, DeepSeek, and Xiaomi MiMo accounts by provider, viewing plan quotas or API balances, refreshed at the chosen pace only while the page is visible.
+  </Card>
+  <Card title="About" icon="information">
+    Version and update checks, update preferences and proxy, the settings file, and the lyrel server. [Updates →](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)
+  </Card>
+</CardGrid>
+
+<a id="motion"></a>
+## Motion
+
+**Settings → Appearance → Motion → Motion preference** controls Lyrel's own interface motion. The choice applies immediately to open windows and is written to `config.json`; the default is `system`.
+
+The three values are:
+
+| Config value | UI choice | Behavior |
+| --- | --- | --- |
+| `system` | **Follow system** | Uses the operating system's reduce-motion preference; no app override is kept |
+| `reduce` | **Reduce motion** | Uses stable animation endpoints and static activity indicators; no animation-only frames are requested once idle |
+| `allow` | **Allow motion** | Plays the workbench's interface transitions even when the system requests reduced motion |
+
+Switching back from `reduce` or `allow` to `system` removes the app override. Follow-system reads the OS setting at startup and re-reads it when a window is reactivated on Windows/macOS — it never sticks to a previously forced value.
+
+With motion allowed, Search Everywhere and floating hints briefly move and fade in when they appear, and the tab numbers shown while holding a shortcut fade out when you release it. With reduced motion, hints appear directly and releasing the shortcut removes the numbers immediately. Either way, Escape closes search instantly — no waiting for an animation to finish.
+
+This preference governs only interface transitions and activity indicators; it does not modify terminal bytes, animations a TUI draws itself, or the terminal cursor protocol. When editing the configuration directly, use:
+
+```json
+{ "motion_preference": "system" }
+```
+
+## Skills: pick the machine first, then the project
+
+Enter from **Settings → Skills**, or type `skills`, `SKILL.md`, an agent name, or "shared" in the settings search. The machine defaults to the desktop local machine; the remote options list only connected Hosts. Switching workspaces never switches the machine or project for you.
+
+When you need project skills, enter an **absolute project path on the target machine** and press Enter or choose **Apply project**. Leave it empty to see only user-level sources. Unresolvable relative paths, old remotes missing environment capabilities, disconnects, and read failures are reported explicitly — there is no fallback to reading desktop directories. Switching machines clears the project selection, so a local path is never mistaken for a remote one.
+
+Search by name, description, or recorded source, and filter by user-shared, project-shared, and agent-private sources. A wide window keeps a pageable skills list on the left and shows, on the right, the selected installation's actual `SKILL.md`, source, update time, companion-file count and byte size, and any recorded argument hints; list and details scroll separately. A narrow window switches between list and details, with a back button or Escape returning to the list. Link aliases of the same real directory can merge sources; same-named copies in different locations remain independent installations. Missing frontmatter, invalid UTF-8, unreadable files, sizes over 1 MiB, or traversal caps are reported explicitly; when source or time is unavailable, unknown is kept — nothing is fabricated.
+
+Details are laid out as title, scope and status, compact metadata, actions, then the Markdown body. Metadata labels and values are uniformly left-aligned; the install location shows a single copyable actual primary path — no "invocation", "source reference", or "source record" entries. Name, summary, declared source, content size, update time, recorded argument hints, and all actions are kept. Nothing is appended after the body — no "discovery location and native status", native documentation links, long version notes, or scan time. Update times carry the local time zone; file sizes display as B/KiB/MiB. The body preview does not re-render the YAML frontmatter; the original file is untouched, and the full content is available via **Open SKILL.md**.
+
+When a project is chosen from a subdirectory, ancestor-project shared skills within discovery scope keep their actual owning project and read that project's own `skills-lock.json` — the subdirectory's or another same-named installation's records are never applied. Before maintaining an ancestor installation, explicitly switch the selected project to the owning project named in the prompt; browsing ancestor skills does not authorize modifying the entire ancestor worktree.
+
+**Open SKILL.md** opens the file on the selected Host through the lyrel editor. **Copy path** copies the actual install path. Local **Browse files** reveals the file in the file manager; for remotes, the skill details list the target Host's files, opened through the same remote-editing entry — a remote path is never handed to the local file manager. Both the details and the remote file list support Escape to go back one level, and the source dropdown follows the settings' keyboard-navigation and cancellation rules.
+
+### Installing GitHub skills onto the chosen machine
+
+The install entry at the bottom of the skills list opens a sheet supporting `owner/repo`, `github:owner/repo/subpath`, and `https://github.com/owner/repo/tree/ref/subpath`. A branch, tag, or commit and a repository subpath can be filled in separately; separately filled values override the corresponding choices in the source. Content at an explicit ref is never replaced by a non-pinned skills.sh snapshot. Only github.com sources are supported — no local directories, archives, or other Git hosts.
+
+Discovery, install review, replacement, and removal use bounded sheets that do not crowd the skill details. Escape cancels layer by layer and restores focus; while a confirmation is open, the settings-search shortcut does not move focus to the search box behind the overlay. Cancelling writes no files, source locks, or links.
+
+GitHub repository discovery, authorization resolution, and all tree/blob downloads always happen on the **desktop local machine**, reusing existing `GH_TOKEN`, `GITHUB_TOKEN`, or `gh` authorization — no second GitHub account system. Private repositories must be visible to those existing authorizations; 401 means authorization was refused, 403 means permission/organization-SSO limits, 404 means the repository or ref does not exist or is not visible to the current authorization, and rate-limit versus network/proxy failures are shown separately. Never put tokens into source URLs. When installing to a remote, only the skill content and source records travel through the selected Host — no GitHub token, authorization environment, credential argv, or gh configuration is sent.
+
+You can also search **skills.sh**. It uses the same credential-less `/api/search` endpoint as the skills CLI, which has no published stable contract; failures and empty results are shown separately. The catalog also contains other HTTP registries; this page shows only supported GitHub sources and never hides legitimate candidates because other sources are mixed in. Choosing a search result only fills in the GitHub source — you still discover repository candidates, explicitly check the skills to install, and enter install review; nothing installs on click. Each candidate lists its actual repository path, and multiple skills can be selected.
+
+**Shared install scope** defaults to user-shared; project-shared installs can be reviewed only after the app has an explicit absolute project path. The user target is `.agents/skills` under the selected Host's home; the project target is `.agents/skills` under the selected project — even when a Windows desktop connects to Linux, paths are still interpreted by the target Host. Native agent profiles only decide read-only discovery and enablement state; they never redirect a shared install into a private profile directory. The review lists the machine, home/project, every concrete directory, file impact, the pinned tree SHA, and the source-lock path; machine and project selections are locked during review — **Cancel install** first to change the target. Confirmation reuses the same Host and the already-downloaded snapshot; a workspace switch, a late response, or a registry-connection replacement never retargets another destination. An existing same-named directory is kept by default; only checking **Replace this existing directory** item by item replaces the whole directory — Markdown is never merged. **Cancel install** or Escape discards the review, writing no files or source locks.
+
+After confirmation, only the chosen shared directories and compatible source records are written — no agent-private links are created, no native configuration is changed, no commands are delivered to a TUI, and project changes are not committed automatically. Write results list each concrete target; network, permission, safety-check, or source-lock errors never claim success. On disconnect or record failure, completed items and the recovery path are preserved — no automatic reinstall, no local fallback; check the report and the target files first, then re-review the items that need recovery. After installation completes, the current scope refreshes automatically; close the sheet and select the installed item in the list to see the actual Markdown, companion files, and source. Even when every native profile overrides home, the shared installation under the selected Host's home remains browsable; when native reading cannot be verified, the state shows unknown — loading is never claimed.
+
+Downloads use the bounded GitHub tree/blob API rather than unpacking arbitrary archives. Truncated trees, path escapes, symlinks, submodules, and unsafe entries are rejected; links at existing install paths are never followed. Each install selection is capped at 1,000 source files and 50 MiB total, with a single `SKILL.md` capped at 1 MiB; a GitHub tree response is capped at 16 MiB/20,000 entries. A whole multi-skill selection is checked against the caps before companion files download, and exceeding them errors explicitly. The Host re-checks paths and snapshots at phase boundaries; it provides no OS-level directory-handle transaction, so it does not claim to withstand malicious concurrent file-system swaps.
+
+### Protected updates
+
+Choose **Check for updates** in a specific shared installation's details. Upstream is queried only when the source lock can verify the GitHub repository, ref, and skill path; addresses are never guessed from identical names, descriptions, or directory names. The interface distinguishes update available, no update, upstream skill gone, check failed, and source unverifiable. A vanished upstream never deletes local content automatically, and a failed check does not mean no update exists.
+
+The update review pins the original install identity, source, and ref, and lists the actual directory and source lock. Even when baselines match, keeping is the default; local modifications or an unverifiable baseline are flagged explicitly, and you must check **Replace this installation and discard its current contents** item by item before choosing **Replace installation**. Replacement is a whole-item write — no automatic merging, no separate backup system. **Cancel, keep files, source records, and links**, or Escape, changes nothing. Checking and downloading still happen on the desktop; only the pinned snapshot is written to the shared installation through the same Host.
+
+### Safely removing shared installations
+
+After choosing **Remove installation**, first review the actual shared directory, the affected source locks and entries, and the symbolic-link/Windows-junction paths and recorded targets pointing precisely at this installation. Other tools reading the same shared directory are affected too. Linked links are collected from the selected machine's effective native sources, including aliases under different names and relative links; entries that cannot be proven consistent are kept with an explanation — real copies, different targets, and merely same-named entries are never deleted, and no new private links are created.
+
+Before choosing **Remove shared installation** you can cancel or press Escape — files, locks, and links all stay unchanged. Execution re-verifies through the pinned Host the install identity, paths, content, original locks, and every link target; targets that changed after confirmation are kept, deletion never widens by name, and links are never followed to delete external content. Deletion results list the installation, source records, and each link separately; permission errors, disconnects, record failures, or lost replies preserve failure, partial success, or unknown outcome — completion is never faked. Check the concrete paths in the report before recovering; do not blindly repeat the removal.
+
+When Hermes configures the shared root itself as `external_dirs`, aliases within it pointing precisely at the removed installation are also reviewed. The removal's own staging, tombstones, and successful unlinks only update the verification basis of the corresponding parent directories; other parent directories, original link targets, relative targets, and junctions are still re-verified against the original confirmation.
+
+The remote read-only link-target capability is negotiated through `host-read-link-v1`; the control protocol is 16 and the pane protocol stays 7. Old remotes must be upgraded — insufficient capability never falls back to the local machine. Source locks still preserve legitimate unknown fields and unrelated entries; corrupt or unknown formats are never force-rewritten, and project-lock changes are not committed automatically.
+
+
+
+### Discovered does not mean natively enabled
+
+Browsing and checking modify no files; install, replace, and remove write to the chosen shared installation and matching source records only after explicit confirmation. The Skills page never modifies agent configuration, grants project trust, or sends commands to a running TUI. The "Discovered on disk" state only means files exist; when the source switch can be proven off, the skill shows as not enabled; when runtime permissions, trust, name filters, and package filters cannot be fully verified, the state shows unknown.
+
+Discovery follows these official version contracts (verified 2026-10-19):
+
+| Agent | Primary user roots and project sources | Native invocation / refresh hints |
+| --- | --- | --- |
+| omp 18.12.2 | `~/.omp/agent/skills`; named profiles use `~/.omp/profiles/<name>/agent`. Follows `PI_CONFIG_DIR`, the default profile's `PI_CODING_AGENT_DIR`, `OMP_PROFILE`/`PI_PROFILE`, and lyrel-configured launch selectors; also discovers `.agent[s]/skills`, installed packages, and packages pointed to by Skillshare locks. The native root discovers one level only | `/skill:name`; discovered at native-agent launch — source switches and name filters remain omp-managed |
+| pi 1.3.0 | `$PI_CODING_AGENT_DIR/skills`, default `~/.pi/agent/skills`; `.pi/skills`, `.agents/skills`, configured skill paths, and installed packages. Recursive discovery; project resources gated by native trust; no omp-style profile concept | `/skill:name [args]`; `/reload` refreshes resources |
+| Kimi Code 2.2.0 | `$KIMI_CODE_HOME/skills`, default `~/.kimi-code/skills`; `.kimi-code/skills`, `.agents/skills`, `extra_skill_dirs`; `--skills-dir` replaces the automatic directories. Flat `.md` files supported | `/skill:name` or `/name`; new skills are available in new sessions |
+| OpenCode 2.0.32 | `$XDG_CONFIG_HOME/opencode/skills`, default `~/.config/opencode/skills`; explicit config root is `$OPENCODE_CONFIG_DIR/skills`. Also reads `.opencode/skills`, compatible shared sources, platform system sources, and extra local paths in `opencode.json(c)`. The online catalog never auto-downloads from read-only browsing; related limits are reported | `@skill-id` or the model's `skill` tool; the list refreshes every model step — no skill-specific reload command is assumed |
+| Hermes 0.22.2 | Effective `$HERMES_HOME/skills`, following native profile and platform directory resolution; user-shared directories must be explicitly configured in `skills.external_dirs`. Project `.hermes/skills`/`.agents/skills` still need native trust | `/name` or `/skill name`; `/reload-skills` rescans |
+
+Source records are compatible with skills CLI 1.7.2: user-level v3 `.skill-lock.json` (including `XDG_STATE_HOME/skills` paths) and project-level v1 `skills-lock.json`. A relative `XDG_STATE_HOME` resolves through the existing Host `canonicalize(".")` to the target Host's actual working directory, and installation and later source identification use the same basis; when it cannot be verified, the operation is refused — the desktop cwd is never borrowed and home is never guessed. Writes preserve legitimate unknown fields and unrelated entries; corrupt or unknown versions block installation and are never force-rewritten. Records bind only to real installations in the corresponding shared directory — never applied to private copies by name; a declared source does not mean the current local modifications were verified online.
+
+Scanning runs in the background. Old snapshots may be kept during refresh; disconnects, insufficient permissions, and partial source failures are still reported explicitly and never displayed as a new complete success. After switching machines or projects, leaving the page, or reopening Settings, stale request results cannot overwrite the new scope. Caches belong to the current settings session only — native configurations and skills are never copied into lyrel's persistence directories.
+One snapshot keeps at most 2,000 installations and 32 MiB of Markdown, with a 1 MiB single-file cap; directory and companion-file traversal have overall caps too, and hitting them shows an incomplete state. OpenCode's system directories are distinguished per platform by the `LYREL_HOST_OS` metadata generated on the selected Host; an old server that does not report it gets an explicit upgrade prompt — the desktop's own platform is never used as a guess.
+
+Official basis: [omp Skills](https://github.com/can1357/oh-my-pi/blob/9d5d4ac5b50ac2bb5866e4202efc0cf785dfc57a/docs/skills.md), [pi Skills](https://github.com/earendil-works/pi/blob/1402973a9dbe8c627341e04c9744c54953e285ca/packages/coding-agent/docs/skills.md), [Kimi Code Skills](https://github.com/MoonshotAI/kimi-code/blob/472192c34c1efad89a369870eff0da0b708ce9bb/docs/en/customization/skills.md), [OpenCode Skills](https://github.com/anomalyco/opencode/blob/v2.0.32/services/www/src/docs/content/skills.mdx), [Hermes Skills](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/website/docs/user-guide/features/skills.md), [skills CLI source lock](https://github.com/vercel-labs/skills/blob/671e8c320810d36fed80fac5f1a2c1bf7e82d812/src/skill-lock.ts).
+
+Automated verification uses isolated directories, real Host file reads, and settings interactions; real desktop themes/zoom/narrow windows, real SSH connections and remote editing, and macOS on-device runs still need their runtime acceptance recorded separately — compilation or stdio tests cannot substitute.
+
+## Sessions
+
+Enter from **Settings → Sessions**, or search for "sessions", "history", or "hide". When Settings opens, the local machine's directories are shown by default; the page header switches to connected hosts. The list uses the same host-scanning logic as the session-history tool and Search Everywhere. After switching hosts, the directory returns to "All directories", and the page waits for that connection's scan results before showing records.
+
+The top searches by title or native ID, and combines filters for agent, recent activity (any time, last 7 days, last 30 days, older than 30 days, custom date range), and directory. Custom ranges are computed in desktop local dates, including both endpoints. The directory menu offers "All directories" and "Choose directory". Choosing a local directory opens the system folder picker; choosing an SSH host directory opens that host's directory browser. The left column groups records under "Sessions" and "Hidden" tabs, each row has a persistent checkbox at its start, and the tri-state checkbox at the top selects only the records of the current host, current tab, and current filters. Switching hosts, tabs, or any filter clears the selection. Clicking a title opens a persistent detail pane on the right showing title, agent, working directory, recent activity, and storage source, with a copy button for the native ID.
+
+**Hide in Lyrel** only removes a session from Lyrel's lists; it can be re-shown anytime on the "Hidden" tab. With multiple rows checked, the right column shows how many can be deleted and the per-item reasons why others cannot.
+
+Hermes installations with the corresponding native interface can delete verified CLI sessions. The confirmation list shows the owning host, storage location, target sessions, and the native IDs of their delegated sub-sessions. After confirmation, Hermes re-checks the target set and write protection inside the deletion transaction. Results distinguish deleted, skipped, and failed per item.
+
+Sessions of OpenCode, Kimi Code, pi, and Oh My Pi can still be hidden in Lyrel. The reasons they cannot be deleted yet vary by provider:
+
+- OpenCode only discovers sub-sessions when executing a deletion, and it interrupts running sessions.
+- Kimi Code may continue deleting even after failing to acquire the session lock.
+- pi has no cross-process mutual exclusion for writes and deletes.
+- Oh My Pi's native deletion entry does not hold the session write lease.
+- Antigravity's conversation index has only verified read and precise-restore paths, with no native deletion path; records stay undeletable until that path is separately accepted.
+
+<a id="skills-statistics-usage-boundaries"></a>
+## Introduction boundaries of Skills, Statistics, and Usage
+
+This section records the introduction constraints that have been confirmed as a whole; it does not mean the three pages are implemented or accepted. The currently available sections remain the seven above; subsequent implementation and acceptance follow the boundaries in this section.
+
+### Common scope
+
+- The three pages reference vortex's functionality and information structure, while the interface follows lyrel's settings shell, themes, components, font sizes, and Chinese/English localization — pixel-level replication is not the goal.
+- Skills and Statistics cover the desktop local machine and connected remotes, distinguishing data sources through explicit machine selection; they never switch implicitly with the current SSH workspace. Statistics shows one machine at a time, never sums across machines, and isolates caches per machine.
+- Skills and Statistics target omp, Kimi Code, pi, OpenCode 2.x, and Hermes; dedicated support for agents outside the list is not restored, and omp and pi keep independent identities and data sources.
+- Data, configuration, and credentials use the lyrel namespace — vortex's configuration, caches, or credentials are never imported or taken over automatically. Reading an agent's own shared skills and native history is not equivalent to migrating vortex data.
+
+### Skills
+
+- The full flow is provided: search and source filtering, details and `SKILL.md` preview, opening files, locating and copying paths, install, checking for updates and updating, and removal.
+- Writes are limited to the selected machine's user-level and selected project-level `.agents/skills`. Agent-private directories are read-only, with one exception: when removing a shared skill, after listing concrete paths and obtaining user confirmation, symbolic links or junctions pointing precisely at that install directory are cleaned up; real copies, other targets, and merely same-named entries are never deleted, and no new links are created.
+- Installation keeps GitHub source discovery and install plus skills.sh search, with no extra local packages or other Git services. On same-name overwrite or local modification, keeping the original content is the default, with item-by-item explicit confirmation required to replace — never automatic merging; skills without a verifiable source never get a guessed update address.
+- Shared directories are not lyrel-exclusive resources; affected installations and links are identified before modification. Source records keep interoperability with the skills CLI; project-level `skills-lock.json` changes are not committed automatically, unknown fields are preserved, and formats that cannot be safely recognized are never force-rewritten.
+- Installation never modifies agent configuration automatically, nor delivers enable or reload commands to a running TUI. Discovered, not-enabled, and unknown states are preserved — directory existence is never treated as runtime load success; native configuration and refresh contracts are documented centrally in this page, not repeated in each skill's details.
+- Current upstream shared-directory rules can be found in [Hermes Skills System](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills#external-skill-directories) and [OMP skills.md](https://github.com/can1357/oh-my-pi/blob/main/docs/skills.md). Implementation must still verify against official version baselines, the selected Host, and actual profiles — do not assume all five agents discover the same directories by default.
+
+### Statistics
+
+- Reads the discoverable native history of the included machines and agents, including sessions produced in other terminals — not limited to lyrel-started sessions.
+- Beyond overview cards, time ranges and comparisons, the yearly heatmap, and agent filtering, it also includes agent breakdowns, frequently used models and projects, source management, and price editing — the screenshot-visible area is not the feature ceiling.
+- Costs prefer native records; only when missing are they estimated from explicit unit prices, distinguishing recorded cost, estimated cost, and unpriced portions. Unknown is never treated as zero, and statistical cost is not equivalent to provider bills, balances, or plan quotas.
+- The main-session count includes independently forked main sessions; sub-agents are not counted as main sessions. Tokens and costs include only verifiable real new usage — never double-counted for fork-inherited history or duplicate copies. When verification is impossible, limits are shown; missing values are never treated as zero.
+- Date ranges and the heatmap are uniformly interpreted in the desktop local time zone, and that time zone is still used and stated when viewing a remote.
+- The models.dev public price catalog must be explicitly enabled by the user, with manual checks and periodic checks after enabling; caches and custom unit prices are preserved. Price-catalog requests carry no sessions, paths, prompts, or account credentials.
+
+### Usage
+
+- Managed globally per provider account, not split by SSH host, and account balances are never automatically reconciled with historical statistical costs. Queries originate from the desktop local machine; credentials live only in the local system credential store — remote agent keys are never read, and credentials are never sent to remotes.
+- Providers are Kimi Code, Command Code, StepFun Plan, DeepSeek, and Xiaomi MiMo; Antigravity and Devin are not included. Private interfaces carry explicit notices — official support or long-term interface stability is not promised.
+- The page auto-refreshes at the chosen pace while open and offers manual refresh; periodic polling stops after the page closes, and providers are never queried at app launch.
+- Each provider's actually supported API key, manually pasted session, and browser import are preserved. Browser import must be actively triggered with an explicitly chosen source; App-Bound Encryption and system permissions are never bypassed, authorization never pops up in the background, and browser session material is never persisted.
+- Choose "Add account" next to a provider, then choose the authentication method; the boundary between desktop accounts and SSH is explained in the add form.
+
+### Execution and acceptance boundaries
+
+- Private GitHub repositories reuse lyrel's existing desktop-local environment-variable/`gh` authorization resolution — no second GitHub account system; downloads finish locally and are written to the chosen machine through the Host, with no GitHub token sent to remotes.
+- Opening and locating remote skills uses lyrel's remote editing/file entries — remote paths are never handed to the local file manager. Removing a statistics source only unlinks it and never deletes native history; when a remote is offline or some sources fail, caches must be labeled with time and incomplete state — never shown as fresh complete statistics.
+- Implementation acceptance must cover real skill install/update/removal, local-remote source isolation, statistics aggregation and missing values, and real usage queries and permission failures. Builds, tests, and reference screenshots cannot substitute for real interfaces and affected-path acceptance.
+
+
+<a id="search-and-edit"></a>
+## Search and edit
+
+Search matches setting names, descriptions, English aliases, and configuration keys such as `mouse_zoom_modifier`. Results are grouped by section and editable in place; clicking a section name opens that section. Press ⌘F (Ctrl+F) to jump to the search box.
+
+Use **Show modified only** to find settings that differ from defaults. A modified setting offers a **Reset** action next to its name; install and maintenance operations offer no generic reset.
+
+Ordinary controls save automatically. Text fields commit valid values on Enter or when focus leaves the field. Custom theme edits only preview until saved; cancelling restores the original theme. SSH hosts also require explicit saving.
+
+When recording a keyboard shortcut already used by another action, you are first asked whether to take it over: **Replace** moves the shortcut to the current action, **Cancel** leaves both actions unchanged.
+Leaving an edited form prompts to save, discard changes, or keep editing.
+
+The search catalog and localization matching are maintained by `settings/catalog.rs`; configuration keys, English aliases, ordering, and the "modified" determination all use the same catalog.
+`SettingsNavigation` directly owns the query input, current section, result selection, target setting, and scroll position, and handles the state transitions for entering/exiting search, show-modified-only, keyboard result activation, and position restoration. Search never replaces the current section; clearing the query and filters returns to the original page's scroll position, and closing saves the page position rather than the temporary search list's position.
+
+The standalone `SettingsWindow` still owns cross-page unsaved confirmation, each page's leave/retire hooks, input focus, and GPUI presentation; SSH, shortcut, and theme drafts do not belong to navigation. The query input's Entity identity also identifies this settings session: stale input events, delayed navigation, and late replies to unsaved confirmation cannot modify a session rebuilt after closing. The workbench receives only semantic operations and close positions through the existing `SettingsEvent` bridge, and final focus returns to the original content through that bridge; a delayed callback closing the old window must not steal the new settings window's focus.
+
+### Argument text and SSH connect input
+
+The shell's "Arguments" field represents the `shell.args` array — not a command string handed to a shell for execution. The settings capability's
+`settings::arguments::{split_shell_args, join_shell_args}` handles the text↔argv conversion; the settings window owns field lifecycle, error display, and saving, and agents' default launch commands reuse the same formatting rules.
+Reopening Settings, pressing Enter, or moving focus must not change the original argv: arguments with spaces, empty arguments, quotes, `#`, and Windows paths must all survive.
+Single quotes read literally; inside double quotes only `\"` and `\\` escape; backslashes outside quotes are not escapes, and `#` does not start a comment.
+With an unclosed quote, the editable text and the last valid arguments are kept; the program field in the same submission still saves by the existing rules.
+
+The custom-path validation for "Starting directory" belongs to `settings/inputs.rs::wd_path_saveable`: blank means unspecified; any other value, after trimming, must be
+an existing directory on the desktop local machine. Submission and the settings row's error display use the same private predicate directly — no longer relying on the workbench root's parsing or validation methods.
+Invalid text stays in the field and the last valid configuration is unchanged; saving is still done by the settings window and the existing bridge. This rule targets only the local default shell configuration —
+the desktop file system is never used to judge whether a remote pane's path exists.
+
+
+The SSH capability's `ssh_connect::input::parse_ssh_connect_input` handles the SSH input used by Search Everywhere and manual connect, returning a temporary `SshProfile` with an optional `ProxyJump`, or the existing parse error.
+It preserves addresses, the optional `ssh` prefix, attached or separate option values, and the explicit user/port override rules, and accepts no remote command.
+SSH input follows its own quoting rules: a backslash inside quotes escapes the following character — the shell-arguments field's syntax cannot substitute; Windows paths outside quotes keep their backslashes.
+Search only uses the parse result to decide whether to offer a connect entry, carrying the input verbatim; parsing itself never queries SSH config, reads system credentials, or opens network connections.
+Alias resolution, credential access, connecting, and its lifecycle remain with the original connection consumers; neither parsing module holds mutable workbench state nor saves configuration.
+
+The SSH page is owned by `settings::ssh::SshSettings`, holding the current form, input subscriptions, the raw draft, the credential-read baseline, and the host list's local presentation state.
+Loading, collection, validation, dirty determination, cancellation, and credential conversion all happen inside the same capability; the settings window only adapts GPUI and uniformly coordinates cross-page unsaved confirmation, configuration application, and the `SettingsEvent` bridge — the mutable workbench is never handed to the SSH capability.
+The SSH form consumes already-parsed `SshProfile`s and never re-interprets connect input or shell argv; `IdentityFile` Windows paths, `ProxyCommand`, and login scripts keep their existing round-trip spelling rules.
+Validation failure still preserves user input and reports dirty — a not-yet-complete host cannot be treated as "unmodified". Cancelling writes neither configuration nor credentials.
+
+When saving a host, persistence follows the settings window's configuration-save flow first, and system credentials update only after it succeeds; a configuration-save failure keeps the form and the secret baseline and starts no follow-up credential writes.
+Passwords are shared per `user@host:port`: when an address changes, an old endpoint still used by other hosts keeps its password; key passphrases are identified by key content — only the current key updates, and changing the selected key never deletes the original key's passphrase.
+System credential access stays within the GUI's `CredentialStore` adapter and never enters the shared core; forms, subscriptions, and the credential baseline are released with the settings session, and connections are still initiated by the original SSH bridge consumers.
+Automated regressions use in-memory credential doubles and explicit temporary identities, never probing personal default keys; real system credentials, native edit/save/cancel, and per-platform window flows need separately provided isolated acceptance evidence.
+
+## Native history statistics
+
+Enter from **Settings → Statistics**, or search "statistics", "Token", "omp", "pi", "Kimi", "OpenCode". First choose the local machine or a connected remote;
+the choice never changes implicitly with the current SSH workspace, and one machine is shown at a time. "Agent source" selects all agents or a single effective source; one source's discovery failure never clears other already-read sources, and failure reasons appear in the source diagnostics.
+The toolbar keeps a single date-range menu showing "This month" by default — the duplicate "Today" and "This week" quick buttons are gone. The menu still offers today, last 7 days, this week, this month, this year, all time, and custom dates (`YYYY-MM-DD`, inclusive).
+All dates are interpreted by the desktop local time zone's calendar boundaries, with Monday as the week start. "Last 7 days" includes today and the six days before, without changing the calendar meaning of "This week"; on a Monday, "This week" is just that day.
+The date summary shows the actual start/end dates, and the snapshot state abbreviates the update time; the full time, desktop time zone, and result range are kept as accessibility descriptions. While reading, a spinner and "Scanning history…" appear, old results are kept, and repeated refreshes are disabled. Local history displays first; Hermes and OpenCode each use one background task to fill in in parallel. Sources not yet finished are explicitly marked incomplete — never treated as complete or zero usage. Old results still correspond to their original range and snapshot time.
+This week/month/year compare against the corresponding earlier period up to the current date; last 7 days compares against the previous seven days; all time fabricates no baseline, and "not comparable" shows when no valid denominator exists.
+
+The page lays out, in order: a compact filter toolbar, three overview cards for Tokens/cost/main sessions, the yearly activity heatmap, and two-column breakdowns by agent and by frequently used models/projects. The Token composition bar in the metric cards and the cost/session daily trends use only existing real snapshots; missing components get no proportional fill, unknown days break the line, and incomplete results draw no complete curve. Source association and Token unit prices use two management entry cards at the page bottom, opening standalone dialogs; page and management content scroll separately.
+
+OpenCode standalone sessions read with at most 8-way concurrency, while single-session pagination stays sequential, sharing the original time, record-count, and response-size caps — avoiding serial native CLI launches exhausting the scan deadline. When the Token total contains unknown records, the overview shows the verifiable known subtotal with `≥`, never zero-fills missing values, and never uses them for averages or comparisons; identity conflicts do not count as a known lower bound.
+
+The data reads official omp `18.12.1` native JSONL, including discoverable history produced in other terminals,
+and follows the selected Host's effective home, `OMP_PROFILE`/`PI_PROFILE`, `PI_CONFIG_DIR`,
+`PI_CODING_AGENT_DIR`, and the explicit scopes and absolute `--session-dir` of `agent_launch.omp`. Named profiles never read the default profile.
+Existing XDG data/state directories on macOS/Linux resolve by upstream rules; custom files are discovered through native
+`custom-session-files` and `terminal-sessions` markers — arbitrary project paths are never guessed.
+Relative paths that depend on a native cwd and cannot be verified error explicitly; the GUI home is never borrowed.
+Remotes reuse Host file operations and non-secret environment metadata; an old server lacking the capability is asked to upgrade — never a local fallback.
+
+Kimi Code uses official `2.2.0` protocol `1.5` durable `usage.record`,
+reading only the selected Host's effective `KIMI_CODE_HOME` (an explicit choice in `agent_launch.kimi` wins),
+defaulting to that Host's `~/.kimi-code`, and never reading the old product's `~/.kimi`.
+An explicitly empty/relative home lacking a native cwd is refused — no fallback to the daemon or desktop default directories.
+Session metadata accepts the first-party read order of `state.json` and `session-meta/state.json`,
+reading `agents/*/wire.jsonl` one by one — the session index is never treated as a usage file.
+
+The first-party `UsageAgentModel.record()` directly persists each request's `input.usage`;
+`usageScope` only distinguishes turn requests from operation requests, and `status().total` accumulates both scopes.
+So `turn`, `session`, and the default scope all count as single increments — a `session` row must not be mistaken for a cumulative value and skipped.
+Tokens take `inputOther`, `output`, `inputCacheRead`, and `inputCacheCreation` respectively; missing items stay unknown.
+The native wire has no cost — shown as unpriced, never inferred from model names or Tokens.
+
+Kimi main sessions, sub-agents, and child sessions are identified separately: non-main agents and children marked with `custom.parent_session_id`
+do not count as main sessions, but their verifiable new usage counts into totals.
+For fork/child, each agent journal cuts the inherited prefix at the last reliable `forked` marker;
+sub-agents created after the marker count as new only when the journal's native creation time is strictly later than the fork's creation time.
+A missing reliable boundary shows limited — never fully accumulated nor silently treated as zero. An empty fork is not counted as an active session from the inherited `updatedAt`.
+The wire has no independent request IDs, so real multiple calls cannot be merged by turn, model, time, or identical Tokens;
+re-discovered identical native session/agent journals deduplicate by durable position, keeping Host/agent/effective-home isolation.
+
+### OpenCode 2.x
+
+The source can be all or a single effective agent. The OpenCode adaptation follows official `2.0.32`'s public
+`experimental.session.stats`, `session.list`, and `session.message.list` — the old SQLite is never scanned.
+An open native TUI is used through an authenticated, bounded read-only client bridge; with no bound client, the configured
+`agent_launch.opencode` and the selected Host's home/environment call the official `opencode api`. The native CLI first reads the same service's `/openapi.json` and negotiates, per the public contract, the early 2.x `v2.*` interface or the current one; URLs are never switched arbitrarily on failure. The early contract's PID, version, and public address are each verified, and the same healthy process must remain before and after reading the address.
+A bound source's disconnect, insufficient authentication, or service-identity change only shows diagnostics — another default service is never borrowed.
+Remotes require the standalone `opencode-statistics-v1` capability; old servers must upgrade — no local fallback.
+
+Pagination follows the opaque `cursor.next`, with message pages capped at 200 and session pages at 100; repeated cursors, missing pagination fields,
+5,000 sessions, 50,000 metered messages, ~4 MiB of metered projection, or the query deadline all mark the result incomplete.
+Server-side aggregation serves as an independent coverage check and is never added to per-message data. Date filtering and day boundaries use the desktop calendar time zone.
+The Token total is input + output + reasoning + cache.read + cache.write; reasoning is listed separately
+and not double-added to output. Sub-agent usage counts into totals, but `parentID` child sessions do not count as main sessions;
+native forks are independent main sessions, and copied old messages are excluded by the `fork` and native creation-time guards.
+Activity counts only user/assistant messages; creation events without messages never masquerade as active sessions.
+Host, service pid/public URL, and effective home/storage selectors together isolate sources; caches contain no client authentication material.
+A compaction request's public `compaction` message, when carrying Tokens/cost, also counts into real usage; but that response only provides
+the message creation time and cannot verify the native `usageRecorded` event's completion time, so date attribution is explicitly marked limited.
+Server-side aggregation also cross-checks Token components, cost, and assistant steps; inconsistencies never display as complete success.
+
+Official contracts: [sessions and statistics](https://github.com/anomalyco/opencode/blob/v2.0.32/packages/protocol/src/groups/session.ts),
+[message pagination](https://github.com/anomalyco/opencode/blob/v2.0.32/packages/protocol/src/groups/message.ts),
+[statistics and fork guards](https://github.com/anomalyco/opencode/blob/v2.0.32/packages/core/src/session/stats.ts).
+
+### pi native history
+
+pi is parsed independently per official `@earendil-works/pi-coding-agent@1.3.0` — omp's profile, XDG, or `model_usage` fields are not used.
+Effective sources, in order: `agent_launch.pi`'s `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, `settings.json:sessionDir` under the effective config root, otherwise `sessions` under `PI_CODING_AGENT_DIR|~/.pi/agent`.
+Session scopes returned by known Host histories can supplement storage, home, and config roots captured by native panes; a captured cwd can serve project `.pi/settings.json` and relative paths. Relative settings without a native cwd error explicitly — never a fallback to default directories. The history-discovery API's recent-500 window only limits discovery of additional known sources, not the full metering scan inside already-discovered directories; arbitrary undiscoverable project directories are never guessed.
+
+pi counts, per the official `usage-totals` semantics, the whole file across all branches: assistant (including failed/interrupted), toolResult optional usage, top-level `usage` of any `kind`, and compaction/branch_summary optional usage.
+Total Tokens use `input + output + cacheRead + cacheWrite`; `reasoning` is already inside output and `cacheWrite1h` inside cacheWrite — never double-added, and the possibly different `totalTokens` is not adopted. The model prefers the real `responseModel`; when a tool/summary lacks provider/model, unknown is kept — the previous model is never carried over.
+Native pi has no generic sub-agent identity field; nested tool calls count into usage but add no main session; sub-agent identity is never guessed from folder names or `parentSession`. On-disk v1/v2/v3 are readable; v1 lacking entry IDs meters only independent root files by line identity, and unverifiable inheritance is limited.
+pi's `parentSession` is an exact parent-file path; inherited entry IDs are verified only within the same Host, home, effective config root, and storage scope. When the parent file is missing, cross-scope, or cyclic, that file's unverifiable usage is excluded and the exclusion count shown — never passed off as full or free. New usage is not discarded just because the whole file is a fork; entries with the same short ID but different metering/time/content digests are kept and reported as conflicts. Raw bodies never enter the structured cache.
+
+pi format and algorithm basis: [Session format](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/session-format.md), [usage-totals.js](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/usage-totals.js). Recorded cost is pi's historical value computed from its own model price list (including legitimate zeros) — not the provider's bill.
+
+### Statistics semantics and caching
+
+Overview and analysis share the single usage visitor and activity-time stream. pi already cut verifiable inheritance during scanning, so analysis never deducts again; Kimi keeps only prompt/steer and usage times after the last reliable fork boundary, never the metadata creation or update times. OpenCode activity comes only from user/assistant messages; compaction usage with unknown dates enters only the all-time total.
+
+Main sessions count by in-range activity; independent forks still count as main sessions. Native artifact child sessions do not count as main sessions,
+but their verifiable new Tokens and costs count into totals. Duplicate copies and inherited records with resolvable `parentSession` chains are deduplicated;
+same-named IDs stay independent across different Hosts/effective-config scopes. Unknown inheritance, corrupt files, permission failures,
+missed links, or scan caps all show limited states — completeness is never faked. Missing components show unknown, distinct from a valid zero.
+
+Costs prefer valid USD costs in native records, including zero; when missing, they are estimated only from the explicitly configured category unit prices in the next section,
+showing recorded, custom/public estimated, and unpriced coverage separately. Amounts are historical metering subtotals — not provider bills, balances, or plan quotas.
+Average Tokens include sub-agent usage, with active main sessions as the denominator; no precise average is shown when the result is incomplete or the denominator invalid.
+
+The Token card's known subtotal carries no `≥` prefix; insufficient coverage is still flagged by "Known subtotal" and "Incomplete data". The recorded-cost card uses the `$104.78` format, still in USD. Heatmap tooltips convert Tokens to millions with `M` (e.g. `16M`, `578.56M`), and cost displays as "Cost $104.78"; abbreviation and amount rounding affect display only, never metering values or cost semantics.
+
+Scanning, parsing, and aggregation run in the background; structured metering is cached per machine and source, unchanged files need no re-parsing, and cache hits skip repeated deep copies and write-backs. Date range, heatmap year, and analysis-agent filters reuse existing snapshots, re-aggregating only in the background without rescanning native history; changing these filters during a scan queues no extra scan, and later results display per the latest filters. Manual refresh still reads current native data.
+Metering snapshots and parse caches are now shared in-process: closing Settings or switching pages loses nothing, they are released at app exit, and metering caches, prompts, conversation bodies, or credentials are never written to disk. Isolated by machine connection, launch selector, and source/price configuration; a snapshot is reused within 60 seconds of a completed scan, and when expired the original snapshot and time show first, then update in the background. Config-file changes, source/unit-price modifications, and Host reconnects never reuse the old scope; at most 16 inactive request caches are kept, reclaimed after in-flight requests finish.
+Five seconds after the main window opens, local sources are pre-warmed once in the background; if the Statistics page is already open, the interactive request is reused. Multiple windows of the same request and reopened Settings share the scan, and a closed page can still complete the shared cache fill — late results never write back to an expired page or scope. Scanning and aggregation use at most two workers each; no file reads, native CLIs, or aggregation run on the UI thread; remotes are not pre-scanned, and public price catalogs or accounts are never fetched automatically.
+A failed refresh keeps the timed old result and shows the error; limited sources stay marked incomplete, and a cache hit never rewrites the old observation time as now.
+When default-source discovery temporarily fails (for example, an OMP marker exceeds the cap or pi configuration is unreadable), sources already confirmed under the same Host, environment, and launch selector still enter the cache contract as failure facts, keeping their original observation times and incomplete marks; OMP's confirmed default sources keep scanning. Explicitly removed associations and stale sources with a changed machine or effective launch root are not resurrected by this.
+Current scan caps: 5,000 files, 20,000 directories, 16 MiB per file, 256 MiB of changed reads per round.
+Source association and price management are in the next section; other agents not yet implemented get no success placeholder.
+Kimi metadata single-file cap is 256 KiB, durable single-line cap 256 KiB; other file/directory/byte caps are as above.
+Old/unknown protocols, bad lines, truncation, and unverifiable inheritance all show diagnostics without affecting other readable agents.
+Native format and directory basis: [session contract](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/session.md),
+[config scopes](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/config-usage.md),
+[directory implementation](https://github.com/can1357/oh-my-pi/blob/v18.12.1/packages/utils/src/dirs.ts).
+Kimi semantics basis: `usageAgentModel.ts`, `sessionUsageService.ts`, `appendForkedMarker()`, and `sessionMetaSchema` in the [official 2.2.0 distribution](https://unpkg.com/@moonshot-ai/kimi-code@2.2.0/dist/main.mjs);
+independent samples come from the [ccusage native wire sample patch](https://github.com/ccusage/ccusage/commit/69fbca0f1d3fd691c89ad892dc54a8f7583fd1f3),
+but that third party's wrong semantics of skipping session-scope are not adopted.
+Deterministic file/Host tests are not real SSH or desktop visual acceptance; actual acceptance evidence for Windows/macOS on-device, real SSH,
+narrow windows, themes, UI zoom, and keyboard flows must be recorded separately.
+
+### Source association and explicit unit prices
+
+In "Settings → Statistics → Sources", review the current machine's discovered and extra associations, and add sources after choosing an agent.
+omp/pi accept an absolute history directory or JSONL file on the owning Host; Kimi accepts the native sessions directory;
+OpenCode uses the official service HTTP(S) address — old database directories are rejected; Hermes uses the effective profile home,
+rebuilt and verified through the official launcher, never taking a database file as the entry. Selectors must not contain account credentials.
+Duplicate, overlapping, illegal, or unreadable sources show their reasons. Checking reads only the corresponding source; removal only unlinks —
+no native history is deleted. After an association changes, the current range rescans immediately; failure keeps the old metering and marks it incomplete.
+
+"Token unit prices" supports adding, editing, and deleting exact provider IDs, model IDs, currencies, and per-million-Token prices.
+Input, output, reasoning, cache read, and cache write are filled independently — unknown categories stay empty, never zero-filled, never borrowed from other categories.
+Valid native recorded costs (including zero) always win; when records are missing, estimation follows custom prices first, then the enabled catalog.
+Native estimates, custom estimates, and public-catalog estimates are labeled separately; partial pricing keeps the known amount and unpriced coverage,
+and different currencies display separately — never mixed, never converted. Cumulative or unknown-date costs never spread into day cells.
+
+models.dev is disabled by default with zero networking. After reading the page notes, enable it explicitly, then click "Check public price catalog" —
+only then does the desktop request the fixed `https://models.dev/api.json`; no automatic periodic checks run, no sessions,
+paths, prompts, or account credentials are sent, and redirects are not followed. Only provider-specific catalogs are consumed — canonical models never
+borrow another provider's unit price. The catalog is expressed in USD per million Tokens, per [models.dev](https://models.dev/)
+and the [official catalog notes](https://github.com/sst/models.dev). Estimates are not bills, balances, or account reconciliation.
+
+Associations, custom unit prices, the public-catalog cache, download time, and last-check time are stored separately in the desktop config directory's
+`statistics-settings.json` — native bodies are never stored. On network failure, the old catalog with source and time keeps being used;
+disabling the public catalog stops catalog-based estimation immediately but keeps the cache for re-enabling. Escape cancels the current edit and restores focus
+without submitting the draft; narrow windows and enlarged font sizes can still scroll to reach every action.
+
+### Activity heatmap and breakdowns
+
+"Activity & breakdowns" uses the same snapshot and dedup semantics directly, showing only agents with discovered real sources.
+"Analysis agent" filters only the analysis area; the overview above keeps its original machine/source scope. The yearly heatmap switches between
+Tokens, cost (recorded and explicit estimates), and active main sessions; switching metrics updates the activity chart, breakdown main values, and shares in sync. A day cell's hover tooltip fixedly shows only three items — total Tokens, equivalent USD, session count — never repeating dates, metering components, or coverage notes.
+Switching years changes only the calendar; the agent/frequently-used-models/frequently-used-projects breakdowns still cover the full selected date range.
+
+The yearly heatmap lays weeks as columns and Monday–Sunday as rows, with month markers on top; date boundaries and date descriptions use the desktop local time zone, never the remote machine's.
+After selecting a date or moving focus into the grid, Up/Down moves one day, Left/Right one week, Page Up/Down one month, Home/End to year start/end.
+Selecting a date only adjusts the highlight and keyboard position — no day details expand anymore; below the chart there is no current date, streak, peak, or repeated limit notes — only the light/dark legend remains. Dates still live in the day cells' accessible names.
+The grid has a single Tab stop, and the next Tab leaves it; controls follow the interface font size. Narrow windows keep the day-cell shape, scrolling horizontally inside the grid only, and keyboard selection auto-reveals the corresponding date. The weekday column pins to the left of the scroll area by text width and does not move with the dates; the horizontal scrollbar uses its own track below the day cells and never covers the last row.
+
+Legend shades are interpreted against the known maximum within the year, selected range, and agent filter; unknown/limited dates use a neutral outline instead of repeating question marks in every cell. Out-of-range dates fade, future dates stay blank — neither means zero activity.
+When source coverage is limited, verifiable positive Tokens, USD costs, and main-session activity still color at the known lower bound, with hover values marked `≥`; days with no verifiable value show `—`, never zero-filled. Identity-conflict records are neither a lower bound nor colored.
+USD activity includes valid native records and known amounts estimated from explicit USD unit prices; partially missing prices or other currencies neither erase the known USD nor pass it off as complete cost — no exchange-rate conversion. Estimates in the breakdown remain distinguished by `≈`; native estimates stay separate and never mix into the cost total.
+Cumulative cross-day records count into totals only for ranges fully covering their time span — never spread per day; day cells that intersect but cannot be attributed stay marked incomplete.
+Cumulative records without reliable activity times keep their available totals only in the "All time" range; bounded ranges and day cells show unknown —
+placeholder times are never interpreted as real dates. When the selected agent has no discovered sources on the current machine, the missing source is stated explicitly —
+never falling back to other sources or showing zero activity.
+Cumulative records and per-call records are labeled separately — one session-cumulative record is never treated as real call counts. When a cumulative session has only routed-model
+metadata and cannot be reliably attributed to per-call models, it stays as "unattributable" model usage rather than fabricating a model ranking.
+
+Breakdowns preserve agent, source-scope, and model-provider identities; missing projects or models show "Unattributable"
+instead of being silently dropped. Known Token totals sort descending, and unknown values take no rank; ten full breakdown rows show per page with pagination.
+The same main session may span dates, models, or projects, so these session counts are not additive; sub-agent usage counts into usage
+but adds no main sessions. Native copies and verifiable inherited records are first deduplicated by the single algorithm shared with the overview, then date/model/project breakdown runs.
+During refresh, old results with snapshot times are kept, and scan diagnostics and incomplete states stay visible.
+
+## Hermes native history statistics
+
+"Settings → Statistics" can filter Hermes or all sources, with a fixed choice of local or remote machine. The effective home/profile
+reuses the configured Hermes launch command and Host environment — another machine's default profile is never read, and the system Python is never guessed.
+Hermes 0.22.2 source installs resolve the gateway through `--print-runtime-command --module tui_gateway.entry`;
+single-line POSIX env/exec wrappers such as Homebrew's use their explicitly declared literal absolute `HERMES_PYTHON` path.
+Both query `projects.tree` inside the owning install's runtime — a package-manager entry missing the source-install-specific argument is not misreported.
+An unresolvable runtime still fails explicitly; remotes need the standalone `hermes-statistics-v1` capability, and old servers are explicitly asked to upgrade.
+Statistics responses strip `title`/`preview` on the Host owning the data — session titles and prompt fragments are never transported for statistics; only structured metering metadata is cached.
+History and statistics queries, after receiving results, still wait for this query's dedicated gateway to finish closing. Gateway RPC, native-session release, and process exit share one 45-second operation deadline — no shorter separate exit deadline misjudges early; real timeouts, close failures, or non-zero exits still show failure.
+
+Only native persistent sessions with `source=cli` are included. Official project paths provide project attribution; sessions without a project enter the Home bucket;
+visible branch/reset are independent main sessions, compression lineages are already aggregated upstream, and overlapping lineages never double-bill.
+Input, output, and total Tokens keep valid zeros, and missing items stay unknown; actual USD and native-estimated USD display separately —
+estimates are not bills, the two never add together, and estimates never replace actual costs.
+
+The interface offers only per-session cumulative usage, with no per-message dates: cumulative values count only when the selected range covers the session's entire activity span.
+Cumulative values that intersect the range but cross its boundary are neither spread nor attributed to the last day — they show as incomplete; the all-time range still keeps available usage.
+When reliable activity dates are missing, known Tokens and costs still stay in the "All time" range; bounded date ranges show limited — no fabricated dates or single-day session activity.
+The call count means metering records; Hermes cumulative records do not equal model request counts.
+
+Each request asks for at most 501 sessions' metadata; hitting the global/project preview boundary explicitly notes the absence of offset/cursor —
+a bounded window never passes for full history. The public interface excludes sub-agent usage, archives, zero-message sessions, and automated tasks, so totals are always limited.
+A successful empty response cannot distinguish empty history from an unavailable profile database, so it shows an unknown diagnostic rather than a complete zero.
+One source's failure never clears the others; a read failure keeps that source's timed cache — no fallback to the default profile.
+
+Official response basis: [projects.tree](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/tui_gateway/methods_config.py),
+[session projection and visibility](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/tui_gateway/methods_projects.py).
+
+<a id="the-settings-file"></a>
+## The settings file
+
+Every setting the Settings window writes lives in the same file:
+
+| | |
+|---|---|
+| macOS / Linux | `~/.config/lyrel/config.json` |
+| Windows | `%APPDATA%\lyrel\config.json` |
+
+SSH hosts are saved separately in `servers.json` in the same directory. [servers.json →](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx#ssh)
+Usage accounts' non-secret metadata and snapshots are kept in `usage-accounts.json`; API keys live only in the desktop-local system credential store under the `lyrel-usage` service and never sync with the configuration.
+
+You can move the whole directory (configuration, themes, and state) elsewhere with `--config-dir` or `LYREL_CONFIG_DIR`. Config directory precedence: `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default.
+
+`--config-dir` does not automatically disable CLI PATH installation or update checks/downloads. An isolated verification instance should explicitly set `install_cli_on_path: false`, `check_for_updates: false`, and `auto_download_updates: false`, use its own platform and agent config directories, and clear inherited pane/workspace/control endpoints; swapping only the lyrel config directory does not count as isolating every side effect.
+
+You can edit this file by hand; a few options can only be set in the file. For every configuration key, its type, and its default, see the [configuration reference](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx).
+
+<a id="how-it-handles-mistakes"></a>
+### How it handles mistakes
+
+The file is written atomically and read leniently:
+
+- **Missing keys** take defaults, so you only need to write the settings you change.
+- **Parsable out-of-range numbers** are corrected per field. Non-positive font sizes and line heights revert to defaults. A negative `scrollback_limit` does not fit the unsigned type and fails parsing.
+- **Unrecognized enum values** fall back to defaults with a log line, instead of failing the whole file's load.
+- **An unparsable file** is never overwritten. lyrel starts with defaults, saves a copy as `config.json.corrupt`, and notes it in the log.
+
+<Aside type="note">
+  A UTF-8 BOM at the start of the file is allowed — especially relevant if you edited the file with a Windows editor.
+</Aside>
+
+<a id="language"></a>
+## Language
+
+**Settings → General → Language** offers "Follow system", "English", and "简体中文"; actual translations exist only for English and Simplified Chinese. With a new configuration or no `gui_language` set, follow-system is the default; a manually pinned language takes precedence over the system.
+
+Follow-system reads Windows' highest-priority interface language or macOS' preferred interface language — never the shell's `LANG`/`LC_*`. An explicit `Hans` script uses Simplified Chinese; when no script is specified, the `CN`/`SG` regions use Simplified Chinese. An explicit script wins over region, so `zh-Hans-TW` uses Simplified Chinese and `zh-Hant-CN` uses English. Traditional Chinese, bare `zh`, other languages, or read failures all use English.
+
+The interface updates immediately after switching, and the choice mode is saved; `system` is never overwritten by the language resolved at that moment. The next launch re-reads the system preference; system language changes are not watched at runtime. Existing explicitly saved `en`/`zh-CN` keep their choice; legacy Japanese, Russian, and other invalid values fall back to English, other configuration keeps loading, and loading alone never force-rewrites the config file.
+
+Settings, the application menu, and the tray update with the language. The registered Windows Explorer menu belongs to the current Windows account; only the default-config instance refreshes its labels — no new registration. The resolved config directory must equal the `lyrel` directory under the default RoamingAppData Windows returns for the current account; explicitly specifying that same default directory still refreshes.
+
+Instances redirected elsewhere via `--config-dir`, `LYREL_CONFIG_DIR`, portable mode, or environment do not refresh the global labels; overriding only `APPDATA` cannot turn an isolated instance into the default one, and nothing refreshes when the default directory cannot be determined. Existing explicit register/unregister behavior is unchanged.
+
+CLI output always stays in English; the shell character environment, terminal text, programming languages, and LSP behavior are unchanged.
+
+```json
+{ "gui_language": "system" }
+```
+
+## DeepSeek usage accounts
+
+Enter from **Settings → Usage**, or search `DeepSeek`, `Kimi`, `Command Code`, balance, session, browser, `LocalStorage`. The page splits into "Coding plans" (Kimi Code, Command Code, StepFun Plan) and "API accounts" (DeepSeek, Xiaomi MiMo), each with an add entry and a clear empty state. Account cards use two columns in wide windows and one in narrow, compactly showing identity, plan, and authentication source; single-account refresh stays on the card, while rename, enable/disable, replace, enhance, and remove go through the **More account actions** menu. Refresh cadence and refresh-all stay in the same tool group. Click **Add account** next to a provider, fill in name and authentication source in the sheet, then verify and save; Escape cancels and restores focus. DeepSeek supports the official API key, a manual platform session, or browser LocalStorage.
+lyrel requests the [DeepSeek official balance API](https://api-docs.deepseek.com/api/get-user-balance) from the desktop local machine: `GET https://api.deepseek.com/user/balance`, authenticated with `Authorization: Bearer <API key>`. Only successful verification writes to the system credential store; agent or remote-machine keys are never read, and vortex data is never imported.
+
+Balances keep the CNY/USD amount strings returned by the API, showing total balance, granted balance, topped-up balance, and update time separately — no currency conversion, no fabricated percentages. The API provides no user name, email, billing cycle, or reset time, so the page distinguishes accounts by custom names and stable local account IDs — never claiming a confirmed provider user identity.
+
+Each account can be renamed, have refresh disabled/enabled, have its source replaced, be manually refreshed, and be removed. Identical names never merge accounts. Replacement verifies first; long-term secrets are written to a brand-new credential slot, and browser sources keep only non-secret references. Authentication, read, credential-store, or local-save failures all keep the old source and old snapshot — no switching to another account. Removal cleans up only the selected local query account, its snapshot, and its own credential slots — it never logs out the DeepSeek account, the browser login state, or revokes the API key; failed cleanup can be retried.
+The name edited in the replace form is saved atomically with the verified new source; when authentication, credential, or metadata saving fails, both the name and the original source stay as they were. Renaming alone still goes through the original rename action.
+
+By default only manual refresh is available; you can choose every minute or every 5 minutes while the page is visible. App launch never queries; after leaving the Usage page, entering search, or closing Settings, no new periodic requests start. Requests already sent may finish, but they must not restart polling or restore the state of removed/old-credential accounts. Requests use lyrel's proxy resolution rules, with a 10-second connect timeout and a 30-second total timeout, and refuse redirects so authentication material never travels to another origin.
+
+Authentication failures, rate limiting, network errors, service-response structure problems, system credential-store errors, and local-save errors display separately. A failed refresh keeps the old snapshot labeled with its time and state — unknown balances are never zero-filled. Without an authorized real DeepSeek account, controlled-response tests cannot prove real-account or system-credential-store integration is accepted.
+
+### Private platform manual session
+
+After choosing **Private platform · Manual session**, copy `userToken` from `https://platform.deepseek.com`'s developer tools → Application/Storage → LocalStorage; you can paste the bare value, `userToken=…`/`user_token=…`, the corresponding JSON, or a Bearer cURL requesting only the platform's fixed summary endpoint. lyrel never executes the cURL and accepts no Cookie headers, other sites' requests, or official API keys as the platform session. Only the parsed necessary token is saved — never the whole pasted content.
+
+The private query is fixed to `GET https://platform.deepseek.com/api/v0/users/get_user_summary`; wallets keep their original currencies and amount strings separately under `normal_wallets` (topped-up) and `bonus_wallets` (granted), including `0E-16` — never summed to impersonate an official total balance, never converted against historical costs, and no user identity or cycle is inferred. The platform session is a private compatibility entry and does not represent official DeepSeek support.
+
+The Harness grant in DeepSeek's first-party [deepseek-harness credential source](https://github.com/deepseek-ai/deepseek-harness/tree/687f282e8625c6b8d11ff58211a90524be2e4317/packages/credentials/deepseek-account-platform/src) and the web token are not the same kind of source: the grant JSON must contain `version: 1`, `token`, and the exact `issuer: "https://platform.deepseek.com"`, and the official `{kind:"grant",payload:{…}}` wrapper is also accepted; after verifying the issuer it is sent as `x-dsh-auth-token`, and only the token is stored long-term in the system credential store. The web `userToken` uses Bearer instead. The latter is corroborated only by third-party compatible implementations; this round's unauthenticated reads of the platform pages all returned HTTP 429, and no first-party Web JS or authorized real-account validity evidence has been obtained — real platform integration cannot be claimed from controlled tests.
+
+### Actively choosing the browser and profile
+
+Choose **Private platform · Browser**, first pick Chrome, Edge, Brave, Chromium, or Firefox, then an explicit profile, and finally click **Verify and save**. Profile discovery reads only the chosen browser's metadata; it never scans every browser's login state nor auto-verifies candidates. DeepSeek's actual read queries only the chosen profile's exact `https://platform.deepseek.com` origin and `userToken` key — never cookies, other providers, or refresh tokens. Read-only database locks, access denials, unsupported formats, vanished profiles, and expired sessions display separately — never switching to another source or treated as a zero balance.
+
+The profile dropdown supports typed queries that actually narrow the visible candidates, highlighting matched fragments with the theme's list-match foreground color and a semi-bold weight. The query itself neither submits a selection nor changes the saved source; after confirming a candidate, continue to **Verify and save**. Escape cancels the sheet and restores focus, keeping the previously committed selection. Shorter fixed lists such as providers and browsers get no search box; global search behavior is unchanged.
+
+Chromium-family browsers on Windows/macOS support the current LevelDB LocalStorage; recovery happens in an in-memory file system, writing no secret database temporary copies. Firefox supports the current per-origin SQLite, UTF-8/UTF-16, and Snappy compression, preserving the read semantics of committed WALs. Safari, Firefox container origins, and Chromium's new SQLite LocalStorage backend are unsupported — system protections are never bypassed; browser version changes may make import unavailable, in which case use a manual session.
+Chromium LevelDB in-memory recovery accepts at most 512 recovery files, 16 MiB per file, 64 MiB total. The manifest is checked before reading, and during copying the budget is re-enforced against actually read bytes with file lengths verified; file growth, metadata mismatches, or over-limit all show a read failure — the limits are never bypassed just because the target token is tiny, and database material is never written to temporary disk.
+
+Browser tokens stay in memory only for the duration of the request; the material type cannot be serialized or debug-printed and is released when the request ends — never written to the system credential store, configuration, snapshots, logs, or temporary files. Persistence contains only the browser, profile ID/display name, and a SHA-256 binding fingerprint of the path and original token — no raw paths or tokens. Every refresh re-reads the same profile; the background never requests system permissions; when the source or token changes, an active re-import is conservatively required — another account is never silently accepted when the same provider identity cannot be confirmed.
+
+Real browser import requires the user's explicit authorization of the target browser, profile, and platform account. This development round used only temporary LevelDB/SQLite samples and loopback HTTP, and was not authorized to read real browsers or query real DeepSeek platform accounts; actual Windows/macOS browsers, the system credential store, and real platform queries still require separate acceptance.
+
+## Kimi Code and Command Code
+
+Both providers' accounts reuse the desktop-local account, credential-store, proxy, failed-replacement protection, and page-visible refresh lifecycle described above. The authentication source never changes because of the current SSH workspace, read failures, or API failures. The API-key usage endpoints are all private interfaces used by first-party clients and may change with provider versions; local controlled-response tests do not equal real-account acceptance.
+
+### Kimi Code
+
+After choosing **Kimi Code**, you can use an API key, a manual web session, or an explicitly chosen browser LocalStorage. The API key fixedly requests `GET https://api.kimi.com/coding/v1/usages` and `/me`; this is not Kimi Open Platform's inference-balance endpoint. Per the first-party [`@moonshot-ai/kimi-code@2.2.0`](https://unpkg.com/@moonshot-ai/kimi-code@2.2.0/dist/main.mjs) fields, `limit_5h`, `limit_7d`, `limit_month_total`, and `limit_month_code` are kept separately, showing used/remaining percentages and their respective reset times; missing items stay unknown — never inferred as zero or fully available.
+
+The web session is sent only to `https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats`; the method and fields were verified against the [first-party request descriptor](https://statics.moonshot.cn/kimi-web-seo/assets/request-zVfD9fT_.js) and the web call site — the third-party legacy `GetUsages` assumption is not reused, and the session is never redirected to the API-key endpoint. Manual input accepts a bare `access_token`, `access_token=…`, a Bearer value, or JSON containing only `access_token` and an optional `msh_user_id` — never a whole storage export containing refresh tokens. After successful verification, only the needed access token is saved.
+
+For the browser, pick the brand and profile first, then actively verify; only the exact origin `https://www.kimi.com`'s `access_token` and optional `msh_user_id` are read. The first-party web token module evidence is the [CN token module](https://statics.moonshot.cn/kimi-web-seo/assets/token-MisPoNr1.js). `refresh_token` is never read, the browser login state is never refreshed, the `kimi-auth` cookie is never read, and no other profile is switched to. When no verifiable identity exists, unknown is stated explicitly — a local display name never impersonates a confirmed identity. Browser material enters neither the credential store nor metadata; after the source token or identity changes, an active re-import is required.
+
+The API-key `boosterWallet` displays separately from the four quota types. The first-party CLI divides `balance.amount`/`amountLeft` by `1e6` to get "cents" (positive values under one cent display as one cent), then shows amounts per currency; `monthlyChargeLimit.priceInCents` and `monthlyUsed.priceInCents` are already in cents and are never divided by `1e6` again. The booster-pack balance/total and the enabled monthly spending limit and monthly usage display separately; missing balances stay unknown — the upstream CLI's zero-value fallback is never copied.
+
+The web-returned Kimi/Code 5-hour and 7-day windows display independently; subscription balance, granted balance, and booster-pack wallet keep their own semantics, names, and expiry times — balance expiry never impersonates a window reset time, and different pools or currencies never add together. `overdrawn` is presented as-is as the over-quota state — a successful request never masks a provider overdraft.
+
+The web `Balance.amount`/`amount_left` int64 raw values and the `unit` enum display additionally, with no float conversion and no fixed-point guessing; `UNIT_COUNT`, `UNIT_CREDIT`, `UNIT_CURRENCY`, and unknown units never merge. The first-party web itself mainly consumes the used ratio and gives no conversion contract between these raw fields and historical costs, so they display as-is — never passed off as directly summable Credits or monetary balances.
+
+### Command Code
+
+The API key is the primary authentication, requesting — per the first-party [`command-code@1.84.0`](https://unpkg.com/command-code@1.84.0/dist/cli.mjs) — `https://api.commandcode.ai/alpha/whoami?limits=1` to verify user identity, and for the returned optional organizations `/alpha/billing/credits?orgId=…` and `/alpha/billing/subscriptions?orgId=…`. The account card monitors only the three subscription quotas — **5-hour, weekly, monthly**: each row's right side shows only the verifiable remaining percentage, with no remaining-Credit counts attached; below remain the real used, cap, used percentage, and reset time. When no valid remaining value or positive cap exists, the right side shows unknown — never zero-filled. `/alpha/usage/summary` is no longer requested; purchased/granted balances, request counts, billing costs, Sandbox minutes, and organization model limits are not shown and are not prerequisites for a successful refresh. Existing accounts and authentication sources are preserved; extra monitored items in old snapshots are removed on load.
+
+The 5-hour and weekly quotas come from `windowLimits.fiveHour`/`weekly`'s `used`, `cap`, and `resetAt`; the monthly remaining comes from `credits.monthlyCredits`, and the reset from the subscription's `currentPeriodEnd`. That response has no verified monthly-cap field, so a monthly cap and percentage show only when the subscription is `active` and the `planId` exactly matches the first-party CLI's `getPlanTotalCredits` plan table: GOAT (`individual-goat`) is 70 Credits, and other known plans follow their own quotas in the same release artifact — never guessed by name prefix. Unknown plans, missing subscription status, or missing usage fields stay unknown; purchased/granted balances never join the limits, monthly caps are never derived from unverified fields like `monthlyCreditsGranted`, and nothing is zero-filled or faked as one hundred percent. Window rules: [first-party usage-limits notes](https://commandcode.ai/docs/resources/usage-limits).
+
+After adding a Command Code API-key account, click **Set up session enhancement** and choose a manual session or a browser source. A manual source is one session cookie's `name=value` explicitly copied from your own authorized login request to that site; a whole cookie string, cURL, or API key is not accepted as a session. For a browser source, explicitly pick the browser, then the profile, then confirm verification; profile discovery reads only the chosen browser's metadata — it never scans sessions or picks an account for you. First verify the session identity against `GET https://api.commandcode.ai/auth/get-session`; only when `user.id` matches the primary API-key `whoami.user.id` does it query `GET https://api.commandcode.ai/internal/billing/subscriptions` and merge the plan/cycle. The subscription response is never assumed to have a `userId`. Both enhancement requests send only the chosen cookie — never the API key.
+The identity endpoint and base URL come from the [first-party auth client](https://commandcode.ai/assets/auth-client-DR7oY-YF.js)'s `baseURL=https://api.commandcode.ai/auth` and the [root session identity read](https://commandcode.ai/assets/root-CycwDi3N.js); the billing endpoints, GET, cookie credentials, and `{success,data}` wrapper come from the [first-party constants](https://commandcode.ai/assets/constants-oAoFBSr8.js) and the [first-party subscription hook](https://commandcode.ai/assets/use-legacy-pro-status-B1iLcEZv.js). Private interfaces do not equal a public third-party support guarantee.
+
+Browser enhancement also requires the **exact session cookie name** — name only, never the value; that name is a non-secret source selector, saved for refreshing the same source later. Only host-only `api.commandcode.ai` or domain cookies `.api.commandcode.ai`/`.commandcode.ai` applicable to `api.commandcode.ai` are read; the apex host-only `commandcode.ai`, `www.commandcode.ai`, or lookalike malicious domains are never read. A missing name, same-name scope ambiguity, expiry, lock, or permission denial all fail explicitly — no other cookie names or profiles are tried.
+
+Framework default names cannot be treated as server-side facts: the [first-party auth client](https://commandcode.ai/assets/auth-client-DR7oY-YF.js) carries BetterAuth client version `1.6.23` but no public server-side cookie configuration. The [official release package's createCookieGetter](https://unpkg.com/better-auth@1.6.23/dist/cookies/index.mjs) and the [BetterAuth cookie docs](https://better-auth.com/docs/concepts/cookies) show that the default `${prefix}.session_token` and the HTTPS `__Secure-` prefix can be rewritten by `advanced.cookiePrefix`, `advanced.cookies.session_token.name`, or `advanced.useSecureCookies`; the client version also does not prove the server version is identical. Anonymous `get-session` returns no `Set-Cookie` with a verifiable name, so this entry prefills no default name and builds no guessed whitelist. Automatic name recognition still lacks first-party server-side actual configuration or user-authorized real `Set-Cookie` evidence; the explicit-name entry never requires Lyrel to research or scan your real browser.
+
+Manual enhancement saves to a standalone system credential slot only after both identity and billing queries succeed. Browser enhancement uses a separate non-secret source reference; the cookie lives in request-scoped memory only and never touches the manual credential-save path; the source reference contains no raw paths or cookies. Manual and browser enhancements replace each other but never replace the primary API key; after successfully switching to the browser, the account's old manual-enhancement slot is cleaned up. Failure, identity mismatch, or save failure keeps the old source. While visible, every refresh re-reads the same profile and re-matches the provider identity first — cookie rotation under the same identity is allowed, and accounts never switch silently. Enhancement failures are listed separately while the successfully queried primary API quotas still display — stale enhancement results never masquerade as the latest complete data. Removal deletes only the local account's own primary/enhancement slots; late results after cancellation, source replacement, page close, or deletion cannot bind a browser source, resurrect the account, or restart polling.
+
+Real provider accounts, the Windows/macOS system credential store, and real browser reads were not authorized for this ticket, so they remain unaccepted items; no provider authentication requests were sent, and no real user browser was read or system permission requested.
+## StepFun Plan and Xiaomi MiMo usage accounts
+
+Choose **StepFun Plan** or **Xiaomi MiMo** under **Provider**. Both use console private sessions and offer no nonexistent API-key query entry; no inference endpoints are requested, no keys are hunted from agent configurations, and historical costs are never auto-reconciled. The page shows the query targets and required fields; private web interfaces may change with provider upgrades.
+
+### Manual session: verify first, then save safely
+
+- StepFun: copy the decoded `Oasis-Token` from your own logged-in `https://platform.stepfun.com` Network request headers, and `web_id` from the same site's LocalStorage, then paste as `Oasis-Token=…; Oasis-Webid=…`. `Oasis-Webid` is an HTTP request header, not a same-named cookie, and is never derived from the JWT `device_id`. Browser import strictly decodes the cookie's token, then sends the official Oasis headers and the minimal token cookie. Only the host Dashboard's `QueryStepPlanRateLimit`, `UserInfo`, and `GetStepPlanStatus` are requested, using ConnectRPC JSON; `UserInfo.uid` is the identity, and the session is never treated as an official inference API key.
+- MiMo: copy `api-platform_serviceToken` (manual input also accepts the field alias `serviceToken`) and `userId` from your own logged-in `https://platform.xiaomimimo.com` session, pasted as `api-platform_serviceToken=…; userId=…`. Only that host's `/api/v1/balance`, `/api/v1/userProfile`, `/api/v1/tokenPlan/detail`, and `/api/v1/tokenPlan/usage` are requested. The identity must match `userProfile.userId` — another account's balance is never saved into the current source.
+
+Only the session fields each provider needs are kept; duplicate fields, cross-provider fields, and header injection are rejected. The minimal material enters lyrel's own system credential slots only after successful verification. Replacement verifies first, then writes the new slot; authentication, permission, credential-store, or local-save failures overwrite neither the old source nor the old snapshot. Rename, enable/disable, single/full refresh, the page-visible refresh cadence, and local removal reuse the same account pipeline.
+
+### Actively choosing the cookie source
+
+After choosing a browser source, explicitly pick the browser and profile, then click **Verify and save** to read the chosen source. Only the cookie's provider domain, name, expiry, request path, and unpartitioned context are queried; other sites' sessions are never read, same-named ambiguous cookies are never merged, and profiles never auto-switch.
+StepFun additionally reads, from the chosen profile only, the exact `https://platform.stepfun.com` LocalStorage `web_id`; a same-named `Oasis-Webid` cookie or JWT claim cannot substitute for this source.
+
+- Firefox: reads `cookies.sqlite` directly, read-only, respecting locks and committed WALs; browser cookies are never copied to temporary disk files.
+- Windows Chromium-family: supports legacy same-user DPAPI row ciphertext, plus `v10`/`v11` AES-GCM with the `DPAPI` master key in `Local State`; domain-hash verification applies for schema v24 and above. Uses `CRYPTPROTECT_UI_FORBIDDEN` — no authorization popups. App-Bound Encryption or `v20` is explicitly refused — no browser injection, no privilege escalation, no policy changes, no guiding users to disable protection. Format changes, locks, or decryption failures display explicitly; you can switch to a manual session or a supported Firefox profile.
+- macOS Chromium-family: active import may invoke the official Keychain authorization to read the corresponding browser's Safe Storage; refresh fixedly uses `kSecUseAuthenticationUISkip` — authorization never pops up in the background. Refusal or re-authorization needed fails explicitly; the keychain is never unlocked and ACLs never change.
+- macOS Safari: only after explicitly choosing the Safari source and confirming, it tries reading the selected legacy `Cookies.binarycookies`. That binary format has no public Apple specification, so parsing is bounded best-effort — not guaranteed for every modern Safari profile/version; unrecognizable input fails explicitly with no fallback to other browsers or sources. A system-denied read explicitly notes the Full Disk Access limitation; Lyrel never modifies privacy settings or auto-requests Full Disk Access. The system has no FDA file-read mode guaranteed UI-free, so the background refuses to re-read Safari — an active user re-import is required; existing authorization cannot be used to infer future accesses will never prompt.
+
+Browser material stays in memory only for the request duration — never entering the credential store, configuration, snapshots, logs, or temporary files. Only the browser/profile's non-secret reference and the source-binding fingerprint are saved; every refresh re-reads the same source, and material rotation or identity change conservatively requires an active re-import. Closing the page starts no new periodic requests.
+
+Active cookie import, replacement, and Command Code enhancement carry the current form's revocable authorization. After cancellation, source switching, or leaving the page, even if profile/SQLite reads have started, the actual Keychain/protected-file boundary re-checks the generation; invalidated requests no longer trigger system authorization nor save late material. Background refresh never holds interactive authorization.
+
+### Quota semantics and acceptance boundaries
+
+StepFun distinguishes request windows from Credit plans by `plan_family`; direct remaining ratios, Credit quota pools, resets, and expiries display separately — different units never add together. MiMo's account total balance, cash, granted, frozen, and Token Plan are kept separate; server-provided amounts and currencies are preserved, and a missing currency uses the corresponding CNY/USD only when `userProfile.idc` determines the region. The first-party structure of `tokenPlan/usage` is `data.usage.items[]`, not `monthUsage`; each pool's name, used, cap, and unit are listed separately. `currentPeriodEnd` is a UTC expiry time and never impersonates a fixed monthly reset. Missing values, unknown balances, or unavailable plans are never zero-filled or hundred-percent-filled; failures keep the timed old snapshot.
+
+StepFun contract verification comes from the [official SDK bundle](https://platform.stepfun.com/_next/static/chunks/28300-12e20e884619af74.js), the [Connect/protobuf runtime](https://platform.stepfun.com/_next/static/chunks/40714-0dc15cb8037b0613.js), and the [usage page](https://platform.stepfun.com/_next/static/chunks/app/(dashboard)/account-overview/page-e82dc4ae140e2d0f.js): actual JSON fields use camelCase, and enums are usually string names; parsing also tolerates proto field names and numeric enums. Window/quota-pool timestamps are Unix seconds; the subscription `expiredAt` and bucket `expireAt`/`nextResetAt` are kept separately.
+
+MiMo contract verification comes from public source of the [official console main bundle](https://platform.xiaomimimo.com/static/main.f2b8e14e661a38ce.chunk.js), the [balance page](https://platform.xiaomimimo.com/static/904.6fb4d0fff1570f70.chunk.js), and the [plan page](https://platform.xiaomimimo.com/static/279.8ef7328eee268de2.chunk.js). Static source and isolated real-format SQLite/controlled HTTP can only prove the corresponding deterministic paths; no real browser was read, no real-account authentication requests were sent, and macOS on-device Keychain allow/deny and background silence were not verified. Both providers' authorized-account manual/browser real queries, the system credential store, and the cross-platform matrix all remain unaccepted — builds or controlled responses cannot claim otherwise.

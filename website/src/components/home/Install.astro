@@ -1,0 +1,71 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+const copy = {
+  zh: {
+    heading: '快速安装',
+    releases: 'https://github.com/dlivxpr/lyrel/releases',
+    rows: [
+      {
+        platform: 'macOS',
+        note: 'Apple 芯片 DMG，GUI 需要 macOS 15 或更新版本；当前为 ad-hoc 签名、未经 Apple 公证，不提供 Intel 构建。',
+      },
+      {
+        platform: 'Windows',
+        note: 'x86_64 安装程序或便携 ZIP，未签名；侧面板「浏览器」与 draw.io 需要系统 WebView2 Runtime；ARM64 设备经 x64 模拟运行。',
+      },
+      {
+        platform: 'Linux',
+        note: '不提供桌面 GUI；headless lyrel-server 与 CLI 可用，Linux 主机也可作为 SSH 远程工作区目标。',
+      },
+    ],
+    more: '完整安装与源码构建说明',
+  },
+  en: {
+    heading: 'Quick install',
+    releases: 'https://github.com/dlivxpr/lyrel/releases',
+    rows: [
+      {
+        platform: 'macOS',
+        note: 'Apple Silicon DMG; the GUI requires macOS 15 or later. Builds are ad-hoc signed and not notarized; no Intel build.',
+      },
+      {
+        platform: 'Windows',
+        note: 'x86_64 installer or portable ZIP, unsigned; the side-panel browser and draw.io require the system WebView2 Runtime; ARM64 devices run through x64 emulation.',
+      },
+      {
+        platform: 'Linux',
+        note: 'No desktop GUI; the headless lyrel-server and CLI are supported, and Linux hosts work as SSH remote-workspace targets.',
+      },
+    ],
+    more: 'Full installation and source-build instructions',
+  },
+}[locale];
+---
+
+<section class="lh-section">
+  <h2 class="lh-h">{copy.heading}</h2>
+  <p class="lh-lead">
+    <a href={copy.releases}>GitHub Releases</a>
+    {locale === 'zh' ? ' 提供 stable 安装包与 SHA-256 校验和。' : ' hosts the stable installers and SHA-256 checksums.'}
+  </p>
+  <dl class="lh-install">
+    {
+      copy.rows.map((row) => (
+        <div class="lh-install-row">
+          <dt>{row.platform}</dt>
+          <dd>{row.note}</dd>
+        </div>
+      ))
+    }
+  </dl>
+  <p class="lh-more">
+    <a href={homeHref(locale, '/getting-started/installation/')}>{copy.more}</a>
+  </p>
+</section>

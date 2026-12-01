@@ -1,0 +1,345 @@
+/* Lyrel homepage (#500) — bespoke editorial minimalist layout.
+   Colors come only from the Starlight tokens defined in custom.css
+   (paper-and-ink design system); no shadows, gradients, or glow. */
+
+/* Widen the splash container for the homepage canvas; falls back to the
+   default content width in browsers without :has(). */
+.sl-container:has(.lh-home) {
+  max-width: 72rem;
+}
+
+.lh-home {
+  --lh-hairline: var(--sl-color-hairline);
+  --lh-hover-surface: var(--sl-color-bg-sidebar);
+}
+
+/* --- Hero ------------------------------------------------------------ */
+/* The hero is a Starlight component override rendered above the markdown
+   content (direct child of .sl-container), so its rules are scoped to
+   .lh-hero rather than .lh-home. */
+
+.lh-hero {
+  margin-top: 1.5rem;
+}
+
+.lh-hero .lh-hero-title {
+  margin: 0;
+  max-width: 46rem;
+  font-size: clamp(2.25rem, 5vw, 3.5rem);
+  font-weight: 650;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  color: var(--sl-color-white);
+}
+
+.lh-hero .lh-hero-sub {
+  margin: 1.25rem 0 0;
+  max-width: 40rem;
+  font-size: 1.125rem;
+  line-height: 1.7;
+  color: var(--sl-color-gray-2);
+}
+
+.lh-hero-entries {
+  margin-top: 2rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 2.5rem;
+}
+
+.lh-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.lh-hero .lh-entry-label {
+  font-size: 0.8125rem;
+  color: var(--sl-color-gray-3);
+}
+
+.lh-hero .lh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0 1.25rem;
+  border-radius: 8px;
+  font-size: 0.9375rem;
+  font-weight: 550;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.lh-hero .lh-btn-primary {
+  background: var(--sl-color-accent);
+  color: var(--sl-color-bg);
+}
+
+.lh-hero .lh-btn-primary:hover {
+  background: var(--sl-color-accent);
+  color: var(--sl-color-bg);
+  filter: brightness(1.1);
+}
+
+.lh-hero .lh-btn-outline {
+  border: 1px solid var(--sl-color-gray-5);
+  color: var(--sl-color-white);
+}
+
+.lh-hero .lh-btn-outline:hover {
+  background: var(--lh-hover-surface, var(--sl-color-bg-sidebar));
+  color: var(--sl-color-white);
+}
+
+/* --- Showcase -------------------------------------------------------- */
+
+.lh-showcase {
+  /* .sl-container adds 1.5rem between the hero override and the content. */
+  margin: 2rem 0 0;
+}
+
+.lh-showcase-frame {
+  border: 1px solid var(--lh-hairline);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--sl-color-bg);
+}
+
+.lh-home .lh-showcase-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  border: 0;
+}
+
+/* Exactly one of the pair is visible. Dark is the default theme (custom.css),
+   so the light image stays hidden unless [data-theme='light'] is set. The
+   hide rules repeat the .lh-home scope and come after the base rule so they
+   win the cascade in every theme. */
+.lh-home .lh-showcase-img-light {
+  display: none;
+}
+
+:root[data-theme='light'] .lh-home .lh-showcase-img-light {
+  display: block;
+}
+
+:root[data-theme='light'] .lh-home .lh-showcase-img-dark {
+  display: none;
+}
+
+.lh-home .lh-showcase-caption {
+  margin: 0.75rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--sl-color-gray-3);
+}
+
+/* --- Sections -------------------------------------------------------- */
+
+.lh-section {
+  margin-top: 4.5rem;
+}
+
+.lh-home .lh-h {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--sl-color-white);
+}
+
+.lh-home .lh-lead {
+  margin: 0.75rem 0 0;
+  color: var(--sl-color-gray-2);
+}
+
+.lh-home .lh-lead a,
+.lh-home .lh-more a,
+.lh-home .lh-colophon a {
+  color: var(--sl-color-text-accent);
+  text-decoration: none;
+}
+
+.lh-home .lh-lead a:hover,
+.lh-home .lh-more a:hover,
+.lh-home .lh-colophon a:hover {
+  text-decoration: underline;
+}
+
+/* --- Quick install ---------------------------------------------------- */
+
+.lh-home .lh-install {
+  margin: 1.5rem 0 0;
+  padding: 0;
+}
+
+.lh-install-row {
+  display: grid;
+  grid-template-columns: 8rem 1fr;
+  gap: 0.5rem 1.5rem;
+  padding: 1rem 0;
+  border-top: 1px solid var(--lh-hairline);
+}
+
+.lh-install-row:last-child {
+  border-bottom: 1px solid var(--lh-hairline);
+}
+
+.lh-home .lh-install dt {
+  margin: 0;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.lh-home .lh-install dd {
+  margin: 0;
+  line-height: 1.65;
+  color: var(--sl-color-gray-2);
+}
+
+@media (max-width: 40rem) {
+  .lh-install-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.lh-home .lh-more {
+  margin: 1rem 0 0;
+  font-size: 0.9375rem;
+}
+
+/* --- Capability matrix ------------------------------------------------ */
+
+.lh-caps {
+  margin-top: 1.5rem;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-top: 1px solid var(--lh-hairline);
+  border-left: 1px solid var(--lh-hairline);
+}
+
+.lh-home .lh-cap {
+  display: block;
+  padding: 1.25rem;
+  border-right: 1px solid var(--lh-hairline);
+  border-bottom: 1px solid var(--lh-hairline);
+  text-decoration: none;
+}
+
+.lh-home .lh-cap:hover {
+  background: var(--lh-hover-surface);
+}
+
+.lh-cap-name {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.lh-cap-line {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--sl-color-gray-3);
+}
+
+@media (max-width: 50rem) {
+  .lh-caps {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 34rem) {
+  .lh-caps {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --- Documentation sections ------------------------------------------- */
+
+.lh-sections-grid {
+  margin-top: 1.5rem;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--lh-hairline);
+  border: 1px solid var(--lh-hairline);
+}
+
+.lh-home .lh-section-card {
+  display: block;
+  padding: 1.25rem;
+  background: var(--sl-color-bg);
+  text-decoration: none;
+}
+
+.lh-home .lh-section-card:hover {
+  background: var(--lh-hover-surface);
+}
+
+.lh-section-card-name {
+  display: block;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.lh-section-card-line {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--sl-color-gray-3);
+}
+
+@media (max-width: 50rem) {
+  .lh-sections-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 34rem) {
+  .lh-sections-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --- Community --------------------------------------------------------- */
+
+.lh-community-links {
+  margin-top: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 2rem;
+}
+
+.lh-home .lh-community-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-weight: 550;
+  color: var(--sl-color-text-accent);
+  text-decoration: none;
+}
+
+.lh-home .lh-community-links a:hover {
+  text-decoration: underline;
+}
+
+.lh-ext {
+  flex-shrink: 0;
+}
+
+.lh-home .lh-colophon {
+  margin: 2rem 0 0;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--lh-hairline);
+  font-size: 0.8125rem;
+  line-height: 1.7;
+  color: var(--sl-color-gray-3);
+}

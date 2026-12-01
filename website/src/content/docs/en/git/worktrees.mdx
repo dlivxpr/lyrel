@@ -1,0 +1,141 @@
+---
+title: "Worktrees"
+description: "One checkout per task: create a new branch, finish setup, and hand it to an agent — in a single dialog."
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Running two agents in the same repository makes them fight over the working tree. Git worktrees solve this, and lyrel reduces the whole process to one dialog:
+create the checkout, prepare it to run, then start an agent inside it.
+
+## Switching checkouts
+
+Open the branch menu at the top of the Changes tool, or the "checkout name / branch" menu in the bottom bar, then expand **Worktrees**. The submenu opens to the right first, and to the left when space runs out. Both places offer **New Worktree** at the top, with the repository's existing checkouts listed directly below a separator and the current checkout marked with a checkmark. Long names and paths are ellipsized, same-named checkouts can be told apart by path, and detached HEADs are listed too. The bottom bar's green `+added` and red `−deleted` show the actual line counts; clicking them only opens Changes.
+
+When you pick a worktree, lyrel first focuses a terminal pane already in that worktree within the current workspace, including panes started from a subdirectory. Otherwise it opens a new terminal tab at the checkout root on the owning Host. This never sends `cd` to the original pane, never changes running processes, and never checks out another branch in the original directory.
+
+**View Files** in the bottom bar opens the local directory of the current terminal pane in the system file manager. When the terminal sits in a subdirectory of a checkout, that subdirectory opens. Files on SSH hosts can be browsed in the side panel's Files tool.
+
+<a id="creating-one"></a>
+## Creating a worktree
+
+**New Worktree** can be opened from the Worktrees submenu, Search Everywhere, the tab right-click menu, and the application menu. It asks for the following.
+
+| Field | Default |
+|---|---|
+| **Worktree Name** | A fresh name not used by any branch, directory, or removed worktree |
+| **New Branch** | Same as the worktree name, editable |
+| **Start From** | The remote's default branch (`origin/main`), fetched first; the current branch when there is no remote |
+| **Start** | A dropdown: Shell or any agent on this machine — the last used option is preselected |
+| **Task** | The first task for the agent's native interactive interface; see each product's integration notes for capabilities and limits |
+
+Every field is prefilled with a suggested value that you can accept as-is or overwrite by typing.
+
+<Aside type="caution">
+  **Kimi Code initial tasks are not available yet.** Verified against the official `@moonshot-ai/kimi-code@2.2.0`:
+  `--prompt` enters non-interactive mode and cannot replace the native TUI. lyrel has not verified a public readiness protocol that delivers a task to the native TUI exactly once; if you specify Kimi with a non-empty task, lyrel reports an explicit error before creating the worktree or pane — it never starts an empty session after dropping the task, nor injects input into an existing pane. Leaving the task empty still launches native Kimi with the original configuration.
+  This is not a claim that the initial-task feature is complete.
+</Aside>
+
+After you confirm, lyrel creates the worktree, copies what `.worktreeinclude` specifies, opens a tab inside it, runs `.lyrel/setup` first, and then starts the agent.
+The [sidebar](https://github.com/dlivxpr/lyrel/blob/main/docs/window/sidebar.mdx) groups it under the same repository as the parent checkout and shows its independent branch.
+
+The first task and the working-directory command are rendered for the default shell reported by the target Host, never guessed from the platform the GUI runs on.
+For example, a Windows desktop connected to a Linux Host uses the remote shell's argument quoting and execution syntax — it does not send PowerShell's `& omp`/`& hermes`.
+When the target's default shell cannot be determined, lyrel reports an explicit error before creating the worktree; the task is still submitted as a single native interactive task.
+
+The new branch does not track `origin/main`: the first `git push -u` pushes to a branch of the same name.
+
+<a id="files-a-checkout-needs-worktreeinclude"></a>
+## Files a checkout needs: `.worktreeinclude`
+
+A fresh checkout contains nothing Git ignores — no `.env`, no local settings.
+List the files you need in `.worktreeinclude` at the repository root, using gitignore syntax:
+
+```
+.env
+.env.local
+config/local/*.json
+```
+
+A file is copied only when its path matches a rule **and** Git ignores it.
+
+Where the file system supports it (APFS on macOS; btrfs and XFS on Linux), copying uses copy-on-write: the copied directory takes no extra disk space until either side changes.
+No symlinks are created, because two checkouts sharing one dependency tree would interfere with each other the moment their lockfiles diverge.
+On a remote machine, these files travel through the connection with a 64 MB total cap — enough for configuration files, not for `node_modules`.
+
+<a id="making-it-runnable-lyrelsetup"></a>
+## Making it runnable: `.lyrel/setup`
+
+Commit an executable file at `.lyrel/setup` — any language works, as long as it has a shebang — and every new worktree runs it in its first tab, before the agent starts.
+Install dependencies in this script instead of copying them:
+
+```sh
+#!/bin/sh
+set -e
+pnpm install
+echo "PORT=$LYREL_PORT" > .env.local
+```
+
+| Variable | Value |
+|---|---|
+| `LYREL_ROOT_PATH` | The main checkout |
+| `LYREL_WORKTREE_PATH` | The new worktree |
+| `LYREL_WORKTREE_NAME` | The worktree's directory name |
+| `LYREL_PORT` | The first port of a ten-port suggested range computed from the worktree path |
+
+The same path yields the same port range. Ranges of different paths can overlap, and other processes may already occupy those ports. Check actual usage before starting a dev server.
+The setup script and the agent are chained with the target shell's conditional-execution syntax (`&&` on POSIX): if setup fails, the agent does not start, and the error stays on screen.
+
+The script is code in your repository, so lyrel asks for confirmation before its first run, and again every time its content changes.
+Without a setup script, the dialog suggests a setup command from your lockfile (`pnpm install`, `uv sync`, and so on).
+Setup scripts run on macOS and Linux; Windows worktrees skip this step.
+
+<a id="where-they-go"></a>
+## Where they go
+
+Worktrees live inside the repository:
+
+```
+<repo>/.lyrel/worktrees/<name>
+```
+
+That directory is listed in `.git/info/exclude`, so it never shows up in `git status`, while `.lyrel/setup` next to it remains committable.
+
+<a id="removing-one"></a>
+## Removing a worktree
+
+Expand **Worktrees → Remove from Disk** and choose the checkout to remove. Unused linked checkouts can be removed, including ones created outside lyrel. Same-named checkouts are distinguished by full path. After confirmation, Git unregisters and deletes the directory. The main checkout cannot be removed; removal is also blocked while a pane is still using the checkout, unsaved documents exist inside it, or it cannot be verified on the owning Host.
+
+The confirmation box shows the target path and the branch cleanup rule. A clean checkout uses Git's ordinary deletion; with uncommitted changes, you must explicitly choose **Save Recovery and Remove**. lyrel re-verifies before deleting, and if the checkout or its clean/dirty state has changed, confirmation is required again. Cancelling modifies neither files nor branches.
+
+Recovery references are saved under `refs/lyrel/trash/` in the same repository, and existing references are never overwritten. A clean checkout's reference points to its last commit; a dirty checkout's reference points to a recovery commit containing the working files and untracked files, whose second parent preserves the staged content. If saving the snapshot fails, the checkout is not deleted and no branch is cleaned up. Move Git-ignored local data out first: even though `git status` hides such files by default, lyrel will not remove a checkout that contains them. On conflicts, submodules, or paths that cannot be saved safely, recovery also fails and blocks the removal.
+
+The notification reports the checkout deletion result, the actual recovery reference, and the branch result separately. Git only attempts a safe branch deletion and never forces it; a detached HEAD involves no branch. In the same repository on the owning Host, open the recovery commit with `git worktree add --detach <new-directory> <recovery-ref>`, or read a specific file's original content with `git show <recovery-ref>:<file-path>`.
+
+The original removal entry is also available when closing a lyrel-created worktree tab:
+
+- **Worktree clean** — choose *Remove Worktree* or *Keep*.
+- **Worktree has uncommitted changes** — the dialog says so explicitly, and removal happens only if you choose *Discard Changes and Remove*.
+
+The old entry tries to save a recovery reference under `refs/lyrel/trash/`. With uncommitted changes, a failed save blocks the deletion. A clean worktree may still be removed even if the save fails. If a recovery reference was produced, open the recovery commit with the actual reference as described above. A duplicate-named reference may carry a numeric suffix.
+
+Only merged branches are deleted; otherwise lyrel notes that the branch was kept.
+*Keep* leaves the worktree on disk, and you can find it later with `lyrel worktree ls`.
+
+<a id="from-the-command-line"></a>
+## From the command line
+
+```bash
+lyrel worktree new --agent opencode --task "fix the flaky login test"
+lyrel worktree ls
+lyrel worktree rm quiet-otter
+```
+
+See the [CLI reference](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#worktree--one-checkout-per-task).
+
+<Aside type="tip">
+  Pair this with [agent sessions](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx): give each agent its own worktree, and two independent agent instances can work in the same repository without touching each other's files.
+</Aside>

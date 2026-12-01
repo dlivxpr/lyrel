@@ -1,0 +1,44 @@
+---
+import '../../styles/home.css';
+import Showcase from './Showcase.astro';
+import Install from './Install.astro';
+import Capabilities from './Capabilities.astro';
+import Sections from './Sections.astro';
+import Community from './Community.astro';
+
+interface Props {
+  locale?: 'zh' | 'en';
+  /** Drop-in slots for real desktop screenshots, see README.md. */
+  showcaseLight?: string;
+  showcaseDark?: string;
+  showcaseAlt?: string;
+  showcaseWidth?: number;
+  showcaseHeight?: number;
+}
+
+const {
+  locale = 'zh',
+  showcaseLight,
+  showcaseDark,
+  showcaseAlt,
+  showcaseWidth,
+  showcaseHeight,
+} = Astro.props;
+---
+
+{/* not-content: exempt the homepage from Starlight's markdown sibling-margin
+    rules so CTA rows and hairline grids stay aligned (see home.css). */}
+<div class="lh-home not-content">
+  <Showcase
+    locale={locale}
+    light={showcaseLight}
+    dark={showcaseDark}
+    alt={showcaseAlt}
+    width={showcaseWidth}
+    height={showcaseHeight}
+  />
+  <Install locale={locale} />
+  <Capabilities locale={locale} />
+  <Sections locale={locale} />
+  <Community locale={locale} />
+</div>

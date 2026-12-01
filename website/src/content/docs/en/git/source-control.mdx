@@ -1,0 +1,103 @@
+---
+title: "Source Control"
+description: "Stage, commit, manage branches, and push from the panel next to your terminal."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The **Changes** tool in the [side panel](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx) (<kbd>⌘ J</kbd>) manages the worktree of the context pane. Switch terminal panes, or enter another repository in that pane, and Changes follows; documents and menus never take over this context.
+
+<a id="changes"></a>
+## Changes
+
+Files are grouped by the status git recognizes:
+
+| Group | |
+|---|---|
+| **Merge Changes** | Files with conflicts, offering *Resolve Conflict* and *Mark as Resolved* actions |
+| **Staged Changes** | What the next commit will include |
+| **Changes** | Modified but not yet staged files |
+| **Untracked** | New files |
+
+Every row offers **Stage Changes**, **Unstage Changes**, **Discard Changes**, and **Open Changes** actions, where **Open Changes** opens the [diff view](/en/git/diffs/). Group headers offer *Stage All Changes*, *Unstage All Changes*, and *Discard All Changes* for the whole group, and destructive actions ask for confirmation first.
+
+<a id="committing"></a>
+## Committing
+
+Type a commit message in the input box at the top, then choose a commit action:
+
+| | |
+|---|---|
+| **Commit** | Commit the staged content |
+| **Commit All** | Stage everything, then commit |
+| **Commit (Amend)** | Replace the previous commit — confirmation is required first, because everyone who has already fetched that commit needs to coordinate the change |
+| **Commit & Push** | Commit, then push |
+| **Commit & Sync** | Commit, then pull and push |
+
+With the cursor in the commit message box, press <kbd>⌘ ⏎</kbd> to commit. A **Stash All** action is available here as well.
+
+Commit drafts are kept per **Host + worktree root**, not per pane or branch name. Switching checkouts, closing the tool tab, or a temporary disconnect does not actively delete drafts; quitting the app does not save them either.
+
+A submitted commit request does not mean the commit succeeded. The existing cleanup rule deletes the draft only when the original repository's HEAD has changed and the input box still holds the exact text that was sent; messages you keep editing during execution are preserved. Validation rejections and Git failures keep the message, and a failure also releases the cleanup state that waits for a HEAD change, so a later unrelated commit cannot accidentally clear the draft. Cancelling the amend confirmation neither closes amend mode nor starts draft cleanup. "Commit & Push/Sync" only continues after a successful commit; on failure or cancellation the follow-up steps do not run.
+
+<a id="branches-and-remotes"></a>
+## Branches and remotes
+
+The branch menu at the top of Changes offers a **Worktrees** submenu below **Push**, shared with the checkout menu in the bottom bar. The submenu can [create or switch worktrees](/en/git/worktrees/), keeping the original terminal's working directory and branch. The branch menu still offers the following actions.
+
+| | |
+|---|---|
+| **Branch list** | Click a branch to check it out. Beyond twelve branches, the list scrolls instead of growing past the window |
+| **New Branch** | Create one here, or from any commit in the history |
+| **Fetch** · **Pull** · **Push** | Each available separately |
+
+The sync button next to it pulls and then pushes; if the branch has no upstream yet, its label becomes **Publish Branch**.
+
+Search Everywhere's **Git** category also offers commit, stage, switch branch, new branch, and sync actions, and you can bind shortcuts to them in Settings.
+
+Hiding the SCM panel does not disable these global commands. After the last consumer leaves, worktree state and file decorations are still reclaimed; when a command needs state, it reads on demand in the background through the corresponding Host, for that command only — it does not re-acquire a resident cache or start watching. A failed read shows an error notification; once the Host connection instance has been replaced, stale reads cannot continue operating. Commit & Push/Sync still run in sequence, each step after the previous one succeeds.
+
+<Aside type="caution">
+  Checking out does not stash your changes for you. If a checkout would overwrite uncommitted changes in the working tree, git refuses the checkout; lyrel shows git's original refusal as a notification instead of bypassing the restriction.
+</Aside>
+
+When the repository is in the middle of an operation — merge, rebase, cherry-pick, revert, bisect, or applying a patch — the panel shows that state instead of pretending everything is normal.
+
+<a id="history"></a>
+## History
+
+Click the *History* section header to open the commit graph: branches drawn as swim lanes, with a filter box, **Current Branch** or **All Branches** options, and *Load more* at the bottom.
+
+**Git: Toggle Commit History** performs the same action from the keyboard. It has no default shortcut and can be bound in **Settings → Keyboard Shortcuts**.
+
+Click a commit to see its details, including the message, parent commits, and the files involved — each file can open the diff view. The commit menu offers:
+
+| | |
+|---|---|
+| **Checkout This Commit** · **Create Branch Here** | Check out the commit, or use it as the starting point of a new branch |
+| **Cherry-Pick** · **Revert Commit** | Apply or undo the commit at the current position |
+| **Reset (Soft / Mixed / Hard)** | Move the branch to this commit — a hard reset asks for confirmation, because commits after it will no longer belong to the branch and uncommitted changes are discarded |
+| **Copy Commit SHA** | |
+
+The History section is collapsed by default and remembers whether you expanded it (`scm_graph_expanded`).
+
+<a id="in-the-sidebar"></a>
+## Status in the sidebar
+
+You can follow the current state without opening the panel: every [sidebar row](https://github.com/dlivxpr/lyrel/blob/main/docs/window/sidebar.mdx) shows its pane's branch plus the worktree's `+N −M` counts, refreshed after `cd` and when commands finish. Click the counts to open the diff overlay.
+
+## SCM state and call interface
+
+The window directly owns one `ScmPanelState`, the single state owner of repository selection, in-tab selection overrides, the commit input box, per-repository drafts, the commit lifecycle, the branch cache, the history graph, and commit details — no new Entity, lock, or generic manager is added. The panel only reads presentation snapshots and submits semantic requests; the workbench provides pane/tab context and keeps configuration persistence, system confirmations, notifications, and cross-capability navigation. Actions, shortcuts, and buttons still go through `ScmIntent` to the existing Git operations.
+
+- Selection is updated through `follow_pane`, `enter_tab`, and `select_repository`; consumers read via `pane_repo` or `active_repo` and never modify selection fields directly.
+- `repository_context`/`RepoKey::context` returns the repository captured by one dispatch, its corresponding `SharedHost`, and the refresh epoch. Unavailable override selections are discarded; Host and root cannot fall back independently. `RepoKey::refresh_epoch` supports reading refresh identity without copying paths; every repository re-subscription and actual refresh assigns an identity that is never reused within the process, so no historical epoch tombstones need to be kept after the last holder exits. Branches, the history graph, and details all use this same interface — no second repository authority is added.
+- `commit_input` handles saving the old repository's text, restoring the new draft, and merging message prefill; the input Entity keeps its identity within the window. `prepare_commit` reuses the visible buttons' validation rules to produce an operation without changing commit state.
+- `commit_dispatched` is called only on actual dispatch; the error callback calls `commit_failed`. Host I/O is still performed by `HostOps`/the existing Git data layer, and destructive confirmations still happen in the window. Draft cleanup stays inside SCM and cannot be triggered from workbench callbacks to delete messages directly.
+- `load_branches` manages per-repository caches and in-flight reads; `load_graph` manages scope, page size, loading/failure state, and result application. The history graph still re-queries a deterministic commit prefix instead of using `--skip`, which moves with references; filtering, sorting, swim lanes, scrolling, and the Load More cap are unchanged. Switching repositories removes the old graph first; switching scope resets page depth; a refresh of the same repository may keep the existing pages, but stale results can never be marked as current.
+- Callbacks for branches and the history graph check the Host, `RepoKey`, refresh epoch, and request generation inside SCM; the history graph additionally checks scope. A stale callback cannot clear a newer request's loading state; failed results keep the existing presentation and retry rules, and Git is not relaunched on every rendered frame. Reopening the same root directory after the last consumer hides, and reconnecting to the same Host/path after a disconnect, can neither accept stale results nor treat stale caches as fresh.
+- Worktree state, file decoration indexes, and refresh records are kept only until the last current consumer leaves: panel, file tree, editor, and GitHub holders are counted per window, current Host, and the actually displayed file-tree root; nothing is reclaimed while other windows or consumers still use it. The file tree maps displayed directories to confirmed worktrees only through the existing `GitStatusCache`; non-repositories or not-yet-discovered directories do not start SCM watching or periodic retries; the ordinary file-tree/repository discovery path is preserved, and a later `git init` confirmed by that discovery enables everything normally. A successful subdirectory probe also confirms the worktree root itself within the same cache, adding no new authority. In steady state it directly borrows the confirmed root and compares it with the single existing holder set, building targets only when ownership changes, and claims new holders before releasing old ones; when nothing changed, observers are not triggered through mutable global access. After the last holder exits or the Host disconnects, state is re-read — no derived state is kept per historical item; stale state reads, watch installations, and queued events cannot flow back in, nor release the new reads after re-subscription. Branch/history/path resolutions kept within the window are cleaned by `ScmPanelState` itself against live Hosts, without relying on already-reclaimed repository epochs to notice a disconnect; commit drafts are still preserved.
+- `open_detail`/`close_detail` and `refresh_detail` manage the detail lifecycle, and `open_graph_commit` also records the selected SHA in the graph. Detail results additionally check the oid, open count, and read identity; closing and reopening the same commit does not accept late results from the previous opening, and loaded details are re-read after the repository lifecycle or refresh identity changes. Commit metadata already in the graph is reused as a seed, so only the file list is read; read failures still distinguish "commit does not exist", "file read failed", and loading, never disguising a failure as zero files. File clicks still open the original diff overlay through the workbench, and destructive actions still go through the original confirmation and error-notification paths.
+- Network operation slots belong to real in-flight writes, not to the visible panel. When the last holder exits, a non-zero count is still kept, and re-subscribing to the same live Host/root keeps sharing the original counter — the concurrency cap cannot be bypassed this way; entries with no holders and a zero count are reclaimed on release or at a later window sync. A real Host disconnect still follows the existing `clear_host` semantics and removes that connection's mappings; an old write's guard holds its own old counter and, once finished, does not release the new slot of the reconnected connection. Slots and pending reads of other Hosts are unaffected.

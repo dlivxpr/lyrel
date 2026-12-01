@@ -1,0 +1,110 @@
+---
+title: "Fonts"
+description: "The bundled default font, fallback chains, ligatures, and why CJK text needs a section of its own."
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+**Settings → Appearance → Terminal text** covers the everyday options; the rest live in
+`config.json`.
+
+| Setting | Default | |
+|---|---|---|
+| **Font family** | Hack | Pick from fonts installed on your system |
+| **Font size** | 15 px | Text size in the terminal grid |
+| **Interface font size** | 16 px | Text size for everything outside the grid (12–24) |
+| **Interface font** | System UI font | The font used for everything outside the grid |
+| **Line height** | 1.4 | A multiple of the font size |
+| **Bold font** / **Italic font** | — | Separate fonts when you need them |
+| **Font ligatures** | Off | `calt`, `liga`, and `clig` all stay off unless you opt in |
+| **Thicken strokes** | On | macOS only — see [Stroke weight on macOS](#stroke-weight-on-macos) |
+
+<a id="hack-is-bundled"></a>
+## Hack is bundled
+
+The default font ships inside the binary. It does not depend on a system installation and renders identically on every machine, so a new laptop looks the same as the one you configured last year.
+
+<a id="fallbacks"></a>
+## Fallbacks
+
+`font_family` is the primary font; `font_fallbacks` is an ordered list tried in turn when the primary font lacks a glyph.
+
+```json
+{
+  "font_family": "JetBrains Mono",
+  "font_fallbacks": ["Maple Mono NF CN", "PingFang SC", "Apple Color Emoji"]
+}
+```
+
+When `font_fallbacks` is omitted, the platform's default fallback chain is used:
+
+| | Default fallbacks, in order |
+|---|---|
+| **macOS** | Menlo · Hasklug Nerd Font Mono · Maple Mono NF CN · PingFang SC · Apple Color Emoji |
+| **Windows** | Maple Mono NF CN · Cascadia Mono · Microsoft YaHei · Segoe UI Emoji |
+
+Every chain ends with fonts the host operating system actually ships, and those system font names are appended to any list you write yourself, so even a `config.json` copied from another platform still finds working fonts.
+
+<a id="opentype-features"></a>
+## OpenType features
+
+`font_features` passes tags straight to the text-shaping engine:
+
+```json
+{
+  "font_features": { "calt": true, "liga": 1, "ss01": true, "zero": false }
+}
+```
+
+A tag must be exactly four letters or digits; `true`/`false` map to `1`/`0`.
+Malformed entries are skipped with a log line instead of invalidating the whole configuration.
+
+Writing *any* tag hands the entire feature set to you: the terminal only specifies
+`calt: 0`, `liga: 0`, and `clig: 0` itself when `font_features` is unset. So
+`{"font_features": {"zero": 1}}` enables slashed zero **and** re-enables ligatures.
+To get slashed zero with ligatures still off, say so explicitly:
+
+```json
+{
+  "font_features": { "zero": 1, "calt": 0, "liga": 0, "clig": 0 }
+}
+```
+
+<a id="stroke-weight-on-macos"></a>
+## Stroke weight on macOS
+
+macOS font smoothing thickens glyph strokes, and the amount depends on the text color: the lighter the text, the heavier it is drawn. Light text on a dark theme can therefore look bolder in lyrel than in terminals that turn this effect off — which is also why switching to a lighter weight of the same family never quite cancels it out.
+
+**Settings → Appearance → Terminal text → Thicken strokes** (`font_thicken`)
+turns the effect off, so glyphs are drawn at the font's own weight whatever color they take:
+
+```json
+{
+  "font_thicken": false
+}
+```
+
+<Aside type="note">
+  The change takes effect the next time lyrel starts. It only affects the terminal and lyrel's own UI text: menus and other native macOS controls, other apps, and system-wide settings keep their appearance. Dark text is barely thickened to begin with, so the difference is small under light themes.
+</Aside>
+
+Leaving it on changes nothing about current behavior, so an existing
+`defaults write io.github.dlivxpr.lyrel AppleFontSmoothing -int 0` keeps working.
+This switch does the same job as Ghostty's `font-thicken` and iTerm2's thin-strokes option, except lyrel defaults to the macOS look. Windows does not use this stroke-thickening mechanism, so the key has no effect there.
+
+<a id="cjk-and-the-two-column-grid"></a>
+## CJK and the two-column grid
+
+<Aside type="note">
+  A cell is exactly one advance width of the primary font, and wide characters (CJK) are pinned to exactly two cells. These characters fill their slots seamlessly only when the ideograph advance of the CJK fallback font is **exactly twice** the Latin advance of the primary font.
+</Aside>
+
+The bundled Hack has an advance of 0.60205em, so a double-cell slot is 1.2041em wide; every system-bundled CJK font (Microsoft YaHei, PingFang SC, Noto Sans CJK) has an advance of 1.0em.
+Those glyphs are left-aligned within their slots, leaving a gap of about 0.2em to the right of each character.
+
+[Maple Mono NF CN](https://github.com/subframe7536/maple-font) is in the desktop platforms' default fallback chain for exactly this reason: its Latin advance is 0.6em and its CJK advance 1.2em, matching Hack's double-cell slots precisely. It comes first in the Windows fallback chain; on macOS it sits after Menlo and Hasklug, which cover Latin text and Nerd Font glyphs first. It is referenced by name only, not bundled (about 20 MB per weight) — once installed, lyrel picks it up automatically with no configuration change.
+
+If you want CJK text set *tight*, not just evenly spaced, switch the **primary font** instead.
+A font with a 0.5em advance — such as Sarasa Mono SC — makes two columns exactly 1.0em wide.

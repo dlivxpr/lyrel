@@ -1,0 +1,43 @@
+---
+import { homeHref } from './home-links.mjs';
+
+// Starlight `Hero` component override (wired in astro.config.mjs). Only pages
+// with `hero` frontmatter render it — currently just the two homepages (#500),
+// so docs pages keep the default PageTitle. The h1 must keep id="_top"
+// (Starlight's PAGE_TITLE_ID): the skip link and deep links target it.
+const locale = Astro.locals.starlightRoute.locale === 'en' ? 'en' : 'zh';
+
+const copy = {
+  zh: {
+    title: '关掉窗口，工作继续。',
+    sub: 'Lyrel 是 Rust 编写的终端工作台：会话常驻、远程开发、原生支持编程 agent。GUI 与 CLI 共享同一个 Session Daemon，经 GPUI Kit 在 GPU 上渲染。',
+    usersLabel: '用户',
+    usersCta: '开始使用',
+    devLabel: '开发者',
+    devCta: '开发者文档',
+  },
+  en: {
+    title: 'Close the window. The work goes on.',
+    sub: 'Lyrel is a terminal workbench written in Rust: persistent sessions, remote development, and native coding-agent support. The GUI and CLI share a single Session Daemon, rendered on the GPU through GPUI Kit.',
+    usersLabel: 'Users',
+    usersCta: 'Get started',
+    devLabel: 'Developers',
+    devCta: 'Developer docs',
+  },
+}[locale];
+---
+
+<section class="lh-hero">
+  <h1 id="_top" data-page-title class="lh-hero-title">{copy.title}</h1>
+  <p class="lh-hero-sub">{copy.sub}</p>
+  <div class="lh-hero-entries">
+    <div class="lh-entry">
+      <span class="lh-entry-label">{copy.usersLabel}</span>
+      <a class="lh-btn lh-btn-primary" href={homeHref(locale, '/guide/')}>{copy.usersCta}</a>
+    </div>
+    <div class="lh-entry">
+      <span class="lh-entry-label">{copy.devLabel}</span>
+      <a class="lh-btn lh-btn-outline" href={homeHref(locale, '/developers/')}>{copy.devCta}</a>
+    </div>
+  </div>
+</section>

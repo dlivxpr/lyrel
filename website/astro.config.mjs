@@ -42,9 +42,6 @@ function buildRedirects() {
   const redirects = {};
   for (const { from, to } of LEGACY_LINK_REDIRECTS) {
     if (!routeExists(to)) continue;
-    // Astro uses the destination verbatim for the Location header and meta
-    // refresh — it never prepends `base`, so the target must be base-aware
-    // (and trailing-slashed, matching the emitted page URLs) here.
     redirects[from] = siteUrl(`${to}/`);
     redirects[`/en${from}`] = siteUrl(`/en${to}/`);
   }
@@ -117,6 +114,11 @@ export default defineConfig({
       },
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/dlivxpr/lyrel' }],
       customCss: ['./src/styles/custom.css'],
+      components: {
+        // Homepage hero (#500): only pages with `hero` frontmatter render it,
+        // which is just the two homepages; docs pages keep the default.
+        Hero: './src/components/home/Hero.astro',
+      },
       plugins: [starlightSidebarTopics(topics), topicPaginationPlugin],
     }),
   ],

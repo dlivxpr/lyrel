@@ -1,0 +1,136 @@
+---
+title: "Themes"
+description: "Thirteen built-in themes, custom YAML themes, iTerm2 import, and a color editor."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Open the theme picker from **Settings → Appearance → Themes**, or via **Change Theme** in Search Everywhere.
+
+<a id="built-in"></a>
+## Built-in themes
+
+| Light | Dark |
+|---|---|
+| Light *(default)* · One Light · Catppuccin Latte · Rosé Pine Dawn | Dark · Dracula · Harbor · One Dark Pro · Rosé Pine · Catppuccin Mocha · Gruvbox Dark · Nord · Tokyo Night |
+
+<a id="following-the-system"></a>
+## Following the system
+
+Turn on **Sync with system** and pick a theme for light and dark appearances separately. lyrel follows the operating system live — no restart or reload needed.
+
+```json
+{
+  "theme_follow_system": true,
+  "theme_preset_light": "one_light",
+  "theme_preset_dark": "dracula"
+}
+```
+
+<a id="legible-bright-colours"></a>
+## Legible bright colors
+
+In some palettes the bright ANSI colors sit too close to the background to read. **Legible bright colors** (on by default) brightens or darkens those colors just enough to be legible. If you want the author's palette exactly as written, turn this off with `theme_legible_palette: false`.
+
+<a id="terminal-colour-queries"></a>
+## Terminal color queries and in-pane dynamic recoloring
+
+When a terminal program queries indexed colors through `OSC 4`, it receives the effective palette the current pane is drawn with: the first sixteen ANSI slots come from the current theme, including the **Legible bright colors** adjustment; the remaining slots keep the fixed 256-color cube and grayscale ramp. `OSC 10`, `OSC 11`, and `OSC 12` return the default foreground, background, and cursor colors respectively. After a theme switch, new queries and terminal drawing use the updated colors together — no shell restart needed.
+
+Programs can also set the current pane's indexed colors and default foreground/background/cursor with `OSC 4` and `OSC 10/11/12`, and reset them individually with `OSC 104` and `OSC 110/111/112`. These overrides belong to that pane session only: they stay in effect after the setting command exits; other panes, the workbench UI, and user configuration are unaffected; new panes do not inherit old overrides. Override values are explicit settings — a theme switch only updates the defaults that are not overridden, and a reset reveals the current theme, not a snapshot of the theme from when the override was set. The daemon keeps bounded decoded state outside the text replay ring, so the state survives the setting bytes being evicted from the ring, window reattachment, or a handoff of the same session; a new shell after the daemon dies starts from an empty state and does not recover old temporary colors.
+
+Older daemons/remote servers do not provide this state guarantee. When a graphics pane finds during negotiation that the backend lacks the `pane-colors` capability, it refuses to attach that capability with an explicit "update lyrel/lyrel-server" error instead of silently dropping the colors the program already sent; it does not stop the old daemon, kill existing panes, or restart automatically. The CLI's raw capture does not depend on this capability and still works with old backends.
+
+These replies report the terminal's base RGB colors — not screen samples composited with selection/search highlights, inactive-pane dimming, window transparency, or system materials. Color queries never publish an unfinished synchronized-output frame early; when reattaching a pane, queries in the historical snapshot do not inject stale replies into the current shell.
+
+The source-level verification entry is `node scripts/terminal-color-query-scene.mjs`, to be run in your own isolated pane. The scene sets indexed and default colors, queries the real PTY replies, switches themes, resets, and queries again; the samples on the left must match the queried colors on the right — `NO REPLY` or a missing reset counts as a verification failure. Press `s` to set overrides, `x` to reset, `r` to re-query, `q` to quit. The script only proves that the running app agrees with PTY replies; it does not replace combined acceptance on native Windows, WSL, or real SSH.
+
+<a id="transparency"></a>
+## Transparency
+
+**Settings → Appearance → Transparency**:
+
+| | |
+|---|---|
+| **Opacity** | 0.2–1.0, applied to all themes. Choose *Follow theme* to use the theme's own `opacity` value. |
+| **Blur** | Blurs the content behind a translucent window (macOS). |
+| **Background material** | Windows only: *Auto*, *Blur*, *Mica*, *Mica Alt*, *Acrylic*, *Off*. Only presets supported by the current Windows version are listed. |
+
+The terminal and both side bars share one native window material. With a translucent choice, the side bars only overlay a light tint of the current theme and no longer stay independently opaque; there are no separate blur settings for the left and right bars. At an opacity of `1.0`, window content and the side bars are truly opaque. Overlays such as Settings, files, and diffs stay opaque so their content remains readable.
+
+Switching materials resets neither the theme, the fonts, nor the opacity. Opacity is resolved in order: manual setting, the theme's `opacity`, then the default. On Windows, when you explicitly pick an available material without setting an opacity, `0.82` is used by default; *Auto* keeps the original default behavior and does not turn transparent after an update. The macOS blur switch stays locally controlled and is unaffected by material options synced from Windows.
+
+Windows materials are provided by DWM/WCA, and macOS blur by the native compositor; Mica differs from real-time desktop blur and is not equivalent to a browser's blur radius or saturation either. With low opacity or a high-contrast background image, check text and focus readability against your actual desktop background and raise the opacity yourself if needed — the app never rewrites your transparency configuration behind your back. Real-window verification results on Windows and macOS must be recorded separately and cannot substitute for each other.
+
+<a id="writing-your-own"></a>
+## Writing your own theme
+
+**Open themes folder** in Settings opens the `themes` folder inside the current config directory. Default paths:
+
+| | |
+|---|---|
+| macOS / Linux | `~/.config/lyrel/themes/` |
+| Windows | `%APPDATA%\lyrel\themes\` |
+
+Config directory precedence: `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default.
+
+Drop a `.yaml` file in and the theme appears in the picker. The file name is the theme's ID; `name` is the display name.
+
+```yaml
+name: "午夜"
+background: "#0d1117"
+foreground: "#c9d1d9"
+accent: "#3fdd8c"
+cursor: "#3fdd8c"
+selection: "#264f78"
+opacity: 0.95
+blur: true
+ansi:
+  normal:  ["#484f58", "#ff7b72", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4"]
+  bright:  ["#6e7681", "#ffa198", "#56d364", "#e3b341", "#79c0ff", "#d2a8ff", "#56d4dd", "#f0f6fc"]
+```
+
+Every field except `background`, `foreground`, `accent`, and `ansi` is optional.
+
+<a id="gradients-and-images"></a>
+### Gradients and images
+
+`background` also accepts two colors:
+
+```yaml
+background: { top: "#0d1117", bottom: "#161b22" }
+# or
+background: { left: "#0d1117", right: "#161b22" }
+```
+
+A theme can also show an image behind the terminal:
+
+```yaml
+background_image:
+  path: "/Users/me/Pictures/wall.jpg"
+  opacity: 0.25
+```
+
+The settings panel offers pickers for both, so you rarely need to write this by hand.
+
+<a id="editing-in-the-app"></a>
+## Editing in the app
+
+Pick a built-in theme and click **Duplicate to edit**. Built-in themes are read-only, so the editor modifies your copy. In the editor you can adjust every color, including the sixteen ANSI slots, plus the background image.
+
+Color and image edits preview live as a draft of the current settings session and do not write files on every adjustment; the draft is written back to the themes folder as YAML only when you click Save. Discarding restores the theme from when editing started; changing a value back to its original also clears the draft's unsaved marker. A failed save keeps the draft and the error so you can fix the problem and retry. Leaving a page with unsaved changes, switching themes, or closing Settings still goes through the settings window's unified save/discard/keep-editing prompt.
+
+The theme draft is owned directly by `settings::theme_edit::ThemeEditing`, which handles colors, images, dirty state, save, discard, and the validity of late pick results in one place. `SettingsWindow` adapts the GPUI input subscriptions, the native file picker, and configuration/theme application; workbench interaction keeps using the existing settings bridge and `SettingsEvent` — no second configuration-application path is created. Previews in the theme registry update windows through the existing global theme application; only saving the theme draft writes theme files, and mode and theme selections still save configuration at their original times. The generic font menus and cross-page pop-up menus are not part of the theme draft; switching themes resets neither fonts nor the interface language, and `System` still only means following the system appearance.
+
+After a color control is rebuilt, the theme is switched, an image pick is superseded, editing is discarded, or the page is left, invalidated pick results are no longer written into the draft; closing and reopening Settings creates a new theme-editing session, and an old session's image pick results cannot affect the new session. The native file picker's presentation and focus are kept by the existing window adapter — theme state creates no extra windows or Entities.
+
+<a id="importing-from-iterm2"></a>
+## Importing from iTerm2
+
+Drop an `.itermcolors` file into the themes folder and lyrel reads it directly — no conversion needed.
+
+<Aside type="note">
+  Theme files lyrel cannot load are listed under **Not loaded from the themes folder** in Settings, with the reason — never silently ignored.
+</Aside>

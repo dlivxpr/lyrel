@@ -1,0 +1,160 @@
+---
+title: "Agent Orchestration"
+description: "Have one agent open a pane for another agent, wait for it, and read the result."
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Once an agent's status can be queried programmatically, one agent can run another. Lyrel provides the primitives for this loop without relying on screen scraping.
+
+<a id="the-loop"></a>
+## The loop
+
+```bash
+# 1. Give the worker agent a pane
+PANE=$(lyrel split --v)
+
+# 2. Hand it a task
+lyrel send "$PANE" 'omp "Add tests for the parser"' --enter
+
+# 3. Wait until it needs you or finishes
+lyrel wait "$PANE" --until waiting,done --changed --timeout 600
+
+# 4. Read what happened
+lyrel capture "$PANE" --plain
+
+# 5. Clean up
+lyrel pane close "$PANE"
+```
+
+That is the whole flow. The interesting part is step three.
+
+<a id="lyrel-wait"></a>
+## `lyrel wait`
+
+```bash
+lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval MS]
+```
+
+Blocks until the pane enters one of the states you specify.
+
+| Flag | Default | |
+|---|---|---|
+| `--until` | `waiting,done,exit` | Which states end the wait—see below |
+| `--changed` | off | Compares the current report against the first poll. Waiting for `free` also requires observing busy first |
+| `--timeout` | none | Gives up after the specified seconds and exits with code 124 |
+| `--interval` | 500 ms | Polling interval |
+
+The exit codes are designed for scripts:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | One of your specified states was reached |
+| `124` | The wait timed out—following the `timeout(1)` convention, so you can tell "not done yet" apart from "something broke" |
+| `1` | When the pane exits first without matching, the JSON `status` is `exit`. When waiting only for `free` or `free,exit` and idleness cannot be determined, `status` is `unknown` and `free_unknown` gives the reason |
+
+The response includes the agent's own message and its native session ID, so you can act on it the moment you wake up.
+
+<a id="the-states"></a>
+### The states
+
+Four of these are the agent's own [states](/en/agents/status/). The other three are about the pane, because agents are not the only thing worth waiting for:
+
+| State | Meaning |
+|---|---|
+| `idle` `working` `waiting` `done` | The state most recently reported by the agent's hooks |
+| `no-agent` | No program in this pane is reporting status—it could be a plain shell or an agent missing its hooks |
+| `free` | The foreground command has exited; the pane is back to a shell with no foreground command running |
+| `exit` | The pane no longer exists. It ends every wait whether you listed it or not |
+
+<a id="waiting-on-a-command-instead-of-an-agent"></a>
+### Waiting on a command instead of an agent
+
+An agent reports when it is done. `cargo test` does not—so for an ordinary pane, what you need to know is whether the shell still has a program in the foreground, and that is exactly what `free` answers:
+
+```bash
+lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
+lyrel wait "$PANE" --until free --changed --timeout 900
+cat /tmp/t.rc /tmp/t.log
+```
+
+Checking `free` adds one polling request. Lyrel only queries whether a pane is idle when `free` was explicitly requested and that poll read none of the listed agent states.
+
+<Aside type="caution">
+  Local panes can use the process tree and shell prompt markers to determine idleness. For SSH panes where only the connection's local end is observable, the remote prompt marker is the basis for judging remote activity. A pane created by `lyrel run` may look idle because the command is the root process—use `run`'s exit result directly. For the exact conditions, see the [`wait` reference](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms).
+</Aside>
+
+<Aside type="note">
+  A pane with no agent reports `no-agent`, **not** `idle`. That is why `--until idle` cannot mean "the command finished"—`idle` is an agent describing its own state, and a busy shell never reports it.
+</Aside>
+
+<a id="why-changed-matters"></a>
+### Why `--changed` matters
+
+The state the server holds is a **persistent state, not an event**. `done` stays until the next turn starts; `waiting` stays until the agent acts again.
+
+`--changed` compares the current `(status, activity)` against the values from the first poll. It reduces false positives from the previous turn's state, but if the new state arrives before the first sample, the wait may run to timeout. The activity counter can also change within the same state. Judge progress by combining `stale`, `activity`, and the turn's actual output.
+
+When waiting for `free`, `--changed` requires observing busy before returning to idle. Polling faster narrows the window in which a short command can be missed. When you need to reliably associate a command with its exit code, use `lyrel exec`, `lyrel run`, or wait for a result file unique to that command to appear.
+
+<a id="answering-a-prompt"></a>
+## Answering a prompt
+
+When a worker agent stops at `waiting`, it is usually showing something that needs a keystroke rather than text—say a permission prompt navigated with arrow keys, a menu, or a TUI that needs dismissing. `send --key` simulates keystrokes:
+
+```bash
+lyrel wait "$PANE" --until waiting --changed   # it needs you
+lyrel capture "$PANE" --plain | tail -20       # see what it is asking
+lyrel send "$PANE" --key down --key enter      # answer it
+lyrel send "$PANE" --key C-c                   # or just stop it
+```
+
+Keys are sent as individual events, 200 ms apart, so a TUI in raw mode recognizes them as a key sequence rather than a paste. The [full key list](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-send-pane-text-enter-key-key) is in the reference.
+
+<a id="when-an-agent-never-moves"></a>
+## When an agent never moves
+
+When `lyrel wait` times out and `lyrel agents` shows no change, first check the pane for prompts, errors, and this turn's output. Use `lyrel doctor` to check hook installation. An installed hook may also not be loaded yet or may be failing to report—check the corresponding integration's diagnostics under "Settings → Integrations".
+
+<a id="watching-everything-at-once"></a>
+## Watching everything at once
+
+```bash
+lyrel agents          # every agent on this machine: pane, agent, status, message
+lyrel agents --json   # the same, in a parseable format
+```
+
+If you are an agent yourself, you will appear in that list too.
+
+<a id="teaching-an-agent-to-do-this"></a>
+## Teaching an agent to do this
+
+Lyrel does not install anything into agents' skill directories for this—no toggle in **Settings → Integrations** writes a skill, now or later. What an agent needs to know ships with the repository as a skill that you install yourself:
+
+```bash
+npx skills add dlivxpr/lyrel
+```
+
+That skill covers the pane-operations part—where panes are, how to open one, how to send to a pane, how to read a pane, and the rules below—see the [agent skill](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx). The `wait` step is covered on this page.
+
+A skill was chosen deliberately over a global instruction: until it is needed, only a one-line skill description enters the context, so an agent that never drives other panes pays nothing extra for it.
+
+<a id="rules-of-the-road"></a>
+## Rules of the road
+
+<Aside type="caution">
+  Panes on this machine carry other people's real work, and some of them have other agents executing tasks. Treat anything you did not create as read-only.
+</Aside>
+
+- **Never `send` to a pane you did not open.** Check `lyrel agents` first.
+- **Never close a pane, tab, or workspace you did not create.**
+- **Never run `server stop` or `server restart` on your own initiative.** Stopping or restarting in place terminates the sessions that server manages.
+- **Clean up what you created**—run `lyrel pane close %83` when done.
+  An interrupted `run` leaves its pane behind; `lyrel pane ls --all` shows those panes and
+  `lyrel pane close --orphans` clears them. That last command is a cleanup tool
+  for humans, not for agents: it closes every orphaned pane on this machine, including
+  ones other people left behind mid-command.
+
+The complete agent-facing contract is in the [skill documentation](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx).

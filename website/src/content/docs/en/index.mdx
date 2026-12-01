@@ -2,31 +2,12 @@
 title: lyrel
 description: The terminal workbench with persistent sessions, remote development, and native coding-agent support.
 template: splash
-hero:
-  tagline: The terminal workbench with persistent sessions, remote development, and native coding-agent support.
-  image:
-    light: ../../../assets/lyrel-mark-light.svg
-    dark: ../../../assets/lyrel-mark-dark.svg
-    alt: lyrel arc mark
+# An empty hero opts into Starlight's single-panel hero branch (no default
+# PageTitle band); rendering is overridden by src/components/home/Hero.astro
+# via astro.config.mjs (#500).
+hero: {}
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import Home from '../../../components/home/Home.astro';
 
-When you close Lyrel, the background server keeps managing your shells and work; reopen Lyrel to reattach to those sessions. Lyrel is written in Rust, renders on the GPU through GPUI Kit, and shares a single Session Daemon between the GUI and the CLI.
-
-[Get started →](/en/guide/)　[Developer docs →](/en/developers/)
-
-<CardGrid>
-  <Card title="Guide" icon="open-book">
-    Complete usage documentation, from installation to window management, the terminal, coding agents, remote development, and customization. [Open the Guide →](/en/guide/)
-  </Card>
-  <Card title="CLI" icon="forward-slash">
-    Script panes, send input, read screens, and orchestrate coding agents with the `lyrel` command. [Open the CLI docs →](/en/cli/)
-  </Card>
-  <Card title="Reference" icon="information">
-    Configuration keys, keyboard shortcuts, shell integration, updates, privacy, and troubleshooting. [Open the Reference →](/en/reference/)
-  </Card>
-  <Card title="Developers" icon="puzzle">
-    Architecture, building, testing, and protocol evolution — engineering documentation for contributors. [Open the Developer docs →](/en/developers/)
-  </Card>
-</CardGrid>
+<Home locale="en" />

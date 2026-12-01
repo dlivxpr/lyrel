@@ -1,0 +1,57 @@
+---
+import { siteUrl } from '../../lib/site-structure.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+  /** Root-relative site paths; real screenshots drop in here (see README.md). */
+  light?: string;
+  dark?: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+}
+
+const {
+  locale = 'zh',
+  light = '/assets/home/showcase-light.svg',
+  dark = '/assets/home/showcase-dark.svg',
+  width = 1200,
+  height = 760,
+} = Astro.props;
+
+const altText =
+  Astro.props.alt ??
+  {
+    zh: 'Lyrel 工作台结构示意图',
+    en: 'Structural diagram of the Lyrel workbench',
+  }[locale];
+
+const caption = {
+  zh: 'Lyrel 工作台结构示意：左侧标签栏、分屏终端、右侧面板与全局状态栏。',
+  en: 'The Lyrel workbench, structurally: tab rail, split terminal panes, side panel, and the global status bar.',
+}[locale];
+---
+
+<figure class="lh-showcase">
+  <div class="lh-showcase-frame">
+    <img
+      class="lh-showcase-img lh-showcase-img-light"
+      src={siteUrl(light)}
+      alt={altText}
+      width={width}
+      height={height}
+      loading="eager"
+      decoding="async"
+    />
+    <img
+      class="lh-showcase-img lh-showcase-img-dark"
+      src={siteUrl(dark)}
+      alt={altText}
+      width={width}
+      height={height}
+      loading="eager"
+      decoding="async"
+    />
+  </div>
+  <figcaption class="lh-showcase-caption">{caption}</figcaption>
+</figure>

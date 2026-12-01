@@ -1,0 +1,378 @@
+---
+title: "Agent Sessions"
+description: "Resume conversations after a restart, fork branches from a running conversation, and get session IDs."
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Coding agents keep their own conversation histories, identified by session IDs.
+Lyrel receives real main-session IDs through each agent's hooks or client plugin and uses them for the operations below.
+
+<a id="resume-after-a-restart"></a>
+## Resume after a restart
+
+When the server stops—whether from a system reboot, a crash, or a deliberate service restart—shells exit with it. A pane that was running an agent restarts the conversation on restore instead of showing a blank prompt:
+
+```bash
+omp --resume /path/to/session.jsonl
+```
+
+The original launch arguments are reapplied, so the pane returns to how you launched it rather than to defaults.
+The resume preparation phase also reads the existing title from the exact native session record and writes it into the pane and sidebar immediately; if the resumed agent publishes a newer native title, the new title keeps priority and is never overwritten by the historical copy.
+
+Resume capability depends on the agent's official version, persistence settings, and the session's effective scope; success cannot be judged from the process name alone.
+Automatic resume can be disabled with `restore_agent_sessions: false`. A failed resume never fabricates success by creating a separate empty session.
+
+After you quit an agent deliberately, Lyrel clears that pane's agent identity and auto-resume information; the next restart restores only the shell
+and does not reopen the exited conversation. A single turn ending (`done`) or waiting for human input (`waiting`) does not mean exit,
+and an agent that is still running is not cleared just because a window was closed and reopened. Clearing the screen only affects the terminal display and is never used to judge whether a session has ended.
+
+### Picture-in-picture, parking, and session identity
+
+Picture-in-picture (PiP) only changes how a pane is presented within the same tab; it never creates, closes, or forks a shell/agent session.
+Each tab has at most one PiP; restore the current PiP before switching targets. Even the only pane can enter PiP, leaving the tiled area empty—
+no extra shell is started just to fill the layout. Input, output history, and session identity continue to belong to the original pane.
+
+The daemon's `Tab.root` always holds the complete logical tree, while `Tab.presentation` holds independent PiP and parking metadata;
+clients get the tiled projection that excludes both via `Tab::visible_root()` and must never sync an invisible pane as `PaneClose`.
+Restore preferentially returns the target to its original split relationship, preserving other panes' splits, moves, and ratio changes made while it was hidden. When all original sibling panes
+are gone, the target pane alone is moved next to the currently valid tiled fallback pane; with no other tiled panes it is restored full-size—
+the whole old tree snapshot is never replayed.
+
+Presentation state is persisted with the machine tree and pushed to other clients through the existing `TabRestructured` event.
+Reconnecting keeps the same state; a shell that genuinely must be rebuilt after a daemon restart is still a new process and cannot be called the original process surviving.
+During restore, `TabPresentation::remap_panes` rebinds the PiP, parking targets, and original sibling identities in sync; presentation metadata for targets that failed to restore is cleared.
+When an arbitrary rearrangement requires rebuilding the tab tree, the original `PipPane` record is passed back through `PaneSetPresentation.restore`
+and applied by the shared `Tab::set_pip_with_restore`; the original relationship is never re-captured from the new tree.
+The record must belong to the requested target pane; when only the original relationship changed and the PiP target did not, it is still persisted and broadcast.
+Geometry and restore relationships are stored separately: `PipGeometry` records only the proportional position/size intent within the content, submitted via `PaneSetPipGeometry`
+to the daemon owning the workspace. A GUI reopen or another client re-constrains with its own window, sidebar, and interface rem;
+mouse capture, keyboard focus, hover, and uncommitted gestures are never persisted, and terminal sizes continue down the same pane connection's Resize path.
+
+**Park** moves a tiled or PiP pane in the same tab into a deck behind the title bar's centered entry, releasing only display space—
+it changes nothing about workspace ownership, pane ID, PTY, shell environment variables, or the agent session. When every pane is parked,
+the tab and the deck remain, the center may be empty, and no shell is auto-created. A parked PiP no longer floats;
+clicking **Restore** on a card restores only that pane to the tiled layout—the other parked panes stay in the deck.
+
+Parking and the original relationships are persisted and broadcast by the owning machine's daemon, and another client or a GUI reconnect reads the same state;
+hover, card selection, flip previews, focus, and animation progress belong only to the local window and are never written back to the shared layout.
+A preview accepts no terminal input, and closing a preview does not unpark. The CLI still uses the original `%PANE` to discover, send input to, and capture sessions.
+
+The control APIs are `PanePark { workspace, pane, restore }` and
+`PaneRestore { workspace, pane, fallback }`. An ordinary park passes `restore: None`; during tree-rebuild synchronization,
+the original `PipPane` record carries the initial restore relationship, never re-derived from the modified tree.
+`TabPresentation::parked()`/`is_parked(id)` provide the shared parked state; whether a local preview is open is never a substitute.
+
+Parking is neither hibernation nor quit-and-restart: when a process exits normally, its exit state is preserved, and Restore does not revive it.
+Explicitly closing a pane deletes its parking record; an old client's restore request for an already-closed pane fails and must never mistakenly close or restore another pane.
+A daemon restart still follows the original session-resume rules—a persisted parking record does not mean the original PTY process survives across restarts.
+
+<Aside type="note">
+  Resuming sessions requires the agent's hooks installed, because session IDs come from those hooks. [Install the hooks →](/en/agents/status/)
+</Aside>
+
+<a id="fork-a-live-session"></a>
+## Fork a live session
+
+Forking splits a running conversation into a second, independent one. The original conversation is unaffected and keeps running; both conversations start from the same history and continue separately.
+
+Right-click a **pane** to fork into a split—the menu lets you choose the placement—or
+right-click a **tab or sidebar entry** to open the fork in a new tab.
+
+| Agent | What Lyrel runs |
+|---|---|
+| OpenCode 2.x | The source pane's local TUI creates a real new ID via the connected official `context.client.session.fork`; after the Host verifies the service connection, it opens natively with `--session <new ID>` |
+| Oh My Pi | Read-only verification of the source file header and storage scope, then `omp --fork <exact session path> --mode rpc` to obtain the real new identity, finally resumed natively in the new pane |
+| pi | Verifies the exact source file header, obtains the new ID/file via the official `pi --fork <path> --mode rpc`, then runs `pi --session <new path>` in the new pane |
+| Kimi Code 2.2.0 | Natively runs `kimi fork <id>` on the source Host, strictly validates stdout and the actual new target, then natively runs `kimi --session <new ID>` in the new pane |
+| Hermes | Obtains the precise runtime from the selected installation's launcher, calls `session.branch_stored` for the persisted new ID, then resumes natively in the new pane |
+| Antigravity 1.5.15 | Not offered: the official `/fork` (alias `/branch`) only switches the interactive terminal that issued it; `agy --help` has no non-interactive CLI fork entry, and the two-pane contract is unverified (#386) |
+
+Lyrel only invokes the agent's own operations and never copies internal session files. The native operation and the new-pane opening are separate phases; the actual proof scope is in [Acceptance status and known limitations](#acceptance-status), and a constructible command is never treated as a successful fork.
+
+<Aside type="caution">
+  Forking creates an independent record in the agent's session store, which may use additional disk space. The operation always runs on the connected Host that owns the source session; directory checks are also done by that Host. A manually nested SSH/WSL without an available Host is never guessed to be a local session. When a remote server does not support the session-operations capability, an update is explicitly required—requests it cannot decode are never sent, and execution never falls back to local.
+</Aside>
+
+### Partial success and retry
+
+When the native fork has completed but pane creation, connection, or launch preparation fails, the error notification keeps the real target ID and its launch context.
+For a remote pane that already entered the connection phase, the failure page shows "session created, pane failed to open", the real new ID, and the connection error together;
+clicking "Open the preserved session" only reopens the captured target command. Other preserved results resume the existing target through the notification's "Retry"—
+neither re-runs the source-session fork nor deletes the created record.
+When the remote connection drops or the native process fails before reporting its identity, it may be impossible to confirm whether a record was created; the error explicitly asks you to check the native history first—an unknown outcome is never treated as safe to redo after failure.
+
+### Developer operation contract
+
+The shared interface lives in `crates/lyrel-core/src/host/session_operations.rs`, invoked via
+`Host::session_operation(&SessionOperation)`. The Host method is a blocking seam; the GUI must schedule through the existing
+`HostOps::run_in` and never runs commands or checks remote directories on the UI thread. CLI/daemon callers use the same Host operation and must not assemble a second resume/fork path themselves. The existing CLI's worktree creation only handles fresh launches; there is no legacy resume/fork command left to migrate.
+
+- `SessionOperation` contains `expected_host`, the agent, `Resume`/`Fork`, the full `source_id`, the absolute working directory, the captured `launch_argv`, and the `SessionScope`. Identical IDs on different hosts are not interchangeable.
+- `SessionScope` stores the profile, session-dir, exact session-file, target shell, and non-credential scope environment selectors. Default selectors are resolved from the executing Host's environment; the GUI's local home must never be treated as the remote home. `AgentFacts.session_scope`, `SessionPane.agent_session_scope`, and to-be-connected panes keep the same scope. The unified `durable_scope` rule preserves every adapter's stable selectors while stripping transient OpenCode client bridges, service PIDs/dynamic URLs, and duplicate launch arguments; authentication nonces never enter scope, argv, or persisted data.
+- `PreparedSession` returns the source and real target, the actual session file, the effective scope, the launch argv, an optional launch command, and `created`. A successful result must have a verified real target ID and an executable launch command; the identity is never left for the new pane to create. An erroneous preserved result may hold only the created identity and context; a retry resumes only that target.
+- `SessionOperationError` distinguishes host, directory, identity, capability, command, connection, and pane-launch errors. `retained` is a partial-success result; reopening must switch to `Resume` bound to its target ID/file, never re-issue `Fork`.
+- The control protocol negotiates `SessionOperation` requests and structured results through the `session-operations-v1` capability; requests an old peer cannot decode are never sent. Local GUI window opening separately negotiates the pane `spawn-claim` capability; after adding `PaneSetPresentation { workspace, pane, pip, fallback, restore }`, the control/pane numbers are 16/7 respectively.
+
+The local GUI creates the shell in the background and keeps launch context in a to-be-connected pane; a two-second wait is never treated as a creation failure. `Spawn.await_claim` defaults to false; when enabled, the daemon admits the pane into the persistent registry/handoff only after receiving an `Attach` matching the new ID on the same connection. Cancellation, disconnection, or the target window closing before that point only reclaims the pane created by this attempt and never delivers the launch command to the original pane. An old daemon lacking the capability is explicitly asked to restart and update; there is no fallback to an unsafe path. Late remote results reclaim the newly created pane along the exact Host/pane ID; a restored persistent pane is only disconnected.
+
+omp's native `get_state.sessionId` is a provider-facing identity and cannot replace the persisted ID in the session file header.
+Source locating verifies the header and the selected ID/storage scope read-only; with only an ID, it searches along the effective profile and
+storage directories, unrestricted by the recent-500 history list, and explicitly refuses on absence or ambiguity.
+Do not probe an active source with an extra `--resume --mode rpc`: launch extensions may write, triggering the native single-writer protection
+and diverting to another sibling, which then produces `omp resumed a different session than the selected source`.
+Actually creating the fork still uses the native `--fork`; the preparation process only sends `get_state`, never a prompt,
+and never substitutes headless inference for the new pane's native TUI.
+Credential parameters such as `--api-key` are never copied into displayable commands; parameters that cannot be safely replayed come with explicit limitations.
+The official CLI/configuration/RPC contracts come from the [versioned CLI documentation](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/cli-reference.md),
+the [configuration documentation](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/config-usage.md), and the
+[RPC implementation](https://github.com/can1357/oh-my-pi/blob/v18.12.1/packages/coding-agent/src/modes/rpc/rpc-mode.ts).
+These sources and contract regressions do not constitute acceptance evidence for real official agents, daemon/PTY, new panes, or cross-platform runs; the actual proof scope is in [Acceptance status and known limitations](#acceptance-status).
+
+On Windows this round reproduced the above conflict with the official `omp/18.12.6` and an isolated extension that writes state at `session_start`;
+after the fix, a real multi-process regression confirmed the parent file's bytes unchanged, the source writer still active, exactly one target fork created,
+and the source launch extension executed only once. Separately, in an isolated development window, the source TUI actually ran, was forked through the production Host,
+and the child TUI opened natively in a second tab, confirming both alive simultaneously with different persisted IDs; no model request was sent.
+This chain did not include automated mouse right-clicking and cannot replace macOS, remote SSH, or real model-conversation acceptance.
+
+### pi 1.3.0's independent contract
+
+The pi here refers only to `earendil-works/pi`/`@earendil-works/pi-coding-agent@1.3.0`,
+not omp. The implementation lives in `host/session_operations/pi.rs` and copies neither omp's profile nor its event contract.
+The native external `--fork` copies the entire session tree; the in-session `/fork` branches from a selected user message, and `/clone` copies the current active branch—the three must never be conflated.
+Lyrel does not copy internal session files. The preparation phase only sends the RPC `get_state`, verifies the returned ID against the actual header,
+and then opens the new ID in the native TUI; RPC inference never substitutes for the interactive interface.
+
+Storage precedence is `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, the project/global
+`settings.json`'s `sessionDir`, and finally `.pi/agent/sessions/<project>` under the effective home.
+A custom session-dir is a flat directory. `PI_CODING_AGENT_DIR` selects an independent configuration root; pi has no omp-style
+`--profile`. The extension reports the actual session-file/session-dir, and history entries keep the exact file and configuration root;
+on resume, stale `--session`/`--session-id`/`--fork`/`--continue`/`--resume` are removed while valid storage, model, and extension arguments are preserved.
+Directories and environments are interpreted by the selected Host; when a remote lacks the environment-scope capability, an upgrade is explicitly required and the local home is never borrowed.
+
+When no existing pane is present, history queries also use `agent_launch.pi`'s effective home, configuration root, and explicit `--session-dir`,
+sharing scope resolution with integration management and resume. Kimi history likewise follows `agent_launch.kimi`'s effective `KIMI_CODE_HOME`;
+listing history from a configured private store does not require opening a pane first. When the scope cannot be determined, the query fails explicitly instead of falling back to the daemon's default home.
+An empty or relative `KIMI_CODE_HOME` depends on the native pane's cwd; the default history query explicitly refuses when it lacks that context—
+an empty value is never treated as "unset", nor interpreted via the GUI/daemon cwd. An effective scope captured from an existing real pane continues to be used for resume.
+
+History titles prefer the latest `session_info.name`; compaction records read pi's official `summary` field,
+never treating omp's `shortSummary` as a pi field. History scans can only enumerate storage roots known to the Host
+and cannot conjure up arbitrary project-private directories that were never recorded and are not under the current configuration root; extension scopes of existing panes and explicit history entries are not subject to this limit.
+
+History scans also reuse recorded panes' real session-dirs/configuration roots, including known private stores, without reinterpreting them as default directories.
+
+Official interface sources: [CLI](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/cli.md),
+[session semantics](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/sessions.md),
+[storage environment](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/environment-variables.md).
+Evidence exists for native forks, source and new-ID resume from isolated official distributions and Host consumers; exact headers, `parentSession`, and scopes are verified separately.
+This evidence is not equivalent to successful models, Lyrel dual-TUI continued conversations, or active-writing/concurrency acceptance; a successful status chain cannot be inferred from one failed turn.
+
+### Kimi Code's effective source and final result
+
+Kimi operations are implemented in `host/session_operations/kimi.rs`. History, resume, and fork are pinned to the same Host's
+effective `KIMI_CODE_HOME` and exact session-summary path; other homes with the same ID or archived targets are not used as fallbacks.
+Native resume restores the saved agent profile, so the creation-time `--agent` must not be concatenated with `--session` again.
+The default scope is resolved from the non-credential whitelist of `Host::agent_environment()`, and actual overrides reported by the pane bridge win;
+an old remote server lacking environment metadata is explicitly asked to update, and the local environment is never used to guess remote locations.
+
+The official 2.2.0 fork stdout is not JSON: Lyrel accepts only that version's complete `Forked to … in …ms` contract
+and read-only validates the native new record's ID, forkedFrom, title, and working directory. Output changes, version changes,
+a missing target, or a source mismatch all fail, and no empty session is opened. When the new ID has already been returned but subsequent validation/window-opening fails, it is preserved;
+a retry must resume that target rather than fork again; for unknown creation outcomes, check the native history first.
+
+Kimi's `Stop` happens before all blocking hook decisions and may continue the same turn; it is not final success.
+Once the main session is bound, the daemon read-only follows the main agent's official protocol-1.5 durable records, updating status and request snapshots by real turn identity,
+interactions, and background-task records; only a real `turn.ended` provides the ending result.
+Polling only schedules reads; completion is never inferred from EOF or quiet periods; subagents and late status hooks never override the main turn.
+When hooks/persistence are disabled, the main history is unreadable, or the protocol mismatches, a capability limitation is shown—unknown is never displayed as success.
+
+Native forks, success/cancellation, and independent dual-TUI continuation of official Kimi already have isolated evidence, but these native comparisons did not complete the full success-status matrix of the Lyrel bridge.
+The native TUI's automatic first task still lacks an officially published receive-and-safe-handoff contract; it is not substituted with print mode, an empty launch, or simulated keystrokes.
+
+### Hermes 0.22.2
+
+The identity/status bridge and the operation adapter live in `core/agent_hooks/hermes.rs` (template `hermes.py`) and
+`host/session_operations/hermes.rs` respectively. They reuse the existing hook reporting, `AgentSessionState`,
+`SessionScope`, and Host operations; they never type `/branch` into the original pane, never copy internal databases or session files,
+and never build a second identity source. Code landing does not equal complete real acceptance; open items are in [Acceptance status and known limitations](#acceptance-status).
+
+Identity comes from the official plain-CLI observer's `on_session_start`/`on_session_reset`, each turn's
+`pre_llm_call`, and the CLI's `pre_command.session_key`; only `platform=cli` is accepted, excluding sub-sessions with a
+`parent_session_id` or already identified by `subagent_start`; the same reported identity does not reset state repeatedly.
+Reports carry the real persisted ID, current directory, officially resolved profile, and `HERMES_HOME`—never prompts, bodies, or credentials.
+**The official `on_session_start` fires only when a new system prompt is created, and a normal resume may skip it entirely**; resume is covered by
+`pre_llm_call` instead. Immediate identity updates after a bare launch or some `/resume`/`/branch` operations complete, before the next command/turn,
+still lack official events and runtime evidence and cannot be claimed fully accepted; IDs are never guessed from the screen or internal breadcrumbs either.
+
+The gateway uses the selected Hermes installation's own Python runtime rather than assuming every install channel supports the same argument set:
+source installations return the exact managed Python/bootstrap argv through the public `--print-runtime-command --module tui_gateway.entry`;
+POSIX wrapper entries such as Homebrew's read the explicitly declared literal absolute path `HERMES_PYTHON` from the single-line env/exec wrapper
+and start the gateway with that interpreter's `-I -m tui_gateway.entry`.
+The interpreter path inside virtual environments is preserved; Python symlinks are never resolved outside the virtual environment; dynamic shell expressions,
+relative interpreter paths, or unknown wrapper entries with extra arguments are never guessed and executed. The system Python is not used, and no extra plugin
+CLI relay is registered. Both entry kinds hold the gateway process directly, preserving Windows `.cmd` timeout-cleanup semantics.
+The preparation process carries no pane identity and submits no model task. After the operation returns, the public `session.close` is called with the short runtime `session_id` and its release confirmed before stdio is closed; close time remains subject to the original deadline. Fork only accepts `stored_session_id`; resume verifies `session.resume`'s `session_key`; short runtime IDs never enter a new pane's resume target.
+Native errors, empty identities, and target mismatches all fail explicitly; after a new identity is known, close/open errors preserve the same target.
+The official `hermes acp` fork does not apply to `source=cli` and is not a fallback path.
+
+History is queried in the background by the selected Host's `hermes_sessions(&SessionOperation)` through the same official launcher/
+`projects.tree`, passing only titles, native IDs, directories, branches, and `last_active` metadata to the search interface—
+never `preview` or conversation bodies. The official tree filters archived, hidden, and sub-sessions and includes Home buckets not attributed to a project;
+Lyrel lists only ordinary CLI sources with `source=cli`. Observed home/profile and configured launch scopes participate in queries together;
+identical IDs from different Hosts, profiles, or homes are never merged; resume continues with the same saved scope and verifies the real target.
+Remotes negotiate through the independent `hermes-history-v1` capability; unsupported daemons refuse explicitly, and GUI-local files are never consulted instead.
+To avoid mistaking a window for the complete list, 501 metadata entries are queried to detect overflow of the 500-entry window; the official interface has no offset/cursor,
+and hitting the cap is explicitly reported as an incomplete list rather than silently showing truncated history. This limitation remains open.
+Statistics use the independent `hermes_statistics(&SessionOperation)`/`HermesStatistics` and `hermes-statistics-v1`,
+isolated from `hermes-history-v1` and the OpenCode capability; old peers never receive unknown requests.
+Statistics keep the official response's tokens and actual/natively estimated costs; for limits and date semantics, see [Settings → Statistics](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/settings.mdx#hermes-原生历史统计).
+
+A non-empty first task uses the official TTY keep-alive entry `hermes chat <effective arguments> --query=<complete task>`.
+The inline value keeps `-`-prefixed tasks from being options; the explicit `chat` prevents subcommand-shaped input from being diverted, and Chinese, multi-line,
+leading/trailing whitespace, and content like `/new` all remain one literal seed. On a real TTY without `--oneshot`/`--quiet`,
+upstream places that seed into the native REPL exactly once; Lyrel never simulates keystrokes and never uses one-shot. An existing query, a resume action,
+a non-interactive output mode, or a wrapper command that cannot be statically parsed is rejected before the pane is created; a bare launch keeps the user's custom native command unchanged.
+Official entries: [0.22.2 TTY gate](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/cli.py)
+and [seeded query](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/hermes_cli/cli_single_query.py);
+exactly-once delivery through a real GUI/daemon/PTY and the return to interaction still await acceptance and cannot be presumed from command echo.
+
+The protocol's primary contracts are pinned at [v0.22.2 sessions](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/tui_gateway/contracts/sessions.py),
+[plain CLI hooks](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/website/docs/user-guide/features/hooks.md),
+[plugin interfaces](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/website/docs/developer-guide/plugins/index.md), and the
+[official launcher machine interface](https://github.com/NousResearch/hermes-agent/blob/v0.22.2/hermes_cli/_launchers.py).
+Existing official managed runtimes and Host consumers have verified native forks, source and branch resumes, partial-success reopening, and missing-target errors; closing the gateway runs `session.close` before EOF.
+This does not mean Lyrel's new panes, concurrent active writing, exactly-once first-task delivery, or two native sessions continuing successfully have all been accepted.
+
+
+
+<a id="copy-the-session-id"></a>
+## Copy the session ID
+
+**Copy Session ID** lives in the tab's right-click menu, next to *Copy Working Directory*, and is also findable via Search Everywhere. It puts the agent's native ID on the clipboard. You can use it with the corresponding product's native resume command, such as `omp --resume`, or attach it to a bug report.
+## OpenCode 2.x sources and operations
+
+The official baseline is `@opencode/cli@2.0.32`. History is read only through `session.list`, fetching titles, directories, times, and native identity metadata—never old SQLite tables or conversation bodies; subagents' `parentID` and archived entries are filtered out, while independent root sessions natively sourced from `fork` are kept. History from an existing TUI uses its connected client; when no OpenCode pane is open, the normally installed/configured default scope is still queried by the actual Host through the official `opencode api`, bound to the service identity the query returns.
+
+When the Host calls `opencode api`, stdout is received into a private anonymous temporary file, preventing the macOS CLI from truncating
+OpenAPI/session metadata larger than the pipe buffer when it exits without fully flushing the pipe. The file is read with a bound after the command ends
+and cleaned up automatically on close; it is not a history cache. A 20-second deadline and an 8 MiB response cap are kept per call.
+Native stderr is kept bounded for failure diagnosis only; non-zero exits, service-identity errors, and invalid JSON still fail—
+with no retry to another service, no JSON fragment extraction, and no failure returned as empty history.
+If the CLI process cannot start at all, the error keeps the underlying OS error; a launch failure is never re-reported as a JSON format problem or empty history.
+
+A running fork can only come from the current foreground route. Each local TUI has an independent `client_id` and calls its own official client through a user-isolated private registry and an authenticated loopback channel; a background tab, another terminal, or the shared-service environment can never substitute for that source. Disconnection, foreground switches, error responses, and identity or directory mismatches fail explicitly, with no fallback to another default service. The channel supports only bounded `info`/`get`/`list`/`fork`, has no extra Node/Bun helper, and never shuts down the default shared service.
+
+The private bridge protocol strictly uses v2: fresh challenges from both sides with standard HMAC-SHA256 prove the peer holds the user-private registered capability, and the full request/response plus one-time session context are authenticated; the raw secret is never sent to the loopback port, and the old insecure first frame is incompatible. Authentication has a non-renewable absolute deadline from accept; unauthenticated connections and official operations use separate capacities. The effective environment is composed by priority: bound scope, explicit launch assignments, then Host defaults. After a fork response, the new target is re-verified through the original client's official `get`; a verification failure preserves the real known ID and the partial success—returning a name is never treated as a completed fork.
+
+Before resuming, the target's existence is queried, and the session ID, native project ID, creation time, and directory are verified. The saved Host, home/XDG/`OPENCODE_DB`, and default or explicit connection selectors are used for reconnecting; `:memory:` can never impersonate resumable storage. Saved metadata is not a server-side stable storage identifier: the official 2.0.32 `server.info` exposes no public database-origin identifier, and full origin proof after the service was first started in another environment still needs real integration acceptance—it cannot be claimed verified merely by matching ID/directory.
+
+The official 2.0.32 `--standalone` generates an in-closure authentication password for the original TUI's private service, and the public Context has no interface to hand that authentication to a second TUI. Lyrel can complete a real fork through the original client and preserve the new ID, but it does not start another standalone service and pretend it opened it; when a second TUI cannot be prepared, an explicit partial success is returned, keeping the target identity without deleting or recreating anything. The default shared service, explicit `--server`, reconnects, and real new panes must each be verified separately; static contracts or unit regressions are not completed official-TUI evidence.
+## omp's initial task and effective storage scope
+
+A worktree's first task uses the official native interactive form `omp launch <effective arguments> -- <one task argument>`.
+The explicit `launch` prevents subcommand-shaped input such as `models` from being diverted, and `--` keeps text like `--help` from becoming options;
+Chinese, multi-line, and raw task content are submitted as one argument—no print/RPC inference and no typing into an existing pane.
+A custom command already carrying print, a transport mode, a legacy session operation, or an existing task is explicitly rejected rather than silently having its
+mode rewritten or the original session overridden. A bare launch still uses the user's own effective launch command.
+
+History queries preserve the actual profile, home, session-dir, and exact session files. Default directories and the migrated
+macOS/Linux XDG data directories follow omp 18.12.1's discovery rules; reported and persisted pane
+`SessionScope`s make history from custom `--session-dir`s scannable on the owning Host too. A named profile
+cannot be replaced by the default profile's `PI_CODING_AGENT_DIR`; subagent `session_init` records and read-only
+seance sources are not listed as resumable main sessions. Titles come from the official title slot/session naming data, times from that
+session's actual update time—credentials are never read and whole conversations never displayed.
+
+Native resume/fork goes only through `Host::session_operation`; the old OMP string resume/fork entries are disabled.
+`session_start`, `session_switch`, `session_branch`, and `session_tree` update the main identity and
+scope promptly. Session IDs are persisted together with scope; provider-facing IDs, pane titles, and subagent identities
+never substitute for the source header; the preservation semantics for preparation-phase and window-opening partial success are unchanged.
+
+Official sources: [CLI 18.12.1](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/cli-reference.md),
+[configuration discovery](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/config-usage.md),
+[extensions](https://github.com/can1357/oh-my-pi/blob/v18.12.1/docs/extensions.md),
+[session directory implementation](https://github.com/can1357/oh-my-pi/blob/v18.12.1/packages/utils/src/dirs.ts).
+Existing native-operation probes obtained real new header IDs and resumed source and fork separately; the real Windows GUI bare launch also has independent evidence.
+These results cannot be extrapolated to the full matrix of successful models, multiple requests, approvals, background work, or two sessions continuing their conversations.
+
+## Antigravity 1.5.15 history and precise resume
+
+Antigravity uses its own `agy` CLI data directory and is never mixed with desktop Antigravity 2.0 or the IDE. The observed
+`antigravity-cli` 1.5.15 storage layout is:
+
+- `<home>/.gemini/antigravity-cli/conversation_summaries.db`: the search index; `search_schema_version`
+  is currently `3`, and `conversation_summaries` records the native ID, title, preview, workspace URI, update time, and
+  `app_data_dir`.
+- `<home>/.gemini/antigravity-cli/conversations/<id>.db`: a single saved conversation.
+- `<home>/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`: the exact transcript file the observer hooks
+  also report.
+
+All three history entries share the same read-only adapter. Reads go through the owning Host's existing read-only SQLite browsing capability
+(`sqlite-browse-v1`) and `agent-environment`, adding no provider-specific control variants; old peers
+lacking these capabilities are explicitly told an update is needed, while other sources are listed as usual. An index version other than `3`, missing known columns, an undecodable workspace URI,
+or incomplete row identity is reported as "unknown format"—an empty result is never passed off as "no sessions".
+
+The list contains only CLI root-level conversations: `app_data_dir = antigravity-cli`, no parent conversation, `nesting_depth = 0`.
+Desktop/IDE records and subagent conversations never appear. Times come from the index; when the title is empty, it falls back to the first preview, then to the native ID.
+Directory filtering follows the owning Host's path semantics; additional directories from `--add-dir` never replace the main workspace.
+
+Before resuming, the adapter re-reads the same native ID, verifies `app_data_dir`, the root-level identity, the recorded working directory, and
+`conversations/<id>.db`, and then constructs only the interactive `agy --conversation <id>`; `--continue`/`-c`,
+print mode, prompts, and other one-shot arguments are removed from the replayed arguments, and unknown options fail closed. An existing pane matching
+`conversationId` exactly is focused directly—no second writer is started. If upstream actually opened a different conversation, the
+new ID reported by the observer hook produces a "not an exact resume" error notification, and that new conversation is preserved for the user to inspect.
+
+The `antigravity-v1` capability only negotiates session-operation execution; old servers never receive the request. Antigravity
+has no verified native delete path, so the list stays non-deletable; Fork remains closed per the [gate below](#antigravity-fork-gate).
+
+<a id="antigravity-fork-gate"></a>
+### The Fork gate (#386)
+
+Antigravity's workbench Fork is currently **closed**—not a verified Fork implementation. The re-review of
+`antigravity-cli` 1.5.15 found:
+
+- The official [conversation management documentation](https://antigravity.google/docs/cli/conversations/#branching-with-fork) states that
+  `/fork` (alias `/branch`) copies the entire conversation up to the current turn into a new session and assigns a new unique session ID;
+  then "your active terminal switches immediately to the new branch", and returning to the original branch requires another
+  `/resume`. This is an interactive operation inside the current TUI, not an entry point by which another process could create an independent pane.
+- The local `agy --version` is `1.5.15`; `agy --help` lists only `--conversation`, `-c`/`--continue`,
+  `--prompt-interactive`, print mode, and existing subcommands—no `--fork` or fork subcommand.
+- The 1.5.12 `agy changelog` also notes that `/fork` leaves larger artifact directories in the original session and lets the fork reference them;
+  deleting the original session deletes those files too. Conversation IDs may differ, but artifact ownership is not fully independent.
+- The official [hooks documentation](https://antigravity.google/docs/hooks/) only defines `SessionStart` as firing when "a new conversation session
+  starts"; it defines no completion event or new-ID return value for `/fork`. Lyrel validates identity with each event's `conversationId`,
+  but cannot use it to obtain and verify an independent new ID before creation completes.
+
+The ACP integration is explicitly out of scope for the parent spec and was not used as an alternative Fork route either.
+
+Workbench Fork requires the original pane to stay on its original ID and conversation while the new pane owns a verified, independently resumable new ID.
+Typing `/fork` in the source pane switches that terminal to the new branch, directly breaking "the source stays unchanged"; resuming the source in a new pane first and then typing
+`/fork` would rely on slash-command injection, where Lyrel cannot verify the new ID before creation and would briefly create a second source writer.
+Lyrel does not fake a native fork through text injection, so the gate stays closed:
+
+- The pane menu, tab menu, and Search Everywhere show no Fork action for Antigravity; generic entries such as the File menu
+  also refuse with an explanation before contacting the Host.
+- Even when `SessionOperationKind::Fork` is submitted directly, the adapter refuses with `Unsupported` before reading the index or creating any session,
+  and points to using `/fork` inside an `agy` pane. The source index and session files remain byte-identical.
+- This is not equivalent to a "verified Fork": no new pane was created, and there is no evidence of an independently resumable new session. A real two-pane run
+  has not been executed; once upstream provides a non-interactive fork entry or a verifiable independent-creation contract, local,
+  remote SSH/WSL, and macOS acceptance will be completed with the same fixture.
+
+Deferred acceptance fixture (not executed): on local Windows/macOS and managed remote SSH/WSL, run a real `agy` 1.5.15 conversation X in the source pane
+and trigger workbench Fork. Passing requires all of: the source pane still reports X with its conversation content unswitched and unrewritten;
+the new pane reports a different ID Y; closing and separately resuming Y returns to the same conversation. No non-interactive creation entry
+satisfying this premise currently exists, so it is not recorded as passed.
+
+<a id="acceptance-status"></a>
+## Acceptance status and known limitations
+
+The following boundaries are converged from previous implementation and run records, not re-run for this document; new changes still need verification on the current build.
+
+- Windows/Linux builds, contract suites, real CLI→daemon→PTY, some official Host session operations, and isolated SSH/SFTP evidence exist; Windows GUI language, shell creation, and the OpenCode shared-service lifecycle also have independent recorded runs. These results do not mean the complete success-model matrix of all five agents has passed.
+- Kimi Code 2.2.0's automatic first task that preserves the native TUI still lacks a public receive/handoff contract; Hermes's bare launch and immediate identity after some resume/fork operations still lack official events and must not be guessed from the screen or internal breadcrumbs. Each product's other capabilities cannot cover these gaps.
+- Antigravity #385's index reading and precise-resume preparation are covered by SQLite fixtures of the real 1.5.15 storage layout, and mixed-version capability refusal has protocol regressions; but resume in a real `agy` TUI, runtime behavior when upstream actually opens another conversation, remote SSH/WSL, and macOS hardware have not been run. Precision depends on the `conversationId` reported by #384's hooks; without hooks, only the prepared identity can be confirmed—resume cannot be claimed upstream-confirmed. Native delete remains unsupported; Fork's 1.5.15 upstream limitations and closed gate are [above](#antigravity-fork-gate). Gate regressions cover session rows offering no Fork, active-pane and history entries refusing before contacting the Host, and the protocol refusing before reading or creating a session; a real two-pane run was not executed and does not count as a verified Fork.
+- The full combination of multiple requests, real approvals, retries/compaction, background work, and active writing still needs separate acceptance; model connection errors and terminal-state convergence are not equivalent to successful model replies.
+- macOS's own adaptations have no complete native hardware evidence; that independent acceptance gate has been waived and recorded as an accepted risk, not a pass. GSSAPI requires tickets and real-service premises; Windows has no such authentication implementation.
+- RAII reclamation of late remote panes is fixed, but no new run proof exists for real SSH desktop-cancellation scenarios. Platform packages, online updates, signing, notarization, and real system registration each need their own environments and assets and cannot be extrapolated from local tests.

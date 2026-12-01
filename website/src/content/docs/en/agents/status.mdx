@@ -1,0 +1,322 @@
+---
+title: "Status & Notifications"
+description: "Install hooks, recognize agent and general program status, and get notified when something needs you."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+An agent that has been working for two minutes and an agent that stopped ninety seconds ago to wait
+for permission look identical from the outside. Lyrel solves this by having agents report their own status.
+
+<a id="installing-the-hooks"></a>
+## Installing the hooks
+
+**Settings → Integrations** lists every agent that can report status, each with an
+**Install** button beside it:
+
+| Agent | |
+|---|---|
+| omp · Kimi Code · pi · OpenCode 2.x | Integration management entries exist; full status semantics are accepted against real release runs |
+| Hermes | The same opt-in plain-CLI observer provides identity, requests, and turn results with verdict fields; history is queried through the Host's native protocol; full runtime acceptance has not passed yet |
+| Antigravity | A named lyrel entry in the global `hooks.json` registry reports session identity, Working, and a definitively finished Done; ordinary tool calls never show as Waiting, and real turn semantics still await acceptance runs |
+
+Installing writes the hook into that agent's own configuration directory. Once installed, the row gains an
+**Uninstall** button and the original button becomes **Reinstall**; when Lyrel ships a newer version of the hook,
+the row shows an **Outdated** state and the original button becomes **Update**.
+
+Routine diagnostics in the integrations settings follow the UI language in English or Simplified Chinese; upstream technical errors, paths, and commands are kept verbatim.
+The core only provides diagnostic categories and parameters; CLI operation errors remain in English. The `Done` status only means the turn ended—
+it does not mean success; once a real result arrives, the desktop notification and the open input-box toolbar show success, failure, interruption, or rejection with its reason.
+All hooks that actually carry a `result` require the daemon to support `agent-results`, not just OpenCode;
+an old daemon refuses explicitly and must be updated or reconnected—failure reasons are never silently dropped. Control is currently 16 and pane remains 7; presentation requests do not change the agent status protocol.
+
+### pi 1.3.0
+
+pi uses its own `@earendil-works/pi-coding-agent@1.3.0` extension and shares no lifecycle template with omp.
+The extension is written to the selected Host's effective `PI_CODING_AGENT_DIR/extensions/lyrel/index.ts`; when unset, it uses that
+Host's `.pi/agent`. Install, update, and uninstall only touch Lyrel's own bridge and preserve user entries.
+When an old remote cannot answer environment-scope queries, or the config root is a relative path with no determinable base, the operation fails explicitly instead of writing locally or guessing a directory.
+Settings and CLI diagnostics use the non-credential scope overrides from the configured native launch command, merged with the Host's default environment;
+complex shells and ambiguous wrappers are neither executed nor fall back to the default root.
+Confirmed native switches such as `pi --offline` and `-ne` do not block install, update, or uninstall; disabling extension discovery still blocks live status reporting and is not automatically lifted by installing.
+
+Native terminal launch uses positional tasks and the `--` argument boundary; multi-line, Chinese, and `-`-prefixed first tasks are submitted as a single argument.
+Custom `--print`/JSON/RPC modes are never silently turned into a TUI; carrying an interactive first task in those modes is explicitly rejected.
+Even after `--`, pi still interprets a leading `@` as an attachment, so such a body currently cannot be delivered verbatim through this CLI interface and fails explicitly.
+
+`agent_settled` is the only authority for final completion, including the first turn; `agent_end` is only one attempt ending—retries,
+compaction, and queued continuations never show completion early. `agent_before_settle.outcome` and the actual `aborted` preserve succeeded, failed, and
+interrupted results; an ordinary tool failure does not end the whole turn. Session start/shutdown use the real identity; IDs are never guessed from child-process terminal content.
+`before_agent_start` reports actual work during the launch phase; the bridge only accepts events with the official `ctx.mode === "tui"`,
+child Pi processes inheriting the owner marker do not register the main-pane bridge, and RPC/print/JSON child processes never override the foreground TUI's identity.
+
+`ui_prompt_start`/`ui_prompt_end` enter a shared request set; answering a question with a different identity does not clear another one.
+pi's official TUI events carry no request ID and no approve/reject value: the bridge assigns stable IDs by lifecycle,
+and if prompts with the same kind/title appear simultaneously and cannot be unambiguously matched, it keeps the pending items and reports a diagnostic
+rather than claiming approval or rejection. The real model/TUI timing of rejection, timeout, and programmatic cancellation still needs dedicated acceptance runs.
+
+`--no-extensions`/`-ne` disables the discovered bridge; `--no-session` disables history, resume, and fork;
+an untrusted project, runtime load failures, and the like should be handled with pi's own diagnostics—resources are never auto-approved.
+Integration diagnostics explain these limitations; "file installed" does not mean "bridge loaded", and no events does not mean finished.
+The proof scope for full native TUI, models, remotes, and concurrency is in [Acceptance status and known limitations](/en/agents/sessions/#acceptance-status); static interfaces and deterministic regressions do not substitute for runtime proof.
+
+### omp 18.12.1
+
+omp and pi use separate official extensions and share no end-event assumptions. omp's `agent_end` reports the turn
+finished only when neither `willContinue` nor `awaitingAsyncWork` is `true`; retries, compaction continuations,
+background-task waits, and system turns keep the working state. The pi-specific `agent_settled` is not registered, and success is never
+inferred from a fixed quiet period, a wait after Escape/Ctrl+C, or process exit.
+
+Tool approvals, `ask` questions, and plan reviews open/resolve individually with stable request IDs. One permission answer or an ordinary
+tool completion does not clear other pending requests; a selection box opened while idle still counts as idle when closed. Real human requests without a correlatable
+ID stay waiting with a correlation-limited diagnostic instead of being silently ignored. Run state and result are separate:
+`done` only means final completion; the result is stored separately as succeeded, failed, interrupted, or rejected with its actual reason; an ordinary tool failure
+does not directly end the whole turn. Subagents are excluded via the official `ctx.agent.kind` and cannot override the main session's identity.
+
+The install location is resolved from the selected Host's effective `HOME`/`USERPROFILE`, `PI_CONFIG_DIR`,
+`OMP_PROFILE`/`PI_PROFILE`, and `PI_CODING_AGENT_DIR`. A named profile uses its own
+`profiles/<name>/agent/extensions/lyrel/index.ts` and ignores the default profile's agent-dir override;
+an explicitly empty `OMP_PROFILE` selects the default profile and does not inherit `PI_PROFILE`. When an old remote provides no environment capability,
+the profile is invalid, or a relative override directory lacks the native launch working directory, the operation fails explicitly instead of falling back to local or default directories.
+
+Install/update/uninstall only touch extension files marked as Lyrel's, preserving user files. `--no-extensions`,
+`disabledExtensions`, or a `--trusted-extension` allowlist can exclude the status bridge; Lyrel never modifies those
+policies or bypasses consent; "installed" does not guarantee the current pane has loaded it. Bridge loading/transport limits keep their diagnostics,
+and an old daemon missing the `agent-requests` capability is explicitly refused and must be updated/reconnected.
+
+At pane launch, the owning daemon injects the currently available `LYREL_AGENT_HOOK_EXE`; the bridge prefers it over the path recorded at install time, so after updating or moving the local installation it no longer loses contact merely because the extension kept an old absolute path. The Windows GUI helper reads the hook pipe as a console-less process, avoiding mistaking the inherited ConPTY standard input for an ordinary pipe. Real failures still show their reasons—the `lyrel OMP status bridge unavailable` message is never suppressed; an old bridge must be updated in the selected Host's integration settings, and the corresponding omp session restarted.
+
+When a session is resumed, switched, or renamed, the bridge reads the non-empty session title from the official `SessionManager` and syncs the terminal title. Unnamed sessions get no placeholder title; when metadata has not changed, other programs' terminal titles are not overwritten again, and subagents cannot rename the main pane.
+
+The above is the current adaptation contract; it cannot be used to presume that real GUI/PTY, model calls, or cross-platform acceptance have all passed—
+the actual proof scope is in [Acceptance status and known limitations](/en/agents/sessions/#acceptance-status).
+
+### OpenCode 2.x
+
+This adaptation pins the official `@opencode/cli@2.0.32`; the executable names are `opencode` and
+`opencode2`. A bare launch keeps the native TUI, and the first task uses the official `--prompt` argument; the version is not
+force-probed before launch, the program is not auto-upgraded, and `--standalone` is not forced nor the default shared service disabled.
+
+The bridge installs to `$XDG_CONFIG_HOME/opencode/plugins/lyrel/tui.ts`, or `~/.config` when
+`XDG_CONFIG_HOME` is unset. This is a local TUI plugin, not a shared-service plugin:
+the current route determines the foreground session ID, and the current client's tabs and their session families determine the aggregated set.
+Background tabs' executions and pending permissions/forms also affect status; multiple views of the same session can report together,
+and the last service event received never preempts sole ownership.
+
+Official execution, permission, and form events trigger authoritative snapshot refreshes; first connect, reconnect, and periodic
+syncs re-read active, outcome, and pending requests instead of relying on live-only event replay.
+Failures, interruptions, and rejections are preserved as distinct results; client shutdown or a sync failure does not equal server-side success.
+`done` only means this client's aggregated executions have ended; it does not equal `succeeded`.
+
+Install/update/uninstall still run against the selected local or connected remote Host, replacing only files carrying Lyrel's
+ownership marker, never touching the user's `cli.json`, shared-service mode, or plugin authorizations. The legacy Lyrel-owned `plugins/lyrel.js`
+is migrated on an authorized update; user-owned files with the same name are never deleted. Disabling `lyrel` or a matching wildcard in `cli.json`
+shows a diagnostic, and installing does not lift the disable. JSONC, project-level overrides, and runtime loading limits should be diagnosed with
+`opencode plugin list` and the native TUI's plugin hints; "file installed" is not "plugin loaded".
+When an old daemon lacks the `agent-results` capability, the bridge fails explicitly and the daemon must be updated/reconnected.
+
+Windows' private client-registration directory disables external permission inheritance, allowing only the current user and SYSTEM;
+both the plugin's permission setup and the Host's verification use the system .NET ACL API directly, independent of the
+`Microsoft.PowerShell.Security` module in the inherited environment. If you hit the old plugin's
+`lyrel: cannot protect private client registration DACL`, update the plugin in the integration settings and restart the
+corresponding OpenCode TUI; do not bypass the protection by loosening directory permissions. Windows real registration, permission denial, and
+exit cleanup already have regression coverage, which does not mean the full OpenCode TUI/model flow has been accepted.
+`client.json` is first created exclusively as an empty file with its owner explicitly set to the current user, and only then is the registration token written;
+file ownership does not follow the directory DACL, and the Administrators default owner that an elevated process might use cannot be relied on.
+
+Code and deterministic status regressions cannot replace real acceptance with official agents and the GUI; dual panes, multiple tabs, dual views of one session,
+service-started-first, real model execution, and disconnect/reconnect must each be verified separately—see [Acceptance boundaries](/en/agents/sessions/#acceptance-status).
+
+
+
+### The plain-CLI observer for Hermes 0.22.2
+
+Installation only prepares two Lyrel-owned files under the effective Hermes home, `plugins/lyrel/__init__.py` and `plugin.yaml`;
+the home is resolved from the selected Host's non-credential environment metadata: an explicit `HERMES_HOME` wins; the Windows default is
+`$LOCALAPPDATA/hermes` (falling back to `~/AppData/Local/hermes`), the Unix default is `~/.hermes`,
+and the official `HERMES_DATA_DIR_SUFFIX` is preserved. An explicit `--profile`/`-p` in the configured `agent_launch.hermes` takes precedence; when not explicitly selected, the root home follows the read-only `active_profile` selector—
+named profiles that are missing, deleted, or lack an identity marker are never created; reading identity markers such as `.env`/`auth.json` queries metadata only, never credential contents.
+When an old remote lacks `agent-environment` metadata, the operation is explicitly diagnosed and refused instead of guessing paths from the GUI's local environment.
+Update and uninstall only touch files carrying Lyrel's ownership marker, preserving user files, configuration, and authorizations in the same directory.
+**An installed file does not mean the user has consented to execute the plugin**: you must run
+`hermes plugins enable lyrel` yourself in the same home/profile, then check the enabled state with `hermes plugins list`.
+Lyrel never writes `plugins.enabled` or the shell-hook allowlist, never adds `--accept-hooks`, and never lifts safe mode.
+`HERMES_SAFE_MODE`, disabled plugins, or unready runtime dependencies prevent the bridge from loading; diagnostics and native launch errors must be preserved—
+a task is never inferred finished from missing events. This plugin only uses the official observer covering the plain CLI
+and never passes messaging-only gateway hooks such as `session:start` off as a terminal interface.
+
+Identity reports carry only the real ID, directory, and non-credential scope selectors. `pre_llm_call` reports the main turn starting;
+`on_session_end`'s `completed`/`failed`/`interrupted` and `turn_exit_reason` determine the result and its reason respectively.
+`post_llm_call`, a single API error, an ordinary tool failure, `on_session_finalize`, and silence are none of them final success.
+A persisted ID compacted within the same `turn_id` can update the resume target; late old turns, subagents, and other platform events never end the main pane.
+Native `on_human_input_request`/`on_human_input_resolved` UUIDs map to independent pending permission/question entries;
+CLI requests with an empty session identity get no fabricated identity, resolving one request never clears others, and prompts, commands, passwords, and answers never leave the machine.
+Auto-approved `pre_approval_request` does not create a separate Waiting; while async subagents are unfinished, the main turn ending produces no Done,
+and a subagent completing never impersonates the result of the system continuation after it—the final event of the native main continuation turn is awaited.
+
+**Known protocol gaps remain in scope**: the official `turn_facade`'s lease rejection, some early-exit errors of `conversation_loop`/compaction timeouts,
+and the independent `codex_runtime` can bypass `on_session_end`; the last API error or an absence of events can never be rewritten as Done.
+The background-process completion queue and the plugin observer have no shared complete final-state contract, and coverage of all background/system tasks is unproven.
+Immediate identity before the next command or turn after an unsubmitted first turn or a `/resume`/`/branch` switch still lacks official events.
+These cases keep the original state or an explicit diagnostic; no internal breadcrumbs, database polling, or screen guessing fabricate facts—the protocol gap remains open.
+
+### Antigravity (agy) global hooks.json observer
+
+Installation only writes or removes one named entry called `lyrel` in the selected Host's `~/.gemini/config/hooks.json`;
+all other named entries, the user's `enabled` preference inside entries, and the `~/.gemini/settings.json` status-line configuration are fully preserved.
+The named entry uses the upstream-defined shape per event: tool events (`PostToolUse`) use grouped `matcher`/`hooks`,
+while `SessionStart`/`PreInvocation`/`PostInvocation`/`Stop` use direct handler lists (upstream
+google-antigravity/antigravity-cli#925: non-tool events do not accept the grouped form).
+
+`PreInvocation` and `PostInvocation` report Working; `Stop` reports a definitively finished Done only when `fullyIdle: true`;
+when `fullyIdle` is missing or `false`, Working is kept—completion is never inferred from silence or missing events.
+`terminationReason` carries `failed`/`interrupted` with its reason only for `ERROR`/`USER_CANCELED`;
+`NO_TOOL_CALL`, `MAX_INVOCATIONS`, and similar reasons only mean the loop terminated and never impersonate a success or failure verdict.
+`PostToolUse` only counts as activity and never opens Waiting; Lyrel does not install `PreToolUse`, ordinary tool calls never show as
+Waiting and never receive a `Waiting` diagnostic. Every event's `conversationId` is the authoritative session identity; `cwd`, `modelName`,
+and `transcriptPath` are used for session scoping; `lastUserInput` never enters reports.
+
+Every handler answers `agy`'s standard output with `decision: allow` (`PreToolUse`/`Stop`) or `{}`,
+delegating to the next hook or the default policy: the observer never adjudicates tool calls and never blocks stopping, and even a failed status delivery
+does not change `agy`'s exit code. The hooks invoke Lyrel directly as `agent-hook antigravity <upstream event name>` and write no extra bridge files;
+when the user moves the Lyrel handlers to other events, reports follow the payload's `hookEventName`.
+
+**Known pending verification**: the target `agy` version's hook shapes, `fullyIdle`/continuation semantics, session-identity consistency across resume and
+switching, and the consumption paths of `lyrel agents`/automatic Caffeine still await real-turn acceptance;
+no Working, Waiting, or Done is inferred from missing events. OSC 7501 general program status continues along the existing program route,
+a separate record from rich hooks.
+
+
+<Aside type="note">
+  These hooks only take effect inside Lyrel. Running the same agent in another terminal is unaffected.
+</Aside>
+
+Hooks are installed per machine. Once you link a second [machine](/en/remote/workspaces/),
+a row of tabs appears above the table for choosing which machine to view, and the table then shows that machine's agents—
+so you can install hooks for a development machine in the same interface, in exactly the same way.
+
+<a id="the-status-dot"></a>
+## The status dot
+
+Every tab label and sidebar row shows a dot:
+
+| Dot | Meaning |
+|---|---|
+| 🔵 **Blue** | Working |
+| 🟠 **Amber** | Needs your input—for example a permission prompt or a question |
+| ⚪ **Neutral gray** | The current turn has ended; it does not mean the run succeeded |
+
+
+These three states also correspond to the `working` / `waiting` /
+`done` reported by `lyrel agents`, and they are what [`lyrel wait`](/en/agents/orchestration/) blocks on.
+A fourth state, `idle`, shows no dot—it means the agent has not started a turn yet.
+
+The Unix foreground-process-name probe is only a recognition hint: a session already established by rich hooks does not disappear just because a wrapper or launch timing keeps the probe from recognizing the agent for a while. When the shell returns to a prompt or another agent is positively identified, the original session attribution is still updated; turn results continue to follow the hooks, never inferred from process names or quiet periods.
+
+A status event's optional `request` is a single incremental update:
+`{"id":"upstream-stable-identity","kind":"permission|question|plan-review","resolved":false}`;
+`resolved: true` resolves only requests with the same kind and ID. The optional `requests` array is the authoritative
+snapshot of the current session—an empty array explicitly clears it, and an absent field leaves the set unchanged. Reconnect snapshots and increments share
+`AgentSessionState.pending_requests`; OpenCode's client-authoritative aggregation syncs this set too.
+The optional `result` is `{"outcome":"succeeded|failed|interrupted|rejected","reason":"actual reason"}`.
+
+
+<a id="program-status"></a>
+## General program status (OSC 7501)
+
+Programs without a Lyrel-specific hook can report `idle`, `working`, `done`, `blocked`, `error`, or `clear` via OSC 7501. These records are kept separate from general shell command results and from coding-agent sessions; the existing rich hooks remain the authority for agent identity, requests, and turn results.
+
+### Current records and lifecycle
+
+The daemon owning the pane is the sole record owner and the only responder to live capability queries; GUI/CLI mirrors, observers, and history replay never answer. An endpoint with the `program-status` capability provides the current snapshot on attach, followed by ordered updates; current records of surviving panes are kept even with no GUI. A supported same-session handoff preserves records, lifecycle identities, and versions; a new shell does not inherit old records. Records are never written to configuration, the machine tree, on-disk scrollback, or any new history store. Old endpoints do not offer this capability; existing sessions keep running and are never auto-replaced, restarted, or terminated.
+
+Each pane keeps at most 256 records; beyond that, the least recently updated records are evicted. Root records and hierarchical child records are independent; each report replaces the addressed record wholesale, omitted fields remove old values, and `app` can be inherited from the nearest current ancestor. `clear` clears the specified subtree, or all records when no `id` is given; a new prompt or the attached process exiting removes `idle`, `working`, and `blocked` while keeping `done`/`error`; primary/alternate screen switches and DECSTR preserve records, and RIS clears them.
+
+Status summaries use the daemon's current records, never guessed from output text, titles, process names, or quiet periods. Tab aggregation covers all its logical panes, including hidden and parked leaves, with priority `blocked` > `error` > `working` > `done` > `idle`, ties broken by the most recently updated record; the active pane's current message shows in the existing status bar. The hover card shows the representative record plus up to 6 other records, annotated with the source pane/program and the remaining count; no new task-tree window is added, and neither OSC 9;4 nor agent information is overridden.
+
+`blocked` can indicate `permission`, `question`, or `auth`; `working`/`blocked` can carry percentage or indeterminate progress. All program text is shown as untrusted plain text attributed to its source; directional overrides and invisible formatting never become interface markup, commands, or credential prompts. **`blocked` only means the program reports waiting—it does not mean you have granted a permission, answered a question, approved authentication, or allowed Lyrel to take over the session.**
+
+### Program alerts and per-window read state
+
+Entering `blocked`, `error`, or `done`, or a change in the kind of a `blocked` reason, triggers a system banner or alert sound according to the corresponding row's toggles under "Program Activity". Identical reports and ordinary text/progress refreshes produce no new alerts. Independent program/shell/agent events are delivered separately; sharing a pane, being close in time, or having identical text is not enough to correlate two notifications. OSC 7501 system alerts never enter the in-app notification inbox.
+
+Unread alerts are tracked per viewing window/client, based on session/pane/record identity and the daemon's result version—not a process-level read switch. Only when a pane is actually active, visible, and focused in a foreground window is the `done`/`error`/`blocked` version observed by that window marked read; hidden, parked, and background windows do not count as viewing. This never clears the daemon's records, never affects other windows, and never resolves the `blocked` state.
+
+Cold-attach snapshots only establish a silent observation baseline; they neither replay historical notifications nor fabricate unread state. Reconnecting keeps the client's version cursor, and an ordinary message refresh never makes the same result unread again; a `working` → same-content `done` after a disconnect still has a new version and becomes unread again, but OS notifications are not replayed. A same-session handoff preserves read identities; a new shell lifecycle inherits nothing.
+
+<a id="notifications"></a>
+## Notifications
+
+There are two kinds of notifications, both following the policy you set in **Settings → General → Notifications**:
+
+- **"Permission needed…"**: sent immediately when an agent blocks waiting for you
+- **"Finished after 42 seconds"**: sent when a turn ends
+
+This means that under the default *when unfocused* policy, you are notified the moment you become the bottleneck,
+and left alone while you are watching.
+
+Ordinary command-completion notifications use the authoritative exit facts reported by the shell: exit code `0` means success, a known non-zero exit code means failure with that code shown, and a missing exit code explicitly shows "Exit status unknown". Missing data is never inferred as success, and command exit results are never generated from OSC 7501.
+
+This notification keeps the mode, duration threshold, OSC 133 attribution filtering, nested shell/SSH relay filtering, and rich-hook deduplication from **Settings → General → Notifications**. Ordinary command results only travel the existing OS notification route; they never enter the in-app notification inbox, and no new history, toggle, or second completion lifecycle is added.
+
+Programs can also send their own notifications via OSC 9, OSC 777 (`notify;title;body`), or kitty's OSC 99.
+Lyrel shows these under the same policy, holding them back only while you are viewing that pane.
+Where the platform supports notification-click activation, clicking a notification returns you to the corresponding pane. This general terminal capability is not limited by the built-in agent list; if the supported agent in the pane has already reported status through Lyrel's hooks, the duplicate notification is skipped.
+
+When first reattaching to panes preserved by the daemon, the app treats existing completion states as the baseline and does not
+re-mark historical results as unread. Panes the current app has already seen use a read mark saved per Host and daemon pane identity:
+switching workspaces or rebuilding views does not count as having read a result, and new turns finished during a disconnect still show as unread.
+Whether a new result has been read depends on actual focus in the window, not on a view-cached focus flag.
+
+Completion notifications keep the existing 1.5-second settling wait; if the agent resumes work during it, that notification is cancelled, while waiting-for-input
+notifications are still sent immediately—no new notification policy is added. The implementation is held by `AgentActivity` in `crates/lyrel-terminal/src/agent_activity.rs`,
+which owns detection, session transitions, read marks, unread state, and cancellation; `TerminalView`
+only adapts GPUI events, timer tasks, and retained entity identities. `crates/lyrel-terminal/src/desktop_notification.rs`
+independently handles platform delivery, text sanitization, notification identity, and click routing, depending on neither the terminal connection nor the reader.
+Click routing uses GPUI entity identities rather than daemon pane numbers; an old notification never jumps to a same-numbered pane reused by a new process.
+The Windows installer registers a click handler with the notification center. Even when Windows hands the click to another process, it is only forwarded to the still-running instance that emitted the notification; if the original pane is closed, focus is not switched.
+Portable and development builds can still deliver notifications and keep click handling when Windows provides an immediate-banner callback; they neither borrow another installation's click handler nor guarantee returning to the pane from the notification center. System click activation on Windows and macOS must be tested separately.
+
+<a id="the-tray-icon"></a>
+## The tray icon
+
+Lyrel keeps a status icon in the system tray (the menu bar on macOS).
+The moment *any* agent anywhere needs input, it switches to the needs-attention state,
+so you can see it even when the window is not in front.
+
+Its menu lists every agent pane with its brand avatar and status dot—
+clicking an entry reveals that pane—and also offers the notification-policy switch and
+**Quit and Stop Server**.
+Panes waiting for input also show how long they have been waiting (such as "Waiting for 3 minutes"), and the workspace switcher shows the same information.
+When an old daemon has no timestamp, no guessed duration is shown.
+
+It can be turned off via **Settings → General → Show Tray Icon**
+(`show_tray_icon: false`).
+
+## Jump to the agent that needs you
+
+Run **Agent: Jump to Next Agent Needing Attention** in Search Everywhere, or press
+<kbd>Ctrl ⇧ U</kbd> on Windows and <kbd>⌘ ⇧ U</kbd> on macOS. The action is named
+`FocusNextAgentNeedingAttention` and can be rebound in Settings; existing custom shortcuts win.
+The action locates the longest-waiting pane among already-open windows, switching tabs and windows as needed, and never creates a new session.
+Pressing it repeatedly walks the waiting queue, then the unread finished turns, then loops back to the front.
+Waiting entries without timestamps sort after those with timestamps, but still before finished unread entries.
+Viewing a finished turn reuses the existing unread mark; viewing a waiting entry does not resolve its human request.
+A repeated hook with the same state does not reset the wait time; leaving a state and entering it again—even within the same output batch—starts a new clock.
+The informational toast shown when the queue is empty is also kept in the status-bar bell's in-app notification history, where you can open details and copy it later; no agent session is created.
+
+<a id="sending-an-agent-some-context"></a>
+## Sending an agent some context
+
+Two commands in Search Everywhere turn what is in front of you into a ready-made prompt
+for the agent running in a pane:
+
+| Command | What it sends |
+|---|---|
+| **Agent: Send Selection** | The current selection in the terminal |
+| **Agent: Send Git Diff for Review** | The repository's `git diff` |
+
+If no recognizable agent is running, Lyrel shows *"No running coding agent found"*
+instead of typing the content into your shell.
