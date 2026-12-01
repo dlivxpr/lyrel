@@ -1,0 +1,130 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+interface Capability {
+  name: string;
+  line: string;
+  /** Locale-less site path for internal links, or an absolute URL. */
+  href: string;
+  external?: boolean;
+}
+
+const copy: { heading: string; items: Capability[] } = {
+  zh: {
+    heading: '能力矩阵',
+    items: [
+      {
+        name: '会话常驻',
+        line: '关闭窗口后 Session Daemon 继续管理 shell 与工作，重新打开即可附着原会话。',
+        href: '/getting-started/concepts/',
+      },
+      {
+        name: '远程开发',
+        line: 'SSH、SFTP、端口转发与远程工作区；远端路径经 Host 抽象接线，不按本机解释。',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx',
+        external: true,
+      },
+      {
+        name: '编程 agent',
+        line: '原生感知 agent 运行状态，跨窗格编排多个 coding agent 并行工作。',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx',
+        external: true,
+      },
+      {
+        name: '窗口与终端',
+        line: '标签页与分屏、随处搜索、GPU 渲染的终端与图形显示。',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/window/tabs-and-splits.mdx',
+        external: true,
+      },
+      {
+        name: 'Git 工作流',
+        line: '源代码管理面板、内容感知 Diff 与 worktree 操作。',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/git/source-control.mdx',
+        external: true,
+      },
+      {
+        name: 'CLI 自动化',
+        line: '用 lyrel 命令脚本化窗格、发送输入、读取屏幕并编排 agent。',
+        href: '/cli/',
+      },
+    ],
+  },
+  en: {
+    heading: 'Capability matrix',
+    items: [
+      {
+        name: 'Persistent sessions',
+        line: 'The Session Daemon keeps shells and work alive after the window closes; reopen to reattach.',
+        href: '/getting-started/concepts/',
+      },
+      {
+        name: 'Remote development',
+        line: 'SSH, SFTP, port forwarding, and remote workspaces; remote paths stay remote through the Host abstraction.',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx',
+        external: true,
+      },
+      {
+        name: 'Coding agents',
+        line: 'Native awareness of agent status, orchestrating multiple coding agents across panes.',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx',
+        external: true,
+      },
+      {
+        name: 'Window & terminal',
+        line: 'Tabs and splits, search everywhere, and a GPU-rendered terminal with graphics.',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/window/tabs-and-splits.mdx',
+        external: true,
+      },
+      {
+        name: 'Git workflows',
+        line: 'Source control panel, Content-Aware Diff, and worktree operations.',
+        href: 'https://github.com/dlivxpr/lyrel/blob/main/docs/git/source-control.mdx',
+        external: true,
+      },
+      {
+        name: 'CLI automation',
+        line: 'The lyrel command scripts panes, sends input, reads screens, and orchestrates agents.',
+        href: '/cli/',
+      },
+    ],
+  },
+}[locale];
+
+function hrefOf(item: Capability) {
+  return item.external ? item.href : homeHref(locale, item.href);
+}
+---
+
+<section class="lh-section">
+  <h2 class="lh-h">{copy.heading}</h2>
+  <div class="lh-caps">
+    {
+      copy.items.map((item) => (
+        <a class="lh-cap" href={hrefOf(item)}>
+          <span class="lh-cap-name">
+            {item.name}
+            {item.external && (
+              <svg class="lh-ext" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path
+                  d="M2 8L8 2M3.5 2H8v4.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            )}
+          </span>
+          <span class="lh-cap-line">{item.line}</span>
+        </a>
+      ))
+    }
+  </div>
+</section>
