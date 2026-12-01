@@ -582,29 +582,29 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
     assert_eq!(reserved.tab.id, wanted);
     assert_eq!(reserved.tab.root.pane_ids(), vec![dead, 101]);
 
-    // Send acceptance on a separate link and never read its response. A fresh
-    // client's tree is the barrier proving that the mutation committed first.
-    let mut unread = transport::connect_endpoint_at(&instance.control_endpoint()).unwrap();
-    unread.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
-    ControlClientMsg::Hello(ControlHello::host_rpc("unread", "unread"))
-        .encode(&mut unread)
-        .unwrap();
-    assert!(matches!(
-        ControlServerMsg::read(&mut unread).unwrap(),
-        ControlServerMsg::HelloOk(_)
-    ));
+    let send_unread = |req| {
+        let mut stream = transport::connect_endpoint_at(&instance.control_endpoint()).unwrap();
+        stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+        ControlClientMsg::Hello(ControlHello::host_rpc("unread", "unread"))
+            .encode(&mut stream)
+            .unwrap();
+        assert!(matches!(
+            ControlServerMsg::read(&mut stream).unwrap(),
+            ControlServerMsg::HelloOk(_)
+        ));
+        ControlClientMsg::Request { req_id: 1, req }
+            .encode(&mut stream)
+            .unwrap();
+        stream
+    };
     let accept = ControlRequest::TabAcceptReopen {
         workspace,
         tab: wanted,
         attempt: reserved.attempt,
         at: 0,
     };
-    ControlClientMsg::Request {
-        req_id: 1,
-        req: accept.clone(),
-    }
-    .encode(&mut unread)
-    .unwrap();
+    // Let a fresh client observe the commit before discarding the unread reply.
+    let unread = send_unread(accept.clone());
     let tree = |client: &ControlClient| {
         let ReplyOk::WorkspaceTree(tree) = client
             .request(ControlRequest::WorkspaceTree { workspace })
@@ -706,8 +706,13 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
         workspace,
         attempt: recovered.attempt,
     };
-    // Treat its result as unobserved by the caller and retry that exact verb.
-    retry.request(finish.clone()).unwrap();
+    let unread = send_unread(finish.clone());
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while tree(&retry).accepted_reopen.is_some() {
+        assert!(Instant::now() < deadline, "finish was not committed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(unread);
     let next = reopen(&retry);
     assert_eq!(next.tab.id, older);
     let ReplyOk::ReopenedTab(Some(next)) = retry
