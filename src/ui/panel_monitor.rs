@@ -8,25 +8,127 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
-use gpui_kit::{AnyElement, Context, MouseButton, Subscription, Window, div, prelude::*, px, rems};
+use gpui_kit::{
+    AnyElement, Context, Entity, IntoElement, MouseButton, Render, Subscription, Window, div,
+    prelude::*, px, rems,
+};
 
 use crate::daemon::control::{ControlClient, ControlRequest, feature};
-use crate::daemon::protocol::{PaneContext, PaneProcs, ProcEntry, ProcIdentity};
+use crate::daemon::protocol::{
+    HostProcEntry, HostProcs, PaneContext, PaneProcs, ProcEntry, ProcIdentity,
+};
 use crate::ui::app::LyrelApp;
+use crate::ui::host_metrics::MetricsSource;
 use crate::ui::proc_usage::{CPU_W, CpuTracker, MEM_W};
 use crate::ui::right_panel::{
     HEADING, META, PROC_INDENT, PROC_ROW_H, ROW_FILL_RADIUS, ROW_INSET, SECTION_GAP, TEXT,
     TEXT_INSET,
 };
 use crate::ui::window_chrome::CONTENT_INSET;
+use lyrel_core::host::HostId;
 use lyrel_ui_base::host_ops::SharedHost;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use lyrel_ui_base::scrollbar::with_vertical_scrollbar;
 use lyrel_ui_base::session::WorkspaceStore;
+
+const HOST_PROCS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Which process list the Activity Monitor displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MonitorProcScope {
+    /// Whole-host top processes (default).
+    #[default]
+    Host,
+    /// Current context pane's shell process tree.
+    Pane,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum HostProcsState {
+    Waiting,
+    Ready(HostProcs),
+    Unsupported,
+    Unavailable(String),
+}
+
+pub(crate) struct HostProcsView {
+    host: HostId,
+    state: HostProcsState,
+}
+
+impl HostProcsView {
+    fn new(host: HostId, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let source = cx.update(|cx| MetricsSource::get(host, cx));
+                let next = match source {
+                    Some(source) if source.is_connected() => {
+                        if !source.supports_host_procs() {
+                            HostProcsState::Unsupported
+                        } else {
+                            let query = source.clone();
+                            let Some(result) =
+                                lyrel_ui_base::host_ops::off_thread(move || query.host_procs())
+                                    .await
+                            else {
+                                break;
+                            };
+                            match result {
+                                Ok(procs) => HostProcsState::Ready(procs),
+                                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                                    HostProcsState::Unsupported
+                                }
+                                Err(err) => HostProcsState::Unavailable(err.to_string()),
+                            }
+                        }
+                    }
+                    _ => HostProcsState::Unavailable(t(L10nKey::HostMetricsDisconnected).into()),
+                };
+                if this
+                    .update(cx, |view, cx| {
+                        if view.state != next {
+                            view.state = next;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(HOST_PROCS_INTERVAL).await;
+            }
+        })
+        .detach();
+        Self {
+            host,
+            state: HostProcsState::Waiting,
+        }
+    }
+
+    fn effective_state(&self, cx: &mut gpui_kit::App) -> HostProcsState {
+        match &self.state {
+            HostProcsState::Ready(_) => match MetricsSource::get(self.host, cx) {
+                Some(source) if source.is_connected() => self.state.clone(),
+                _ => HostProcsState::Unavailable(t(L10nKey::HostMetricsDisconnected).into()),
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+impl Render for HostProcsView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 struct ProcessControlTarget {
     pane: u64,
@@ -107,9 +209,15 @@ impl MonitorSort {
 pub(crate) struct MonitorState {
     /// The name/PID filter field.
     pub(crate) input: gpui_kit::Entity<InputState>,
+    pub(crate) scope: MonitorProcScope,
     pub(crate) sort: MonitorSort,
+    pub(crate) host_sort: MonitorSort,
     /// The shared resource-trend window the CPU/RAM tiles chart.
     pub(crate) range: crate::ui::host_metrics::MetricsRange,
+    /// Demand-driven whole-host process sampler held while Host scope is open.
+    pub(crate) host_procs_view: Option<Entity<HostProcsView>>,
+    /// Selected row in Host process view.
+    host_selected: Option<ProcKey>,
     /// Branches the user has opened. A node not in the set renders folded,
     /// with its descendant count — the Shell root included, so the first
     /// paint is one row.
@@ -134,8 +242,12 @@ impl MonitorState {
         });
         Self {
             input,
+            scope: MonitorProcScope::default(),
             sort: MonitorSort::Tree,
+            host_sort: MonitorSort::Cpu,
             range: crate::ui::host_metrics::MetricsRange::default(),
+            host_procs_view: None,
+            host_selected: None,
             expanded: HashSet::new(),
             selected: None,
             pane: None,
@@ -385,6 +497,26 @@ const CELL_GAP: f32 = 6.;
 const PID_W: f32 = 48.;
 
 impl LyrelApp {
+    /// Keep one whole-host process sampler alive while the Activity Monitor is
+    /// visible in Host scope, and drop it immediately when hidden or switched
+    /// to Pane scope.
+    pub(crate) fn sync_host_procs(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let host = self.metric_host(window, cx);
+        let want = self.right_panel_visible
+            && matches!(
+                self.right_panel_tab,
+                lyrel_core::core::config::RightPanelTab::Monitor
+            )
+            && self.right_panel.procs_pane.is_some()
+            && self.monitor.scope == MonitorProcScope::Host;
+        let current = self.monitor.host_procs_view.take();
+        self.monitor.host_procs_view = match (want, current) {
+            (true, Some(view)) if view.read(cx).host == host => Some(view),
+            (true, _) => Some(cx.new(|cx| HostProcsView::new(host, cx))),
+            (false, _) => None,
+        };
+    }
+
     pub(crate) fn render_panel_monitor(
         &mut self,
         window: &mut Window,
@@ -402,14 +534,18 @@ impl LyrelApp {
             );
         };
 
+        let scope = self.monitor.scope;
         let source = classify_source(
             self.right_panel.procs_unsupported,
             self.right_panel.procs.as_ref(),
         );
         let filter = self.monitor.filter(cx);
-        let sort = self.monitor.sort;
         let mono = cx.theme().mono_font_family.clone();
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border.opacity(0.45);
+        let theme_bg = cx.theme().background;
+        let theme_fg = cx.theme().foreground;
+        let theme_muted_bg = cx.theme().muted.opacity(0.35);
 
         // The host label names the pane's own machine, from the pane's
         // stable route — not from whether a live shared host object is
@@ -439,79 +575,149 @@ impl LyrelApp {
             false => (crate::ui::remote_connect::client_hostname(), false),
         };
 
-        let host_line = h_flex()
-            .id("monitor-host-line")
-            .aria_label(gpui_kit::SharedString::from(host_label.clone()))
+        let active_sort = match scope {
+            MonitorProcScope::Host => self.monitor.host_sort,
+            MonitorProcScope::Pane => self.monitor.sort,
+        };
+        let header = self.monitor_header(scope, active_sort, muted, cx);
+
+        let scope_switcher = h_flex()
+            .id("monitor-scope-selector")
+            .test_support()
+            .flex_none()
+            .items_center()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(theme_muted_bg)
+            .child({
+                let selected = scope == MonitorProcScope::Host;
+                div()
+                    .id("monitor-scope-host")
+                    .aria_label(t(L10nKey::MonitorScopeHost))
+                    .test_support()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(rems(11. / 16.))
+                    .when(selected, |b| {
+                        b.bg(theme_bg).font_weight(gpui_kit::FontWeight::MEDIUM)
+                    })
+                    .text_color(if selected { theme_fg } else { muted })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.monitor.scope = MonitorProcScope::Host;
+                        this.sync_host_procs(window, cx);
+                        cx.notify();
+                    }))
+                    .child(t(L10nKey::MonitorScopeHost))
+            })
+            .child({
+                let selected = scope == MonitorProcScope::Pane;
+                div()
+                    .id("monitor-scope-pane")
+                    .aria_label(t(L10nKey::MonitorScopeCurrentPane))
+                    .test_support()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(rems(11. / 16.))
+                    .when(selected, |b| {
+                        b.bg(theme_bg).font_weight(gpui_kit::FontWeight::MEDIUM)
+                    })
+                    .text_color(if selected { theme_fg } else { muted })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.monitor.scope = MonitorProcScope::Pane;
+                        this.sync_host_procs(window, cx);
+                        cx.notify();
+                    }))
+                    .child(t(L10nKey::MonitorScopeCurrentPane))
+            });
+
+        let procs_heading = h_flex()
+            .id("monitor-procs-heading")
             .test_support()
             .px(px(TEXT_INSET))
-            .pb(px(6.))
+            .pt(px(8.))
+            .pb(px(4.))
             .items_center()
-            .gap(px(6.))
-            .text_size(rems(META))
-            .text_color(muted)
+            .justify_between()
+            .gap(px(8.))
             .child(
-                Icon::empty()
-                    .path(match host_remote {
-                        true => "icons/machine-remote.svg",
-                        false => "icons/machine-local.svg",
-                    })
-                    .size(px(12.)),
+                div()
+                    .text_size(rems(HEADING))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(t(L10nKey::MonitorProcsTitle)),
             )
-            .child(div().min_w_0().truncate().child(host_label))
-            .child("·")
-            .child(t(L10nKey::MonitorScopeCurrentPane))
+            .child(scope_switcher)
             .into_any_element();
 
-        let header = self.monitor_header(sort, muted, cx);
-
-        // The scrolling part: the tree, or the explicit note about why there
-        // is no tree. No snapshot yet (first poll still out) draws nothing —
-        // the same silence Info's sections kept before their answer landed.
-        let body = match source {
-            ProcSource::Unavailable => self.panel_empty(
-                t(L10nKey::MonitorProcsUnavailable),
-                Some(t(L10nKey::MonitorProcsUnavailableHint)),
-                cx,
-            ),
-            ProcSource::Verified | ProcSource::Heuristic | ProcSource::Unconfirmed => {
-                match self.right_panel.procs.as_ref() {
-                    None => v_flex().into_any_element(),
-                    Some(procs) if procs.procs.is_empty() => self.panel_empty(
-                        t(L10nKey::MonitorProcsEmpty),
-                        Some(t(L10nKey::MonitorProcsEmptyHint)),
-                        cx,
-                    ),
-                    Some(procs) => {
-                        let mut tree = build_tree(&procs.procs);
-                        sort_tree(&mut tree, sort, &self.right_panel.cpu);
-                        let rows = visible_rows(&tree, &self.monitor.expanded, &filter);
+        let body = match scope {
+            MonitorProcScope::Host => {
+                let host = self.metric_host(window, cx);
+                let host_state = self
+                    .monitor
+                    .host_procs_view
+                    .as_ref()
+                    .filter(|view| view.read(cx).host == host)
+                    .map(|view| view.update(cx, |v, cx| v.effective_state(cx)))
+                    .unwrap_or(HostProcsState::Waiting);
+                match host_state {
+                    HostProcsState::Waiting => v_flex().into_any_element(),
+                    HostProcsState::Unsupported | HostProcsState::Unavailable(_) => self
+                        .panel_empty(
+                            t(L10nKey::MonitorHostProcsUnavailable),
+                            Some(t(L10nKey::MonitorHostProcsUnavailableHint)),
+                            cx,
+                        ),
+                    HostProcsState::Ready(host_procs) => {
+                        let filter_lower = filter.trim().to_lowercase();
+                        let mut rows: Vec<&HostProcEntry> = host_procs
+                            .procs
+                            .iter()
+                            .filter(|entry| {
+                                if filter_lower.is_empty() {
+                                    return true;
+                                }
+                                entry.name.to_lowercase().contains(&filter_lower)
+                                    || (filter_lower.chars().all(|c| c.is_ascii_digit())
+                                        && entry.pid.to_string().starts_with(&filter_lower))
+                            })
+                            .collect();
+                        match self.monitor.host_sort {
+                            MonitorSort::Memory => rows.sort_by(|a, b| {
+                                b.rss
+                                    .cmp(&a.rss)
+                                    .then_with(|| {
+                                        b.cpu_percent
+                                            .partial_cmp(&a.cpu_percent)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                    })
+                                    .then_with(|| a.pid.cmp(&b.pid))
+                            }),
+                            MonitorSort::Cpu | MonitorSort::Tree => rows.sort_by(|a, b| {
+                                b.cpu_percent
+                                    .partial_cmp(&a.cpu_percent)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| b.rss.cmp(&a.rss))
+                                    .then_with(|| a.pid.cmp(&b.pid))
+                            }),
+                        }
                         let mut list = v_flex().px(px(CONTENT_INSET)).pb(px(SECTION_GAP));
                         if rows.is_empty() {
-                            // A filter nothing matches: say so where the rows
-                            // would be, instead of a blank well.
                             list = list.child(self.panel_empty(
                                 t(L10nKey::MonitorProcsEmpty),
                                 Some(t(L10nKey::MonitorProcsEmptyHint)),
                                 cx,
                             ));
                         } else {
-                            let name_width = self.right_panel_px(window, cx)
-                                - 2. * TEXT_INSET
-                                - PID_W
-                                - CPU_W
-                                - MEM_W
-                                - CHEVRON_SLOT
-                                - 5. * CELL_GAP;
-                            let wide_label = window.rem_size().as_f32() * 10.;
-                            for row in rows {
-                                let compact_count = name_width
-                                    - f32::from(row.node.entry.depth) * PROC_INDENT
-                                    < wide_label;
-                                list = list.child(self.monitor_row(
-                                    pane_id,
-                                    row,
+                            for entry in rows {
+                                list = list.child(self.monitor_host_row(
+                                    host,
+                                    entry,
                                     mono.clone(),
-                                    compact_count,
                                     cx,
                                 ));
                             }
@@ -520,6 +726,46 @@ impl LyrelApp {
                     }
                 }
             }
+            MonitorProcScope::Pane => match source {
+                ProcSource::Unavailable => self.panel_empty(
+                    t(L10nKey::MonitorProcsUnavailable),
+                    Some(t(L10nKey::MonitorProcsUnavailableHint)),
+                    cx,
+                ),
+                ProcSource::Verified | ProcSource::Heuristic | ProcSource::Unconfirmed => {
+                    match self.right_panel.procs.as_ref() {
+                        None => v_flex().into_any_element(),
+                        Some(procs) if procs.procs.is_empty() => self.panel_empty(
+                            t(L10nKey::MonitorProcsEmpty),
+                            Some(t(L10nKey::MonitorProcsEmptyHint)),
+                            cx,
+                        ),
+                        Some(procs) => {
+                            let mut tree = build_tree(&procs.procs);
+                            sort_tree(&mut tree, self.monitor.sort, &self.right_panel.cpu);
+                            let rows = visible_rows(&tree, &self.monitor.expanded, &filter);
+                            let mut list = v_flex().px(px(CONTENT_INSET)).pb(px(SECTION_GAP));
+                            if rows.is_empty() {
+                                list = list.child(self.panel_empty(
+                                    t(L10nKey::MonitorProcsEmpty),
+                                    Some(t(L10nKey::MonitorProcsEmptyHint)),
+                                    cx,
+                                ));
+                            } else {
+                                for row in rows {
+                                    list = list.child(self.monitor_row(
+                                        pane_id,
+                                        row,
+                                        mono.clone(),
+                                        cx,
+                                    ));
+                                }
+                            }
+                            list.into_any_element()
+                        }
+                    }
+                }
+            },
         };
 
         let body = div()
@@ -534,12 +780,13 @@ impl LyrelApp {
             .flex_1()
             .min_h_0()
             .child(title)
-            .child(host_line)
-            .child(self.render_monitor_resources(window, cx))
+            .child(self.render_monitor_resources(host_label, host_remote, window, cx))
+            .child(div().mx(px(CONTENT_INSET)).mt(px(8.)).h(px(1.)).bg(border))
+            .child(procs_heading)
             .child(self.panel_search_with(&self.monitor.input, None, cx))
             .child(header)
-            .children(
-                self.monitor_source_note(
+            .children(match scope {
+                MonitorProcScope::Pane => self.monitor_source_note(
                     source,
                     self.right_panel
                         .procs
@@ -547,7 +794,8 @@ impl LyrelApp {
                         .and_then(|procs| procs.context.as_ref()),
                     muted,
                 ),
-            )
+                MonitorProcScope::Host => None,
+            })
             .child(with_vertical_scrollbar(
                 "right-panel-monitor-scrollbar",
                 body,
@@ -934,11 +1182,10 @@ impl LyrelApp {
     }
 
     /// The fixed table header. CPU and Memory are the sort controls and the
-    /// active one carries a descending marker; clicking it again restores
-    /// the tree order. Each control's column is the same width as the rows'
-    /// cells, so the header and the values stay aligned.
+    /// active one carries a descending marker and foreground highlight.
     fn monitor_header(
         &self,
+        scope: MonitorProcScope,
         sort: MonitorSort,
         muted: gpui_kit::Hsla,
         cx: &mut Context<Self>,
@@ -950,8 +1197,12 @@ impl LyrelApp {
                 .text_color(muted)
                 .child(label)
         };
+        let left_pad = match scope {
+            MonitorProcScope::Host => TEXT_INSET,
+            MonitorProcScope::Pane => TEXT_INSET + CHEVRON_SLOT + CHEVRON_GAP,
+        };
         h_flex()
-            .pl(px(TEXT_INSET + CHEVRON_SLOT + CHEVRON_GAP))
+            .pl(px(left_pad))
             .pr(px(TEXT_INSET))
             .pb(px(4.))
             .items_center()
@@ -971,6 +1222,7 @@ impl LyrelApp {
                     .child(heading(t(L10nKey::MonitorColPid).into())),
             )
             .child(self.monitor_sort_header(
+                scope,
                 MonitorSort::Cpu,
                 t(L10nKey::MonitorColCpu),
                 sort,
@@ -978,6 +1230,7 @@ impl LyrelApp {
                 cx,
             ))
             .child(self.monitor_sort_header(
+                scope,
                 MonitorSort::Memory,
                 t(L10nKey::MonitorColMemory),
                 sort,
@@ -989,6 +1242,7 @@ impl LyrelApp {
 
     fn monitor_sort_header(
         &self,
+        scope: MonitorProcScope,
         column: MonitorSort,
         label: &'static str,
         sort: MonitorSort,
@@ -999,11 +1253,16 @@ impl LyrelApp {
             MonitorSort::Cpu => CPU_W,
             _ => MEM_W,
         };
-        let title = match sort == column {
+        let active = sort == column;
+        let title = match active {
             true => format!("{label} ↓"),
             false => label.to_string(),
         };
-        let next = sort.cycle(column);
+        let next = match scope {
+            MonitorProcScope::Pane => sort.cycle(column),
+            MonitorProcScope::Host => column,
+        };
+        let fg = cx.theme().foreground;
         h_flex()
             .id(format!("monitor-sort-{}", column.name()))
             .aria_label(gpui_kit::SharedString::from(title.clone()))
@@ -1015,15 +1274,240 @@ impl LyrelApp {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.monitor.sort = next;
+                match scope {
+                    MonitorProcScope::Pane => this.monitor.sort = next,
+                    MonitorProcScope::Host => this.monitor.host_sort = next,
+                }
                 cx.notify();
             }))
             .child(
                 div()
                     .text_size(rems(HEADING))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(muted)
+                    .font_weight(if active {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if active { fg } else { muted })
                     .child(gpui_kit::SharedString::from(title)),
+            )
+            .into_any_element()
+    }
+
+    fn monitor_host_row_menu(
+        menu: gpui_kit::component::menu::PopupMenu,
+        app: &gpui_kit::WeakEntity<Self>,
+        host: HostId,
+        pid: u32,
+        name: String,
+        started: Option<u64>,
+        _cx: &mut gpui_kit::App,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let Some(app) = app.upgrade() else {
+            return menu;
+        };
+        let actionable = started.is_some();
+        menu.item(
+            PopupMenuItem::new(t(L10nKey::MonitorActionEndProcess))
+                .danger()
+                .disabled(!actionable)
+                .on_click(move |_, window, cx| {
+                    let name = name.clone();
+                    app.update(cx, |this, cx| {
+                        this.monitor_request_host_end(host, pid, name, started, window, cx);
+                    });
+                }),
+        )
+    }
+
+    pub(crate) fn monitor_request_host_end(
+        &mut self,
+        host: HostId,
+        pid: u32,
+        name: String,
+        started: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if started.is_none() {
+            return;
+        }
+        let Some(source) = MetricsSource::get(host, cx).filter(MetricsSource::is_connected) else {
+            self.monitor_notify(
+                lyrel_ui_base::notification_history::Notification::warning(t(
+                    L10nKey::MonitorEndOwnerChanged,
+                )),
+                window,
+                cx,
+            );
+            return;
+        };
+        if !source.supports_host_procs() {
+            self.monitor_notify(
+                lyrel_ui_base::notification_history::Notification::warning(t(
+                    L10nKey::MonitorEndUnsupported,
+                )),
+                window,
+                cx,
+            );
+            return;
+        }
+        let title = t_fmt(L10nKey::MonitorConfirmEndTitle, &[("name", name.as_str())]);
+        let body = t_fmt(
+            L10nKey::MonitorConfirmEndHostProcessBody,
+            &[("name", name.as_str()), ("pid", pid.to_string().as_str())],
+        );
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &title,
+            Some(&body),
+            &crate::ui::confirm_answers(
+                t(L10nKey::MonitorActionEndProcess),
+                t(lyrel_ui_base::i18n::L10nKey::Cancel),
+            ),
+            cx,
+        );
+        let identity = ProcIdentity { pid, started };
+        cx.spawn_in(window, async move |this, cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { source.host_end_process(identity) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(outcome) => this.monitor_report_end(vec![outcome], window, cx),
+                Err(_) => this.monitor_notify(
+                    lyrel_ui_base::notification_history::Notification::error(t(
+                        L10nKey::MonitorEndOutcomeUnknown,
+                    )),
+                    window,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn monitor_host_row(
+        &self,
+        host: HostId,
+        entry: &HostProcEntry,
+        mono: gpui_kit::SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = ProcKey {
+            pid: entry.pid,
+            started: entry.started,
+        };
+        let selected = self.monitor.host_selected == Some(key);
+        let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().sidebar;
+        let muted = cx.theme().muted_foreground;
+        let id = gpui_kit::SharedString::from(format!(
+            "monitor-host-proc-{}-{}",
+            key.pid,
+            key.started
+                .map(|s| format!("s{s}"))
+                .unwrap_or_else(|| "x".into())
+        ));
+        let a11y = format!("{} {}", entry.name, entry.pid);
+        let cpu_text = if entry.cpu_percent >= 100.0 {
+            format!("{:.0}%", entry.cpu_percent)
+        } else {
+            format!("{:.1}%", entry.cpu_percent)
+        };
+        let mem_text = crate::core::proc::compact_bytes(entry.rss);
+        let pid = entry.pid;
+        let name_for_menu = entry.name.clone();
+        let started = entry.started;
+
+        use gpui_kit::component::menu::ContextMenuExt as _;
+        let app = cx.entity().downgrade();
+        h_flex()
+            .id(id.clone())
+            .test_support()
+            .items_center()
+            .gap(px(CELL_GAP))
+            .h(px(PROC_ROW_H))
+            .px(px(ROW_INSET))
+            .rounded(ROW_FILL_RADIUS)
+            .cursor_pointer()
+            .aria_label(gpui_kit::SharedString::from(a11y))
+            .aria_selected(selected)
+            .when(selected, |r| r.bg(gpui_kit::rgb(sf.selected)))
+            .when(!selected, |r| r.hover(|s| s.bg(gpui_kit::rgb(sf.hover))))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.monitor.host_selected = Some(key);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.monitor.host_selected = Some(key);
+                    cx.notify();
+                }),
+            )
+            .context_menu(move |menu, _window, cx| {
+                Self::monitor_host_row_menu(
+                    menu,
+                    &app,
+                    host,
+                    pid,
+                    name_for_menu.clone(),
+                    started,
+                    cx,
+                )
+            })
+            .child(
+                div()
+                    .id(format!("{id}-name"))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(TEXT))
+                    .text_color(match selected {
+                        true => gpui_kit::rgb(sf.text_selected),
+                        false => cx.theme().foreground.into(),
+                    })
+                    .child(entry.name.clone()),
+            )
+            .child(
+                div()
+                    .id(format!("{id}-pid"))
+                    .test_support()
+                    .flex_none()
+                    .w(px(PID_W))
+                    .flex()
+                    .justify_end()
+                    .text_size(rems(META))
+                    .font_family(mono.clone())
+                    .text_color(muted)
+                    .child(entry.pid.to_string()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(CPU_W))
+                    .flex()
+                    .justify_end()
+                    .text_size(rems(META))
+                    .font_family(mono.clone())
+                    .text_color(muted)
+                    .child(cpu_text),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(MEM_W))
+                    .flex()
+                    .justify_end()
+                    .text_size(rems(META))
+                    .font_family(mono)
+                    .text_color(muted)
+                    .child(mem_text),
             )
             .into_any_element()
     }
@@ -1033,7 +1517,6 @@ impl LyrelApp {
         pane_id: u64,
         row: VisibleRow,
         mono: gpui_kit::SharedString,
-        compact_count: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entry = &row.node.entry;
@@ -1043,6 +1526,7 @@ impl LyrelApp {
         let expanded = self.monitor.expanded.contains(&key);
         let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().sidebar;
         let muted = cx.theme().muted_foreground;
+        let badge_bg = cx.theme().muted.opacity(0.6);
         let id = gpui_kit::SharedString::from(format!(
             "monitor-proc-{pane_id}-{}-{}",
             key.pid,
@@ -1119,47 +1603,50 @@ impl LyrelApp {
                     }),
             )
             .child(
-                div()
+                h_flex()
                     .id(format!("{id}-name"))
                     .test_support()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(rems(TEXT))
-                    .text_color(match selected {
-                        true => gpui_kit::rgb(sf.text_selected),
-                        false => cx.theme().foreground.into(),
-                    })
-                    .when(entry.foreground, |d| {
-                        d.font_weight(gpui_kit::FontWeight::MEDIUM)
-                    })
-                    .child(entry.name.clone()),
-            )
-            .when_some(row.folded, |this, count| {
-                let count = count.to_string();
-                let label = t_fmt(L10nKey::MonitorChildCount, &[("count", &count)]);
-                let value = if compact_count {
-                    count.clone()
-                } else {
-                    label.clone()
-                };
-                this.child(
-                    div()
-                        .id(format!("{id}-count"))
-                        .aria_label(gpui_kit::SharedString::from(count))
-                        .test_support()
-                        .flex_none()
-                        .text_size(rems(META))
-                        .text_color(muted)
-                        .child(value)
-                        .when(compact_count, |badge| {
-                            badge.tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(label.clone())
-                                    .build(window, cx)
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(TEXT))
+                            .text_color(match selected {
+                                true => gpui_kit::rgb(sf.text_selected),
+                                false => cx.theme().foreground.into(),
                             })
-                        }),
-                )
-            })
+                            .when(entry.foreground, |d| {
+                                d.font_weight(gpui_kit::FontWeight::MEDIUM)
+                            })
+                            .child(entry.name.clone()),
+                    )
+                    .when_some(row.folded, |name_col, count| {
+                        let count_str = count.to_string();
+                        let label = t_fmt(L10nKey::MonitorChildCount, &[("count", &count_str)]);
+                        name_col.child(
+                            div()
+                                .id(format!("{id}-count"))
+                                .aria_label(gpui_kit::SharedString::from(count_str.clone()))
+                                .test_support()
+                                .flex_none()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(badge_bg)
+                                .text_size(rems(10. / 16.))
+                                .text_color(muted)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                        .build(window, cx)
+                                })
+                                .child(format!("+{count_str}")),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id(format!("{id}-pid"))

@@ -91,8 +91,10 @@ pub(crate) fn sample_local() -> io::Result<HostMetrics> {
             // A missing GPU reading downgrades only the GPU slot; the CPU
             // and RAM numbers above stay on screen.
             let sample = match sampler.gpu.sample() {
-                #[cfg(any(windows, target_os = "macos"))]
-                gpu::GpuReading::Busy(percent) => sample.with_gpu(percent),
+                gpu::GpuReading::Busy {
+                    busiest_percent,
+                    devices,
+                } => sample.with_gpu(busiest_percent).with_gpus(devices),
                 gpu::GpuReading::Unavailable(reason) => sample.with_gpu_unavailable(reason),
             };
             let sample = match sampler.network.sample(now) {
@@ -114,4 +116,106 @@ fn system_error(error: sysinfo::Error) -> io::Error {
         sysinfo::Error::Other(_) => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
+}
+
+const MAX_HOST_PROCS: usize = 200;
+
+struct ProcsSampler {
+    system: System,
+    snapshot: lyrel_protocol::daemon::protocol::HostProcs,
+    refreshed: Instant,
+}
+
+/// Sample top whole-host processes on demand, keeping one `sysinfo::System`
+/// across calls so per-process CPU percentages reflect delta usage.
+pub(crate) fn sample_local_procs() -> io::Result<lyrel_protocol::daemon::protocol::HostProcs> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
+
+    static PROCS_SAMPLER: LazyLock<Mutex<Option<ProcsSampler>>> =
+        LazyLock::new(|| Mutex::new(None));
+    let mut shared = PROCS_SAMPLER
+        .lock()
+        .map_err(|_| io::Error::other("host process sampler failed"))?;
+    let now = Instant::now();
+    let refresh_kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
+    if shared
+        .as_ref()
+        .is_none_or(|sampler| now.duration_since(sampler.refreshed) > IDLE_RESET)
+    {
+        let mut system = System::new().map_err(system_error)?;
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+        let snapshot = collect_host_procs(&system);
+        *shared = Some(ProcsSampler {
+            system,
+            snapshot,
+            refreshed: now,
+        });
+    }
+    let sampler = shared
+        .as_mut()
+        .ok_or_else(|| io::Error::other("host process sampler is unavailable"))?;
+    if now.duration_since(sampler.refreshed) >= SAMPLE_INTERVAL {
+        sampler
+            .system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+        sampler.snapshot = collect_host_procs(&sampler.system);
+        sampler.refreshed = now;
+    }
+    Ok(sampler.snapshot.clone())
+}
+
+fn collect_host_procs(system: &System) -> lyrel_protocol::daemon::protocol::HostProcs {
+    use lyrel_protocol::daemon::protocol::{HostProcEntry, HostProcs};
+
+    let mut rows: Vec<(u32, String, f32, u64)> = system
+        .processes()
+        .iter()
+        .filter_map(|(&pid, proc_info)| {
+            let pid_u32 = pid.as_u32();
+            if pid_u32 == 0 {
+                return None;
+            }
+            let name = proc_info.name().to_string_lossy().into_owned();
+            if name.is_empty() {
+                return None;
+            }
+            let cpu = proc_info.cpu_usage();
+            let cpu = if cpu.is_finite() && cpu >= 0.0 {
+                cpu
+            } else {
+                0.0
+            };
+            let rss = proc_info.memory();
+            Some((pid_u32, name, cpu, rss))
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows.truncate(MAX_HOST_PROCS);
+
+    let procs = rows
+        .into_iter()
+        .map(|(pid, name, cpu_percent, rss)| {
+            let started = crate::daemon::procstat::read(pid).started;
+            HostProcEntry {
+                pid,
+                name,
+                cpu_percent,
+                rss,
+                started,
+            }
+        })
+        .collect();
+    HostProcs { procs }
+}
+
+pub(crate) fn end_local_host_process(
+    target: lyrel_protocol::daemon::protocol::ProcIdentity,
+) -> io::Result<lyrel_protocol::daemon::protocol::EndProcessOutcome> {
+    Ok(crate::daemon::procctl::execute_host(&target))
 }

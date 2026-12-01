@@ -600,12 +600,14 @@ impl Render for ContainerInspection {
                     .overflow_y_scroll()
                     .child(
                         h_flex().flex_wrap().items_start().gap_2().p_1().children(
-                            presentation.members.iter().enumerate().filter_map(
-                                |(index, member)| {
-                                    (presentation.kind != ContainerKind::Font || member.font_glyph)
-                                        .then(|| self.render_member(index, cx))
-                                },
-                            ),
+                            presentation
+                                .members
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, member)| {
+                                    presentation.kind != ContainerKind::Font || member.font_glyph
+                                })
+                                .map(|(index, _)| self.render_member(index, cx)),
                         ),
                     ),
             );

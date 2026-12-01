@@ -83,7 +83,11 @@ pub(super) fn sfnt(flavor: [u8; 4], tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
 pub fn tables(sfnt: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let count = u16::from_be_bytes(sfnt[4..6].try_into().unwrap()) as usize;
-    sfnt[12..12 + count * 16].chunks_exact(16).map(|entry| {
+    sfnt[12..12 + count * 16]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|entry| {
         let tag = entry[..4].try_into().unwrap();
         let start = u32::from_be_bytes(entry[8..12].try_into().unwrap()) as usize;
         let length = u32::from_be_bytes(entry[12..16].try_into().unwrap()) as usize;

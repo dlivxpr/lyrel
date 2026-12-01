@@ -36,6 +36,7 @@ pub(super) fn is_still_frame_request(request: u64) -> bool {
 
 /// Severity/category of one diagnostic entry reported by a browser page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
 pub enum DiagnosticKind {
     ConsoleError,
     ConsoleWarn,
@@ -75,9 +76,9 @@ pub struct PickedElement {
 
 /// One native event the browsing surface reports to the panel.
 #[derive(Clone, Debug, PartialEq)]
-// The platform arms are built only by the native hosts; automated builds
-// keep the wording but never construct them.
-#[cfg_attr(test, allow(dead_code))]
+// Some platform arms are constructed only by hosts that expose them (e.g.
+// Windows WebView2); macOS and automated builds keep the shared contract.
+#[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
 pub enum BrowserEvent {
     /// The surface exists and its first page committed. The panel may start
     /// sending commands; anything queued before this is dropped by the host.
@@ -228,6 +229,7 @@ impl RouteGuard {
 
 /// Why a surface operation could not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
 pub enum BrowserSurfaceError {
     /// Produced by a host's own geometry contract.
     #[cfg(any(windows, target_os = "macos"))]

@@ -768,9 +768,7 @@ fn split_source_and_table_keep_their_own_selection_and_share_history(tcx: &mut T
     // Undo and redo from the table are the shared document history.
     cx.update(|window, cx| window.press(&chord("z"), cx));
     until(&mut cx, |cx| {
-        front.read_with(cx, |view, cx| {
-            view.source().read(cx).text().to_string() == "a,b\nc,d\n"
-        })
+        front.read_with(cx, |view, cx| view.source().read(cx).text() == "a,b\nc,d\n")
     });
     assert_eq!(
         front.read_with(&cx, |view, cx| view.selected_range(cx)),
@@ -778,9 +776,7 @@ fn split_source_and_table_keep_their_own_selection_and_share_history(tcx: &mut T
     );
     cx.update(|window, cx| window.press(&chord("shift-z"), cx));
     until(&mut cx, |cx| {
-        front.read_with(cx, |view, cx| {
-            view.source().read(cx).text().to_string() == "a,b\nc,X\n"
-        })
+        front.read_with(cx, |view, cx| view.source().read(cx).text() == "a,b\nc,X\n")
     });
     assert_eq!(
         front.read_with(&cx, |view, cx| view.selected_range(cx)),

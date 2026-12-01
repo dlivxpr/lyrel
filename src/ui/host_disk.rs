@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::{tooltip::Tooltip, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, App, Context, Entity, Global, IntoElement, Render, WeakEntity, Window, div,
     prelude::*, px, rems,
@@ -437,50 +437,77 @@ impl LyrelApp {
         }
     }
 
-    /// The Activity Monitor's disk tile, in the approved layout: label and
-    /// format hint, the latest completed scan's "size / total", and the
-    /// scanned directory underneath in mono. No chart — a scan is a snapshot,
-    /// not a series.
+    /// The Activity Monitor's disk tile: label + volume total on top, primary
+    /// directory size on a single monospace line, scanned directory path below,
+    /// and a 3px proportion bar.
     pub(crate) fn render_disk_tile(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let readout = self.disk_readout(window, cx);
         let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
-        let value = readout.value_text();
+        let value_full = readout.value_text();
+        let primary_value = match readout.size_bytes {
+            Some(size) => {
+                let s = format!("{} GB", gb(size));
+                if readout.partial {
+                    format!("≥ {s}")
+                } else {
+                    s
+                }
+            }
+            None => value_full.clone(),
+        };
+        let total_header = readout
+            .total_bytes
+            .map(|total| format!("/ {} GB", gb(total)));
+        let ratio = match (readout.size_bytes, readout.total_bytes) {
+            (Some(used), Some(total)) if total > 0 => {
+                Some((used as f64 / total as f64).clamp(0.0, 1.0) as f32)
+            }
+            _ => None,
+        };
         let detail = readout.detail.clone();
-        v_flex()
+
+        crate::ui::host_metrics::monitor_card_style(theme)
             .id("monitor-tile-disk")
             .aria_label(gpui_kit::SharedString::from(readout.detail.clone()))
             .test_support()
             .flex_1()
-            .min_w_0()
-            .p(px(8.))
-            .gap(px(6.))
-            .rounded(px(7.))
-            .bg(theme.muted.opacity(0.5))
             .child(
-                div()
-                    .text_size(rems(11. / 16.))
-                    .text_color(theme.muted_foreground)
-                    .child(t(L10nKey::MonitorColDisk)),
+                gpui_kit::component::h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(rems(11. / 16.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(t(L10nKey::MonitorColDisk)),
+                    )
+                    .when_some(total_header, |row, total| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_family(mono.clone())
+                                .text_size(rems(11. / 16.))
+                                .text_color(theme.muted_foreground)
+                                .child(total),
+                        )
+                    }),
             )
             .child(
                 div()
                     .id("monitor-tile-disk-value")
-                    .aria_label(gpui_kit::SharedString::from(value.clone()))
+                    .aria_label(gpui_kit::SharedString::from(value_full))
                     .test_support()
-                    .text_size(rems(17. / 16.))
+                    .whitespace_nowrap()
+                    .font_family(mono.clone())
+                    .text_size(rems(1.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(gpui_kit::SharedString::from(value)),
-            )
-            .child(
-                div()
-                    .text_size(rems(11. / 16.))
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        readout
-                            .status
-                            .unwrap_or_else(|| t(L10nKey::MonitorDiskHint).into()),
-                    ),
+                    .child(gpui_kit::SharedString::from(primary_value)),
             )
             .when_some(readout.directory, |tile, directory| {
                 tile.child(
@@ -494,6 +521,34 @@ impl LyrelApp {
                         .text_size(rems(11. / 16.))
                         .text_color(theme.muted_foreground)
                         .child(gpui_kit::SharedString::from(directory)),
+                )
+            })
+            .when_some(readout.status, |tile, status| {
+                tile.child(
+                    div()
+                        .min_w_0()
+                        .text_ellipsis()
+                        .text_size(rems(11. / 16.))
+                        .text_color(theme.muted_foreground)
+                        .child(status),
+                )
+            })
+            .when_some(ratio, |tile, ratio| {
+                tile.child(
+                    div()
+                        .mt_auto()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(theme.border.opacity(0.45))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(ratio.max(0.02)))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        ),
                 )
             })
             .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))

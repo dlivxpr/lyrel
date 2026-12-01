@@ -50,7 +50,7 @@ fn true_type_directory(bytes: &[u8]) -> bool {
     }
     bytes.get(12..12 + count * 16).is_some_and(|records| {
         let mut present = 0;
-        for record in records.chunks_exact(16) {
+        for record in records.as_chunks::<16>().0 {
             present |= match &record[..4] {
                 b"head" => 1,
                 b"hhea" => 2,
@@ -107,7 +107,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Option<Cow<'_, [u8]>>> {
 
 fn inflate(stream: impl Read, length: usize) -> std::result::Result<Vec<u8>, Box<dyn Error>> {
     let mut data = Vec::with_capacity(length);
-    (&mut stream.take(length as u64 + 1)).read_to_end(&mut data)?;
+    stream.take(length as u64 + 1).read_to_end(&mut data)?;
     if data.len() != length {
         return Err(io::Error::other("WOFF stream length mismatch").into());
     }
@@ -143,7 +143,7 @@ fn check_woff(bytes: &[u8]) -> Result<()> {
     let table_end = 44 + count * 20;
     let directory = bytes.get(44..table_end).ok_or(ContentNotice::FontInvalid)?;
     let mut total = 12 + count * 16;
-    for entry in directory.chunks_exact(20) {
+    for entry in directory.as_chunks::<20>().0 {
         let offset = read_u32(entry, 4);
         let stored = read_u32(entry, 8);
         let original = read_u32(entry, 12);

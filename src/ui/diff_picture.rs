@@ -322,7 +322,7 @@ impl PictureInspection {
             &[
                 ("step", &(ix + 1).to_string()),
                 ("total", &animation.steps.len().to_string()),
-                ("status", &t(status)),
+                ("status", t(status)),
                 ("run", &run.steps().len().to_string()),
             ],
         );
@@ -340,7 +340,7 @@ impl PictureInspection {
                         L10nKey::DiffAnimationStill
                     },
                     &[
-                        ("side", &t(label)),
+                        ("side", t(label)),
                         ("frames", &side.frame_count().to_string()),
                         ("duration", &side.duration_ms().to_string()),
                     ],
@@ -361,7 +361,7 @@ impl PictureInspection {
                         L10nKey::DiffAnimationStill
                     },
                     &[
-                        ("side", &t(label)),
+                        ("side", t(label)),
                         ("frame", &(frame.index() + 1).to_string()),
                         ("duration", &frame.delay_ms().unwrap_or(0).to_string()),
                     ],
@@ -864,7 +864,7 @@ fn render_previews(picture: &PicturePresentation, crop: Option<Crop>, cx: &App) 
             let label = t_fmt(
                 L10nKey::DiffPictureSideMetadata,
                 &[
-                    ("side", &t(key)),
+                    ("side", t(key)),
                     ("format", side.format.label()),
                     ("width", &width.to_string()),
                     ("height", &height.to_string()),

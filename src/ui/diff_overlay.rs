@@ -2921,7 +2921,7 @@ pub(super) fn member_code_row(
             .when_some(line, |cell, index| {
                 let runs = code.paint(paint.preset, side, index).spans.len();
                 cell.debug_selector(move || {
-                    format!("diff-member-code-{side:?}-{index}-spans-{runs}").into()
+                    format!("diff-member-code-{side:?}-{index}-spans-{runs}")
                 })
             });
         cell
@@ -2978,7 +2978,7 @@ fn content_code_row(
                     ))
                     .test_support()
                     .when_some(line, |cell, index| {
-                        cell.debug_selector(move || format!("diff-code-{side:?}-{index}").into())
+                        cell.debug_selector(move || format!("diff-code-{side:?}-{index}"))
                     });
                 cell
             };
@@ -3011,7 +3011,7 @@ fn content_code_row(
                 let side = *side;
                 cell.id((at.path.clone(), at.id.row))
                     .test_support()
-                    .debug_selector(move || format!("diff-code-{side:?}-{index}").into())
+                    .debug_selector(move || format!("diff-code-{side:?}-{index}"))
             };
             outer.child(cell)
         }

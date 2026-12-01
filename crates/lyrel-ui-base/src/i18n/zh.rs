@@ -2585,6 +2585,16 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::PanelSessionsTitle => "会话历史",
         L10nKey::PanelMonitorTitle => "活动监视器",
         L10nKey::MonitorScopeCurrentPane => "当前窗格",
+        L10nKey::MonitorScopeHost => "主机",
+        L10nKey::MonitorProcsTitle => "进程",
+        L10nKey::MonitorGpuAuto => "自动（最忙）",
+        L10nKey::MonitorGpuAutoShort => "自动",
+        L10nKey::MonitorGpuVram => "显存",
+        L10nKey::MonitorHostProcsUnavailable => "无法获取主机进程。",
+        L10nKey::MonitorHostProcsUnavailableHint => "请更新远端服务或重新连接以查看主机进程。",
+        L10nKey::MonitorConfirmEndHostProcessBody => {
+            "结束 {name}（PID {pid}）？在发送结束信号前会重新核验进程身份。"
+        }
         L10nKey::MonitorFilterPlaceholder => "筛选进程名或 PID",
         L10nKey::MonitorColName => "进程名称",
         L10nKey::MonitorColPid => "PID",

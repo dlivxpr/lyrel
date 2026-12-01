@@ -140,6 +140,11 @@ fn run_request(
             }
             (ReplyOk::HostMetrics(metrics), Vec::new())
         }
+        ControlRequest::HostProcs => (ReplyOk::HostProcs(h.host_procs()?), Vec::new()),
+        ControlRequest::HostEndProcess { target } => (
+            ReplyOk::HostEndProcess(h.host_end_process(target)?),
+            Vec::new(),
+        ),
         ControlRequest::DirectoryScan { path } => {
             (ReplyOk::DiskUsage(h.disk_usage(&p(&path))?), Vec::new())
         }

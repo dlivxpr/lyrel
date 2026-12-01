@@ -3032,9 +3032,11 @@ mod tests {
 
     #[test]
     fn stale_update_results_are_rejected_by_their_generation() {
-        let mut status = UpdateStatus::default();
-        status.check_generation = 8;
-        status.download_generation = 13;
+        let status = UpdateStatus {
+            check_generation: 8,
+            download_generation: 13,
+            ..UpdateStatus::default()
+        };
 
         assert!(!status.accepts_check(7));
         assert!(status.accepts_check(8));

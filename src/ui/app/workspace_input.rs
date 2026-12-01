@@ -257,8 +257,10 @@ mod tests {
     ) {
         let (app, mut vcx, mut departing_stream) = test_window::harness_with_pane(cx);
         let (departing, target) = app.update_in(&mut vcx, |app, window, cx| {
-            let mut here = WindowView::default();
-            here.id = app.workspace;
+            let here = WindowView {
+                id: app.workspace,
+                ..WindowView::default()
+            };
             let there = WindowView::default();
             let target = there.id;
             WorkspaceStore::install_for_test(

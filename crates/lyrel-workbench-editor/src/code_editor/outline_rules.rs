@@ -1010,7 +1010,7 @@ fn close_brace_stack(
 }
 
 fn push_into_brace_stack(
-    stack: &mut Vec<(usize, SymbolNode)>,
+    stack: &mut [(usize, SymbolNode)],
     roots: &mut Vec<SymbolNode>,
     node: SymbolNode,
 ) {
@@ -1269,11 +1269,11 @@ fn parse_powershell(src: &str) -> Vec<SymbolNode> {
 
             let matched = match first_lower.as_str() {
                 "function" | "filter" | "workflow" => parts.next().map(|n| {
-                    let clean = n.trim_end_matches(|c: char| c == '(' || c == '{');
+                    let clean = n.trim_end_matches(['(', '{']);
                     (SymbolKind::Function, clean)
                 }),
                 "class" => parts.next().map(|n| {
-                    let clean = n.trim_end_matches(|c: char| c == ':' || c == '{');
+                    let clean = n.trim_end_matches([':', '{']);
                     (SymbolKind::Class, clean)
                 }),
                 "enum" => parts.next().map(|n| {
@@ -2200,7 +2200,7 @@ fn parse_make(src: &str) -> Vec<SymbolNode> {
         // Variable assignment: `VAR := ...`, `VAR = ...`, `VAR ?= ...`, `VAR += ...`
         if let Some(eq_idx) = trimmed_code.find('=') {
             let lhs = trimmed_code[..eq_idx]
-                .trim_end_matches(|c: char| matches!(c, ':' | '?' | '+'))
+                .trim_end_matches([':', '?', '+'])
                 .trim();
             if !lhs.is_empty()
                 && !lhs.contains(' ')
