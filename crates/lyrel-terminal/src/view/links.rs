@@ -476,10 +476,11 @@ impl TerminalView {
         }
     }
 
-    fn sync_link_location(&mut self) {
+    fn sync_link_location(&mut self, cx: &App) {
         self.links.retarget(
             self.host_id,
             self.effective_host_cwd(),
+            self.display_home(cx),
             self.paths_are_local(),
             self.cwd_is_on_host(),
         );
@@ -525,7 +526,7 @@ impl TerminalView {
             }
             return found;
         }
-        self.sync_link_location();
+        self.sync_link_location(cx);
         let (found, changed) =
             self.links
                 .resolve_hover(&self.terminal.term, col, row, armed, true, |host, cwd| {
@@ -572,7 +573,7 @@ impl TerminalView {
         include_loopback: bool,
         cx: &mut Context<Self>,
     ) -> LinkAt {
-        self.sync_link_location();
+        self.sync_link_location(cx);
         let result = if self.holds_presented_grid() {
             let Some(geom) = self.cell_geom else {
                 return LinkAt::None;
@@ -622,7 +623,7 @@ impl TerminalView {
                 cx,
                 move |h| h.repo_root(&cwd).ok().flatten(),
                 move |view, root, cx| {
-                    view.sync_link_location();
+                    view.sync_link_location(cx);
                     if view.links.land_root(epoch, root) {
                         view.recompute_link_hover(cx);
                     }
@@ -660,7 +661,7 @@ impl TerminalView {
                     .collect::<Vec<_>>()
             },
             move |view, answers, cx| {
-                view.sync_link_location();
+                view.sync_link_location(cx);
                 if view.links.land_probes(epoch, answers) {
                     view.recompute_link_hover(cx);
                 }

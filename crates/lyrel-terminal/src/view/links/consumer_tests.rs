@@ -550,7 +550,7 @@ fn late_link_answers_cannot_retarget_a_changed_host_directory_or_grid(cx: &mut T
                 "a superseded target cannot regain the underline"
             );
             view.set_git_status_cwd_for_test(Some("/elsewhere".into()));
-            view.sync_link_location();
+            view.sync_link_location(cx);
             assert!(!view.links.land_probes(epoch, answers.clone()));
             assert!(!view.links.land_root(root_epoch, Some("/old-root".into())));
             assert_eq!(
@@ -564,7 +564,7 @@ fn late_link_answers_cannot_retarget_a_changed_host_directory_or_grid(cx: &mut T
             assert!(!view.hover_link_at(1, 0, true, cx));
             let (epoch, _) = view.links.take_probes();
             view.set_workspace(None);
-            view.sync_link_location();
+            view.sync_link_location(cx);
             assert!(!view.links.land_probes(epoch, answers));
             assert!(view.links.hovered().is_none());
         })
@@ -628,7 +628,7 @@ fn a_remote_menu_keeps_its_host_and_internal_open_after_the_pane_retargets(
             // External-open preferences belong to local files, even when the pane
             // has changed Host by the time the captured menu action is dispatched.
             view.set_workspace(None);
-            view.sync_link_location();
+            view.sync_link_location(cx);
             for mode in [LinkFileOpen::System, LinkFileOpen::Command] {
                 let mut config = cx.global::<Config>().clone();
                 config.link_file_open = Some(mode);
@@ -1492,5 +1492,114 @@ fn html_file_context_menu_offers_dual_browser_editor_reveal_and_copy_and_dispatc
             None,
             false
         )]
+    );
+}
+
+#[gpui_kit::test]
+fn remote_tilde_link_resolves_against_published_home_outside_standard_home_dirs(
+    cx: &mut TestAppContext,
+) {
+    use crate::link_probe::Existence;
+
+    let (window, mut daemon) = harness(cx);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    window
+        .update(cx, |_, _, cx| {
+            let view = cx.entity();
+            cx.subscribe(&view, move |_, _, event: &OpenFileRequested, _| {
+                seen.borrow_mut().push((
+                    event.host_id,
+                    event.path.clone(),
+                    event.line,
+                    event.column,
+                ));
+            })
+            .detach();
+        })
+        .unwrap();
+
+    DaemonMsg::Output(b"~/notes.rs:4:2\r\n".to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..200 {
+        if window
+            .update(cx, |view, _, _| {
+                view.terminal.term.lock().grid[Line(0)][Column(0)].c() == '~'
+            })
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let host = window
+        .update(cx, |view, window, cx| {
+            bind_to_a_disconnected_remote_workspace(view, cx);
+            let host = view.host_id;
+
+            // POSIX remote host with CWD outside /home/<user> and /Users/<user>
+            lyrel_ui_base::desktop_lookups::publish_remote_home(
+                cx,
+                host,
+                Some(std::path::PathBuf::from("/root")),
+            );
+            view.set_git_status_cwd_for_test(Some("/srv/app".into()));
+            assert!(!view.hover_link_at(2, 0, true, cx));
+            let (epoch, wanted) = view.links.take_probes();
+            assert!(
+                wanted.contains(&std::path::PathBuf::from("/root/notes.rs")),
+                "expected POSIX remote ~ link to probe /root/notes.rs, got {wanted:?}"
+            );
+            assert!(
+                view.links
+                    .land_probes(epoch, vec![("/root/notes.rs".into(), Existence::File)])
+            );
+            assert!(view.recompute_link_hover(cx));
+            assert!(view.open_link_at(2, 0, window, cx));
+
+            // Windows remote host with CWD on another drive
+            lyrel_ui_base::desktop_lookups::publish_remote_home(
+                cx,
+                host,
+                Some(std::path::PathBuf::from(r"C:\Users\alice")),
+            );
+            view.set_git_status_cwd_for_test(Some(r"D:\work\repo".into()));
+            assert!(!view.hover_link_at(2, 0, true, cx));
+            let (epoch, wanted) = view.links.take_probes();
+            assert!(
+                wanted.contains(&std::path::PathBuf::from(r"C:\Users\alice\notes.rs")),
+                "expected Windows remote ~ link to probe C:\\Users\\alice\\notes.rs, got {wanted:?}"
+            );
+            assert!(view.links.land_probes(
+                epoch,
+                vec![(r"C:\Users\alice\notes.rs".into(), Existence::File)]
+            ));
+            assert!(view.recompute_link_hover(cx));
+            assert!(view.open_link_at(2, 0, window, cx));
+
+            lyrel_ui_base::desktop_lookups::publish_remote_home(cx, host, None);
+            host
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    assert_eq!(
+        &*opened.borrow(),
+        &[
+            (
+                host,
+                std::path::PathBuf::from("/root/notes.rs"),
+                Some(4),
+                Some(2)
+            ),
+            (
+                host,
+                std::path::PathBuf::from(r"C:\Users\alice\notes.rs"),
+                Some(4),
+                Some(2)
+            ),
+        ]
     );
 }
