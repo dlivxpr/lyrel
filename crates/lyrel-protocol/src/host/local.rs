@@ -39,6 +39,14 @@ pub type MetricsSampler = fn() -> io::Result<HostMetrics>;
 /// same transports.
 pub type LyrelUsageSampler = fn() -> io::Result<crate::host::lyrel_usage::LyrelUsage>;
 
+/// How a full local Host answers [`Host::host_procs`].
+pub type HostProcsSampler = fn() -> io::Result<crate::daemon::protocol::HostProcs>;
+
+/// How a full local Host answers [`Host::host_end_process`].
+pub type HostEndProcessHandler = fn(
+    crate::daemon::protocol::ProcIdentity,
+) -> io::Result<crate::daemon::protocol::EndProcessOutcome>;
+
 /// What every git we spawn runs with, on top of what `git_output_with_env`
 /// already sets: nothing may stop and ask a human anything.
 ///
@@ -100,6 +108,8 @@ pub struct LocalHost {
     /// The Lyrel daemon-process usage sampler, injected by the same owner.
     /// `None` reports `Unsupported` and leaves the wire field absent.
     lyrel_usage: Option<LyrelUsageSampler>,
+    host_procs: Option<HostProcsSampler>,
+    host_end_process: Option<HostEndProcessHandler>,
     disk: Option<DiskScanner>,
     history_roots: fn() -> io::Result<Roots>,
 }
@@ -108,7 +118,7 @@ impl LocalHost {
     /// The C-free base local Host: no SQLite engine, no metrics sampler.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> SharedHost {
-        Self::with_capabilities(None, None, None, None, Roots::local)
+        Self::with_capabilities(None, None, None, None, None, None, Roots::local)
     }
 
     /// The base local Host's process-wide singleton.
@@ -124,6 +134,8 @@ impl LocalHost {
         sqlite: Option<Arc<dyn SqliteEngine>>,
         metrics: Option<MetricsSampler>,
         lyrel_usage: Option<LyrelUsageSampler>,
+        host_procs: Option<HostProcsSampler>,
+        host_end_process: Option<HostEndProcessHandler>,
         disk: Option<DiskScanner>,
         history_roots: fn() -> io::Result<Roots>,
     ) -> SharedHost {
@@ -132,6 +144,8 @@ impl LocalHost {
             sqlite,
             metrics,
             lyrel_usage,
+            host_procs,
+            host_end_process,
             disk,
             history_roots,
         })
@@ -233,6 +247,35 @@ impl Host for LocalHost {
 
     fn has_lyrel_usage(&self) -> bool {
         self.lyrel_usage.is_some()
+    }
+
+    fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+        guard_off_ui();
+        let Some(sampler) = self.host_procs else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "host processes are unavailable on this Host",
+            ));
+        };
+        sampler()
+    }
+
+    fn has_host_procs(&self) -> bool {
+        self.host_procs.is_some()
+    }
+
+    fn host_end_process(
+        &self,
+        target: crate::daemon::protocol::ProcIdentity,
+    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        guard_off_ui();
+        let Some(handler) = self.host_end_process else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "host process termination is unavailable on this Host",
+            ));
+        };
+        handler(target)
     }
 
     fn disk_usage(&self, dir: &Path) -> io::Result<DiskUsage> {

@@ -529,6 +529,10 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
     pub toolbar: ToolbarVisibility,
+    /// Per-host preferred GPU device id for Activity Monitor and titlebar
+    /// metrics. Absent key means automatic (busiest GPU).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub monitor_gpu_by_host: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "de_lenient")]
     pub bell: BellMode,
     /// Whether lyrel edits the shell prompt itself. On by default: the inline
@@ -1202,6 +1206,7 @@ impl Default for Config {
             confirm_close: ConfirmClose::WhenBusy,
             show_tray_icon: true,
             toolbar: ToolbarVisibility::default(),
+            monitor_gpu_by_host: BTreeMap::new(),
             bell: BellMode::None,
             prompt_editor: true,
             tab_completion: true,
@@ -4203,14 +4208,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
 
-        let mut cfg = Config::default();
-        cfg.editor_auto_save = true;
-        cfg.editor_format_on_save = true;
-        cfg.editor_semantic_tokens = SemanticTokensMode::Off;
-        cfg.editor_diff_syntax_highlight = false;
-        cfg.lsp_local_mode = LspActivationMode::Auto;
-        cfg.lsp_remote_mode = LspActivationMode::Off;
-        cfg.lsp_idle_shutdown_secs = Some(300);
+        let mut cfg = Config {
+            editor_auto_save: true,
+            editor_format_on_save: true,
+            editor_semantic_tokens: SemanticTokensMode::Off,
+            editor_diff_syntax_highlight: false,
+            lsp_local_mode: LspActivationMode::Auto,
+            lsp_remote_mode: LspActivationMode::Off,
+            lsp_idle_shutdown_secs: Some(300),
+            ..Config::default()
+        };
         cfg.lsp_servers.insert(
             "my-custom-lsp".to_string(),
             LspServerConfig {

@@ -23,6 +23,8 @@ pub fn new() -> SharedHost {
         Some(Arc::new(crate::host::sqlite::SqliteService::new())),
         Some(crate::host::metrics::sample_local),
         Some(crate::host::lyrel_usage::sample_local),
+        Some(crate::host::metrics::sample_local_procs),
+        Some(crate::host::metrics::end_local_host_process),
         Some(crate::host::disk::scan_local),
         crate::core::agent_history::local_roots,
     )

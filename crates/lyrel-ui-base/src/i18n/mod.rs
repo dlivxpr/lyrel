@@ -2168,6 +2168,14 @@ l10n_keys! {
     // The Activity Monitor's scope line names the context pane whose tree
     // is shown — the pane, never a directory.
     MonitorScopeCurrentPane,
+    MonitorScopeHost,
+    MonitorProcsTitle,
+    MonitorGpuAuto,
+    MonitorGpuAutoShort,
+    MonitorGpuVram,
+    MonitorHostProcsUnavailable,
+    MonitorHostProcsUnavailableHint,
+    MonitorConfirmEndHostProcessBody,
     MonitorFilterPlaceholder,
     MonitorColName,
     MonitorColPid,

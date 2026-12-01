@@ -17,14 +17,16 @@ use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Global, IntoElement, Render, WeakEntity, Window, div, fill,
-    prelude::*, px, rems,
+    Anchor, AnyElement, App, Context, Entity, Global, IntoElement, Render, WeakEntity, Window, div,
+    fill, prelude::*, px, rems,
 };
 use lyrel_core::host::{
     Host as _, HostId,
-    metrics::{HostMetrics, HostSample, MetricsState},
+    metrics::{GpuDeviceSample, HostMetrics, HostSample, MetricsState},
     remote::RemoteHost,
 };
 
@@ -140,6 +142,32 @@ impl MetricsSource {
         match self {
             Self::Local(client) => client.disk_usage(dir),
             Self::Remote(host) => host.disk_usage(std::path::Path::new(dir)),
+        }
+    }
+
+    pub(crate) fn host_procs(&self) -> std::io::Result<crate::daemon::protocol::HostProcs> {
+        match self {
+            Self::Local(client) => client.host_procs(),
+            Self::Remote(host) => host.host_procs(),
+        }
+    }
+
+    pub(crate) fn host_end_process(
+        &self,
+        target: crate::daemon::protocol::ProcIdentity,
+    ) -> std::io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        match self {
+            Self::Local(client) => client.host_end_process(target),
+            Self::Remote(host) => host.host_end_process(target),
+        }
+    }
+
+    pub(crate) fn supports_host_procs(&self) -> bool {
+        match self {
+            Self::Local(client) => client
+                .hello()
+                .has_feature(lyrel_core::daemon::control::feature::HOST_PROCS),
+            Self::Remote(host) => host.has_host_procs(),
         }
     }
 
@@ -353,7 +381,12 @@ impl SampleHistory {
     /// Peak-per-slot aggregation over `range`, ending at `anchor_millis`
     /// (the newest arrival while healthy, or now during a disconnect, so the
     /// blank tail after the last reading stays visible).
-    fn buckets(&self, range: MetricsRange, anchor_millis: u64) -> Vec<Option<TrendBucket>> {
+    fn buckets(
+        &self,
+        range: MetricsRange,
+        anchor_millis: u64,
+        selected_gpu: Option<&str>,
+    ) -> Vec<Option<TrendBucket>> {
         let span = range.seconds() * 1000;
         let start = anchor_millis.saturating_sub(span);
         let slot = (span / BUCKET_COUNT as u64).max(1);
@@ -369,7 +402,10 @@ impl SampleHistory {
             let sample = &arrival.sample;
             let cpu = sample.cpu_percent().clamp(0., 100.);
             let memory = (sample.memory_percent() as f32).clamp(0., 100.);
-            let gpu = sample.gpu_percent().map(|gpu| gpu.clamp(0., 100.));
+            let gpu = selected_gpu
+                .and_then(|id| sample.gpu_device(id).map(|d| d.utilization_percent))
+                .or_else(|| sample.gpu_percent())
+                .map(|gpu| gpu.clamp(0., 100.));
             // A sample without a network reading leaves the slot's network
             // fields at negative infinity — a missing tick is a gap the
             // network chart skips, not a zero rate dragging on the peak.
@@ -519,6 +555,7 @@ impl HostMetricsView {
         history: Option<&SampleHistory>,
         state: &State,
         range: MetricsRange,
+        selected_gpu: Option<&str>,
     ) -> Vec<Option<TrendBucket>> {
         let anchor = match state {
             State::Ready(_) => history
@@ -526,7 +563,10 @@ impl HostMetricsView {
                 .map_or_else(now_millis, |arrival| arrival.arrived_millis),
             _ => now_millis(),
         };
-        history.map_or_else(|| vec![None; BUCKET_COUNT], |h| h.buckets(range, anchor))
+        history.map_or_else(
+            || vec![None; BUCKET_COUNT],
+            |h| h.buckets(range, anchor, selected_gpu),
+        )
     }
 }
 
@@ -544,17 +584,43 @@ impl Render for HostMetricsView {
 /// `network_supported` is the negotiated peer capability: it decides whether
 /// an absent network field means an unsupported source ("—") or a sample
 /// that will carry one shortly ("…").
-fn readout(state: &State, network_supported: bool) -> MetricReadout {
+fn readout(state: &State, network_supported: bool, selected_gpu: Option<&str>) -> MetricReadout {
     match state {
         State::Ready(snapshot) => match snapshot.state() {
             MetricsState::Sample(sample) => {
                 let network = sample.network();
+                let gpu_devices = sample.gpus().to_vec();
+                let picked_gpu = selected_gpu
+                    .and_then(|id| sample.gpu_device(id))
+                    .or_else(|| {
+                        sample.gpus().iter().max_by(|a, b| {
+                            a.utilization_percent
+                                .partial_cmp(&b.utilization_percent)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    });
+                let selected_gpu_id = selected_gpu
+                    .and_then(|id| sample.gpu_device(id))
+                    .map(|d| d.id.clone());
+                let selected_gpu_name = selected_gpu
+                    .and_then(|id| sample.gpu_device(id))
+                    .map(|d| d.name.clone());
+                let gpu = selected_gpu
+                    .and_then(|id| sample.gpu_device(id).map(|d| d.utilization_percent))
+                    .or_else(|| sample.gpu_percent());
+                let gpu_memory_used_bytes = picked_gpu.and_then(|d| d.memory_used_bytes);
+                let gpu_memory_total_bytes = picked_gpu.and_then(|d| d.memory_total_bytes);
                 MetricReadout {
                     cpu: Some(sample.cpu_percent()),
                     memory_used_bytes: Some(sample.memory_used_bytes()),
                     memory_total_bytes: Some(sample.memory_total_bytes()),
-                    gpu: sample.gpu_percent(),
+                    gpu,
                     gpu_reason: sample.gpu_unavailable_reason().map(str::to_owned),
+                    gpu_devices,
+                    selected_gpu_id,
+                    selected_gpu_name,
+                    gpu_memory_used_bytes,
+                    gpu_memory_total_bytes,
                     marker: None,
                     status: None,
                     detail: t_fmt(
@@ -626,6 +692,11 @@ struct MetricReadout {
     /// The sampler's own reason for that miss, shown as the GPU slot's
     /// state word so the tile explains itself instead of bare `—`.
     gpu_reason: Option<String>,
+    gpu_devices: Vec<GpuDeviceSample>,
+    selected_gpu_id: Option<String>,
+    selected_gpu_name: Option<String>,
+    gpu_memory_used_bytes: Option<u64>,
+    gpu_memory_total_bytes: Option<u64>,
     /// `Some(Pending)` is the "…" family (waiting/connecting), `Some(Down)`
     /// the "—" family (disconnected/unsupported/failed); `None` while a real
     /// sample is on screen.
@@ -662,6 +733,11 @@ impl MetricReadout {
             memory_total_bytes: None,
             gpu: None,
             gpu_reason: None,
+            gpu_devices: Vec::new(),
+            selected_gpu_id: None,
+            selected_gpu_name: None,
+            gpu_memory_used_bytes: None,
+            gpu_memory_total_bytes: None,
             marker: Some(MetricMarker::Pending),
             status: Some(status.into()),
             detail: status.to_owned(),
@@ -680,6 +756,11 @@ impl MetricReadout {
             memory_total_bytes: None,
             gpu: None,
             gpu_reason: None,
+            gpu_devices: Vec::new(),
+            selected_gpu_id: None,
+            selected_gpu_name: None,
+            gpu_memory_used_bytes: None,
+            gpu_memory_total_bytes: None,
             marker: Some(MetricMarker::Down),
             status: Some(status.into()),
             detail,
@@ -732,6 +813,20 @@ impl MetricReadout {
             Some(gpu) => format!("{:.0}%", gpu),
             None => self.marker_text().into(),
         }
+    }
+
+    fn gpu_memory_text(&self) -> Option<String> {
+        let used = self.gpu_memory_used_bytes?;
+        match self.gpu_memory_total_bytes {
+            Some(total) if total > 0 => Some(format!("{} / {} GB", gb(used), gb(total))),
+            _ => Some(format!("{} GB", gb(used))),
+        }
+    }
+
+    fn gpu_memory_ratio(&self) -> Option<f32> {
+        let used = self.gpu_memory_used_bytes?;
+        let total = self.gpu_memory_total_bytes.filter(|&t| t > 0)?;
+        Some((used as f64 / total as f64).clamp(0.0, 1.0) as f32)
     }
 
     /// The state word the GPU slot shows beside its label: the sampler's
@@ -857,7 +952,7 @@ fn trend_chart(
     series: TrendSeries,
     color: gpui_kit::Hsla,
     scale: f32,
-    width: f32,
+    width: Option<f32>,
     height: f32,
 ) -> AnyElement {
     let value = series.get();
@@ -865,26 +960,42 @@ fn trend_chart(
     div()
         .id(id)
         .test_support()
-        .w(px(width))
-        .max_w_full()
+        .map(|el| match width {
+            Some(w) => el.w(px(w)).max_w_full().flex_none(),
+            None => el.w_full(),
+        })
         .h(px(height))
-        .flex_none()
         .child(
             gpui_kit::canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let width_px = bounds.size.width.as_f32().min(width);
+                    let width_px = match width {
+                        Some(w) => bounds.size.width.as_f32().min(w),
+                        None => bounds.size.width.as_f32(),
+                    };
                     let height_px = bounds.size.height.as_f32().min(height);
                     if width_px <= 0. || height_px <= 0. {
                         return;
                     }
+                    // Subtle baseline so low-utilization series still anchor cleanly.
+                    window.paint_quad(fill(
+                        gpui_kit::Bounds {
+                            origin: gpui_kit::point(
+                                bounds.origin.x,
+                                bounds.origin.y + px(height_px - 1.),
+                            ),
+                            size: gpui_kit::size(px(width_px), px(1.)),
+                        },
+                        color.opacity(0.16),
+                    ));
                     let slot = width_px / BUCKET_COUNT as f32;
                     let x = |ix: usize| bounds.origin.x + px((ix as f32 + 0.5) * slot);
                     let y = |v: f32| {
                         bounds.origin.y + px(height_px - (v.clamp(0., scale) / scale) * height_px)
                     };
                     if line {
-                        let stroke = 1.5_f32.min(slot * 0.4).max(1.);
+                        let stroke = 1.5_f32.min(slot * 0.45).max(1.);
+                        let area_fill = color.opacity(0.14);
                         let mut prev: Option<(usize, f32)> = None;
                         for (ix, bucket) in buckets.iter().enumerate() {
                             // A blank slot, or a slot whose samples carry no
@@ -903,6 +1014,16 @@ fn trend_chart(
                                 let (x0, x1) = (x(pix), x(ix));
                                 let (y0, y1) = (y(pv), y(v));
                                 let run = (x1 - x0).max(px(stroke));
+                                let fill_h = (bounds.origin.y + px(height_px) - y0).max(px(0.));
+                                if fill_h > px(0.) {
+                                    window.paint_quad(fill(
+                                        gpui_kit::Bounds {
+                                            origin: gpui_kit::point(x0, y0),
+                                            size: gpui_kit::size(run, fill_h),
+                                        },
+                                        area_fill,
+                                    ));
+                                }
                                 window.paint_quad(fill(
                                     gpui_kit::Bounds {
                                         origin: gpui_kit::point(x0, y0 - px(stroke / 2.)),
@@ -927,11 +1048,11 @@ fn trend_chart(
                             prev = Some(point);
                         }
                     } else {
-                        let bar_w = (slot * 0.6).max(1.);
+                        let bar_w = (slot * 0.65).max(1.5);
                         for (ix, bucket) in buckets.iter().enumerate() {
                             let Some(bucket) = bucket else { continue };
                             let Some(v) = value(bucket) else { continue };
-                            let bar_h = ((v.clamp(0., scale) / scale) * height_px).max(1.);
+                            let bar_h = ((v.clamp(0., scale) / scale) * height_px).max(1.5);
                             window.paint_quad(fill(
                                 gpui_kit::Bounds {
                                     origin: gpui_kit::point(
@@ -1075,7 +1196,7 @@ fn titlebar_capsule(
             TrendSeries::Cpu,
             cpu_color,
             100.,
-            column(CPU_COLUMN_W),
+            Some(column(CPU_COLUMN_W)),
             12. * scale,
         ));
     }
@@ -1086,7 +1207,7 @@ fn titlebar_capsule(
             TrendSeries::Memory,
             memory_color,
             100.,
-            column(RAM_COLUMN_W),
+            Some(column(RAM_COLUMN_W)),
             12. * scale,
         ));
     }
@@ -1097,7 +1218,7 @@ fn titlebar_capsule(
             TrendSeries::Gpu,
             gpu_color,
             100.,
-            column(GPU_COLUMN_W),
+            Some(column(GPU_COLUMN_W)),
             12. * scale,
         ));
     }
@@ -1126,10 +1247,20 @@ fn titlebar_capsule(
         .into_any_element()
 }
 
-/// One resource tile in the monitor: label, the shared reading, and the
-/// range's trend underneath. A pending or failed sampler replaces the value
-/// with its distinct state word and leaves the chart blank. Each series
-/// derives its own state word — the GPU tile speaks its unavailable reason.
+/// Shared card chrome for Activity Monitor resource tiles.
+pub(crate) fn monitor_card_style(theme: &gpui_kit::component::Theme) -> gpui_kit::Div {
+    v_flex()
+        .min_w_0()
+        .p(px(10.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(theme.muted.opacity(0.42))
+        .border_1()
+        .border_color(theme.border.opacity(0.45))
+}
+
+/// One resource tile in the monitor (CPU / Memory): label + optional top-right
+/// total or status, monospace primary reading, and a full-width trend chart.
 fn monitor_tile(
     id: &'static str,
     label: &'static str,
@@ -1140,6 +1271,7 @@ fn monitor_tile(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let mono = theme.mono_font_family.clone();
     let (value, total) = match series {
         TrendSeries::Cpu => (readout.cpu_text(), None),
         TrendSeries::Memory => (readout.memory_text(), readout.memory_total_text()),
@@ -1149,73 +1281,290 @@ fn monitor_tile(
         Some(total) => format!("{value} {total}"),
         None => value.clone(),
     };
-    v_flex()
+    let status = readout.status_for(series);
+    monitor_card_style(theme)
         .id(id)
         .aria_label(gpui_kit::SharedString::from(readout.detail.clone()))
         .test_support()
         .flex_1()
-        .when(matches!(series, TrendSeries::Memory), |tile| {
-            tile.flex_grow(1.5)
-        })
-        .min_w_0()
-        .p(px(8.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(theme.muted.opacity(0.5))
         .child(
             h_flex()
                 .items_center()
+                .justify_between()
                 .gap(px(6.))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(rems(11. / 16.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(label),
                 )
-                .when_some(readout.status_for(series), |row, status| {
+                .when_some(status, |row, status| {
+                    let tip = status.clone();
                     row.child(
                         div()
+                            .id(format!("{id}-status"))
                             .min_w_0()
                             .flex_shrink(1.)
                             .text_ellipsis()
+                            .text_size(rems(11. / 16.))
                             .text_color(theme.muted_foreground)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(status),
+                    )
+                })
+                .when_some(
+                    total.filter(|_| readout.status_for(series).is_none()),
+                    |row, total| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_family(mono.clone())
+                                .text_size(rems(11. / 16.))
+                                .text_color(theme.muted_foreground)
+                                .child(total),
+                        )
+                    },
+                ),
+        )
+        .child(
+            div()
+                .id(format!("{id}-value"))
+                .aria_label(gpui_kit::SharedString::from(label_text))
+                .test_support()
+                .whitespace_nowrap()
+                .font_family(mono)
+                .text_size(rems(1.))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(value),
+        )
+        .when(readout.ready(), |tile| {
+            tile.child(div().mt_auto().w_full().child(trend_chart(
+                format!("{id}-chart"),
+                buckets,
+                series,
+                color,
+                100.,
+                None,
+                26.,
+            )))
+        })
+        .into_any_element()
+}
+
+/// Full-width GPU tile: label + interactive per-host GPU selector on the top
+/// row, utilization and VRAM reading in the middle, a 3px VRAM progress bar
+/// when total VRAM is known, and a full-width utilization trend underneath.
+#[allow(clippy::too_many_arguments)]
+fn monitor_gpu_tile(
+    readout: &MetricReadout,
+    buckets: Vec<Option<TrendBucket>>,
+    color: gpui_kit::Hsla,
+    host_key: String,
+    app: gpui_kit::WeakEntity<LyrelApp>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mono = theme.mono_font_family.clone();
+    let value = readout.gpu_text();
+    let vram_text = readout.gpu_memory_text();
+    let vram_ratio = readout.gpu_memory_ratio();
+    let status = readout.gpu_status();
+    let devices = readout.gpu_devices.clone();
+    let selected_id = readout.selected_gpu_id.clone();
+
+    let value_label = match &vram_text {
+        Some(vram) => format!("{value} · {vram}"),
+        None => value.clone(),
+    };
+
+    let picker_label: gpui_kit::SharedString = match &readout.selected_gpu_name {
+        Some(name) => name.clone().into(),
+        None if devices.len() == 1 => devices[0].name.clone().into(),
+        None => t(L10nKey::MonitorGpuAutoShort).into(),
+    };
+
+    let selector = (!devices.is_empty()).then(|| {
+        let devices_for_menu = devices.clone();
+        let selected_for_menu = selected_id.clone();
+        let host_key_for_menu = host_key.clone();
+        let app_for_menu = app.clone();
+        Button::new("monitor-gpu-selector")
+            .ghost()
+            .xsmall()
+            .max_w(px(210.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(11. / 16.))
+                            .text_color(theme.muted_foreground)
+                            .child(picker_label.clone()),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.))
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _window, _cx| {
+                let is_auto = selected_for_menu.is_none();
+                let app_auto = app_for_menu.clone();
+                let key_auto = host_key_for_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(t(L10nKey::MonitorGpuAuto))
+                        .checked(is_auto)
+                        .on_click(move |_, _, cx| {
+                            if let Some(app) = app_auto.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.set_selected_gpu_for_host(key_auto.clone(), None, cx);
+                                });
+                            }
+                        }),
+                );
+                for dev in &devices_for_menu {
+                    let dev_id = dev.id.clone();
+                    let checked = selected_for_menu.as_deref() == Some(dev_id.as_str());
+                    let app_dev = app_for_menu.clone();
+                    let key_dev = host_key_for_menu.clone();
+                    let item_label = match (dev.memory_used_bytes, dev.memory_total_bytes) {
+                        (Some(u), Some(tot)) if tot > 0 => {
+                            format!(
+                                "{}  ({:.0}% · {}/{} GB)",
+                                dev.name,
+                                dev.utilization_percent,
+                                gb(u),
+                                gb(tot)
+                            )
+                        }
+                        _ => format!("{}  ({:.0}%)", dev.name, dev.utilization_percent),
+                    };
+                    menu = menu.item(PopupMenuItem::new(item_label).checked(checked).on_click(
+                        move |_, _, cx| {
+                            if let Some(app) = app_dev.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.set_selected_gpu_for_host(
+                                        key_dev.clone(),
+                                        Some(dev_id.clone()),
+                                        cx,
+                                    );
+                                });
+                            }
+                        },
+                    ));
+                }
+                menu
+            })
+    });
+
+    monitor_card_style(theme)
+        .id("monitor-tile-gpu")
+        .aria_label(gpui_kit::SharedString::from(readout.detail.clone()))
+        .test_support()
+        .w_full()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(rems(11. / 16.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(t(L10nKey::MonitorColGpu)),
+                )
+                .when_some(selector, |row, selector| row.child(selector))
+                .when_some(status.filter(|_| devices.is_empty()), |row, status| {
+                    let tip = status.clone();
+                    row.child(
+                        div()
+                            .id("monitor-tile-gpu-status")
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .text_ellipsis()
+                            .text_size(rems(11. / 16.))
+                            .text_color(theme.muted_foreground)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .child(status),
                     )
                 }),
         )
         .child(
             h_flex()
-                .id(format!("{id}-value"))
-                .aria_label(gpui_kit::SharedString::from(label_text))
+                .id("monitor-tile-gpu-value")
+                .aria_label(gpui_kit::SharedString::from(value_label))
                 .test_support()
                 .items_baseline()
-                .flex_wrap()
-                .gap_x(px(4.))
+                .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_size(rems(17. / 16.))
+                        .font_family(mono.clone())
+                        .text_size(rems(1.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(value),
                 )
-                .when_some(total, |row, total| {
+                .when_some(vram_text, |row, vram| {
                     row.child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(rems(11. / 16.))
-                            .text_color(theme.muted_foreground)
-                            .child(total),
+                        h_flex()
+                            .items_baseline()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(t(L10nKey::MonitorGpuVram)),
+                            )
+                            .child(
+                                div()
+                                    .id("monitor-tile-gpu-vram")
+                                    .test_support()
+                                    .whitespace_nowrap()
+                                    .font_family(mono.clone())
+                                    .text_size(rems(11. / 16.))
+                                    .text_color(theme.foreground)
+                                    .child(vram),
+                            ),
                     )
                 }),
         )
-        .when(readout.ready(), |tile| {
-            tile.child(div().mt_auto().child(trend_chart(
-                format!("{id}-chart"),
+        .when_some(vram_ratio, |tile, ratio| {
+            tile.child(
+                div()
+                    .w_full()
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(theme.border.opacity(0.45))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui_kit::relative(ratio))
+                            .rounded_full()
+                            .bg(color),
+                    ),
+            )
+        })
+        .when(readout.ready() && readout.gpu.is_some(), |tile| {
+            tile.child(div().w_full().child(trend_chart(
+                "monitor-tile-gpu-chart",
                 buckets,
-                series,
+                TrendSeries::Gpu,
                 color,
                 100.,
-                108.,
+                None,
                 24.,
             )))
         })
@@ -1232,7 +1581,7 @@ fn network_trend_chart(
     buckets: Vec<Option<TrendBucket>>,
     rx_color: gpui_kit::Hsla,
     tx_color: gpui_kit::Hsla,
-    width: f32,
+    width: Option<f32>,
     height: f32,
 ) -> AnyElement {
     // A slot that never saw a network reading carries negative infinity; it
@@ -1248,25 +1597,39 @@ fn network_trend_chart(
     div()
         .id(id)
         .test_support()
-        .w(px(width))
-        .max_w_full()
+        .map(|el| match width {
+            Some(w) => el.w(px(w)).max_w_full().flex_none(),
+            None => el.w_full(),
+        })
         .h(px(height))
-        .flex_none()
         .child(
             gpui_kit::canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let width_px = bounds.size.width.as_f32().min(width);
+                    let width_px = match width {
+                        Some(w) => bounds.size.width.as_f32().min(w),
+                        None => bounds.size.width.as_f32(),
+                    };
                     let height_px = bounds.size.height.as_f32().min(height);
                     if width_px <= 0. || height_px <= 0. {
                         return;
                     }
+                    window.paint_quad(fill(
+                        gpui_kit::Bounds {
+                            origin: gpui_kit::point(
+                                bounds.origin.x,
+                                bounds.origin.y + px(height_px - 1.),
+                            ),
+                            size: gpui_kit::size(px(width_px), px(1.)),
+                        },
+                        rx_color.opacity(0.14),
+                    ));
                     let slot = width_px / BUCKET_COUNT as f32;
                     let x = |ix: usize| bounds.origin.x + px((ix as f32 + 0.5) * slot);
                     let y = |v: f32| {
                         bounds.origin.y + px(height_px - (v.clamp(0., peak) / peak) * height_px)
                     };
-                    let stroke = 1.5_f32.min(slot * 0.4).max(1.);
+                    let stroke = 1.5_f32.min(slot * 0.45).max(1.);
 
                     // One shared geometry for both step series; the painter is
                     // what differs (solid vs dashed).
@@ -1309,6 +1672,16 @@ fn network_trend_chart(
                                     paint_dashed_h(window, x0, x1, y0, stroke, series.color);
                                 } else {
                                     let run = (x1 - x0).max(px(stroke));
+                                    let fill_h = (bounds.origin.y + px(height_px) - y0).max(px(0.));
+                                    if fill_h > px(0.) {
+                                        window.paint_quad(fill(
+                                            gpui_kit::Bounds {
+                                                origin: gpui_kit::point(x0, y0),
+                                                size: gpui_kit::size(run, fill_h),
+                                            },
+                                            series.color.opacity(0.12),
+                                        ));
+                                    }
                                     window.paint_quad(fill(
                                         gpui_kit::Bounds {
                                             origin: gpui_kit::point(x0, y0 - px(stroke / 2.)),
@@ -1370,12 +1743,9 @@ fn paint_dashed_h(
     }
 }
 
-/// The Activity Monitor's network tile (#375): one tile grouping the host's
-/// receive and send series per the approved figure — a label with the
-/// distinct state word while nothing trustworthy is on screen, one row with
-/// the ↓ receive and ↑ send rates, and both trends overlaid underneath.
-/// Unsupported peers and missing readings keep their distinct markers
-/// instead of reading as a quiet zero.
+/// The Activity Monitor's network tile (#375): label, uniform-size monospace
+/// receive/transmit rates with series-colored arrows, and a full-width
+/// dual-series trend underneath.
 fn monitor_network_tile(
     id: &'static str,
     label: &'static str,
@@ -1386,23 +1756,27 @@ fn monitor_network_tile(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    v_flex()
+    let mono = theme.mono_font_family.clone();
+    let rx_text = readout.network_rx_text();
+    let tx_text = readout.network_tx_text();
+    let rx_rate = rx_text.strip_prefix("↓ ").unwrap_or(&rx_text).to_owned();
+    let tx_rate = tx_text.strip_prefix("↑ ").unwrap_or(&tx_text).to_owned();
+
+    monitor_card_style(theme)
         .id(id)
         .aria_label(gpui_kit::SharedString::from(readout.network_detail.clone()))
         .test_support()
         .flex_1()
-        .min_w_0()
-        .p(px(8.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .bg(theme.muted.opacity(0.5))
         .child(
             h_flex()
                 .items_center()
+                .justify_between()
                 .gap(px(6.))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(rems(11. / 16.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(label),
                 )
@@ -1411,45 +1785,49 @@ fn monitor_network_tile(
                         div()
                             .min_w_0()
                             .text_ellipsis()
+                            .text_size(rems(11. / 16.))
                             .text_color(theme.muted_foreground)
                             .child(status),
                     )
                 }),
         )
         .child(
-            h_flex()
-                .items_end()
-                .justify_between()
-                .flex_wrap()
-                .gap_x(px(4.))
+            v_flex()
+                .gap(px(2.))
                 .child(
-                    div()
+                    h_flex()
                         .id(format!("{id}-rx"))
-                        .aria_label(gpui_kit::SharedString::from(readout.network_rx_text()))
+                        .aria_label(gpui_kit::SharedString::from(rx_text))
                         .test_support()
-                        .whitespace_nowrap()
-                        .text_size(rems(13. / 16.))
+                        .items_center()
+                        .gap(px(4.))
+                        .font_family(mono.clone())
+                        .text_size(rems(12. / 16.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(gpui_kit::SharedString::from(readout.network_rx_text())),
+                        .child(div().text_color(rx_color).child("↓"))
+                        .child(div().whitespace_nowrap().child(rx_rate)),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .id(format!("{id}-tx"))
-                        .aria_label(gpui_kit::SharedString::from(readout.network_tx_text()))
-                        .whitespace_nowrap()
+                        .aria_label(gpui_kit::SharedString::from(tx_text))
                         .test_support()
-                        .text_size(rems(11. / 16.))
+                        .items_center()
+                        .gap(px(4.))
+                        .font_family(mono)
+                        .text_size(rems(12. / 16.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(gpui_kit::SharedString::from(readout.network_tx_text())),
+                        .child(div().text_color(tx_color).child("↑"))
+                        .child(div().whitespace_nowrap().child(tx_rate)),
                 ),
         )
         .when(readout.network_ready(), |tile| {
-            tile.child(div().mt_auto().child(network_trend_chart(
+            tile.child(div().mt_auto().w_full().child(network_trend_chart(
                 format!("{id}-chart"),
                 buckets,
                 rx_color,
                 tx_color,
-                108.,
+                None,
                 24.,
             )))
         })
@@ -1540,6 +1918,54 @@ impl LyrelApp {
         self.set_right_panel_tab(lyrel_core::core::config::RightPanelTab::Monitor, window, cx);
     }
 
+    /// Stable per-host key for persisting GPU preferences across restarts.
+    pub(crate) fn metric_host_key(&self, host: HostId, window: &Window, cx: &App) -> String {
+        if host.is_local() {
+            return "local".into();
+        }
+        if let Some(pane) = self.context_pane(window, cx) {
+            let view = pane.read(cx);
+            if let Some(w) = view.workspace() {
+                if let Some(remote) =
+                    lyrel_ui_base::session::WorkspaceStore::remote_ref(cx, w.workspace)
+                {
+                    return crate::ui::desktop_lookups::route_label(cx, &remote);
+                }
+                if let Some(label) = w.label.as_deref() {
+                    return label.to_owned();
+                }
+                return w.target.to_string();
+            }
+        }
+        format!("remote-{}", host.0)
+    }
+
+    pub(crate) fn selected_gpu_for_host(&self, host_key: &str, cx: &App) -> Option<String> {
+        cx.global::<Config>()
+            .monitor_gpu_by_host
+            .get(host_key)
+            .cloned()
+    }
+
+    pub(crate) fn set_selected_gpu_for_host(
+        &mut self,
+        host_key: String,
+        gpu_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let config = cx.global_mut::<Config>();
+        match gpu_id {
+            Some(id) => {
+                config.monitor_gpu_by_host.insert(host_key, id);
+            }
+            None => {
+                config.monitor_gpu_by_host.remove(&host_key);
+            }
+        }
+        let _ = config.try_save();
+        cx.notify();
+    }
+
     /// The shared readout and trend for `host`, from the one live sampler
     /// and the retained history. The network series rides the same sample;
     /// its unsupported-vs-waiting distinction comes from the peer's
@@ -1547,6 +1973,7 @@ impl LyrelApp {
     fn metric_presentation(
         &self,
         host: HostId,
+        selected_gpu: Option<&str>,
         range: MetricsRange,
         cx: &mut App,
     ) -> (MetricReadout, Vec<Option<TrendBucket>>) {
@@ -1561,8 +1988,8 @@ impl LyrelApp {
         let network_supported = MetricsSource::get(host, cx).is_some_and(|s| s.supports_network());
         let history = cx.default_global::<MetricsHistories>().0.get(&host);
         (
-            readout(&state, network_supported),
-            HostMetricsView::trend(history, &state, range),
+            readout(&state, network_supported, selected_gpu),
+            HostMetricsView::trend(history, &state, range, selected_gpu),
         )
     }
 
@@ -1587,7 +2014,10 @@ impl LyrelApp {
         }
         let charts = fit.capsule_charts();
         let host = self.metric_host(window, cx);
-        let (readout, buckets) = self.metric_presentation(host, MetricsRange::TwoMinutes, cx);
+        let host_key = self.metric_host_key(host, window, cx);
+        let selected_gpu = self.selected_gpu_for_host(&host_key, cx);
+        let (readout, buckets) =
+            self.metric_presentation(host, selected_gpu.as_deref(), MetricsRange::TwoMinutes, cx);
         let rem = window.rem_size().as_f32();
         let strip = titlebar_capsule(
             &readout,
@@ -1605,29 +2035,38 @@ impl LyrelApp {
         ))
     }
 
-    /// The Activity Monitor's resource section: the shared trend-range
-    /// selector and one tile per resource slot. Network and disk slot in
-    /// here as their tickets land; the sampler, history and chart code
-    /// above is already theirs to extend.
+    /// The Activity Monitor's resource section: compact header merging host
+    /// label and range selector, followed by the 2 + 1 (GPU) + 2 card grid
+    /// and the expandable Lyrel usage bar.
     pub(crate) fn render_monitor_resources(
         &mut self,
+        host_label: String,
+        host_remote: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host = self.metric_host(window, cx);
+        let host_key = self.metric_host_key(host, window, cx);
+        let selected_gpu = self.selected_gpu_for_host(&host_key, cx);
         let range = self.monitor.range;
-        let (readout, buckets) = self.metric_presentation(host, range, cx);
+        let (readout, buckets) = self.metric_presentation(host, selected_gpu.as_deref(), range, cx);
         let theme = cx.theme();
         let cpu_color = theme.accent;
         let memory_color = theme.success;
         let gpu_color = theme.warning;
         let muted = theme.muted_foreground;
+        let border = theme.border.opacity(0.45);
+        let app = cx.entity().downgrade();
 
         let selector = h_flex()
             .id("monitor-range-selector")
             .test_support()
+            .flex_none()
             .items_center()
+            .p(px(2.))
             .gap(px(2.))
+            .rounded(px(6.))
+            .bg(theme.muted.opacity(0.35))
             .children(MetricsRange::all().into_iter().map(|option| {
                 let selected = option == range;
                 let label = t(option.label_key());
@@ -1635,12 +2074,16 @@ impl LyrelApp {
                     .id(format!("monitor-range-{}", option.seconds()))
                     .aria_label(gpui_kit::SharedString::from(label))
                     .test_support()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(5.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
                     .cursor_pointer()
                     .text_size(rems(11. / 16.))
-                    .when(selected, |button| button.bg(theme.muted.opacity(0.5)))
+                    .when(selected, |button| {
+                        button
+                            .bg(theme.background)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    })
                     .text_color(match selected {
                         true => theme.foreground,
                         false => muted,
@@ -1653,24 +2096,41 @@ impl LyrelApp {
             }))
             .into_any_element();
 
-        let heading = h_flex()
+        let top_bar = h_flex()
             .id("monitor-resources-heading")
             .test_support()
             .px(px(crate::ui::right_panel::TEXT_INSET))
-            .pb(px(6.))
+            .pb(px(8.))
             .items_center()
+            .justify_between()
+            .gap(px(8.))
             .child(
-                div()
+                h_flex()
+                    .id("monitor-host-line")
+                    .aria_label(gpui_kit::SharedString::from(host_label.clone()))
+                    .test_support()
                     .flex_1()
                     .min_w_0()
-                    .text_size(rems(crate::ui::right_panel::META))
-                    .text_color(muted)
-                    .child(t(L10nKey::MonitorResourcesTitle)),
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(rems(12. / 16.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(
+                        Icon::empty()
+                            .path(match host_remote {
+                                true => "icons/machine-remote.svg",
+                                false => "icons/machine-local.svg",
+                            })
+                            .size(px(13.))
+                            .text_color(muted),
+                    )
+                    .child(div().min_w_0().truncate().child(host_label)),
             )
             .child(selector)
             .into_any_element();
 
-        let tiles = h_flex()
+        let primary_tiles = h_flex()
             .id("monitor-resource-tiles")
             .test_support()
             .px(px(crate::ui::window_chrome::CONTENT_INSET))
@@ -1694,23 +2154,22 @@ impl LyrelApp {
                 memory_color,
                 cx,
             ))
-            .child(monitor_tile(
-                "monitor-tile-gpu",
-                t(L10nKey::MonitorColGpu),
+            .into_any_element();
+
+        let gpu_tile = div()
+            .id("monitor-resource-tile-gpu-row")
+            .px(px(crate::ui::window_chrome::CONTENT_INSET))
+            .child(monitor_gpu_tile(
                 &readout,
                 buckets.clone(),
-                TrendSeries::Gpu,
                 gpu_color,
+                host_key,
+                app,
                 cx,
             ))
             .into_any_element();
 
-        // The approved figure puts the network tile in the second row, beside
-        // the disk tile. The network series ride the same samples and range
-        // selector; receive draws solid and transmit dashed per the figure's
-        // palette (the accent family for receive, the warning family for
-        // transmit).
-        let network_tiles = h_flex()
+        let secondary_tiles = h_flex()
             .id("monitor-resource-tiles-secondary")
             .test_support()
             .px(px(crate::ui::window_chrome::CONTENT_INSET))
@@ -1732,9 +2191,18 @@ impl LyrelApp {
             .id("monitor-resources")
             .test_support()
             .flex_none()
-            .child(heading)
-            .child(tiles)
-            .child(network_tiles)
+            .gap(px(8.))
+            .child(
+                v_flex().child(top_bar).child(
+                    div()
+                        .mx(px(crate::ui::window_chrome::CONTENT_INSET))
+                        .h(px(1.))
+                        .bg(border),
+                ),
+            )
+            .child(primary_tiles)
+            .child(gpu_tile)
+            .child(secondary_tiles)
             .child(self.render_lyrel_usage(window, cx))
             .into_any_element()
     }

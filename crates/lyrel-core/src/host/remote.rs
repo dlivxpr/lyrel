@@ -194,6 +194,24 @@ impl Host for RemoteHost {
         self.client.host_metrics()
     }
 
+    fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+        guard_off_ui();
+        self.client.host_procs()
+    }
+
+    fn has_host_procs(&self) -> bool {
+        self.peer()
+            .has_feature(crate::daemon::control::feature::HOST_PROCS)
+    }
+
+    fn host_end_process(
+        &self,
+        target: crate::daemon::protocol::ProcIdentity,
+    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        guard_off_ui();
+        self.client.host_end_process(target)
+    }
+
     fn disk_usage(&self, dir: &Path) -> io::Result<crate::host::disk::DiskUsage> {
         guard_off_ui();
         self.client.disk_usage(&dir.to_string_lossy())

@@ -103,7 +103,9 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// `StdioWrite`, `StdioCloseStdin`, `StdioCredit`, `StdioClose`,
 /// `ReplyOk::StdioSpawned`, and `ControlEvent::{StdioOutput, StdioExited}`.
 /// A peer without `lsp-process-v1` is never sent stdio process requests.
-pub const CONTROL_VERSION: u32 = 25;
+/// v26 adds whole-host process snapshots (`HostProcs`) and verified
+/// whole-host process termination (`HostEndProcess`) gated by `host-procs-v1`.
+pub const CONTROL_VERSION: u32 = 26;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -281,6 +283,8 @@ pub mod feature {
     /// A peer without this feature is never sent `ResolveExecutable` or `Stdio*`
     /// requests; the caller sees `Unsupported` instead.
     pub const LSP_PROCESS_V1: &str = "lsp-process-v1";
+    /// Whole-host process listing and verified single-process termination.
+    pub const HOST_PROCS: &str = "host-procs-v1";
 }
 
 pub use crate::host::{
@@ -299,6 +303,10 @@ pub use crate::core::session::WorkspaceId;
 pub enum ControlRequest {
     Ping,
     HostMetrics,
+    HostProcs,
+    HostEndProcess {
+        target: crate::daemon::protocol::ProcIdentity,
+    },
     DirectoryScan {
         path: String,
     },
@@ -785,7 +793,8 @@ impl ControlRequest {
     pub fn deadline(&self) -> Duration {
         use ControlRequest::*;
         match self {
-            Ping | HostMetrics => Duration::from_secs(5),
+            Ping | HostMetrics | HostProcs => Duration::from_secs(5),
+            HostEndProcess { .. } => Duration::from_secs(15),
             DirectoryScan { .. } => Duration::from_secs(30),
             ReadDir { .. }
             | Stat { .. }
@@ -917,6 +926,8 @@ pub enum ReplyOk {
     Unit,
     Pong,
     HostMetrics(crate::host::metrics::HostMetrics),
+    HostProcs(crate::daemon::protocol::HostProcs),
+    HostEndProcess(crate::daemon::protocol::EndProcessOutcome),
     DiskUsage(crate::host::disk::DiskUsage),
     Entries(Vec<Entry>),
     Meta(Meta),
@@ -1963,6 +1974,57 @@ impl ControlClient {
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "host metrics came from an unexpected daemon",
+            )),
+        }
+    }
+
+    /// Snapshot of top whole-host processes from this daemon.
+    pub fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+        crate::host::guard_off_ui();
+        if !self.is_connected() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "host processes daemon is disconnected",
+            ));
+        }
+        if !self.hello().has_feature(feature::HOST_PROCS) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support whole-host process snapshots",
+            ));
+        }
+        match self.call(ControlRequest::HostProcs)? {
+            ReplyOk::HostProcs(procs) => Ok(procs),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "host processes reply had an unexpected variant",
+            )),
+        }
+    }
+
+    /// Terminate one verified host process on this daemon.
+    pub fn host_end_process(
+        &self,
+        target: crate::daemon::protocol::ProcIdentity,
+    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        crate::host::guard_off_ui();
+        if !self.is_connected() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "host processes daemon is disconnected",
+            ));
+        }
+        if !self.hello().has_feature(feature::HOST_PROCS) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support whole-host process termination",
+            ));
+        }
+        match self.call(ControlRequest::HostEndProcess { target })? {
+            ReplyOk::HostEndProcess(outcome) => Ok(outcome),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "host end-process reply had an unexpected variant",
             )),
         }
     }
@@ -4080,10 +4142,56 @@ mod tests {
     }
 
     #[test]
+    fn control_v26_host_procs_wire_roundtrips() {
+        use crate::daemon::protocol::{
+            EndProcessOutcome, EndProcessState, HostProcEntry, HostProcs, ProcIdentity,
+        };
+
+        assert_eq!(CONTROL_VERSION, 26);
+        assert_eq!(feature::HOST_PROCS, "host-procs-v1");
+
+        let reqs = vec![
+            ControlRequest::HostProcs,
+            ControlRequest::HostEndProcess {
+                target: ProcIdentity {
+                    pid: 4242,
+                    started: Some(12345),
+                },
+            },
+        ];
+        for req in reqs {
+            let raw = serde_json::to_string(&req).unwrap();
+            let decoded: ControlRequest = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let replies = vec![
+            ReplyOk::HostProcs(HostProcs {
+                procs: vec![HostProcEntry {
+                    pid: 4242,
+                    name: "python3".into(),
+                    cpu_percent: 84.5,
+                    rss: 1024 * 1024 * 512,
+                    started: Some(12345),
+                }],
+            }),
+            ReplyOk::HostEndProcess(EndProcessOutcome {
+                pid: 4242,
+                name: "python3".into(),
+                state: EndProcessState::Ended,
+            }),
+        ];
+        for reply in replies {
+            let raw = serde_json::to_string(&reply).unwrap();
+            let decoded: ReplyOk = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded, reply);
+        }
+    }
+
+    #[test]
     fn control_v25_lsp_process_wire_roundtrips() {
         use std::collections::BTreeMap;
 
-        assert_eq!(CONTROL_VERSION, 25);
         assert_eq!(feature::LSP_PROCESS_V1, "lsp-process-v1");
 
         let mut env = BTreeMap::new();
