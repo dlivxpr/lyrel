@@ -1,0 +1,73 @@
+---
+title: Design System & Contributing
+description: Color and interaction roles, localization rules, Host boundaries, and PR conventions — keeping contributions consistent with the workbench.
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This page collects the interface constraints, localization rules, and delivery conventions that UI or documentation contributions must follow. The authoritative interface constraints (per-screen layout, motion, and acceptance records) live in the repository's internal [design system document](https://github.com/dlivxpr/lyrel/blob/main/docs/design-system.md); this page does not replace it. For code layering and where changes belong, see [Architecture](/en/developers/architecture/).
+
+## Interface colors come from semantic roles
+
+The application interface references `Neutrals`, `Interactions`, `Semantics`, and the theme component mappings from `lyrel-ui-base` — never page-local colors. These rules govern the application chrome itself; they do not rewrite shell, TUI, or code-syntax colors — ANSI is user content and must not double as UI error/success coloring.
+
+| Role | Where it is used |
+| --- | --- |
+| `Neutrals.background` | Quiet base surfaces: work content, settings content, input fields |
+| `Neutrals.rail` / `Neutrals.sidebar` | Left tab sidebar / right side panel, separated only by hairlines |
+| `Neutrals.popover` | Floating layers: menus, Search Everywhere, dialogs |
+| `foreground` / `muted_foreground` | Body text and current items / secondary text such as descriptions, paths, shortcuts |
+| `border` / `divider` / `Interactions.input_border` | Control boundaries vs. region separators, with distinct strengths |
+| `Interactions.primary` | Solid primary actions such as Save and Connect, with paired foregrounds |
+| `Interactions.choice` | The keyboard-current menu row, distinct from mouse hover |
+| `Semantics.danger` / `warning` / `success` / `info` | Failures and destructive actions / states needing attention / success / info and links |
+
+The default light theme sits on warm paper `#FCFCFB` with `#1C1C1E` text and the `#1F6BF0` accent; the default dark theme uses `#18181A` / `#ECECED` / `#78A8F5`. The red/green/amber status meanings do not change with the theme or the ANSI slots. All text, status colors, and primary-button foregrounds must reach 4.5:1 contrast on their actual backgrounds; secondary text is never "softened" with extra transparency.
+
+## States must not blend
+
+- **Rest**: neutral and stable; tool buttons do not vanish on mouse-out.
+- **Hover**: a light neutral fill, only on interactive targets.
+- **Selected**: the persistent current position; current sidebar rows and panel tabs use a neutral fill + medium weight — no accent color, no extra bar.
+- **Keyboard focus**: a clear accent focus ring/current row, never expressed by hover alone.
+- **Pressed**: a brief deepening within the same hue family, never a jump to another theme color.
+- **Disabled**: keeps its boundary and label; must not look like an actionable primary button.
+- **Error**: status color, explanation, and a recovery entry appear together; an ordinary Git modification is not escalated to an error.
+
+Not every selected element on screen can be painted as a primary button: each task area highlights exactly one primary action. Local overlays such as tab close buttons must use the row's actual background, never stale color values.
+
+## Icons, type, and spacing
+
+- UI SVGs use a 24×24 coordinate system with a 1.8 stroke and round caps; toolbar icons render at 16px with a 32px hit area; inline auxiliary buttons keep at least a 24px hit area.
+- Menu items, command options, and action buttons never end their names with `…` (even when activating them opens a form); the rule does not apply to status hints or input placeholders.
+- Type sizes follow interface scaling: body 14/16rem, secondary 12/16rem, section titles 16/16rem; secondary text must reach 4.5:1 on content, sidebar, and popover backgrounds alike.
+- Spacing builds on a 4px base: 4–8 for tight content, 8–12 inline, 24–32 between blocks. Sidebar tab rows use a 7px radius, popovers 10px.
+
+## Localization rules
+
+- UI copy is maintained through `lyrel-ui-base`'s `L10nKey`; adding or changing a key updates both the `en` and `zh-CN` translations in the same change. `system` is a configuration mode, not a third translation language.
+- OS interface-language resolution must not be replaced by the PTY locale; configuration hot-reload refreshes windows, menus, shortcuts, and Windows Explorer verbs as things change.
+- Product terminology follows the root `GLOSSARY.md`: the side panel and the sidebar are two different regions, a workspace is not a Git worktree, panes are panes, Content-Aware Diff and Instant Navigation keep their fixed names; the side-panel browser tool's copy reads "Open in browser" and is not called a built-in browser.
+
+## Engineering ground rules, quick reference
+
+- **Host boundary**: workspace paths may belong to a remote machine. Files, Git, and watching are injected through `Host` / `SharedHost`; the GUI runs them on a thread pool via `lyrel-ui-base`'s `HostOps`. Never interpret remote paths with the local file system, and never make blocking Host calls on the UI thread.
+- **Error handling**: Host/file errors use `io::Result`; binary boundaries use `anyhow` context. The GUI surfaces failures through `HostOps::run_in` and error notifications, preserving CLI error chains and child-process exit codes.
+- **Terminal hot path**: changes to terminal output must preserve the hidden-pane notification gating — invisible output must not trigger whole-window redraws.
+- **GPUI idioms**: stick to `Entity`, `Global`, `cx.spawn`, and `background_executor`; the GUI uses only `gpui-kit`'s official Fast types. The daemon's std threads/channels and the SSH engine's Tokio runtime are not one shared async environment.
+- **IPC changes**: read `control.rs` and `protocol.rs` first, then bump a version or add a feature per [Protocol & IPC](/en/developers/protocol/).
+- **Documentation sync**: when you change behavior that `AGENTS.md` documents, update that file in the same change. Internal repository documents (`docs/`, `AGENTS.md`, Skills) are written in Simplified Chinese; the public product site (`website/`) is bilingual Chinese/English, 1:1.
+
+## PR and commit conventions
+
+- Git commit messages, and issue/PR titles, bodies, and comments are written in English; paths, commands, code, and APIs keep their original form.
+- Final PRs merge by squash — no merge-commit bubbles, no rewriting the main branch; update published branches only with `--force-with-lease`.
+- Delivery is held to a zero-warning checkout; behavior changes come with real-run evidence (commands, exit codes, key logs), distinguishing ran / skipped / unverified.
+- Desktop interaction acceptance prefers background automation; CI, headless runs, and screenshots do not replace native UI, SSH, Chinese IME, installation, and online-update acceptance. Evidence is recorded per platform — a Windows pass does not substitute for Unix or macOS.
+- Branch strategy and cleanup boundaries follow the repository's GitHub working guide; local tasks finish when implemented and verified, while committing, pushing, merging, and public releases require explicit authorization.
+
+<Aside type="tip">
+The documentation site's own contribution contract (bilingual 1:1, component mapping, link and asset rules) lives in the repository's [`website/AGENTS.md`](https://github.com/dlivxpr/lyrel/blob/main/website/AGENTS.md); the architectural decision behind the docs site is [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md).
+</Aside>

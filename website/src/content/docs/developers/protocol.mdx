@@ -1,0 +1,90 @@
+---
+title: 协议与 IPC
+description: control 与 pane 两套协议的版本演进、feature 协商、远端 SSH／stdio 桥接与安装核验。
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+GUI、CLI 与 Session Daemon 之间经 `lyrel-protocol` 通信。修改 IPC 前必须先读 [`crates/lyrel-protocol/src/daemon/control.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/control.rs) 与 [`crates/lyrel-protocol/src/daemon/protocol.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/protocol.rs)——两份文件的顶部注释分别是两套协议的权威版本史。进程拓扑与状态归属见[项目架构](/developers/architecture/)。
+
+## 两套协议、三个版本标识
+
+应用版本、control 版本和 pane 版本是三个独立标识；更名或发版不重置协议版本。
+
+| 协议 | 源码常量 | 当前版本 | 协商时机 |
+| --- | --- | ---: | --- |
+| control | `control.rs` 的 `CONTROL_VERSION` | 25 | HELLO 在请求循环前核对版本与 features |
+| pane | `protocol.rs` 的 `PROTOCOL_VERSION` | 20 | 实际 endpoint 上先协商版本与图形容量，再创建／附着会话 |
+
+传输层：本地 Unix 使用私有 Unix socket，Windows 使用经认证的 loopback TCP；远端经 SSH／stdio 桥接同样的字节流。帧格式为小端 `u32` 长度 + 一字节 kind + payload，`MAX_FRAME` 为 64 MiB。
+
+远端 server 文件名包含两套版本——当前为 `lyrel-server-c25p20`（Windows 加 `.exe`）。版本号也是客户端替换远端二进制的唯一依据：同 dialect 的安装会信任已存在于该路径的二进制，所以 daemon 侧修复需要新文件名才能送达远端（control v10 的注释记录了这条教训）。
+
+## 版本演进规则
+
+**提升 `CONTROL_VERSION` 的时机**：增删 `ControlRequest`、`ReplyOk` 或 `ControlEvent` 的 wire 变体。对端从未见过的请求不是可忽略字段——帧解码失败会让整个 read loop 掉线（表现为远程工作区打开无标签页、git 详情永不填充），所以 dialect 不匹配必须在握手时拒绝，而不是带病运行。
+
+**feature 协商只覆盖可安全忽略的内容**：已解码消息上新增的字段，或对端可以安全跳过的能力。control 的 `feature` 模块（`control.rs`）与 pane 的 `FEATURE_*` 常量（`protocol.rs`）是全部能力名；缺少某能力的 peer 永远不会收到对应请求，调用方看到 `Unsupported` 而不是假结果。
+
+规则要点：
+
+- 版本号只前进不后退。v8 已部署后 v9 撤回其消息，编号也不回到 7——回退的编号不再是身份而是巧合，握手无法区分两个方向（v9 注释）。
+- 不改消息也可以提升版本：v7、v10 只为让「拒绝旧 dialect」的路径和远端二进制替换可以被触发。
+- pane 协议的可忽略新增走 feature 门控，不提升 `PROTOCOL_VERSION`；破坏性变化（如 v19 的 iTerm2 目标像素）必须提版本，否则旧客户端会静默画出不同尺寸。
+- 不兼容的 pane 连接不能先启动 shell 再报告错误。
+
+<Aside type="note">
+pane 能力以实际协商为准：不能用本机 build 的 feature 列表代替远端 endpoint 的保证，也不自动替换 server 或终止 pane。GUI 在创建 shell 前显示版本拒绝（例如 `pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`）。
+</Aside>
+
+## control feature 一览
+
+`control.rs` 的 `feature` 模块当前定义的能力名（按引入顺序节选）：
+
+| feature | 能力 |
+| --- | --- |
+| `control`、`host-rpc` | 基础 control 通道与 Host RPC |
+| `machine-tree`、`stdio-bridge` | 机器树同步、stdio 桥接 |
+| `host-read-link-v1` | 原始符号链接／junction 目标读取 |
+| `host-file-range-v1` | 版本化分段读取（`OpenRead`／`ReadChunk`／`CloseRead`） |
+| `sqlite-browse-v1` | 只读 SQLite 浏览 |
+| `git-blob-v1` | 有界单版本 Git 文件读取（Content-Aware Diff） |
+| `host-metrics-v1`、`host-network-metrics-v1`、`lyrel-usage-v1` | 整机指标、网络速率与 daemon 用量 |
+| `disk-usage-v1` | 目录用量扫描 |
+| `pane-procs`、`pane-end-process` | pane 进程／端口查询与验证后的进程终止 |
+| `tab-hibernate`、`closed-tabs` | 标签页休眠、最近关闭标签页 |
+| `content-search` | 文件内容搜索 |
+| `session-operations-v1`、`session-batch-v1` | 会话操作与有界批量执行 |
+| `agent-environment`、`agent-state-age`、`hermes-history-v1`、`hermes-statistics-v1`、`opencode-statistics-v1`、`antigravity-v1` | agent 环境、状态时长与各家历史／统计 |
+| `preview-html-v1` | `PreviewOpen` 接受工作区 HTML 路径 |
+| `lsp-process-v1` | 受控 Host stdio 子进程与可执行文件解析（v25，ADR-0003） |
+
+pane 侧能力名（`protocol.rs` 的 `FEATURE_*` 常量）包括：`pane-owner`、`spawn-claim`、`agent-results`、`agent-requests`、`agent-state-age`、`resize-echo`、`xtgettcap-owner`、`static-sixel`、`restore-scrollback`、`handoff`、`update-server`、`glyph-registry`、`glyph-state`、`glyph-support`、`pane-colors`、`program-status`、`validated-titles`、`observer-replay-end`。每个常量的注释说明缺少它时客户端必须怎样降级——例如未见 `static-sixel` 时不得在 DA1 应答中广告 Sixel，未见 `glyph-support` 时 `q`／`s` 保持静默。
+
+## dialect 拒绝与远端更新
+
+control 握手拒绝形如 `control peer (build <peer>) speaks control v<N>, this build speaks v<M>`；`is_dialect_refusal`／`parse_dialect_refusal` 解析该形状，GUI 据此显示可停驻的提示条与 Update Server 按钮。判断函数与解析函数必须保持同一形状——一个消息携带标记却以别的形状出现，会被停驻后按原始协议措辞展示。
+
+远端安装先核对目标平台、安装许可、资产来源、SHA-256 与实际协议，再发布程序。缺包、校验或协议失败不回退其他产品的资产，也不静默忽略功能；`update-server` feature 表示对端 router 理解「即使已有同 dialect server 也替换它」的路由动作。
+
+## 远端 SSH／stdio 桥接
+
+- Unix 的 control 路径优先尝试 SSH `direct-streamlocal`，不可用时执行 `--stdio`；Unix 的 `--stdio` 也可在当前进程直接服务 Host 请求。
+- Windows 的 stdio 入口只做桥接；`--stdio --pane` 在两类平台都转接到 pane daemon。
+- stdio bridge 与持久 daemon 是不同生命周期：一次 SSH exec／stdio 进程退出不等于远端会话结束。
+- `lyrel-server` 的入口契约：`--daemon` 常驻服务，`--stdio [--serve|--bridge]` 承载单条 control 连接，`--stdio --pane` 转接 pane，`--stop` 请求运行中的 daemon 退出。
+- CLI 的 `-m` 复用本地 daemon 已连接的机器路由，不自行建立新的 SSH 连接。
+
+## 工作区附着与 pane 控制权
+
+工作区附着与 pane 输入控制权是不同层级。工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。替换控制器不移除 observer；慢 observer 的独立背压不能阻塞控制器输出。自动重连不争抢其他客户端持有的工作区——主动接管与自动恢复的权限不同。
+
+## 修改 IPC 的检查清单
+
+1. 读 `control.rs`／`protocol.rs` 顶部版本史，确认改动属于「提版本」还是「feature 协商」。
+2. 增删 wire 变体：提升对应版本常量，并在常量注释中续写版本史（沿用现有格式）。
+3. 可忽略字段：新增 feature 名，保证缺能力的 peer 收到 `Unsupported` 而非假结果。
+4. pane 版本另行处理：可忽略新增用 feature 门控，破坏性变化提升 `PROTOCOL_VERSION`。
+5. 运行 `cargo t-protocol`（Windows：`pwsh scripts/cargo-windows.ps1 t-protocol`）与受影响的 core／server／CLI 用例；协议修改会触发桌面、Linux headless 和 server 产物验证，见[测试与验证](/developers/testing/)。

@@ -41,8 +41,11 @@ function buildRedirects() {
   const redirects = {};
   for (const { from, to } of LEGACY_LINK_REDIRECTS) {
     if (!routeExists(to)) continue;
-    redirects[from] = to;
-    redirects[`/en${from}`] = `/en${to}`;
+    // Astro emits config-redirect targets verbatim (no base prefix), so the
+    // destination must carry the deployment base itself; the static verifier
+    // asserts the meta refresh stays under SITE_BASE.
+    redirects[from] = `${SITE_BASE}${to}/`;
+    redirects[`/en${from}`] = `${SITE_BASE}/en${to}/`;
   }
   return redirects;
 }
