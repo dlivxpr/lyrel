@@ -1732,6 +1732,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeContextHideDotfiles => "隐藏点文件",
         L10nKey::MarkdownImageChooseLocation => "插入图片前，请先选择文档保存位置",
         L10nKey::MarkdownInsertImage => "插入图片",
+        L10nKey::MarkdownInsertImageFromLocal => "从本机上传",
         L10nKey::MarkdownImageLimit => "图片超过 32 MiB 输入、1600 万像素或文档 256 MiB 图片上限",
         L10nKey::MarkdownImageUnsupported => {
             "请使用 PNG、JPEG、GIF、WebP、BMP、TIFF、ICO 或自包含 SVG 图片"

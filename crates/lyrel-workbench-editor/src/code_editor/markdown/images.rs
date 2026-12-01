@@ -114,6 +114,7 @@ pub struct ImageHost {
     notice: Option<SharedString>,
     refresh_scheduled: bool,
     importing: bool,
+    pending_remote_insert: Option<(EntityId, Capture)>,
     _document: Subscription,
 }
 
@@ -150,6 +151,7 @@ impl ImageHost {
             hover: None,
             refresh_scheduled: false,
             importing: false,
+            pending_remote_insert: None,
             notice: None,
             _document: subscription,
         }
@@ -284,6 +286,10 @@ impl ImageHost {
                     _ => None,
                 }) {
                     self.import(editor, capture, Import::Bytes(image.bytes.clone()), cx);
+                } else if let Some((source, paths)) =
+                    lyrel_ui_base::file_drag::FileClipboard::read_item(item, cx)
+                {
+                    self.import(editor, capture, Import::HostPaths { source, paths }, cx);
                 } else {
                     let paths: Vec<_> = item
                         .entries()
@@ -535,6 +541,82 @@ impl ImageHost {
             self.import(editor.clone(), capture, Import::Paths(paths), cx);
             return;
         }
+        if !capture.host.id().is_local() {
+            let editor_id = editor.entity_id();
+            let start = links::parent(capture.host.as_ref(), &capture.path).ok();
+            let host = capture.host.clone();
+            self.pending_remote_insert = Some((editor_id, capture));
+            let id = self.id;
+            let _ = self.panel.update(cx, |panel, cx| {
+                panel.request_remote_markdown_image(id, editor_id, host, start, cx);
+            });
+            return;
+        }
+        self.prompt_local_picker(editor.clone(), capture, cx);
+    }
+
+    pub fn import_remote_image(
+        &mut self,
+        editor_id: EntityId,
+        source: SharedHost,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self
+            .views
+            .get(&editor_id)
+            .and_then(|(view, _)| view.upgrade())
+        else {
+            return;
+        };
+        let capture = self
+            .pending_remote_insert
+            .take()
+            .filter(|(pending_id, _)| *pending_id == editor_id)
+            .map(|(_, capture)| capture)
+            .or_else(|| self.capture(&editor, cx));
+        let Some(capture) = capture else {
+            self.message(t(L10nKey::MarkdownImageChooseLocation), cx);
+            return;
+        };
+        self.import(
+            editor,
+            capture,
+            Import::HostPaths {
+                source,
+                paths: vec![path],
+            },
+            cx,
+        );
+    }
+
+    pub fn prompt_local_image(&mut self, editor_id: EntityId, cx: &mut Context<Self>) {
+        let Some(editor) = self
+            .views
+            .get(&editor_id)
+            .and_then(|(view, _)| view.upgrade())
+        else {
+            return;
+        };
+        let capture = self
+            .pending_remote_insert
+            .take()
+            .filter(|(pending_id, _)| *pending_id == editor_id)
+            .map(|(_, capture)| capture)
+            .or_else(|| self.capture(&editor, cx));
+        let Some(capture) = capture else {
+            self.message(t(L10nKey::MarkdownImageChooseLocation), cx);
+            return;
+        };
+        self.prompt_local_picker(editor, capture, cx);
+    }
+
+    fn prompt_local_picker(
+        &mut self,
+        editor: Entity<MarkdownEditor>,
+        capture: Capture,
+        cx: &mut Context<Self>,
+    ) {
         let picker = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
             directories: false,
@@ -557,7 +639,33 @@ impl ImageHost {
         })
         .detach();
     }
+}
 
+impl EditorPanelState {
+    pub(crate) fn request_remote_markdown_image(
+        &mut self,
+        id: BufferId,
+        editor: EntityId,
+        host: SharedHost,
+        start: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(EditorPanelEvent::BrowseRemoteImage {
+            id,
+            editor,
+            host,
+            start,
+        });
+    }
+
+    pub fn markdown_resources(&self, id: BufferId) -> Option<Entity<ImageHost>> {
+        self.buffers
+            .get(id)
+            .and_then(|file| file.markdown_resources.clone())
+    }
+}
+
+impl ImageHost {
     fn import(
         &mut self,
         editor: Entity<MarkdownEditor>,
@@ -678,6 +786,10 @@ fn destination(source: &str) -> &str {
 enum Import {
     Bytes(Vec<u8>),
     Paths(Vec<PathBuf>),
+    HostPaths {
+        source: SharedHost,
+        paths: Vec<PathBuf>,
+    },
 }
 
 // Preserve keys across worker threads; format with the UI locale on completion.
@@ -1137,6 +1249,10 @@ fn store(host: &dyn Host, document: &Path, input: Import) -> io::Result<Vec<Stri
                 .map(|path| local.read_file(&path, MAX_BYTES))
                 .collect::<io::Result<Vec<_>>>()?
         }
+        Import::HostPaths { source, paths } => paths
+            .into_iter()
+            .map(|path| source.read_file(&path, MAX_BYTES))
+            .collect::<io::Result<Vec<_>>>()?,
     };
     let prepared = inputs
         .into_iter()
