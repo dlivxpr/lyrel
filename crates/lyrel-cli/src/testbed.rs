@@ -65,6 +65,7 @@ pub fn two_workspace_machine() -> Machine {
         agent: None,
         shell: None,
         live: true,
+        reopening: false,
     };
     Machine {
         workspaces: vec![api, web],

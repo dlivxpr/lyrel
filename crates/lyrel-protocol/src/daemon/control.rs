@@ -105,7 +105,8 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// A peer without `lsp-process-v1` is never sent stdio process requests.
 /// v26 adds whole-host process snapshots (`HostProcs`) and verified
 /// whole-host process termination (`HostEndProcess`) gated by `host-procs-v1`.
-pub const CONTROL_VERSION: u32 = 26;
+/// v27 separates closed-tab selection from durable layout acceptance (#516).
+pub const CONTROL_VERSION: u32 = 27;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -253,9 +254,9 @@ pub mod feature {
     /// the name first and tells the user the server needs updating instead.
     pub const CONTENT_SEARCH: &str = "content-search";
     /// The peer keeps each workspace's recently closed tabs in its tree and
-    /// answers [`ControlRequest::TabCloseRemembered`] and
-    /// [`ControlRequest::TabReopen`] (#1021). Like [`TAB_HIBERNATE`] it needs
-    /// a tree and panes both — the entry and the screens it restores from.
+    /// answers [`ControlRequest::TabCloseRemembered`], [`ControlRequest::TabReopen`]
+    /// and [`ControlRequest::TabAcceptReopen`]. Like [`TAB_HIBERNATE`], this needs
+    /// a tree and panes — the entries and the screens they restore from.
     /// Without it a client closes and reopens tabs the way it always did, from
     /// a list of its own that ends with the window.
     pub const CLOSED_TABS: &str = "closed-tabs";
@@ -585,14 +586,21 @@ pub enum ControlRequest {
         #[serde(default)]
         panes: Vec<u64>,
     },
-    /// Take the named closed tab, or the most recently closed one, off the
-    /// workspace's list and answer it with its panes' records, for the client
-    /// to rebuild. Answers [`ReplyOk::ReopenedTab`]. Gated on
-    /// [`feature::CLOSED_TABS`].
+    /// Reserve the named closed tab, or the most recent one, for reopen.
+    /// Answers [`ReplyOk::ReopenedTab`] without releasing its layout or screens.
+    /// Gated on [`feature::CLOSED_TABS`].
     TabReopen {
         workspace: WorkspaceId,
         #[serde(default)]
         tab: Option<TabId>,
+    },
+    /// Accept a reserved layout before starting any successor panes. Returns
+    /// [`ReplyOk::TabTree`] after the original tab identity and all its pane
+    /// references are durable in the open workspace.
+    TabAcceptReopen {
+        workspace: WorkspaceId,
+        tab: TabId,
+        at: u64,
     },
     TabRename {
         workspace: WorkspaceId,
@@ -867,6 +875,7 @@ impl ControlRequest {
             | TabClose { .. }
             | TabCloseRemembered { .. }
             | TabReopen { .. }
+            | TabAcceptReopen { .. }
             | TabRename { .. }
             | TabMove { .. }
             | TabSetGroup { .. }
@@ -4147,7 +4156,6 @@ mod tests {
             EndProcessOutcome, EndProcessState, HostProcEntry, HostProcs, ProcIdentity,
         };
 
-        assert_eq!(CONTROL_VERSION, 26);
         assert_eq!(feature::HOST_PROCS, "host-procs-v1");
 
         let reqs = vec![

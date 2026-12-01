@@ -272,11 +272,10 @@ fn panes_the_tree_never_recorded_in_the_tab_are_strays() {
     assert_eq!(closed.strays, vec![9]);
 }
 
-/// Reopening hands back the newest entry with its records, and takes it
-/// off the list; asking again walks back through the older ones, and an
-/// empty list answers nothing rather than an error.
+/// A selection leaves the layout recoverable until it is accepted. A new
+/// command after acceptance can then select the next entry.
 #[test]
-fn reopening_takes_the_newest_closed_tab_off_the_list() {
+fn reopening_walks_back_through_closed_tabs_after_each_acceptance() {
     let (store, _dir, ws, first) = store_with_tab();
     let second = store
         .tab_create(ws, None, seed(2, "/second"), None, None)
@@ -295,41 +294,40 @@ fn reopening_takes_the_newest_closed_tab_off_the_list() {
     assert_eq!(reopened.closed_at, NOON + 5);
     assert_eq!(reopened.panes.len(), 1);
     assert_eq!(reopened.panes[0].cwd.as_deref(), Some("/second"));
+    store.tab_accept_reopen(ws, second.id, 0, None).unwrap();
 
     let (older, _) = store.tab_reopen(ws, None, NOON + 10, None).unwrap();
     assert_eq!(older.unwrap().tab.id, first.id);
+    store.tab_accept_reopen(ws, first.id, 0, None).unwrap();
     let (none, _) = store.tab_reopen(ws, None, NOON + 10, None).unwrap();
     assert!(none.is_none());
     assert!(store.machine().workspaces[0].closed.is_empty());
 }
 
-/// The tab a reopen rebuilds is pushed as a new tab under its old id, and
-/// a successor still connecting stands on its predecessor's id. The record
-/// the reopen left behind is claimed, not refused — and a pane an open tab
-/// really does hold still cannot be registered twice.
 #[test]
-fn a_reopened_tab_can_be_pushed_back_under_its_old_ids() {
+fn accepted_reopen_is_not_subject_to_closed_entry_expiry() {
     let (store, _dir, ws, tab) = store_with_tab();
-    store
-        .tab_close_remembered(ws, tab.id, &[1], NOON, None)
+    let ordinary = store
+        .tab_create(ws, None, seed(2, "/other"), None, None)
         .unwrap();
-    store.tab_reopen(ws, None, NOON, None).unwrap();
+    for (closed, pane) in [(ordinary.id, 2), (tab.id, 1)] {
+        store
+            .tab_close_remembered(ws, closed, &[pane], NOON, None)
+            .unwrap();
+    }
+    let day = CLOSED_TAB_TTL.as_secs();
+    store.tab_reopen(ws, None, NOON + day - 1, None).unwrap();
+    assert_eq!(store.expire_closed_tabs(NOON + day), vec![2]);
 
-    let back = store
-        .tab_create(ws, None, PaneSeed::bare(1), Some(tab.id), None)
-        .unwrap();
+    let accepted = store.tab_accept_reopen(ws, tab.id, 0, None).unwrap();
+    assert_eq!(accepted, tab);
+    assert!(store.expire_closed_tabs(NOON + 2 * day).is_empty());
+    assert_eq!(store.workspace(ws).unwrap().tabs, vec![tab]);
+    assert_eq!(store.pane(1).unwrap().cwd.as_deref(), Some("/work"));
 
-    assert_eq!(back.id, tab.id);
-    let m = store.machine();
-    let record = m.panes.iter().find(|p| p.id == 1).unwrap();
-    assert_eq!(
-        record.cwd.as_deref(),
-        Some("/work"),
-        "what the seed does not say, the kept record still does"
-    );
-    assert_eq!(m.panes.iter().filter(|p| p.id == 1).count(), 1);
-    let twice = store.tab_create(ws, None, PaneSeed::bare(1), None, None);
-    assert_eq!(twice.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    store.pane_replace(ws, 1, seed(3, "/work"), None).unwrap();
+    assert!(store.pane(1).is_none());
+    assert_eq!(store.tab_close(ws, accepted.id, None).unwrap(), vec![3]);
 }
 
 /// A closed tab's panes are the tree's until the entry goes: an ordinary

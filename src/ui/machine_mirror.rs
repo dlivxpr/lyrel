@@ -275,22 +275,38 @@ impl MachineMirrors {
                 ws.closed.push(lyrel_core::core::machine::ClosedTab {
                     tab,
                     closed_at: now,
+                    reopening_since: None,
                 });
             }
-            let excess = ws
+            let ordinary = ws
                 .closed
-                .len()
-                .saturating_sub(lyrel_core::core::machine::MAX_CLOSED_TABS);
-            ws.closed.drain(..excess);
+                .iter()
+                .filter(|c| c.reopening_since.is_none())
+                .count();
+            let mut excess = ordinary.saturating_sub(lyrel_core::core::machine::MAX_CLOSED_TABS);
+            ws.closed.retain(|c| {
+                if excess > 0 && c.reopening_since.is_none() {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         });
     }
 
-    /// A closed tab the machine has handed back to this window.
-    pub fn note_reopened(cx: &mut App, host: HostId, machine_ws: WorkspaceId, tab: TabId) {
+    /// Record the accepting connection's own deltas, including replay on an
+    /// older machine pull that has not landed yet.
+    pub fn note_reopened(
+        cx: &mut App,
+        host: HostId,
+        machine_ws: WorkspaceId,
+        created: LayoutDelta,
+        active: LayoutDelta,
+    ) {
         Self::write(cx, host, move |machine| {
-            if let Some(ws) = machine.workspaces.iter_mut().find(|w| w.id == machine_ws) {
-                ws.closed.retain(|c| c.tab.id != tab);
-            }
+            apply(machine, machine_ws, &created);
+            apply(machine, machine_ws, &active);
         });
         cx.refresh_windows();
     }
@@ -380,6 +396,7 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
             true
         }
         LayoutDelta::TabCreated { at, tab } => {
+            ws.closed.retain(|c| c.tab.id != tab.id);
             ws.tabs.retain(|t| t.id != tab.id);
             let at = (*at).min(ws.tabs.len());
             ws.tabs.insert(at, tab.clone());
@@ -712,8 +729,18 @@ mod tests {
             let listed: Vec<TabId> = ws(cx).closed.iter().map(|c| c.tab.id).collect();
             assert_eq!(listed, vec![closed.id]);
 
-            MachineMirrors::note_reopened(cx, HostId::LOCAL, id, closed.id);
+            MachineMirrors::note_reopened(
+                cx,
+                HostId::LOCAL,
+                id,
+                LayoutDelta::TabCreated {
+                    at: 1,
+                    tab: closed.clone(),
+                },
+                LayoutDelta::ActiveTabChanged { tab: closed.id },
+            );
             assert!(ws(cx).closed.is_empty());
+            assert_eq!(ws(cx).tabs, vec![kept, closed]);
         });
     }
 
