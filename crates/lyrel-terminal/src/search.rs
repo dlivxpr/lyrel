@@ -1134,6 +1134,8 @@ fn windows_prefix(path: &str) -> &str {
 pub struct LinkRoots {
     /// Directories a relative path is tried against, nearest first.
     pub dirs: Vec<PathBuf>,
+    /// The host's home directory, when known from the host handshake or local env.
+    pub home: Option<PathBuf>,
     /// Whether this machine's `$HOME` may stand in for a `~` the roots cannot
     /// explain.
     pub local_home: bool,
@@ -1148,6 +1150,7 @@ impl LinkRoots {
     pub(crate) fn local(dirs: Vec<PathBuf>) -> Self {
         Self {
             dirs,
+            home: None,
             local_home: true,
             style: PathStyle::NATIVE,
         }
@@ -2016,39 +2019,41 @@ fn location_after(text: &str, from: usize) -> Option<u32> {
 /// absolute and how to join is the [`PathStyle`]'s job from here on and
 /// `Path` would answer for the wrong machine.
 fn expand_home(path: &str, roots: &LinkRoots) -> Option<String> {
-    let home = || {
-        home_dir(roots.cwd(), roots.local_home, roots.style)
-            .map(|home| home.to_string_lossy().into_owned())
-    };
+    let home = || home_dir(roots);
     if path == "~" {
-        return home();
+        return home().map(|home| home.to_string_lossy().into_owned());
     }
     let rest = match roots.style {
         PathStyle::Posix => path.strip_prefix("~/"),
         PathStyle::Windows => path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")),
     };
     if let Some(rest) = rest {
-        return home().map(|home| match roots.style {
-            PathStyle::Posix => format!("{}/{rest}", home.trim_end_matches('/')),
-            PathStyle::Windows => Path::new(&home).join(rest).to_string_lossy().into_owned(),
-        });
+        return home().map(|home| roots.style.join(&home, rest).to_string_lossy().into_owned());
     }
     Some(path.to_string())
 }
 
-/// The home `~` stands for, read out of the cwd where it can be and out of the
-/// environment where it cannot.
+/// The home `~` stands for: the host's reported home when known, otherwise read
+/// out of the cwd where it can be, and out of the local environment only for a
+/// local pane.
 ///
 /// The environment half only applies to a pane on this machine. Anywhere else
 /// it would be guessing with our own answer: a cwd of `/srv/app` on a Linux
 /// box says nothing about that box's home, and turning `~/.zshrc` into
 /// `/Users/me/.zshrc` and asking the far side about it is how a link ends up
 /// pointing at a file nobody meant.
-fn home_dir(cwd: Option<&Path>, local_home: bool, style: PathStyle) -> Option<PathBuf> {
-    if let Some(home) = cwd.and_then(|cwd| home_from_cwd(cwd, style)) {
+fn home_dir(roots: &LinkRoots) -> Option<PathBuf> {
+    if let Some(home) = roots
+        .home
+        .as_ref()
+        .filter(|home| !home.as_os_str().is_empty())
+    {
+        return Some(home.clone());
+    }
+    if let Some(home) = roots.cwd().and_then(|cwd| home_from_cwd(cwd, roots.style)) {
         return Some(home);
     }
-    if !local_home {
+    if !roots.local_home {
         return None;
     }
     std::env::var_os("HOME")
@@ -2467,6 +2472,7 @@ mod tests {
     fn tilde_expansion_prefers_home_inferred_from_the_pane_cwd() {
         let roots = LinkRoots {
             dirs: vec![PathBuf::from("/Users/alice/clone/lyrel")],
+            home: None,
             local_home: true,
             style: PathStyle::Posix,
         };
@@ -2483,6 +2489,7 @@ mod tests {
     fn tilde_expansion_does_not_borrow_this_machines_home_for_another_one() {
         let elsewhere = |cwd: &str| LinkRoots {
             dirs: vec![PathBuf::from(cwd)],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2745,6 +2752,7 @@ mod tests {
     fn a_rooted_candidate_is_told_apart_from_one_measured_from_a_root() {
         let posix_roots = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2789,6 +2797,7 @@ mod tests {
     fn a_posix_pane_roots_its_own_paths_on_every_client() {
         let roots = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2804,6 +2813,7 @@ mod tests {
         // paths, so the host was never even asked.
         let roots = LinkRoots {
             dirs: Vec::new(),
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2817,6 +2827,7 @@ mod tests {
     fn a_posix_pane_joins_a_relative_path_with_its_own_separator() {
         let roots = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj"), PathBuf::from("/home/u")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2840,6 +2851,7 @@ mod tests {
     fn a_posix_pane_reads_a_tilde_out_of_its_own_cwd() {
         let roots = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -2856,6 +2868,7 @@ mod tests {
 
         let no_home = LinkRoots {
             dirs: vec![PathBuf::from("/srv/app")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -3154,6 +3167,7 @@ mod tests {
     fn windows_roots() -> LinkRoots {
         LinkRoots {
             dirs: vec![PathBuf::from(r"C:\proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Windows,
         }
@@ -3305,6 +3319,7 @@ mod tests {
         }
         let posix = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -3389,6 +3404,7 @@ mod tests {
     fn a_posix_pane_reads_a_drive_letter_through_the_wsl_mount() {
         let roots = LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         };
@@ -3454,6 +3470,7 @@ mod tests {
     fn posix_roots() -> LinkRoots {
         LinkRoots {
             dirs: vec![PathBuf::from("/home/u/proj")],
+            home: None,
             local_home: false,
             style: PathStyle::Posix,
         }

@@ -48,6 +48,18 @@ impl HostLinks {
         cx.try_global::<HostLinks>()?.targets.get(&id).cloned()
     }
 
+    pub fn connected_targets(cx: &App) -> Vec<(HostId, lyrel_ui_base::session::RemoteTarget)> {
+        let Some(links) = cx.try_global::<HostLinks>() else {
+            return Vec::new();
+        };
+        links
+            .hosts
+            .iter()
+            .filter(|(id, host)| !id.is_local() && host.client().is_connected())
+            .filter_map(|(id, _)| links.targets.get(id).cloned().map(|target| (*id, target)))
+            .collect()
+    }
+
     /// The home directory the host reported when the link came up — the only
     /// thing that can say what a `~` in one of its paths means (#580). Read
     /// through `try_global` rather than `default_global` so a caller holding

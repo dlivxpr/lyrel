@@ -1077,3 +1077,59 @@ fn context_menu_end_process_renders_and_triggers_confirmation(cx: &mut TestAppCo
         )]
     );
 }
+
+#[gpui_kit::test]
+fn native_ssh_pane_displays_ssh_host_label_in_monitor_header(cx: &mut TestAppContext) {
+    lyrel_ui_base::i18n::set_locale("en");
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+
+    let mut named_spec: crate::daemon::protocol::NativeSshSpec = serde_json::from_str(
+        r#"{"host":"10.0.0.42","port":22,"user":"deploy","auth_mode":"auto"}"#,
+    )
+    .expect("minimal NativeSshSpec");
+    named_spec.display_name = Some("prod-web".into());
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        let leaf = app.tabs[0].detail_pane(window, cx).unwrap();
+        leaf.update(cx, |view, _| {
+            view.set_restored_ssh_spec(Some(Box::new(named_spec)));
+        });
+        app.right_panel.procs_pane = Some(1);
+        app.set_right_panel_tab(RightPanelTab::Monitor, window, cx);
+    });
+    settle(&mut vcx);
+
+    vcx.update(|window, _| {
+        let element = window.find("monitor-host-line");
+        let label = element.label().unwrap();
+        assert_eq!(label, "prod-web");
+        assert_ne!(
+            label,
+            lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::MonitorScopeCurrentPane)
+        );
+    });
+
+    // Without display_name, fall back to user@host.
+    let unnamed_spec: crate::daemon::protocol::NativeSshSpec = serde_json::from_str(
+        r#"{"host":"staging.internal","port":22,"user":"dev","auth_mode":"auto"}"#,
+    )
+    .expect("minimal NativeSshSpec");
+    app.update_in(&mut vcx, |app, window, cx| {
+        let leaf = app.tabs[0].detail_pane(window, cx).unwrap();
+        leaf.update(cx, |view, _| {
+            view.set_restored_ssh_spec(Some(Box::new(unnamed_spec)));
+        });
+        cx.notify();
+    });
+    settle(&mut vcx);
+
+    vcx.update(|window, _| {
+        let element = window.find("monitor-host-line");
+        let label = element.label().unwrap();
+        assert_eq!(label, "dev@staging.internal");
+        assert_ne!(
+            label,
+            lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::MonitorScopeCurrentPane)
+        );
+    });
+}

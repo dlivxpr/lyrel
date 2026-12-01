@@ -130,8 +130,9 @@ impl LyrelApp {
         let Some((host, mut roots)) = self.project_roots(window, cx) else {
             return;
         };
-        let home = (roots.is_empty() && host.id().is_local())
-            .then(|| std::env::var_os("HOME").map(PathBuf::from))
+        let home = roots
+            .is_empty()
+            .then(|| crate::ui::desktop_lookups::home_for_host(cx, host.id()))
             .flatten();
         roots = browsable_roots(roots, home);
         // The mirror record must exist before the tree announces the roots it

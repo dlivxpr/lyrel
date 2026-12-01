@@ -1296,7 +1296,7 @@ impl LyrelApp {
                         .cloned()
                 });
             if found.is_none() {
-                self.notify_html_preview_error("HTML preview Host is unavailable", cx);
+                self.notify_html_preview_error(t(L10nKey::BrowserHtmlHostDisconnected), cx);
                 return;
             }
             found
