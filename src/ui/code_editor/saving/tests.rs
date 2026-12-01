@@ -5,6 +5,8 @@ use gpui_kit::{TestAppContext, VisualTestContext, px};
 use lyrel_ui_base::actions::{CloseActiveTab, EditorNewFile, EditorSaveAs};
 use std::time::{Duration, Instant};
 
+#[path = "auto_save_tests.rs"]
+mod auto_save;
 #[path = "host_tests.rs"]
 mod host;
 #[path = "tab_tests.rs"]

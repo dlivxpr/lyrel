@@ -124,6 +124,9 @@ pub struct ClosedTab {
     /// When it closed, in seconds since the Unix epoch.
     #[serde(default)]
     pub closed_at: u64,
+    /// The durable start of a reopen, measured by the same clock as `closed_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopening_since: Option<u64>,
 }
 
 /// What `lyrel_core::core::machine::MachineStore::tab_reopen` hands back: the closed tab and the
@@ -204,6 +207,9 @@ pub struct PaneRecord {
     pub shell: Option<ShellSpec>,
     #[serde(default)]
     pub live: bool,
+    /// This predecessor still supplies the screen of an accepted reopen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopening: bool,
 }
 
 impl PaneRecord {
@@ -217,6 +223,7 @@ impl PaneRecord {
             agent: None,
             shell: None,
             live: false,
+            reopening: false,
         }
     }
 }
@@ -304,6 +311,7 @@ impl PaneSeed {
             agent: self.agent,
             shell: self.shell,
             live,
+            reopening: false,
         }
     }
 }

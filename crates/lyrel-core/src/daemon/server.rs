@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
+use crate::core::machine::MachineStore;
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::pane::subscriptions::capacity::GraphicsCapacityLease;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, RemoteKind};
@@ -227,12 +228,9 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
                 .flat_map(|w| w.tabs.iter())
                 .flat_map(|t| t.root.pane_ids()),
         );
-        // And the pane list, not only the panes some tab currently stands on.
-        // The two disagree while a window is between layouts — a pane whose
-        // tab has been taken down and not yet put back is still a pane the
-        // tree knows about — and the cost of being wrong is asymmetric: an
-        // extra file is swept a tick later, a missing one is somebody's
-        // terminal.
+        // A live, recently closed, or reserved reopen layout owns these
+        // pane records. Accepted layouts still name the predecessors until
+        // their successor panes are registered by PaneReplace.
         ids.extend(machine.panes.iter().map(|p| p.id));
     }
     ids
@@ -299,20 +297,19 @@ fn store_scrollback_now(registry: &Registry) {
 
 /// Turn a client's restore request into the screen its new pane opens with.
 ///
-/// The snapshot is dropped as it is handed out. It has been folded into a live
-/// pane's ring, which is where it will be persisted from now on — under that
-/// pane's own id — and a copy left behind could only ever be used to restore
-/// the same screen into a second pane.
+/// Ordinary restores consume the stored copy. A reopened tab's predecessor
+/// remains the durable fallback until PaneReplace transfers its layout slot
+/// to the successor, after which the normal sweep can reclaim the old copy.
 fn restored_screen(
     request: crate::daemon::protocol::RestoreFrom,
 ) -> Option<crate::daemon::pane::Restore> {
     let (segments, title) = crate::daemon::scrollback::load(request.pane_id)?;
-    // Dropped either way — this is the one request that will ever be made about
-    // this pane, so nothing is served by keeping the file past it. What the
-    // emptiness check decides is whether a *restore* happened, not whether the
-    // file stays: a snapshot holding nothing is not a screen to hand over, but
-    // it is still a file nobody will read again.
-    crate::daemon::scrollback::forget(request.pane_id);
+    if !crate::core::machine::observed_store()
+        .and_then(|store| store.pane(request.pane_id))
+        .is_some_and(|pane| pane.reopening)
+    {
+        crate::daemon::scrollback::forget(request.pane_id);
+    }
     if !crate::daemon::pane::has_restorable_output(&segments) {
         return None;
     }
@@ -488,10 +485,16 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    let machine = MachineStore::shared()?;
+
     let registry = Arc::new(Registry::new());
 
     #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
+        let mut services = machine_services(machine.clone());
+        #[cfg(windows)]
         let mut services = control_services();
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
@@ -549,6 +552,12 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
         startup_note!("lyrel-server: handed over without a seat descriptor; serving unprotected");
     }
 
+    let machine = match inheritance.machine_writer_fd {
+        // SAFETY: Handoff transfers the still-locked store descriptor to this image.
+        Some(fd) => unsafe { MachineStore::adopt_writer(fd) }?,
+        None => MachineStore::shared()?,
+    };
+
     let registry = Arc::new(Registry::new());
 
     match crate::daemon::handoff::adopt(inheritance.blob_fd) {
@@ -586,7 +595,7 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
     }
 
     {
-        let mut services = control_services();
+        let mut services = machine_services(machine.clone());
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::shared(),
@@ -639,7 +648,8 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
 
     // The tree is what the window rebuilds itself from when it reconnects, and
     // the reconnect happens milliseconds from now.
-    if let Some(store) = crate::core::machine::observed_store() {
+    let machine = crate::core::machine::observed_store();
+    if let Some(store) = &machine {
         store.flush();
     }
 
@@ -648,6 +658,7 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         carried,
         registry.alloc_id(),
         crate::daemon::singleton::held_fd(),
+        machine.as_deref().and_then(MachineStore::writer_fd),
     )
 }
 
@@ -673,19 +684,19 @@ fn reaper(registry: Arc<Registry>, id: u64) -> impl FnOnce() + Send + 'static {
 }
 
 pub fn control_services() -> crate::host::server::Services {
-    use crate::core::machine::MachineStore;
-    crate::core::machine::adopt_legacy_data_dir();
     match MachineStore::shared() {
-        Ok(machine) => {
-            startup_note!("machine tree at {}", machine.path().display());
-            crate::core::machine::publish_observations(&machine);
-            crate::host::server::Services::with_machine(machine)
-        }
+        Ok(machine) => machine_services(machine),
         Err(e) => {
-            startup_note!("no machine tree ({e}); serving files and panes only");
+            startup_note!("no machine tree ({e}); serving Host operations only");
             crate::host::server::Services::none()
         }
     }
+}
+
+fn machine_services(machine: Arc<MachineStore>) -> crate::host::server::Services {
+    startup_note!("machine tree at {}", machine.path().display());
+    crate::core::machine::publish_observations(&machine);
+    crate::host::server::Services::with_machine(machine)
 }
 
 /// `alone` says this process holds the single-server seat. It decides how the

@@ -42,10 +42,8 @@ pub fn heal_active_tab(ws: &mut Workspace, removed: usize) -> Option<TabId> {
     Some(active)
 }
 
-/// A pane registers once: a second tab, a second split, a second seed for the
-/// same id is refused. The exception is a record nothing names any more — left
-/// by a reopened tab (`lyrel_core::core::machine::MachineStore::tab_reopen`) — which the pane it was
-/// kept for claims back, taking over what the tree still knew about it.
+/// A pane registers once. The existing record, if unreferenced, still supplies
+/// any facts its new seed does not know.
 pub fn register_pane(m: &mut Machine, seed: PaneSeed, live: bool) -> io::Result<()> {
     if references(m, seed.pane) {
         return Err(refuse(format!(
@@ -95,9 +93,9 @@ pub fn collect_orphan_panes(m: &Machine) -> Vec<u64> {
         .collect()
 }
 
-/// Trim every workspace's recently-closed list to what it may keep at `now`:
-/// nothing older than [`CLOSED_TAB_TTL`], and the newest [`MAX_CLOSED_TABS`]
-/// of the rest. Answers the panes of the entries dropped.
+/// Trim recently closed tabs to their TTL and newest [`MAX_CLOSED_TABS`]. A
+/// reserved reopen keeps its own TTL starting at selection and has a separate
+/// slot. Returns predecessor panes that lost this reference.
 ///
 /// An entry stamped in the future — a clock set back since it closed — counts
 /// as just closed rather than as expired: losing it to a clock change would be
@@ -107,16 +105,27 @@ pub fn prune_closed(m: &mut Machine, now: u64) -> Vec<u64> {
     let mut dropped = Vec::new();
     for ws in &mut m.workspaces {
         ws.closed.retain(|c| {
-            let keep = now.saturating_sub(c.closed_at) < ttl;
+            let keep = now.saturating_sub(c.reopening_since.unwrap_or(c.closed_at)) < ttl;
             if !keep {
                 dropped.extend(c.tab.root.pane_ids());
             }
             keep
         });
-        let excess = ws.closed.len().saturating_sub(MAX_CLOSED_TABS);
-        for c in ws.closed.drain(..excess) {
-            dropped.extend(c.tab.root.pane_ids());
-        }
+        let ordinary = ws
+            .closed
+            .iter()
+            .filter(|c| c.reopening_since.is_none())
+            .count();
+        let mut excess = ordinary.saturating_sub(MAX_CLOSED_TABS);
+        ws.closed.retain(|c| {
+            if excess > 0 && c.reopening_since.is_none() {
+                excess -= 1;
+                dropped.extend(c.tab.root.pane_ids());
+                false
+            } else {
+                true
+            }
+        });
     }
     dropped
 }

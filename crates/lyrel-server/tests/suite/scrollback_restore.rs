@@ -339,6 +339,165 @@ fn a_restarted_daemon_still_has_the_screen_when_the_window_asks() {
     );
 }
 
+#[test]
+fn a_reopening_split_keeps_each_screen_while_other_tabs_close() {
+    use lyrel_core::core::machine::Axis;
+
+    let instance = Instance::new();
+    let _running = instance.start();
+    let connect = |name| {
+        ControlClient::connect_at(
+            &instance.control_endpoint(),
+            &ControlHello::host_rpc(name, name),
+        )
+        .expect("control handshake")
+    };
+    let first = connect("reopen");
+    let second = connect("close");
+    let ReplyOk::WorkspaceTree(ws) = first
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a workspace");
+    };
+    let make_tab = |pane| {
+        let ReplyOk::TabTree(tab) = first
+            .request(ControlRequest::TabCreate {
+                workspace: ws.id,
+                at: None,
+                pane: PaneSeed::bare(pane),
+                tab: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected a tab");
+        };
+        tab
+    };
+    let (a, b, c) = (make_tab(100), make_tab(102), make_tab(103));
+    first
+        .request(ControlRequest::PaneSplit {
+            workspace: ws.id,
+            pane: 100,
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            new: PaneSeed::bare(101),
+            first: false,
+        })
+        .unwrap();
+    let snap_dir = instance.path().join("scrollback");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    let markers: [(u64, &[u8]); 2] = [(100, b"left saved screen"), (101, b"right saved screen")];
+    for (pane, text) in markers
+        .into_iter()
+        .chain([(102, b"explicitly closed screen".as_slice())])
+    {
+        let snapshot = lyrel_core::daemon::scrollback::encode(
+            &[lyrel_core::daemon::scrollback::Segment {
+                size: size(),
+                bytes: text.to_vec(),
+            }],
+            None,
+        );
+        std::fs::write(snap_dir.join(format!("{pane}.bin")), snapshot).unwrap();
+    }
+    first
+        .request(ControlRequest::TabCloseRemembered {
+            workspace: ws.id,
+            tab: a.id,
+            panes: vec![100, 101],
+        })
+        .unwrap();
+    let ReplyOk::ReopenedTab(Some(reserved)) = first
+        .request(ControlRequest::TabReopen {
+            workspace: ws.id,
+            tab: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a reserved tab");
+    };
+    let close = |tab, expected| {
+        assert_eq!(
+            second
+                .request(ControlRequest::TabClose {
+                    workspace: ws.id,
+                    tab
+                })
+                .unwrap(),
+            ReplyOk::Panes(vec![expected]),
+        );
+        let mut stream = transport::connect_endpoint_at(&instance.endpoint()).unwrap();
+        stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+        ClientMsg::Kill { pane_id: expected }
+            .encode(&mut stream)
+            .unwrap();
+        let mut response = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut response).unwrap();
+        assert!(instance.snapshot_of(expected).is_none());
+    };
+    close(b.id, 102);
+
+    let ReplyOk::TabTree(accepted) = first
+        .request(ControlRequest::TabAcceptReopen {
+            workspace: ws.id,
+            tab: a.id,
+            at: 0,
+        })
+        .unwrap()
+    else {
+        panic!("expected an acknowledged reopen");
+    };
+    assert_eq!(*accepted, reserved.tab);
+    assert_eq!(accepted.root.pane_ids(), vec![100, 101]);
+
+    let mut successors = Vec::new();
+    for (pane, marker) in markers {
+        let (next, replayed) = instance.spawn_restoring(pane);
+        assert_ne!(pane, next, "the process started in a fresh pane");
+        assert!(windows_contain(&replayed, marker));
+        assert!(windows_contain(&replayed, b"the shell below is new"));
+        assert!(
+            instance.snapshot_of(pane).is_some(),
+            "reading the source is not layout consumption"
+        );
+        first
+            .request(ControlRequest::PaneReplace {
+                workspace: ws.id,
+                old: pane,
+                new: PaneSeed::bare(next),
+            })
+            .unwrap();
+        successors.push(next);
+        if pane == 100 {
+            close(c.id, 103);
+            assert!(instance.snapshot_of(101).is_some());
+        }
+    }
+    let ReplyOk::WorkspaceTree(tree) = second
+        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("expected a fresh workspace tree");
+    };
+    let [reopened] = tree.tabs.as_slice() else {
+        panic!("only A should be open");
+    };
+    assert_eq!(reopened.id, a.id);
+    assert_eq!(reopened.root.pane_ids(), successors);
+    assert!(matches!(
+        reopened.root,
+        lyrel_core::core::machine::PaneNode::Split {
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            ..
+        }
+    ));
+}
+
 #[cfg(windows)]
 #[test]
 fn an_empty_native_cmd_pane_does_not_accumulate_restored_screens() {

@@ -585,6 +585,15 @@ fn run_request(
             }
             (ReplyOk::ReopenedTab(reopened.map(Box::new)), Vec::new())
         }
+        ControlRequest::TabAcceptReopen { workspace, tab, at } => (
+            ReplyOk::TabTree(Box::new(conn.machine()?.tab_accept_reopen(
+                workspace,
+                tab,
+                clamp_usize(at),
+                conn.machine_origin,
+            )?)),
+            Vec::new(),
+        ),
         ControlRequest::TabRename {
             workspace,
             tab,
