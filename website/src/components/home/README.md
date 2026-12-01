@@ -5,6 +5,18 @@
 保证双语 1:1。样式集中在 `src/styles/home.css`（`lh-` 前缀），颜色只取
 `src/styles/custom.css` 的纸墨 token，亮暗主题自动切换。
 
+## 页面结构约定
+
+- 两个首页 MDX 带 `hero: {}` frontmatter：这让 Starlight 走单面板 hero 分支，
+  不再渲染默认 PageTitle 标题横带（避免与定制 Hero 出现重复 H1）。
+- 首屏 Hero 是 Starlight 组件覆盖：astro.config.mjs 的 `components.Hero` 指向
+  `src/components/home/Hero.astro`，只有带 `hero` frontmatter 的页面（即两个
+  首页）会渲染它，文档页仍用默认 PageTitle。覆盖组件保留 `id="_top"` 锚点
+  （Starlight PAGE_TITLE_ID），skip-link 与深链依赖它，不能删除。
+- `Home.astro` 根节点带 `not-content` class：豁免 Starlight markdown 相邻兄弟
+  margin 规则，保证 CTA 行与发丝线网格不错位。新增首页区块时保持在
+  `.lh-home` 内，不要绕开该豁免。
+
 ## 用真实截图替换首屏 showcase
 
 首屏默认渲染结构示意图 `public/assets/home/showcase-light.svg` 与
