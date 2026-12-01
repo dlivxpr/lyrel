@@ -427,6 +427,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn refresh_shells(&mut self, cx: &mut Context<Self>) {
+        self.refresh_remote_agents(cx);
         let host_id = self.spawn_host(cx);
         self.shells_host = host_id;
         let Some(host) = lyrel_ui_base::host_registry::HostRegistry::get(cx, host_id) else {

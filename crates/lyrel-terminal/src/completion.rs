@@ -59,6 +59,7 @@ pub struct Completion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingGenerator {
     pub script: String,
+    pub argv: Vec<String>,
 }
 
 const BUILTINS: &[&str] = &[
@@ -131,11 +132,22 @@ pub fn complete(
     cwd: Option<&Path>,
     shell: Option<&str>,
 ) -> Option<Completion> {
+    complete_with_remote_generators(line, cursor, cwd, false, shell)
+}
+
+pub fn complete_with_remote_generators(
+    line: &str,
+    cursor: usize,
+    cwd: Option<&Path>,
+    remote_generators: bool,
+    shell: Option<&str>,
+) -> Option<Completion> {
     complete_inner(
         line,
         cursor,
         cwd,
         cwd.is_some(),
+        remote_generators,
         lyrel_core::core::shell_quote::quoting_for(shell),
     )
 }
@@ -150,7 +162,14 @@ pub fn complete(
 pub fn complete_foreign(line: &str, cursor: usize, cwd: &Path) -> Option<Completion> {
     // A WSL pane runs a Linux shell over Linux paths, so a backslash is an
     // escape there whatever this machine happens to be.
-    complete_inner(line, cursor, Some(cwd), false, Quoting::Posix)
+    complete_inner(line, cursor, Some(cwd), false, false, Quoting::Posix)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeneratorMode {
+    None,
+    Local,
+    RemoteHost,
 }
 
 fn complete_inner(
@@ -158,6 +177,7 @@ fn complete_inner(
     cursor: usize,
     cwd: Option<&Path>,
     this_machine: bool,
+    remote_generators: bool,
     quoting: Quoting,
 ) -> Option<Completion> {
     let chars: Vec<char> = line.chars().collect();
@@ -165,19 +185,20 @@ fn complete_inner(
     let word_start = shell_word_start(&chars, cursor);
     let word: String = chars[word_start..cursor].iter().collect();
 
+    let generator_mode = if this_machine {
+        GeneratorMode::Local
+    } else if remote_generators {
+        GeneratorMode::RemoteHost
+    } else {
+        GeneratorMode::None
+    };
+
     let is_command = at_command_position(&chars, word_start);
     let (word_cands, pending) = if is_command && !word.contains('/') {
         (complete_command(&word, this_machine), Vec::new())
     } else {
-        match complete_signature(&chars, word_start, &word, cwd, quoting) {
-            Some(sig) => (
-                sig.cands,
-                if this_machine {
-                    sig.pending
-                } else {
-                    Vec::new()
-                },
-            ),
+        match complete_signature(&chars, word_start, &word, cwd, generator_mode, quoting) {
+            Some(sig) => (sig.cands, sig.pending),
             None => match cwd {
                 None => (Vec::new(), Vec::new()),
                 // `~` is the *shell's* home; on a foreign pane resolve_dir
@@ -316,12 +337,22 @@ pub struct RemoteEntry {
     pub is_dir: bool,
 }
 
+pub(crate) fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    has_drive || path.starts_with(r"\\")
+}
+
 pub fn remote_path_request(
     line: &str,
     cursor: usize,
     remote_cwd: &str,
 ) -> Option<RemotePathRequest> {
-    if !remote_cwd.starts_with('/') {
+    let is_windows = is_windows_absolute(remote_cwd);
+    if !remote_cwd.starts_with('/') && !is_windows {
         return None;
     }
     let chars: Vec<char> = line.chars().collect();
@@ -330,21 +361,43 @@ pub fn remote_path_request(
     let word: String = chars[word_start..cursor].iter().collect();
 
     let is_command = at_command_position(&chars, word_start);
-    if is_command && !word.contains('/') {
+    if is_command && !word.contains('/') && !(is_windows && word.contains('\\')) {
         return None;
     }
     if word.starts_with('~') {
         return None;
     }
 
-    // The far end of a remote pane is always POSIX — a backslash there is an
-    // escape, never a separator.
-    let word = unquote_word(&word, Quoting::Posix);
-    let (dir_part, prefix) = match word.rfind('/') {
+    let quoting = if is_windows {
+        Quoting::PowerShell
+    } else {
+        Quoting::Posix
+    };
+    let word = unquote_word(&word, quoting);
+    let sep_pos = if is_windows {
+        word.rfind(['\\', '/'])
+    } else {
+        word.rfind('/')
+    };
+    let (dir_part, prefix) = match sep_pos {
         Some(i) => (&word[..=i], &word[i + 1..]),
         None => ("", word.as_str()),
     };
-    let dir = if dir_part.starts_with('/') {
+    let dir = if is_windows {
+        if is_windows_absolute(dir_part) {
+            dir_part.to_string()
+        } else if dir_part.starts_with('\\') || dir_part.starts_with('/') {
+            if remote_cwd.as_bytes().get(1) == Some(&b':') {
+                format!("{}{dir_part}", &remote_cwd[..2])
+            } else {
+                dir_part.to_string()
+            }
+        } else if dir_part.is_empty() {
+            remote_cwd.to_string()
+        } else {
+            format!("{}\\{dir_part}", remote_cwd.trim_end_matches(['\\', '/']))
+        }
+    } else if dir_part.starts_with('/') {
         dir_part.to_string()
     } else if dir_part.is_empty() {
         remote_cwd.to_string()
@@ -458,6 +511,7 @@ fn complete_signature(
     word_start: usize,
     word: &str,
     cwd: Option<&Path>,
+    generator_mode: GeneratorMode,
     quoting: Quoting,
 ) -> Option<SigResult> {
     let prefix: String = chars[..word_start].iter().collect();
@@ -500,10 +554,7 @@ fn complete_signature(
         {
             out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
         }
-        let pending = match cwd {
-            Some(_) => collect_generators(arg),
-            None => Vec::new(),
-        };
+        let pending = collect_generators(arg, generator_mode);
         if out.is_empty() && pending.is_empty() && arg.suggestions.is_empty() {
             return None;
         }
@@ -538,9 +589,7 @@ fn complete_signature(
         {
             out.extend(complete_path(word, cwd, arg.wants_dirs_only(), quoting));
         }
-        if cwd.is_some() {
-            pending = collect_generators(arg);
-        }
+        pending = collect_generators(arg, generator_mode);
         claims_slot = !arg.suggestions.is_empty() || !pending.is_empty();
     }
     if out.is_empty() && !claims_slot {
@@ -553,12 +602,17 @@ fn complete_signature(
     }
 }
 
-fn collect_generators(arg: &Arg) -> Vec<PendingGenerator> {
+fn collect_generators(arg: &Arg, mode: GeneratorMode) -> Vec<PendingGenerator> {
+    if mode == GeneratorMode::None {
+        return Vec::new();
+    }
     arg.generators
         .iter()
         .filter(|g| !g.script.is_empty())
+        .filter(|g| mode == GeneratorMode::Local || crate::generator::can_run_on_host(&g.script))
         .map(|g| PendingGenerator {
             script: g.script.join(" "),
+            argv: g.script.clone(),
         })
         .collect()
 }

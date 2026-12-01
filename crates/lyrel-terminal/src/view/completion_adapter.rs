@@ -28,7 +28,15 @@ impl TerminalView {
             .then(|| self.local_cwd().or_else(|| std::env::current_dir().ok()))
             .flatten();
         let share = cwd.is_none().then(|| self.wsl_share_cwd()).flatten();
-        let remote = self.remote_ssh_cwd();
+        let managed_host = (cwd.is_none() && share.is_none() && self.remote_context().is_none())
+            .then(|| self.host(cx))
+            .flatten()
+            .filter(|host| !host.id().is_local());
+        let remote = if managed_host.is_some() {
+            self.managed_remote_cwd()
+        } else {
+            self.remote_ssh_cwd()
+        };
         let shell = self.shell_program();
         let context = self.completion_context();
         let work = self.completion.tab(
@@ -38,6 +46,7 @@ impl TerminalView {
                 local: cwd.as_deref(),
                 share: share.as_deref(),
                 remote: remote.as_deref(),
+                remote_generators: managed_host.is_some() && remote.is_some(),
             },
             shell.as_deref(),
             cx.global::<Config>().tab_completion,
@@ -53,38 +62,73 @@ impl TerminalView {
             } => {
                 for pending in scripts {
                     let cwd = cwd.clone();
-                    cx.spawn(async move |this, cx| {
-                        let results = cx
-                            .background_executor()
-                            .spawn(async move { crate::generator::run(&pending.script, &cwd) })
-                            .await;
-                        let _ = this.update(cx, |view, cx| {
-                            let context = view.completion_context();
-                            if view.completion.merge(
-                                generation,
-                                context,
-                                view.input.editor(),
-                                results,
-                            ) {
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
+                    if let Some(host) = managed_host.clone() {
+                        lyrel_ui_base::host_ops::HostOps::run(
+                            host,
+                            cx,
+                            move |host| {
+                                crate::generator::run_on_host(
+                                    host,
+                                    &pending.script,
+                                    &pending.argv,
+                                    &cwd,
+                                )
+                            },
+                            move |view, results, cx| {
+                                let context = view.completion_context();
+                                if view.completion.merge(
+                                    generation,
+                                    context,
+                                    view.input.editor(),
+                                    results,
+                                ) {
+                                    cx.notify();
+                                }
+                            },
+                        );
+                    } else {
+                        cx.spawn(async move |this, cx| {
+                            let results = cx
+                                .background_executor()
+                                .spawn(async move { crate::generator::run(&pending.script, &cwd) })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                let context = view.completion_context();
+                                if view.completion.merge(
+                                    generation,
+                                    context,
+                                    view.input.editor(),
+                                    results,
+                                ) {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             CompletionWork::Remote(request) => {
-                let route =
-                    lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
                 let dir = request.directory().to_string();
-                cx.spawn(async move |this, cx| {
-                    let listed = cx
-                        .background_spawn(async move { SftpClient::list(&route, &dir) })
-                        .await;
-                    let _ =
-                        this.update(cx, |view, cx| view.remote_path_results(request, listed, cx));
-                })
-                .detach();
+                if let Some(host) = managed_host {
+                    lyrel_ui_base::host_ops::HostOps::run(
+                        host,
+                        cx,
+                        move |host| host_read_dir_for_completion(host, &dir),
+                        move |view, listed, cx| view.remote_path_results(request, listed, cx),
+                    );
+                } else {
+                    let route =
+                        lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+                    cx.spawn(async move |this, cx| {
+                        let listed = cx
+                            .background_spawn(async move { SftpClient::list(&route, &dir) })
+                            .await;
+                        let _ = this
+                            .update(cx, |view, cx| view.remote_path_results(request, listed, cx));
+                    })
+                    .detach();
+                }
             }
         }
         self.lifecycle.show_cursor();
@@ -103,6 +147,11 @@ impl TerminalView {
         )?;
         let cwd = self.cwd()?;
         wsl_share_path(&distro, &cwd.to_string_lossy())
+    }
+
+    pub fn managed_remote_cwd(&self) -> Option<String> {
+        let cwd = self.cwd()?.to_string_lossy().into_owned();
+        (cwd.starts_with('/') || crate::completion::is_windows_absolute(&cwd)).then_some(cwd)
     }
 
     pub fn remote_ssh_cwd(&self) -> Option<String> {
@@ -325,6 +374,32 @@ mod consumer_tests {
         include!("../completion_async_consumer_tests.rs");
     }
 }
+fn host_read_dir_for_completion(
+    host: &dyn lyrel_core::host::Host,
+    dir: &str,
+) -> Result<Vec<lyrel_core::daemon::protocol::SftpEntry>, String> {
+    use lyrel_core::daemon::protocol::{SftpEntry, SftpEntryKind};
+    host.read_dir(std::path::Path::new(dir), None)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| SftpEntry {
+                    name: entry.name,
+                    kind: if entry.is_dir {
+                        SftpEntryKind::Dir
+                    } else {
+                        SftpEntryKind::File
+                    },
+                    size: 0,
+                    mtime: 0,
+                    permissions: 0,
+                    target_is_dir: entry.is_dir,
+                })
+                .collect()
+        })
+        .map_err(|err| err.to_string())
+}
+
 fn completion_row_icon(
     raw: Option<&str>,
     kind: CandidateKind,

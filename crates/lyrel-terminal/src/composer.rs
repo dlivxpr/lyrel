@@ -866,6 +866,25 @@ pub fn mention(agent: Option<CLIAgent>, path: &str, _shell: Option<&str>) -> Str
     }
 }
 
+fn file_index_contains(index: &FileIndex, candidate: &str, cwd: Option<&Path>) -> bool {
+    if candidate.is_empty()
+        || candidate.starts_with('/')
+        || candidate.starts_with('\\')
+        || crate::completion::is_windows_absolute(candidate)
+    {
+        return false;
+    }
+    let normalized = candidate.replace('\\', "/");
+    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    index.files.iter().any(|f| {
+        if f.rel.replace('\\', "/") == normalized {
+            return true;
+        }
+        cwd.and_then(|c| f.path.strip_prefix(c).ok())
+            .is_some_and(|rel| rel.to_string_lossy().replace('\\', "/") == normalized)
+    })
+}
+
 /// The `@` menu for `query`. The mention is spelled relative to `cwd` — which
 /// is what the agent resolves it against — and in full for a file outside it.
 fn file_items(
@@ -1658,11 +1677,11 @@ impl TerminalView {
             return;
         }
         let shell = self.shell_program();
+        let is_local = self.host_id().is_local();
         // Where OpenCode's mentions are looked up, to be picked from its list.
-        let mentions_from = match agent == CLIAgent::OpenCode && self.host_id().is_local() {
-            true => self.files_cwd(),
-            false => None,
-        };
+        let mentions_from = (agent == CLIAgent::OpenCode)
+            .then(|| self.files_cwd())
+            .flatten();
         let Some(c) = self.composer.as_mut() else {
             return;
         };
@@ -1681,10 +1700,26 @@ impl TerminalView {
         };
         let typed = c.input.read(cx).value().to_string();
         let message = &typed;
-        let picked = mentions_from.as_deref().and_then(|cwd| {
-            let exists = |p: &str| Path::new(p).is_relative() && cwd.join(p).exists();
-            opencode_mention_plan(&mention_pieces(message, exists), &c.attached, bracketed)
-        });
+        let cached_files = match &c.files {
+            Files::Ready(index, _) => Some(index.as_ref()),
+            _ => None,
+        };
+        let picked = (agent == CLIAgent::OpenCode)
+            .then(|| {
+                let exists = |p: &str| {
+                    if let Some(index) = cached_files
+                        && file_index_contains(index, p, mentions_from.as_deref())
+                    {
+                        return true;
+                    }
+                    is_local
+                        && mentions_from
+                            .as_deref()
+                            .is_some_and(|cwd| Path::new(p).is_relative() && cwd.join(p).exists())
+                };
+                opencode_mention_plan(&mention_pieces(message, exists), &c.attached, bracketed)
+            })
+            .flatten();
         let mut steps = match picked {
             Some(steps) => steps,
             None => submit_message(agent, message, &c.attached, shell.as_deref(), bracketed),
@@ -3096,5 +3131,219 @@ mod tests {
             .unwrap();
         host.client().close();
         thread.join().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_opencode_composer_executes_structured_mention_plan_from_cached_index(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::daemon::protocol::DaemonMsg;
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
+            ShellInventory, WatchSub,
+        };
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+        use std::io;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct RemoteMentionHost {
+            id: HostId,
+        }
+
+        impl Host for RemoteMentionHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                p.to_string_lossy().starts_with('/')
+            }
+            fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+                match dir.to_string_lossy().as_ref() {
+                    "/remote-only-529/proj" => Ok(vec![Entry {
+                        name: "src".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                        ignored: false,
+                    }]),
+                    "/remote-only-529/proj/src" => Ok(vec![Entry {
+                        name: "app.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    }]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            fn stat(&self, _p: &Path) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn read_file(&self, _p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _roots: &[PathBuf],
+                _query: &str,
+                _limit: usize,
+                _max_dirs: usize,
+                _show_hidden: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                Ok(vec![SearchHit {
+                    path: PathBuf::from("/remote-only-529/proj/src/app.rs"),
+                    name: "app.rs".into(),
+                    is_dir: false,
+                    ignored: false,
+                }])
+            }
+            fn search_content(
+                &self,
+                _roots: &[PathBuf],
+                _query: &ContentQuery,
+                _limits: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+                Ok(None)
+            }
+            fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<Output> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+        }
+
+        let target = RemoteTarget::Alias {
+            alias: "composer-remote-opencode-529".into(),
+        };
+        let host_id = target.host_id();
+        let pane_workspace = PaneWorkspace {
+            workspace: WorkspaceId::new(),
+            target,
+            spec: None,
+            label: None,
+            resize_echo: false,
+        };
+
+        let (window, mut daemon) = crate::view::test_support::harness(cx);
+        DaemonMsg::Agent(Some(CLIAgent::OpenCode))
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Output(b"\x1b[?2004h".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    view.agent() == Some(CLIAgent::OpenCode)
+                        && view
+                            .terminal
+                            .term
+                            .lock()
+                            .mode()
+                            .contains(Mode::BRACKETED_PASTE)
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                HostRegistry::insert(cx, Arc::new(RemoteMentionHost { id: host_id }));
+                lyrel_ui_base::desktop_lookups::publish_remote_home(
+                    cx,
+                    host_id,
+                    Some(PathBuf::from("/remote-only-529")),
+                );
+                view.set_workspace(Some(pane_workspace));
+                view.set_git_status_cwd_for_test(Some(PathBuf::from("/remote-only-529/proj")));
+                view.ensure_composer(window, cx);
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| state.insert("@app", window, cx));
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    matches!(view.composer.as_ref().unwrap().files, Files::Ready(..))
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote Composer file index"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value("check @src/app.rs please", window, cx);
+                });
+                view.submit_composer(window, cx);
+                let queued: Vec<Vec<u8>> = view
+                    .composer
+                    .as_ref()
+                    .unwrap()
+                    .queue
+                    .iter()
+                    .map(|step| step.bytes.clone())
+                    .collect();
+                assert_eq!(
+                    queued,
+                    vec![
+                        b"\x1b[200~check \x1b[201~".to_vec(),
+                        b"@".to_vec(),
+                        b"\x1b[200~src/app.rs\x1b[201~".to_vec(),
+                        b"\r".to_vec(),
+                        b" ".to_vec(),
+                        b"\x1b[200~please\x1b[201~".to_vec(),
+                        b"\r".to_vec(),
+                    ],
+                    "remote OpenCode submit must execute structured mention plan"
+                );
+            })
+            .unwrap();
     }
 }

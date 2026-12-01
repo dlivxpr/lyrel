@@ -432,6 +432,11 @@ pub struct LyrelApp {
     /// has not been observed yet (#385). A different reported id is a failed
     /// exact resume; the pane itself is left alone.
     pub(crate) exact_resumes: Vec<crate::ui::agent_launch::ExactResumeExpectation>,
+    /// Coding agents discovered on the active connected Managed Remote host via
+    /// `Host::resolve_executable`, scoped to `remote_agents_host`.
+    pub(crate) remote_agents_host: lyrel_ui_base::host_ops::HostId,
+    pub(crate) remote_agents: Vec<crate::core::cli_agent::CLIAgent>,
+    pub(crate) remote_agents_seq: u64,
     /// Why the window opened with no terminal in it. Shown on the home screen,
     /// which is otherwise indistinguishable from having closed everything.
     pub(crate) startup_error: Option<gpui_kit::SharedString>,

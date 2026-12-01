@@ -562,3 +562,160 @@ fn local_wsl_pane_seeds_history_from_distro_shell_history_files(cx: &mut TestApp
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn managed_remote_pane_with_per_pane_history_seeds_pane_and_shell_history(cx: &mut TestAppContext) {
+    use lyrel_core::host::{
+        ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
+        ShellInventory, WatchSub,
+    };
+    use lyrel_ui_base::host_ops::HostId;
+    use lyrel_ui_base::host_registry::HostRegistry;
+    use lyrel_ui_base::route::PaneWorkspace;
+    use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct RemoteHistoryTestHost {
+        id: HostId,
+        pane_id: u64,
+    }
+
+    impl Host for RemoteHistoryTestHost {
+        fn id(&self) -> HostId {
+            self.id
+        }
+        fn separator(&self) -> char {
+            '/'
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            p.to_string_lossy().starts_with('/')
+        }
+        fn read_dir(&self, _dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+            Ok(Vec::new())
+        }
+        fn stat(&self, _p: &Path) -> io::Result<Meta> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn read_file(&self, p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+            let s = p.to_string_lossy().replace('\\', "/");
+            let pane_file = format!("/home/dev/.config/lyrel/history/pane-{}", self.pane_id);
+            if s == "/home/dev/.bash_history" {
+                Ok(b"echo from_remote_shell_history_529\n".to_vec())
+            } else if s == pane_file {
+                Ok(b"echo from_remote_per_pane_history_529\n".to_vec())
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, s))
+            }
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            Ok(p.to_path_buf())
+        }
+        fn search(
+            &self,
+            _roots: &[PathBuf],
+            _query: &str,
+            _limit: usize,
+            _max_dirs: usize,
+            _show_hidden: bool,
+        ) -> io::Result<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn search_content(
+            &self,
+            _roots: &[PathBuf],
+            _query: &ContentQuery,
+            _limits: &ContentLimits,
+        ) -> io::Result<ContentResults> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<Output> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn shells(&self) -> io::Result<ShellInventory> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+    }
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+
+    let target = RemoteTarget::Alias {
+        alias: "remote-pane-history-529".into(),
+    };
+    let host_id = target.host_id();
+    let pane_workspace = PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target,
+        spec: None,
+        label: None,
+        resize_echo: false,
+    };
+
+    let (window, mut daemon) = harness(cx);
+    prompt_ready(&window, cx, &mut daemon);
+    window
+        .update(cx, |view, _, cx| {
+            cx.global_mut::<Config>().per_pane_history = true;
+            let pane_id = view.pane_id;
+            HostRegistry::insert(
+                cx,
+                Arc::new(RemoteHistoryTestHost {
+                    id: host_id,
+                    pane_id,
+                }),
+            );
+            lyrel_ui_base::desktop_lookups::publish_remote_home(
+                cx,
+                host_id,
+                Some(PathBuf::from("/home/dev")),
+            );
+            view.set_workspace(Some(pane_workspace));
+            view.follow_history_scope(cx);
+        })
+        .unwrap();
+
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let (has_shell, has_pane) = window
+            .update(cx, |view, _, _| {
+                let entries = view.history.entries();
+                (
+                    entries.iter().any(|e| e == "echo from_remote_shell_history_529"),
+                    entries.iter().any(|e| e == "echo from_remote_per_pane_history_529"),
+                )
+            })
+            .unwrap();
+        if has_shell && has_pane {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let entries: Vec<String> = window
+        .update(cx, |view, _, _| view.history.entries().to_vec())
+        .unwrap();
+    panic!("expected both remote shell history and remote per-pane history, got: {entries:?}");
+}

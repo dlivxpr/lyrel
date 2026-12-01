@@ -111,19 +111,28 @@ impl TerminalView {
     fn follow_pane_history_seed(&mut self, cx: &mut Context<Self>) {
         let owner = (self.host_id, self.pane_id);
         if !cx.global::<Config>().per_pane_history
-            || !self.host_id.is_local()
             || self.remote_context().is_some()
-            || !self.history.scope().is_local()
             || !self.terminal.at_prompt()
             || self.pane_history_seed == Some(owner)
         {
             return;
         }
-        let Some(path) = lyrel_core::daemon::history::path_for(self.pane_id) else {
-            return;
-        };
         let Some(host) = self.host(cx) else {
             return;
+        };
+        if !host.is_connected() {
+            return;
+        }
+        let path = if self.host_id.is_local() {
+            let Some(path) = lyrel_core::daemon::history::path_for(self.pane_id) else {
+                return;
+            };
+            path
+        } else {
+            let Some(home) = lyrel_ui_base::desktop_lookups::home_for_host(cx, self.host_id) else {
+                return;
+            };
+            remote_pane_history_path(host.as_ref(), &home, self.pane_id)
         };
         // The shell finished the seed before reporting this prompt. Read only
         // its private file, never another pane or the mutable .origin path.
@@ -138,15 +147,15 @@ impl TerminalView {
         };
         let load = self.history.seed_load();
         self.pane_history_seed = Some(owner);
-        cx.spawn(async move |this, cx| {
-            let seed = cx
-                .background_spawn(async move {
-                    host.read_file(&path, MAX_HISTORY_BYTES)
-                        .ok()
-                        .map(|bytes| crate::history::from_shell_file(name, &bytes))
-                })
-                .await;
-            this.update(cx, |view, cx| {
+        lyrel_ui_base::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| {
+                host.read_file(&path, MAX_HISTORY_BYTES)
+                    .ok()
+                    .map(|bytes| crate::history::from_shell_file(name, &bytes))
+            },
+            move |view, seed, cx| {
                 if view.pane_history_seed != Some(owner) {
                     return;
                 }
@@ -162,10 +171,8 @@ impl TerminalView {
                     return;
                 }
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
     }
 
     pub fn remote_shell_history_sources(
@@ -368,6 +375,23 @@ impl TerminalView {
                 .children(footer(hidden_below, format!("↓ {hidden_below} more"))),
         )
     }
+}
+
+fn remote_pane_history_path(
+    host: &dyn lyrel_core::host::Host,
+    home: &std::path::Path,
+    pane_id: u64,
+) -> std::path::PathBuf {
+    let config_dir = if host.separator() == '\\' {
+        let app_data = host.join(home, "AppData");
+        let roaming = host.join(&app_data, "Roaming");
+        host.join(&roaming, "lyrel")
+    } else {
+        let dot_config = host.join(home, ".config");
+        host.join(&dot_config, "lyrel")
+    };
+    let history_dir = host.join(&config_dir, "history");
+    host.join(&history_dir, &format!("pane-{pane_id}"))
 }
 
 fn wsl_home_from_cwd(cwd: Option<&std::path::Path>) -> Option<String> {

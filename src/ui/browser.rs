@@ -1050,7 +1050,7 @@ impl LyrelApp {
             .unwrap_or_default()
     }
 
-    fn refresh_browser_offered_agents(&mut self, cx: &gpui_kit::App) {
+    pub(crate) fn refresh_browser_offered_agents(&mut self, cx: &gpui_kit::App) {
         let agents = self.offered_agents(cx);
         if let Some(chrome) = self.browser_chrome.as_mut() {
             chrome.offered_agents = Some(agents);

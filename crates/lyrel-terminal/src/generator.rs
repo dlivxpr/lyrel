@@ -22,11 +22,51 @@ pub struct Parsed {
 }
 
 pub fn run(script: &str, cwd: &Path) -> Vec<Parsed> {
-    if let Some(hit) = cache_get(script, cwd) {
+    if let Some(hit) = cache_get(lyrel_core::host::HostId::LOCAL, script, cwd) {
         return hit;
     }
     let out = run_uncached(script, cwd);
-    cache_put(script, cwd, &out);
+    cache_put(lyrel_core::host::HostId::LOCAL, script, cwd, &out);
+    out
+}
+
+/// Whether `argv` can be executed through a `Host` RPC without a local shell.
+pub fn can_run_on_host(argv: &[String]) -> bool {
+    argv.len() >= 2 && argv[0] == "git"
+}
+
+/// Execute a host-supported dynamic completion generator (currently `git`
+/// invocations) through `host` instead of spawning a local shell.
+pub fn run_on_host(
+    host: &dyn lyrel_core::host::Host,
+    script: &str,
+    argv: &[String],
+    cwd: &Path,
+) -> Vec<Parsed> {
+    if !can_run_on_host(argv) {
+        return Vec::new();
+    }
+    let host_id = host.id();
+    if let Some(hit) = cache_get(host_id, script, cwd) {
+        return hit;
+    }
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    let out = match host.git_with_deadline(cwd, &args, TIMEOUT) {
+        Ok(out) if out.status == Some(0) => {
+            let mut bytes = out.stdout;
+            bytes.truncate(MAX_STDOUT);
+            parse(script, &String::from_utf8_lossy(&bytes))
+        }
+        Ok(out) => {
+            log::debug!("remote generator {script:?} exited {:?}", out.status);
+            Vec::new()
+        }
+        Err(e) => {
+            log::debug!("remote generator {script:?} failed: {e}");
+            Vec::new()
+        }
+    };
+    cache_put(host_id, script, cwd, &out);
     out
 }
 
@@ -790,16 +830,16 @@ fn parse_suppress(_stdout: &str) -> Vec<Parsed> {
     Vec::new()
 }
 
-type Cache = Mutex<HashMap<(String, PathBuf), (Instant, Vec<Parsed>)>>;
+type Cache = Mutex<HashMap<(lyrel_core::host::HostId, String, PathBuf), (Instant, Vec<Parsed>)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_get(script: &str, cwd: &Path) -> Option<Vec<Parsed>> {
+fn cache_get(host_id: lyrel_core::host::HostId, script: &str, cwd: &Path) -> Option<Vec<Parsed>> {
     let mut map = cache().lock().unwrap();
-    let key = (script.to_string(), cwd.to_path_buf());
+    let key = (host_id, script.to_string(), cwd.to_path_buf());
     match map.get(&key) {
         Some((at, results)) if at.elapsed() < CACHE_TTL => Some(results.clone()),
         Some(_) => {
@@ -810,9 +850,9 @@ fn cache_get(script: &str, cwd: &Path) -> Option<Vec<Parsed>> {
     }
 }
 
-fn cache_put(script: &str, cwd: &Path, results: &[Parsed]) {
+fn cache_put(host_id: lyrel_core::host::HostId, script: &str, cwd: &Path, results: &[Parsed]) {
     cache().lock().unwrap().insert(
-        (script.to_string(), cwd.to_path_buf()),
+        (host_id, script.to_string(), cwd.to_path_buf()),
         (Instant::now(), results.to_vec()),
     );
 }

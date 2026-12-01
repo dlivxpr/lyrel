@@ -514,6 +514,9 @@ impl LyrelApp {
             remote_host_errors: std::collections::HashMap::new(),
             parked_dismissed: std::collections::HashSet::new(),
             exact_resumes: Vec::new(),
+            remote_agents_host: lyrel_ui_base::host_ops::HostId::LOCAL,
+            remote_agents: Vec::new(),
+            remote_agents_seq: 0,
             startup_error,
         };
         if !cfg!(test) && crate::ui::windows::WindowRegistry::count(cx) == 0 {
