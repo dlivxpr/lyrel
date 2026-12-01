@@ -1838,6 +1838,31 @@ impl LyrelApp {
                     cx,
                 );
             }
+            EditorPanelEvent::BrowseRemoteImage {
+                id,
+                editor,
+                host,
+                start,
+            } => {
+                let host_id = host.id();
+                let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+                let start_dir = start
+                    .clone()
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.open_remote_dir_browser(
+                    host_id,
+                    host.clone(),
+                    start_dir,
+                    home,
+                    crate::ui::remote_dir_browser::RemoteDirPurpose::MarkdownInsertImage {
+                        id: *id,
+                        editor: *editor,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 

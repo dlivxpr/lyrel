@@ -1411,6 +1411,7 @@ l10n_keys! {
     FileTreeContextHideDotfiles,
     MarkdownImageChooseLocation,
     MarkdownInsertImage,
+    MarkdownInsertImageFromLocal,
     MarkdownImageLimit,
     MarkdownImageUnsupported,
     MarkdownImageExternalReference,

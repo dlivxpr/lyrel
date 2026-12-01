@@ -19,6 +19,7 @@ use std::time::Instant;
 use std::path::{Path, PathBuf};
 
 use lyrel_core::core::machine::TabId;
+use lyrel_ui_base::file_drag::RemotePathDrag;
 
 use crate::core::group_key::{
     AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
@@ -1277,8 +1278,10 @@ impl LyrelApp {
         }
         self.sidebar_group_slots.borrow_mut().clear();
 
+        let workspace_host = lyrel_ui_base::session::WorkspaceStore::host_of(cx, self.workspace);
         let mut list = v_flex()
             .id("tab-sidebar-list")
+            .test_support()
             // The whole visible column is one roving Tab stop: focus stays on
             // this container and Up/Down move an active descendant keyed by
             // tab/group identity. That keeps the sidebar out of the terminal's
@@ -1288,11 +1291,34 @@ impl LyrelApp {
             .aria_orientation(Orientation::Vertical)
             .aria_label(t(L10nKey::SidebarNavigation))
             .on_key_down(cx.listener(Self::sidebar_nav_key_down))
-            // A folder dragged in from Finder is pinned as a group of its own.
-            .drag_over::<ExternalPaths>(|s, _, _, cx| s.bg(cx.theme().drag_border.opacity(0.06)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.pin_dropped_folders(paths.paths(), cx)
-            }))
+            .map(|d| {
+                if workspace_host.is_local() {
+                    // A folder dragged in from Finder is pinned as a group of its own.
+                    d.drag_over::<ExternalPaths>(|s, _, _, cx| {
+                        s.bg(cx.theme().drag_border.opacity(0.06))
+                    })
+                    .on_drop(cx.listener(
+                        |this, paths: &ExternalPaths, _window, cx| {
+                            this.pin_dropped_folders(paths.paths(), cx)
+                        },
+                    ))
+                } else {
+                    // A folder dragged from the remote File Tree is pinned as a group;
+                    // desktop ExternalPaths are ignored without a drop highlight.
+                    d.drag_over::<RemotePathDrag>(move |s, drag, _, cx| {
+                        if drag.is_dir && drag.host == workspace_host {
+                            s.bg(cx.theme().drag_border.opacity(0.06))
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drop(cx.listener(
+                        |this, drag: &RemotePathDrag, _window, cx| {
+                            this.pin_dropped_remote_folder(drag, cx)
+                        },
+                    ))
+                }
+            })
             .track_scroll(&self.sidebar_scroll)
             .flex_1()
             .min_h_0()
@@ -3646,6 +3672,19 @@ impl LyrelApp {
         for path in paths.iter().filter(|p| p.is_dir()) {
             self.pin_folder(path.clone(), cx);
         }
+    }
+
+    /// Pin a folder dragged out of this remote workspace's File Tree.
+    pub(crate) fn pin_dropped_remote_folder(
+        &mut self,
+        drag: &RemotePathDrag,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_host = lyrel_ui_base::session::WorkspaceStore::host_of(cx, self.workspace);
+        if workspace_host.is_local() || drag.host != workspace_host || !drag.is_dir {
+            return;
+        }
+        self.pin_folder(drag.path.clone(), cx);
     }
 
     /// Delete pinned group `id`. Its tabs are not closed — they go back to

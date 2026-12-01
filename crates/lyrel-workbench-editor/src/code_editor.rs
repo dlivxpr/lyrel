@@ -728,6 +728,13 @@ pub enum EditorPanelEvent {
         host: SharedHost,
         start: Option<PathBuf>,
     },
+    /// A remote Markdown editor asked to browse images on the buffer's host.
+    BrowseRemoteImage {
+        id: BufferId,
+        editor: gpui_kit::EntityId,
+        host: SharedHost,
+        start: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy)]

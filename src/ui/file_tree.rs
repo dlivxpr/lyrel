@@ -1782,6 +1782,32 @@ impl FileTree {
         self.copy_into(sources, dir, false, window, cx);
     }
 
+    pub(crate) fn drop_remote_path(
+        &mut self,
+        drag: &RemotePathDrag,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(destination) = self.active_host(cx) else {
+            return;
+        };
+        let Some(source) = HostRegistry::lookup(cx, drag.host) else {
+            return;
+        };
+        self.copy_between(
+            CopyEnds {
+                from: source,
+                to: destination,
+            },
+            vec![drag.path.clone()],
+            dir,
+            false,
+            window,
+            cx,
+        );
+    }
+
     fn copy_into(
         &mut self,
         sources: Vec<PathBuf>,
@@ -2131,12 +2157,19 @@ impl gpui_kit::Render for FileTree {
             // the top of the tree. A row under the cursor wins: gpui hands a
             // drop to the innermost target first, and it stops there.
             .when_some(root_for_drop, |d, root| {
+                let remote_root = root.clone();
                 d.drag_over::<ExternalPaths>(|s, _, _, cx| {
                     s.bg(cx.theme().drag_border.opacity(0.06))
                 })
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    this.drop_paths(paths.paths().to_vec(), root.clone(), window, cx);
+                }))
+                .drag_over::<RemotePathDrag>(|s, _, _, cx| {
+                    s.bg(cx.theme().drag_border.opacity(0.06))
+                })
                 .on_drop(cx.listener(
-                    move |this, paths: &ExternalPaths, window, cx| {
-                        this.drop_paths(paths.paths().to_vec(), root.clone(), window, cx);
+                    move |this, drag: &RemotePathDrag, window, cx| {
+                        this.drop_remote_path(drag, remote_root.clone(), window, cx);
                     },
                 ))
             });
@@ -2227,6 +2260,15 @@ impl FileTree {
                             let path = path.clone();
                             move |this, paths: &ExternalPaths, window, cx| {
                                 this.drop_paths(paths.paths().to_vec(), path.clone(), window, cx);
+                            }
+                        }))
+                        .drag_over::<RemotePathDrag>(|s, _, _, cx| {
+                            s.bg(cx.theme().drag_border.opacity(0.14))
+                        })
+                        .on_drop(cx.listener({
+                            let path = path.clone();
+                            move |this, drag: &RemotePathDrag, window, cx| {
+                                this.drop_remote_path(drag, path.clone(), window, cx);
                             }
                         }))
                     })
@@ -2438,10 +2480,14 @@ impl FileTree {
                         ExternalPaths(vec![path.clone()].into()),
                         move |_, _, _, cx| ghost(cx),
                     ),
-                    false => d
-                        .on_drag(RemotePathDrag { path: path.clone() }, move |_, _, _, cx| {
-                            ghost(cx)
-                        }),
+                    false => d.on_drag(
+                        RemotePathDrag {
+                            host: self.view.host,
+                            path: path.clone(),
+                            is_dir,
+                        },
+                        move |_, _, _, cx| ghost(cx),
+                    ),
                 }
             })
             // The other direction: files dropped on this row are copied in.
@@ -2455,6 +2501,16 @@ impl FileTree {
                 };
                 move |this, paths: &ExternalPaths, window, cx| {
                     this.drop_paths(paths.paths().to_vec(), dir.clone(), window, cx);
+                }
+            }))
+            .drag_over::<RemotePathDrag>(|s, _, _, cx| s.bg(cx.theme().drag_border.opacity(0.14)))
+            .on_drop(cx.listener({
+                let dir = match is_dir {
+                    true => path.clone(),
+                    false => path.parent().unwrap_or(&path).to_path_buf(),
+                };
+                move |this, drag: &RemotePathDrag, window, cx| {
+                    this.drop_remote_path(drag, dir.clone(), window, cx);
                 }
             }))
             .context_menu({

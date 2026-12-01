@@ -1889,6 +1889,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeContextHideDotfiles => "Hide Dotfiles",
         L10nKey::MarkdownImageChooseLocation => "Choose a save location before inserting the image",
         L10nKey::MarkdownInsertImage => "Insert image",
+        L10nKey::MarkdownInsertImageFromLocal => "Upload from Local",
         L10nKey::MarkdownImageLimit => {
             "The image exceeds the 32 MiB input, 16 megapixel or 256 MiB document image limit"
         }
