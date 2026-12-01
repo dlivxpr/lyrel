@@ -258,3 +258,66 @@ fn disabled_remote_clipboard_image_is_rejected_without_overwriting(cx: &mut Test
         Some("keep me")
     );
 }
+
+#[gpui_kit::test]
+fn local_wsl_pane_rewrites_dropped_files_and_pasted_screenshots_without_workspace(
+    cx: &mut TestAppContext,
+) {
+    let (window, mut daemon) = harness(cx);
+
+    DaemonMsg::RemoteContext(Some(lyrel_core::daemon::protocol::RemoteContext {
+        kind: lyrel_core::daemon::protocol::RemoteKind::Wsl,
+        argv: vec!["wsl.exe".into(), "-d".into(), "Ubuntu-24.04".into()],
+        target: "Ubuntu-24.04".into(),
+    }))
+    .encode(&mut daemon)
+    .unwrap();
+    for _ in 0..200 {
+        if window
+            .update(cx, |view, _, _| view.remote_context().is_some())
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    window
+        .update(cx, |view, _, cx| {
+            assert!(
+                view.workspace.is_none(),
+                "local wsl.exe pane has no remote workspace"
+            );
+            view.drop_files(
+                &gpui_kit::ExternalPaths(
+                    vec![std::path::PathBuf::from(r"C:\Users\me\shot.png")].into(),
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        next_input(&mut daemon),
+        b"/mnt/c/Users/me/shot.png ".to_vec()
+    );
+
+    #[cfg(windows)]
+    {
+        let pixel = image::RgbaImage::from_pixel(1, 1, image::Rgba([9, 8, 7, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(pixel)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let img = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png);
+        window
+            .update(cx, |view, _, cx| {
+                view.paste_clipboard_image(&img, cx);
+            })
+            .unwrap();
+        let pasted = String::from_utf8(next_input(&mut daemon)).expect("utf8 pasted path");
+        assert!(
+            pasted.starts_with("/mnt/") && pasted.contains("paste-") && pasted.ends_with(".png "),
+            "expected rewritten /mnt/<drive>/... screenshot path, got: {pasted:?}"
+        );
+    }
+}

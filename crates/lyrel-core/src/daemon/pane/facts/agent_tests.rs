@@ -83,7 +83,6 @@ fn live_pty_child_argv_detects_antigravity_homebrew_wrapper() {
     assert_eq!(agent, crate::core::cli_agent::CLIAgent::Antigravity);
 }
 
-#[cfg(windows)]
 #[test]
 fn resumed_output_marks_do_not_release_the_running_agent() {
     use crate::core::cli_agent::CLIAgent;
@@ -286,6 +285,57 @@ fn sniff_osc133_command_capture_drives_agent_detection() {
 
     let c = s.feed(b"\x1b]133;C;%20%20;aid=lyrel\x07");
     assert_eq!(c.shell.last().unwrap().command, None);
+}
+
+#[test]
+fn pane_without_local_process_probes_detects_agent_from_osc133_command_mark() {
+    use crate::core::cli_agent::CLIAgent;
+    use std::sync::mpsc;
+
+    let state = Arc::new(Mutex::new(test_state(true)));
+    let (tx, rx) = mpsc::channel();
+    attach_subscriber(&mut state.lock().unwrap(), tx);
+    drain(&rx);
+
+    let stream = concat!(
+        "\x1b]133;C;omp%20--resume;aid=lyrel\x07",
+        "working...\n",
+        "\x1b]133;D;0;aid=lyrel\x07",
+    );
+    DaemonPane::spawn_reader(
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(OutputGate::new()),
+        ReaderEnds {
+            reader: Box::new(std::io::Cursor::new(stream.as_bytes().to_vec())),
+            writer: null_writer(),
+        },
+        || false,
+        ForegroundProbes {
+            group: Box::new(|| None),
+            remote: Box::new(|| None),
+            agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+            cwd: Box::new(|| None),
+            local_group: |_| Some(true),
+        },
+        Arc::new(DeathReporter::new(|| {})),
+    )
+    .join()
+    .unwrap();
+
+    let agents: Vec<Option<CLIAgent>> = rx
+        .try_iter()
+        .filter_map(|msg| match msg {
+            DaemonMsg::Agent(agent) => Some(agent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        agents,
+        vec![Some(CLIAgent::OhMyPi), None],
+        "OSC 133;C must detect and 133;D must release the agent when local process probes are unavailable"
+    );
+    assert_eq!(state.lock().unwrap().facts.agent, None);
 }
 
 #[test]

@@ -210,6 +210,7 @@ impl SshManager {
         broker: Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        exit_code: session::SharedExitCode,
         conn_slot: SharedConnection,
     ) {
         self.runtime.spawn(async move {
@@ -222,6 +223,7 @@ impl SshManager {
                     &broker,
                     data_tx.clone(),
                     cmd_rx,
+                    exit_code,
                     &conn_slot,
                 )
                 .await
@@ -287,6 +289,7 @@ impl SshManager {
         broker: &Arc<PromptBroker>,
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+        exit_code: session::SharedExitCode,
         conn_slot: &SharedConnection,
     ) -> Result<(), String> {
         broker.status(SshPhase::Connecting);
@@ -395,7 +398,7 @@ impl SshManager {
             let _ = channel.data(&bytes[..]).await;
         }
 
-        drive_channel(channel, data_tx, cmd_rx, conn).await;
+        drive_channel(channel, data_tx, cmd_rx, exit_code, conn).await;
         Ok(())
     }
 
@@ -808,14 +811,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROBE_OUTPUT_LIMIT: usize = 8 * 1024;
 
-async fn probe_remote_shell(conn: &SshConnection) -> Option<(remote::RemoteShell, String)> {
+async fn run_probe_command(conn: &SshConnection, command: &str) -> Option<(String, Option<u32>)> {
     let mut channel = conn.open_command_channel().await.ok()?;
-    tokio::time::timeout(PROBE_TIMEOUT, channel.exec(true, remote::PROBE_COMMAND))
+    tokio::time::timeout(PROBE_TIMEOUT, channel.exec(true, command))
         .await
         .ok()?
         .ok()?;
 
     let mut out: Vec<u8> = Vec::new();
+    let mut exit_status: Option<u32> = None;
     let collect = async {
         while let Some(msg) = channel.wait().await {
             match msg {
@@ -825,21 +829,40 @@ async fn probe_remote_shell(conn: &SshConnection) -> Option<(remote::RemoteShell
                         break;
                     }
                 }
+                ChannelMsg::ExitStatus { exit_status: code } => {
+                    exit_status = Some(code);
+                }
                 ChannelMsg::Eof | ChannelMsg::Close => break,
                 _ => {}
             }
         }
     };
     let _ = tokio::time::timeout(PROBE_TIMEOUT, collect).await;
+    Some((String::from_utf8_lossy(&out).into_owned(), exit_status))
+}
 
-    let out = String::from_utf8_lossy(&out);
+async fn probe_remote_shell(conn: &SshConnection) -> Option<(remote::RemoteShell, String)> {
+    let (out, status) = run_probe_command(conn, remote::PROBE_COMMAND).await?;
     if remote::probe_answered_by_cmd(&out) {
         log::debug!(
             "ssh {:?}: default shell is cmd.exe, left as it is",
             conn.key()
         );
+        return None;
     }
-    remote::parse_probe(&out)
+    if let Some(hit) = remote::parse_probe(&out) {
+        return Some(hit);
+    }
+    // Only try the Nushell probe when the first probe failed with a non-zero
+    // exit without printing `PROBE_MARKER` (Nushell rejects bare `$SHELL` at
+    // parse time). Forced-command hosts that exit 0 or POSIX shells that print
+    // the marker incur no second channel.
+    if status.is_none_or(|code| code == 0) || out.lines().any(|l| l.trim() == remote::PROBE_MARKER)
+    {
+        return None;
+    }
+    let (nu_out, _) = run_probe_command(conn, remote::NU_PROBE_COMMAND).await?;
+    remote::parse_nu_probe(&nu_out)
 }
 
 async fn probe_remote_env(conn: &SshConnection) -> Option<remote_link::RemoteEnv> {
@@ -935,6 +958,70 @@ mod tests {
             assert!(mgr.probes.lock().unwrap().contains_key(sshd.conn.key()));
             sshd.wait_for_closed(1).await;
             assert_eq!(sshd.opened(), 1);
+        });
+    }
+
+    #[test]
+    fn native_ssh_loopback_bootstraps_bash_unix_pwsh_and_nushell_with_terminal_env() {
+        let version = env!("CARGO_PKG_VERSION");
+
+        let mgr = manager();
+        mgr.runtime.block_on(async {
+            let bash_sshd = FakeSshd::connect(
+                Exec::Probe(b"__lyrel_shell\n/bin/bash\n__lyrel_psedition=\n__lyrel_pshome=\n"),
+                None,
+            )
+            .await;
+            let bash_script = mgr
+                .remote_bootstrap(&bash_sshd.conn, None)
+                .await
+                .expect("bash bootstrap");
+            for needle in [
+                "TERM_PROGRAM='lyrel'",
+                &format!("TERM_PROGRAM_VERSION='{version}'"),
+                "COLORTERM='truecolor'",
+                "FORCE_HYPERLINK='1'",
+            ] {
+                assert!(
+                    bash_script.contains(needle),
+                    "missing {needle} in bash bootstrap"
+                );
+            }
+        });
+
+        let mgr = manager();
+        mgr.runtime.block_on(async {
+            let pwsh_sshd = FakeSshd::connect(
+                Exec::Probe(
+                    b"__lyrel_shell\n\n__lyrel_psedition=Core\n__lyrel_pshome=/opt/microsoft/powershell/7\n__lyrel_psenvshell=/usr/bin/pwsh\n",
+                ),
+                None,
+            )
+            .await;
+            let pwsh_script = mgr
+                .remote_bootstrap(&pwsh_sshd.conn, Some("/srv/project"))
+                .await
+                .expect("unix pwsh bootstrap");
+            assert!(pwsh_script.contains("$env:TERM_PROGRAM='lyrel';"));
+            assert!(pwsh_script.contains(&format!("$env:TERM_PROGRAM_VERSION='{version}';")));
+            assert!(pwsh_script.contains("$env:COLORTERM='truecolor';"));
+            assert!(pwsh_script.contains("$env:FORCE_HYPERLINK='1';"));
+            assert!(pwsh_script.contains("& '/usr/bin/pwsh' -NoLogo -NoExit "));
+        });
+
+        let mgr = manager();
+        mgr.runtime.block_on(async {
+            let nu_sshd =
+                FakeSshd::connect(Exec::NushellProbe(b"__lyrel_nu\n/usr/bin/nu\n"), None).await;
+            let nu_script = mgr
+                .remote_bootstrap(&nu_sshd.conn, Some("/srv/project"))
+                .await
+                .expect("nushell bootstrap");
+            assert!(nu_script.contains("$env.TERM_PROGRAM = r#'lyrel'#"));
+            assert!(nu_script.contains(&format!("$env.TERM_PROGRAM_VERSION = r#'{version}'#")));
+            assert!(nu_script.contains("$env.COLORTERM = r#'truecolor'#"));
+            assert!(nu_script.contains("$env.FORCE_HYPERLINK = r#'1'#"));
+            assert!(nu_script.contains("exec r#'/usr/bin/nu'# -l -e "));
         });
     }
 

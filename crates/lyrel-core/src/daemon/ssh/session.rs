@@ -39,6 +39,7 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type SharedConnection = Arc<Mutex<Weak<SshConnection>>>;
+pub type SharedExitCode = Arc<Mutex<Option<i32>>>;
 
 pub enum ChannelCmd {
     Data(Vec<u8>),
@@ -112,6 +113,7 @@ pub struct BridgeEnds {
     pub handle: Arc<SshSessionHandle>,
     pub data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     pub cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    pub exit_code: SharedExitCode,
 }
 
 pub fn make_bridge() -> BridgeEnds {
@@ -130,7 +132,27 @@ pub fn make_bridge() -> BridgeEnds {
         handle,
         data_tx,
         cmd_rx,
+        exit_code: Arc::new(Mutex::new(None)),
     }
+}
+
+fn signal_exit_code(sig: &russh::Sig) -> i32 {
+    let num = match sig {
+        russh::Sig::HUP => 1,
+        russh::Sig::INT => 2,
+        russh::Sig::QUIT => 3,
+        russh::Sig::ILL => 4,
+        russh::Sig::ABRT => 6,
+        russh::Sig::FPE => 8,
+        russh::Sig::KILL => 9,
+        russh::Sig::USR1 => 10,
+        russh::Sig::SEGV => 11,
+        russh::Sig::PIPE => 13,
+        russh::Sig::ALRM => 14,
+        russh::Sig::TERM => 15,
+        russh::Sig::Custom(_) => 0,
+    };
+    128 + num
 }
 
 fn pixels(size: WinSize) -> (u32, u32) {
@@ -140,10 +162,16 @@ fn pixels(size: WinSize) -> (u32, u32) {
     )
 }
 
+/// How long `drive_channel` waits after `CHANNEL_EOF` for a trailing
+/// `exit-status` / `exit-signal` request before closing the pane reader.
+/// OpenSSH `sshd` routinely sends `EOF` before `exit-status` and `CLOSE`.
+const POST_EOF_EXIT_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub async fn drive_channel(
     mut channel: Channel<Msg>,
     data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ChannelCmd>,
+    exit_code: SharedExitCode,
     _conn: Arc<SshConnection>,
 ) {
     loop {
@@ -159,8 +187,36 @@ pub async fn drive_channel(
                         break;
                     }
                 }
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => {}
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    *exit_code.lock().unwrap() = Some(exit_status as i32);
+                }
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                    *exit_code.lock().unwrap() = Some(signal_exit_code(&signal_name));
+                }
+                Some(ChannelMsg::Eof) => {
+                    if exit_code.lock().unwrap().is_none() {
+                        let _ = tokio::time::timeout(POST_EOF_EXIT_STATUS_TIMEOUT, async {
+                            while let Some(msg) = channel.wait().await {
+                                match msg {
+                                    ChannelMsg::ExitStatus { exit_status } => {
+                                        *exit_code.lock().unwrap() = Some(exit_status as i32);
+                                        break;
+                                    }
+                                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                                        *exit_code.lock().unwrap() =
+                                            Some(signal_exit_code(&signal_name));
+                                        break;
+                                    }
+                                    ChannelMsg::Close => break,
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                    break;
+                }
+                Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             cmd = cmd_rx.recv() => match cmd {
@@ -577,12 +633,54 @@ mod tests {
             handle: _handle,
             data_tx,
             cmd_rx,
+            exit_code,
         } = make_bridge();
         drop(reader);
 
-        drive_channel(channel, data_tx, cmd_rx, sshd.conn.clone()).await;
+        drive_channel(channel, data_tx, cmd_rx, exit_code, sshd.conn.clone()).await;
         sshd.wait_for_closed(1).await;
         assert_eq!(sshd.opened(), 1);
+    }
+
+    #[tokio::test]
+    async fn drive_channel_captures_zero_and_nonzero_exit_status() {
+        for expected in [0u32, 42u32] {
+            let sshd = FakeSshd::connect(Exec::ExitStatus(expected), None).await;
+            let channel = sshd
+                .conn
+                .open_session_channel()
+                .await
+                .expect("open session channel");
+            channel.exec(true, "run").await.expect("exec");
+
+            let BridgeEnds {
+                mut reader,
+                writer: _writer,
+                handle: _handle,
+                data_tx,
+                cmd_rx,
+                exit_code,
+            } = make_bridge();
+
+            let drain = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let _ = reader.read_to_end(&mut out);
+                out
+            });
+
+            drive_channel(
+                channel,
+                data_tx,
+                cmd_rx,
+                exit_code.clone(),
+                sshd.conn.clone(),
+            )
+            .await;
+
+            let out = drain.await.expect("reader drained");
+            assert_eq!(out, b"bye\n");
+            assert_eq!(*exit_code.lock().unwrap(), Some(expected as i32));
+        }
     }
 
     /// The peer stopped answering with the connection still up: a stalled

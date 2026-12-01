@@ -97,7 +97,9 @@ impl OutputObservation {
         emit: &mut dyn FnMut(crate::daemon::protocol::DaemonMsg),
     ) {
         let saw_prompt_mark = self.signals.shell.iter().any(|shell| shell.mark_at_prompt);
-        super::apply_signals(facts, self.signals, emit);
+        let detect_agent_from_shell_mark =
+            cfg!(windows) || matches!(self.agent, AgentProbe::Unavailable);
+        super::apply_signals_with(facts, self.signals, detect_agent_from_shell_mark, emit);
         if let Some(remote) = self.remote {
             super::apply_remote_context(facts, remote, emit);
         }

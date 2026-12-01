@@ -844,8 +844,16 @@ pub(crate) fn wsl_distro(args: &[String]) -> Option<String> {
     None
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn wslenv_with(existing: Option<&str>, additions: &[&str]) -> String {
+pub(crate) fn is_wsl_program(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base) == "wsl"
+}
+
+pub(crate) fn wslenv_with(existing: Option<&str>, additions: &[&str]) -> String {
     let mut out: Vec<String> = existing
         .unwrap_or("")
         .split(':')
@@ -1163,6 +1171,15 @@ fn shell_quote(s: &str) -> String {
 /// `sh` parses this script, so the fish body is POSIX-quoted here — unlike the
 /// SSH path, where the far end's own login shell parses the bootstrap and
 /// `remote::fish_bootstrap` has to quote it the way fish reads quotes.
+/// The Nushell integration without a static `source` line, for `-e` execution
+/// after `nu -l` has already loaded the user's own `config.nu`.
+fn nushell_inline_integration() -> String {
+    NUSHELL_INTEGRATION.replace(
+        "__LYREL_SOURCE_USER_CONFIG__",
+        "# user config loaded by nu -l",
+    )
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn wsl_exec_script() -> String {
     format!(
@@ -1173,10 +1190,12 @@ fn wsl_exec_script() -> String {
             r#"*/zsh) [ -n "${{LYREL_ZDOTDIR:-}}" ] && [ -r "$LYREL_ZDOTDIR/.zshrc" ] "#,
             r#"&& export ZDOTDIR="$LYREL_ZDOTDIR"; exec "$SHELL" -l ;; "#,
             r#"*/fish) exec "$SHELL" -C {} -l ;; "#,
+            r#"*/nu) exec "$SHELL" -l -e {} ;; "#,
             r#"*) exec "${{SHELL:-/bin/sh}}" -l ;; "#,
             "esac"
         ),
-        shell_quote(FISH_INTEGRATION)
+        shell_quote(FISH_INTEGRATION),
+        shell_quote(&nushell_inline_integration())
     )
 }
 
@@ -1341,15 +1360,34 @@ pub mod remote {
     /// it does give. `key=$VAR` expands in every dialect that expands at all
     /// (PowerShell's argument mode included), the `=` ending the key.
     pub const PROBE_COMMAND: &str = "echo __lyrel_shell; echo $SHELL; \
-         echo __lyrel_psedition=$PSEdition; echo __lyrel_pshome=$PSHOME";
+         echo __lyrel_psedition=$PSEdition; echo __lyrel_pshome=$PSHOME; \
+         echo __lyrel_psenvshell=$env:SHELL";
 
-    const PROBE_MARKER: &str = "__lyrel_shell";
+    /// Follow-up probe when `PROBE_COMMAND` fails without printing its marker
+    /// (for example Nushell, where bare `$SHELL` is a parse error).
+    pub const NU_PROBE_COMMAND: &str = "print __lyrel_nu; print $nu.current-exe";
+
+    pub const PROBE_MARKER: &str = "__lyrel_shell";
+
+    const NU_PROBE_MARKER: &str = "__lyrel_nu";
 
     const PS_EDITION_KEY: &str = "__lyrel_psedition=";
 
     const PS_HOME_KEY: &str = "__lyrel_pshome=";
 
+    const PS_ENV_SHELL_KEY: &str = "__lyrel_psenvshell=";
+
     const HEREDOC: &str = "__LYREL_RC_EOF__";
+
+    /// Terminal capability variables exported by every remote shell bootstrap
+    /// so TUI apps and coding agents over Native SSH observe the same baseline
+    /// as local panes.
+    pub(crate) const REMOTE_TERMINAL_ENV: [(&str, &str); 4] = [
+        ("TERM_PROGRAM", "lyrel"),
+        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ("COLORTERM", "truecolor"),
+        ("FORCE_HYPERLINK", "1"),
+    ];
 
     /// The longest bootstrap sent to a PowerShell host. Windows caps a
     /// process command line at 32,767 UTF-16 units, and the bootstrap rides
@@ -1365,9 +1403,12 @@ pub mod remote {
         Zsh,
         Bash,
         Fish,
-        /// Windows PowerShell or pwsh as a Windows account's default shell.
-        /// The path the probe pairs with it is the executable, `C:\…\pwsh.exe`.
+        /// Windows PowerShell or pwsh (Windows or Unix login shell).
+        /// The path the probe pairs with it is the executable (`C:\…\pwsh.exe`
+        /// on Windows, or the runnable wrapper from `$env:SHELL` on Unix).
         PowerShell,
+        /// Nushell as a remote login shell.
+        Nushell,
     }
 
     impl RemoteShell {
@@ -1376,9 +1417,31 @@ pub mod remote {
                 "zsh" => Some(Self::Zsh),
                 "bash" => Some(Self::Bash),
                 "fish" => Some(Self::Fish),
+                "nu" => Some(Self::Nushell),
                 _ => None,
             }
         }
+    }
+
+    pub fn parse_nu_probe(output: &str) -> Option<(RemoteShell, String)> {
+        let mut lines = output
+            .lines()
+            .map(|l| l.trim_end_matches('\r').trim())
+            .skip_while(|l| *l != NU_PROBE_MARKER);
+        lines.next()?;
+        let path = lines.find(|l| !l.is_empty())?;
+        if path.contains('\0') || (!path.starts_with('/') && !is_windows_path(path)) {
+            return None;
+        }
+        let base = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        if base.strip_suffix(".exe").unwrap_or(&base) != "nu" {
+            return None;
+        }
+        Some((RemoteShell::Nushell, path.to_string()))
     }
 
     pub fn parse_probe(output: &str) -> Option<(RemoteShell, String)> {
@@ -1428,14 +1491,29 @@ pub mod remote {
         let field = |key: &str| lines.iter().find_map(|l| l.strip_prefix(key));
         let edition = field(PS_EDITION_KEY)?;
         let home = field(PS_HOME_KEY)?.trim_end_matches(['/', '\\']);
-        if !is_windows_path(home) || home.contains('\0') {
+        if home.contains('\0') {
             return None;
         }
-        match edition {
-            "Desktop" => Some(format!(r"{home}\powershell.exe")),
-            "Core" => Some(format!(r"{home}\pwsh.exe")),
-            _ => None,
+        if is_windows_path(home) {
+            return match edition {
+                "Desktop" => Some(format!(r"{home}\powershell.exe")),
+                "Core" => Some(format!(r"{home}\pwsh.exe")),
+                _ => None,
+            };
         }
+        // Unix `pwsh` as a login shell: `$PSHOME/pwsh` may not be runnable
+        // without its package-manager wrapper, so require `$env:SHELL` to name
+        // an absolute `pwsh` executable.
+        if edition == "Core"
+            && home.starts_with('/')
+            && let Some(env_shell) = field(PS_ENV_SHELL_KEY)
+            && env_shell.starts_with('/')
+            && !env_shell.contains('\0')
+            && env_shell.rsplit('/').next() == Some("pwsh")
+        {
+            return Some(env_shell.to_string());
+        }
+        None
     }
 
     /// A drive (`C:\…`, `C:/…`) or UNC (`\\server\…`) path.
@@ -1466,6 +1544,9 @@ pub mod remote {
         if shell == RemoteShell::PowerShell {
             return powershell_bootstrap(shell_path, start_dir);
         }
+        if shell == RemoteShell::Nushell {
+            return nushell_bootstrap(shell_path, start_dir);
+        }
         let mut out = start_dir
             .and_then(usable_start_dir)
             .map(|dir| cd_line(shell, dir))
@@ -1474,8 +1555,66 @@ pub mod remote {
             RemoteShell::Zsh => zsh_bootstrap(shell_path),
             RemoteShell::Bash => bash_bootstrap(shell_path),
             RemoteShell::Fish => fish_bootstrap(shell_path),
-            RemoteShell::PowerShell => unreachable!("returned above"),
+            RemoteShell::PowerShell | RemoteShell::Nushell => unreachable!("returned above"),
         });
+        out
+    }
+
+    fn posix_env_line() -> String {
+        let mut out = String::from("export");
+        for (k, v) in REMOTE_TERMINAL_ENV {
+            out.push(' ');
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&shell_quote(v));
+        }
+        out.push('\n');
+        out
+    }
+
+    fn fish_env_line() -> String {
+        let mut parts = Vec::with_capacity(REMOTE_TERMINAL_ENV.len());
+        for (k, v) in REMOTE_TERMINAL_ENV {
+            parts.push(format!("set -gx {k} {}", fish_quote(v)));
+        }
+        format!("{}\n", parts.join("; "))
+    }
+
+    fn ps_env_prefix() -> String {
+        let mut out = String::new();
+        for (k, v) in REMOTE_TERMINAL_ENV {
+            out.push_str(&format!("$env:{k}={};", ps_quote(v)));
+        }
+        out
+    }
+
+    fn nu_raw_string(s: &str) -> String {
+        let mut hashes = String::from("#");
+        while s.contains(&format!("'{hashes}")) {
+            hashes.push('#');
+        }
+        format!("r{hashes}'{s}'{hashes}")
+    }
+
+    fn nushell_bootstrap(shell_path: &str, start_dir: Option<&str>) -> String {
+        let mut out = String::new();
+        if let Some(dir) = start_dir.and_then(|d| {
+            if is_windows_path(shell_path) {
+                powershell_start_dir(d)
+            } else {
+                usable_start_dir(d).map(str::to_string)
+            }
+        }) {
+            out.push_str(&format!("try {{ cd {} }}\n", nu_raw_string(&dir)));
+        }
+        for (k, v) in REMOTE_TERMINAL_ENV {
+            out.push_str(&format!("$env.{k} = {}\n", nu_raw_string(v)));
+        }
+        out.push_str(&format!(
+            "exec {} -l -e {}\n",
+            nu_raw_string(shell_path),
+            nu_raw_string(&super::nushell_inline_integration())
+        ));
         out
     }
 
@@ -1496,7 +1635,9 @@ pub mod remote {
         let quoted = match shell {
             RemoteShell::Zsh | RemoteShell::Bash => shell_quote(dir),
             RemoteShell::Fish => fish_quote(dir),
-            RemoteShell::PowerShell => unreachable!("PowerShell moves with Set-Location"),
+            RemoteShell::PowerShell | RemoteShell::Nushell => {
+                unreachable!("PowerShell and Nushell handle start_dir in their own bootstrap")
+            }
         };
         format!("builtin cd -- {quoted} 2>/dev/null\n")
     }
@@ -1520,16 +1661,21 @@ pub mod remote {
     /// point of asking for a directory at all. One that has gone away fails
     /// quietly into wherever the profile left the session.
     fn powershell_bootstrap(exe: &str, start_dir: Option<&str>) -> String {
+        let env_prefix = ps_env_prefix();
         let build = |dir: Option<&str>| {
             let mut script = dir.map(set_location_line).unwrap_or_default();
             script.push_str(&compact_powershell(POWERSHELL_INTEGRATION));
             format!(
-                "& {} -NoLogo -NoExit -EncodedCommand {}; exit $LASTEXITCODE",
+                "{env_prefix} & {} -NoLogo -NoExit -EncodedCommand {}; exit $LASTEXITCODE",
                 ps_quote(exe),
                 powershell_encoded_command(&script)
             )
         };
-        let dir = start_dir.and_then(powershell_start_dir);
+        let dir = if is_windows_path(exe) {
+            start_dir.and_then(powershell_start_dir)
+        } else {
+            start_dir.and_then(usable_start_dir).map(str::to_string)
+        };
         let with_dir = build(dir.as_deref());
         // A start directory long enough to push the command line past what
         // Windows will run is dropped rather than costing the session: the
@@ -1629,7 +1775,7 @@ pub mod remote {
     }
 
     fn zsh_bootstrap(shell_path: &str) -> String {
-        let mut out = String::new();
+        let mut out = posix_env_line();
         out.push_str("__lyrel_d=${TMPDIR:-/tmp}/lyrel-zdotdir-$$\n");
         out.push_str("command mkdir -p \"$__lyrel_d\" 2>/dev/null\n");
 
@@ -1652,7 +1798,7 @@ pub mod remote {
 
     fn bash_bootstrap(shell_path: &str) -> String {
         let quoted = shell_quote(shell_path);
-        let mut out = String::new();
+        let mut out = posix_env_line();
         out.push_str("__lyrel_d=${TMPDIR:-/tmp}/lyrel-bashrc-$$\n");
         out.push_str("command mkdir -p \"$__lyrel_d\" 2>/dev/null\n");
         write_file(
@@ -1672,7 +1818,8 @@ pub mod remote {
 
     fn fish_bootstrap(shell_path: &str) -> String {
         format!(
-            "exec {} -C {} -l\n",
+            "{}exec {} -C {} -l\n",
+            fish_env_line(),
             fish_quote(shell_path),
             fish_quote(FISH_INTEGRATION)
         )
@@ -1778,11 +1925,73 @@ fi
         #[test]
         fn fish_bootstrap_is_one_exec_carrying_the_escaped_body() {
             let script = bootstrap_command(RemoteShell::Fish, "/usr/bin/fish", None);
-            assert!(script.starts_with("exec '/usr/bin/fish' -C '"));
-            assert!(script.trim_end().ends_with("' -l"));
+            let (env_line, exec_line) = script.split_once('\n').expect("env line then exec");
+            assert!(env_line.contains("set -gx TERM_PROGRAM 'lyrel'"));
+            assert!(env_line.contains("set -gx COLORTERM 'truecolor'"));
+            assert!(env_line.contains("set -gx FORCE_HYPERLINK '1'"));
+            assert!(exec_line.starts_with("exec '/usr/bin/fish' -C '"));
+            assert!(exec_line.trim_end().ends_with("' -l"));
             assert!(!script.contains("mkdir"));
 
             assert!(script.contains(r"printf \'\\e]%s\\a\' $argv[1]"));
+        }
+
+        #[test]
+        fn every_remote_bootstrap_exports_terminal_capability_env_vars() {
+            let version = env!("CARGO_PKG_VERSION");
+            for (shell, path) in [
+                (RemoteShell::Zsh, "/bin/zsh"),
+                (RemoteShell::Bash, "/bin/bash"),
+                (RemoteShell::Fish, "/usr/bin/fish"),
+                (RemoteShell::PowerShell, WIN_PWSH),
+                (RemoteShell::PowerShell, "/usr/bin/pwsh"),
+                (RemoteShell::Nushell, "/usr/bin/nu"),
+            ] {
+                let script = bootstrap_command(shell, path, None);
+                for needle in [
+                    "TERM_PROGRAM",
+                    "lyrel",
+                    "TERM_PROGRAM_VERSION",
+                    version,
+                    "COLORTERM",
+                    "truecolor",
+                    "FORCE_HYPERLINK",
+                ] {
+                    assert!(
+                        script.contains(needle),
+                        "{shell:?} ({path}) bootstrap missing {needle}:\n{script}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn probe_recognizes_unix_pwsh_and_nushell_and_bootstraps_them() {
+            assert_eq!(
+                parse_probe(
+                    "__lyrel_shell\n\n__lyrel_psedition=Core\n__lyrel_pshome=/opt/microsoft/powershell/7\n__lyrel_psenvshell=/usr/bin/pwsh\n"
+                ),
+                Some((RemoteShell::PowerShell, "/usr/bin/pwsh".to_string()))
+            );
+            let pwsh_script =
+                bootstrap_command(RemoteShell::PowerShell, "/usr/bin/pwsh", Some("/srv/app"));
+            let (head, body, tail) = split_powershell_bootstrap(&pwsh_script);
+            assert!(head.contains("& '/usr/bin/pwsh' -NoLogo -NoExit "));
+            assert_eq!(tail, " exit $LASTEXITCODE");
+            assert!(body.starts_with(
+                "try { Set-Location -LiteralPath '/srv/app' -ErrorAction Stop } catch { }\n"
+            ));
+
+            assert_eq!(
+                parse_nu_probe("__lyrel_nu\n/usr/bin/nu\n"),
+                Some((RemoteShell::Nushell, "/usr/bin/nu".to_string()))
+            );
+            assert_eq!(parse_nu_probe("__lyrel_nu\n/bin/sh\n"), None);
+            let nu_script =
+                bootstrap_command(RemoteShell::Nushell, "/usr/bin/nu", Some("/srv/app"));
+            assert!(nu_script.contains("try { cd r#'/srv/app'# }"));
+            assert!(nu_script.contains("exec r#'/usr/bin/nu'# -l -e "));
+            assert!(nu_script.contains("LYREL_SHELL_INTEGRATION"));
         }
 
         #[test]
@@ -2122,7 +2331,10 @@ fi
                     std::path::Path::new(home).join("pwsh").is_file(),
                     "{home:?} is not pwsh's home ({text:?})"
                 );
-                assert_eq!(parse_probe(&text), None);
+                assert_eq!(
+                    parse_probe(&text),
+                    Some((RemoteShell::PowerShell, "/usr/bin/pwsh".to_string()))
+                );
                 assert!(!probe_answered_by_cmd(&text));
             }
         }
@@ -2147,7 +2359,10 @@ fi
             let (head, body, tail) = split_powershell_bootstrap(&script);
             assert_eq!(
                 head,
-                r"& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo -NoExit "
+                format!(
+                    "{} & 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -NoLogo -NoExit ",
+                    ps_env_prefix()
+                )
             );
             assert_eq!(tail, " exit $LASTEXITCODE");
             assert_eq!(body, compact_powershell(POWERSHELL_INTEGRATION));
@@ -2157,7 +2372,10 @@ fi
             assert!(!body.lines().any(|l| l.starts_with('#')));
 
             let ps51 = bootstrap_command(RemoteShell::PowerShell, WIN_PS51, None);
-            assert!(ps51.starts_with(&format!("& '{WIN_PS51}' -NoLogo -NoExit ")));
+            assert!(ps51.starts_with(&format!(
+                "{} & '{WIN_PS51}' -NoLogo -NoExit ",
+                ps_env_prefix()
+            )));
         }
 
         #[test]
@@ -2310,6 +2528,10 @@ fi
                 .unwrap()
                 .write_all(
                     b"Write-Output \"integrated=$env:LYREL_SHELL_INTEGRATION\"\n\
+                      Write-Output \"term_program=$env:TERM_PROGRAM\"\n\
+                      Write-Output \"term_ver=$env:TERM_PROGRAM_VERSION\"\n\
+                      Write-Output \"colorterm=$env:COLORTERM\"\n\
+                      Write-Output \"hyperlink=$env:FORCE_HYPERLINK\"\n\
                       Write-Output \"prompt=$((Get-Command prompt).ScriptBlock -match '133;A')\"\n\
                       exit 7\n",
                 )
@@ -2318,6 +2540,13 @@ fi
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stdout.contains("integrated=1"), "{stdout}\n{stderr}");
+            assert!(stdout.contains("term_program=lyrel"), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("term_ver={}", env!("CARGO_PKG_VERSION"))),
+                "{stdout}\n{stderr}"
+            );
+            assert!(stdout.contains("colorterm=truecolor"), "{stdout}\n{stderr}");
+            assert!(stdout.contains("hyperlink=1"), "{stdout}\n{stderr}");
             assert!(stdout.contains("prompt=True"), "{stdout}\n{stderr}");
             assert_eq!(out.status.code(), Some(7), "{stdout}\n{stderr}");
         }

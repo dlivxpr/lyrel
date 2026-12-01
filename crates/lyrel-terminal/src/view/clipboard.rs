@@ -293,13 +293,18 @@ impl TerminalView {
         if self.upload_for_remote(paths.clone(), is_clipboard_image, cx) {
             return;
         }
-        // The upload declined: a local pane, a WSL pane, which needs a rewrite
-        // rather than a transfer, or a workspace with no SSH spec to
+        // The upload declined: a local pane, a WSL pane (either a WSL workspace
+        // or a local `wsl.exe` pane whose `workspace` is `None`), which needs a
+        // rewrite rather than a transfer, or a workspace with no SSH spec to
         // piggyback on.
         let shares_localhost = self
             .workspace
             .as_ref()
-            .is_some_and(|w| w.shares_localhost());
+            .is_some_and(|w| w.shares_localhost())
+            || (self.host_id.is_local()
+                && self
+                    .remote_context()
+                    .is_some_and(|ctx| ctx.kind == lyrel_core::daemon::protocol::RemoteKind::Wsl));
         let spelled: Vec<String> = paths
             .iter()
             .map(|p| local_path_for_pane(&p.to_string_lossy(), shares_localhost))
