@@ -131,3 +131,36 @@ fn doctor_exits_nonzero_when_the_server_is_unreachable() {
         backend.control_calls
     );
 }
+
+#[test]
+fn doctor_with_machine_flag_separates_local_shell_env_from_remote_context() {
+    let ctx = Context {
+        pane: Some("7".into()),
+        ws: Some("0d4e1a54-0000-4000-8000-000000000001".into()),
+        config_dir: Some("/cfg/lyrel".into()),
+    };
+    let out = run_cli(
+        &["lyrel", "-m", "devbox", "doctor"],
+        &ctx,
+        &mut doctor_backend(),
+    );
+    let Outcome::Report(r) = out else {
+        panic!("doctor reports");
+    };
+    assert!(
+        r.human.contains("ignored for -m devbox"),
+        "human table should mark local LYREL_WS/LYREL_PANE as ignored for -m: {}",
+        r.human
+    );
+    assert!(
+        r.human.contains("set (/cfg/lyrel)"),
+        "LYREL_CONFIG_DIR still locates the local router: {}",
+        r.human
+    );
+    assert_eq!(r.json["context"]["config_dir"], serde_json::json!(true));
+    assert_eq!(r.json["context"]["workspace"], serde_json::json!(false));
+    assert_eq!(r.json["context"]["pane"], serde_json::json!(false));
+    assert_eq!(r.json["context"]["machine"], serde_json::json!("devbox"));
+    assert_eq!(r.json["local_env"]["workspace"], serde_json::json!(true));
+    assert_eq!(r.json["local_env"]["pane"], serde_json::json!(true));
+}
