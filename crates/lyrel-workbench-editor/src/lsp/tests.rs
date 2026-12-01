@@ -5427,6 +5427,70 @@ fn f12_on_definition_pivots_to_instant_find_usages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn remote_lsp_root_discovery_excludes_remote_home_with_git_marker(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |_| {});
+
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("home").join("alice").join(".git")).unwrap();
+    std::fs::create_dir_all(remote_backing.join("home").join("alice").join("notes")).unwrap();
+    let py_src = "x = 1\n";
+    std::fs::write(
+        remote_backing
+            .join("home")
+            .join("alice")
+            .join("notes")
+            .join("n.py"),
+        py_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-home-lsp-524");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    let remote_home = PathBuf::from("/home/alice");
+    let remote_file = PathBuf::from("/home/alice/notes/n.py");
+    let expected_root = PathBuf::from("/home/alice/notes");
+
+    cx.update(|cx| {
+        lyrel_ui_base::desktop_lookups::publish_remote_home(
+            cx,
+            remote_id,
+            Some(remote_home.clone()),
+        );
+    });
+
+    let (_win, _panel, _code, _ids, _events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![expected_root.clone()],
+        vec![(remote_file.clone(), "python", py_src.to_string())],
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            cx.try_global::<LspStore>()
+                .and_then(|s| s.docs.get(&DocKey::new(remote_id, remote_file.clone())))
+                .is_some_and(|d| d.workspace_root.is_some())
+        })
+    });
+    let discovered = cx.update(|cx| {
+        LspStore::workspace_snapshot(remote_id, &remote_file, "python", cx)
+            .map(|s| s.workspace_root)
+    });
+
+    cx.update(|cx| {
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, remote_id, None);
+    });
+
+    assert_eq!(
+        discovered.as_ref(),
+        Some(&expected_root),
+        "remote LSP root discovery must exclude remote $HOME even when .git exists there"
+    );
+}
+
+#[gpui_kit::test]
 fn remote_lsp_launch_uses_remote_override_instead_of_local_windows_path(cx: &mut TestAppContext) {
     use lyrel_core::core::config::{LspActivationMode, LspServerConfig, LspServerHostOverride};
 
@@ -5503,4 +5567,87 @@ fn remote_lsp_launch_uses_remote_override_instead_of_local_windows_path(cx: &mut
         "local-only env var must not leak to remote host: {:?}",
         spec.env
     );
+}
+
+#[gpui_kit::test]
+fn sftp_host_and_outdated_remote_host_distinguish_lsp_capsule_guidance(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let cfg = lyrel_core::core::config::Config {
+            lsp_remote_mode: LspActivationMode::Auto,
+            ..Default::default()
+        };
+        cx.set_global(lyrel_ui_base::config::Config(cfg));
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
+
+    let sftp_host = FileHost::mapped(HostId(52610), dir.path());
+    sftp_host.set_machine_host(false);
+    sftp_host.set_lsp_supported(false);
+
+    let legacy_remote = FileHost::mapped(HostId(52611), dir.path());
+    legacy_remote.set_machine_host(true);
+    legacy_remote.set_lsp_supported(false);
+
+    let path = PathBuf::from("/repo/src/lib.rs");
+    let (_w1, in1, _p1, buf1) = make_buffer(
+        cx,
+        sftp_host.clone(),
+        path.clone(),
+        "rust",
+        "pub fn demo() {}\n",
+    );
+    let (_w2, in2, _p2, buf2) = make_buffer(
+        cx,
+        legacy_remote.clone(),
+        path.clone(),
+        "rust",
+        "pub fn demo() {}\n",
+    );
+
+    cx.update(|cx| {
+        LspStore::sync_window(in1.entity_id(), vec![buf1], cx);
+        LspStore::sync_window(in2.entity_id(), vec![buf2], cx);
+    });
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            LspStore::workspace_snapshot(HostId(52610), &path, "rust", cx)
+                .is_some_and(|s| !s.host_supported)
+                && LspStore::workspace_snapshot(HostId(52611), &path, "rust", cx)
+                    .is_some_and(|s| !s.host_supported)
+        })
+    });
+
+    cx.update(|cx| {
+        let sftp_snap = LspStore::workspace_snapshot(HostId(52610), &path, "rust", cx).unwrap();
+        assert!(!sftp_snap.host_supported);
+        assert!(!sftp_snap.host_is_machine_host);
+        assert!(
+            !sftp_snap.can_update_remote_server(),
+            "SftpHost must never offer Update Remote Server"
+        );
+        assert_eq!(
+            sftp_snap.unsupported_hint_key(),
+            Some(lyrel_ui_base::i18n::L10nKey::LspCapsuleRequiresManagedRemote)
+        );
+
+        let legacy_snap = LspStore::workspace_snapshot(HostId(52611), &path, "rust", cx).unwrap();
+        assert!(!legacy_snap.host_supported);
+        assert!(legacy_snap.host_is_machine_host);
+        assert!(
+            legacy_snap.can_update_remote_server(),
+            "outdated managed RemoteHost should offer Update Remote Server"
+        );
+        assert_eq!(
+            legacy_snap.unsupported_hint_key(),
+            Some(lyrel_ui_base::i18n::L10nKey::LspCapsuleUnsupportedHint)
+        );
+    });
 }

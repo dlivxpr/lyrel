@@ -1076,3 +1076,159 @@ fn closing_a_document_cancels_its_picture_transfer(cx: &mut TestAppContext) {
         "the cancelled transfer started no further segment"
     );
 }
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn pasting_remote_file_clipboard_image_imports_asset_instead_of_raw_path(cx: &mut TestAppContext) {
+    use super::super::test_host::{FileHost, canonical_tempdir};
+
+    let remote = canonical_tempdir();
+    std::fs::create_dir_all(remote.path().join("docs")).unwrap();
+    std::fs::create_dir_all(remote.path().join("shots")).unwrap();
+    std::fs::write(remote.path().join("docs/guide.md"), "# Guide\n").unwrap();
+    let image_bytes = png();
+    std::fs::write(remote.path().join("shots/diagram.png"), &image_bytes).unwrap();
+
+    let host = FileHost::mapped(HostId(5351), remote.path());
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(host.clone(), Path::new("/docs/guide.md"), window, cx)
+    });
+    until(&mut vcx, |cx| {
+        app.read_with(cx, |app, cx| with_active_file(app, cx, |_, _| ()).is_some())
+    });
+
+    let view = app.read_with(&vcx, |app, cx| {
+        active_editor_input(app, cx)
+            .unwrap()
+            .markdown()
+            .unwrap()
+            .clone()
+    });
+    view.update_in(&mut vcx, |view, window, cx| {
+        let end = view.text().len();
+        view.select_range(end..end, cx);
+        view.focus_handle(cx).focus(window, cx);
+        crate::ui::file_tree::FileTree::copy_file_paths(
+            host.clone(),
+            vec![PathBuf::from("/shots/diagram.png")],
+            cx,
+        );
+    });
+    vcx.dispatch_action(gpui_kit::component::input::Paste);
+
+    until(&mut vcx, |cx| {
+        view.read_with(cx, |view, _| {
+            view.text().contains("assets/image-") || view.text().contains("/shots/diagram.png")
+        })
+    });
+    let (text, sources) = view.read_with(&vcx, |view, cx| {
+        (
+            view.text().to_string(),
+            view.document().read(cx).snapshot().image_sources(),
+        )
+    });
+    assert!(
+        !text.contains("/shots/diagram.png"),
+        "pasting a remote FileClipboard image must not insert raw path text: {text:?}"
+    );
+    assert_eq!(
+        sources.len(),
+        1,
+        "expected one imported image link in {text:?}"
+    );
+    assert!(sources[0].starts_with("assets/image-"));
+    assert_eq!(
+        std::fs::read(remote.path().join("docs").join(&sources[0])).unwrap(),
+        image_bytes
+    );
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn remote_markdown_insert_image_opens_shared_remote_browser_with_local_upload_option(
+    cx: &mut TestAppContext,
+) {
+    use super::super::test_host::{FileHost, canonical_tempdir};
+
+    let remote = canonical_tempdir();
+    std::fs::create_dir_all(remote.path().join("docs/sub")).unwrap();
+    std::fs::write(remote.path().join("docs/guide.md"), "# Guide\n").unwrap();
+    std::fs::write(remote.path().join("docs/notes.txt"), "not an image").unwrap();
+    let image_bytes = png();
+    std::fs::write(remote.path().join("docs/sub/nested.png"), &image_bytes).unwrap();
+
+    let host = FileHost::mapped(HostId(5352), remote.path());
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        lyrel_ui_base::host_registry::HostRegistry::insert(cx, host.clone());
+        app.editor_open_on_host(host.clone(), Path::new("/docs/guide.md"), window, cx);
+    });
+    until(&mut vcx, |cx| {
+        app.read_with(cx, |app, cx| with_active_file(app, cx, |_, _| ()).is_some())
+    });
+
+    let view = app.read_with(&vcx, |app, cx| {
+        active_editor_input(app, cx)
+            .unwrap()
+            .markdown()
+            .unwrap()
+            .clone()
+    });
+    view.update_in(&mut vcx, |view, window, cx| {
+        let end = view.text().len();
+        view.select_range(end..end, cx);
+        view.focus_handle(cx).focus(window, cx);
+    });
+    vcx.dispatch_action(lyrel_markdown_editor::InsertImage);
+
+    // The shared remote browser must open on /docs with subdirectories and
+    // a local-upload button, while excluding non-image files like notes.txt.
+    until(&mut vcx, |cx| {
+        cx.update(|window, _| window.try_find("remote-directory-entry-sub").is_some())
+    });
+    vcx.update(|window, _| {
+        assert!(
+            window.try_find("remote-directory-secondary").is_some(),
+            "remote insert-image browser must offer uploading from the local desktop"
+        );
+        assert!(
+            window
+                .try_find("remote-directory-entry-notes.txt")
+                .is_none(),
+            "non-image files must be filtered out of the remote image browser"
+        );
+    });
+
+    // Navigate into /docs/sub, select nested.png, and confirm.
+    vcx.update(|window, cx| {
+        window.click("remote-directory-entry-sub", cx);
+    });
+    until(&mut vcx, |cx| {
+        cx.update(|window, _| {
+            window
+                .try_find("remote-directory-entry-nested.png")
+                .is_some()
+        })
+    });
+    vcx.update(|window, cx| {
+        window.click("remote-directory-entry-nested.png", cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, cx| {
+        window.click("remote-directory-confirm", cx);
+    });
+
+    until(&mut vcx, |cx| {
+        view.read_with(cx, |view, _| view.text().contains("assets/image-"))
+    });
+    let sources = view.read_with(&vcx, |view, cx| {
+        view.document().read(cx).snapshot().image_sources()
+    });
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].starts_with("assets/image-"));
+    assert_eq!(
+        std::fs::read(remote.path().join("docs").join(&sources[0])).unwrap(),
+        image_bytes
+    );
+}

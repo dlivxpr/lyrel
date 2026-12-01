@@ -68,6 +68,12 @@ pub struct FileHost {
     pub open_reads: AtomicUsize,
     /// Whether this host advertises `lsp-process-v1`.
     lsp_supported: AtomicBool,
+    /// Whether this host supports segmented `Host::open_read`.
+    open_read_supported: AtomicBool,
+    /// Whether this host is a managed machine host (`Host::is_machine_host`).
+    machine_host: AtomicBool,
+    /// Whether this host supports `Host::sqlite_open` (`sqlite-browse-v1`).
+    sqlite_supported: AtomicBool,
     /// Executable map for `Host::resolve_executable`.
     executables: Mutex<HashMap<String, PathBuf>>,
     /// Optional in-memory spawner for `Host::spawn_stdio`.
@@ -91,6 +97,9 @@ impl FileHost {
             segments: Arc::new(AtomicUsize::new(0)),
             open_reads: AtomicUsize::new(0),
             lsp_supported: AtomicBool::new(true),
+            open_read_supported: AtomicBool::new(true),
+            machine_host: AtomicBool::new(true),
+            sqlite_supported: AtomicBool::new(true),
             executables: Mutex::new(HashMap::new()),
             stdio_spawner: Mutex::new(None),
             stdio_spawns: AtomicUsize::new(0),
@@ -99,6 +108,18 @@ impl FileHost {
 
     pub fn set_lsp_supported(&self, supported: bool) {
         self.lsp_supported.store(supported, Ordering::SeqCst);
+    }
+
+    pub fn set_open_read_supported(&self, supported: bool) {
+        self.open_read_supported.store(supported, Ordering::SeqCst);
+    }
+
+    pub fn set_machine_host(&self, machine_host: bool) {
+        self.machine_host.store(machine_host, Ordering::SeqCst);
+    }
+
+    pub fn set_sqlite_supported(&self, supported: bool) {
+        self.sqlite_supported.store(supported, Ordering::SeqCst);
     }
 
     pub fn register_executable(&self, program: impl Into<String>, path: impl Into<PathBuf>) {
@@ -190,7 +211,17 @@ impl Host for FileHost {
         }
         self.inner.read_file(&self.path(p), max)
     }
+    fn is_machine_host(&self) -> bool {
+        self.machine_host.load(Ordering::SeqCst)
+    }
+
     fn open_read(&self, p: &Path) -> io::Result<Box<dyn HostRead>> {
+        if !self.open_read_supported.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "segmented reads are not supported by this host",
+            ));
+        }
         let gate = self.gate.lock().unwrap().take();
         if let Some(gate) = gate {
             self.entered.store(true, Ordering::SeqCst);
@@ -290,6 +321,12 @@ impl Host for FileHost {
         p: &Path,
         cancel: &lyrel_core::host::sqlite::SqliteCancel,
     ) -> io::Result<lyrel_core::host::sqlite::SqliteOpened> {
+        if !self.sqlite_supported.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "sqlite browsing is not supported by this host",
+            ));
+        }
         self.inner.sqlite_open(&self.path(p), cancel)
     }
     fn sqlite_columns(

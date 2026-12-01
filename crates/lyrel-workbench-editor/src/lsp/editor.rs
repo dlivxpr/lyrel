@@ -847,21 +847,22 @@ impl EditorPanelState {
             )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _window, _cx| {
                 if !menu_snapshot.host_supported {
-                    let editor = editor_entity.clone();
-                    menu = menu
-                        .item(
-                            PopupMenuItem::new(t(L10nKey::LspCapsuleUnsupportedHint))
-                                .disabled(true),
-                        )
-                        .item(
+                    if let Some(hint) = menu_snapshot.unsupported_hint_key() {
+                        menu = menu.item(PopupMenuItem::new(t(hint)).disabled(true));
+                    }
+                    if menu_snapshot.can_update_remote_server() {
+                        let editor = editor_entity.clone();
+                        let host_id = menu_snapshot.host_id;
+                        menu = menu.item(
                             PopupMenuItem::new(t(L10nKey::LspCapsuleUpdateRemoteServer)).on_click(
                                 move |_, _window, cx| {
                                     let _ = editor.update(cx, |_, cx| {
-                                        cx.emit(EditorPanelEvent::UpdateRemoteServer);
+                                        cx.emit(EditorPanelEvent::UpdateRemoteServer(host_id));
                                     });
                                 },
                             ),
                         );
+                    }
                 } else if menu_snapshot.mode == LspActivationMode::Off {
                     menu = menu
                         .item(PopupMenuItem::new(t(L10nKey::LspCapsuleGlobalOff)).disabled(true));

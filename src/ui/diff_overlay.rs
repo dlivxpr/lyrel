@@ -2385,6 +2385,45 @@ fn diff_row_element(
         DiffRow::ContentElided { path, pairs } => {
             padded(code_review::fold_button(path, pairs, app))
         }
+        DiffRow::ContentStatus(key) if *key == L10nKey::DiffContentRemoteUnsupported => {
+            let app_weak = app.clone();
+            padded(
+                h_flex()
+                    .w_full()
+                    .px(ROW_INSET)
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(rems(META))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(*key).to_string()),
+                    )
+                    .child(
+                        Button::new(("diff-content-update-remote-server", ix))
+                            .ghost()
+                            .xsmall()
+                            .label(t(L10nKey::LspCapsuleUpdateRemoteServer))
+                            .on_click(move |_, window, cx| {
+                                let _ = app_weak.update(cx, |app, cx| {
+                                    if let Some(host_id) = app
+                                        .tabs
+                                        .get(app.tabs.active_index())
+                                        .and_then(|tab| tab.diff_overlay.as_ref())
+                                        .map(|overlay| overlay.host_id)
+                                    {
+                                        app.update_remote_server_for_host(host_id, window, cx);
+                                    }
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        }
         DiffRow::ContentStatus(key) => padded(note_row(t(*key).to_string(), cx)),
         DiffRow::ContentSvgSwitcher(path) => svg_view_switch(path, highlight_ctx, app, cx),
         DiffRow::ContentPicture(path) => {
@@ -5613,6 +5652,7 @@ mod content_view_tests {
         inner: SharedHost,
         id: HostId,
         can_read_versions: bool,
+        machine_host: bool,
         mount: Option<(PathBuf, PathBuf)>,
     }
 
@@ -5627,6 +5667,17 @@ mod content_view_tests {
                 inner: LocalHost::new(),
                 id,
                 can_read_versions,
+                machine_host: true,
+                mount: Some((shown.to_path_buf(), backing.to_path_buf())),
+            })
+        }
+
+        fn mounted_sftp(id: HostId, shown: &Path, backing: &Path) -> SharedHost {
+            Arc::new(Self {
+                inner: LocalHost::new(),
+                id,
+                can_read_versions: false,
+                machine_host: false,
                 mount: Some((shown.to_path_buf(), backing.to_path_buf())),
             })
         }
@@ -5656,6 +5707,9 @@ mod content_view_tests {
     }
 
     impl Host for ForeignDiffHost {
+        fn is_machine_host(&self) -> bool {
+            self.machine_host
+        }
         fn id(&self) -> HostId {
             self.id
         }
@@ -5846,13 +5900,24 @@ mod content_view_tests {
         frame(&app, &mut vcx);
 
         let rows = rows(&app, &mut vcx);
-        assert!(
-            rows.iter().any(|row| matches!(
-                row,
-                DiffRow::ContentStatus(L10nKey::DiffContentRemoteUnsupported)
-            )),
-            "the missing capability is named"
-        );
+        let status_ix = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    DiffRow::ContentStatus(L10nKey::DiffContentRemoteUnsupported)
+                )
+            })
+            .expect("the missing capability is named");
+        vcx.update(|window, _| {
+            use gpui_kit::test::TestWindowExt as _;
+            assert!(
+                window
+                    .find(("diff-content-update-remote-server", status_ix))
+                    .visible(),
+                "outdated managed RemoteHost should render a clickable Update Remote Server button"
+            );
+        });
         assert!(
             rows.iter()
                 .any(|row| matches!(row, DiffRow::Unified { .. })),
@@ -5862,6 +5927,87 @@ mod content_view_tests {
             vcx.update(|_, cx| cx.global::<Config>().diff_view),
             DiffViewMode::Content,
             "a fallback never rewrites the configured mode"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sftp_host_without_version_reads_explains_managed_remote_requirement_without_update_button(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, backing) = foreign_repo();
+        let id = HostId::from_connection_key("sftp:pane:526");
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(900.)));
+        vcx.update(|_, cx| {
+            HostRegistry::insert(
+                cx,
+                ForeignDiffHost::mounted_sftp(id, &foreign_root(), &backing),
+            );
+        });
+
+        open_source_on(
+            &app,
+            &mut vcx,
+            id,
+            &foreign_root(),
+            DiffSource::Worktree,
+            Some("a.rs"),
+            &["a.rs"],
+        );
+        pump_until(&app, &mut vcx, |app| {
+            app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .is_some_and(|o| {
+                    matches!(
+                        o.content.get("a.rs"),
+                        Some(ContentState::Failed(ContentFailure::RequiresManagedRemote))
+                    )
+                })
+        });
+        frame(&app, &mut vcx);
+
+        let rows = rows(&app, &mut vcx);
+        let status_ix = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    DiffRow::ContentStatus(L10nKey::DiffContentRequiresManagedRemote)
+                )
+            })
+            .expect("SftpHost should explain that a Managed Remote Workspace is required");
+        vcx.update(|window, _| {
+            use gpui_kit::test::TestWindowExt as _;
+            assert!(
+                window
+                    .try_find(("diff-content-update-remote-server", status_ix))
+                    .is_none(),
+                "SftpHost must not render an Update Remote Server button"
+            );
+        });
+
+        // Calling update_remote_server_for_host on an SftpHost inside a local
+        // workspace must be a strict no-op and never trigger update_local_server.
+        let before = vcx.update(|_, cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .len()
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.update_remote_server_for_host(id, window, cx);
+        });
+        frame(&app, &mut vcx);
+        let after = vcx.update(|_, cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .len()
+        });
+        assert_eq!(
+            after, before,
+            "SftpHost must never fall back to update_local_server or emit local update notifications"
         );
     }
 

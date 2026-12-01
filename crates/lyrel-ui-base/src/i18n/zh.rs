@@ -1732,6 +1732,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeContextHideDotfiles => "隐藏点文件",
         L10nKey::MarkdownImageChooseLocation => "插入图片前，请先选择文档保存位置",
         L10nKey::MarkdownInsertImage => "插入图片",
+        L10nKey::MarkdownInsertImageFromLocal => "从本机上传",
         L10nKey::MarkdownImageLimit => "图片超过 32 MiB 输入、1600 万像素或文档 256 MiB 图片上限",
         L10nKey::MarkdownImageUnsupported => {
             "请使用 PNG、JPEG、GIF、WebP、BMP、TIFF、ICO 或自包含 SVG 图片"
@@ -1875,6 +1876,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorImageUndecodable => "无法按图片解码此文件",
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "无法打开此 SQLite 数据库",
+        L10nKey::EditorSqliteRequiresManagedRemote => {
+            "浏览远端 SQLite 数据库需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持。"
+        }
+        L10nKey::EditorSqliteRemoteUnsupported => {
+            "此远端服务不支持 sqlite-browse-v1，请更新该 Host 上的 lyrel-server 以浏览远端 SQLite 数据库。"
+        }
         L10nKey::EditorSqliteRefreshed => "读取视图 {view}",
         L10nKey::EditorSqliteCancelled => "已取消",
         L10nKey::EditorSqliteExpired => "此读取视图已过期",
@@ -2578,6 +2585,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspCapsuleUnsupportedHint => {
             "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
         }
+        L10nKey::LspCapsuleRequiresManagedRemote => {
+            "远端 LSP 需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持"
+        }
         L10nKey::LspCapsuleUpdateRemoteServer => "更新远端服务",
         L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
         L10nKey::LspCapsuleDisableWorkspace => "为此工作区停用 LSP",
@@ -2941,6 +2951,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContentReadFailed => "无法读取此文件的两个版本，已显示行级差异。",
         L10nKey::DiffContentRemoteUnsupported => {
             "此远程 Host 无法发送文件版本，内容感知视图不可用；请更新该 Host 上的 lyrel-server，或继续使用行级差异。"
+        }
+        L10nKey::DiffContentRequiresManagedRemote => {
+            "内容感知视图需要托管远程工作区（lyrel-server），已显示行级差异。"
         }
         L10nKey::DiffContentMinimal => "精简",
         L10nKey::DiffContentFull => "完整",

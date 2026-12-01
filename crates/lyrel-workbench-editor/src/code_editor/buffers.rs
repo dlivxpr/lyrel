@@ -418,7 +418,7 @@ impl EditorBuffers {
 
     /// Loading is host-bound; the target guard runs before allocating a buffer.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn open<E: 'static>(
+    pub(super) fn open<E: gpui_kit::EventEmitter<super::EditorPanelEvent> + 'static>(
         &mut self,
         host: SharedHost,
         path: &Path,
@@ -586,7 +586,7 @@ impl EditorBuffers {
         place_cursor(input, position, CURSOR_SCROLL_ATTEMPTS, window, cx);
     }
 
-    pub fn install<E: 'static>(
+    pub fn install<E: gpui_kit::EventEmitter<super::EditorPanelEvent> + 'static>(
         &mut self,
         host: SharedHost,
         loaded: Loaded,
@@ -780,7 +780,7 @@ impl EditorBuffers {
     }
 
     /// 数据库读取视图在所属 Host 建立，文档拥有并在关闭时释放它。
-    fn create_sqlite<E: 'static>(
+    fn create_sqlite<E: gpui_kit::EventEmitter<super::EditorPanelEvent> + 'static>(
         &mut self,
         host: SharedHost,
         sqlite: LoadedSqlite,
@@ -799,6 +799,11 @@ impl EditorBuffers {
         document.update(cx, |document, cx| document.start(window, cx));
         let sub = cx.observe(&view, |_, _, cx| cx.notify());
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        let doc_sub = cx.subscribe(&document, |_, _, event, cx| match event {
+            super::sqlite_document::SqliteDocumentEvent::UpdateRemoteServer(host_id) => {
+                cx.emit(super::EditorPanelEvent::UpdateRemoteServer(*host_id));
+            }
+        });
         let wrap = cx
             .global::<lyrel_ui_base::config::Config>()
             .editor_soft_wrap;
@@ -835,7 +840,7 @@ impl EditorBuffers {
             popups: None,
             pending_lsp_edits: Vec::new(),
             _sub: sub,
-            _edits_sub: None,
+            _edits_sub: Some(doc_sub),
             _observe: observe,
         });
         id
@@ -2045,6 +2050,7 @@ fn load_book_candidate(
     match book_document::load(h, path.to_path_buf(), meta) {
         Ok(BookOpen::Book(book)) if book.is_ready() => Ok(Some(Loaded::Book(*book))),
         Ok(BookOpen::Book(_)) | Ok(BookOpen::NotEpub(_)) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
         Err(error) => Err(book_read_error(path, error)),
     }
 }

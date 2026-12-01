@@ -13,9 +13,9 @@ use std::sync::Arc;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, FocusTrapElement as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, rems,
+    AnyElement, App, Context, ElementId, EntityId, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rems,
 };
 use lyrel_core::host::Entry;
 use lyrel_ui_base::host_ops::{HostId, HostOps, SharedHost};
@@ -25,6 +25,25 @@ use lyrel_workbench_editor::code_editor::BufferId;
 
 use crate::core::group_key::{GroupId, GroupKey};
 use crate::ui::app::LyrelApp;
+
+/// Which entries a [`RemoteDirectoryBrowser`] displays and allows confirming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserMode {
+    /// Directory picker: shows only real subdirectories and confirms `current`.
+    DirectoriesOnly,
+    /// Image picker: shows subdirectories plus supported image files and
+    /// confirms `selected_file`.
+    ImageFiles,
+}
+
+fn is_supported_image_file(name: &str) -> bool {
+    let path = Path::new(name);
+    lyrel_workbench_editor::code_editor::markdown::images::ImageFormat::from_extension(path)
+        .is_some()
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
 
 /// State for a single Host-backed read-only remote directory browser overlay.
 ///
@@ -38,6 +57,8 @@ pub(crate) struct RemoteDirectoryBrowser {
     pub(crate) current: PathBuf,
     /// Remote home directory reported by the host when connected, if known.
     pub(crate) home: Option<PathBuf>,
+    pub(crate) mode: BrowserMode,
+    pub(crate) selected_file: Option<PathBuf>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
@@ -63,6 +84,8 @@ impl RemoteDirectoryBrowser {
             connection,
             current: start,
             home,
+            mode: BrowserMode::DirectoriesOnly,
+            selected_file: None,
             entries: Vec::new(),
             loading: true,
             error: None,
@@ -70,6 +93,11 @@ impl RemoteDirectoryBrowser {
             focus,
             return_focus,
         }
+    }
+
+    pub(crate) fn with_mode(mut self, mode: BrowserMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub(crate) fn windows_paths(&self) -> bool {
@@ -82,6 +110,18 @@ impl RemoteDirectoryBrowser {
         !self.loading && self.error.is_none()
     }
 
+    pub(crate) fn can_confirm(&self) -> bool {
+        self.ready()
+            && match self.mode {
+                BrowserMode::DirectoriesOnly => true,
+                BrowserMode::ImageFiles => self.selected_file.is_some(),
+            }
+    }
+
+    pub(crate) fn select_file(&mut self, path: PathBuf) {
+        self.selected_file = Some(path);
+    }
+
     pub(crate) fn parent(&self) -> Option<PathBuf> {
         host_parent(&self.current, self.windows_paths())
     }
@@ -89,6 +129,7 @@ impl RemoteDirectoryBrowser {
     pub(crate) fn begin_navigation(&mut self, target: PathBuf, token: u64) {
         self.token = token;
         self.current = target;
+        self.selected_file = None;
         self.loading = true;
         self.error = None;
     }
@@ -109,9 +150,23 @@ impl RemoteDirectoryBrowser {
             Ok(mut entries) => {
                 self.loading = false;
                 self.error = None;
-                // Read-only directory browser: show only real subdirectories.
-                entries.retain(|entry| entry.is_dir && !entry.is_symlink);
-                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                self.selected_file = None;
+                match self.mode {
+                    BrowserMode::DirectoriesOnly => {
+                        // Read-only directory browser: show only real subdirectories.
+                        entries.retain(|entry| entry.is_dir && !entry.is_symlink);
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                    }
+                    BrowserMode::ImageFiles => {
+                        entries.retain(|entry| {
+                            !entry.is_symlink
+                                && (entry.is_dir || is_supported_image_file(&entry.name))
+                        });
+                        entries.sort_by(|a, b| {
+                            b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name))
+                        });
+                    }
+                }
                 self.entries = entries;
             }
             Err(error) => {
@@ -159,8 +214,13 @@ pub(crate) fn host_parent(path: &Path, windows_paths: bool) -> Option<PathBuf> {
 /// (`SettingsWindow` or `LyrelApp`).
 pub(crate) struct RemoteDirBrowserCallbacks<V: 'static> {
     pub(crate) on_browse: Rc<dyn Fn(&mut V, PathBuf, &mut Window, &mut Context<V>)>,
+    pub(crate) on_select_file: Option<Rc<dyn Fn(&mut V, PathBuf, &mut Window, &mut Context<V>)>>,
     pub(crate) on_cancel: Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>,
     pub(crate) on_confirm: Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>,
+    pub(crate) secondary_action: Option<(
+        &'static str,
+        Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>,
+    )>,
 }
 
 /// Render the shared remote directory browser dialog overlay.
@@ -293,34 +353,50 @@ pub(crate) fn render_remote_directory_overlay<V: 'static>(
                     .child(t(L10nKey::SftpEmptyDirectory)),
             );
         }
+        let selected_bg = cx.theme().list_active;
         for entry in &browser.entries {
             let name = entry.name.clone();
             let child = browser.connection.join(&browser.current, &entry.name);
+            let is_dir = entry.is_dir;
+            let is_selected = !is_dir && browser.selected_file.as_ref() == Some(&child);
             let on_browse = callbacks.on_browse.clone();
+            let on_select = callbacks.on_select_file.clone();
+            let label = if is_dir {
+                format!("{name}/")
+            } else {
+                name.clone()
+            };
+            let mut row = h_flex()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "{id_prefix}-entry-{name}"
+                ))))
+                .test_support()
+                .items_center()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(fg)
+                .hover(move |s| s.bg(hover));
+            if is_selected {
+                row = row.bg(selected_bg).font_weight(FontWeight::MEDIUM);
+            }
             list = list.child(
-                h_flex()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "{id_prefix}-entry-{name}"
-                    ))))
-                    .test_support()
-                    .items_center()
-                    .h(px(26.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_color(fg)
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(rems(12. / 16.))
-                            .child(format!("{name}/")),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(12. / 16.))
+                        .child(label),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if is_dir {
                         on_browse(this, child.clone(), window, cx);
-                    })),
+                    } else if let Some(on_select) = &on_select {
+                        on_select(this, child.clone(), window, cx);
+                    }
+                })),
             );
         }
         body = body.child(list);
@@ -328,37 +404,51 @@ pub(crate) fn render_remote_directory_overlay<V: 'static>(
 
     let on_cancel_btn = callbacks.on_cancel.clone();
     let on_confirm_btn = callbacks.on_confirm.clone();
-    let footer = h_flex()
-        .flex_1()
-        .child(
+    let can_confirm = browser.can_confirm();
+    let mut footer = h_flex().flex_1().gap(px(8.)).child(
+        crate::ui::dialog::button(
+            id("cancel"),
+            t(L10nKey::Cancel),
+            crate::ui::dialog::Tone::Secondary,
+            true,
+            sf,
+            cx,
+            cx.listener(move |this, _, window, cx| {
+                on_cancel_btn(this, window, cx);
+            }),
+        )
+        .test_support(),
+    );
+    if let Some((secondary_label, on_secondary)) = callbacks.secondary_action {
+        footer = footer.child(
             crate::ui::dialog::button(
-                id("cancel"),
-                t(L10nKey::Cancel),
+                id("secondary"),
+                secondary_label,
                 crate::ui::dialog::Tone::Secondary,
                 true,
                 sf,
                 cx,
                 cx.listener(move |this, _, window, cx| {
-                    on_cancel_btn(this, window, cx);
-                }),
-            )
-            .test_support(),
-        )
-        .child(div().flex_1())
-        .child(
-            crate::ui::dialog::button(
-                id("confirm"),
-                confirm_label,
-                crate::ui::dialog::Tone::Primary,
-                ready,
-                sf,
-                cx,
-                cx.listener(move |this, _, window, cx| {
-                    on_confirm_btn(this, window, cx);
+                    on_secondary(this, window, cx);
                 }),
             )
             .test_support(),
         );
+    }
+    let footer = footer.child(div().flex_1()).child(
+        crate::ui::dialog::button(
+            id("confirm"),
+            confirm_label,
+            crate::ui::dialog::Tone::Primary,
+            can_confirm,
+            sf,
+            cx,
+            cx.listener(move |this, _, window, cx| {
+                on_confirm_btn(this, window, cx);
+            }),
+        )
+        .test_support(),
+    );
 
     let on_cancel_key = callbacks.on_cancel;
     let on_confirm_key = callbacks.on_confirm;
@@ -414,15 +504,27 @@ pub(crate) enum RemoteDirPurpose {
     SetGroupFolder(GroupId),
     EditorSaveAs { id: BufferId },
     NewWorkspaceInitialDir,
+    MarkdownInsertImage { id: BufferId, editor: EntityId },
 }
 
 impl RemoteDirPurpose {
+    fn mode(self) -> BrowserMode {
+        match self {
+            Self::MarkdownInsertImage { .. } => BrowserMode::ImageFiles,
+            Self::OpenFolderAsGroup
+            | Self::SetGroupFolder(_)
+            | Self::EditorSaveAs { .. }
+            | Self::NewWorkspaceInitialDir => BrowserMode::DirectoriesOnly,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::OpenFolderAsGroup => t(L10nKey::CmdOpenFolderAsGroup),
             Self::SetGroupFolder(_) => t(L10nKey::SidebarSetGroupFolder),
             Self::EditorSaveAs { .. } => t(L10nKey::EditorSaveAsAction),
             Self::NewWorkspaceInitialDir => t(L10nKey::RemoteDirChooseFolder),
+            Self::MarkdownInsertImage { .. } => t(L10nKey::MarkdownInsertImage),
         }
     }
 
@@ -432,6 +534,7 @@ impl RemoteDirPurpose {
             | Self::SetGroupFolder(_)
             | Self::EditorSaveAs { .. }
             | Self::NewWorkspaceInitialDir => t(L10nKey::RemoteDirChooseFolder),
+            Self::MarkdownInsertImage { .. } => t(L10nKey::MarkdownInsertImage),
         }
     }
 }
@@ -464,7 +567,8 @@ impl LyrelApp {
                 token,
                 focus.clone(),
                 window.focused(cx),
-            ),
+            )
+            .with_mode(purpose.mode()),
             purpose,
         });
         window.focus(&focus, cx);
@@ -531,6 +635,34 @@ impl LyrelApp {
         cx.notify();
     }
 
+    pub(crate) fn select_remote_dir_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(state) = self.remote_dir_browser.as_mut() {
+            state.browser.select_file(path);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remote_image_browser_upload_local(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.remote_dir_browser.take() else {
+            return;
+        };
+        if let Some(handle) = state.browser.return_focus {
+            window.focus(&handle, cx);
+        }
+        if let RemoteDirPurpose::MarkdownInsertImage { id, editor } = state.purpose
+            && let Some(resources) = self.editor.read(cx).markdown_resources(id)
+        {
+            resources.update(cx, |host, cx| {
+                host.prompt_local_image(editor, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_remote_dir_browser(
         &mut self,
         window: &mut Window,
@@ -539,10 +671,12 @@ impl LyrelApp {
         let Some(state) = self.remote_dir_browser.as_ref() else {
             return;
         };
-        if !state.browser.ready() {
+        if !state.browser.can_confirm() {
             return;
         }
         let directory = state.browser.current.clone();
+        let selected_file = state.browser.selected_file.clone();
+        let connection = state.browser.connection.clone();
         let purpose = state.purpose;
         if !state.browser.is_connection_live(cx) {
             self.remote_dir_browser = None;
@@ -572,6 +706,15 @@ impl LyrelApp {
             RemoteDirPurpose::NewWorkspaceInitialDir => {
                 self.switcher_form_set_directory(Some(directory), window, cx);
             }
+            RemoteDirPurpose::MarkdownInsertImage { id, editor } => {
+                if let Some(path) = selected_file
+                    && let Some(resources) = self.editor.read(cx).markdown_resources(id)
+                {
+                    resources.update(cx, |host, cx| {
+                        host.import_remote_image(editor, connection, path, cx);
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -581,6 +724,17 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let state = self.remote_dir_browser.as_ref()?;
+        let secondary_action =
+            matches!(state.purpose, RemoteDirPurpose::MarkdownInsertImage { .. }).then(|| {
+                (
+                    t(L10nKey::MarkdownInsertImageFromLocal),
+                    Rc::new(
+                        |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.remote_image_browser_upload_local(window, cx);
+                        },
+                    ) as Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>,
+                )
+            });
         Some(render_remote_directory_overlay(
             &state.browser,
             "remote-directory",
@@ -590,12 +744,16 @@ impl LyrelApp {
                 on_browse: Rc::new(|this: &mut Self, target, window, cx| {
                     this.browse_remote_dir(target, window, cx);
                 }),
+                on_select_file: Some(Rc::new(|this: &mut Self, path, _window, cx| {
+                    this.select_remote_dir_file(path, cx);
+                })),
                 on_cancel: Rc::new(|this: &mut Self, window, cx| {
                     this.cancel_remote_dir_browser(window, cx);
                 }),
                 on_confirm: Rc::new(|this: &mut Self, window, cx| {
                     this.confirm_remote_dir_browser(window, cx);
                 }),
+                secondary_action,
             },
             cx,
         ))

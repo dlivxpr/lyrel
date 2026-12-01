@@ -83,7 +83,7 @@ fn meta_from_entry(e: &SftpEntry) -> Meta {
             secs: e.mtime as i64,
             nanos: 0,
         }),
-        readonly: false,
+        readonly: e.permissions != 0 && (e.permissions & 0o222) == 0,
     }
 }
 
@@ -138,6 +138,13 @@ impl Host for SftpHost {
         match self.op(SftpOp::Realpath { path: rpath(p) })? {
             SftpOpResult::Link(resolved) => Ok(PathBuf::from(resolved)),
             _ => Err(unexpected("Realpath")),
+        }
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        match self.op(SftpOp::Readlink { path: rpath(p) })? {
+            SftpOpResult::Link(target) => Ok(PathBuf::from(target)),
+            _ => Err(unexpected("Readlink")),
         }
     }
 
@@ -320,6 +327,29 @@ mod tests {
         });
         assert!(dir.is_dir);
         assert_eq!(dir.mtime, None, "an absent mtime crosses the wire as 0");
+    }
+
+    #[test]
+    fn meta_mapping_derives_readonly_from_posix_permissions() {
+        let entry = |kind, permissions| SftpEntry {
+            name: "item".into(),
+            kind,
+            size: 10,
+            mtime: 0,
+            permissions,
+            target_is_dir: false,
+        };
+        assert!(!meta_from_entry(&entry(SftpEntryKind::File, 0o100644)).readonly);
+        assert!(!meta_from_entry(&entry(SftpEntryKind::File, 0o100600)).readonly);
+        assert!(meta_from_entry(&entry(SftpEntryKind::File, 0o100444)).readonly);
+        assert!(meta_from_entry(&entry(SftpEntryKind::File, 0o100400)).readonly);
+        assert!(meta_from_entry(&entry(SftpEntryKind::File, 0o100000)).readonly);
+        assert!(!meta_from_entry(&entry(SftpEntryKind::Dir, 0o40755)).readonly);
+        assert!(meta_from_entry(&entry(SftpEntryKind::Dir, 0o40555)).readonly);
+        assert!(
+            !meta_from_entry(&entry(SftpEntryKind::File, 0)).readonly,
+            "absent permissions (0) must not mark the entry readonly"
+        );
     }
 
     #[test]

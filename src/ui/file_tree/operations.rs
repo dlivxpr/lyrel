@@ -1,14 +1,6 @@
 use super::*;
-use gpui_kit::{ClipboardEntry, ClipboardItem, Global, Modifiers};
-
-/// The clipboard owns the source connection, not the currently focused tab.
-/// Matching the actual clipboard item retires this payload after external copy.
-struct FileClipboard {
-    item: ClipboardItem,
-    source: SharedHost,
-    paths: Vec<PathBuf>,
-}
-impl Global for FileClipboard {}
+use gpui_kit::Modifiers;
+use lyrel_ui_base::file_drag::FileClipboard;
 
 impl FileTree {
     pub(super) fn select(&mut self, path: &Path, modifiers: Modifiers, cx: &mut Context<Self>) {
@@ -46,54 +38,11 @@ impl FileTree {
     }
 
     pub(crate) fn copy_file_paths(source: SharedHost, paths: Vec<PathBuf>, cx: &mut App) {
-        let item = if source.id().is_local() && !cfg!(windows) {
-            ClipboardItem {
-                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
-                    paths.clone().into(),
-                ))],
-            }
-        } else {
-            // GPUI's Windows writer drops ExternalPaths. Use its supported
-            // metadata-bearing string there, retaining the exact source Host.
-            // Remote paths must never become local ExternalPaths either.
-            ClipboardItem::new_string_with_metadata(
-                paths
-                    .iter()
-                    .map(|path| path.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                format!("lyrel-file-copy:{}", uuid::Uuid::new_v4()),
-            )
-        };
-        cx.set_global(FileClipboard {
-            item: item.clone(),
-            source,
-            paths,
-        });
-        cx.write_to_clipboard(item);
+        FileClipboard::write(source, paths, cx);
     }
 
     pub(crate) fn clipboard(cx: &App) -> Option<(SharedHost, Vec<PathBuf>)> {
-        let item = cx.read_from_clipboard()?;
-        if let Some(payload) = cx.try_global::<FileClipboard>()
-            && item == payload.item
-        {
-            return Some((payload.source.clone(), payload.paths.clone()));
-        }
-        let paths: Vec<_> = item
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
-                _ => None,
-            })
-            .flatten()
-            .cloned()
-            .collect();
-        if paths.is_empty() {
-            return None;
-        }
-        Some((HostRegistry::lookup(cx, HostId::LOCAL)?, paths))
+        FileClipboard::read(cx)
     }
 
     pub(crate) fn can_paste(cx: &App) -> bool {
