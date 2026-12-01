@@ -227,12 +227,9 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
                 .flat_map(|w| w.tabs.iter())
                 .flat_map(|t| t.root.pane_ids()),
         );
-        // And the pane list, not only the panes some tab currently stands on.
-        // The two disagree while a window is between layouts — a pane whose
-        // tab has been taken down and not yet put back is still a pane the
-        // tree knows about — and the cost of being wrong is asymmetric: an
-        // extra file is swept a tick later, a missing one is somebody's
-        // terminal.
+        // A live, recently closed, or reserved reopen layout owns these
+        // pane records. Accepted layouts still name the predecessors until
+        // their successor panes are registered by PaneReplace.
         ids.extend(machine.panes.iter().map(|p| p.id));
     }
     ids
@@ -299,20 +296,19 @@ fn store_scrollback_now(registry: &Registry) {
 
 /// Turn a client's restore request into the screen its new pane opens with.
 ///
-/// The snapshot is dropped as it is handed out. It has been folded into a live
-/// pane's ring, which is where it will be persisted from now on — under that
-/// pane's own id — and a copy left behind could only ever be used to restore
-/// the same screen into a second pane.
+/// Ordinary restores consume the stored copy. A reopened tab's predecessor
+/// remains the durable fallback until PaneReplace transfers its layout slot
+/// to the successor, after which the normal sweep can reclaim the old copy.
 fn restored_screen(
     request: crate::daemon::protocol::RestoreFrom,
 ) -> Option<crate::daemon::pane::Restore> {
     let (segments, title) = crate::daemon::scrollback::load(request.pane_id)?;
-    // Dropped either way — this is the one request that will ever be made about
-    // this pane, so nothing is served by keeping the file past it. What the
-    // emptiness check decides is whether a *restore* happened, not whether the
-    // file stays: a snapshot holding nothing is not a screen to hand over, but
-    // it is still a file nobody will read again.
-    crate::daemon::scrollback::forget(request.pane_id);
+    if !crate::core::machine::observed_store()
+        .and_then(|store| store.pane(request.pane_id))
+        .is_some_and(|pane| pane.reopening)
+    {
+        crate::daemon::scrollback::forget(request.pane_id);
+    }
     if !crate::daemon::pane::has_restorable_output(&segments) {
         return None;
     }

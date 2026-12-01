@@ -26,9 +26,9 @@ impl MachineStore {
         let live = self.seed_is_live(pane.pane);
         self.mutate(origin, |m| {
             if let Some(id) = id
-                && m.workspaces
-                    .iter()
-                    .any(|w| w.tabs.iter().any(|t| t.id == id))
+                && m.workspaces.iter().any(|w| {
+                    w.tabs.iter().any(|t| t.id == id) || w.closed.iter().any(|c| c.tab.id == id)
+                })
             {
                 return Err(refuse(format!("tab {id} already exists")));
             }
@@ -118,6 +118,7 @@ impl MachineStore {
             ws.closed.push(ClosedTab {
                 tab: closed,
                 closed_at: now,
+                reopening_since: None,
             });
             let mut deltas = vec![(
                 workspace,
@@ -159,20 +160,8 @@ impl MachineStore {
         })
     }
 
-    /// Take a closed tab back off the workspace's list: the one named, or the
-    /// most recently closed. `None` when there is nothing (left) to reopen.
-    ///
-    /// The tab does not go back into the workspace here. The client that asked
-    /// rebuilds it — every pane a fresh shell opening on its predecessor's
-    /// screen — and pushes it as the new tab it then is, under the same id.
-    ///
-    /// The records stay in the pane list until that push lands, and past it:
-    /// a record is what keeps the sweeps off a pane's stored screen, and the
-    /// screen is read when the successor spawns, which for a remote pane can
-    /// be a round trip after this answers. The next close collects them.
-    ///
-    /// Also trims the list, so an entry that has aged out is never handed back.
-    /// The second half of the answer is the panes that trim dropped.
+    /// Reserve one reopen per workspace. The bounded reservation continues
+    /// to reference every predecessor until the original layout is accepted.
     pub fn tab_reopen(
         &self,
         workspace: WorkspaceId,
@@ -192,13 +181,25 @@ impl MachineStore {
             let ws = find_workspace(m, workspace)?;
             let at = match tab {
                 Some(id) => ws.closed.iter().rposition(|c| c.tab.id == id),
-                None => ws.closed.len().checked_sub(1),
+                None => ws
+                    .closed
+                    .iter()
+                    .position(|c| c.reopening_since.is_some())
+                    .or_else(|| ws.closed.len().checked_sub(1)),
             };
             let Some(at) = at else {
                 return Ok(((None, dropped), Vec::new()));
             };
-            let entry = ws.closed.remove(at);
-            let ids = entry.tab.root.pane_ids();
+            if ws.closed[at].reopening_since.is_none()
+                && ws.closed.iter().any(|c| c.reopening_since.is_some())
+            {
+                return Err(refuse("another closed tab is already being reopened"));
+            }
+            let entry = &mut ws.closed[at];
+            entry.reopening_since.get_or_insert(now);
+            let tab = entry.tab.clone();
+            let closed_at = entry.closed_at;
+            let ids = tab.root.pane_ids();
             let panes = m
                 .panes
                 .iter()
@@ -206,11 +207,51 @@ impl MachineStore {
                 .cloned()
                 .collect();
             let reopened = ReopenedTab {
-                tab: entry.tab,
-                closed_at: entry.closed_at,
+                tab,
+                closed_at,
                 panes,
             };
             Ok(((Some(reopened), dropped), Vec::new()))
+        })
+    }
+
+    pub fn tab_accept_reopen(
+        &self,
+        workspace: WorkspaceId,
+        tab: TabId,
+        at: usize,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<Tab> {
+        self.mutate(origin, |m| {
+            let ws = find_workspace(m, workspace)?;
+            if let Some(open) = ws.tabs.iter().find(|t| t.id == tab) {
+                return Ok((open.clone(), Vec::new()));
+            }
+            let closed = ws
+                .closed
+                .iter()
+                .position(|c| c.tab.id == tab && c.reopening_since.is_some())
+                .ok_or_else(|| {
+                    not_found(format!("workspace {workspace} has no reserved tab {tab}"))
+                })?;
+            let restored = ws.closed.remove(closed).tab;
+            let at = at.min(ws.tabs.len());
+            ws.tabs.insert(at, restored.clone());
+            ws.active_tab = Some(tab);
+            for record in m.panes.iter_mut().filter(|p| restored.root.contains(p.id)) {
+                record.reopening = true;
+            }
+            let deltas = vec![
+                (
+                    workspace,
+                    LayoutDelta::TabCreated {
+                        at,
+                        tab: restored.clone(),
+                    },
+                ),
+                (workspace, LayoutDelta::ActiveTabChanged { tab }),
+            ];
+            Ok((restored, deltas))
         })
     }
 

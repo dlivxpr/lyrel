@@ -15,6 +15,7 @@ use lyrel_ui_base::session::{
 #[derive(Default)]
 pub(crate) struct SessionLifecycle {
     closed: Vec<SessionTab>,
+    reopening: bool,
 }
 
 impl SessionLifecycle {
@@ -32,6 +33,14 @@ impl SessionLifecycle {
 
     pub(crate) fn newest_closed(&self) -> Option<&SessionTab> {
         self.closed.last()
+    }
+
+    pub(crate) fn begin_reopen(&mut self) -> bool {
+        !std::mem::replace(&mut self.reopening, true)
+    }
+
+    pub(crate) fn finish_reopen(&mut self) {
+        self.reopening = false;
     }
 
     pub(crate) fn host_changed(&mut self, previous: HostId, next: HostId) {
@@ -168,12 +177,17 @@ pub(crate) enum WindowDeparture {
 pub(crate) fn depart_window(
     owner: WorkspaceId,
     tabs: &TabSet,
+    session: &SessionLifecycle,
     departure: WindowDeparture,
     cx: &mut App,
 ) {
     let closing = matches!(departure, WindowDeparture::Close);
     let answered = !closing || WorkspaceStore::machine_is_connected(cx, owner);
-    if tabs.is_empty() && answered && crate::ui::tree_sync::workspace_is_disposable(cx, owner) {
+    if tabs.is_empty()
+        && !session.reopening
+        && answered
+        && crate::ui::tree_sync::workspace_is_disposable(cx, owner)
+    {
         crate::ui::tree_sync::fire_workspace_op(cx, owner, |workspace| {
             lyrel_core::daemon::control::ControlRequest::WorkspaceRemove { workspace }
         });

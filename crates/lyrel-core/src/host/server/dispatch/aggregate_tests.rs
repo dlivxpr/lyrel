@@ -499,6 +499,7 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
             None,
         )
         .unwrap();
+    let other = store.tab_create(ws.id, None, seed(9), None, None).unwrap();
     let recorder = Arc::new(CloseRecorder {
         store: Arc::clone(&store),
         stopped: std::sync::Mutex::new(Vec::new()),
@@ -542,6 +543,39 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
     assert_eq!(reopened.tab.root.pane_ids(), vec![7, 8]);
     let cwds: Vec<_> = reopened.panes.iter().map(|p| p.cwd.as_deref()).collect();
     assert_eq!(cwds, vec![Some("/repo"), Some("/repo")]);
+
+    let second = client_with(Services {
+        machine: Some(Arc::clone(&store)),
+        attachments: Arc::new(AttachRegistry::default()),
+        panes: Some(recorder),
+    });
+    assert_eq!(
+        second
+            .call(ControlRequest::TabClose {
+                workspace: ws.id,
+                tab: other.id,
+            })
+            .unwrap(),
+        ReplyOk::Panes(vec![9]),
+        "closing B cannot collect A's panes while A is being reopened"
+    );
+
+    let accepted = client
+        .call(ControlRequest::TabAcceptReopen {
+            workspace: ws.id,
+            tab: tab.id,
+            at: 0,
+        })
+        .unwrap();
+    assert_eq!(accepted, ReplyOk::TabTree(Box::new(reopened.tab.clone())));
+    let ReplyOk::MachineTree(machine) = second.call(ControlRequest::MachineGet).unwrap() else {
+        panic!("expected a fresh machine tree");
+    };
+    assert_eq!(machine.workspaces[0].tabs, vec![reopened.tab]);
+    assert_eq!(
+        machine.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![7, 8]
+    );
 
     let again = client
         .call(ControlRequest::TabReopen {
