@@ -76,6 +76,8 @@ pub enum FileList {
     /// walk would be all caches and downloads.
     #[default]
     NoRoots,
+    /// The workspace's remote host is not connected right now.
+    Disconnected,
     /// The first walk of these folders has not come back yet.
     Indexing,
     /// The host could not walk them.

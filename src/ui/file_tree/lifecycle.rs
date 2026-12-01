@@ -333,13 +333,7 @@ impl FileTree {
         let Some(generation) = self.begin_file_index(&key) else {
             return;
         };
-        // Only this computer's home is known here, and it is the common case:
-        // a fresh local tab starts there.
-        let home = host
-            .id()
-            .is_local()
-            .then(|| std::env::var_os("HOME").map(PathBuf::from))
-            .flatten();
+        let home = crate::ui::desktop_lookups::home_for_host(cx, host.id());
         let cwds = key.cwds().to_vec();
         #[cfg(test)]
         let landing_host = InstanceTicket::of(&host);

@@ -1992,7 +1992,10 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
         .update(cx, |_, window, cx| {
             let panel = cx.new(|cx| EditorPanelState::new(window, cx));
             cx.subscribe(&panel, move |_, _, ev: &EditorPanelEvent, _| {
-                if let EditorPanelEvent::OpenLocationAt { path, line, column } = ev {
+                if let EditorPanelEvent::OpenLocationAt {
+                    path, line, column, ..
+                } = ev
+                {
                     opened_clone
                         .lock()
                         .unwrap()
@@ -4076,7 +4079,12 @@ fn open_panel_with_files(
             cx.subscribe(
                 &panel,
                 move |_, _, event: &crate::code_editor::EditorPanelEvent, _| match event {
-                    crate::code_editor::EditorPanelEvent::OpenLocationAt { path, line, column } => {
+                    crate::code_editor::EditorPanelEvent::OpenLocationAt {
+                        path,
+                        line,
+                        column,
+                        ..
+                    } => {
                         events_sub.lock().unwrap().push(NavEvent::OpenLocationAt {
                             path: path.clone(),
                             line: *line,
@@ -5416,6 +5424,70 @@ fn f12_on_definition_pivots_to_instant_find_usages(cx: &mut TestAppContext) {
         }
         other => panic!("expected F12 on call site to jump to definition, got {other:?}"),
     }
+}
+
+#[gpui_kit::test]
+fn remote_lsp_root_discovery_excludes_remote_home_with_git_marker(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_review_test_env(cx, |_| {});
+
+    let remote_dir = canonical_tempdir();
+    let remote_backing = remote_dir.path().to_path_buf();
+    std::fs::create_dir_all(remote_backing.join("home").join("alice").join(".git")).unwrap();
+    std::fs::create_dir_all(remote_backing.join("home").join("alice").join("notes")).unwrap();
+    let py_src = "x = 1\n";
+    std::fs::write(
+        remote_backing
+            .join("home")
+            .join("alice")
+            .join("notes")
+            .join("n.py"),
+        py_src,
+    )
+    .unwrap();
+
+    let remote_id = HostId::from_connection_key("ssh://remote-home-lsp-524");
+    let remote_host = FileHost::mapped(remote_id, &remote_backing);
+    let remote_home = PathBuf::from("/home/alice");
+    let remote_file = PathBuf::from("/home/alice/notes/n.py");
+    let expected_root = PathBuf::from("/home/alice/notes");
+
+    cx.update(|cx| {
+        lyrel_ui_base::desktop_lookups::publish_remote_home(
+            cx,
+            remote_id,
+            Some(remote_home.clone()),
+        );
+    });
+
+    let (_win, _panel, _code, _ids, _events) = open_panel_with_files(
+        cx,
+        remote_host.clone(),
+        vec![expected_root.clone()],
+        vec![(remote_file.clone(), "python", py_src.to_string())],
+    );
+
+    pump_until(cx, |cx| {
+        cx.update(|cx| {
+            cx.try_global::<LspStore>()
+                .and_then(|s| s.docs.get(&DocKey::new(remote_id, remote_file.clone())))
+                .is_some_and(|d| d.workspace_root.is_some())
+        })
+    });
+    let discovered = cx.update(|cx| {
+        LspStore::workspace_snapshot(remote_id, &remote_file, "python", cx)
+            .map(|s| s.workspace_root)
+    });
+
+    cx.update(|cx| {
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, remote_id, None);
+    });
+
+    assert_eq!(
+        discovered.as_ref(),
+        Some(&expected_root),
+        "remote LSP root discovery must exclude remote $HOME even when .git exists there"
+    );
 }
 
 #[gpui_kit::test]

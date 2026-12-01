@@ -130,8 +130,9 @@ impl LyrelApp {
         let Some((host, mut roots)) = self.project_roots(window, cx) else {
             return;
         };
-        let home = (roots.is_empty() && host.id().is_local())
-            .then(|| std::env::var_os("HOME").map(PathBuf::from))
+        let home = roots
+            .is_empty()
+            .then(|| crate::ui::desktop_lookups::home_for_host(cx, host.id()))
             .flatten();
         roots = browsable_roots(roots, home);
         // The mirror record must exist before the tree announces the roots it
@@ -278,49 +279,66 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .file_tree
-            .update(cx, |tree, cx| tree.reveal_path(path, cx))
+        let host_id = self.spawn_host(cx);
+        self.file_tree_show_on_host(host_id, path, window, cx);
+    }
+
+    /// [`Self::file_tree_show`] scoped to the link's owning host. A directory
+    /// link from a different host (such as a Native SSH pane inside a local
+    /// workspace) never reveals against the workspace's File Tree and never
+    /// hands a remote path to the local OS file manager.
+    pub(crate) fn file_tree_show_on_host(
+        &mut self,
+        host_id: lyrel_core::host::HostId,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_workspace_host = host_id == self.spawn_host(cx);
+        if on_workspace_host
+            && self
+                .file_tree
+                .update(cx, |tree, cx| tree.reveal_path(path, cx))
         {
-            // Outside every root the tree has nothing to show, and a panel
-            // that opened onto the wrong place would be worse than none. The
-            // desktop can take it from here — unless the directory is on
-            // another machine, where handing the name to a local file manager
-            // would open whatever this one keeps at that path, or nothing.
-            if self.can_spawn_locally(cx) {
-                // The OS association can fail to spawn like any other opener
-                // (#542): say so with the same words a failed file link uses.
-                if let Err(e) = lyrel_ui_base::desktop_file::open_file_path(path) {
-                    log::warn!("failed to open {}: {e}", path.display());
-                    window.notify_app(
-                        lyrel_ui_base::host_ops::failure(
-                            t_fmt(
-                                L10nKey::LinkFileOpenFailed,
-                                &[
-                                    ("path", &path.display().to_string()),
-                                    ("error", &e.to_string()),
-                                ],
-                            ),
-                            &e,
-                        ),
-                        cx,
-                    );
-                }
-            } else {
+            if !self.right_panel_open(cx) {
+                self.toggle_right_panel(cx);
+            }
+            self.set_right_panel_tab(lyrel_core::core::config::RightPanelTab::Files, window, cx);
+            return;
+        }
+        // Outside every root the tree has nothing to show, and a panel
+        // that opened onto the wrong place would be worse than none. The
+        // desktop can take it from here — unless the directory is on
+        // another machine, where handing the name to a local file manager
+        // would open whatever this one keeps at that path, or nothing.
+        if host_id.is_local() {
+            // The OS association can fail to spawn like any other opener
+            // (#542): say so with the same words a failed file link uses.
+            if let Err(e) = lyrel_ui_base::desktop_file::open_file_path(path) {
+                log::warn!("failed to open {}: {e}", path.display());
                 window.notify_app(
-                    t_fmt(
-                        L10nKey::LinkDirOutsideTree,
-                        &[("path", &path.display().to_string())],
+                    lyrel_ui_base::host_ops::failure(
+                        t_fmt(
+                            L10nKey::LinkFileOpenFailed,
+                            &[
+                                ("path", &path.display().to_string()),
+                                ("error", &e.to_string()),
+                            ],
+                        ),
+                        &e,
                     ),
                     cx,
                 );
             }
-            return;
+        } else {
+            window.notify_app(
+                t_fmt(
+                    L10nKey::LinkDirOutsideTree,
+                    &[("path", &path.display().to_string())],
+                ),
+                cx,
+            );
         }
-        if !self.right_panel_open(cx) {
-            self.toggle_right_panel(cx);
-        }
-        self.set_right_panel_tab(lyrel_core::core::config::RightPanelTab::Files, window, cx);
     }
 
     /// Types `@path` into the running agent's prompt, relative to the tree's

@@ -693,6 +693,7 @@ pub enum EditorPanelEvent {
     /// reference): open it in the editor at the 1-based source position,
     /// through the same shell path a `file.rs:12:5` link takes.
     OpenLocationAt {
+        host: SharedHost,
         path: PathBuf,
         line: u32,
         column: u32,

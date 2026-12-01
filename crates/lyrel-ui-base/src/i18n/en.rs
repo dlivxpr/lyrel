@@ -567,6 +567,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchFilesNoRootsHint => {
             "Files are found in the project your terminal is in. cd into one to search it."
         }
+        L10nKey::SearchFilesDisconnected => "Remote host disconnected",
+        L10nKey::SearchFilesDisconnectedHint => {
+            "Reconnect to this remote workspace to search its files."
+        }
         L10nKey::SearchFilesIndexing => "Indexing files…",
         L10nKey::SearchFilesFailed => "The project's files could not be listed.",
         L10nKey::SearchFilesGoToLine => "line {line}",
@@ -1968,6 +1972,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorLnCol => "Ln {line}, Col {column}",
         L10nKey::EditorToggleLineEnding => "Switch line endings between LF and CRLF",
         L10nKey::StatusRemoteHost => "Remote host {id}",
+        L10nKey::StatusRemoteConnected => "Connected",
+        L10nKey::StatusRemoteDegraded => "Degraded",
+        L10nKey::StatusRemoteDisconnected => "Disconnected",
         L10nKey::ProgramSource => "Program",
         L10nKey::ProgramIdle => "Idle",
         L10nKey::ProgramWorking => "Working",
@@ -3555,6 +3562,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteActionConnect => "Connect",
         L10nKey::RemoteActionRetry => "Retry",
         L10nKey::RemoteActionRemoveEntry => "Remove entry",
+        L10nKey::RemoteActionConfigureHosts => "Configure Hosts",
         L10nKey::RemoteNoConnectionDetails => {
             "This window is a workspace on {machine}, but lyrel has no connection details for it — check its SSH profile or ~/.ssh/config entry still exists."
         }
@@ -3665,6 +3673,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteMachineTreeUnexpectedReply => {
             "the server answered a machine tree with {reply}"
         }
+        L10nKey::RemoteWorkspaceAttachUnexpectedReply => {
+            "the server answered a workspace attach with {reply}"
+        }
         L10nKey::RemoteMismatchVersionFromExe => "{version} (from {exe})",
         L10nKey::AppNoRunningCodingAgent => {
             "No running coding agent found — start one (claude, codex, …) in a pane first."
@@ -3695,6 +3706,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SwitcherConnectToUse => "Connect to this machine to open a workspace on it.",
         L10nKey::SwitcherOrphanPanes => {
             "Background panes — shells still running outside any window:"
+        }
+        L10nKey::SwitcherRemoteOrphanPanes => {
+            "Remote background panes on {machine} — shells still running outside any window:"
         }
         L10nKey::SwitcherTabCount => "{n} tabs",
         L10nKey::SwitcherTabCountOne => "1 tab",
@@ -3737,6 +3751,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::IoReadOnly => "That location is read-only.",
         L10nKey::IoBusy => "Something else has it open.",
         L10nKey::IoTimedOut => "The machine did not answer in time.",
+        L10nKey::IoNotConnected => "The remote machine is not connected.",
+        L10nKey::IoBrokenPipe => "The connection was closed unexpectedly.",
+        L10nKey::IoConnectionReset => "The connection was reset by the remote host.",
+        L10nKey::IoConnectionRefused => "The remote host refused the connection.",
+        L10nKey::IoUnexpectedEof => "The connection ended before the response completed.",
         L10nKey::TreeWindowOpenedEmpty => {
             "The server never handed over this window's tabs, so it opened empty. Nothing was lost — they come back when it answers. If it doesn't, run \"Restart lyrel server\" from the command palette."
         }

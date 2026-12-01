@@ -167,6 +167,18 @@ pub fn route_label(cx: &App, host: &RemoteRef) -> String {
     }
 }
 
+/// In-memory label for a [`RemoteTarget`] suitable for render paths (never
+/// re-reads `~/.ssh/config` from disk).
+pub fn in_memory_target_label(cx: &App, target: &RemoteTarget) -> String {
+    match live_label(cx, target) {
+        Some(label) => label,
+        None => match target {
+            RemoteTarget::Profile { .. } => t(L10nKey::RemoteProfileGone).to_string(),
+            other => other.to_string(),
+        },
+    }
+}
+
 /// What the live config calls a target, reading memory only. Deliberately not
 /// `available_hosts`: `route_label` runs on the render path of every remote
 /// window (the workspace strip), and that listing re-reads `~/.ssh/config`

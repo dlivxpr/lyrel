@@ -585,6 +585,65 @@ pub fn tab_views_for(cx: &App, client_ws: WorkspaceId) -> Option<(Vec<TabView>, 
     Some((tab_views_of(ws, panes), ws.active_tab))
 }
 
+pub fn tab_views_for_machine(
+    cx: &App,
+    host: HostId,
+    machine_ws: WorkspaceId,
+) -> Option<(Vec<TabView>, Option<TabId>)> {
+    let machine = MachineMirrors::machine(cx, host)?;
+    let ws = machine.user_workspaces().find(|w| w.id == machine_ws)?;
+    Some((tab_views_of(ws, &machine.panes), ws.active_tab))
+}
+
+pub fn pane_ids_for_machine(cx: &App, host: HostId, machine_ws: WorkspaceId) -> Vec<u64> {
+    let Some(machine) = MachineMirrors::machine(cx, host) else {
+        return Vec::new();
+    };
+    let Some(ws) = machine.user_workspaces().find(|w| w.id == machine_ws) else {
+        return Vec::new();
+    };
+    ws.tabs.iter().flat_map(|tab| tab.root.pane_ids()).collect()
+}
+
+pub fn workspace_summary_for_machine(
+    cx: &App,
+    host: HostId,
+    machine_ws: WorkspaceId,
+) -> Option<(String, Option<String>)> {
+    let machine = MachineMirrors::machine(cx, host)?;
+    let ws = machine.user_workspaces().find(|w| w.id == machine_ws)?;
+    Some((
+        display_name_of(ws, &machine.panes),
+        subject_path_of(ws, &machine.panes),
+    ))
+}
+
+pub fn rename_workspace_in_mirror(
+    cx: &mut App,
+    host: HostId,
+    machine_ws: WorkspaceId,
+    name: Option<String>,
+) {
+    MachineMirrors::note_workspace_op(
+        cx,
+        host,
+        &ControlRequest::WorkspaceRename {
+            workspace: machine_ws,
+            name,
+        },
+    );
+}
+
+pub fn remove_workspace_from_mirror(cx: &mut App, host: HostId, machine_ws: WorkspaceId) {
+    MachineMirrors::note_workspace_op(
+        cx,
+        host,
+        &ControlRequest::WorkspaceRemove {
+            workspace: machine_ws,
+        },
+    );
+}
+
 fn local_view_of(cx: &App, id: WorkspaceId) -> Option<(&Workspace, &[PaneRecord])> {
     let machine = MachineMirrors::machine(cx, HostId::LOCAL)?;
     let ws = machine.user_workspaces().find(|w| w.id == id)?;

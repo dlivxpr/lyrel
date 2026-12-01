@@ -231,12 +231,18 @@ impl EditorPanelState {
     /// definition jump like any other.
     pub fn open_location_at(
         &mut self,
+        host: SharedHost,
         path: PathBuf,
         line: u32,
         column: u32,
         cx: &mut Context<Self>,
     ) {
-        cx.emit(EditorPanelEvent::OpenLocationAt { path, line, column });
+        cx.emit(EditorPanelEvent::OpenLocationAt {
+            host,
+            path,
+            line,
+            column,
+        });
     }
 
     /// Opens `path` with the cursor on a server's `position` — through the
@@ -258,11 +264,12 @@ impl EditorPanelState {
         if let Some(f) = open_buffer {
             let text = f.input.read(cx).text().clone();
             let character = convert::lsp_to_editor(&text, position, encoding).character;
-            self.open_location_at(path, position.line + 1, character + 1, cx);
+            self.open_location_at(f.host, path, position.line + 1, character + 1, cx);
             return;
         }
         // Not open: the column is converted against the file on `host` off the UI thread.
         let read_host = host.unwrap_or_else(lyrel_core::host::local::new);
+        let open_host = read_host.clone();
         let read_from = path.clone();
         let line = position.line as usize;
         cx.spawn_in(window, async move |editor, cx| {
@@ -279,7 +286,7 @@ impl EditorPanelState {
                 .await
                 .unwrap_or(position.character);
             let _ = editor.update(cx, |editor, cx| {
-                editor.open_location_at(path, position.line + 1, character + 1, cx);
+                editor.open_location_at(open_host, path, position.line + 1, character + 1, cx);
             });
         })
         .detach();
@@ -349,6 +356,7 @@ impl EditorPanelState {
             .or_else(|| f.path.parent().map(PathBuf::from))
             .unwrap_or_default();
         let host = f.host.clone();
+        let open_host = host.clone();
         let limits = self.instant_nav_limits;
 
         self.lsp_nav_task = None;
@@ -370,7 +378,13 @@ impl EditorPanelState {
             let _ = editor.update(cx, |editor, cx| match result.locations.as_slice() {
                 [] if !result.truncated => {}
                 [one] if !result.truncated => {
-                    editor.open_location_at(one.path.clone(), one.line + 1, one.column + 1, cx);
+                    editor.open_location_at(
+                        open_host,
+                        one.path.clone(),
+                        one.line + 1,
+                        one.column + 1,
+                        cx,
+                    );
                 }
                 many => {
                     let heading = if result.truncated {

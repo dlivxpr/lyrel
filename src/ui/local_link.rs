@@ -530,8 +530,11 @@ fn claim_blocking(client: &ControlClient, ws: WorkspaceId, claim: Claim) -> Clai
     }
     match client.call(ControlRequest::WorkspaceAttach { id: ws.to_string() }) {
         Ok(ReplyOk::Attached { took_over_from }) => ClaimOutcome::Attached { took_over_from },
-        Ok(other) => ClaimOutcome::Failed(format!("WorkspaceAttach answered {other:?}")),
-        Err(e) => ClaimOutcome::Failed(e.to_string()),
+        Ok(other) => ClaimOutcome::Failed(lyrel_ui_base::i18n::t_fmt(
+            lyrel_ui_base::i18n::L10nKey::RemoteWorkspaceAttachUnexpectedReply,
+            &[("reply", &format!("{other:?}"))],
+        )),
+        Err(e) => ClaimOutcome::Failed(lyrel_ui_base::host_ops::explain_io(&e)),
     }
 }
 

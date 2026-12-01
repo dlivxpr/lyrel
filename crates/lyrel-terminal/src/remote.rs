@@ -1256,10 +1256,14 @@ impl RemoteTerminal {
     }
 
     pub fn kill_pane_on(route: &PaneRoute, pane_id: u64) {
-        if let Ok(mut stream) = connect_routed(route) {
-            let _ = ClientMsg::Kill { pane_id }.encode(&mut stream);
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        }
+        let _ = Self::try_kill_pane_on(route, pane_id);
+    }
+
+    pub fn try_kill_pane_on(route: &PaneRoute, pane_id: u64) -> anyhow::Result<()> {
+        let mut stream = connect_routed(route)?;
+        ClientMsg::Kill { pane_id }.encode(&mut stream)?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
     }
 
     pub fn ensure_loopback_forward(

@@ -2292,13 +2292,7 @@ impl LspStore {
 
         // Off-UI-thread root discovery & host capability check.
         let path = buffer.path.clone();
-        let home = if host.id().is_local() {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-        } else {
-            None
-        };
+        let home = lyrel_ui_base::desktop_lookups::home_for_host(cx, host.id());
         cx.spawn(async move |cx| {
             let Some(outcome) = lyrel_ui_base::host_ops::off_thread(move || {
                 if !host.supports_lsp_process() {
