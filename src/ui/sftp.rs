@@ -1899,6 +1899,10 @@ impl LyrelApp {
         let menu_entry = entry.clone();
         let select_entry = entry.clone();
         let context_entry = entry.clone();
+        let drag_host = self
+            .sftp_editor_host(cx)
+            .map(|h| h.id())
+            .unwrap_or_else(|| self.spawn_host(cx));
         let drag_path = PathBuf::from(&entry.path);
         let drag_name = entry.name.clone();
         let drop_dir = entry.path.clone();
@@ -1956,7 +1960,11 @@ impl LyrelApp {
                 }),
             )
             .on_drag(
-                lyrel_ui_base::file_drag::RemotePathDrag { path: drag_path },
+                lyrel_ui_base::file_drag::RemotePathDrag {
+                    host: drag_host,
+                    path: drag_path,
+                    is_dir: dir_like,
+                },
                 move |_, _, _, cx| {
                     let name = drag_name.clone();
                     cx.new(|_| SftpDragGhost { name })
