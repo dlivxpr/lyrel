@@ -1803,7 +1803,7 @@ impl LyrelApp {
             );
 
         // Revealing a path only means anything on the machine the window is
-        // running on; a remote repository's paths are not this filesystem's.
+        // running on; on a remote repository, offer streaming Download instead.
         if repo.host == HostId::LOCAL {
             menu = menu.item(
                 PopupMenuItem::new(crate::ui::right_panel::reveal_label()).on_click({
@@ -1813,6 +1813,17 @@ impl LyrelApp {
                     }
                 }),
             );
+        } else {
+            menu = menu.item(PopupMenuItem::new(t(L10nKey::Download)).on_click({
+                let app = app.clone();
+                let host = repo.host;
+                let absolute = absolute.clone();
+                move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.download_remote_path(host, absolute.clone(), window, cx);
+                    });
+                }
+            }));
         }
 
         if let Some(op) = verb_op(RowVerb::Discard, group, vec![entry.path.clone()]) {

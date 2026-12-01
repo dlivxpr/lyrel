@@ -1586,4 +1586,170 @@ mod tests {
             "clicking the RouteLost recovery button must open Settings"
         );
     }
+
+    #[gpui_kit::test]
+    fn remote_checkout_view_files_reveals_repo_in_files_panel(cx: &mut TestAppContext) {
+        use lyrel_ui_base::host_ops::{Entry, Host, HostId, Meta, Output, SearchHit, WatchSub};
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::session::{
+            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        struct RemoteLocalMirrorHost {
+            id: HostId,
+            inner: lyrel_ui_base::host_ops::SharedHost,
+        }
+        impl Host for RemoteLocalMirrorHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                self.inner.separator()
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                self.inner.is_absolute(p)
+            }
+            fn read_dir(&self, dir: &Path, root: Option<&Path>) -> std::io::Result<Vec<Entry>> {
+                self.inner.read_dir(dir, root)
+            }
+            fn stat(&self, p: &Path) -> std::io::Result<Meta> {
+                self.inner.stat(p)
+            }
+            fn read_file(&self, p: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+                self.inner.read_file(p, max_bytes)
+            }
+            fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.canonicalize(p)
+            }
+            fn search(
+                &self,
+                roots: &[PathBuf],
+                query: &str,
+                limit: usize,
+                max_dirs: usize,
+                show_hidden: bool,
+            ) -> std::io::Result<Vec<SearchHit>> {
+                self.inner
+                    .search(roots, query, limit, max_dirs, show_hidden)
+            }
+            fn search_content(
+                &self,
+                roots: &[PathBuf],
+                query: &lyrel_core::host::ContentQuery,
+                limits: &lyrel_core::host::ContentLimits,
+            ) -> std::io::Result<lyrel_core::host::ContentResults> {
+                self.inner.search_content(roots, query, limits)
+            }
+            fn write_file(&self, p: &Path, bytes: &[u8]) -> std::io::Result<Meta> {
+                self.inner.write_file(p, bytes)
+            }
+            fn create_file_new(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.create_file_new(p)
+            }
+            fn create_dir(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.create_dir(p, recursive)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn remove(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.remove(p, recursive)
+            }
+            fn repo_root(&self, p: &Path) -> std::io::Result<Option<PathBuf>> {
+                self.inner.repo_root(p)
+            }
+            fn git(&self, cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
+                self.inner.git(cwd, args)
+            }
+            fn shells(&self) -> std::io::Result<lyrel_core::host::ShellInventory> {
+                self.inner.shells()
+            }
+            fn watch(&self, dirs: &[PathBuf]) -> std::io::Result<WatchSub> {
+                self.inner.watch(dirs)
+            }
+        }
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("remote-repo");
+        std::fs::create_dir_all(&repo_root).expect("create repo dir");
+
+        let (app, mut vcx, _stream) = harness_with_pane(cx);
+        let target = RemoteTarget::Direct {
+            user: "dev".into(),
+            host: "repo-box.internal".into(),
+            port: 22,
+        };
+        let host_id = target.host_id();
+        let host = Arc::new(RemoteLocalMirrorHost {
+            id: host_id,
+            inner: lyrel_core::host::local::shared(),
+        });
+        let remote = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+        let ws_id = remote.id;
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
+            HostRegistry::insert(cx, host);
+            let mut views = WindowViews::default();
+            views.views.push(remote);
+            WorkspaceStore::install_for_test(cx, views);
+            app.workspace = ws_id;
+            let workspace = app.window_workspace(cx);
+            app.tabs[app.tabs.active_index()].pane.terminals()[0].update(cx, |pane, _| {
+                pane.set_workspace(workspace);
+                pane.set_git_status_cwd_for_test(Some(repo_root.clone()));
+                pane.terminal.seed_cwd(Some(repo_root.clone()));
+            });
+            cx.default_global::<GitStatusCache>().finish_probe(
+                host_id,
+                &repo_root,
+                Some(RepoSnapshot {
+                    root: repo_root.clone(),
+                    home: repo_root.clone(),
+                    branch: "main".into(),
+                    counts: Some((0, 0)),
+                }),
+            );
+            app.right_panel_visible = false;
+            app.right_panel_tab = lyrel_core::core::config::RightPanelTab::Info;
+            cx.notify();
+        });
+        settle(&mut vcx);
+
+        vcx.update(|window, cx| {
+            window.click("status-git-branch", cx);
+        });
+        settle(&mut vcx);
+
+        vcx.update(|window, cx| {
+            use gpui_kit::test::TestEventExt as _;
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            let item = menu.find_by_label(t(L10nKey::StatusCheckoutViewFiles));
+            let pos = item.bounds().center();
+            window.pointer_down(pos, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(pos, gpui_kit::MouseButton::Left, cx);
+        });
+        settle(&mut vcx);
+
+        let (panel_open, tab, is_selected, focused) = vcx.update(|window, cx| {
+            let a = app.read(cx);
+            let open = a.right_panel_open(cx);
+            let tab = a.right_panel_tab;
+            let is_selected = a
+                .file_tree
+                .read(cx)
+                .selected()
+                .contains(host_id, &repo_root);
+            let focused = a.file_tree.read(cx).focus_handle.is_focused(window);
+            (open, tab, is_selected, focused)
+        });
+        assert!(panel_open, "Files panel should open for remote repo");
+        assert_eq!(tab, lyrel_core::core::config::RightPanelTab::Files);
+        assert!(is_selected, "repo root should be selected in File Tree");
+        assert!(focused, "File Tree should be focused after View Files");
+    }
 }

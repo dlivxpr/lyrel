@@ -270,40 +270,70 @@ fn checkout_file_actions(
     } else {
         repo.root.display().to_string()
     };
-    let terminal_directory = {
+    enum ViewFilesTarget {
+        LocalDir(std::path::PathBuf),
+        RemoteRepo(std::path::PathBuf),
+    }
+    let view_target = {
         let app = app.clone();
         let repo = repo.clone();
         let host = host.cloned();
         move |window: &Window, cx: &gpui_kit::App| {
-            if !repo.host.is_local() {
-                return None;
-            }
             let host = host.as_ref().filter(|host| current_host(host, cx))?;
             let app = app.upgrade()?;
             let app = app.read(cx);
             if !app.status_checkout_is_current(&repo, workspace, window, cx) {
                 return None;
             }
-            app.context_pane(window, cx)?
-                .read(cx)
-                .host_cwd()
-                .filter(|dir| host.is_absolute(dir))
+            if repo.host.is_local() {
+                app.context_pane(window, cx)?
+                    .read(cx)
+                    .host_cwd()
+                    .filter(|dir| host.is_absolute(dir))
+                    .map(ViewFilesTarget::LocalDir)
+            } else {
+                host.is_absolute(&repo.root)
+                    .then(|| ViewFilesTarget::RemoteRepo(repo.root.clone()))
+            }
         }
     };
+    let app_for_view = app.clone();
+    let repo_host = repo.host;
     menu.separator()
         .item(
             PopupMenuItem::new(t(L10nKey::StatusCheckoutViewFiles))
-                .disabled(terminal_directory(window, cx).is_none())
+                .disabled(view_target(window, cx).is_none())
                 .on_click(move |_, window, cx| {
-                    let Some(dir) = terminal_directory(window, cx) else {
+                    let Some(target) = view_target(window, cx) else {
                         return;
                     };
-                    if let Err(err) = lyrel_ui_base::desktop_file::open_file_path(&dir) {
-                        let message = t_fmt(
-                            L10nKey::OpenInFileManagerFailed,
-                            &[("path", &dir.display().to_string())],
-                        );
-                        HostOps::notify_err(window, cx, &message, &err);
+                    match target {
+                        ViewFilesTarget::LocalDir(dir) => {
+                            if let Err(err) = lyrel_ui_base::desktop_file::open_file_path(&dir) {
+                                let message = t_fmt(
+                                    L10nKey::OpenInFileManagerFailed,
+                                    &[("path", &dir.display().to_string())],
+                                );
+                                HostOps::notify_err(window, cx, &message, &err);
+                            }
+                        }
+                        ViewFilesTarget::RemoteRepo(root) => {
+                            let _ = app_for_view.update(cx, |app, cx| {
+                                if !app.right_panel_open(cx) {
+                                    app.toggle_right_panel(cx);
+                                }
+                                app.set_right_panel_tab(
+                                    lyrel_core::core::config::RightPanelTab::Files,
+                                    window,
+                                    cx,
+                                );
+                                if repo_host == app.spawn_host(cx) {
+                                    app.file_tree_reveal_path(&root, cx);
+                                    let focus = app.file_tree.read(cx).focus_handle.clone();
+                                    window.focus(&focus, cx);
+                                }
+                            });
+                        }
                     }
                 }),
         )

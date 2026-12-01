@@ -621,4 +621,76 @@ mod tests {
             );
         });
     }
+
+    #[gpui_kit::test]
+    fn remote_skill_browser_navigates_to_parent_directory(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let remote_home = temp.path().join("remote-home");
+        let skill_dir = remote_home.join(".agents/skills/demo");
+        let sub_dir = skill_dir.join("references");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Remote demo skill\n---\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("guide.md"), "# Guide\n").unwrap();
+
+        let remote_id = HostId(777);
+        let (workspace, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let app = crate::ui::settings::test_window::open(&workspace, &mut vcx);
+        app.update_in(&mut vcx, |app, window, cx| {
+            test_host::install_on(&remote_home, remote_id, false, cx);
+            app.open_settings_section(SettingsSection::Skills, window, cx);
+            app.select_skills_host(remote_id, window, cx);
+        });
+        settle(&app, &mut vcx);
+
+        let wait_browser = |app: &Entity<SettingsWindow>,
+                            vcx: &mut gpui_kit::VisualTestContext,
+                            expected: &Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                let current = app.read_with(vcx, |app, _| {
+                    app.active_settings()
+                        .and_then(|s| s.skills.browser.as_ref())
+                        .map(|(dir, _)| dir.clone())
+                });
+                if current.as_deref() == Some(expected) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "skills browser did not reach {expected:?}, currently {current:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // Select the skill and open the inline remote file browser at the subdirectory.
+        app.update_in(&mut vcx, |app, _, cx| {
+            let state = &mut app.active_settings_mut().unwrap().skills;
+            let key = state
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .installations()
+                .first()
+                .expect("demo skill installed")
+                .path()
+                .to_path_buf();
+            state.selected = Some(key);
+            app.skills_browse(remote_id, sub_dir.clone(), cx);
+        });
+        wait_browser(&app, &mut vcx, &sub_dir);
+
+        vcx.update(|window, cx| {
+            reveal(window, cx, "skill-browser-up", "skills-detail-scroll");
+            window.click("skill-browser-up", cx);
+        });
+        wait_browser(&app, &mut vcx, &skill_dir);
+    }
 }
