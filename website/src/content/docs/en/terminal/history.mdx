@@ -1,0 +1,69 @@
+---
+title: "History"
+description: "Fuzzy-search your command history, and whether each pane gets its own history."
+sidebar:
+  order: 2
+---
+
+<a id="fuzzy-search-with--r"></a>
+
+## Fuzzy search with <kbd>⌃ R</kbd>
+
+<kbd>⌃ R</kbd> opens a fuzzy search over the commands you actually ran. Type any fragment to narrow the list — the letters don't have to be adjacent.
+
+Every row carries context that plain shell history does not keep:
+
+- **When** it last ran, shown as a relative time
+- **Whether it failed**, judged by the exit code
+
+A command appears only once no matter how many times it ran: duplicates merge into the most recent one. Ranking weighs both frequency and recency, and prefers commands run in the *current* directory — so the command you're looking for is usually the one you last ran right here.
+
+<kbd>⏎</kbd> places the command at the prompt. <kbd>⌘ ⏎</kbd> places it at the prompt and runs it. <kbd>Esc</kbd> closes the search without touching what's at the prompt.
+
+On macOS, <kbd>⌘ ⏎</kbd> runs the currently selected command once, and only while the terminal reverse search owns focus; with no matches, the original prompt draft is not run. Outside the search, the shortcuts and user configurations of other contexts — window fullscreen, the code editor, and so on — remain in effect. Default bindings on other platforms are unchanged.
+
+<a id="handing--r-back"></a>
+
+### Handing <kbd>⌃ R</kbd> back
+
+If you already have favorite fzf, percol, atuin, or McFly key bindings, turn off
+**Settings → Terminal → Prompt & Command History → Command History Search** (`history_search: false`).
+Then <kbd>⌃ R</kbd> is left to the shell, and the bindings you set there keep working.
+
+This releases only <kbd>⌃ R</kbd> — other keys are unaffected: <kbd>↑</kbd> still walks lyrel's own history list. To hand the whole prompt back to the shell, including <kbd>↑</kbd> and any widgets bound to it, turn off the
+[prompt editor](/en/terminal/prompt/#giving-the-whole-prompt-back-to-the-shell)
+(`prompt_editor: false`).
+
+<a id="where-the-history-comes-from"></a>
+
+## Where the history comes from
+
+Your existing shell history files are used directly. Nothing is imported or converted, and history written outside lyrel shows up immediately.
+
+When reading zsh history, its metafied bytes are decoded back before UTF-8 decoding, so Chinese, Japanese, and emoji commands survive searching, insertion at the prompt, and re-execution intact. The decoding is recognized from known history file names (such as `.zsh_history`, `.zhistory`) or from zsh extended-history records in a custom file — no history source is added, and the shell's files are never rewritten; the original timestamps, ordering, and repeat counts are preserved. Plain UTF-8 in bash and fish history gets no such treatment.
+
+The extra information on each row — when it last ran, whether it failed — comes from a small file lyrel maintains next to the history file, written as you run commands. Commands lyrel has never seen still appear, just without a timestamp or exit code.
+
+### Scoping and implementation responsibilities
+
+Command history is kept separate per local shell or remote target. When you leave a loaded scope, the pane keeps its list; after returning from SSH, local commands are immediately recallable with <kbd>↑</kbd> — no waiting for a background refresh. An empty list whose load has not finished is not kept as a valid cache, and async read results from a stale scope or stale Host cannot overwrite the current list.
+
+`TerminalHistory` in `crates/lyrel-terminal/src/history_session.rs` centrally owns scopes, the bounded cache, frequency and directory metadata, ranking, navigation drafts, last-word recall, reverse search, and pending-write records. `history.rs` keeps the file format, loading, and persistence; `view/history_adapter.rs` schedules Host reads on the original `TerminalView`, applies owner-accepted edit/load results, and presents the reverse-search menu — it builds no second history store and no async consumer of its own. Load results continue to carry the original scope and Host identity; pane handover, exit, and focus lifecycles do not change because of the adapter split. Completion reads history by borrowing candidate slices — no full-list copy is made for cross-module calls.
+
+History consumer tests are grouped by scope, navigation, last-word, reverse search, and ghost suggestions, with the unified entry `cargo test --locked -p lyrel-terminal --lib view::history_adapter::` (on Windows, use `pwsh scripts/cargo-windows.ps1 test` in place of `cargo test`); the shared socket/window fixture lives in `view/test_support.rs` and is for tests only. After integration, an isolated native window must still check focus after history recall, Esc preserving the draft, Enter insertion versus Cmd-Enter execution, and that local/remote histories do not cross-contaminate after an SSH round trip; scenarios that were not actually run cannot be recorded as passed.
+
+<a id="one-history-or-one-per-pane"></a>
+
+## One shared history, or one per pane
+
+By default, all panes share the shell's history file — the same behavior terminals have always had: a command typed in one pane can be found in another.
+
+**Settings → Terminal → Prompt & Command History → Separate command history per pane**
+(`per_pane_history: true`) changes that. Each pane gets a private history file:
+
+- When the pane opens, it is **seeded with your real history**, so it never starts blank
+- When the pane closes, it is **merged back** into your real history, so nothing you typed is lost
+
+With shell integration enabled for local bash/zsh panes, the first prompt lets lyrel's reverse search read **that pane's already-seeded private file**, so a custom `HISTFILE` set in your rc also feeds search candidates. Commands typed while reading continues are kept; other panes' private files are never read, and no `.origin` tracking or history-path inventory is added. Remote targets never borrow the local private file. With `per_pane_history` off, the original history source is used, and custom paths set only in your rc and never passed to the application are not discovered either.
+
+This is useful when several agents or tasks run in parallel and you don't want their commands interleaving when you press <kbd>↑</kbd>. It is off by default, because for people who didn't opt in, the change would feel like history mysteriously forgot commands from another window.

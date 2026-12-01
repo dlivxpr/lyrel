@@ -1,0 +1,397 @@
+---
+title: "Tabs and splits"
+description: "Open, arrange, and rearrange panes within tabs."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note">
+  Keys are written in macOS notation. On Windows, most window operations replace <kbd>⌘</kbd> with
+  <kbd>Ctrl ⇧</kbd>; see [Keyboard shortcuts](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/keyboard-shortcuts.mdx) for the exact combinations.
+</Aside>
+
+<a id="tabs"></a>
+## Tabs
+
+| | |
+|---|---|
+| <kbd>⌘ T</kbd> | New tab |
+| <kbd>⌘ W</kbd> | Close the tab (or the focused pane, if the tab has several) |
+| <kbd>⌘ ⇧ T</kbd> | Reopen the tab you just closed |
+| <kbd>⌘ 1</kbd> … <kbd>⌘ 9</kbd> | Jump to tab 1–9 |
+| <kbd>⌃ ⇥</kbd> · <kbd>⌃ ⇧ ⇥</kbd> | Hold to cycle the switcher forward or backward; release to select |
+
+A new tab always opens in the directory of the current pane. Where it lands in the list is set by
+**Settings → General → New Tab Position** — *After current* by default, or *At the end*.
+
+Right-click a tab for the rest: rename, split right or down, new worktree tab,
+copy working directory, copy session ID, close · close other tabs · close tabs to the right,
+and — if a coding agent is running in it — mark as unread and fork its session.
+
+### Switching, names, and focus memory
+
+A tab's `TabId` does not change with renaming, keyboard moves, or drag reordering. Ordinary previous/next switching cycles along the tab bar's visible order;
+with the left sidebar grouped, switching follows the grouped row order, and keyboard moves only rearrange within the current group. The switcher separately orders by recent use,
+with the current tab always first; merely rearranging positions does not change usage recency.
+
+Each tab remembers its last-focused pane and its own zoom state. Even if focus first moves into a search box or a window control, returning to the tab
+still lands on the original pane; a pane that finishes mounting after connecting also picks up that focus memory. Closed or parked panes never become return targets.
+The rename box tracks its target by `TabId`; closing other tabs or reordering the list does not change what is being edited. Keeping the prefilled text
+does not pin an automatic title as the name; clearing it restores following the pane.
+
+In the implementation, `TabSet` in `src/ui/tab.rs` centrally owns the current selection, MRU, deferred-activation targets, and identity preservation across structural changes;
+`Tab` owns pane focus memory, sleep records, zoom, and document before/after relations. `SessionLifecycle` in `src/ui/session_lifecycle.rs` owns client close records, cross-Host cleanup, and sleep/wake policy; `SessionRestore` holds one restore's
+workspace identity, Host routing, and liveness query results, and executes the layout mapping and the remapping of pane IDs being presented. The workbench only coordinates the existing
+`TabSet`, `PendingPane`, synchronization capabilities, and the actual focus handoff — it does not hand the whole mutable workbench to the session capability.
+
+Focus, MRU, zoom, and document layout choices are client view state. The persisted presentation of tiled/PiP/parked remains authoritatively stored by the owning machine's
+daemon; `Tab` keeps the synced presentation and the client's local combined layout, never writing focus or unfinished gestures as shared facts.
+
+`src/ui/tab/presentation.rs` owns pane-layout commands: split placement, detach-to-tab, pane drag-and-drop, directional focus,
+park/restore, PiP/restore, and zoom transitions all execute through `Tab`; whole-page drag-in transfers transactionally via `TabSet::merge_panes`,
+falling back to the original tab when the drop point is invalidated. Menus only produce labels and capture the pane entity, re-resolving that target before executing;
+keyboard, toolbar, menu, and drag never each maintain their own copy of the layout transitions. The workbench still owns creation requests, window gesture collection, focus handoff, and save scheduling.
+
+Machine presentation and scoped presentation are private state of `Tab`. Sync, session capture, and restore only read the presentation or accept authoritative snapshots;
+`pane_sidecar` keeps the local daemon's combined projection and sync, and no longer decides park/PiP transitions for interactive commands.
+Remote panes and client-local native SSH panes are always distinguished by `ScopedPane` — even identical numeric pane IDs are never mixed up.
+Moving and presentation transitions recombine existing `PaneSlot`s, never recreating `TerminalView`s or connections; output, input, selection, and scrolling
+continue to belong to the original entity and attachment. Only brand-new panes enter the background creation flow.
+
+### Program progress
+
+A tab aggregates the `OSC 9;4` progress sent by programs in all its terminal panes, including unfocused, hidden, and parked ones; the sidebar's secondary
+info line shows "In progress", "Working", "Paused", or "Failed". Errors take priority over other tasks; only when exactly one valid task exists
+and its sender provided a percentage is a number shown — multiple tasks or unquantified reports show status only, never an average. Paused uses the warning
+semantic color, failed the error semantic color, and the text states the status too; it neither replaces agent working/waiting/done signals nor produces a second
+completion notification. Pane close, move, park/restore, focus changes, reconnects, and tab rebuilds re-aggregate over current membership; a sleeping tab
+has no live panes and therefore shows no transient progress — after waking, the surviving panes' authoritative baseline restores it. Taskbar/Dock progress remains outside
+this capability.
+
+`OSC 9;4;0` explicitly clears progress. A reliable `OSC 133;D` command-finished mark clears running and paused states; an error stays until
+explicitly cleared or until the next command's `OSC 133;C` start mark — without those boundaries, only the progress protocol is obeyed, never guessing completion from output text like "done".
+State is kept by the still-living daemon pane and does not depend on the original progress bytes remaining in the replay ring. After the sender stops updating or history is evicted,
+remounting the same pane still restores the current state; supported same-session Unix handoffs keep it too. A new shell after daemon death
+does not recover progress from old screen text. Restoring state never replays notification, clipboard, or bell side effects.
+
+Progress snapshots are available from pane v18. The actual endpoints still negotiate the current [IPC version](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc). On a version mismatch, Lyrel prompts to update while existing daemons and shells keep running.
+Identical repeated progress does not re-notify tab owners, and hidden terminals still parse output without requesting full-window repaints at output rate.
+
+The native inspection entry is `node scripts/terminal-progress.mjs`, running only in an isolated configuration with its own panes.
+Press `1`/`2`/`3`/`4` to check the four states, `d` for command end, `n` for the next command, `c` to clear,
+and `f` to print text beyond the replay ring's capacity and then stay quiet; then close and reopen the window to check the same surviving pane. `q` clears and exits.
+
+Multi-pane native scenario: split two panes in one tab and run the same script in each. Have both panes report
+different states at once and confirm the sidebar shows status only, never averaged percentages; after one pane reports `4`, confirm failure takes priority, then clear with `c`
+or `n`. Park one pane — its progress should still count toward the tab; close, move, or restore that pane and the aggregate immediately follows
+current membership. Switching focus does not change the aggregate. Native presentations on Windows, WSL, SSH, and macOS must each be recorded —
+automated consumer tests do not substitute for actual window acceptance.
+
+### Native window regression sequences
+
+Maintainers should verify with `cargo dev`'s isolated configuration and dedicated dev sessions — never experiment on sessions the user is using.
+The following are verification steps, not claims of having run or passed:
+
+1. Open two panes in the same native window, split right with the toolbar, then split down via menu or shortcut. Confirm the new pane gains focus,
+   arrow keys travel back along the original neighbors, and switching tabs still restores the remembered visible pane.
+2. In the PowerShell to be moved, record `$PID` and run `1..120 | ForEach-Object { "pane=$PID seq=$_"; Start-Sleep -Milliseconds 500 }`.
+   Move it to a new tab via the pane menu, then drag that tab back into the original layout; the output numbering should keep increasing rather than starting a second process.
+3. Park an outputting pane via the menu and watch that other foreground content is not continuously repainted by hidden output; preview and restore the same card from the deck.
+   Then park/restore with the drag handle and confirm keyboard input goes to the restored pane, not the previously focused neighbor.
+4. Enter PiP via the menu, drag and resize the PiP, then restore from its title bar; switch tabs back and forth and zoom/unzoom.
+   Output stays continuous. After output stops, check `$PID` is unchanged; scroll to old output and select text — after the move, the selection and scroll state still belong to the original terminal;
+   type a unique marker and confirm only the original session receives it.
+5. In a dedicated remote workspace, place a remote pane and a local native SSH pane side by side; repeat park, PiP, and moves; for the same-numeric-ID
+   collision scenario, also run the scoped-identity GPUI consumer tests to confirm the other machine's pane was not touched by mistake.
+
+Menu, PiP, park, sidecar, and focus regression consumers live in `src/ui/tab/tests_*.rs`, sharing the existing isolated-window fixture;
+actual focus, attachment continuity, and platform painting in a native window still need separate records — these tests do not substitute.
+
+### Background pane creation and retry
+
+New tabs and splits first keep their own connecting pane, then create or attach the terminal in the background. Switching tabs, moving focus, or opening
+another workspace while waiting never drops the late-arriving terminal into the current focus; the result can only replace the original pane still present in the original workspace.
+Closing or replacing that pane cancels its request; failures stay in the original pane with a retry entry and never overwrite other already-running terminals.
+Retry reuses the original directory, shell, Host route, and session-restore target; only connection failures of existing sessions get bounded automatic retries.
+
+`src/ui/pending_pane.rs` and its `creation` module jointly own requests, attempt generations, cancellation tokens, background tasks, failures and automatic retry,
+original-slot placement decisions, and cleanup of abandoned results. The workbench only provides read-only slot-liveness checks, receives installable results, and executes
+`TabSet` replacement, focus handoff, and cross-capability agent restore. All handshake calls use `remote::handshake::PaneHandshake`;
+the daemon's existing launch and replay modules remain the sole owners of launch preparation and replay respectively.
+
+A local shell's directory belongs to the local machine; a remote workspace's directory always belongs to its Host; native SSH is still dialed by the local daemon,
+and its startup directory is the remote directory — never translated into a local path. Abandoning an existing session only detaches the mount, never terminates the session; a not-yet-adopted new local
+shell is reclaimed per the existing claim/EOF rules, and new remote or native SSH child sessions are cleaned up in the background, never waiting for exit on the UI thread.
+
+### Session restore, sleep, and closing the window
+
+When the window reopens, the daemon's tab identities, order, names, active selection, split layout, and persisted presentation are reused;
+the restore mapping keeps using the existing `Session`/`SessionPane` format — no second session tree is saved.
+Local restore only mounts panes owned by the current workspace, ownerless, or matching the existing legacy-client rules; a failed query does not mean no live sessions,
+and a dead pane's ID can still restore its screen. Remote-workspace pane IDs and local native-SSH pane IDs are interpreted separately;
+native SSH mounts by old ID only when confirmed still alive, otherwise it redials with the original Host and remote directory — never impersonating a local shell.
+
+Sleeping releases the client view; the owning machine stops the shell in the existing sync order, keeping the layout and tabs. Connecting tabs,
+tabs in remote windows containing local native SSH, servers without sleep support, and the last awake tab cannot sleep;
+before sleeping the current tab, switch to the most recently used other awake tab. Selecting a sleeping tab wakes it through the same restore path;
+total failure still keeps the sleep record. Partial restore or mount failure is not a user close request; a missing view grants no permission to delete workspaces, tabs,
+or panes — deletion authority still comes from the sync capability's known state and explicit close intent.
+
+Closing or leaving a window only saves client window geometry, detaches mounts, and releases window registration — it never terminates shells still held by the daemon.
+Stopping a workspace, closing a tab/pane, and quit-and-stop-sessions still go through the original unsaved-documents, busy-process, and SSH confirmation flows;
+only confirmed-discardable empty workspaces are removed on leave. The last window still decides, by the actually available tray icon, whether to retreat to the tray or exit.
+
+On macOS, <kbd>⌘ ⇧ W</kbd> performs "Close Window" (`CloseWindow`), separate from <kbd>⌘ W</kbd> closing a pane/tab.
+That shortcut follows the native close button's unsaved-documents confirmation and session-preservation path; cancelling the confirmation does not close the window.
+
+Native acceptance must run on `cargo dev`'s isolated configuration and daemon, recorded per platform — the steps below are not written as passed results:
+
+1. Create two named tabs, split one of them, and choose different tiled/PiP/parked presentations; record the workspace, TabIds,
+   pane IDs, shell PIDs, directories, and recognizable continuous output, plus the current active tab and last-focused visible pane.
+2. Close the window with the native close button (on macOS also repeat with <kbd>⌘ ⇧ W</kbd> and with "Close Window" from Search Everywhere), then reopen the same workspace from the workspace list; verify identities, order, names, layout, and presentation,
+   use the CLI to capture subsequent output of the same pane and confirm the shell PID is unchanged; type a marker in the restored visible pane and confirm focus is right.
+3. Sleep the current tab and confirm it first switches to another awake tab with usable input focus; then try to sleep the last awake tab,
+   which should be refused. Select the sleeping tab to wake it, and verify the original tab identity, split ratios, name, presentation, directory, and screen restore; type to confirm focus.
+   Sleep stops and restarts shells by definition, so record the old/new pane and shell correspondence — the shell PID must not be required to survive sleep.
+4. In a remote workspace mixing one remote pane and one local native SSH pane, close and reopen and check routing and process continuity;
+   for native-SSH sleep/wake, verify the remote directory and Host — input must never land in a local shell.
+5. Temporarily break the restore connection, then leave an empty/partially restored window and reconnect; confirm the original daemon's workspaces, tabs, and panes were not
+   deleted for missing views. Explicit stop is separately confirmed on both the cancel and accept paths — never use real user sessions as one-shot verification targets.
+
+
+### Background output and view lifecycle
+
+Switching tabs, parking, or hiding panes pauses neither the shell, agent-state processing, nor image decoding; returning to the pane shows current content —
+programs are not asked to resend text or images. Hidden output does not continuously trigger window repaints of unrelated foreground panes.
+
+On the desktop side, `TerminalLifecycle` in `crates/lyrel-terminal/src/lifecycle.rs` centrally owns event batching, duplicate-wakeup coalescing,
+display registration, focus subscriptions, cursor blink, and foreground-state polling tasks. `TerminalView` keeps the original GPUI entity, input, and paint coordination;
+the workbench declares actually displayed panes via `declare_displayed`, while the shells' and agents' internal judgments remain with their own capabilities.
+Retired images return GPU resources at the end of the event batch — they do not wait for a hidden pane to paint again; the existing periodic cleanup continues as a supplement.
+Releasing a view revokes display registration and disconnects the client connection; even if the original window is already closed and cannot update, desktop-side derived images and leases are still cleaned up.
+Releasing these client resources does not mean terminating sessions still running in the daemon.
+
+### Host metrics in the global status bar
+
+The CPU/MEM on the right of the terminal workflow measure the whole host the current workspace belongs to, independent of tab, pane, and PiP focus.
+For local workspaces, the local daemon reads the system-wide CPU and physical memory in the background; CPU is normalized to 0–100% across all logical cores,
+and MEM shows the system-defined used-RAM ratio, excluding swap; hovering shows the actual hostname and used/total GiB.
+
+The first CPU sample shows waiting; on disconnect, unavailability, or sample failure, an explicit state is shown — never 0% standing in for missing data.
+A remote workspace measures the whole remote host through the remote daemon, and hovering shows the real hostname it reports.
+Connecting and reconnecting are shown explicitly; a server without metrics support shows unavailable — local readings are never substituted. Switching hosts never relabels the previous machine's numbers as the new host's.
+The document workflow replaces these terminal metrics with document status; settings, clock, and the global notification entry remain.
+
+
+<a id="splits"></a>
+## Splits
+
+| | |
+|---|---|
+| <kbd>⌘ D</kbd> | Split right |
+| <kbd>⌘ ⇧ D</kbd> | Split down |
+| <kbd>⌘ ]</kbd> · <kbd>⌘ [</kbd> | Next pane · Previous pane |
+| <kbd>⌘ ⌥ ← → ↑ ↓</kbd> | Focus the pane in that direction |
+| <kbd>⌘ ⇧ ⏎</kbd> | Zoom the focused pane to fill the tab |
+| <kbd>⌘ ⏎</kbd> | Full-screen the window |
+
+A new split inherits the current pane's working directory, so after splitting inside a repository you are still in that repository.
+
+Resizing and swapping panes have no default shortcuts — bind them in **Settings → Keybindings**,
+or run them from Search Everywhere (*Resize Pane Left*, *Swap Pane Next*, and so on).
+
+Inactive panes dim slightly, making the focused pane obvious. Turn this off via
+**Settings → Appearance → Dim Inactive Panes**.
+
+<a id="pane-menu"></a>
+### The pane menu
+
+The menu always targets the pane it was opened from, not the previously focused one. With focus on a window control, use <kbd>Tab</kbd>
+to focus the handle, <kbd>Enter</kbd> to open the menu, arrow keys to choose, and <kbd>Escape</kbd> to close and return to this pane.
+<kbd>Tab</kbd> inside the terminal keeps going to the shell; the hover-free command entries are Search Everywhere and configured shortcuts.
+Shortcuts in the menu come from the current platform and user bindings; unbound actions show no example shortcut.
+
+- **Paste, Split Right/Down**: reuse the terminal paste path; splits inherit that pane's shell, machine, and directory,
+  and consecutive splits proceed relative to the newly focused pane.
+- **Move Pane to Picture in Picture / Restore Picture in Picture to Layout**: changes how the same terminal is presented; it never duplicates the session, restarts the shell, or closes the pane.
+- **Park Pane**: puts this tiled or PiP pane into the current tab's parked deck (the centered title-bar entry); the shell and agents keep running — it is not closing or sleeping.
+- **Zoom Pane**: only changes the display range within the tab; run again to restore the split. It never changes terminal or interface font sizes.
+- **Move to New Tab**: moves the original pane and its running session without creating a new shell; unavailable when there is only one pane.
+- **Find in Scrollback**: opens that terminal's own find bar.
+- **Open Scrollback in Editor**: opens the retained history plus screen text as an editable, save-as-able untitled document,
+  preserving Unicode and stripping terminal control sequences; no temporary file is implicitly created locally or remotely.
+- **Clear Screen** keeps scrollback; **Clear Screen and Scrollback** clears both. Neither restarts the program.
+- **Restart Shell**: after confirmation, terminates this pane's process and recreates it with the original shell/SSH configuration on the same machine and directory.
+  If the remote is unreachable, it never falls back to a local shell. Other panes are unaffected.
+- **Close Pane**: keeps the busy-process and unsaved-documents protections; the last pane closes its tab.
+
+All the commands above also run from Search Everywhere, or can be bound in Settings as `MovePaneToTab`, `OpenScrollbackInEditor`,
+`ClearPaneScreen`, and `RestartPaneShell`; these new actions have no default shortcuts.
+
+<a id="picture-in-picture"></a>
+### Picture-in-picture within a tab
+
+Each tab keeps at most one picture-in-picture (PiP), initially at the bottom-right of the terminal content area, never entering the global status bar.
+It is still the original terminal — typeable, text-selectable, scrollable; a terminal view is painted only once, either in the split or in the PiP.
+A single pane can also move into PiP; the central split area may be empty, and no shell is auto-started to fill the blank.
+
+Choosing another pane for PiP restores the current PiP first, then floats the newly chosen pane. Restoring only adjusts the target pane,
+preserving splits created, moved, or closed in the meantime; it prefers the original split relation, falls back next to the current pane when the original spot is gone,
+fills the content area when no other split exists, and never reads an old tab snapshot to overwrite the current layout.
+
+PiP belongs to its tab — switching tabs or workspaces never carries the floating window elsewhere. Its selection and restore relation is saved by the owning machine's
+daemon, surviving GUI restarts and another client connecting to the same workspace; keyboard focus and transient interactions are not shared.
+"Restart" here means with the daemon still running; restarting the daemon does not guarantee the original process survives. The CLI can still discover panes through the same pane ID,
+send input, and capture output — no PiP-specific commands needed.
+
+PiP shared state goes only to the daemon that actually owns the sessions. Ordinary terminals on local and remote machines use their own machine layouts;
+a client-local native SSH opened additionally in a remote workspace keeps being managed by the local daemon. It and the remote pane use ownership-scoped
+identities, and the local daemon separately stores the remote workspace's combined layout, PiP, and restore relations, so identical `pane_id`s never cross-operate.
+When the GUI reopens on the same machine or another client connects, the original local SSH session is remounted without redialing; the remote layout still syncs from the remote daemon.
+Another machine cannot take over local processes. Splits, moves, and explicit closes merge per operation; stale snapshots never roll back newer panes.
+When a remote's last pane is closed or moved away, only that remote branch is removed; the local SSH panes still present in the combined tab, with their
+parked/PiP state, are preserved. Only explicitly closing the whole tab cleans up the whole combination, and stale combined snapshots never resurrect a closed tab.
+
+Search Everywhere offers `TogglePanePip` and `RestorePanePip`, which can also be bound in Settings; no new shortcuts are taken by default.
+Drag the PiP's top-left move handle to reposition it and the bottom-right corner to resize; these two handles never steal terminal input focus.
+After tabbing from a window control to a handle, arrow keys adjust and Enter or Escape returns to the original terminal. The minimum size scales with the interface font size;
+when the window or sidebar shrinks, the PiP stays fully above the status bar. Position and size intentions are saved with the workspace as ratios and re-adapted per window —
+one client's hover, focus, or unfinished gestures never leak into another client.
+
+<a id="parked-panes"></a>
+### The parked deck and restoring
+
+Choose **Park Pane** from the pane menu to temporarily stow the same running terminal. The centered title-bar entry shows a stacked-cards icon and the current tab's parked count.
+The expanded deck hangs down from the top of the terminal content area, and switching tabs or workspaces shows the corresponding tab's deck. The last pane can also be parked:
+the tab and the restore entry remain, the central tiled area stays empty, no placeholder shell is auto-started, and you can still explicitly create a pane.
+
+You can also drag the pane's top handle to the top of the content area: once the gesture is recognized, a warm semicircle and a
+**Park** capsule appear directly below the centered entry (even with no parked panes yet); entering the semicircle strengthens the outline and capsule, and releasing the left button parks the pane.
+The semicircle unfolds about 104 design pixels down from its top; the empty corners below its bounding rectangle and the global status bar are not drop targets;
+releasing in a rectangular empty corner outside the semi-ellipse cancels the gesture instead of accidentally becoming a split rearrange.
+Tiled, last, and zoomed panes support dragging the top handle; PiP can drag its top-left move handle to the same target.
+They all use the same park operation as the menu — the original session and pane ID are unchanged. During the drag the title bar stops being a window-move area
+and returns to normal title-bar dragging when the gesture ends.
+
+Leaving the semi-ellipse with the pointer removes the strengthened feedback, but the target stays visible for the whole gesture; releasing in another valid area outside the rectangle still performs the
+ordinary rearrange or PiP move, while releasing in an invalid spot does not switch presentation modes. <kbd>Escape</kbd>, leaving the window, window deactivation, or
+switching tabs cancels the uncommitted gesture — nothing is parked, closed, or duplicated by accident. The target always adapts to the content area and interface font size,
+never covering the status bar or the adjacent sidebar.
+
+
+At rest the cards stack compactly; on hover they fan out warm-colored; only the currently pointed card lifts, straightens, and enlarges.
+Selecting a card flips it open into a preview showing the real title, path, and **Restore**. The preview is not a typeable terminal
+and receives no shell keys. <kbd>Escape</kbd> or clicking outside closes the preview and returns focus appropriately — it restores or closes nothing.
+
+**Restore brings back only the selected pane**; the other cards stay parked. It prefers the original split relation and does not undo splits added, moved,
+closed, or adjusted in the meantime; when the original neighbors are gone, it lands next to a currently valid tiled pane. With no other tiled pane,
+the first restored card fills the content area. Parking from PiP also restores to tiled — the floating window is not automatically rebuilt.
+
+Parking is managed by the owning machine's daemon, kept together with the original workspace, tab, pane ID, and session ownership.
+When the GUI reopens or another client connects, parking and restore relations are shared, but hover, flip previews, focus, and animation progress stay local —
+they never sync with the layout. The CLI can still list panes, send input, and capture output with the original `%PANE`.
+An exited session is still exited after restore; explicitly closing deletes the corresponding card, and a stale restore operation can neither resurrect it nor close the wrong pane.
+Daemon restarts still follow the existing restore rules — parking does not guarantee the original process survives a daemon restart.
+
+`ParkPane` and `RestoreParkedPane` can run from Search Everywhere or be bound manually; neither has a default shortcut.
+The latter first opens the keyboard preview of the current deck's first card, then restores the chosen pane via the card's **Restore** —
+it never restores all cards at once.
+
+There is no cap on parked panes. When the content area can no longer comfortably fan out all cards, a **More** entry appears at the bottom right: the decision is based on the current
+content-area width, interface font size, and the usable hit areas of cards and buttons — not a fixed parked count. Expanding or collapsing the sidebar,
+resizing the window, or enlarging the interface recomputes it; cards are never compressed indefinitely.
+
+**More** opens the full parked-pane list of the current tab, with a native scrollbar reaching items outside the fan; each entry keeps its real
+title, path, and running/exited/connecting state, and long titles and paths are inspectable via tooltips. Use <kbd>↑↓</kbd>,
+<kbd>Home</kbd>/<kbd>End</kbd>, or <kbd>Page Up</kbd>/<kbd>Page Down</kbd> to choose,
+and <kbd>Enter</kbd> to open the same card's flip preview, then <kbd>Enter</kbd> again to restore that pane.
+Clicking a list item with the mouse likewise previews first — it never restores the wrong neighbor by mistake. You can also enter the deck with `RestoreParkedPane` and use
+arrow keys to reach items beyond the fan, which opens the list automatically.
+
+After opening a preview from the list, the first <kbd>Escape</kbd> returns to the list, and only the second closes the list and returns focus;
+if the window widened so the original "More" entry is no longer needed, focus returns to the still-valid deck instead. Another client deleting the current item closes the invalidated
+preview — the restore request is never redirected to a different card. The list, cards, and hit areas always stay inside the content area and never cover the global status bar.
+
+
+
+<a id="rearranging-by-dragging"></a>
+## Rearranging by dragging
+
+Every pane has a generous rounded handle at the top, appearing when the mouse enters the top sensing area or keyboard focus reaches it, and staying visible while its menu is open.
+Single-pane and zoomed panes keep this entry too; the sensing area overlays the terminal and never permanently eats output space.
+Click to open this pane's menu; drag to park, and — when the tab has several tiled panes — also to rearrange, without opening the menu as a side effect.
+
+Where you drop it decides what happens:
+
+<details>
+<summary>Drop on a pane's edge</summary>
+
+The pane lands **next to** that pane. If it faces a neighbor in the same row or column,
+it joins that row or column and takes an equal share. Only when it spans across the layout —
+with no row or column to join — does it split that pane in two.
+
+</details>
+<details>
+<summary>Drop in a pane's middle</summary>
+
+The two panes **swap places**.
+
+</details>
+<details>
+<summary>Drop past a pane's outer side</summary>
+
+The strip beyond the outermost edge — the side facing the window rather than another pane —
+makes the dragged pane a full-width or full-height strip beside everything else,
+sized as an equal share of what that side already holds. A pane in the middle of a 2×2 layout
+becomes a full-height *third* column in one drag, rather than occupying half the window.
+
+</details>
+
+While dragging, the drop target lights up — and only when the drop would actually change the layout.
+
+<a id="making-one-tab-a-pane-of-another"></a>
+## Making one tab a pane of another
+
+Two sessions you keep switching between belong in the same tab. Drag a tab — grab its
+tile in the tab bar, or its row in the sidebar — over the pane area and drop it where you want it:
+it becomes a pane of the tab you are looking at, and the tab it came from disappears.
+
+The drop hints are exactly the same as when dragging a pane, except there is no middle zone: a tab has nothing here to swap
+places with, so the middle of a pane means "split it along its longest direction". A tab that was itself split
+keeps its panes arranged as you left them when dragged in, taking a share of the row or column it joins.
+
+Nothing restarts during the whole move. A shell mid-command, an SSH session,
+a coding agent halfway through a turn — all keep running; only the tab they
+were in disappears. The tab's *name* does not come along.
+
+Picking up a tab does not switch to it, so the tab you drop in is the one you were originally viewing.
+A plain click still switches tabs as it always has.
+
+<a id="making-a-pane-a-tab-of-its-own"></a>
+## Making a pane a tab of its own
+
+The same operation in reverse. Grab a pane's drag handle and drag it onto the left tab navigation;
+an insertion cursor shows between which two tabs it will land.
+On release, it leaves its old split and becomes a standalone tab at that position.
+
+Again, nothing restarts here. A tab's last pane has nowhere to go — it is already
+a standalone tab — so no insertion cursor is shown for it.
+
+<a id="closing-something-that-is-busy"></a>
+## Closing something that is busy
+
+Closing a pane or tab with a command still running asks first, and says what is running:
+*"cargo is still running; closing will terminate it."* If a coding agent is mid-turn,
+it says so instead — *"omp is still working; closing will interrupt this turn."*
+
+<a id="where-the-tabs-live"></a>
+## Where the tabs live
+
+Tabs live only in the left [sidebar](/en/window/sidebar/); the horizontal mode is no longer toggled in Settings. Upgrading removes only the `tab_bar_position` and the defunct `auto_hide_titlebar_buttons` config keys — themes, fonts, opacity, shortcuts, and workspace data are not reset.
+
+The window's top-right permanently holds three buttons — split right, split down, and the right-panel toggle — separate from the native window buttons. Splits always target the current active pane; consecutive splits proceed from the newly activated pane. These buttons remain even with the right panel collapsed, the left sidebar collapsed, or a document maximized. Info, Files, Changes, and GitHub are an independent tab row below the right panel, never mixed with the window controls.
+
+<kbd>⌘ B</kbd> shows or hides the sidebar; <kbd>⌘ J</kbd> shows or hides the
+[side panel](/en/window/side-panel/) on the right.

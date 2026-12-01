@@ -1,0 +1,86 @@
+---
+title: "Search everywhere"
+description: "One shortcut to find every action, open tab, past agent session, and host — each kind gets its own tab."
+sidebar:
+  order: 3
+---
+
+<kbd>⌘ P</kbd> (<kbd>Ctrl ⇧ P</kbd> on Windows) opens Search Everywhere. Type to filter, move with <kbd>↑</kbd> <kbd>↓</kbd>, run with <kbd>⏎</kbd>, and switch between the search tabs with <kbd>⇥</kbd> / <kbd>⇧ ⇥</kbd>. Press the shortcut again or <kbd>Esc</kbd> to close.
+
+<a id="tabs"></a>
+## Tabs
+
+| Tab | What it contains |
+|---|---|
+| **All** | Partial matches grouped by category. Category order blends match score with category priority; select a result and press <kbd>⏎</kbd> to run it. Clicking "N more" enters that category with your query kept. |
+| **Actions** | Everything lyrel can do, whether or not it has a shortcut — the fastest way to reach actions deliberately left unbound, like resizing and swapping panes. |
+| **Terminal** | Every open tab across all workspaces, current window first, ordered by recent use; then every way to create a new tab: shells installed on this machine (*Shell: zsh*) and coding agents on your `PATH` (*Agent: omp*). |
+| **Sessions** | Saved agent sessions on the owning Host. With no query, sessions from the current directory come first. Press <kbd>⏎</kbd> to resume or focus the session. |
+| **Hosts** | Saved SSH hosts, ordered by frequency of use — plus any address you type. |
+
+With nothing typed, **All** lists the other tabs in the current window first, most recent first, so <kbd>⌘ P</kbd> <kbd>⏎</kbd> takes you back to the tab you were just on. Then *Actions* shows the actions you use most, and *Sessions* shows a few agent sessions recently run in this directory.
+
+<a id="actions"></a>
+## Actions
+
+With nothing typed, the Actions tab lists your most-used actions under *Recent*, then every other action grouped — the groups read like a map of the app:
+
+| Group | Examples |
+|---|---|
+| **Tabs & Panes** | New Tab · New Worktree · Split Right · Zoom Pane · Focus Pane Left · Resize Pane Up · Swap with Next Pane · Reopen Closed Tab · Copy Working Directory · Fork Session |
+| **Workspaces** | New Workspace · Switch Workspace · Rename Workspace · Stop Workspace · Delete Workspace |
+| **View** | Show/Hide Left Sidebar · Show/Hide Right Panel · Show Code Panel · Right Panel: Info / Files / Search / Changes / GitHub · Change Theme · Enter Full Screen · Toggle Unified / Side-by-Side Diff |
+| **Git** | Commit · Stage All Changes · Unstage All · Discard All · Switch Branch · New Branch · Sync · Push · Pull · Fetch |
+| **Terminal** | Clear Scrollback · Find in Terminal · Find Next / Previous · Copy · Cut · Paste · Select All |
+| **SSH** | Add Connection · Manage Profiles · Reconnect · Remote Files · Port Forwarding |
+| **Agents** | New Agent Tab · Send Selection · Send Git Diff for Review · Copy Session ID |
+| **Application** | Settings · Keyboard Shortcuts · Check for Updates · Documentation · Project Home · Report an Issue · Restart Server |
+
+Entries that perform destructive actions say so right under their name — *Delete Workspace* carries the subtitle "ends its shells and forgets the layout", and *Restart Server* carries "ends all running shells; keeps the layout".
+
+Every action can be found by its name in any language lyrel supports, so an English query finds Chinese or Japanese labels too.
+
+**Change Theme** opens the theme list in place: moving through the list previews each theme in the window; <kbd>⏎</kbd> keeps the selected theme, and <kbd>Esc</kbd> restores the original and returns to where you were.
+
+<a id="resuming-a-past-session"></a>
+## Resuming a past session
+
+The **Sessions** tab queries the native history on the Host the current workspace belongs to. For sources and support coverage, see the [agents overview](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#which-agents).
+
+Sessions appear under the name you or the agent gave them; without one, they show the question you originally asked, along with the working directory, branch, and last-used time. Subagent sessions, archived sessions, and sessions that never received a prompt are not shown. Search matches the title, directory, branch, and session ID.
+
+On <kbd>⏎</kbd>, Lyrel first focuses a pane already confirmed to be running that same session. If a session with the same ID is open but its storage identity cannot be confirmed, the reason is shown and the resume stops. When a launch is needed, an idle Shell on the same Host in the same directory with no pending input can be reused; otherwise a pane is created on the right. If the session directory is unavailable, the reason is reported.
+
+<kbd>⌘ E</kbd> (<kbd>Ctrl E</kbd> on other platforms) opens the row's further actions:
+
+- **Fork session** — for agents that support forking; starts a new conversation from the same history
+- **Copy session ID**
+- **Remove from list** — hides the row (kept in `hidden_agent_sessions` in `config.json`); the agent's own history files are untouched
+
+Resuming in a remote workspace keeps using the owning Host and requires the remote server to support the corresponding session capability. Forking is offered only for supported agents and opens in a new tab on the owning Host. Search loads sessions per source in the background, so results from different sources may arrive in turn.
+
+<a id="connecting-to-a-host"></a>
+## Connecting to a host
+
+Type an SSH address in the **Hosts** tab — or directly in **All** — and choose to connect to it or save it as a host:
+
+```
+me@devbox
+me@devbox:2222
+[::1]:22
+```
+
+You can also type a full command line — `ssh -p 2222 -J jump me@devbox` connects with exactly those options, while `ssh devbox` resolves the alias in `~/.ssh/config` just like `ssh` does. A single word with nothing else is treated as a search term, not an address.
+
+Saved hosts are listed by name; pressing <kbd>⌘ E</kbd> on one opens its editor instead of connecting. **SSH: Add Connection** in the Actions tab takes you to the Hosts tab. [SSH →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)
+
+<a id="sending-context-to-an-agent"></a>
+## Sending context to an agent
+
+Two actions hand what's in front of you to the coding agent running in a pane, as a ready-made prompt:
+
+- **Agent: Send Selection** — the current selection.
+- **Agent: Send Git Diff for Review** — the repository's `git diff`.
+
+If no agent is running, lyrel says so instead of typing the content into your shell.
+[Agents →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx)

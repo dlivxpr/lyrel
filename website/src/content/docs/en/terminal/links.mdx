@@ -1,0 +1,67 @@
+---
+title: "Links"
+description: "Open URLs, files, and localhost ports straight from the terminal."
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Hold <kbd>⌘</kbd> (<kbd>Ctrl</kbd> on Windows) and the link under the pointer underlines; click to open it.
+
+In stable reading, hits for URLs, OSC 8 hyperlinks, and file paths come from the presented frozen lines; a background rewrite of the same position into a different link does not change the current click target. Scrolling or returning to live output invalidates old geometry and unfinished probe requests, and file resolution still follows the pane's Host/cwd. Search likewise covers live matches with reading lines — editing the query or stepping to the previous/next match never highlights a new word from live output onto old text; uncaptured history remains served by the original terminal search.
+
+<a id="urls"></a>
+## URLs
+
+Anything that looks like a URL is detected — even one the shell wrapped across two lines; lyrel reassembles it before opening.
+
+HTTP(S) links open in the side panel's Browser tool by default. Hold <kbd>Shift</kbd> at click time to open in the system browser instead.
+
+Detection can be turned off via **Settings → Terminal → Links → Detect URLs**
+(`link_url: false`).
+
+<a id="files"></a>
+## Files
+
+Ordinary file links open in the Lyrel editor by default, positioned at the given line and column. If the Files panel is open, the file gets selected. Directory links go to that directory in the Files panel.
+
+Position suffixes like `path:line`, `path:line:column`, `path(line,column)`, and `path#Lstart-Lend` are supported. Range references in agent output such as `path:start-end` open the range's first line — `src/main.rs:12-18` lands on line 12; the range suffix is never treated as part of the file name.
+
+Both absolute and relative paths are detected. Relative paths resolve first against the pane's working directory, then against the repository containing that directory. So even when the shell sits in a member directory, paths a build tool printed relative to the workspace root still resolve. If neither location has a matching path, lyrel tells you instead of doing nothing.
+
+Paths in a pane connected to another machine resolve *on that machine*, so the underline appears after the pointer settles for a moment rather than instantly. A pane running a session typed as `ssh` inside a local shell has no host to resolve paths for, so file links there are disabled.
+
+**Settings → Terminal → Links → Open Files With** decides what a click opens:
+
+| Mode | Opens with |
+| --- | --- |
+| Built-in editor | The lyrel editor, at `:line:column`. This is the default. |
+| Default app | The app the operating system associates with the file type. |
+| Command | Your own command — see below. |
+
+Ordinary remote files open inside the workbench, using the owning Host's path. `.html`, `.htm`, and `.xhtml` links without a line/column suffix can enter the [HTML preview](/en/window/side-panel/#browser); add <kbd>Shift</kbd> to use the system browser instead. The local "Command" mode still prefers the configured command.
+
+Choosing **Command** substitutes placeholders before running it:
+
+```
+code --goto {path}:{line}:{column}
+zed {path}:{line}
+herdr edit {path} --line={line}
+```
+
+`{path}`, `{line}`, and `{column}` are filled from the link. When a value is unavailable, the option carrying it is removed rather than passed empty — so `--line={line}` is simply omitted when the link has no line number.
+
+The corresponding settings are `link_file_open` (`internal`, `system`, or `command`) and `link_file_command` in `config.json`. Configurations written before `link_file_open` existed still work: one with a command keeps using **Command** mode; one without switches to the built-in editor.
+
+<a id="localhost-ports"></a>
+## localhost ports
+
+Hold <kbd>⌘</kbd> (<kbd>Ctrl</kbd> on Windows) and click `localhost:3000`. For a forwardable remote pane, Lyrel establishes or reuses a forward routed by pane, then opens the browser.
+
+This is on by default; turn it off via **Settings → Terminal → Links → Forward Remote Ports**
+(`ssh_loopback_forward`), which also disables automatic forwarding of ports that remote panes start serving.
+
+<Aside type="tip">
+  Managed remote workspaces can list sampled listening ports in Info. Native SSH panes can forward known ports manually. See [Port forwarding](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/port-forwarding.mdx).
+</Aside>

@@ -1,0 +1,240 @@
+---
+title: "Mouse, scrolling, and bell"
+description: "What the pointer, the wheel, and ^G each do — and how to tune them separately."
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## Scrolling
+
+The wheel and trackpad scroll the pane's scrollback buffer. The related settings live under **Settings → Terminal → Scrolling**:
+
+| Setting | Default | Effect |
+|---|---|---|
+| **Scrollback buffer** | 10,000 lines | How much history each pane keeps, up to 100,000 lines. Applies to new panes only. |
+| **Scroll speed** | 1.0 | Multiplier for wheel scrolling (0.1–10). |
+| **Smooth scrolling** | On | Eases each wheel notch into place over a few frames instead of jumping straight to the target. Trackpads already scroll continuously and are unaffected. |
+
+The wheel only scrolls by default. To zoom the font size with the wheel, pick a modifier in **Settings → Keyboard & Mouse → Mouse**, or configure `mouse_zoom_modifier`. With `platform`, macOS uses <kbd>⌘</kbd> and Windows uses <kbd>Ctrl</kbd>.
+
+A scrollbar appears at the pane's right edge as soon as the view moves and fades out once it stops — the same scrollbar used by the sidebar and every list in the app. Drag the thumb to cross the whole scrollback at once, or click the track to jump. A pane sitting at the live-output edge never shows a scrollbar, no matter how much output is flowing through it.
+
+The trackpad locks in "scroll or zoom" when a gesture starts, and that decision holds until the momentum tail ends; pressing or releasing a modifier mid-gesture does not turn the same gesture into the other operation. A new gesture decides afresh. The wheel, by contrast, checks the modifier on every notch; one wheel zoom changes the font size by a single step, while trackpad zoom accumulates movement and then changes by whole steps.
+
+### Stable reading and returning to live output
+
+After you leave live output, the pane keeps your reading position by absolute line identity. The first scroll captures the semantic content of one screen of active text; lines that have already entered history and been read are kept as first read, so when a background program uses cursor addressing, erases, or repaints the active screen, it cannot rewrite the text you are reading. Lines still on the active screen at first read are a mutable frame: when they later scroll into history, the reading state re-reads the history line's final content, so a temporary input box the TUI has moved or cleared is not mistaken for history text. The program, PTY, daemon, and desktop terminal mirror all keep advancing — output is not paused.
+
+The button centered at the bottom of the text area shows `↓ N lines · Return to live` (`↓ N 行 · 回到实时输出` in the Chinese UI). The number is lines from the live edge, not unread messages; sub-line scrolls round up. As the background produces more history lines, the distance grows. Clicking the button — or, while reading, pressing Tab to focus it and then Enter — returns to live output via the original return-to-prompt path and hands focus back to the terminal; Enter is not sent to the child process. Typing or pasting directly also keeps the original return-to-live behavior. Scrolling back to the live edge releases the reading content; the next departure captures the current text afresh.
+
+The button uses the standard `Button`'s semantic theme, keyboard focus, and scaled sizing; it adds no terminal rows, and its bottom position avoids the measured composer, completion, and reverse-search overlays. In narrow panes the label may be omitted, with the full text kept in the accessibility name and tooltip.
+
+Text, direct Kitty placements, and Unicode placeholders share one `ReadingView`. Selection/copy, links, search, and cursor/IME all read from the same semantic source: a background program repainting in place or replacing the same image ID does not change what you are reading; a theme change re-resolves ANSI styles without discarding text. Reading state shows no live terminal caret and gives old text no live IME coordinates; both return once input goes back to live output. Resize relocation is independent of the invalidation generations for the clear/reset/reconnect/hidden-pane lifecycles described below; #255 ran these paths in an isolated Windows production window and the headless consumer matrix, but macOS/Linux native windows and real remote SSH remain unaccepted.
+
+### Reading position while resizing the pane
+
+Before the column or row count changes, the reading owner records the first 256 Unicode characters of the hard logical line owning the top row, the top row's character offset within it, the surrounding empty-line context, and the original row/column and history range. Characters and combining marks come from real semantic units; wide-character placeholder cells are not double-counted, and UTF-8 bytes or column counts are never treated as character offsets.
+
+A requested size is not an applied size. While waiting for the ordered `Size`, old-width text and images are still drawn together at the original rows and columns — the new bounds only crop the old picture; an equal-area resize does not reinterpret old cells either. A connection that already has image layout also waits for the ordered graphics `Screen` after the same `Size`, so new text never mixes with direct-placement anchors from the previous size. This path reuses the existing GUI mirror, metadata mutex, Wakeup, and image leases — no added IPC, daemon row fetches, or second parser.
+
+Once the new geometry is ready, the position is estimated from the geometry change of the retained history, up to 1024 candidate rows are checked within a dynamic surrounding window, the exact hard-line identity nearest the estimate is chosen, and the character offset is projected onto the new wrapping. Empty-line context distinguishes repeated empty lines; without an exact identity, an estimate clamped between the oldest retained history line and the live edge is used — never an unconditional jump back to live output. User scrolls during the wait accumulate into the final position; consecutive narrow/wide requests publish only the newest target geometry. New text, direct placements, and placeholders resolved from the new semantic lines are recaptured together, and old image leases are released through the original retirement mechanism.
+
+The `reading_resize_` consumer assertions observe logical text and image bounds/resource pixels in production paint inputs, covering repeated narrow/wide cycles, Unicode/marks, nearest-candidate selection with identical 256-character prefixes, empty-line context, post-eviction estimation and the oldest boundary, equal-area old frames, scrolling during the wait, request supersession, and commits with no follow-up PTY output. Real PTY/daemon scenarios and ordered pane-stream scenarios with `Size`/`Screen` artificially separated are marked separately in code; the latter still use a real `RemoteTerminal` and rooted `TerminalView` — they are not native-window or SSH proof. The following checks already ran in the #255 headless consumer matrix (`verify-255/logs/`; #13 `reading-consumers` 25 passed, #19 `resize-search-rescan` 1 passed, #20 `remote-raw-size` 1 passed):
+
+On Windows, replace `cargo test` below with `pwsh scripts/cargo-windows.ps1 test`, and `cargo build` with the same wrapper's `build`.
+
+```powershell
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::reading_resize_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::a_column_resize_rescans_the_open_searchs_highlights -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::graphics_consumer_remote_raw_size_keeps_standard_pty_history_growth -- --exact --nocapture --test-threads=1
+```
+
+The full `reading_`/synchronized-presentation regressions and the build, lint, and format-check commands are below. #255 recorded continuous output, quiet resize, repeated narrow/wide cycles, scrolling, and themes in an isolated Windows local window (L12–L17), and recorded reading, the pill, selection, search, themes, and fullscreen reflow in a native SSH → container sshd → Linux `lyrel-server` remote window (R2–R9); macOS/Linux desktop native windows, a real Chinese IME, trackpad momentum, and remote bandwidth/frame rate remain unaccepted.
+
+
+### Implementation responsibilities
+
+`SelectionScroll` in `crates/lyrel-terminal/src/selection_scroll.rs` centrally owns selection dragging, out-of-bounds auto-scroll, smooth animation, gesture locking, and the mutually independent scroll/zoom remainders. It borrows the existing live grid; the private `reading.rs` keeps the absolute top row, one screen of decoded active cells, and the history lines first read as needed. Lines of the active screen are first recorded as temporary snapshots and refreshed once with their final content after scrolling into history — the whole grid is never cloned, and no extra entity, lock, or daemon row-fetch protocol is created. Styles keep ANSI values, characters, marks, hyperlinks, and wide-character/wrap semantics — no recyclable side-table IDs or theme-resolved colors; every frame reuses the same color-resolution logic. `TerminalView` adapts GPUI events, the original frame callbacks/timers, viewport reporting, and font-size actions; the scrollbar still submits target rows through the original handle. Returning to the prompt uses the same owner to release reading content, cancel animations, and clear in-line remainders. The synchronized-output hold and long-term reading are independent mechanisms: an uncommitted synchronized frame is never captured as reading content. Painting and hit-testing still use `TerminalElement`'s most recent frame of logical-pixel cell geometry; display scale is only used to report device pixels to the child process.
+
+At the live edge, the scrollbar only freezes the presentation geometry used for show/hide decisions and still records the latest history range; targets enter reading through the same `SelectionScroll` path. Each retained line stores the direct-placement crops and placeholder runs obtained from the shared Kitty decoder, both reprojected along absolute-line anchors — including the previous line under fractional scrolling. Only the original active screen, the current viewport/previous-line slices, bounded wrap-link context, and the lines a selection crosses are kept; history lines and image leases that were visited but are no longer needed are released, and history eviction is never undone from cache. New lines capture image slices in batches without scanning the whole store row by row; images follow the existing resource, budget, and GPU retirement paths — the store is never pinned, and frozen placeholders are never resolved from a newer background version. The newest resources appear only after returning to live output; the next reading captures afresh.
+
+Consumer regressions live in `selection_scroll_consumer_tests.rs`, rule regressions in `selection_scroll_tests.rs`. Native acceptance must still exercise drag-selection/out-of-bounds scrolling, reverse extension during output, wheel/trackpad momentum-tail modifier switching, scrollbar dragging, and window resize plus interface/display scaling on a live terminal; automated assertions cannot replace those platform interaction records.
+
+`reading_consumer_tests.rs` uses a controlled real PTY → isolated daemon → `RemoteTerminal` → production `TerminalView`, adding resource-identity, pixel, crop, z, text-alignment, and retirement assertions for mixed direct placements/placeholders, GPUI pointer drag-selection/copy Action/link activation, cross-viewport copying, search query/next, themes with no live caret, retained-line allocation ceilings, and synchronized-hold independent-lifecycle regressions. The image-paint observation helper now reads the actual committed display list instead of representing the frozen frame with new live placements. The following commands already ran in #255 with raw results preserved (`verify-255/logs/reading-consumers.log` and others); Windows results do not extrapolate to macOS/Linux:
+
+The first integration round of `reading_` recorded `3 passed / 1 failed`: the scrollbar's frozen old history range at the live edge prevented the reading state from being established. The fix added assertions for leaving the live picture, a scrollbar-target regression after history growth, and a production image-paint regression for the full-line and previous-half-line slices after active placeholder cells were erased; these assertions ran in the #255 headless consumer matrix (#13 `reading-consumers` 25 passed, #16 `synchronized-invariants` 7 passed).
+
+```powershell
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::reading_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::selection_scroll_consumer_tests:: -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::synchronized_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::links::consumer_tests:: -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-ui-base --lib i18n::tests::every_key_is_translated_in_every_locale -- --exact --nocapture --test-threads=1
+cargo build --locked -p lyrel
+cargo clippy --locked -p lyrel --lib --tests
+cargo fmt --check
+```
+
+The GPUI tests above observe production paint inputs, real subprocess output, control layout, and test-platform input events — they are not native GPU pixels, system IME, trackpad momentum, or real SSH acceptance. #255 recorded mixed-image alignment, real clipboard/URL/file links, search, Light/Dark themes, and return-to-live in an isolated Windows local window and a native SSH remote window (L12–L18, R2–R10); a real Chinese IME, macOS/Linux desktop windows, trackpad momentum, and remote bandwidth/frame rate remain unaccepted — injected Unicode does not stand in for the system input method.
+
+### Reading lifecycle, application wheel, and hidden panes
+
+`CSI 3J` history erasure, `RIS` reset, replay/reconnect establishing a discontinuous baseline, and entering the alternate screen all mark the reading generation invalid in the existing parse metadata. Even when `lines_evicted + history_size` is identical before and after the erase, or the alternate screen is entered and left within the same output batch, the next presentation releases the old reading text, selection, and image leases and returns to live output. User-initiated clear-screen/clear-scrollback likewise uses the unified return-to-live entry. Ordinary history-capacity eviction is not a reset: the absolute top row is clamped to the oldest retained line, and evicted text and image slices are permanently removed — cache is never reassigned to new line identities.
+
+Wheel routing always reads the live terminal modes, not the frozen picture's old modes. With mouse reporting enabled by the application, `64/65` wheel reports are sent first; with `ALTERNATE_SCROLL` on the alternate screen, the up/down arrows matching the current cursor mode are sent. Holding Shift overrides these application routes, preserving the local-scrollback escape hatch; it never mixes the normal screen's reading cache into the application's own alternate-screen transcript.
+
+Hidden panes keep parsing text, advancing shell/agent facts, and decoding images, but ordinary output does not request full-window repaints. When the VT guard is available and no synchronized hold is active, a hidden Wakeup synchronizes generations/history eviction, clears the derived display list and selection, and releases the reading lines' image leases; bounded semantic text is still kept. When shown again, released rows' old images are not rebuilt from new live images — the currently valid images appear only after returning to live output. Closing the window also releases reading ownership without waiting for the final Drop of a `TerminalView` still held by other objects. Resources still follow daemon authority, the original cache budgets, and GPU retirement order; an ordinary image replacement may keep its old version alive through a currently valid reading lease, but cleared/evicted rows or released leases cannot be resurrected. Resize relocation does not use destructive generations, and the synchronized-output hold does not double as the long-term reading lifecycle.
+
+`reading_lifecycle_consumer_tests.rs` adds six controlled production consumers: `3J`/`RIS`/same-batch alternate-screen round trips with an unchanged origin sum, Snapshot/relink baselines, capacity pressure beyond 10,000 lines plus resize after image expiry/same-image-ID new versions, hidden output producing no window notifications, the wheel/arrow bytes the application actually received plus the Shift local escape, and resource return before and after window close. Assertions observe complete production-presented text, actual image paint claims/pixel identity, independent live text, PTY stdin bytes, and existing allocation diagnostics — never private pending fields. The following checks ran in #255 with exit codes/raw logs saved (#14 `reading-lifecycle` 6 passed, #18 `hidden-panes` 3 passed, #21 `mouse-reporting-pty` 1 passed):
+
+```powershell
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::reading_lifecycle_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::reading_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::mouse_reporting_only_the_pressed_pane_owns_real_pty_reports -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::graphics_consumer_hidden_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::graphics_consumer_real_daemon_history_expiration_clips_before_resize -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::synchronized_ -- --nocapture --test-threads=1
+cargo build --locked -p lyrel
+cargo clippy --locked -p lyrel --lib --tests
+cargo fmt --check
+```
+
+These assertions ran in #255 but constitute neither performance nor native-pixel conclusions. #255 verified clear/reset/alternate-screen/hidden-restore, the wheel, resource reclamation, and parts of resize in an isolated Windows local window and a native SSH remote window; macOS/Linux desktop windows, real trackpad momentum, the Chinese IME, and remote bandwidth/frame rate remain unaccepted. Socket replay, loopback, production paint claims, and remote transport success cannot substitute for one another — still less for real GPU, OS focus, DPI, clipboard, or input-method acceptance.
+
+
+
+### The presentation boundary of synchronized output
+
+Once the terminal receives a synchronized-update start marker, text, cursor, modes, and daemon image state still parse immediately; the desktop keeps painting the last committed complete text/cursor/image frame. Focus, theme, cursor blink, or other repaints cannot carry intermediate states into that frame. The end marker, or a fail-safe 150 ms from the most recent start marker, lifts the pause; even with no PTY/network bytes at all afterwards, the reader advances the deadline and makes the new frame publishable.
+
+Actual resize/reset, command end, replay baseline establishment, and link teardown end the old presentation pause, so stale deadlines never leak across reconnects or remounts. Keyboard and application mouse protocols still read live modes; local selection, copying, link hit-testing, and the IME's terminal-cursor position follow the presented content. During the pause, nothing auto-scrolls into unpublished hidden content; ordinary live-grid interaction resumes once the new frame is published. Image resources and placements still have exactly one authority — the daemon; what the desktop holds is the previous frame's presentation lease within the same budget, with no pixel copying.
+
+Production `Root`/`TerminalView` regressions check the cells, caret, images, and copy results that real paint consumes, and separately test deadline advancement with no follow-up input; reader regressions check fragmentation, protocol, and the controlled 150 ms boundary. Test windows are not proof of native pixels/IME or real SSH; full Kit/Fast/Rio combination results for Windows/Linux/macOS and performance are recorded separately, and macOS still requires the #167 on-device acceptance.
+
+<a id="xtgettcap-discovery"></a>
+### Terminal capability discovery (XTGETTCAP)
+
+Applications may query capabilities with `DCS + q <hex capability name> ST`; one request can query several names separated by semicolons.
+The official Rio parser does the decoding, and lyrel constrains replies to the decoded names — it does not forward Rio's entire terminfo table.
+Currently only `Co`/`colors` (`256`) and `RGB` (`8/8/8`) are allowed, corresponding to the existing indexed-color and true-color painting respectively.
+`TN`/`name`, `co`/`cols`, and `li`/`lines` are all answered negatively — lyrel does not impersonate `rio`, nor inherit a fixed `80×24`.
+Clipboard, underline extensions, Glyph, Sixel, iTerm2, Kitty, and other names not on the whitelist are not advertised through this interface for now;
+a negative answer means "not yet part of this discovery contract", not that every related protocol is entirely absent. Future capabilities update the whitelist and this page only after end-to-end acceptance.
+
+The daemon is the sole answerer of live XTGETTCAP; attaching, detaching, reattaching, and reconnecting never transfer answer ownership.
+Desktop parsing and snapshot replay never write historical queries back; ordinary text is still consumed by the original parser.
+The actual pane endpoint must advertise `xtgettcap-owner` during negotiation; an old endpoint is explicitly told to update
+`lyrel`/`lyrel-server` — support is never assumed on the remote just because the local GUI updated, and the daemon is never auto-restarted nor user programs ended.
+The product-level `TERM`/`TERM_PROGRAM` policy is unchanged.
+
+Queries are extracted through the existing bounded control-string framing before entering any daemon/GUI/CLI `Processor`;
+Rio's public parser recognizes the DCS header, and only complete queries reach the same-version Rio response callback.
+A single query (including the DCS header, excluding `ESC P`/`ST`) is at most `8192` bytes, and an unfinished header at most `128` bytes;
+cancelled or oversized queries are silently dropped, and subsequent ordinary text and valid queries keep being processed. Non-XTGETTCAP DCS is consumed along the original path.
+A reproducible probe for native candidate panes: `node scripts/terminal-capabilities.mjs`; adding `--reconnect`
+keeps querying for fifteen seconds, for checking window close with the session retained and window reopen. Do not treat this deterministic probe as Neovim/notcurses evidence.
+A real consumption scenario can run in the Neovim `0.12` TUI:
+`nvim -u NONE --cmd "luafile scripts/terminal-capabilities.lua"` — the script uses the public `vim.tty.query`
+and prints the version, environment, and per-item results. Neovim itself calls back negative answers/missing capabilities as `found=false` after its one-second deadline;
+so a false for `Ms` means its clipboard fallback is preserved, not that OSC 52 was automatically enabled.
+Version checks, headless launches, and the mere existence of this script do not count as real TUI acceptance.
+
+### True-color styles and history capacity
+
+The current terminal kernel is the official `rio-vt 0.5.32`. Each grid holds about 65k simultaneously retained styles, shared between the screen and history; beyond the limit, new styles may fall back to the default foreground while characters are still kept. This is a known bounded-capacity difference — it does not mean ordinary true-color output necessarily triggers it.
+
+The kernel's mark-and-sweep reclaims styles no longer referenced, but during continuous main-screen scrolling, raw cached lines beyond logical history may also retain style references. So shrinking the scrollback buffer cannot guarantee avoiding color fallback; the existing GC must not be described as unlimited style capacity, and the limit must not be hidden by dropping output or secretly shortening history.
+
+
+## Pointer
+
+Under **Settings → Keyboard & Mouse → Mouse**:
+
+| Setting | Default | Effect |
+|---|---|---|
+| **Focus follows mouse** | Off | Hovering a pane focuses it — no click needed. |
+| **Hide mouse while typing** | On | The pointer disappears as you type and reappears on the next move. |
+| **Report mouse events to applications** | On | Full-screen programs — vim, tmux, `htop` — receive clicks and scrolls themselves. Hold <kbd>⇧</kbd> to keep the gesture local and select text instead. |
+
+<Aside type="tip">
+  If selecting text in `vim` or `less` grabs the application's selection instead of yours, hold <kbd>⇧</kbd> while dragging.
+</Aside>
+
+An application's drag and release reports belong only to the pane that actually reported the press to that application. Drags starting from the sidebar, the title bar, or another pane never enter this pane; an application drag started in this pane may cross the boundary, with coordinates clamped to the original pane's edge until release. A local selection started with <kbd>⇧</kbd> held does not turn into an application drag when the modifier is released midway; a local release or the next button-less pointer move cleans up old gesture ownership. Ordinary clicks, the wheel, and application-requested button-less motion reports keep their original rules.
+When several buttons are held at once, left, middle, and right each keep their own reported press; releasing one button never discards the release reports of the others. Button-less motion uniformly cleans up all old gestures, so ownership is not left behind after a cross-window release is lost.
+
+Reported bytes are written in the coordinate encoding the application negotiated: without extended negotiation the X10 byte format is kept (events beyond reportable position 223 are not sent), `?1005h` uses UTF-8-encoded coordinates (button bits and coordinates are each written as the UTF-8 character for `32+value`, with a reportable position ceiling of 2015), and `?1006h` uses SGR decimal format; `?1005` and `?1006` are mutually exclusive, the last one to take effect decides the encoding, and DECRQM (`CSI ? Ps $ p`) answers per the currently effective state. Modes 1015/1016 are not implemented — DECRQM probes for them answer "not supported" and never replace a negotiated encoding. A pane reattached after disconnection restores per the effective modes the daemon folded: if the application enabled 1005 and then switched to 1006 (or already turned a reporting level off), replay restores only the final effective state — a superseded encoding is never switched back on.
+
+`crates/lyrel-terminal/src/mouse_reporting_consumer_tests.rs` reads, through production `Root`/`TerminalElement` mouse-event routing, an isolated daemon, and real PTY subprocesses, the bytes the application received — checking cross-pane ownership, modifier changes, lost releases, and ordinary clicks/wheel. #263's new `mouse_reporting_utf8_coordinates_reach_the_real_pty_consumer` asserts, on a 300-column real PTY pane, press/release/modifier and wheel bytes beyond the X10 range in 1005 mode, Shift local-selection override, DECRQM 1005/1006/1015 replies, and the 1005→1006→1005→no-extension switching; `crates/lyrel-terminal/src/remote/reader/replayed_mode_tests.rs` covers the replay landing points of encoding conversions, and `lyrel-protocol`'s `term_modes` tests pin the folding to match the emulator. They do not replace Windows/macOS native-window drag and cross-window-release acceptance; the native wide-pane scenario can run `crates/lyrel-test-support/support/mouse_utf8_probe.mjs` inside a real pane.
+
+```powershell
+cargo test --locked -p lyrel-terminal --lib view::gpui_tests::mouse_reporting_ -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-terminal --lib remote::reader::replayed_mode -- --nocapture --test-threads=1
+cargo test --locked -p lyrel-protocol --lib core::term_modes -- --nocapture --test-threads=1
+```
+
+On Windows, change the `cargo test` above to `pwsh scripts/cargo-windows.ps1 test`, whose wrapper stages the pinned ConPTY next to the actual test executable. Wide-pane native acceptance happens in an isolated dev instance — never take over an installed instance or user sessions:
+
+```powershell
+node crates/lyrel-test-support/support/mouse_utf8_probe.mjs
+```
+
+Enlarge the terminal pane to at least 241 columns (the probe prints the actual column count; shrink the terminal font size if needed). Click column 241, row 11: in 1005 mode you should receive `1b 5b 4d 20 c4 91 2b`, and on release `1b 5b 4d 23 c4 91 2b`; with Ctrl held, the button bytes become `30`/`33` (hex) respectively, coordinates unchanged. Continue with dragging, the wheel, and the Alt modifier, checking positions and states; a Shift-held local selection should produce no application mouse reports. After the probe switches to 1006 with `s`, the same click should show `SGR report: 0;241;11M` and `0;241;11m`; press `u` to return to 1005, `q` to query. Each mode switch's DECRQM reply should show `1` for the current encoding only, `2` for the other, and `0` for 1015. Ctrl+C exits and disables the probe's mouse modes.
+
+For WSL or SSH scenarios, run the same probe file with the remote Node in the corresponding real lyrel pane; a local Windows path is not a remote path. Put the file in your own remote test directory, then run `node /path/to/mouse_utf8_probe.mjs`, repeat the wide-column clicks and mode switches, and save the probe's stdin bytes and native-window screenshots. SSH must use the current candidate server, an isolated configuration, and a pinned host key; merely proving SSH can log in, hand-injecting expected bytes, or synthesizing pointers headlessly is not equivalent to real remote mouse acceptance. macOS native results must be obtained separately — never inferred from Windows results.
+
+### Application-requested pointer shapes (OSC 22)
+
+A terminal program may send `OSC 22 ; name ST` (or BEL-terminated) to set the pointer shape over the current pane's content area — for example `pointer`, `text`, `ew-resize`, `ns-resize`, and the four corner resizes. `default` explicitly requests the system arrow; an empty name in `OSC 22 ; ST` releases the application override and restores the terminal's own policy. Fragmented requests parse along ordered output, and an empty reset keeps its order relative to later settings in the same batch. Unrecognized names and malformed requests are ignored without modifying any existing override; a legal request whose shape the platform lacks falls back to a safe native arrow. Windows' `grab`/`grabbing` use the same hand substitute as the workbench drag handle; names with no GPUI counterpart, such as `help`/`wait`/`progress`, fall back to the arrow.
+
+Workbench menus and split-drag hit areas take priority over terminal content. Within the content area, an in-progress local text selection and link operations with the link modifier held take priority over application requests; the application shape comes after those, and the ordinary terminal policy last (an I-beam over selectable text, or the system default under application mouse modes). Overrides do not affect the editor, sidebar, title bar, or other panes, and they never change where clicks/drags are actually delivered. An empty reset, `RIS`, the shell's command-finished/return-to-prompt, disconnection, and link retirement all release old overrides; after reconnecting, application state is re-established only by the new link's ordered replay.
+
+This capability covers only basic set/reset — it implements neither Kitty's pointer stack nor query extensions, and it does not modify `TERM`/`TERM_PROGRAM` to trigger client detection. Existing backend versions and pane-protocol negotiation still follow the actual endpoints; OSC 22 travels with the original PTY bytes, adds no control messages, and never auto-restarts the daemon or existing sessions. Through tmux/screen or remote routing, whether the intermediate layer forwards OSC 22 must be verified separately — never inferred from the local GUI.
+
+Clients may still not send requests: the [Codex `link_pointer.rs`](https://github.com/openai/codex/blob/main/codex-rs/tui/src/tui/link_pointer.rs) checked this round enables pointer requests only when detection finds Kitty/Ghostty and no multiplexer — Kitty cleanup sends an empty name, other supported terminals' cleanup sends `text`. So lyrel supporting the parse does not mean Codex with plain `TERM_PROGRAM=lyrel` automatically enables the behavior; the existing command-scoped compatibility identity is not extended here, and neither transparent tmux/screen forwarding nor a real Codex client is claimed as accepted. Native scenarios send requests directly and cannot substitute for that client's detection proof.
+
+`crates/lyrel-terminal/src/pointer_consumer_tests.rs` uses a real PTY → isolated daemon → ordered pane stream → production `TerminalView`/`TerminalElement`, covering set/reset, platform fallback, command cleanup, and selection-copy and link-opening triggered by real mouse events; `remote/reader/pointer_tests.rs` adds fragmentation, replay, and disconnection boundaries. The GPUI test platform has no native cursor reader, so these assertions observe production paint policy and actual operation results — they do not impersonate OS pointer-pixel evidence. You can run `node crates/lyrel-test-support/support/pointer_scene.mjs` inside a candidate isolated window's pane: move/drag to check application shapes, press `m` to disable application mouse reporting and check local-selection, menu, and link priorities, press `0`/`f`/`r`/`d` to check resets, then `q` to return to the shell. The scene prints the actual `TERM`, `TERM_PROGRAM`, `TMUX`, and `STY`; native Windows, macOS, and real SSH results must be recorded separately — unexecuted items do not count as passed.
+
+
+### Link implementation responsibilities
+
+`LinkInteraction` in `crates/lyrel-terminal/src/link.rs` is the sole owner of link state, holding the hover range, modifier state, Host/directory context, probe cache, request epoch, and the target captured at right-button press. `crates/lyrel-terminal/src/view/links.rs` is the private GPUI adapter: it wires hover, probe, menu, and activation to the same owner, provides it with the pane's Host/cwd and configuration, and executes notifications, clipboard, URL opening, or `OpenFileRequested` navigation events. The root view keeps the terminal attachment, focus identity, and cross-capability lifecycle — the whole mutable view is never exposed to the link capability, and no entity or lock is added.
+
+The right-click menu uses the captured Host, path, and line/column — it never re-selects a target by following the new pointer while the menu is drawn or activated. Remote files always go to the built-in navigation; the system default application and Show in Folder accept local targets only. When the terminal SSHes again into another machine, the desktop's filesystem is never used to interpret that machine's paths. URLs and files keep their own open policies, and loopback URLs keep using the existing forwarding route; disabling link detection, full-screen programs' modifier requirements, and the Shift override rule under mouse-reporting modes are all unchanged.
+
+The adapter performs the Host's directory-root queries and remote file probes in the background via `HostOps`. Returned results first synchronize with the current context, then `LinkInteraction`'s epoch check decides acceptance; after the Host/directory or grid changes, retired results cannot replace the new interaction's hover or menu target. Callbacks after the entity closes, failure notifications, and subsequent focus handoffs still follow the original GPUI/workbench lifecycles.
+
+Consumer regressions live in `crates/lyrel-terminal/src/view/links/consumer_tests.rs`, covering pane cwd, remote isolation, delayed results, menu-captured identity, resize, and wrapped-line and wide-character hits; deterministic state rules remain in `crates/lyrel-terminal/src/link/tests.rs`. Native acceptance must use an isolated configuration and check, on a real terminal, URL, local files with line/column, directory and remote-file hover, modifier clicks, the right-click menu, path copying, and post-navigation focus; Windows, macOS, and real SSH results are recorded separately — automated tests do not replace these runtime records.
+
+## Font size
+
+| | |
+|---|---|
+| <kbd>⌘ +</kbd> · <kbd>⌘ −</kbd> | Zoom in · Zoom out |
+| <kbd>⌘ 0</kbd> | Restore the configured font size |
+| Configured modifier + wheel | Zoom the terminal font size. Off by default |
+
+The base font size is set by **Settings → Appearance → Terminal Text → Terminal Font Size**, defaulting to 15 px. The rest of the interface has its own size — **Interface Font Size**, defaulting to 16 px, adjustable between 12 and 24 — so you can scale the interface's look without touching the terminal grid, and vice versa.
+
+## Bell
+
+**Settings → Terminal → Bell → Terminal Bell** decides what `^G` does:
+
+| Mode | Behavior |
+|---|---|
+| **Off** | No effect |
+| **Visual** *(default)* | A brief flash |
+| **Sound** | The system sound |
+| **Both** | Flash and sound |
+
+## Command-finished notifications
+
+**Settings → General → Notifications** pops a desktop notification when a foreground command finishes:
+
+- **Notify when a command finishes** — *Never*, *When unfocused* (default), or *Always*
+- **Notification threshold** — how long a command must run to trigger, 10 seconds by default
+
+Coding agents use the same policy for their own notifications.
+[Agent status →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)

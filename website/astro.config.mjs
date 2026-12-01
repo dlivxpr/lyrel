@@ -12,6 +12,7 @@ import {
   SECTIONS,
   SITE_BASE,
   SITE_ORIGIN,
+  siteUrl,
 } from './src/lib/site-structure.mjs';
 import { rehypeLyrelLinks } from './src/plugins/rehype-lyrel-links.mjs';
 
@@ -41,8 +42,11 @@ function buildRedirects() {
   const redirects = {};
   for (const { from, to } of LEGACY_LINK_REDIRECTS) {
     if (!routeExists(to)) continue;
-    redirects[from] = to;
-    redirects[`/en${from}`] = `/en${to}`;
+    // Astro uses the destination verbatim for the Location header and meta
+    // refresh — it never prepends `base`, so the target must be base-aware
+    // (and trailing-slashed, matching the emitted page URLs) here.
+    redirects[from] = siteUrl(`${to}/`);
+    redirects[`/en${from}`] = siteUrl(`/en${to}/`);
   }
   return redirects;
 }

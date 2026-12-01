@@ -1,0 +1,229 @@
+---
+title: "Prompt"
+description: "Ghost suggestions from history, Tab completion with descriptions, syntax highlighting, and true multi-line editing."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+lyrel provides an editor at the shell prompt. Nothing to install, no plugins to load
+— as long as a supported shell starts in the pane, the prompt gains the features below.
+
+This layer takes over input only at the shell prompt. While a foreground agent is running (including TUIs that use the main screen rather than the alternate screen),
+arrow keys, characters, and IME commits go straight to the program; for example, omp's ask popup uses <kbd>↑</kbd>／<kbd>↓</kbd>
+to choose an answer and never invokes shell command history. When the agent exits and the shell prompt returns, the editor resumes automatically.
+
+### Input implementation responsibilities
+
+`PromptInput` in `crates/lyrel-terminal/src/prompt_input.rs` privately owns the existing `CmdEditor`, `Typeahead`, and `GapHold`, plus the state for this prompt handover, editor selection gestures, and IME preedit/candidate-window anchors. Key editing, history and completion priority, text submission, paste source marking, post-handover Ctrl-C recovery, and ownership switching of type-ahead input are handled centrally by it; history and completion still use `TerminalHistory` and `TerminalCompletion` respectively, without copying their state. Prompt geometry projection lives in `prompt_input/layout.rs`, the byte rules for submission and pasting live in `prompt_input/bytes.rs`, and the composer reuses the same typed-line determination.
+
+`TerminalView` keeps the original GPUI entity, terminal attachment, and focus entry points. `view/input.rs` handles keyboard routing, the platform `TerminalInputHandler`, IME text replacement, and hold-timer scheduling, handing input to the current composer or search box first and then calling the input owner; `view/prompt.rs` handles prompt geometry, click/drag mapping, and input-bar presentation. State still lives only in the original `PromptInput`; the input owner only borrows the concrete terminal, history, and completion capabilities and returns submit, handover, or repaint intents — it never receives the whole mutable view. File/image pasting continues to use the existing `RemotePaste` and composer paths; Host, remote upload, and attachment semantics are unchanged.
+
+On handover, the Ctrl-U owed to the shell line is repaid first, then the full text is sent, then per-character left moves encoded per the current DECCKM, and finally the key that triggered the handover; multi-line drafts are not handed over, and Ctrl-U is not sent early. Ordinary short commands that were typed keep the shell's expand-on-input behavior, while drafts containing pasted content are still submitted as bracketed paste. Uncommitted IME text is never written to the shell; losing focus cancels the preedit, candidate-window anchor changes and refocusing keep notifying the platform, and resize neither submits nor discards the draft.
+
+### Centralized verification entry points
+
+The following commands test the terminal capabilities; on Windows, use `pwsh scripts/cargo-windows.ps1 test` in place of `cargo test`. These tests do not replace the native acceptance below.
+
+```bash
+cargo test --locked -p lyrel-terminal --lib prompt_input::
+cargo test --locked -p lyrel-terminal --lib view::input::consumer_tests::
+cargo test --locked -p lyrel-terminal --lib view::prompt::tests::
+cargo test --locked -p lyrel-terminal --lib view::completion_adapter::
+cargo test --locked -p lyrel-terminal --lib view::history_adapter::
+cargo test --locked -p lyrel-terminal --lib view::prompt_handover_tests::
+cargo test --locked -p lyrel-terminal --lib
+```
+
+Native acceptance uses the isolated configuration of `cargo dev`, with results recorded per platform:
+
+1. In a plain shell, type, move left/right, delete/undo by word, recall history with the up/down keys and Ctrl-P/Ctrl-N, then submit; run a short command and immediately type the next one, confirming no lost characters, duplicated prefixes, or accidental clearing.
+2. Type a command or path with multiple candidates, press Tab, use the up/down keys, accept with Enter, keep typing, then submit; after triggering the shell fallback, press Ctrl-C and type new characters, confirming editing authority returns to the new prompt. When turning `prompt_editor` off/on, check single-line handover and multi-line draft preservation.
+3. Paste a single line, multiple lines with CRLF, and file paths; confirm that newlines and bracketed paste do not execute the draft early. In a real full-screen program (for example an installed `nvim`), check arrow keys, function keys, and newlines; Windows Ctrl-V should go to the full-screen program, while explicit paste still pastes. On macOS also check Cmd-V, Option-as-Meta, and Cmd navigation combinations.
+4. In the shell, a full-screen program, and an enabled composer, start a preedit with the system input method, pick a candidate, and commit; during the preedit, resize the pane, switch to the search box/another pane, and return. Confirm the candidate window follows the real caret, uncommitted content from the old area is not committed into the new area, and confirmed text reaches only the current input owner. Check focus restoration after composer exit, re-expansion, and Escape/Ctrl-C.
+
+
+<a id="ghost-suggestions"></a>
+## Ghost suggestions
+
+As you type, a gray suggestion from history appears ahead of the caret, completing the rest of the line.
+
+| | |
+|---|---|
+| <kbd>→</kbd> | Accept the whole suggestion |
+| Keep typing | Narrow the suggestion's match |
+| Type anything that doesn't match | The suggestion disappears |
+
+Suggestions come straight from your existing shell history — no separate database to build up first,
+and history persists across sessions and restarts.
+
+<a id="tab-completion-with-descriptions"></a>
+## Tab completion with descriptions
+
+Pressing <kbd>⇥</kbd> opens a completion menu whose candidates are provided from:
+
+- **Commands**: from PATH and shell builtins
+- **Files and directories**: where `cd`, `pushd`, `popd`, and `rmdir` offer directories only
+- **Options and subcommands**: with descriptions for around 100 common commands, including `git`, `cargo`,
+  `docker`, `kubectl`, `npm`, `brew`, and more
+- **Option values**: when an option only accepts specific values, those values are offered
+
+When lyrel has no completion to offer, <kbd>⇥</kbd> is handed to the shell's own completion,
+so your carefully configured zsh completions still work.
+
+To hand <kbd>⇥</kbd> back to the shell entirely, turn off **Settings → Terminal →
+Prompt & Command History → Tab Completion** (`tab_completion` in `config.json`).
+
+In the menu, <kbd>↑</kbd>／<kbd>↓</kbd> change the candidate, and <kbd>⏎</kbd> only inserts the current suggestion into the input line without sending the command; after accepting, you can keep typing and press <kbd>⏎</kbd> again to submit. <kbd>Esc</kbd> closes the menu; inserting a newline also closes the menu, but neither accepts the suggestion nor runs the command.
+
+While a remote directory listing is in progress, a waiting hint is shown; a listing failure shows an error, dismissed by the next keystroke. A successful listing with no matches shows no failure hint — Tab is handed back to the shell per the existing rules. Late results from cancelled requests, stale input, a stale Host, or a stale working directory cannot change the current suggestions, input, or waiting/failure hints.
+
+### Completion implementation responsibilities
+
+`TerminalCompletion` in `crates/lyrel-terminal/src/completion/state.rs` privately owns sessions, request generations, remote requests, and failure hints, and centrally performs candidate merging, filtering, selection, common-prefix extension, shell quoting, and insertion. Ghost suggestions borrow `TerminalHistory`'s entries, directory affinity, and metadata directly, keeping the most recent successful command first; history frecency still drives reverse-search ranking, and no history storage is copied for completion.
+
+`view/completion_adapter.rs` keeps the GPUI task scheduling, menu presentation, and window side effects on `TerminalView`, while `PromptInput` coordinates keys and text input; the adapter creates no new entity, lock, or completion state. Async results are handed to the completion owner for judgment via the current Host/directory context and request generation — the waiting state of a new request must not be cleared before judging whether a result is stale. `terminal/input.rs` continues to handle only keyboard-protocol encoding and the IME-yield determination; platform input registration still uses the same pane entity and the current frame's candidate-window geometry.
+
+The targeted tests and native smoke after the responsibility migration are executed centrally on the integration branch; they cannot be recorded as passed before they actually run. Native acceptance uses an isolated dev configuration: in a real shell, type a path with multiple candidates, select one, press Enter to accept, keep typing, and confirm the whole line is preserved and not yet executed; then submit and check the shell received the complete command. During a slow remote listing, edit, cancel, switch directory/Host, and complete again in turn, confirming that late successes or failures can neither replace new suggestions nor resurrect old errors; check the successful-empty listing, the failure hint, and dismissing the hint with the next keystroke separately.
+
+<a id="syntax-highlighting"></a>
+## Syntax highlighting
+
+As you type, the parts of the command line are colored in real time: commands, options, arguments, paths,
+quoted strings, operators, and comments. It is a fast lexer,
+not a shell parser — it never changes what actually runs.
+
+<a id="line-editing"></a>
+## Line editing
+
+The prompt behaves like a text field, because it is one:
+
+- **Click to place the caret**: anywhere in the line
+- **Select text with the mouse**, dragging to extend the selection
+- **Move by word** and delete by word
+- **Undo**
+
+Everything readline does still works — this layer builds on top of it rather than replacing it.
+
+<Aside type="tip">
+  On macOS, if you want <kbd>⌥ B</kbd> / <kbd>⌥ F</kbd> to move by word
+  instead of typing `∫` and `ƒ`, turn on **Settings → Keyboard & Mouse → Keyboard → Use Option (⌥) as Meta**.
+</Aside>
+
+<a id="typing-with-an-ime"></a>
+## Typing with an IME
+
+Input methods for pinyin, kana, Korean, and the like work in the pane the same way as in a text field:
+the preedit is shown directly at the caret, and only confirmed text reaches the program.
+Switching to another input area cancels the uncommitted preedit of the original area; to keep the text, confirm the candidate in the original area first,
+then move focus. Uncommitted candidates are not carried over as text for the new input field.
+
+Which handler receives a key is decided by two rules:
+
+- **Ordinary printable keys go to the input method.** Keys pressed while holding <kbd>⌃</kbd>,
+  <kbd>⌘</kbd>, <kbd>fn</kbd>, or <kbd>⌥</kbd> do not — they are
+  shortcuts, not characters.
+- **A program that asks for all keys receives all keys.** When a program enables
+  the report-all-keys mode of the kitty keyboard protocol, the input method yields,
+  so the program receives the raw input.
+
+After a program exits abnormally, lyrel clears leftover Kitty keyboard state on the main and alternate screens
+once its own shell integration confirms the command ended or the daemon confirms the prompt returned,
+so the next program does not inherit the old Escape/Ctrl+C encoding.
+Reattaching a pane restores by the same command boundaries; keyboard modes the program renegotiates afterwards remain in effect.
+Generic OSC 133 marks in an ordinary TUI or a copied transcript do not by themselves clear the keyboard state of a running program.
+
+### Negotiated key events
+
+Programs negotiate input through the Kitty keyboard protocol's `CSI > flags u`／`CSI = flags ; mode u` and query the current effective mode with `CSI ? u`. The main and alternate screens each have a bounded stack; reattaching restores using the same effective-mode rules rather than re-advertising bits the program requested but that were never implemented.
+
+- `2` (report event types) uses GPUI's real `KeyDownEvent.is_held` and `KeyUpEvent` to distinguish press, repeat, and release in CSI-u, arrow-key, and function-key encodings. When not negotiated, the original bytes are still sent, and held repeats are still treated as ordinary presses.
+- Only a press that was actually written to the current PTY input queue can pair with a release; local prompt editing, completion, search, the reading button, retained type-ahead input, and IME text commits do not conjure key pairs out of thin air. Focus loss, window deactivation, screen switches, reset, mode renegotiation, command end, and link loss retire old pairs — stale releases are never written to a new input owner.
+- When `8` (report all keys as escape sequences) is not enabled, Enter, Tab, and Backspace keep the protocol-mandated release exceptions; ordinary text does not gain releases from `2` alone. Windows ConPTY's legacy Enter/Ctrl+J translation already includes a synthetic press and release, so no real release is appended.
+- GPUI provides no physical/base-layout key and cannot reliably distinguish the left and right positions of standalone modifiers. lyrel does not fabricate this information; `4` (alternate keys) never appears in the effective mode, query replies, or restored stacks. The existing `8` can only report the keys the framework actually provides — it cannot be claimed to yield the missing physical keys or full left/right modifier information.
+- An IME preedit already in progress, and events the platform explicitly prioritizes for character input, continue to be handled by the input method. Only committed text is written to the current input owner; when a program enables both `8` and `16`, commits without physical-key information use key code `0` and Unicode code points, with no fabricated release.
+
+Protocol fields and exceptions follow the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/). For native verification, run `node crates/lyrel-test-support/support/kitty_keyboard_boundary.mjs events 31` in an isolated dev pane and check that the effective reply is `27`; then hold and release the arrow keys, F3, Ctrl+Q, and Shift+Tab in turn, and commit text with the system Chinese IME; every actual input chunk is shown as `KEYBOARD_EVENT_CHUNK:<hex>`. Open search, switch the reading button/other panes, leave the window and come back, and check there are no orphaned releases or duplicated text. Run `events 2` for the ordinary-character and Enter/Tab/Backspace exceptions, and `record` for the unnegotiated bytes. Real Windows/system-IME/SSH acceptance must record actual results separately — headless events or directly invoking the text processor cannot substitute.
+
+<Aside type="note">
+  With **Use Option (⌥) as Meta** enabled on macOS, <kbd>⌥</kbd> combinations bypass the input method entirely,
+  so <kbd>⌥ B</kbd> reaches the shell as meta-b instead of being swallowed as a dead key.
+</Aside>
+
+Rendering CJK text well is a separate topic — see
+[Fonts and the two-column grid](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/fonts.mdx#cjk-and-the-two-column-grid).
+
+<a id="multi-line-commands"></a>
+## Multi-line commands
+
+Whether a command wraps automatically or you split it across lines yourself, it can be edited in place.
+The grid shifts to keep the caret visible instead of scrolling the whole screen away.
+
+When the prompt itself takes up most of the line — say, a deep working directory or a busy theme —
+input starts on the next line instead, using the pane's full width.
+This behavior triggers when the prompt leaves fewer than a third of the total columns available
+(and the threshold is never below 20 columns); ordinary-length prompts still keep input on the same line.
+If you would rather shorten the prompt, adjust it in your shell: `%2~` in zsh's `PROMPT`,
+fish's `prompt_pwd`, or starship's `truncation_length`.
+
+| | |
+|---|---|
+| <kbd>⇧ ⏎</kbd> · <kbd>⌥ ⏎</kbd> | Insert a newline instead of submitting |
+| <kbd>⏎</kbd> | Submit the whole buffer, however many lines it has |
+
+The newline key can be rebound as `InsertNewline` in **Settings → Keybindings**.
+
+<a id="which-shells"></a>
+## Which shells are supported
+
+Lyrel enables prompt integration in zsh, Bash, fish, PowerShell, and WSL shells that meet the injection conditions, and also supports local Nushell. Remote Nushell, elvish, and xonsh can run in panes, but Lyrel does not auto-inject prompt integration for them. Auto-injection is likewise skipped when you configure shell startup arguments yourself.
+
+The integration also reports the working directory, each command's exit code, and where the prompt starts —
+the sidebar's branch information, the "command finished" notification, and `lyrel procs` are all built on top of this.
+
+[Learn how shell integration works →](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/shell-integration.mdx)
+
+<a id="turning-it-off"></a>
+## Turning features off
+
+Every prompt feature has its own switch; turning one off hands the corresponding key straight back to the shell:
+
+| Setting | Key handed back |
+|---|---|
+| **Settings → Terminal → Prompt & Command History → Tab Completion** | <kbd>⇥</kbd> → the shell's own completion |
+| **Settings → Terminal → Prompt & Command History → Command History Search** | <kbd>⌃ R</kbd> → the shell's own reverse-i-search, or your fzf binding |
+
+<a id="giving-the-whole-prompt-back-to-the-shell"></a>
+### Giving the whole prompt back to the shell
+
+Turn off **Settings → Terminal → Prompt & Command History → lyrel Prompt Editor**
+(`prompt_editor: false`), and what you hand back is not a single key but the entire command line.
+All keyboard input at the prompt — printable characters, arrow keys, IME commits, pastes —
+goes straight to the PTY, and the shell's own line editor does the editing:
+zsh's ZLE, bash's readline, fish's reader.
+Widgets you bound yourself run just as they do outside lyrel:
+
+```zsh
+# ~/.zshrc — usable at the lyrel prompt once the editor is off
+bindkey '^[[A' history-beginning-search-backward-end
+```
+
+What you lose is the layer this page describes: ghost suggestions, the completion menu, fuzzy <kbd>⌃ R</kbd> search,
+the multi-line editor, and mouse caret placement and undo at the prompt.
+With the editor off, Tab completion and history search in Settings gray out —
+both are menus lyrel opens inside that editor, so with the editor gone there is nothing left to toggle.
+
+What you keep is everything the shell integration reports: prompt boundaries, working directory, exit codes,
+the "command finished" notification, the sidebar's branch information, and `lyrel procs`.
+This setting changes who owns line editing, not the integration itself.
+
+The setting applies immediately to already-open panes — no restart needed;
+a command line you have half typed is handed to the shell rather than discarded.
+
+<Aside type="tip">
+  Use this setting if you value the shell's own history traversal — shared history across panes,
+  `HIST_FIND_NO_DUPS`, prefix search bound to <kbd>↑</kbd> —
+  or if you want plugins you rely on (zsh-autosuggestions,
+  zsh-syntax-highlighting, atuin) to take over the command line.
+</Aside>
