@@ -165,7 +165,7 @@ fish 的 `prompt_pwd`，或 starship 的 `truncation_length`。
 <a id="which-shells"></a>
 ## 支持哪些 shell
 
-Lyrel 在符合注入条件的 zsh、Bash、fish、PowerShell 和 WSL Shell 中启用提示符集成，也支持本地 Nushell。 远端 Nushell、elvish 和 xonsh 可以在窗格中运行，Lyrel 不为这些环境自动注入提示符集成。
+Lyrel 在符合注入条件的 zsh、Bash、fish、PowerShell、Nushell 和 WSL Shell 中启用提示符集成（包括通过 SSH 探测到的远端 PowerShell 与 Nushell）。`cmd.exe`、elvish 和 xonsh 可以在窗格中运行，Lyrel 不为这些环境自动注入提示符集成。
 
 集成还会报告工作目录、每条命令的退出码，以及提示符的起始位置——
 侧边栏的分支信息、“命令已完成”通知和 `lyrel procs` 都建立在这些信息之上。

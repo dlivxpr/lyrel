@@ -134,9 +134,13 @@ All of these accept `--json`; `-q` hides success output (errors still print).
 ```bash
 lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
+lyrel -m devbox new /srv/app --open
+lyrel -m devbox worktree new --repo /srv/app --agent opencode
+lyrel -m devbox server logs
+lyrel -m devbox doctor
 ```
 
-`-m` routes through a connection the local server already holds. It never opens a new one — connect from the GUI first.
+`-m` routes through a connection the local server already holds and never opens a new one — connect from the GUI first. When `-m` is set, the CLI ignores local `$LYREL_PANE` and `$LYREL_WS` inherited from your local shell so commands never address the wrong pane; pass an explicit `%pane`, `@tab`, or workspace for target commands.
 [Remote workspaces →](/en/remote/workspaces/)
 
 <Card title="Full command reference" icon="open-book">
@@ -157,8 +161,8 @@ Each capability receives only the arguments it needs, the address context, and t
 | `execution.rs` | Streaming execution and keeping for `run`, plus shell-integration result and exit-code interpretation for `exec` |
 | `send.rs`, `capture.rs` | Input target disambiguation, key/paste delivery, and raw/grid replay, tail lines, and process queries |
 | `wait.rs`, `agents.rs` | Wait states, remote freeness determination, and diagnostics for agent status and missing hooks |
-| `server.rs`, `diagnostics.rs` | Server/machine queries, event stream, local lifecycle operation constraints, and `doctor` |
-| `worktree.rs`, `launch.rs` | Local Git worktree workflows, and local GUI path resolution and delivery |
+| `server.rs`, `diagnostics.rs` | Server/machine queries, event stream, local and remote `restart`/`logs` operations, and `doctor` (including remote hook diagnostics and `-m` env isolation) |
+| `worktree.rs`, `launch.rs` | Local and remote (`-m`) Git worktree workflows, and local GUI path resolution and delivery |
 | `target.rs` | Shared machine-snapshot reads and workspace target resolution; keeps no second copy of machine state |
 
 Each capability's execution contract tests live in the adjacent `<capability>/tests.rs` and are still verified through real argument parsing and the `commands::execute`/`Backend` substitution points; shared fixtures maintain only the execution context and known machine/pane data.

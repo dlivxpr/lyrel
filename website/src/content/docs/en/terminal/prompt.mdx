@@ -165,7 +165,7 @@ The newline key can be rebound as `InsertNewline` in **Settings → Keybindings*
 <a id="which-shells"></a>
 ## Which shells are supported
 
-Lyrel enables prompt integration in zsh, Bash, fish, PowerShell, and WSL shells that meet the injection conditions, and also supports local Nushell. Remote Nushell, elvish, and xonsh can run in panes, but Lyrel does not auto-inject prompt integration for them.
+Lyrel enables prompt integration in zsh, Bash, fish, PowerShell, Nushell, and WSL shells that meet the injection conditions (including remote PowerShell and Nushell detected over SSH). `cmd.exe`, elvish, and xonsh can run in panes, but Lyrel does not auto-inject prompt integration for them.
 
 The integration also reports the working directory, each command's exit code, and where the prompt starts —
 the sidebar's branch information, the "command finished" notification, and `lyrel procs` are all built on top of this.

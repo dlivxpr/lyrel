@@ -91,3 +91,4 @@ Use <kbd>⌘ ⇧ R</kbd> or **SSH: Reconnect** in Search Everywhere. This restar
 - No `Match`, `canonicalize*`, or GSSAPI directives from `~/.ssh/config`.
 - CA trust for OpenSSH host certificates is not currently supported.
 - Remote workspaces and plain SSH panes have different file and session capabilities; local paths cannot be substituted.
+- Bare native SSH panes do not run a remote `lyrel-server`, so socket-based agent status hooks (see [Status and notifications](/en/agents/status/#installing-the-hooks)), server-side content search, and remote LSP require a [remote workspace](/en/remote/workspaces/). Plain SSH panes rely on shell integration's `OSC 133;C` marks for agent detection.

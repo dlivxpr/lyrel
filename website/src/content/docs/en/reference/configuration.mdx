@@ -106,6 +106,26 @@ Tab navigation is fixed on the left, and the six window buttons are always prese
 
 "New Markdown Document" (`EditorNewMarkdownFile`) creates a native document from the start and suggests `.md` on the first save-as. Plain-text creation and terminal scrollback export are not auto-converted. Image insertion / screenshot paste / drag-in require the document to be saved first; the owning Host writes uniquely named sibling assets. HTTP(S) images are not requested until actively loaded from the resource row; loading is issued by the local client and does not follow redirects. There is no automatic networking configuration or legacy provider fallback. Actual native/local/SSH results for the new wiring are recorded per current candidate and do not carry over evidence from the old implementation.
 
+<a id="editor-and-lsp"></a>
+## Editor and LSP
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `editor_font_family` | string | — | Font family for the code and document editors; falls back to the theme's default monospace font when unset. |
+| `editor_soft_wrap` | bool | `false` | Enable soft wrap in the code editor; kept in sync with the status-bar toggle. |
+| `editor_git_gutter` | bool | `true` | Mark lines in the code editor gutter that differ from Git. |
+| `editor_auto_save` | bool | `false` | Automatically save dirty, already-persisted files after a short idle delay; never auto-saves untitled buffers or unresolved conflicts, and never triggers format-on-save. |
+| `editor_format_on_save` | bool | `false` | Run the language's configured LSP formatter before writing on explicit save (<kbd>⌘ S</kbd> / <kbd>Ctrl S</kbd>). |
+| `editor_semantic_tokens` | enum | `"combined"` | LSP semantic highlighting mode: `combined` (layered on top of syntax highlighting) or `off`. |
+| `editor_diff_syntax_highlight` | bool | `true` | Apply syntax highlighting in Git diff and Content-Aware Diff views. |
+| `lsp_local_mode` | enum | `"auto"` | Default language server activation mode for local workspaces: `auto`, `on_demand`, or `off`. |
+| `lsp_remote_mode` | enum | `"on_demand"` | Default language server activation mode for remote workspaces: `on_demand`, `auto`, or `off`. Defaults to on-demand to avoid unsolicited high-memory server startup on remote hosts. |
+| `lsp_idle_shutdown_secs` | number \| null | `60` | Seconds an idle language server stays alive after its last document closes; set to `null` to disable idle shutdown. |
+| `lsp_servers` | object | `{}` | User-defined language servers and overrides for built-in presets, keyed by server ID. Each entry supports `enabled`, `languages`, `command`, `args`, `env`, `settings`, and `initialization_options`, plus host-scoped override blocks `local`, `remote`, and `hosts` (keyed by `"host-<id>"`), each accepting `command`, `args`, and `env`. Read strictly from global `config.json`, never from repository files. |
+| `lsp_languages` | object | `{}` | Per-language server routing preferences: `{"python": {"primary": "basedpyright", "additional": ["ruff"], "formatter": "ruff"}}`. `primary` selects the primary server, `additional` lists complementary servers, and `formatter` names the preferred formatter. |
+
+Precedence for `lsp_servers` command and argument overrides: local workspaces resolve `local` → base fields; remote hosts resolve `hosts["host-<id>"]` → `remote` → base fields. `env` layers base → `local`/`remote` → `hosts["host-<id>"]`, with more specific scopes winning on key collisions. [Inspect remote binaries and configure overrides in Settings →](/en/customization/settings/#editor)
+
 <a id="terminal"></a>
 ## Terminal
 
@@ -184,7 +204,7 @@ In the implementation, `LinkInteraction` in `crates/lyrel-terminal/src/link.rs` 
 
 | Key | Type | Default | |
 |---|---|---|---|
-| `agent_commands` | object | `{}` | Maps explicit wrapper commands to supported identities: `{"work-pi": "pi"}`. Targets are limited to `omp`, `kimi`, `pi`, `opencode`, `hermes`; unknown or retired targets are ignored. |
+| `agent_commands` | object | `{}` | Maps explicit wrapper commands to supported identities: `{"work-pi": "pi"}`. Targets are limited to `omp`, `kimi`, `pi`, `opencode`, `hermes`, `antigravity`; unknown or retired targets are ignored. |
 | `agent_launch` | object | `{}` | Quick-launch command lines per supported identity: `{"omp": "omp --model selected"}`. When unset, the official executable name is launched; stale entries for retired identities are not executed. [More →](/en/agents/overview/#quick-launch) |
 | `agent_frecency` | object | `{}` | Written by lyrel: how often and how recently each agent ran, for quick-launch ordering. |
 | `restore_agent_sessions` | bool | `true` | Restart agent conversations when recovering lost panes. |
@@ -237,7 +257,7 @@ Only stable updates are offered; there is no update-channel configuration.
 <a id="keys-lyrel-manages-itself"></a>
 ## Keys lyrel manages itself
 
-`shell_frecency` and `command_frecency` record how often and how recently shells were opened or commands run, so the new-tab menu and Search Everywhere can order them. They are written by the app — no manual editing needed.
+`shell_frecency`, `command_frecency`, and `lsp_workspace_opt_in` record how often and how recently shells were opened or commands run (for ordering the new-tab menu and Search Everywhere) plus persisted per-workspace LSP opt-in decisions. They are written by the app — no manual editing needed.
 
 <Aside type="note">
   If the file cannot be parsed, lyrel starts with the default configuration, keeps the original file as `config.json.corrupt`, and logs the reason. It never silently overwrites what you wrote.

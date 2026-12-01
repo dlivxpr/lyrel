@@ -61,10 +61,11 @@ Capability names currently defined in `control.rs`'s `feature` module (selected,
 | `preview-html-v1` | `PreviewOpen` accepting workspace HTML paths |
 | `lsp-process-v1` | Controlled Host stdio child processes and executable resolution (v25, ADR-0003) |
 | `host-procs-v1` | Whole-host process listing and verified single-process termination (v26) |
+| `gui-open-remote-v1` | Local desktop GUI handoff for `lyrel -m <machine> new --open` when no remote GUI is running (v26) |
 | `host-copy-v1` | Server-side same-host file/directory copy preserving permission bits (v27, `CopyPath`) |
 | `host-file-write-v1` | Chunked streaming file writes beyond the single-frame cap (v27, `OpenWrite`/`WriteChunk`/`CommitWrite`/`CancelWrite`) |
 
-The pane-side capability names (the `FEATURE_*` constants in `protocol.rs`) are: `pane-owner`, `spawn-claim`, `agent-results`, `agent-requests`, `agent-state-age`, `resize-echo`, `xtgettcap-owner`, `static-sixel`, `restore-scrollback`, `handoff`, `update-server`, `glyph-registry`, `glyph-state`, `glyph-support`, `pane-colors`, `program-status`, `validated-titles`, `observer-replay-end`. Each constant's comment states how a client must degrade when the feature is absent — for example, a client that does not see `static-sixel` must not advertise Sixel in its DA1 answer, and without `glyph-support` the `q`/`s` probes stay silent.
+The pane-side capability names (the `FEATURE_*` constants in `protocol.rs`) are: `pane-owner`, `spawn-claim`, `agent-results`, `agent-requests`, `agent-state-age`, `resize-echo`, `xtgettcap-owner`, `static-sixel`, `restore-scrollback`, `conpty`, `handoff`, `update-server`, `glyph-registry`, `glyph-state`, `glyph-support`, `pane-colors`, `program-status`, `validated-titles`, `observer-replay-end`. Each constant's comment states how a client must degrade when the feature is absent — for example, a client that does not see `static-sixel` must not advertise Sixel in its DA1 answer, and without `glyph-support` the `q`/`s` probes stay silent.
 
 ## Dialect refusal and remote updates
 

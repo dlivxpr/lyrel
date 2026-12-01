@@ -72,10 +72,10 @@ Async results must validate target identity and connection generation. After rec
 
 | Protocol | Current version | Purpose |
 |---|---:|---|
-| control | 25 | Host operations, machine tree, files/Git, session operations, preview requests |
+| control | 27 | Host operations, machine tree, files/Git, session operations, preview requests |
 | pane | 20 | Create/attach, input/output, graphics, progress, terminal state |
 
-The current remote server name is `lyrel-server-c25p20`. App versions and IPC versions evolve independently.
+The current remote server name is `lyrel-server-c27p20`. App versions and IPC versions evolve independently.
 
 Adding or removing control wire variants requires a `CONTROL_VERSION` bump; ignorable fields use feature negotiation. A pane negotiates version and graphics capacity before creating or attaching a session. Workspace takeover and pane input control are separate permissions; observers are always read-only.
 

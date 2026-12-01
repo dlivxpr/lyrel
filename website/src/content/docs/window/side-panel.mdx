@@ -73,7 +73,9 @@ lyrel preview ./dist/index.html
 <a id="signing-in"></a>
 ### 登录
 
-复用 `GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth token`，无需在 Lyrel 单独登录。私有仓库或额度不足时运行 `gh auth login`，然后刷新。
+复用本机桌面环境的 `GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth token`，无需在 Lyrel 单独登录。私有仓库或额度不足时，在**本机桌面**运行 `gh auth login`，然后刷新。
+
+**远程工作区同样通过本机桌面的 `gh auth login` 认证**：所有 GitHub API 请求均由桌面客户端直接发起，GitHub 凭据不会发送到远程主机，也无需在远程机器上登录 `gh`。
 
 不支持 GitHub Enterprise。公共仓库无凭据时受 GitHub 匿名请求限制；外部图片与非网页链接受安全限制。
 

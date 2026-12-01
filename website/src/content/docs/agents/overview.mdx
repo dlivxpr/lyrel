@@ -103,9 +103,7 @@ Antigravity 同规则接入：`agy` 出现在 PATH 即提供快速启动，未�
 Fork 按[#386 门禁](/agents/sessions/#antigravity-fork-gate)保持关闭：官方 `/fork` 只切换发起它的
 终端，没有非交互 CLI 的独立创建入口。
 
-在远程工作区中，lyrel 无法读取远程计算机的 `PATH`，因此只会提供它已在该远程计算机上见过运行的智能体：
-手动启动一次，智能体就会加入列表。本地 `agent_launch` 中指定的包装脚本，只有在远程
-`config.json` 中也配置了该名称，才能在远程被识别。
+在已连接的[远程工作区](/remote/workspaces/)中，lyrel 会通过远端 Host 探测已安装的受支持智能体，使其可直接出现在快速启动列表中；在不提供远端可执行文件探测的场景（例如普通 SSH 窗格），则仅提供已在该主机上见过运行的智能体。本地 `agent_launch` 中指定的包装脚本，只有在远程 `config.json` 中也配置了该名称，才能在远程被识别。
 
 <a id="what-you-get-for-free"></a>
 ## 无需额外配置即可获得的功能

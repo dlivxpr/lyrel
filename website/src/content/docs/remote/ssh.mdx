@@ -91,3 +91,4 @@ GSSAPI 仅在启用 `gssapi` feature 的 Unix 构建中可用，使用系统 Ker
 - 不支持 `~/.ssh/config` 的 `Match`、`canonicalize*` 或 GSSAPI 指令。
 - OpenSSH host certificate 的 CA 信任不在当前支持范围内。
 - 远程工作区与普通 SSH 窗格的文件、会话能力不同，不能混用本机路径。
+- 普通原生 SSH 窗格不运行远端 `lyrel-server`，因此不支持基于套接字的智能体状态钩子（见[状态与通知](/agents/status/#installing-the-hooks)）、服务端内容搜索或远端 LSP；需要这些能力请改用[远程工作区](/remote/workspaces/)。普通 SSH 窗格通过 Shell 集成的 `OSC 133;C` 标记识别运行中的智能体。

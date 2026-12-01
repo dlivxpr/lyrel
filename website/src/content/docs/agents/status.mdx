@@ -18,6 +18,7 @@ import { Aside } from '@astrojs/starlight/components';
 - 安装只修改 Lyrel 自己拥有的扩展或具名条目，保留其他用户配置。
 - Hermes 安装后还需在其原生 CLI 中启用 Lyrel 插件。
 - 远端集成写入所选远端 Host，不会误写到桌面本机。
+- **原生 SSH 与远程工作区的边界**：基于套接字的智能体钩子（以及**设置 → 集成**中的远程安装与诊断）仅适用于运行 `lyrel-server` 的[远程工作区](/remote/workspaces/)；钩子需要回连到远端守护进程的控制通道。普通[原生 SSH](/remote/ssh/) 窗格不运行远端 `lyrel-server`，无法使用套接字钩子上报 `waiting`／`done` 细分状态，仅通过 Shell 集成的 `OSC 133;C` 命令标记识别运行中的智能体。
 - “文件已安装”不等于“运行时已加载”；没有事件不能推断任务已完成。
 
 <Aside type="note">
