@@ -50,6 +50,7 @@ pub(super) fn handshake<R: Read>(
         feature::HERMES_STATISTICS.to_string(),
         feature::OPENCODE_STATISTICS.to_string(),
         feature::PREVIEW_HTML.to_string(),
+        feature::GUI_OPEN_REMOTE.to_string(),
     ];
     if host.id().is_local() {
         features.push(feature::HOST_METRICS.to_string());

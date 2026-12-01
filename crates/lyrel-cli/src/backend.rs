@@ -73,6 +73,17 @@ pub trait Backend {
     ) -> Result<crate::exec::ExecRun>;
 
     fn events(&mut self, on_event: &mut dyn FnMut(ControlEvent) -> Result<()>) -> Result<()>;
+
+    /// Ask the local router to restart the remote machine's server
+    /// (`RouteAction::RestartServer`).
+    fn restart_remote_server(&mut self) -> Result<()>;
+
+    /// Read a file on the addressed machine via `ControlRequest::ReadFile`.
+    fn read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>>;
+
+    /// Ask a connected local desktop GUI to open a workspace created on the
+    /// remote machine (`-m <machine> new --open`).
+    fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool>;
 }
 
 #[cfg(test)]
@@ -117,8 +128,17 @@ pub mod mock {
         pub unreachable: bool,
         /// Whether `hello().features` advertises `feature::PREVIEW_HTML`.
         pub preview_html_supported: bool,
+        pub hello_separator: char,
+        pub hello_home: String,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
+        pub remote_restarts: usize,
+        pub remote_restart_error: Option<String>,
+        pub files: std::collections::HashMap<String, Vec<u8>>,
+        pub read_file_calls: Vec<(String, u64)>,
+        pub read_file_error: Option<String>,
+        pub local_gui_opens: Vec<WorkspaceId>,
+        pub local_gui_open_result: bool,
     }
 
     impl Default for MockBackend {
@@ -144,6 +164,8 @@ pub mod mock {
                 events: Vec::new(),
                 unreachable: false,
                 preview_html_supported: true,
+                hello_separator: '\\',
+                hello_home: "C:\\Users\\mock".into(),
                 execs: Vec::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
@@ -159,6 +181,13 @@ pub mod mock {
                         cell_h: 16,
                     },
                 },
+                remote_restarts: 0,
+                remote_restart_error: None,
+                files: std::collections::HashMap::new(),
+                read_file_calls: Vec::new(),
+                read_file_error: None,
+                local_gui_opens: Vec::new(),
+                local_gui_open_result: true,
             }
         }
     }
@@ -194,8 +223,8 @@ pub mod mock {
                 control_version: CONTROL_VERSION,
                 protocol_version: PROTOCOL_VERSION,
                 build: "mock".into(),
-                separator: '\\',
-                home: "C:\\Users\\mock".into(),
+                separator: self.hello_separator,
+                home: self.hello_home.clone(),
                 agent_environment: None,
                 features,
                 instance: "mock-instance".into(),
@@ -271,6 +300,34 @@ pub mod mock {
                 on_event(event)?;
             }
             Ok(())
+        }
+
+        fn restart_remote_server(&mut self) -> Result<()> {
+            self.remote_restarts += 1;
+            if let Some(err) = &self.remote_restart_error {
+                anyhow::bail!("{err}");
+            }
+            Ok(())
+        }
+
+        fn read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.read_file_calls.push((path.to_string(), max_bytes));
+            if let Some(err) = &self.read_file_error {
+                anyhow::bail!("{err}");
+            }
+            match self.files.get(path) {
+                Some(bytes) => Ok(bytes.clone()),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("not found: {path}"),
+                )
+                .into()),
+            }
+        }
+
+        fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool> {
+            self.local_gui_opens.push(workspace);
+            Ok(self.local_gui_open_result)
         }
     }
 }

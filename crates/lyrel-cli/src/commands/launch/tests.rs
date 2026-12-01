@@ -36,6 +36,7 @@ fn a_path_asks_the_running_gui_to_open_an_absolute_directory() {
         vec![ControlRequest::GuiOpen {
             path: Some(expected.clone()),
             workspace: None,
+            machine: None,
         }]
     );
     let Outcome::Report(report) = out else {

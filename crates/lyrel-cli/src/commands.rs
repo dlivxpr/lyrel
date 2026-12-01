@@ -48,27 +48,32 @@ fn report(human: impl Into<String>, json: Value) -> Result<Outcome> {
 pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let json_mode = cli.json;
     let machine = cli.machine.clone();
+    let command_ctx = ctx.for_machine(machine.as_deref());
     match cli.command {
         None => launch::execute(cli.path, machine.as_deref(), backend),
         Some(Command::Ls) => workspace::ws_ls(backend),
-        Some(Command::Ws(cmd)) => workspace::execute(cmd, ctx, backend),
-        Some(Command::New { path, open }) => workspace::new_workspace(path, open, backend),
-        Some(Command::Run(args)) => execution::run(args, ctx, backend),
-        Some(Command::Split(args)) => pane::pane_split(args, ctx, backend),
-        Some(Command::Pane(cmd)) => pane::execute(cmd, ctx, backend),
-        Some(Command::Send(args)) => send::send(args, ctx, backend),
-        Some(Command::Exec(args)) => execution::exec(args, ctx, backend),
-        Some(Command::Capture(args)) => capture::capture(args, ctx, backend),
-        Some(Command::Preview(args)) => preview::preview(args, ctx, backend),
-        Some(Command::Procs { target }) => capture::procs(target.as_deref(), ctx, backend),
-        Some(Command::Tab(cmd)) => tab::execute(cmd, ctx, backend),
-        Some(Command::Worktree(cmd)) => worktree::execute(cmd, machine.as_deref(), ctx, backend),
+        Some(Command::Ws(cmd)) => workspace::execute(cmd, &command_ctx, backend),
+        Some(Command::New { path, open }) => {
+            workspace::new_workspace(path, open, machine.as_deref(), backend)
+        }
+        Some(Command::Run(args)) => execution::run(args, &command_ctx, backend),
+        Some(Command::Split(args)) => pane::pane_split(args, &command_ctx, backend),
+        Some(Command::Pane(cmd)) => pane::execute(cmd, &command_ctx, backend),
+        Some(Command::Send(args)) => send::send(args, &command_ctx, backend),
+        Some(Command::Exec(args)) => execution::exec(args, &command_ctx, backend),
+        Some(Command::Capture(args)) => capture::capture(args, &command_ctx, backend),
+        Some(Command::Preview(args)) => preview::preview(args, &command_ctx, backend),
+        Some(Command::Procs { target }) => capture::procs(target.as_deref(), &command_ctx, backend),
+        Some(Command::Tab(cmd)) => tab::execute(cmd, &command_ctx, backend),
+        Some(Command::Worktree(cmd)) => {
+            worktree::execute(cmd, machine.as_deref(), &command_ctx, backend)
+        }
         Some(Command::Events) => server::events(json_mode, backend),
         Some(Command::Agents) => agents::agents(backend),
-        Some(Command::Wait(args)) => wait::wait(args, ctx, backend),
+        Some(Command::Wait(args)) => wait::wait(args, &command_ctx, backend),
         Some(Command::Status) => server::status(backend),
         Some(Command::Server(cmd)) => server::execute(cmd, machine.as_deref(), backend),
         Some(Command::Machine(cmd)) => server::machine(cmd, backend),
-        Some(Command::Doctor) => diagnostics::doctor(ctx, backend),
+        Some(Command::Doctor) => diagnostics::doctor(ctx, machine.as_deref(), backend),
     }
 }

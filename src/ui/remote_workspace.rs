@@ -1908,6 +1908,13 @@ pub(crate) fn drain_events(cx: &mut gpui_kit::App) {
                     crate::ui::tree_sync::resync_window_from_tree(cx, workspace);
                 }
             }
+            ControlEvent::GuiOpen {
+                workspace: Some(remote_workspace),
+                machine: Some(machine),
+                ..
+            } if host.is_local() => {
+                crate::ui::windows::open_remote_workspace_from_cli(cx, &machine, remote_workspace);
+            }
             ControlEvent::GuiOpen { workspace, .. } if host.is_local() && workspace.is_some() => {
                 let workspace = workspace.expect("guarded above");
                 crate::ui::windows::open_named_workspace_from_cli(cx, workspace);

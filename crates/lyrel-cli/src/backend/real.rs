@@ -6,10 +6,10 @@ use lyrel_protocol::client::{ControlClient, PaneClient, PaneSession};
 use lyrel_protocol::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use lyrel_protocol::core::session::WorkspaceId;
 use lyrel_protocol::daemon::control::{
-    ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
+    ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo, feature,
 };
 use lyrel_protocol::daemon::protocol::{DaemonMsg, PaneInfo, PaneProcs, ShellSpec, WinSize};
-use lyrel_protocol::daemon::router::RouteTarget;
+use lyrel_protocol::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget};
 
 use super::{Backend, CaptureSegment, RunSpec};
 use crate::exec::{ExecEnd, ExecRun, Transcript};
@@ -437,6 +437,64 @@ impl Backend for RealBackend {
             on_event(event)?;
         }
         Ok(())
+    }
+
+    fn restart_remote_server(&mut self) -> Result<()> {
+        let target = self
+            .route()?
+            .ok_or_else(|| anyhow!("no remote machine selected"))?;
+        let mut stream = lyrel_protocol::daemon::transport::connect().context(NOT_RUNNING)?;
+        let header = RouteHeader {
+            target,
+            server_command: None,
+            channel: RouteChannel::Control,
+            action: RouteAction::RestartServer,
+        };
+        let machine = self.machine.as_deref().unwrap_or_default();
+        let ack = lyrel_protocol::daemon::router::negotiate(&mut stream, &header)
+            .with_context(|| format!("restarting server on machine '{machine}'"))?;
+        if !ack.performed(RouteAction::RestartServer) {
+            bail!("the local server is too old to restart remote servers");
+        }
+        self.control = None;
+        self.panes = None;
+        Ok(())
+    }
+
+    fn read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let resp = self
+            .control_client()?
+            .request_full(
+                ControlRequest::ReadFile {
+                    path: path.to_string(),
+                    max_bytes,
+                },
+                &[],
+            )
+            .with_context(|| format!("reading '{path}'"))?;
+        Ok(resp.blob)
+    }
+
+    fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool> {
+        let target = self
+            .route()?
+            .ok_or_else(|| anyhow!("no remote machine selected"))?;
+        let origin_key = target.origin_key();
+        let local = self.local_control(&Self::hello_msg())?;
+        if !local.hello().has_feature(feature::GUI_OPEN_REMOTE) {
+            local.close();
+            bail!("the local server is too old to open remote workspaces in the GUI");
+        }
+        let reply = local.request(ControlRequest::GuiOpen {
+            path: None,
+            workspace: Some(workspace),
+            machine: Some(origin_key),
+        });
+        local.close();
+        match reply? {
+            ReplyOk::Bool(opened) => Ok(opened),
+            other => bail!("the local server answered GuiOpen with {other:?}"),
+        }
     }
 }
 
