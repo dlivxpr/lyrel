@@ -1,0 +1,91 @@
+name: Docs
+
+# 公开文档站（website/，Astro + Starlight）的独立流水线：PR 只运行静态构建与
+# 产物校验，不部署；main push 与手动 dispatch 经官方 Pages 步骤发布，不维护
+# 独立的 gh-pages 分支。站点 origin/base 集中在 website/src/lib/site-structure.mjs，
+# 本工作流不重复配置；仓库 Pages 设置（GitHub Actions source）由维护者管理，
+# configure-pages 保持默认 enablement=false，不改动 Pages 设置。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+# 顶层只读；build job 仅需读取 Pages 站点信息，写权限全部留给 deploy job。
+permissions:
+  contents: read
+
+# PR 验证按 ref 分组、新推送可取消旧运行；发布共用 pages 组排队，
+# 不取消进行中的部署，也不让旧提交插队覆盖新部署。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build & verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # configure-pages（enablement=false）只读取 Pages 站点信息。
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Check types
+        working-directory: website
+        run: npm run check
+
+      - name: Build static site
+        working-directory: website
+        run: npm run build
+
+      - name: Verify static output
+        working-directory: website
+        run: npm run verify
+
+      - name: Configure GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: website/dist
+
+  deploy:
+    name: deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
