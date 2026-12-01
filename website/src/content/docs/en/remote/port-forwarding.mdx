@@ -51,16 +51,16 @@ Click **Advanced** to expand the remaining options: remote and dynamic forwardin
 
 These forwards last only for the current session unless you save them to the profile.
 
-Clicking an existing rule edits the full mapping. Editing a disabled rule does not enable it. Saving removes the old rule first, then applies the new one; if the new rule is rejected, the old rule is restored, your input is kept, and the error shows below the form. A restored rule may get a new internal identity; continued saving targets the actually restored rule and never duplicates it because the old identity became invalid.
+Clicking an existing rule edits the full mapping. Editing a disabled rule does not enable it. Saving removes the old rule first, then applies the new one; if the new rule is rejected, the old rule is restored, your input is kept, and the error shows below the form.
 
-A request with no reply does not mean the forward list is empty: when a query fails, when refreshing after a failed switch, and when an add or remove gets no reply, the last confirmed list is kept—a disconnect is never disguised as "no rules". A change with no reply may already have taken effect, so it is not immediately retried, switched to a spare port, or rolled back; the form keeps everything you entered. Submitting again first queries the actual list of the same pane or workspace and reconciles completed changes by full mapping and rule identity; if the query still fails or the identity is not unique, the form is kept instead of blindly adding or deleting. Only the short form, after a port bind was explicitly refused and the failed rule confirmed removed, tries having the operating system assign another local port; the advanced form keeps the specified listen port and never replaces it automatically.
+A request with no reply does not mean the forward list is empty: when a query fails, when refreshing after a failed switch, and when an add or remove gets no reply, the last confirmed list is kept—a disconnect is never disguised as "no rules". A change with no reply may already have taken effect, so it is not immediately retried, switched to a spare port, or rolled back; the form keeps everything you entered. Submitting again first queries the actual list of the same pane or workspace and reconciles completed changes by full mapping and rule identity; if the query still fails or the identity is not unique, the form is kept instead of blindly adding or deleting.
 
 Implementation-wise, `Forwarding` in `src/ui/forwards.rs` holds the form input, edit identity, apply results, and failure recovery, with `src/ui/forwards/editing.rs` implementing those state transitions. `src/ui/forwards/route.rs` distinguishes the pane and workspace forwarding registries; the workbench only provides the target and coordinates settings-profile persistence with content-focus restoration. The info panel, terminal links, and auto-forwarding share this route, and workspace forwards remain independent of any single pane's lifecycle.
 
 <a id="switching-a-rule-off"></a>
 ## Switching a rule off
 
-Every forward in the ports section has a switch. Turning it off releases the port but keeps the complete rule—kind, ports, target, and description—so turning it back on requires no retyping. This way, the same local port can point at different places: keep one rule per target on the same port, and switch on the one you need.
+Every forward in the ports section has a switch. Turning it off releases the port but keeps the complete rule—kind, ports, target, and description—so turning it back on requires no retyping.
 
 Only one rule can occupy a port at a time. If another forward still holds the port, switching on is refused, and the notification tells you which forward to switch off first.
 

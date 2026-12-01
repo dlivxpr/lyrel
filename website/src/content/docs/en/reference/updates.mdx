@@ -81,10 +81,7 @@ The updater never crosses the two signing postures automatically: an ad-hoc inst
 a certificate-signed install requires the new package to actually satisfy the current install's requirement and is never downgraded to ad-hoc.
 Do not evade identity checks by stripping signatures, resetting TCC, or disabling system security features.
 
-A continuous signing identity does not mean every permission stops asking forever; macOS version, specific permission policies, a change of
-signing Team, or a bundle ID change can still trigger re-authorization. Notarization is a release security check — it grants no user permissions
-such as Accessibility or Full Disk Access. This project has not yet completed an end-to-end acceptance of two real Developer ID installs with TCC
-retention.
+A continuous signing identity does not mean every permission stops asking forever; macOS version, specific permission policies, a change of signing Team, or a bundle ID change can still trigger re-authorization. Notarization is a release security check — it grants no user permissions such as Accessibility or Full Disk Access.
 
 If an old version's bundled updater already reported `codesign did not report a designated requirement`,
 manually install the full fixed package from this project's releases page once; editing the source does not replace the old helper already installed.
@@ -113,16 +110,9 @@ verify the release SHA-256, and install manually once. The old portable updater 
 a new directory. If you use a portable data directory, quit the old lyrel and stop its server first, then copy `data/` into the new directory.
 With the default config directory, no configuration migration is needed.
 
-The new portable updater uses a target manifest verified against the whole release ZIP to check paired digests, architecture, and file versions,
-and prepares the target runtime before replacing program files. After relaunch, the GUI reports its own version and the local daemon's protocol compatibility.
-Rollback keeps the runtime version the original programs can use.
+The new portable updater uses a target manifest verified against the whole release ZIP to check paired digests, architecture, and file versions, and prepares the target runtime before replacing program files. After relaunch, the GUI reports its own version and the local daemon's protocol compatibility.
 
-A portable package contains at most 4096 ZIP entries; the directory metadata, each entry's compressed and uncompressed size, and
-the cumulative uncompressed size of all entries must each stay under 1 GiB. Before parsing the full directory, the updater checks the declared and
-actual resource bounds of the directory records, and also examines ZIP64 metadata; forging a smaller entry count cannot bypass the limits.
-SHA-256, CRC32/size verification read to EOF, UTF-8 names, canonical paths, symlink and duplicate-path checks all remain. Refusal happens before
-the daemon is stopped or original installation files are moved. These limits do not change how downloads work: the updater still reads the whole
-ZIP into memory.
+A portable package contains at most 4096 ZIP entries; the directory metadata, each entry's compressed and uncompressed size, and the cumulative uncompressed size of all entries must each stay under 1 GiB. Before parsing the full directory, the updater checks the declared and actual resource bounds of the directory records, and also examines ZIP64 metadata; forging a smaller entry count cannot bypass the limits. These limits do not change how downloads work: the updater still reads the whole ZIP into memory.
 
 </details>
 
@@ -139,9 +129,7 @@ When the exact package or checksum entry is missing, or verification fails, no r
 
 ### macOS signing and notarization status
 
-Current macOS release packages are ad-hoc signed, without Developer ID signing or Apple notarization; Windows packages
-are likewise unsigned by a publisher. Ad-hoc signing only satisfies code-integrity and Apple Silicon execution requirements — it provides no trusted
-publisher identity, no Gatekeeper guarantee, and no guarantee that system authorizations survive upgrades.
+Current macOS release packages are ad-hoc signed, without Developer ID signing or Apple notarization; Windows packages are likewise unsigned by a publisher. Ad-hoc signing only satisfies code-integrity and Apple Silicon execution requirements — it provides no trusted publisher identity, no Gatekeeper guarantee, and no guarantee that system authorizations survive upgrades.
 
 Maintainers may later configure `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
 `APPLE_SIGNING_IDENTITY`, and `APPLE_TEAM_ID` themselves, and provide full notarization credentials via
@@ -150,10 +138,7 @@ but those credentials are not a prerequisite for the current releases, the scrip
 and certificates, private keys, or passwords must never be committed to the repository.
 
 
-Release-list/asset-selection fixtures and updater tests can only prove deterministic contracts. A real online update needs a published,
-non-draft/non-prerelease new version of this project, the corresponding platform packages, and real checksums; platform installs, UAC, macOS
-signing/notarization, and failure recovery must each be accepted in an authorized isolated environment. Those online release prerequisites do not
-currently exist, so no completed install or update can be claimed for Windows or macOS; Linux keeps only server/CLI and is outside desktop update acceptance.
+Release-list/asset-selection fixtures and updater tests can only prove deterministic contracts. A real online update needs a published, non-draft/non-prerelease new version of this project, the corresponding platform packages, and real checksums; platform installs, UAC, macOS signing/notarization, and failure recovery must each be accepted in an authorized isolated environment. Those online release prerequisites do not currently exist, so no completed install or update can be claimed for Windows or macOS; Linux keeps only server/CLI and is outside desktop update acceptance.
 
 ### Re-testing install, update, and recovery with local assets
 
@@ -199,16 +184,12 @@ The table's arguments are positional; quote paths containing spaces as single ar
 | Windows portable | `lyrel-updater.exe verify-portable <zip> <checksums> <asset> <version> <stage>` | `lyrel-updater.exe install-portable <pid> <zip> <checksums> <asset> <install-dir> <version> <log> <stage>` |
 | macOS | `lyrel-updater verify <lyrel.app> <zip> <checksums> <asset> <stage> <version>` | `lyrel-updater install <pid> <lyrel.app> <zip> <checksums> <asset> <stage> <version> <log>` |
 
-The timing points are: starting package verification/installation, first usable shell shown, preflight start, replacement helper launch, helper exit, and the reopened window showing the new command's result.
-Alternate baseline and candidate on the same reserved hardware, recording each stage's duration, sample counts, run-to-run variance, and the CPU time and peak memory of the GUI, daemon, updater, and related child processes.
-Record GUI GPU metrics as needed. Keep both versions' commits, asset digests, actual commands, system and hardware, installed versions, outcomes, and window evidence, with build and packaging times recorded separately.
-This procedure covers offline portable installs and app-bundle copies. Inno registration, permission prompts, online release discovery, and post-replacement rollback need their own scenarios and evidence.
+The timing points are: starting package verification/installation, first usable shell shown, preflight start, replacement helper launch, helper exit, and the reopened window showing the new command's result. Alternate baseline and candidate on the same reserved hardware, recording each stage's duration, sample counts, run-to-run variance, and the CPU time and peak memory of the GUI, daemon, updater, and related child processes.
 
 <a id="the-background-server-is-still-running-build"></a>
 ## The background server is still running an old build
 
 After the GUI updates, panes may still be served by the previously started server. Settings shows its build.
-Restarting the server ends the processes in the panes — shells, agents, and SSH sessions included; choose a moment when work is idle.
 
 <a id="proxies"></a>
 ## Proxies

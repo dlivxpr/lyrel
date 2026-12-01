@@ -1,6 +1,7 @@
 /* Lyrel docs theme — aligned with the desktop design system (docs/design-system.md):
    warm paper white / deep charcoal surfaces, deep ink text, restrained cobalt
-   accent in light mode and soft blue in dark mode, 1px hairline borders. */
+   accent in light mode and soft blue in dark mode, 1px hairline borders.
+   Visual rhythm inspired by modern developer-tool docs (tty7.io). */
 
 :root {
   /* Dark theme (default): deep charcoal surfaces, crisp off-white text. */
@@ -16,17 +17,26 @@
   --sl-color-text: var(--sl-color-gray-1);
   --sl-color-text-accent: var(--sl-color-accent-high);
   --sl-color-bg: var(--sl-color-black);
-  --sl-color-bg-nav: var(--sl-color-black);
-  --sl-color-bg-sidebar: #1e1e20;
+  --sl-color-bg-nav: rgba(24, 24, 26, 0.88);
+  --sl-color-bg-sidebar: #1b1b1e;
   --sl-color-bg-inline-code: var(--sl-color-gray-6);
-  --sl-color-hairline-light: #2e2e34;
-  --sl-color-hairline: var(--sl-color-gray-6);
-  --sl-color-hairline-shade: #101012;
+  --sl-color-hairline-light: #2b2b31;
+  --sl-color-hairline: #26262b;
+  --sl-color-hairline-shade: #121214;
 
   /* Soft blue accent (#78A8F5). */
-  --sl-color-accent-low: hsl(218, 45%, 18%);
+  --sl-color-accent-low: rgba(120, 168, 245, 0.14);
   --sl-color-accent: #78a8f5;
   --sl-color-accent-high: #b3cdfb;
+
+  /* Semantic tokens shared with homepage mockups. */
+  --lyrel-surface-elevated: #202024;
+  --lyrel-surface-subtle: #242429;
+  --lyrel-accent-glow: rgba(120, 168, 245, 0.12);
+  --lyrel-success: #4cc27a;
+  --lyrel-warning: #e0a345;
+  --lyrel-danger: #e56b6f;
+  --lyrel-shadow-frame: 0 20px 50px -24px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--sl-color-hairline-light);
 }
 
 :root[data-theme='light'] {
@@ -34,25 +44,178 @@
   --sl-color-white: #1c1c1e;
   --sl-color-gray-1: #1c1c1e;
   --sl-color-gray-2: #3a3a3e;
-  --sl-color-gray-3: #56565c;
+  --sl-color-gray-3: #5a5a60;
   --sl-color-gray-4: #8a8a90;
   --sl-color-gray-5: #d8d8d4;
-  --sl-color-gray-6: #e4e4e0;
-  --sl-color-gray-7: #f5f5f3;
+  --sl-color-gray-6: #e8e8e4;
+  --sl-color-gray-7: #f6f6f4;
   --sl-color-black: #fcfcfb;
 
   --sl-color-text: var(--sl-color-gray-1);
   --sl-color-text-accent: var(--sl-color-accent);
   --sl-color-bg: var(--sl-color-black);
-  --sl-color-bg-nav: var(--sl-color-black);
-  --sl-color-bg-sidebar: var(--sl-color-gray-7);
-  --sl-color-bg-inline-code: var(--sl-color-gray-6);
-  --sl-color-hairline-light: var(--sl-color-gray-6);
-  --sl-color-hairline: var(--sl-color-gray-6);
-  --sl-color-hairline-shade: var(--sl-color-gray-6);
+  --sl-color-bg-nav: rgba(252, 252, 251, 0.88);
+  --sl-color-bg-sidebar: #f7f7f5;
+  --sl-color-bg-inline-code: #efefec;
+  --sl-color-hairline-light: #e8e8e4;
+  --sl-color-hairline: #e6e6e1;
+  --sl-color-hairline-shade: #e6e6e1;
 
   /* Restrained cobalt accent (#1F6BF0). */
-  --sl-color-accent-low: hsl(221, 88%, 93%);
+  --sl-color-accent-low: rgba(31, 107, 240, 0.09);
   --sl-color-accent: #1f6bf0;
-  --sl-color-accent-high: hsl(221, 75%, 33%);
+  --sl-color-accent-high: #1754c4;
+
+  --lyrel-surface-elevated: #ffffff;
+  --lyrel-surface-subtle: #f2f2ef;
+  --lyrel-accent-glow: rgba(31, 107, 240, 0.07);
+  --lyrel-success: #2f8a52;
+  --lyrel-warning: #b7791f;
+  --lyrel-danger: #c93b3b;
+  --lyrel-shadow-frame: 0 22px 48px -26px rgba(28, 28, 30, 0.16), 0 0 0 1px var(--sl-color-hairline);
+}
+
+/* --- Header backdrop & chrome -------------------------------------------- */
+
+header.header {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+/* --- Sidebar refinements (soft active pill instead of heavy solid blue) --- */
+
+nav.sidebar .sidebar-content {
+  padding-top: 1rem;
+}
+
+nav.sidebar .top-level > li + li {
+  margin-top: 0.75rem;
+}
+
+nav.sidebar details > summary {
+  padding: 0.3rem 0.5rem;
+  font-size: 0.8125rem;
+  letter-spacing: 0.01em;
+}
+
+nav.sidebar a {
+  border-radius: 0.4375rem;
+  padding: 0.35rem 0.625rem;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+nav.sidebar a:hover:not([aria-current='page']) {
+  background: var(--lyrel-surface-subtle);
+  color: var(--sl-color-white);
+}
+
+nav.sidebar a[aria-current='page'],
+nav.sidebar a[aria-current='page']:hover,
+nav.sidebar a[aria-current='page']:focus {
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-text-accent);
+  font-weight: 600;
+}
+
+/* --- Right-side TOC ------------------------------------------------------ */
+
+starlight-toc a[aria-current='true'] {
+  color: var(--sl-color-text-accent);
+  font-weight: 600;
+}
+
+/* --- Content typography, tables, code blocks, cards ---------------------- */
+
+.sl-markdown-content {
+  line-height: 1.72;
+}
+
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3 {
+  letter-spacing: -0.015em;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border-radius: 0.3125rem;
+  padding: 0.125rem 0.375rem;
+  font-size: 0.875em;
+  border: 1px solid var(--sl-color-hairline);
+}
+
+.sl-markdown-content .expressive-code .frame {
+  border-radius: 0.625rem;
+  overflow: hidden;
+  border: 1px solid var(--sl-color-hairline);
+}
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9125rem;
+}
+
+.sl-markdown-content th {
+  background: var(--sl-color-bg-sidebar);
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-color: var(--sl-color-hairline);
+  padding: 0.625rem 0.875rem;
+}
+
+/* Starlight Card polish */
+.sl-markdown-content .card-grid {
+  gap: 1rem;
+}
+
+.sl-markdown-content .card {
+  background: var(--lyrel-surface-elevated);
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.75rem;
+  padding: 1.25rem 1.375rem;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.sl-markdown-content .card:hover {
+  border-color: var(--sl-color-gray-4);
+}
+
+.sl-markdown-content .card .title {
+  font-size: 1rem;
+  font-weight: 600;
+  gap: 0.625rem;
+}
+
+.sl-markdown-content .card .icon {
+  border-radius: 0.5rem;
+  padding: 0.3rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg-sidebar);
+  color: var(--sl-color-text-accent);
+}
+
+.sl-markdown-content .starlight-aside {
+  border-radius: 0.625rem;
+}
+
+/* Pagination links polish */
+.pagination-links a {
+  border-radius: 0.75rem;
+  border-color: var(--sl-color-hairline);
+  background: var(--lyrel-surface-elevated);
+  box-shadow: none;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.pagination-links a:hover {
+  border-color: var(--sl-color-gray-4);
+  background: var(--sl-color-bg-sidebar);
 }

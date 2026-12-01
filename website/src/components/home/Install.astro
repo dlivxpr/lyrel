@@ -9,63 +9,75 @@ const { locale = 'zh' } = Astro.props;
 
 const copy = {
   zh: {
-    heading: '快速安装',
-    releases: 'https://github.com/dlivxpr/lyrel/releases',
-    rows: [
+    eyebrow: '从这里开始',
+    heading: '三步开始使用。',
+    steps: [
       {
-        platform: 'macOS',
-        note: 'Apple 芯片 DMG，GUI 需要 macOS 15 或更新版本；当前为 ad-hoc 签名、未经 Apple 公证，不提供 Intel 构建。',
+        num: '1',
+        title: '安装 Lyrel',
+        body: '提供 macOS (Apple Silicon) 与 Windows (x86_64) 原生构建；Linux 提供 headless server 与 CLI。',
+        linkText: '安装说明 →',
+        href: '/getting-started/installation/',
       },
       {
-        platform: 'Windows',
-        note: 'x86_64 安装程序或便携 ZIP，未签名；侧面板「浏览器」与 draw.io 需要系统 WebView2 Runtime；ARM64 设备经 x64 模拟运行。',
+        num: '2',
+        title: '完成首次配置',
+        body: '花几分钟调好默认 shell、字体、主题与快捷键，之后的工作都会顺手很多。',
+        linkText: '首次启动 →',
+        href: '/getting-started/first-launch/',
       },
       {
-        platform: 'Linux',
-        note: '不提供桌面 GUI；headless lyrel-server 与 CLI 可用，Linux 主机也可作为 SSH 远程工作区目标。',
+        num: '3',
+        title: '了解核心概念',
+        body: '工作区、标签页、窗格，以及在背后托住所有会话的 Session Daemon。',
+        linkText: '核心概念 →',
+        href: '/getting-started/concepts/',
       },
     ],
-    more: '完整安装与源码构建说明',
   },
   en: {
-    heading: 'Quick install',
-    releases: 'https://github.com/dlivxpr/lyrel/releases',
-    rows: [
+    eyebrow: 'Start here',
+    heading: 'Up and running in three steps.',
+    steps: [
       {
-        platform: 'macOS',
-        note: 'Apple Silicon DMG; the GUI requires macOS 15 or later. Builds are ad-hoc signed and not notarized; no Intel build.',
+        num: '1',
+        title: 'Install Lyrel',
+        body: 'Native builds for macOS (Apple Silicon) and Windows (x86_64), plus headless server and CLI on Linux.',
+        linkText: 'Installation →',
+        href: '/getting-started/installation/',
       },
       {
-        platform: 'Windows',
-        note: 'x86_64 installer or portable ZIP, unsigned; the side-panel browser and draw.io require the system WebView2 Runtime; ARM64 devices run through x64 emulation.',
+        num: '2',
+        title: 'Set it up',
+        body: 'Five minutes of settings that pay for themselves: shell, font, theme, and keybindings.',
+        linkText: 'First launch →',
+        href: '/getting-started/first-launch/',
       },
       {
-        platform: 'Linux',
-        note: 'No desktop GUI; the headless lyrel-server and CLI are supported, and Linux hosts work as SSH remote-workspace targets.',
+        num: '3',
+        title: 'Learn the core model',
+        body: 'Workspace, tab, pane — and the Session Daemon underneath that keeps everything alive.',
+        linkText: 'Core concepts →',
+        href: '/getting-started/concepts/',
       },
     ],
-    more: 'Full installation and source-build instructions',
   },
 }[locale];
 ---
 
 <section class="lh-section">
-  <h2 class="lh-h">{copy.heading}</h2>
-  <p class="lh-lead">
-    <a href={copy.releases}>GitHub Releases</a>
-    {locale === 'zh' ? ' 提供 stable 安装包与 SHA-256 校验和。' : ' hosts the stable installers and SHA-256 checksums.'}
-  </p>
-  <dl class="lh-install">
-    {
-      copy.rows.map((row) => (
-        <div class="lh-install-row">
-          <dt>{row.platform}</dt>
-          <dd>{row.note}</dd>
-        </div>
-      ))
-    }
-  </dl>
-  <p class="lh-more">
-    <a href={homeHref(locale, '/getting-started/installation/')}>{copy.more}</a>
-  </p>
+  <div class="lh-section-head">
+    <p class="lh-eyebrow">{copy.eyebrow}</p>
+    <h2 class="lh-h-display">{copy.heading}</h2>
+  </div>
+  <div class="lh-steps">
+    {copy.steps.map((step) => (
+      <a class="lh-step-card" href={homeHref(locale, step.href)}>
+        <span class="lh-step-num">{step.num}</span>
+        <span class="lh-step-title">{step.title}</span>
+        <span class="lh-step-body">{step.body}</span>
+        <span class="lh-step-link">{step.linkText}</span>
+      </a>
+    ))}
+  </div>
 </section>

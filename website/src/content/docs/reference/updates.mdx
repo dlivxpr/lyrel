@@ -79,9 +79,7 @@ lyrel 的独立初版版本／标签为 `0.1.0`／`v0.1.0`，发行源仅为
 证书签名安装要求新包实际满足当前安装的 requirement，不接受降级为 ad-hoc。
 不要通过删除签名、重置 TCC 或关闭系统安全功能规避身份检查。
 
-签名身份连续不等于所有权限永不再询问；macOS 版本、具体权限策略、签发 Team 或
-bundle ID 变化仍可能要求授权。公证用于发行安全检查，不授予辅助功能、完全磁盘访问等
-用户权限。本项目尚未完成真实 Developer ID 两版本安装与 TCC 保留的端到端验收。
+签名身份连续不等于所有权限永不再询问；macOS 版本、具体权限策略、签发 Team 或 bundle ID 变化仍可能要求授权。 公证用于发行安全检查，不授予辅助功能、完全磁盘访问等 用户权限。
 
 若旧版本内置 updater 已报 `codesign did not report a designated requirement`，
 需从本项目发布页手动安装包含修复的完整新包一次；修改源码不会替换已安装的旧 helper。
@@ -110,16 +108,9 @@ Windows 桌面包将配对运行库和 MIT 通知安装到 `conpty/<ConPTY 包�
 布局。请校验新版 ZIP 后解压到新目录。如使用便携数据目录，先退出旧 lyrel 并停止
 其服务器，再将 `data/` 复制到新目录。使用默认配置目录时无需迁移配置。
 
-新便携更新器使用经整个发行 ZIP 校验的目标清单核对配对摘要、架构和文件版本，
-并在替换程序文件前准备目标运行库。重启后的 GUI 会报告自己的版本及本机 daemon 的协议兼容性。
-回滚时保留原程序可用的运行库版本。
+新便携更新器使用经整个发行 ZIP 校验的目标清单核对配对摘要、架构和文件版本， 并在替换程序文件前准备目标运行库。 重启后的 GUI 会报告自己的版本及本机 daemon 的协议兼容性。
 
-便携包最多包含 4096 个 ZIP 条目；目录元数据、每个条目的压缩与展开大小，以及
-所有条目累计展开大小均不得超过 1 GiB。更新器在解析完整目录前核对声明和实际
-目录记录的资源边界，也检查 ZIP64 元数据；伪造较小的目录条目数不能绕过限制。
-SHA-256、读取至 EOF 的 CRC32／大小校验、UTF-8 名称、规范路径、符号链接与
-重复路径检查仍保留。拒绝发生在停止 daemon 和移动原安装文件之前。
-这些限制不改变下载方式：更新器仍会将整个 ZIP 读入内存。
+便携包最多包含 4096 个 ZIP 条目；目录元数据、每个条目的压缩与展开大小，以及 所有条目累计展开大小均不得超过 1 GiB。 更新器在解析完整目录前核对声明和实际 目录记录的资源边界，也检查 ZIP64 元数据；伪造较小的目录条目数不能绕过限制。
 
 </details>
 
@@ -136,9 +127,7 @@ macOS 更新选择 ZIP，Windows 按安装形态选择 Setup 或便携 ZIP；不
 
 ### macOS 签名与公证状态
 
-当前 macOS 正式包使用 ad-hoc 签名，未经 Developer ID 签名或 Apple 公证；Windows 包
-也未进行发行者签名。ad-hoc 仅满足代码完整性和 Apple Silicon 执行要求，不提供受信任的
-发行者身份、不保证通过 Gatekeeper，也不能保证跨升级保留系统授权。
+当前 macOS 正式包使用 ad-hoc 签名，未经 Developer ID 签名或 Apple 公证；Windows 包 也未进行发行者签名。ad-hoc 仅满足代码完整性和 Apple Silicon 执行要求，不提供受信任的 发行者身份、不保证通过 Gatekeeper，也不能保证跨升级保留系统授权。
 
 维护者以后可自行配置 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、
 `APPLE_SIGNING_IDENTITY` 和 `APPLE_TEAM_ID`，并提供完整的
@@ -147,10 +136,7 @@ macOS 更新选择 ZIP，Windows 按安装形态选择 Setup 或便携 ZIP；不
 也不应将证书、私钥或密码提交到仓库。
 
 
-发布列表／资产选择 fixture 与 updater 测试只能证明确定性契约。真正在线更新需要本项目
-已发布且非 draft／prerelease 的新版本、相应平台包和真实校验和；平台安装、UAC、macOS
-签名／公证和失败恢复需在授权的隔离环境分别验收。当前没有这些在线发行前提，不能宣称
-Windows、macOS 均已完成安装或更新；Linux 仅保留 server／CLI，不纳入桌面更新验收。
+发布列表／资产选择 fixture 与 updater 测试只能证明确定性契约。 真正在线更新需要本项目 已发布且非 draft／prerelease 的新版本、相应平台包和真实校验和；平台安装、UAC、macOS 签名／公证和失败恢复需在授权的隔离环境分别验收。
 
 ### 用本地资产复测安装、更新和恢复
 
@@ -196,16 +182,12 @@ Windows 的离线 ConPTY 准备命令为 `pwsh scripts/prepare-conpty.ps1 -Offli
 | Windows 便携 | `lyrel-updater.exe verify-portable <zip> <checksums> <asset> <version> <stage>` | `lyrel-updater.exe install-portable <pid> <zip> <checksums> <asset> <install-dir> <version> <log> <stage>` |
 | macOS | `lyrel-updater verify <lyrel.app> <zip> <checksums> <asset> <stage> <version>` | `lyrel-updater install <pid> <lyrel.app> <zip> <checksums> <asset> <stage> <version> <log>` |
 
-计时点分别为开始验证／安装包、首次显示可用 shell、开始预检、启动替换 helper、helper 退出、重开窗口显示新命令的结果。
-在同一预留硬件上交替运行基线和候选，记录各阶段时长、样本数、运行间波动，以及 GUI、daemon、updater 和相关子进程的 CPU 时间和内存峰值。
-按需记录 GUI GPU 指标。保留两个版本的提交、资产摘要、实际命令、系统与硬件、安装版本、outcome 及窗口证据，分开记录构建和打包耗时。
-该流程覆盖离线的便携安装和应用包复制。Inno 注册、权限提示、线上发布发现和替换后的回滚需另有对应场景和证据。
+计时点分别为开始验证／安装包、首次显示可用 shell、开始预检、启动替换 helper、helper 退出、重开窗口显示新命令的结果。  在同一预留硬件上交替运行基线和候选，记录各阶段时长、样本数、运行间波动，以及 GUI、daemon、updater 和相关子进程的 CPU 时间和内存峰值。
 
 <a id="the-background-server-is-still-running-build"></a>
 ## 后台 server 仍在运行旧版本
 
-GUI 更新后，窗格可能仍由此前启动的 server 提供服务。设置会显示其 build。
-重启 server 会结束窗格中的进程，包括 shell、agent 和 SSH 会话；请在工作空闲时主动选择。
+GUI 更新后，窗格可能仍由此前启动的 server 提供服务。 设置会显示其 build。
 
 <a id="proxies"></a>
 ## 代理

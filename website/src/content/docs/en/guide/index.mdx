@@ -5,20 +5,46 @@ sidebar:
   label: Overview
 ---
 
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
 The Guide organizes Lyrel's day-to-day usage documentation by topic, covering everything from installation to window management, the terminal, coding agents, remote development, Git, and customization.
 
 ## Getting Started
 
-- [Introduction](/en/introduction/) — what Lyrel is and what makes it different.
-- [Installation](/en/getting-started/installation/) — macOS and Windows desktop installs, plus building from source.
-- [First Launch](/en/getting-started/first-launch/) — a few settings worth adjusting before you start working.
-- [Core Concepts](/en/getting-started/concepts/) — machines, workspaces, tabs, panes, and the background server.
+<CardGrid>
+  <Card title="Introduction" icon="open-book">
+    What Lyrel is, why sessions outlive the window, and how it differs from a plain terminal. [Read introduction →](/en/introduction/)
+  </Card>
+  <Card title="Installation" icon="download">
+    macOS and Windows desktop installs, Linux headless server, and building from source. [Install Lyrel →](/en/getting-started/installation/)
+  </Card>
+  <Card title="First Launch" icon="rocket">
+    Spend a few minutes setting up shell, font, theme, and keybindings. [First launch →](/en/getting-started/first-launch/)
+  </Card>
+  <Card title="Core Concepts" icon="clock">
+    Machines, workspaces, tabs, panes, and the background Session Daemon. [Learn the model →](/en/getting-started/concepts/)
+  </Card>
+</CardGrid>
 
-## More topics
+## Daily Workflows
 
-- [Windows and splits](/en/window/tabs-and-splits/) — organize tabs, panes, and the side panel.
-- [Terminal input](/en/terminal/prompt/) — prompts, completion, history, and the clipboard.
-- [Coding agents](/en/agents/overview/) — status, sessions, and orchestration.
-- [Remote development](/en/remote/workspaces/) — SSH, SFTP, forwarding, and remote workspaces.
-- [Git workflows](/en/git/source-control/) — changes, Content-Aware Diff, and worktrees.
-- [Customization](/en/customization/settings/) — themes, fonts, and keybindings.
+<CardGrid>
+  <Card title="Windows & Splits" icon="window">
+    Organize tabs, split panes, Search Everywhere, and the side panel. [Explore windows →](/en/window/tabs-and-splits/)
+  </Card>
+  <Card title="Terminal Input" icon="pen">
+    Prompt editing, history suggestions, clipboard, links, and scrolling. [Explore terminal →](/en/terminal/prompt/)
+  </Card>
+  <Card title="Coding Agents" icon="comment-alt">
+    Live status dots, notifications when blocked, session resume, and orchestration. [Explore agents →](/en/agents/overview/)
+  </Card>
+  <Card title="Remote Development" icon="server">
+    Native SSH, SFTP, port forwarding, and remote-native workspaces. [Explore remote →](/en/remote/workspaces/)
+  </Card>
+  <Card title="Git Workflows" icon="code-branch">
+    Source control panel, Content-Aware Diff, and worktree management. [Explore Git →](/en/git/source-control/)
+  </Card>
+  <Card title="Customization" icon="setting">
+    Settings, themes, fonts, and keyboard shortcuts. [Explore customization →](/en/customization/settings/)
+  </Card>
+</CardGrid>

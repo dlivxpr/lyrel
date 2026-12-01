@@ -5,7 +5,7 @@ description: The terminal workbench with persistent sessions, remote work, and a
 
 import { Card, CardGrid, Steps } from '@astrojs/starlight/components';
 
-When you close Lyrel, the background server that is still running keeps managing your shells and work. Reopen Lyrel to reattach to those sessions. After a machine reboot, Lyrel starts new shells from your saved layout, and agents that support resuming can reopen their saved sessions separately.
+When you close Lyrel, the background server that is still running keeps managing your shells and work. Reopen Lyrel to reattach to those sessions.
 
 It is written in Rust and renders on the GPU through [GPUI Kit](https://gpui-kit.com/)'s official `gpui-fast` feature;
 Kit unifies the choice of GPUI Fast and the component/platform layers. The GUI and CLI both use the official `rio-vt 0.5.32` to parse VT,

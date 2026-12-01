@@ -129,11 +129,7 @@ still go through foreground-prompt suppression and the original remote-history s
 Plain output with no OSC title/directory update skips the early-landing pane-state lock, fact application, and machine-tree publication;
 a title reset `Some("")` still counts as a real update. The existing fact-observation path after output is unchanged.
 
-The near-end shell, nested programs, and the remote prompt are not the same fact: a prompt forwarded by a foreground program cannot enable the near-end editor,
-but the mark's own prompt reading still tells whether the remote side is busy. Every switch of remote context clears the old directory and integration proof;
-a new remote context in the same output batch lands first, and only then is its first prompt recorded. Returning to the near-end prompt resamples immediately,
-without waiting for the next polling cycle. Permission for indirect image files/shared memory must still re-prove Host locality at the receiving boundary;
-a cached process group or remote UI context alone never grants local file read access.
+The near-end shell, nested programs, and the remote prompt are not the same fact: a prompt forwarded by a foreground program cannot enable the near-end editor, but the mark's own prompt reading still tells whether the remote side is busy. Every switch of remote context clears the old directory and integration proof; a new remote context in the same output batch lands first, and only then is its first prompt recorded. Permission for indirect image files/shared memory must still re-prove Host locality at the receiving boundary; a cached process group or remote UI context alone never grants local file read access.
 
 Platform verification must be recorded separately: macOS's directory fallback relies on the PTY foreground process group and `proc_pidinfo`,
 Linux on readable `/proc/<pid>/cwd` and argv; both real-argv scenarios need `bash` and a local PTY.
@@ -145,9 +141,9 @@ local paths or plain mark fixtures must not stand in for remote run evidence.
 <a id="what-turns-off-without-it"></a>
 ## What turns off without it
 
-The Lyrel prompt editor needs the shell to report the current prompt. Without a valid report, Lyrel's ghost-text suggestions, completion menu, and fuzzy history search do not take over input. The shell's own keys, completion, and history still work.
+The Lyrel prompt editor needs the shell to report the current prompt. Without a valid report, Lyrel's ghost-text suggestions, completion menu, and fuzzy history search do not take over input.
 
-Command-finish notifications and failure marks need reliable command boundaries and exit codes. Directory tracking can use the foreground-process probing supported on the corresponding platform. Panes, splits, scrollback, terminal search, SSH, and the CLI all keep working.
+Command-finish notifications and failure marks need reliable command boundaries and exit codes. Directory tracking can use the foreground-process probing supported on the corresponding platform.
 
 The working-directory fallback deserves a closer look, because it is not available everywhere. Where lyrel can see a pane's processes, it instead reads the foreground process's own working directory — including local panes on macOS or Linux, and panes in remote workspaces, where the host's `lyrel-server` does the reading. This is polling, not active reporting: it samples only while the pane produces output, at most twice per second, so after a `cd` the displayed directory may not update until the pane prints again. **Windows** local panes and panes connected to an **SSH host** have no fallback at all — the process table on the far side of `ssh` cannot be read, so if the shell does not report its directory, the pane keeps showing the last reported one.
 

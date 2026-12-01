@@ -1,222 +1,77 @@
 ---
 title: "远程工作区"
-description: "整个工作区托管在另一台机器上——文件、仓库、窗格和 git 都留在那里。"
+description: "让远端机器托管文件、Git、窗格与会话。"
 sidebar:
   order: 4
 ---
 
-import { Aside, Steps } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 
-SSH 窗格在远程机器上运行一个 shell。**远程工作区**则更进一步：lyrel 在远端机器上运行服务器，整个工作台都指向它。标签页、分屏、文件树、git 面板、差异浮层、进程列表——所有内容都来自远程机器，并在这里呈现。
-
-不会同步或复制任何内容。仓库始终留在原处。
-
-### 整机 CPU／内存
-
-终端工作流的全局状态栏显示当前工作区所属远端主机的整机 CPU／MEM。
-桌面通过已经建立的 `RemoteHost` control 连接请求远端 daemon；Windows、macOS 与 Linux server 都在各自主机后台采样，
-不读取桌面进程或窗格进程树。CPU 为全部逻辑核归一化至 0–100% 的忙碌率，MEM 为系统定义的已用物理 RAM 比例，不含 swap。
-悬停可查看服务器报告的实际主机名及已用／总 GiB。
-
-首次采样需要建立 CPU 基线；连接中、重连中、断开、服务器不支持指标和采样失败都有明确状态，不用 0% 或本机数据代替。
-从本地切到远端、从远端切回本地或切换两台远端机器时，旧主机的数字不会挂在新主机名称下。
-同一工作区内切标签页、聚焦 PiP 或终端窗格不会改变测量对象。多窗口访问同一主机共享采样，离开其最后一个终端工作流后停止轮询。
-
-指标使用 `host-metrics-v1` capability 和 control v16 起提供的消息，当前 control 为 v24。pane 协议独立演进，当前为 v20。协议分工见[项目架构](/developers/architecture/#ipc)。
-重连会重新核对服务器 instance，拒绝旧连接迟到的结果。缺少 capability 时保留正常控制连接，只将指标标为不可用。
-
+普通 SSH 窗格只运行远端 Shell；**远程工作区**让远端 `lyrel-server` 提供整个工作区。文件和仓库留在原机器，不会自动同步到桌面。
 
 <a id="connecting"></a>
 ## 连接
 
-<Steps>
-1. **打开“新建工作区”表单**
+1. 按 <kbd>⌘ ⇧ N</kbd>，或在工作区切换器（<kbd>⌘ ⇧ O</kbd>）中选择**新建工作区**。
+2. 选择本机、已保存的 SSH 主机、`~/.ssh/config` 别名或 Windows 的 WSL 发行版。
+3. 首次安装时核对目标路径、版本、来源和 SHA-256，再明确批准。
+4. 打开工作区；之后会与本机工作区一起显示在切换器中。
 
-   按 <kbd>⌘ ⇧ N</kbd>，或点击切换器（<kbd>⌘ ⇧ O</kbd>）底部的按钮。表单的主机下拉列表会列出*本机*、所有已保存的 SSH 配置、`~/.ssh/config` 中的别名，以及 Windows 上的所有 WSL 发行版——列表较长时，可以输入文字筛选。
-2. **选择一台机器**
-
-   lyrel 使用与其他功能相同的 SSH 技术栈连接，因此配置、钥匙串凭据和跳板主机均适用。对于尚未连接的机器，会先建立连接，再在其主目录中创建工作区。
-3. **按提示批准首次安装**
-
-   如果目标已有可用的匹配程序或可接管的同协议 server，Lyrel 会复用它。需要首次安装时，Lyrel 先选取并校验资产，再显示目标路径、版本、大小、来源和 SHA-256。SSH 缺少匹配的包内资产时，下载可能在确认前发生。确认后才将安装文件写入目标主机。
-
-   安装无需 sudo。后续升级可以沿用此前的安装许可。缺少匹配资产时，安装停止并显示原因。
-4. **打开工作区**
-
-   此后，该机器的工作区会与本地工作区一起出现在切换器的扁平列表中，每一行都带有机器名称和连接状态；打开新工作区的方式与本地工作区相同。
-</Steps>
-
-### 窗口连接与机器连接的职责
-
-`src/ui/remote_workspace/connection.rs` 的 `WindowConnection` 拥有一个窗口手动连接与延迟创建工作区的状态及转换。
-入口 `connect_to_host` 捕获 `HostChoice` 和不复用的 `AttemptId`；连接结果与安装／认证轮询只对仍在等待的那次尝试生效。
-切换器只读取 `ConnectionState` 来显示进度、错误与目标机器，通过定向 retirement／错误关闭接口结束窗口流程，
-不直接改写连接状态。关闭切换器仍只清除失败显示，不中断正在进行的尝试；进入远程工作区或断开指定机器则结束对应窗口流程。
-
-连接适配仍使用原有 route、后台 SSH 拨号与安装许可路径。成功结果沿用 `HostLinks`、工作区列表镜像和既有 store 同步，
-不会重建已有终端；失败保留原错误与协议不匹配处理。已经退役或被替换的尝试，其迟到结果不能替换当前目标、
-消费另一台机器的创建意图或重新打开工作区；安装进度仍在后台任务结束时清理。
-
-`RemoteLinks` 继续独占共享机器连接的监督、重连、接管与 pane 重新附着，不随某个窗口流程结束而被替换。
-认证仍复用 `SshPrompt`、共享的机器级 `AuthSheetQueue` 和原有 abandoned-request 检查；回答、取消和焦点归还走同一条路径，
-窗口连接 owner 不另建认证队列或保存凭据，也不接收整个可变工作台作为能力 interface。
-
-### 延迟创建的生命周期
-
-切换器继续独占筛选、主机选择、表单与显示；尚无连接时，将用户确认的目标机器和名称交给
-`WindowConnection::queue_create`。owner 私有持有 pending／parked 意图，不在窗口根或切换器保存第二份。
-成功的 `complete` 先核验 `AttemptId`，再只消费同一目标的一个意图，pending 优先于 parked；
-返回的 `ConnectionOutcome::Connected` 将已消费意图交给现有工作区创建、命名与焦点适配。
-工作区身份仍在原创建入口分配，pane 放置、会话生命周期与树同步不由连接 owner 重建。
-
-实际拨号失败时，普通失败丢弃匹配的 pending；协议方言不匹配则将其移入 parked，等待服务器替换。
-拨号前的 route 预检失败仍仅记录连接失败，不丢弃创建请求。`server_replaced` 只为同一机器的 parked
-返回重连选择；无关连接与迟到结果不能消费或清除当前意图，也不会新增重试策略。
-改变表单选择本身不改写已经提交的目标。仍沿用单 pending／单 parked 槽：显式提交新建 B 会替换 pending；
-如果 B 自己也遇到方言拒绝，则按原规则替换 parked，而不是隐式增加多机器创建队列。
-
-关闭切换器只清除失败显示，既不停止正在连接的尝试，也不删除 parked。进入远程工作区仍只退役当前尝试；
-明确断开目标机器会一并清除该机器的 pending／parked，明确关闭拒绝提示则放弃该机器的 parked。
-迟到或重复结果不能重新消费意图；机器恢复、共享重连和 pane 重新附着仍完全由 `RemoteLinks` 负责。
-
-窗格创建与等待中的工作区创建是两条不同的生命周期：`WindowConnection` 只接受机器连接与创建意图，
-不代替 `PendingPane` 的 spawn／attach owner。窗口的 `app/pane_binding.rs` 接收已经确定的工作区路由、
-owner 和目标 slot，通过弱窗口租约启动原 pending 流程；结果领取仍由 `take_installation` 核验工作区与 slot Entity。
-切换标签页不会重定向正在创建的窗格，关闭或替换 slot、离开其工作区后不允许晚到结果落在新位置。
-合法后台 landing 只替换自己的 slot；只有该 pending slot 仍持有焦点时，根才把焦点交给新终端。
-失败继续显示原恢复控件，attach-only 只附着既有 pane；共享重连、会话身份与恢复策略没有移入窗口适配。
-
-
+连接使用既有 SSH 配置、系统凭据和跳板主机。状态栏显示连接与重连状态，资源指标来自工作区所属主机，不使用本机数值代替。
 
 <a id="what-gets-installed"></a>
 ## 安装内容
 
-| | |
+| 项目 | 说明 |
 |---|---|
-| **内容** | Unix／WSL 为独立的 `lyrel-server`；Windows 为 server、固定配对 ConPTY 与必要许可 |
-| **Unix／WSL 位置** | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
-| **Windows OpenSSH 位置** | 用户配置文件目录下的 `AppData\Local\lyrel\bin\lyrel-server-c<control>p<protocol>.exe` |
-| **权限** | 无需额外权限。不使用 sudo，不会在主目录之外写入任何内容 |
-| **主机** | Linux（x86-64 或 aarch64）、macOS（Apple 芯片）以及 Windows OpenSSH（x64） |
+| Unix／WSL | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
+| Windows OpenSSH | 用户 `AppData\Local\lyrel\bin\` 下的 server 与配套 ConPTY |
+| 权限 | 安装到用户目录，无需 sudo |
+| 支持主机 | Linux x86-64／aarch64、Apple 芯片 macOS、x64 Windows OpenSSH |
 
-Linux 二进制文件完全静态链接 musl，因此无论 glibc 版本新旧，都能在任何发行版上运行。macOS 二进制文件只链接每台 Mac 都已具备的库。无论哪种情况，都不会额外安装其他内容。
+优先使用客户端随包资产；缺少时才从本项目对应 Release 下载。下载和上传必须校验 SHA-256 与实际 control／pane 协议，缺包或校验失败会停止，不选择其他平台资产。
 
-二进制文件按其使用的通信协议版本命名。客户端与服务器协议不匹配时，lyrel 安装匹配版本。应用版本不重置 IPC 协议，当前 control 为 v24、pane 为 v20，对应 `lyrel-server-c24p20`，Windows 加 `.exe`。control 连接使用 `--stdio`，pane 连接使用 `--stdio --pane`，两者桥接到负责会话的 daemon。
-
-SSH 优先查找客户端旁的包内程序：`server/`、客户端目录本身，以及 macOS 的 `Resources/server/`；没有匹配资产时才从 `https://github.com/dlivxpr/lyrel/releases/download/v<version>/` 下载。Linux 资产是 `lyrel-server-linux-x86_64-musl` 或 `lyrel-server-linux-aarch64-musl`，macOS 是 `lyrel-server-macos-aarch64`（仅 Apple 芯片），Windows 是 `lyrel-server-windows-x86_64.zip`（仅 x64 主机；ARM64 主机会被拒绝）。下载必须通过同一 release 的 `checksums.txt` SHA-256 校验；缺 release、匹配包、校验和或校验失败都会终止安装，不猜选其他平台资产，也不回退上游。上传后的临时程序还必须报告匹配的 control／pane 协议，才能发布到最终路径并启动。
-
-Windows ZIP 的扁平内容固定为 `lyrel-server.exe`、`conpty.dll`、`OpenConsole.exe`、`LICENSE-ConPTY.txt` 与 `LICENSE.txt`。客户端拒绝缺件、额外文件、不安全路径、链接、重复项或解压完整性错误；先上传完整临时内容并核对程序协议，再将配套文件和 server 依次放入同一 `bin/` 目录。旧的单 exe 安装或配套缺失会触发修复；运行中的 daemon 需要重启后才能使用新配套。daemon 创建 pane 前再次校验官方固定摘要，不回退系统终端宿主。
-
-Windows stable 包的 `server/` 只附带 x86-64 Linux musl server。WSL 仅从本机取用资产。需要其他受支持架构时，可通过 `LYREL_BUNDLED_SERVER_DIR` 指定含匹配资产名的本机目录。缺少匹配文件时报告 `MissingBundled` 和搜索位置。
-
-Windows OpenSSH 的探测、上传和启动使用 Windows 路径及 PowerShell 适配，不要求 POSIX 工具；SFTP 与登录 shell 必须看见同一个文件系统。若 OpenSSH 的 `DefaultShell` 运行 WSL 而 SFTP 指向 Windows，安装会拒绝这种混合布局并说明原因。
-
-Unix SSH 主机的登录 shell 可以是 fish。安装器将启动、运行中 daemon 探测及停止脚本交给 `sh`，路径中的单引号和反斜杠会跨登录 shell 与内层脚本保留；不修改用户的登录 shell 或启动配置。重启只选择带独立 `--daemon` 参数的 lyrel server，跳过同一程序的 `--stdio`／pane bridge，并停止旧协议方言遗留的 daemon。若登录 shell 直接拒绝启动命令，错误会立即保留远端退出状态与 shell stderr，不再等候一个尚未启动的 daemon 超时；已启动进程自身的失败仍使用既有启动日志诊断。
-无 `/proc` 的主机通过 `ps` 识别独立的 `--daemon` 参数。程序路径和参数之间可以有其他选项，例如 `lyrel-server-c24p20 --config-dir <默认配置目录> --daemon`。`--daemonish` 和路径中的同名片段不属于 daemon 参数。
-
-Windows 后台 server 仍由 WMI 脱离 SSH 会话启动：在目标主机的 PATH 中发现 PowerShell 7 或更新版本时，使用其绝对路径运行 supervisor；应用执行别名或 shim 不带版本元数据时，先查询实际运行时版本与安装目录，避免把已安装的 PowerShell 7 当作不存在。未发现 7+ 时使用系统 Windows PowerShell 5.1，不额外安装运行时。WMI 创建的隐藏 `cmd.exe` 仅调用这个已选解释器，保留启动日志、退出码和原会话环境；入口解析或选定后的启动失败明确报错，不静默重试其他解释器或修改系统安全策略。
-
-lyrel 使用独立的配置、凭据、会话、启动日志、临时文件及进程身份。连接、重启、替换和清理只处理 lyrel；不会查找或导入其他产品的数据，也不会按其他产品的 server 名称终止进程。远端 agent hook 的刷新只认 lyrel 程序入口；共享 agent 配置中的其他产品及用户 hook 保留，不因同样使用 `agent-hook` 子命令而被接管。
+当前组合为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
 
 <a id="reattaching"></a>
-## 重新连接
+## 重连与接管
 
-远程工作区让持久化的价值加倍：无论笔记本电脑是否处于唤醒状态，窗格都会在远程机器上继续运行，而且你还可以从另一台客户端重新连接。
+远端会话由远端 daemon 持有，关闭本机窗口不会结束它们。网络恢复后自动重连，布局与存活 pane 保持原身份。
 
-窗口顶部的状态条会显示连接当前的状态——*正在连接*、*正在重新连接（第 3 次尝试）*、*已断开连接*或*已被其他人接管*。重新连接会自动进行；如果工作区已被另一台客户端接管，界面会明确显示接管者的名称，而不是争抢控制权。
+如果另一客户端已接管工作区，界面会显示原因，不会争抢控制。需要主动接管时选择 **Take Back**。
 
-自动重连只在工作区无人持有时重新取得控制；此前窗口仍打开不代表可以夺回其他客户端正在使用的工作区。
-要主动取得控制，请使用 **Take Back**。明确断开机器后再次连接、或关闭工作区窗口后重新打开，仍属于用户发起的取得控制操作。
-
-### 布局同步的职责
-
-窗口中的布局先由 `src/ui/tree_sync/projection.rs` 将借用的标签页集合、活动位置和工作区身份投影为
-`desired.rs` 的 `DesiredTab`／`DesiredNode`。投影读取真实 pane 与休眠布局，不持有整个工作台，
-也不复制机器快照；远程窗口里的客户端原生 SSH pane 不进入远端机器树，仍由既有 scoped sidecar 保存呈现。
-
-`reconcile.rs` 的既有 `diff` 是唯一的有序操作规划入口：直接更新传入的窗口级 `WsMirror`，
-保留先迁移 pane、再处理旧标签页、最后创建新标签页的顺序，以及呈现恢复与分屏物化的既有规则。
-`Full` 才能移除明确关闭的标签页和同步完整排序／活动页；`Additive` 保留窗口尚未获知的标签页。
-仍在创建或重建失败的标签页被 held，窗口中缺席但未明确关闭的标签页也不会被当成删除。
-
-`lifecycle.rs` 的 `WindowSync` 独占窗口同步的私有状态与转换规则：队列、在途批次、epoch、恢复义务、
-重试次数、明确关闭／retirement 和未重建标签页。它只接收 desired 投影、身份与真实重建结果，
-不接收整个可变工作台。`tree_sync.rs` 负责现有控制连接和 GPUI 窗口适配：安排后台请求、
-把已接受的恢复结果交给真实窗口，再把实际重建的标签页身份反馈给 owner。
-
-每个在途批次独立持有它已发出的 retirement；迟到的失败仍处理该批次未被机器接受的关闭，
-但不能清空新 epoch 的队列。恢复和重新进入同一工作区使用不复用的 epoch，
-旧 prime、恢复结果和重试不再有权改变后继请求。恢复期间的新标签页或本地 pane／呈现保存
-会使 `Replace` 让位于用户的新工作；仅由连接或重试触发的协调不会被当成本地编辑。
-恢复失败、部分重建、stale link、未重建标签页和 still-spawning pane 均不增加删除权限；
-只有已明确关闭的意图才允许关闭对应机器标签页，held 仍限制排序和活动页同步。
-
-`MachineMirrors` 继续独立持有机器级镜像及在途快照下的本地写入重放，不与窗口级镜像合并，
-也不是第二套规划器。primary 的机器身份与客户端原生 SSH pane 的 scoped sidecar 身份
-继续由原有投影／呈现通道区分；重连与恢复不会把 sidecar pane 提升为 primary pane。
-
-### 隔离的多客户端与重连验收
-
-以下步骤用于实际运行验收，不表示已执行或通过；须记录提交、平台、配置目录及所观察的 pane／tab 身份。
-
-1. 使用新的临时目录设置 `LYREL_CONFIG_DIR`，让同一次验收的 GUI、CLI 和 daemon 指向该目录。
-   启动 `lyrel-server --daemon --config-dir <临时目录>`，再启动
-   `lyrel-app --config-dir <临时目录>`；不要使用已安装实例或已有用户会话。
-2. 在 GUI 新建两个命名标签页，分屏并调整比例，把其中一个 pane 设为画中画或停放。
-   从同一隔离环境中的第二个客户端运行 `lyrel --json ls`，记录工作区、tab、pane 的身份与数量。
-   关闭 GUI 后重开，核对相同 pane 重新附着、名称／顺序／呈现保持，并实际输入命令检查焦点。
-3. 用专用远端测试账户连接一个隔离 server，临时中断该测试连接，再恢复。
-   在正在恢复时创建新标签页并修改已有 pane 的呈现，确认迟到恢复没有替换新工作，
-   第二个客户端仍能看见所有未明确关闭的机器标签页。恢复期间切换工作区不能删除未重建的布局。
-4. 在这台专用测试 server 上执行界面提供的重启操作，确认 daemon instance 改变后能够恢复，
-   旧批次的失败不会清空新编辑；重启会结束该测试 server 托管的 shell，不能用生产账户代替。
-   另检查一个混合远程／原生 SSH pane 的窗口，确认 primary 与 scoped sidecar 的 pane 身份不串用。
-5. 从 GUI 明确关闭一个标签页并重新打开，确认正常关闭／记住关闭的行为没有被恢复保护阻止。
-   分别记录成功、失败、平台未覆盖及真实 SSH 前提不可用的项目；最后仅退出本次启动的隔离进程。
+恢复期间的旧结果不会覆盖你后来创建的标签页或布局修改；明确关闭与暂时未重建是不同的状态。
 
 <a id="deleting-a-profile"></a>
-## 删除配置
+## 删除 SSH 配置
 
-删除 SSH 配置时，会移除所有通过该配置连接的本地工作区条目。确认对话框会显示该配置的端点，以及将一并移除的条目数量；该配置的钥匙串凭据也会被删除。受影响的只有本机上的书签——远程机器上的会话会继续运行；使用新配置再次连接该机器后，其工作区会从机器自身的列表重新出现在切换器中。
+删除配置会一并移除其钥匙串凭据和本地工作区条目，确认框会显示数量。**远端机器上的会话不会因此被停止。**
 
-仍有活动连接或正在建立连接的条目不会立即被移除，而是在连接断开后进入停放状态：它不再自动重新连接，会保留创建它的连接路由名称，而不是退回显示内部 id，并且其切换器条目会提供**移除条目**操作。对应的会话仍在远程机器上运行，等待通过新配置连接。
+仍连接的条目会在断开后停止自动重连，可以重新配置主机后再次连接。
 
 <a id="keeping-the-server-current"></a>
-## 保持服务器为最新版本
+## 更新或重启远端 server
 
-你可能会遇到以下两个对话框：
-
-<details>
-<summary>更新“devbox”上的 lyrel 服务器？</summary>
-
-该机器正在使用一个构建版本提供会话服务，而此客户端无法使用该版本的协议。出现此对话框时，lyrel 已安装了匹配的服务器，但你的会话仍由原先运行的服务器承载。**更新服务器**会替换它，并**结束它托管的所有会话**——包括当前窗口未显示的会话。取消则会让该机器保持原样。
-</details>
-
-<details>
-<summary>重启“devbox”上的 lyrel 服务器？</summary>
-
-此操作会有意产生相同的后果：该机器上由此服务器托管的每个 shell 都会结束。工作区和布局会保留，并在恢复后使用新的 shell。
-</details>
+协议不兼容时，Lyrel 会提供匹配的 server 更新。安装新程序不等于当前会话已经切换过去。
 
 <Aside type="caution">
-  如果多人通过同一远端账户共用 lyrel，这两种操作都会终止该账户对应服务器承载的会话。lyrel 会在执行任一操作之前明确说明后果，请仔细阅读。其他产品的服务器不属于此操作范围。
+**更新正在使用的 server 或重启 server 会结束它托管的所有 shell、智能体和 SSH 会话。**布局可以恢复，但进程是新启动的。多人共用同一远端账户时尤其要先确认影响。
 </Aside>
 
 <a id="what-a-remote-pane-cannot-do"></a>
-## 远程窗格无法执行的操作
+## 限制
 
-- **派生智能体会话。** 派生命令会针对*本地*智能体运行，因此 lyrel 不提供此操作。
-- **通过文件面板传输超大文件。** 将文件拖到文件树上即可上传；右键点击文件或文件夹 → **下载**，即可将其复制到本机的下载文件夹中（目录递归下载，通过编号避免覆盖，与 [SFTP](/remote/sftp/) 相同）。两个方向的传输都受单个控制帧容量限制，文件约为 63 MB；超过此限制时，面板会提示原因，并引导你使用 SFTP、`scp` 或 `rsync`。
+- 文件树复制适合小文件；超大传输使用 [SFTP](/remote/sftp/)、`scp` 或 `rsync`。
+- 能力取决于远端 server 版本；缺失时会提示更新，不回退到本机路径。
+- 客户端本机原生 SSH pane 与远端工作区 pane 属于不同机器，即使数字 ID 相同也不混用。
 
 <a id="from-the-cli"></a>
-## 通过 CLI 操作
+## CLI
 
 ```bash
-lyrel machine ls              # 本机以及服务器持有的所有连接
-lyrel -m devbox ls            # 将任意命令路由到已连接的机器
+lyrel machine ls
+lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
 ```
 
-`-m` 可以匹配完整的连接键（`me@devbox:22`），也可以只匹配主机名。它使用本地服务器*已经*持有的连接——不会新建连接；如果没有匹配的连接，会明确告知，而不是猜测。请先从切换器建立连接。
-
-[CLI 概览 →](/cli/overview/)
+`-m` 只使用本机 daemon **已经建立**的连接，不会自行拨号。先通过工作区切换器连接目标机器。

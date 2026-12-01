@@ -12,7 +12,8 @@
 
 ## 内容与导航
 
-- 中文直接放 `src/content/docs/<slug>.mdx`，英文放 `en/<slug>.mdx`；同一 slug 成对维护，完整翻译正文、表格、代码和行为限制。术语沿用根 `GLOSSARY.md`。
+- 公开页面面向当前使用或开发任务，优先短段落、步骤、表格与可执行示例；删除重复背景、内部实现叙述、历史验收记录和逐版本变更日志。决策与历史证据链接 GitHub issue／ADR，不在指南正文展开。
+- 中文直接放 `src/content/docs/<slug>.mdx`，英文放 `en/<slug>.mdx`；同一 slug 成对维护，保持标题层级、示例、行为限制和显式锚点一致。术语沿用根 `GLOSSARY.md`。
 - frontmatter 使用 `title`、`description` 与 `sidebar.order`；栏目概览排在本栏目首位。新增页面由固定目录分组自动收录，无需逐页编辑导航配置。
 - 四个栏目为 Guide、CLI、Reference、Developers。目录归属与栏目映射以 `src/lib/site-structure.mjs` 为准；新增栏目或目录分组时才调整共享配置。完整公开路由验收清单位于 `scripts/verify-build.mjs`。
 - 内链写不带部署 base 的根相对路径；英文显式加 `/en/`。构建插件只添加 base、映射旧 slug，不推断语言。组件使用 `siteUrl()`，首页组件使用 `homeHref()`。

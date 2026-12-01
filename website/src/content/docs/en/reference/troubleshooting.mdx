@@ -47,14 +47,14 @@ Each log keeps three numbered archives (`.1` is the newest). The run and stderr 
 
 Set `LYREL_LOG=debug` or `trace` **before starting the app/server** for more detailed diagnostics; `LYREL_LOG=off` disables the run and stderr logs (panic reporting stays on). `RUST_LOG` is the fallback and accepts the same simple levels, not module filter expressions. An invalid or empty value falls back to `info`. Diagnostic logs never record terminal input/output or environment dumps. Error messages, paths, and library stderr may still contain private information, though — review logs before sharing them.
 
-A failed handshake no longer automatically terminates a daemon that still holds the server lock. It reports that the server is still running; wait a moment and retry. An explicit background-server restart still ends its sessions.
+A failed handshake no longer automatically terminates a daemon that still holds the server lock. It reports that the server is still running; wait a moment and retry.
 
 <a id="panes-came-back-empty"></a>
 ## Restored panes came back empty
 
 A crash, `kill -9`, or a system restart kills the shell — that part is unavoidable. But the *screen contents* should come back: lyrel saves a bounded tail of each pane's output (256 KiB) and hands it to the pane reopened with the same ID.
 
-That content can be restored only once. If a pane is restored, then closed, then opened again, there is nothing left to restore the second time. This is by design, not a bug.
+That content can be restored only once. If a pane is restored, then closed, then opened again, there is nothing left to restore the second time.
 
 Sessions holding only a prompt, terminal control sequences, or blank content do not save an old screen and show no "restored" separator; the tab layout is still kept and a new shell starts. Real command output — valid content that was displayed without going through command submission — remains restorable; the presence of historical commands is not used as a substitute for output.
 

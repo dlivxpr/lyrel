@@ -1,4 +1,6 @@
 ---
+import { Icon } from '@astrojs/starlight/components';
+import type { StarlightIcon } from '@astrojs/starlight/types';
 import { homeHref } from './home-links.mjs';
 
 interface Props {
@@ -8,95 +10,117 @@ interface Props {
 const { locale = 'zh' } = Astro.props;
 
 interface Capability {
+  icon: StarlightIcon;
   name: string;
   line: string;
   href: string;
 }
 
-const copy: { heading: string; items: Capability[] } = {
+const copyByLocale: Record<'zh' | 'en', { eyebrow: string; heading: string; lead: string; items: Capability[] }> = {
   zh: {
-    heading: '能力矩阵',
+    eyebrow: '有何不同',
+    heading: '是工作台，不只是终端窗口。',
+    lead: '敲命令之外你随手要用的——会话、远端主机、分支、编程 agent——都留在终端旁边，不必切去另一个应用。',
     items: [
       {
-        name: '会话常驻',
-        line: '关闭窗口后 Session Daemon 继续管理 shell 与工作，重新打开即可附着原会话。',
+        icon: 'clock',
+        name: '会话不随窗口结束',
+        line: '后台 Session Daemon 持有你的 shell 与任务。关闭 Lyrel 后构建继续跑，重新打开即可附着，无需配置 tmux。',
         href: '/getting-started/concepts/',
       },
       {
-        name: '远程开发',
-        line: 'SSH、SFTP、端口转发与远程工作区；远端路径经 Host 抽象接线，不按本机解释。',
-        href: '/remote/ssh/',
+        icon: 'pen',
+        name: '编辑器级输入体验',
+        line: '历史幽灵建议、带选项说明的 Tab 补全、语法高亮、点击定位光标与真正的多行编辑。',
+        href: '/terminal/prompt/',
       },
       {
-        name: '编程 agent',
-        line: '原生感知 agent 运行状态，跨窗格编排多个 coding agent 并行工作。',
+        icon: 'comment-alt',
+        name: '原生感知编程 agent',
+        line: '无需包裹即可识别窗格中的 agent，按仓库分组显示状态点，需要介入时提醒，重启后恢复会话。',
         href: '/agents/overview/',
       },
       {
-        name: '窗口与终端',
-        line: '标签页与分屏、随处搜索、GPU 渲染的终端与图形显示。',
-        href: '/window/tabs-and-splits/',
+        icon: 'server',
+        name: '如同本地的远程开发',
+        line: '原生 Rust SSH 协议栈，支持主机配置、SFTP 与端口转发；远程工作区让文件、Git 与窗格留在远端。',
+        href: '/remote/workspaces/',
       },
       {
-        name: 'Git 工作流',
-        line: '源代码管理面板、内容感知 Diff 与 worktree 操作。',
+        icon: 'code-branch',
+        name: 'Git 信息就在眼前',
+        line: '侧栏每行显示分支与增删统计，配合源代码管理面板、内容感知 Diff 与工作树管理。',
         href: '/git/source-control/',
       },
       {
-        name: 'CLI 自动化',
-        line: '用 lyrel 命令脚本化窗格、发送输入、读取屏幕并编排 agent。',
+        icon: 'laptop',
+        name: '可脚本化的 CLI',
+        line: '内置 lyrel 命令，可打开窗格、发送输入、读取屏幕并等待 agent 状态变化，方便脚本与智能体编排。',
         href: '/cli/',
       },
     ],
   },
   en: {
-    heading: 'Capability matrix',
+    eyebrow: 'What makes it different',
+    heading: 'A workbench, not just a window.',
+    lead: 'Everything you reach for between commands — sessions, hosts, branches, agents — sits beside the terminal instead of in another app.',
     items: [
       {
-        name: 'Persistent sessions',
-        line: 'The Session Daemon keeps shells and work alive after the window closes; reopen to reattach.',
+        icon: 'clock',
+        name: 'Sessions that outlive the app',
+        line: 'A background Session Daemon owns your shells, not the window. Quit Lyrel and builds keep running — no tmux to configure.',
         href: '/getting-started/concepts/',
       },
       {
-        name: 'Remote development',
-        line: 'SSH, SFTP, port forwarding, and remote workspaces; remote paths stay remote through the Host abstraction.',
-        href: '/remote/ssh/',
+        icon: 'pen',
+        name: 'Editor-grade input',
+        line: 'Ghost suggestions from history, tab completion that explains flags, syntax highlighting, click-to-place caret, and real multi-line editing.',
+        href: '/terminal/prompt/',
       },
       {
-        name: 'Coding agents',
-        line: 'Native awareness of agent status, orchestrating multiple coding agents across panes.',
+        icon: 'comment-alt',
+        name: 'Agent-aware by default',
+        line: 'Recognizes coding CLIs from outside the pane, shows per-pane status dots, notifies when input is needed, and resumes sessions.',
         href: '/agents/overview/',
       },
       {
-        name: 'Window & terminal',
-        line: 'Tabs and splits, search everywhere, and a GPU-rendered terminal with graphics.',
-        href: '/window/tabs-and-splits/',
+        icon: 'server',
+        name: 'Remote work that feels local',
+        line: 'A native Rust SSH stack with profiles, SFTP, and port forwarding — plus remote workspaces where files, Git, and panes stay remote.',
+        href: '/remote/workspaces/',
       },
       {
-        name: 'Git workflows',
-        line: 'Source control panel, Content-Aware Diff, and worktree operations.',
+        icon: 'code-branch',
+        name: 'Git where you are looking',
+        line: 'Branch and diff counts on every sidebar row, a source control panel, Content-Aware Diff, and worktrees in one flow.',
         href: '/git/source-control/',
       },
       {
-        name: 'CLI automation',
-        line: 'The lyrel command scripts panes, sends input, reads screens, and orchestrates agents.',
+        icon: 'laptop',
+        name: 'Scriptable via CLI',
+        line: 'The bundled lyrel CLI opens panes, sends input, captures screens, and waits on agents so scripts and agents can drive the workbench.',
         href: '/cli/',
       },
     ],
   },
-}[locale];
-
+};
+const copy = copyByLocale[locale];
 ---
 
 <section class="lh-section">
-  <h2 class="lh-h">{copy.heading}</h2>
+  <div class="lh-section-head">
+    <p class="lh-eyebrow">{copy.eyebrow}</p>
+    <h2 class="lh-h-display">{copy.heading}</h2>
+    <p class="lh-lead-center">{copy.lead}</p>
+  </div>
   <div class="lh-caps">
     {
       copy.items.map((item) => (
         <a class="lh-cap" href={homeHref(locale, item.href)}>
-          <span class="lh-cap-name">
-            {item.name}
+          <span class="lh-cap-icon" aria-hidden="true">
+            <Icon name={item.icon} size="1.125rem" />
           </span>
+          <span class="lh-cap-name">{item.name}</span>
           <span class="lh-cap-line">{item.line}</span>
         </a>
       ))

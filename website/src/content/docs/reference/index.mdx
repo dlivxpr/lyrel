@@ -6,8 +6,27 @@ sidebar:
   order: 0
 ---
 
-参考栏目收录需要精确查阅的文档：配置键、键盘快捷键、Shell 集成、更新机制、隐私说明与故障排查。
+import { Card, CardGrid } from '@astrojs/starlight/components';
 
-- [配置](/reference/configuration/)与[键盘快捷键](/reference/keyboard-shortcuts/)。
-- [Shell 集成](/reference/shell-integration/)与[更新机制](/reference/updates/)。
-- [隐私与权限](/reference/privacy/)和[故障排查](/reference/troubleshooting/)。
+参考栏目收录需要精确查阅的行为说明：配置键、默认快捷键、Shell 集成、更新机制、隐私边界与故障排查。
+
+<CardGrid>
+  <Card title="配置参考" icon="setting">
+    `config.json` 路径、优先级覆盖与完整配置键说明。[查阅配置 →](/reference/configuration/)
+  </Card>
+  <Card title="键盘快捷键" icon="forward-slash">
+    窗口、标签页、分屏、终端与编辑器默认按键绑定。[查阅快捷键 →](/reference/keyboard-shortcuts/)
+  </Card>
+  <Card title="Shell 集成" icon="laptop">
+    工作目录追踪、命令边界与提示符能力的 shell 钩子机制。[查阅集成 →](/reference/shell-integration/)
+  </Card>
+  <Card title="更新机制" icon="download">
+    发布渠道、完整性校验与 Windows / macOS 安装更新流程。[查阅更新 →](/reference/updates/)
+  </Card>
+  <Card title="隐私与权限" icon="padlock">
+    本机数据存放位置、网络请求边界与系统权限说明。[查阅隐私 →](/reference/privacy/)
+  </Card>
+  <Card title="故障排查" icon="warning">
+    会话恢复、连接问题、渲染与日志定位方法。[排查问题 →](/reference/troubleshooting/)
+  </Card>
+</CardGrid>

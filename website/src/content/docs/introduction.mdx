@@ -5,7 +5,7 @@ description: 终端工作台：持久会话、远程工作与智能体。
 
 import { Card, CardGrid, Steps } from '@astrojs/starlight/components';
 
-关闭 Lyrel 后，仍在运行的后台服务器会继续管理 Shell 和工作任务。重新打开 Lyrel 可附着到这些会话。机器重启后，Lyrel 根据已保存的布局启动新的 Shell，支持恢复的智能体可另行打开已保存的会话。
+关闭 Lyrel 后，仍在运行的后台服务器会继续管理 Shell 和工作任务。 重新打开 Lyrel 可附着到这些会话。
 
 它使用 Rust 编写，通过 [GPUI Kit](https://gpui-kit.com/) 的官方 `gpui-fast` feature 在 GPU 上渲染；
 Kit 统一选择 GPUI Fast 与组件／平台层。GUI 与 CLI 统一使用正式 `rio-vt 0.5.32` 解析 VT，

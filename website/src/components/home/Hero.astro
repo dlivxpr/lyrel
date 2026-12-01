@@ -6,38 +6,43 @@ import { homeHref } from './home-links.mjs';
 // so docs pages keep the default PageTitle. The h1 must keep id="_top"
 // (Starlight's PAGE_TITLE_ID): the skip link and deep links target it.
 const locale = Astro.locals.starlightRoute.locale === 'en' ? 'en' : 'zh';
+const releasesHref = 'https://github.com/dlivxpr/lyrel/releases';
 
 const copy = {
   zh: {
-    title: '关掉窗口，工作继续。',
-    sub: 'Lyrel 是 Rust 编写的终端工作台：会话常驻、远程开发、原生支持编程 agent。GUI 与 CLI 共享同一个 Session Daemon，经 GPUI Kit 在 GPU 上渲染。',
-    usersLabel: '用户',
-    usersCta: '开始使用',
-    devLabel: '开发者',
-    devCta: '开发者文档',
+    badge: '开源 · Rust 编写',
+    titleLine1: '关掉窗口，',
+    titleLine2: '工作照常继续。',
+    sub: '关闭窗口或切换工作区，后台 Session Daemon 仍让你的 shell、构建任务和编程 agent 持续运行——本地与远程工作区融为一体。',
+    downloadCta: '下载 Lyrel',
+    docsCta: '阅读文档 →',
+    platforms: 'macOS (Apple Silicon) · Windows (x86_64) · Linux Server & CLI',
   },
   en: {
-    title: 'Close the window. The work goes on.',
-    sub: 'Lyrel is a terminal workbench written in Rust: persistent sessions, remote development, and native coding-agent support. The GUI and CLI share a single Session Daemon, rendered on the GPU through GPUI Kit.',
-    usersLabel: 'Users',
-    usersCta: 'Get started',
-    devLabel: 'Developers',
-    devCta: 'Developer docs',
+    badge: 'Open source · written in Rust',
+    titleLine1: 'A terminal workbench',
+    titleLine2: 'you can leave running.',
+    sub: 'Close the window or switch workspaces — the background Session Daemon keeps your shells, builds, and coding agents alive across local and remote machines.',
+    downloadCta: 'Download Lyrel',
+    docsCta: 'Read the docs →',
+    platforms: 'macOS (Apple Silicon) · Windows (x86_64) · Linux Server & CLI',
   },
 }[locale];
 ---
 
 <section class="lh-hero">
-  <h1 id="_top" data-page-title class="lh-hero-title">{copy.title}</h1>
-  <p class="lh-hero-sub">{copy.sub}</p>
-  <div class="lh-hero-entries">
-    <div class="lh-entry">
-      <span class="lh-entry-label">{copy.usersLabel}</span>
-      <a class="lh-btn lh-btn-primary" href={homeHref(locale, '/guide/')}>{copy.usersCta}</a>
-    </div>
-    <div class="lh-entry">
-      <span class="lh-entry-label">{copy.devLabel}</span>
-      <a class="lh-btn lh-btn-outline" href={homeHref(locale, '/developers/')}>{copy.devCta}</a>
-    </div>
+  <div class="lh-hero-glow" aria-hidden="true"></div>
+  <div class="lh-hero-badge">
+    <span class="lh-hero-badge-dot" aria-hidden="true"></span>
+    <span>{copy.badge}</span>
   </div>
+  <h1 id="_top" data-page-title class="lh-hero-title">
+    {copy.titleLine1}<br />{copy.titleLine2}
+  </h1>
+  <p class="lh-hero-sub">{copy.sub}</p>
+  <div class="lh-hero-actions">
+    <a class="lh-btn lh-btn-primary" href={releasesHref}>{copy.downloadCta}</a>
+    <a class="lh-btn lh-btn-outline" href={homeHref(locale, '/guide/')}>{copy.docsCta}</a>
+  </div>
+  <p class="lh-hero-platforms">{copy.platforms}</p>
 </section>

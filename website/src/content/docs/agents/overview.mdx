@@ -7,9 +7,7 @@ sidebar:
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
-lyrel 能识别窗格中运行的编程智能体，并围绕它们提供功能。它不会封装、代理这些智能体，
-也不会替换它们的界面：你启动的是哪个智能体，运行的就是哪个智能体，它在普通 PTY 中运行，
-使用自己的 UI。lyrel 补充的是终端适合提供的信息——谁在哪里运行、需要什么，以及发生了哪些变化。
+lyrel 能识别窗格中运行的编程智能体，并围绕它们提供功能。 它不会封装、代理这些智能体， 也不会替换它们的界面：你启动的是哪个智能体，运行的就是哪个智能体，它在普通 PTY 中运行， 使用自己的 UI。
 
 
 <a id="which-agents"></a>
@@ -26,7 +24,7 @@ lyrel 能识别窗格中运行的编程智能体，并围绕它们提供功能�
 | ![Hermes](/assets/agents/hermes.png) | Hermes | `hermes` | 会话桥 0.22.2；图片精确以正式 0.23.1 的 `image.render`／`InlineImage` 为基线 | #255 已运行隔离 pinned 原生组件与真实窗口；旧版 pet 仍不证明聊天图片，macOS／Linux 未运行 |
 | ![Antigravity](/assets/agents/antigravity.svg) | Antigravity | `agy` | #383 提供快速启动、窗格识别与链接工作树首任务（`--prompt-interactive`，实测 1.5.15）；hooks/状态 #384、历史／精确恢复 #385 均已接入，Fork #386 已按 1.5.15 上游限制关闭（非已验证实现） | 原生 PTY 与真实 `agy` 轮次未经本机实窗验收；远端 SSH/WSL、macOS 证据按工单记录 |
 
-omp 与 pi 是独立产品，不共用命令身份、配置或会话来源。Kimi 指现行官方 Kimi Code，不迁移归档产品的数据。OpenCode 只维护 2.x；不会在每次启动前强制探测版本，同名 1.x 仍可能被名称识别，但不加载旧集成、不把不适用接口当作成功。
+omp 与 pi 是独立产品，不共用命令身份、配置或会话来源。 Kimi 指现行官方 Kimi Code，不迁移归档产品的数据。 OpenCode 只维护 2.x；不会在每次启动前强制探测版本，同名 1.x 仍可能被名称识别，但不加载旧集成、不把不适用接口当作成功。
 
 图片专项结果不等同于所有原生集成门槛已完成。本轮 Kimi／Hermes 夹具调用 pinned 上游原生组件，经真实 PTY、隔离 daemon、生产 `RemoteTerminal`／`TerminalView` 检查完整像素、位置及卸载／重挂载；它不是完整 CLI、OS 剪贴板粘贴、最终 GPU 像素或真实 SSH 验收。版本、执行命令与边界见[终端图片兼容说明](/getting-started/concepts/#native-static-matrix)。保留每个 agent 的原生 UI 与生命周期，不在 PTY 中解释 Markdown、SVG、路径或 URL。
 

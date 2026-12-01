@@ -79,7 +79,7 @@ control 握手拒绝形如 `control peer (build <peer>) speaks control v<N>, thi
 
 ## 工作区附着与 pane 控制权
 
-工作区附着与 pane 输入控制权是不同层级。工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。替换控制器不移除 observer；慢 observer 的独立背压不能阻塞控制器输出。自动重连不争抢其他客户端持有的工作区——主动接管与自动恢复的权限不同。
+工作区附着与 pane 输入控制权是不同层级。 工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。 替换控制器不移除 observer；慢 observer 的独立背压不能阻塞控制器输出。
 
 ## 修改 IPC 的检查清单
 

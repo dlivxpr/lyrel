@@ -41,9 +41,7 @@ cannot be undone.
 
 ## Actions without default shortcuts
 
-Some actions are deliberately published unbound because no obviously free keys
-exist: pane resizing and swapping, workspace selection, most git commands, SFTP, and
-right-side panel and settings-section navigation. They all appear in Search Everywhere and can all be bound here.
+Some actions are deliberately published unbound because no obviously free keys exist: pane resizing and swapping, workspace selection, most git commands, SFTP, and right-side panel and settings-section navigation. They all appear in Search Everywhere and can all be bound here.
 
 <a id="navigation-focus"></a>
 ## Keyboard entries into navigation areas
@@ -91,10 +89,7 @@ An action's value takes one of two forms:
 | `["cmd-d"]` | **Replaces**: only these shortcuts, nothing else. List several to have several |
 | `""` or `[]` | **Unbinds** the action |
 
-Recording a shortcut on the settings page is a replacement, so it writes the list
-form. If a shortcut you add is already used by another action, the one you added
-wins. The exception is the terminal's own shortcuts: while the terminal has focus, copy, paste, find,
-clearing the scrollback, and inserting a newline keep their respective shortcuts.
+Recording a shortcut on the settings page is a replacement, so it writes the list form. If a shortcut you add is already used by another action, the one you added wins.
 
 lyrel has followed these rules since `0.1.0`. The old product's shortcut configuration is not read or migrated automatically; recording a shortcut in lyrel writes the list and replaces the defaults. When editing the configuration directly, use the list form to replace defaults — for example `"NewTab": ["cmd-shift-n"]`.
 
@@ -107,8 +102,7 @@ chord are separated by spaces.
 | `cmd` · `ctrl` · `alt` · `shift` | Literal modifiers |
 | `ctrl-b n` | A two-key sequence |
 
-To leave a key to the program running in the terminal, unbind the action that
-occupies it. For example, vim's tab keys:
+To leave a key to the program running in the terminal, unbind the action that occupies it. For example, vim's tab keys:
 
 ```json
 {
@@ -120,9 +114,7 @@ occupies it. For example, vim's tab keys:
 }
 ```
 
-Unknown action names, invalid keys, or values that are neither a shortcut nor a
-list of shortcuts are skipped with a warning in the log — they do not break the rest of your
-bindings.
+Unknown action names, invalid keys, or values that are neither a shortcut nor a list of shortcuts are skipped with a warning in the log — they do not break the rest of your bindings.
 
 The full action list is on the [Keyboard shortcuts](/en/reference/keyboard-shortcuts/)
 page.

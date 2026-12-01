@@ -199,7 +199,6 @@ returns the complete final line, not just the row it ended up displayed on.
 The daemon still replays the full ring buffer; what is saved is pipe processing, not network transfer.
 
 What is returned is a snapshot at subscription time. A daemon that supports the replay-end marker replays terminal bytes and pane state to the CLI without waiting for image replay. If the connection drops before the snapshot is confirmed complete, the CLI reports failure.
-Against older versions, the CLI returns when it hits live output or after roughly 300 milliseconds with nothing new. Call again for a newer snapshot.
 
 JSON: `{"pane","text","bytes"}`. `text` is what was printed, with `--tail` applied;
 `bytes` is the number of bytes the replay carried, counted before `--plain` rendering or `--tail` trimming.

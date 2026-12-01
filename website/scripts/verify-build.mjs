@@ -7,8 +7,8 @@
 //   1. Chinese/English route parity (1:1, including 404 and redirect pages).
 //   2. Zero Starlight untranslated-fallback notices.
 //   3. Correct <html lang> per locale and a working language switcher.
-//   4. Per-section sidebar isolation: the topics switcher lists exactly the
-//      four sections; sidebar tree and prev/next pagination never leak into
+//   4. Per-section sidebar isolation: section switching lives only in the
+//      top navigation; sidebar tree and prev/next pagination never leak into
 //      another section.
 //   5. Internal link integrity under the base path: every root-relative
 //      href/src is base-prefixed and resolves to a real file in dist/;
@@ -237,28 +237,18 @@ console.log('\n[3] Locale chrome (html lang, language switcher)');
 }
 
 // --- 4. Per-section sidebar isolation --------------------------------------
-console.log('\n[4] Section isolation (topics switcher, sidebar tree, pagination)');
+console.log('\n[4] Section isolation (sidebar tree and pagination)');
 {
-  const sectionRoots = new Map(SECTIONS.map((section) => [section.id, `/${section.dir}/`]));
   for (const page of contentPages) {
     const $ = loadHtml(page.file);
     const sidebar = $('nav.sidebar');
     if (sidebar.length === 0) continue; // splash homepage / 404 have no sidebar
     const label = `${page.route} (${page.locale})`;
 
-    const topics = $('nav.sidebar ul.starlight-sidebar-topics a');
     check(
-      topics.length === SECTIONS.length,
-      `${label}: topics switcher has ${topics.length} entries, expected ${SECTIONS.length}`,
+      $('nav.sidebar ul.starlight-sidebar-topics').length === 0,
+      `${label}: sidebar duplicates the top-level section navigation`,
     );
-    const topicHrefs = topics.map((_, el) => $(el).attr('href') ?? '').get();
-    for (const section of SECTIONS) {
-      const expected = `${localeBase(page.locale)}${sectionRoots.get(section.id)}`;
-      check(
-        topicHrefs.includes(expected),
-        `${label}: topics switcher missing ${expected} (got ${topicHrefs.join(', ')})`,
-      );
-    }
 
     const section = sectionOf(page.route);
     if (!section) continue;
@@ -441,8 +431,13 @@ for (const page of contentPages) {
   check(links.length === 4, `${page.route} (${page.locale}): expected four top navigation links`);
   for (const section of SECTIONS) {
     const href = `${localeBase(page.locale)}/${section.dir}/`;
-    check(links.toArray().some((link) => $(link).attr('href') === href), `${page.route}: top navigation missing ${href}`);
+    const link = links.toArray().find((link) => $(link).attr('href') === href);
+    check(link, `${page.route}: top navigation missing ${href}`);
+    if (link) check($(link).find('svg path').length > 0, `${page.route}: ${section.id} icon is missing`);
   }
+  $('.sl-markdown-content .card svg.icon').each((_, icon) => {
+    check($(icon).find('path').length > 0, `${page.route} (${page.locale}): card icon is empty`);
+  });
   $('.sl-markdown-content a[href]').each((_, link) => {
     const href = $(link).attr('href');
     if (!href?.startsWith(`${BASE}/`) || href.startsWith(`${BASE}/assets/`)) return;

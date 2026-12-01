@@ -24,11 +24,11 @@ Detection can be turned off via **Settings → Terminal → Links → Detect URL
 <a id="files"></a>
 ## Files
 
-Ordinary file links open in the Lyrel editor by default, positioned at the given line and column. If the Files panel is open, the file gets selected. Directory links go to that directory in the Files panel.
+Ordinary file links open in the Lyrel editor by default, positioned at the given line and column. If the Files panel is open, the file gets selected.
 
 Position suffixes like `path:line`, `path:line:column`, `path(line,column)`, and `path#Lstart-Lend` are supported. Range references in agent output such as `path:start-end` open the range's first line — `src/main.rs:12-18` lands on line 12; the range suffix is never treated as part of the file name.
 
-Both absolute and relative paths are detected. Relative paths resolve first against the pane's working directory, then against the repository containing that directory. So even when the shell sits in a member directory, paths a build tool printed relative to the workspace root still resolve. If neither location has a matching path, lyrel tells you instead of doing nothing.
+Both absolute and relative paths are detected. Relative paths resolve first against the pane's working directory, then against the repository containing that directory.
 
 Paths in a pane connected to another machine resolve *on that machine*, so the underline appears after the pointer settles for a moment rather than instantly. A pane running a session typed as `ssh` inside a local shell has no host to resolve paths for, so file links there are disabled.
 

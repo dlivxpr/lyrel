@@ -13,45 +13,242 @@ interface Props {
 
 const {
   locale = 'zh',
-  light = '/assets/home/showcase-light.svg',
-  dark = '/assets/home/showcase-dark.svg',
+  light,
+  dark,
   width = 1200,
   height = 760,
 } = Astro.props;
 
-const altText =
-  Astro.props.alt ??
-  {
-    zh: 'Lyrel 工作台结构示意图',
-    en: 'Structural diagram of the Lyrel workbench',
-  }[locale];
+const hasRealScreenshots = Boolean(light && dark);
 
-const caption = {
-  zh: 'Lyrel 工作台结构示意：左侧标签栏、分屏终端、右侧面板与全局状态栏。',
-  en: 'The Lyrel workbench, structurally: tab rail, split terminal panes, side panel, and the global status bar.',
+const copy = {
+  zh: {
+    alt: 'Lyrel 工作台界面预览',
+    workspace: 'work',
+    searchPlaceholder: '~/code/lyrel',
+    tabs: ['信息', '文件', '更改'],
+    groups: [
+      {
+        repo: 'lyrel',
+        branch: 'main · +84 −12',
+        items: [
+          { tag: 'O', name: '完善远程工作区同步', status: 'working', active: false },
+          { tag: 'K', name: '重构文档站导航与首页', status: 'waiting', active: true },
+        ],
+      },
+      {
+        repo: 'api-service',
+        branch: 'feat/ssh-tunnel',
+        items: [
+          { tag: 'P', name: '排查端口转发重连日志', status: 'done', active: false },
+          { tag: '>_', name: '~/code/api-service', status: 'idle', active: false },
+        ],
+      },
+    ],
+    rightHeader: '更改 · 3 个文件',
+    branchLabel: 'feat/docs-refresh → main',
+    files: [
+      { status: 'M', name: 'Header.astro', dir: 'website/src/components' },
+      { status: 'M', name: 'custom.css', dir: 'website/src/styles' },
+      { status: 'A', name: 'AgentSpotlight.astro', dir: 'website/src/components/home' },
+    ],
+    portsLabel: '端口转发',
+    portNote: 'localhost:4321 → devbox:4321',
+    statusHost: 'devbox (SSH)',
+    statusAgent: '2 个 agent 运行中',
+    highlights: ['会话常驻', '远程工作区', '原生 Agent 感知', '内容感知 Diff', 'CLI 驱动'],
+  },
+  en: {
+    alt: 'Lyrel workbench preview',
+    workspace: 'work',
+    searchPlaceholder: '~/code/lyrel',
+    tabs: ['Info', 'Files', 'Changes'],
+    groups: [
+      {
+        repo: 'lyrel',
+        branch: 'main · +84 −12',
+        items: [
+          { tag: 'O', name: 'Sync remote workspace state', status: 'working', active: false },
+          { tag: 'K', name: 'Polish docs navigation & home', status: 'waiting', active: true },
+        ],
+      },
+      {
+        repo: 'api-service',
+        branch: 'feat/ssh-tunnel',
+        items: [
+          { tag: 'P', name: 'Inspect port-forward reconnects', status: 'done', active: false },
+          { tag: '>_', name: '~/code/api-service', status: 'idle', active: false },
+        ],
+      },
+    ],
+    rightHeader: 'Changes · 3 files',
+    branchLabel: 'feat/docs-refresh → main',
+    files: [
+      { status: 'M', name: 'Header.astro', dir: 'website/src/components' },
+      { status: 'M', name: 'custom.css', dir: 'website/src/styles' },
+      { status: 'A', name: 'AgentSpotlight.astro', dir: 'website/src/components/home' },
+    ],
+    portsLabel: 'Port forwarding',
+    portNote: 'localhost:4321 → devbox:4321',
+    statusHost: 'devbox (SSH)',
+    statusAgent: '2 agents active',
+    highlights: ['Persistent sessions', 'Remote workspaces', 'Agent-aware', 'Content-Aware Diff', 'CLI-driven'],
+  },
 }[locale];
+
+const altText = Astro.props.alt ?? copy.alt;
 ---
 
-<figure class="lh-showcase">
-  <div class="lh-showcase-frame">
-    <img
-      class="lh-showcase-img lh-showcase-img-light"
-      src={siteUrl(light)}
-      alt={altText}
-      width={width}
-      height={height}
-      loading="eager"
-      decoding="async"
-    />
-    <img
-      class="lh-showcase-img lh-showcase-img-dark"
-      src={siteUrl(dark)}
-      alt={altText}
-      width={width}
-      height={height}
-      loading="eager"
-      decoding="async"
-    />
-  </div>
-  <figcaption class="lh-showcase-caption">{caption}</figcaption>
-</figure>
+<section class="lh-showcase" aria-label={altText}>
+  {
+    hasRealScreenshots ? (
+      <div class="lh-showcase-frame">
+        <img
+          class="lh-showcase-img lh-showcase-img-light"
+          src={siteUrl(light!)}
+          alt={altText}
+          width={width}
+          height={height}
+          loading="eager"
+          decoding="async"
+        />
+        <img
+          class="lh-showcase-img lh-showcase-img-dark"
+          src={siteUrl(dark!)}
+          alt={altText}
+          width={width}
+          height={height}
+          loading="eager"
+          decoding="async"
+        />
+      </div>
+    ) : (
+      <div class="lh-window" role="img" aria-label={altText}>
+        <div class="lh-win-chrome">
+          <div class="lh-win-left">
+            <span class="lh-win-dots" aria-hidden="true">
+              <i class="dot-r"></i>
+              <i class="dot-y"></i>
+              <i class="dot-g"></i>
+            </span>
+          </div>
+          <div class="lh-win-search">
+            <span class="lh-win-search-path">{copy.searchPlaceholder}</span>
+            <kbd>⌘P</kbd>
+          </div>
+          <div class="lh-win-right-tabs">
+            {copy.tabs.map((tab, idx) => (
+              <span class={idx === 2 ? 'is-active' : undefined}>{tab}</span>
+            ))}
+          </div>
+        </div>
+
+        <div class="lh-win-body">
+          <aside class="lh-win-rail">
+            <div class="lh-win-ws">
+              <span class="lh-win-ws-avatar">L</span>
+              <span class="lh-win-ws-name">{copy.workspace}</span>
+            </div>
+            {copy.groups.map((group) => (
+              <div class="lh-win-group">
+                <div class="lh-win-group-head">
+                  <span class="lh-win-repo">{group.repo}</span>
+                  <span class="lh-win-branch">{group.branch}</span>
+                </div>
+                {group.items.map((item) => (
+                  <div class:list={['lh-win-row', item.active && 'is-selected']}>
+                    <span class="lh-win-tag">{item.tag}</span>
+                    <span class="lh-win-row-name">{item.name}</span>
+                    {item.status !== 'idle' && <span class:list={['lh-status-dot', `is-${item.status}`]}></span>}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </aside>
+
+          <div class="lh-win-term">
+            <div class="lh-term-line">
+              <span class="lh-term-arrow">→</span>
+              <span class="lh-term-dir">lyrel</span>
+              <span class="lh-term-git">main</span>
+              <span class="lh-term-dot">●</span>
+              <span class="lh-term-cmd">cargo test --locked -p lyrel-protocol</span>
+            </div>
+            <div class="lh-term-out is-ok">test result: ok. 142 passed; 0 failed; 0 ignored</div>
+
+            <div class="lh-term-line lh-term-gap">
+              <span class="lh-term-arrow">→</span>
+              <span class="lh-term-dir">lyrel</span>
+              <span class="lh-term-git">main</span>
+              <span class="lh-term-dot">●</span>
+              <span class="lh-term-cmd">lyrel -m devbox ls</span>
+            </div>
+            <div class="lh-term-out">
+              <span class="lh-term-id">%12</span>
+              <span>lyrel · omp</span>
+              <span class="lh-term-state is-working">working</span>
+            </div>
+            <div class="lh-term-out">
+              <span class="lh-term-id">%14</span>
+              <span>lyrel · Kimi Code</span>
+              <span class="lh-term-state is-waiting">waiting</span>
+            </div>
+            <div class="lh-term-out">
+              <span class="lh-term-id">%19</span>
+              <span>api-service · pi</span>
+              <span class="lh-term-state is-done">done</span>
+            </div>
+
+            <div class="lh-term-line lh-term-gap">
+              <span class="lh-term-arrow">→</span>
+              <span class="lh-term-dir">lyrel</span>
+              <span class="lh-term-git">main</span>
+              <span class="lh-term-dot">●</span>
+              <span class="lh-term-cursor" aria-hidden="true"></span>
+            </div>
+          </div>
+
+          <aside class="lh-win-panel">
+            <div class="lh-panel-head">{copy.rightHeader}</div>
+            <div class="lh-panel-branch">{copy.branchLabel}</div>
+            <div class="lh-panel-files">
+              {copy.files.map((file) => (
+                <div class="lh-panel-file">
+                  <span class:list={['lh-git-flag', file.status === 'A' ? 'is-add' : 'is-mod']}>{file.status}</span>
+                  <span class="lh-file-name">{file.name}</span>
+                  <span class="lh-file-dir">{file.dir}</span>
+                </div>
+              ))}
+            </div>
+            <div class="lh-panel-divider"></div>
+            <div class="lh-panel-head">{copy.portsLabel}</div>
+            <div class="lh-panel-port">
+              <span class="lh-status-dot is-working"></span>
+              <span>{copy.portNote}</span>
+            </div>
+          </aside>
+        </div>
+
+        <div class="lh-win-status">
+          <div class="lh-win-status-left">
+            <span>{copy.statusHost}</span>
+            <span class="lh-sep">·</span>
+            <span>lyrel / main</span>
+            <span class="lh-diff-add">+84</span>
+            <span class="lh-diff-del">−12</span>
+          </div>
+          <div class="lh-win-status-right">
+            <span class="lh-status-dot is-working"></span>
+            <span>{copy.statusAgent}</span>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  <ul class="lh-highlights" aria-label={locale === 'zh' ? '核心亮点' : 'Highlights'}>
+    {copy.highlights.map((item) => (
+      <li>{item}</li>
+    ))}
+  </ul>
+</section>

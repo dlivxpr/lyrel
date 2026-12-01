@@ -1,0 +1,98 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+const copy = {
+  zh: {
+    eyebrow: '编程 agent',
+    heading: '同时跑多个 agent，不必盯着屏幕。',
+    lead: 'Lyrel 不会接管或包裹你的 agent——它从外部识别窗格中运行的命令，并持续追踪状态。',
+    points: [
+      { strong: '每个标签页自带状态。', body: '工作中、等待确认、已完成——按仓库分组，一眼看清所有窗格。' },
+      { strong: '需要你时立刻提醒。', body: '当 agent 卡在权限确认或完成一轮任务时发送通知，不必反复切屏轮询。' },
+      { strong: '重启后回到原位。', body: '已集成的智能体会话可在服务器重启或重新打开后继续恢复。' },
+    ],
+    agents: ['omp', 'Kimi Code', 'pi', 'OpenCode', 'Hermes', 'Antigravity'],
+    moreLabel: '了解编程 agent 集成 →',
+    toastTitle: 'Kimi Code 正在等待确认…',
+    toastSub: 'lyrel · 重构文档站导航与首页',
+    rows: [
+      { repo: 'lyrel', branch: 'main', name: '完善远程工作区同步', status: 'working' },
+      { repo: 'lyrel', branch: 'feat/docs', name: '重构文档站导航与首页', status: 'waiting' },
+      { repo: 'api-service', branch: 'fix/ssh', name: '排查端口转发重连日志', status: 'done' },
+    ],
+  },
+  en: {
+    eyebrow: 'Coding agents',
+    heading: 'Run multiple agents. Watch none of them.',
+    lead: 'Lyrel never wraps your agents — it recognizes them by the command running in the pane and tracks their state from the outside.',
+    points: [
+      { strong: 'Status on every tab.', body: 'Working, waiting, done — a clear status dot per pane, grouped by repository.' },
+      { strong: 'Notified when needed.', body: 'Get a notification the moment an agent blocks on permission or finishes a turn.' },
+      { strong: 'Resume after restarts.', body: 'Supported agent sessions pick back up in the panes where you left them.' },
+    ],
+    agents: ['omp', 'Kimi Code', 'pi', 'OpenCode', 'Hermes', 'Antigravity'],
+    moreLabel: 'Explore coding agent support →',
+    toastTitle: 'Kimi Code needs your confirmation…',
+    toastSub: 'lyrel · Polish docs navigation & home',
+    rows: [
+      { repo: 'lyrel', branch: 'main', name: 'Sync remote workspace state', status: 'working' },
+      { repo: 'lyrel', branch: 'feat/docs', name: 'Polish docs navigation & home', status: 'waiting' },
+      { repo: 'api-service', branch: 'fix/ssh', name: 'Inspect port-forward reconnects', status: 'done' },
+    ],
+  },
+}[locale];
+---
+
+<section class="lh-section lh-agent-section">
+  <div class="lh-agent-copy">
+    <p class="lh-eyebrow">{copy.eyebrow}</p>
+    <h2 class="lh-h-display lh-align-left">{copy.heading}</h2>
+    <p class="lh-lead-left">{copy.lead}</p>
+    <ul class="lh-agent-points">
+      {copy.points.map((point) => (
+        <li>
+          <strong>{point.strong}</strong> {point.body}
+        </li>
+      ))}
+    </ul>
+    <div class="lh-agent-pills">
+      {copy.agents.map((name) => (
+        <span>{name}</span>
+      ))}
+    </div>
+    <p class="lh-more">
+      <a href={homeHref(locale, '/agents/overview/')}>{copy.moreLabel}</a>
+    </p>
+  </div>
+
+  <div class="lh-agent-visual" aria-hidden="true">
+    <div class="lh-agent-card">
+      {copy.rows.map((row) => (
+        <div class="lh-agent-row">
+          <div class="lh-agent-row-meta">
+            <span class="lh-agent-repo">{row.repo}</span>
+            <span class="lh-agent-branch">{row.branch}</span>
+          </div>
+          <div class="lh-agent-row-main">
+            <span class:list={['lh-status-dot', `is-${row.status}`]}></span>
+            <span class="lh-agent-task">{row.name}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+    <div class="lh-agent-toast">
+      <span class="lh-status-dot is-waiting"></span>
+      <div class="lh-agent-toast-text">
+        <strong>{copy.toastTitle}</strong>
+        <span>{copy.toastSub}</span>
+      </div>
+      <kbd>⌘1</kbd>
+    </div>
+  </div>
+</section>

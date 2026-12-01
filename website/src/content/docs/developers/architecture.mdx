@@ -1,458 +1,155 @@
 ---
 title: 项目架构
-description: 理解 lyrel 的进程边界、状态归属、Host 抽象、终端数据流与恢复规则。
+description: 进程边界、状态归属、Host 抽象与恢复规则。
 sidebar:
   order: 2
 ---
 
-lyrel 是面向桌面本地开发与桌面远程开发的 Rust 原生终端工作台。本页面向维护者，说明当前实现的分层、状态所有者与跨边界约束，帮助判断修改应放在哪一层；使用方式见[核心概念](/getting-started/concepts/)，视觉与交互约束见[界面设计规范](https://github.com/dlivxpr/lyrel/blob/main/docs/design-system.md)。
+Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon 管理本机或远端会话；窗口关闭不结束 daemon 持有的进程。
 
-本文描述现行设计，不将历史迁移方案或验收计划视为已实现能力。依赖与平台构建条件以 [Cargo 配置](https://github.com/dlivxpr/lyrel/blob/main/Cargo.toml)、`Cargo.lock` 和[安装指南](/getting-started/installation/#building-from-source)为准。
+## Workspace 分层
 
-## Workspace 分层与程序入口
+14 个 crate 按协议、核心、桌面能力和测试支持分层：
 
-14 个包分为协议与会话核心、无 GUI 的领域引擎、桌面应用和测试支持四层。GUI 与 headless server 复用 `lyrel-core` 的 daemon 与 Host 执行能力；薄 CLI 与 insights 通过 `lyrel-protocol` 使用协议和 Host，不依赖 core 的执行引擎。
+| crate | 核心职责 |
+|---|---|
+| `lyrel`（`lyrel-app`） | 窗口装配、标签页、文件／SCM、设置与系统凭据 |
+| `lyrel-ui-base` | 共享桌面配置、主题、通知、工作区视图与 Host 调度 |
+| `lyrel-terminal` | pane 客户端、终端输入与绘制，不拥有权威 PTY |
+| `lyrel-workbench-editor` | 文档生命周期、格式视图、Markdown、LSP 与 draw.io |
+| `lyrel-protocol` | wire、同步 IPC、配置、Host 契约与无引擎 LocalHost |
+| `lyrel-core` | daemon、持久化、PTY、SSH、RemoteHost 与只读 SQLite |
+| `lyrel-cli` | `lyrel` 命令；生产路径只依赖 protocol |
+| `lyrel-server` | headless daemon 与 stdio bridge；唯一生产依赖是 core |
+| `lyrel-document` | GUI-free 文本 codec 与 `formats` 引擎 |
+| `lyrel-markdown-editor` | 原生 Markdown `Document` 与编辑呈现 |
+| `lyrel-insights` | skills、统计、GitHub 与桌面用量数据 |
+| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎 |
+| `lyrel-updater` | Windows／macOS 更新程序与安装计划 |
+| `lyrel-test-support` | 跨包 PTY、协议和 SSH 测试夹具 |
 
-| crate／程序 | 职责 | 不负责 |
-| --- | --- | --- |
-| 根包 `lyrel`，程序 `lyrel-app` | GPUI 窗口装配、标签页／侧栏、`TreeSync`、机器镜像与连接、文件树／SCM、GitHub／设置呈现、系统凭据／托盘与整窗及原生集成测试 | 不实现终端网格、文档编辑器、daemon 或 Host |
-| `lyrel-ui-base` | Windows／macOS 的共享 GPUI 基础：`Config`、共享 actions、`WorkspaceStore`、`HostOps`／`HostRegistry`、主题与本地化、通知历史、路由与只读 SCM 快照 | 不拥有 `LyrelApp`、终端网格、文档引擎、WebView 或系统凭据 |
-| `lyrel-terminal` | pane 连接与流消费、`TerminalView`／`TerminalElement`、输入栏、客户端图形／Glyph 渲染和回放缓存 | 不持有窗口、权威 PTY 或编辑器状态；以 `TerminalHostEvent` 交接通知的 pane 揭示意图 |
-| `lyrel-workbench-editor` | `EditorPanelState`、`EditorBuffers`、Host 文档生命周期、各格式视图、Markdown 宿主、Mermaid、LSP 与 draw.io WebView | 不依赖终端、窗口 shell 或 `lyrel-core/remote-install`；通过 `EditorPanelEvent` 交接导航等窗口操作 |
-| `lyrel-protocol` | control／pane wire、同步 IPC、daemon 启动探测、配置与会话值、`Host` 契约、C-free 本机 `LocalHost`、`terminal_width` | 不链接 SSH、Tokio、SQLite、PTY、权威图形或图像解码 |
-| `lyrel-core` | 重导出协议，持有 daemon、MachineStore、RemoteHost、PTY、SSH、图形状态、主机指标与只读 SQLite 引擎 | 不依赖 GPUI 或系统钥匙串 |
-| `lyrel-cli`，程序 `lyrel` | 面向人和 agent 的命令、目标解析、输出与退出码，经协议连接 daemon | 生产路径不依赖 `lyrel-core`；不要求 GUI 正在运行 |
-| `lyrel-server` | headless daemon 入口，以及 control／pane 的 stdio 服务和桥接 | 不依赖桌面组件；唯一生产依赖是 `lyrel-core` |
-| `lyrel-document` | GUI-free 文档引擎：`default-features = false` 只编译编码/BOM/逐行行尾/EditorConfig 的 text codec；`formats` 解锁 JSON／JSONL、TOML、YAML、XML 的保真投影／局部 mutation、CSV 表格、GIF／TIFF 解码、draw.io 文档探测、EPUB 容器／章节清洗／阅读状态／全书搜索与只读 PDF 页度量／栅格化／文本层／大纲／表单描述，全部共享一个 `CancelToken`／`ProjectionState` 取消与 revision／generation guard | 不依赖 GPUI、`lyrel-core` 或 `lyrel-protocol`，不持有 Host/path、Document、history、保存或 UI 本地化，不写回任何格式 |
-| `lyrel-markdown-editor` | 独立维护的 Zorite MIT editor／bidi／ratex 派生实现，拥有 `Document` 和原生编辑呈现 | 不拥有文件 I/O、Host/path、dirty/save/close，不导入 GPL 应用 |
-| `lyrel-updater` | Windows／macOS 的独立更新程序与共享库：安装布局标记、验证／安装计划及更新结果；Windows 复用 core 的 ConPTY 清单校验 | 不依赖 GPUI，不负责下载检查、界面或会话 |
-| `lyrel-insights` | 无 GPUI 的 skills、agent 统计和 GitHub 查询；桌面另含用量提供方与显式选择浏览器 profile 的会话导入 | 经 `Host` 执行工作区操作，不进入 CLI 或 server 的生产依赖图，不拥有 GPUI 或系统凭据存储 |
-| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎。输出代码两侧的精确字节范围、移动目标、外层声明和变更显著度，也输出画面或内容容器的比较结果。通过 `lyrel-document` 复用只读解码和渲染能力 | 不依赖 GPUI、`Host` 或 Git 读取，不进入 CLI、protocol 或 server 的生产依赖图。桌面从所属 Host 读取版本，负责展示、交互和预览生命周期 |
-| `lyrel-test-support`（仅测试） | 共享 GPUI-free 测试夹具库（真实 PTY／protocol producer、native-SSH 夹具）与轻量 `lyrel-graphics-fixture` daemon／PTY producer 进程 | 不链接 GUI、不属于发行程序，不替代生产终端协议或渲染 |
+关键边界：protocol/core 不依赖 GPUI；CLI 不链接 SSH、Tokio、SQLite 或 PTY 引擎；terminal 与 workbench editor 不相互依赖。桌面七包只在 Windows／macOS 构建，Linux 使用 headless 选包。
 
-`src/daemon.rs` 重导出共享 daemon；桌面入口的 `--daemon` 模式在启动 GPUI 前转入共享 daemon，因此后台服务器可以由 `lyrel-app --daemon` 或独立 `lyrel-server --daemon` 承载。桌面基础层只提供共享状态、值和 Host 调度；窗口菜单、托盘、通知来源跳转及工作区连接编排仍由根包接线。
-
-桌面七包仅在 Windows／macOS 构建。Linux headless 明确排除桌面七包，保留另外七包。CI 的 `workspace-graph.cjs` 核对成员、跨目标的直接依赖声明和选定目标的传递生产依赖；桌面四个 Host 消费者（根包、基础层、终端和编辑器）均由 `check-host-boundary.sh` 扫描。
-终端与文档工作台不相互依赖。CLI 不链接 core 执行引擎，server 的唯一直接生产依赖仍是 `lyrel-core`；工作台不引入安装器专用的 `async_zip`。
-固定版本的 `gpui-kit` 本身传递依赖 `lsp-types`；终端和共享基础层不直接声明它，LSP 客户端只在编辑器中实现。
-
-`Host` 共用契约测试仅在 `lyrel-core` 自身测试或启用 `test-support` 时编译。`lyrel-server` 的 `insights_conformance` 通过 `lyrel-insights` 的公开接口验证 skills 与统计：所有平台运行本地适配器，Unix 另运行真实 `lyrel-server --stdio`。这个测试依赖不进入 server 的生产依赖图。
-
-不带引擎的 `LocalHost` 保留文件、Git 与 agent 操作，SQLite 查询返回 `Unsupported`。桌面和 server 使用 core 组合的完整本机 Host，远端通过同一 `Host` 契约与 `sqlite-browse-v1` 传输。当前 IPC 版本见[两套 IPC 协议](#ipc)。
-
-JSON／JSONC／JSONL、TOML、YAML、XML 的保真投影和局部修改仍分别归 `lyrel-document`，不共享 AST。`lyrel-workbench-editor` 的 `structured_document` 负责订阅 `Document`、防抖单飞解析和 revision 校验；`structured_view` 负责模式切换、树展开与导航、滚动、源码定位和编辑面板会话。各 `*_document.rs` 适配器提供格式专属的解析、行呈现和编辑规则；整窗集成测试仍留在根包。
-
-引擎级来源记录已随各格式子模块迁入 `lyrel-document`（`src/{json,toml,yaml,xml,csv,image}/UPSTREAM.toml`
-与 crate 根部的 `UPSTREAM-epub.toml`／`UPSTREAM-pdf.toml`），UI 交互级记录留在工作台。
-下方源码复用表中的 `image_document/gif.rs`、`csv_document/edit.rs`、`structure_view`
-和 `xml_document/projection.rs` 是原模块名；当前对应 `lyrel-document/src/image/gif.rs`、
-`csv/edit.rs`、`tree.rs` 和 `xml/projection.rs`。其他格式同样按 crate 内的 `json`、`toml`、
-`yaml`、`xml` 模块定位；UI 的 `structure_edit`／`structure_rows` 留在工作台。
-
-GUI 通过 `gpui-kit =0.12.0` 的官方 `gpui-fast` feature 选择 Fast，应用导入与测试宏仍使用 `gpui_kit` facade。GUI、daemon 图形镜像与 CLI capture 共用 `rio-vt =0.5.32` 的解析器和网格；Rio 的默认 features 关闭，不引入其 PTY、窗口或 GPU 渲染栈。平台 PTY 和终端绘制仍由 lyrel 自己接入。
-
-## 进程与连接拓扑
-
-Session Daemon 是独立进程，持有会话资源；关闭窗口不会关闭它持有的 shell。远程工作区的权威 daemon 位于目标机器，桌面保留本地窗口与连接适配。
+## 进程与连接
 
 ```mermaid
 flowchart LR
-    subgraph desktop[桌面机器]
-        GUI[lyrel-app 窗口]
-        CLI[lyrel CLI]
-        Local[本地 Session Daemon]
-        PTY[本地 PTY 与程序]
-        FS[本地文件与 Git]
-        GUI <-->|control 与 pane| Local
-        CLI <-->|control 与 pane| Local
-        Local <--> PTY
-        GUI <-->|LocalHost| FS
-    end
-    subgraph remote[目标机器]
-        Bridge[lyrel-server stdio bridge]
-        Daemon[远端 Session Daemon]
-        Resources[远端 PTY、文件与 Git]
-        Bridge <-->|control 与 pane| Daemon
-        Daemon <--> Resources
-    end
-    Local <-->|SSH channel 或 WSL stdio| Bridge
-    Local <-->|Unix control streamlocal| Daemon
+    GUI[lyrel-app] <-->|control / pane| Local[本机 daemon]
+    CLI[lyrel CLI] <-->|control / pane| Local
+    Local <-->|SSH / WSL stdio| Bridge[lyrel-server bridge]
+    Bridge <-->|control / pane| Remote[远端 daemon]
+    Local --> PTY[本机 PTY 与程序]
+    Remote --> RPTY[远端 PTY、文件与 Git]
 ```
 
-图中的 stdio bridge 与持久 daemon 是不同生命周期。Unix 的 control 路径优先尝试 SSH `direct-streamlocal`，不可用时执行 `--stdio`；Unix 的 `--stdio` 也可在当前进程服务 Host 请求。Windows 的 stdio 入口只做桥接；`--stdio --pane` 在两类平台上都转接到 pane daemon。一次 SSH exec／stdio 进程退出不等于远端会话结束。
-
-原生 SSH 窗格由本地 daemon 直接打开 SSH shell channel，远端无需安装 `lyrel-server`；远程工作区则通过目标机器的 server 提供文件、Git、目录监视、工作区树和 pane。远程工作区内的客户端原生 SSH pane 仍属于本地 daemon，其组合呈现保存在本地 scoped sidecar，不变成远端主机器树的 pane。
-
-CLI 的 `-m` 复用本地 daemon 已连接的机器路由，不自行建立新的 SSH 连接。连接发现、安装与认证仍由现有机器连接流程负责。
+远端 daemon 是远程工作区的会话权威，stdio bridge 只是连接进程。原生 SSH 窗格无需远端安装 server；远程工作区则需要。
 
 <a id="state-ownership"></a>
 ## 模块与状态归属
 
-状态与转换规则放在同一个能力所有者中。`LyrelApp` 是每窗口的根 Entity，保留视图组合、跨能力导航与焦点交接；跨窗口共享的连接、镜像与注册表使用 GPUI `Global`，再按 Host 或工作区分片。能力模块不接收整个可变工作台。
-
-| 状态或能力 | 所有者 | 作用域 | 边界 |
-| --- | --- | --- | --- |
-| 机器、工作区、标签页与 pane 记录 | `MachineStore` | 每 daemon | 唯一事务与机器树持久化入口 |
-| 窗格会话与平台资源 | `DaemonPane` 及其能力模块 | 每 daemon pane | 持有 PTY／child 或 SSH channel、输出历史、控制权与图片权威状态 |
-| GUI 机器级镜像 | `MachineMirrors` | 进程 Global，按 Host | 接收快照与 delta；拉取期间重放本地写入，不替代 store |
-| 窗口布局同步 | `TreeSync` 内的 `WindowSync` | 进程 Global，按工作区 | projection 投影 desired tree，reconcile 规划有序操作，`WindowSync` 管理批次与恢复 epoch |
-| 标签页与窗格呈现 | `Tab`、`TabSet`、`SessionLifecycle` | 每窗口 | 管理逻辑树、可见布局、焦点记忆与客户端恢复记录；持久布局仍属于 daemon |
-| 延迟创建与附着 | `PendingPane` | 每 connecting slot Entity | 管理创建代次、失败、取消和合法结果安装 |
-| 窗口连接 | `WindowConnection` | 每窗口 | 管理手动连接尝试与待创建工作区意图 |
-| 共享机器连接 | `RemoteLinks`、`HostLinks`、`LocalLink` | 进程 Global | 监督机器连接、control link、本地 daemon、重连与 pane relink，各自保留原有职责 |
-| 工作区文件树 | `FileTree` | 每窗口 Entity | 持有目录缓存、异步加载、监视、quick-open 索引、搜索、行内编辑、焦点与虚拟列表；通过 `FileTreeEvent` 交接跨面板操作，标签页保留自己的展开和选择记录 |
-| SCM 与 diff 探测 | `ScmPanelState`、`DiffProbeTracker` | 每窗口 | 探测按 Host、路径和 `DiffSource` 去重；飞行期间的多次失效合并为一次后续探测，退休 `SharedHost` 的结果不发布。diff overlay 的焦点、选择和滚动仍归标签页 |
-| 文档面板与缓冲区 | `EditorPanelState`／`EditorBuffers` | 每窗口编辑面板 | 管理文档加载、监视、导航、保存及未保存提示 |
-| Markdown／MDX 原文与撤销 | `lyrel_markdown_editor::Document` | 每文档 | 一份 LF 原文、格式、history、revision 和唯一有效 IME lease；每个 `EditorState` 独立持有选择、光标 affinity、滚动、帧布局缓存、命中几何和互斥菜单 |
-| 终端客户端与绘制 | `RemoteTerminal`、`PaneConnection`、`TerminalView`、`TerminalElement` | 每客户端 pane | 按连接、流消费、实体适配与逐帧绘制分工，桌面缓存不是会话权威 |
-| 终端交互 | `PromptInput`、`Composer`、`AgentActivity`、`TerminalSearch` 和滚动状态 | 每客户端 pane | `TerminalSearch` 管理搜索栏状态、匹配和防抖代次；不改变隐藏 pane 重绘门控或输入读取实时模式的规则 |
-| 设置 | `SettingsWindow`、`SettingsContext`、`SettingsEvent` | 每设置窗口 | 设置页按节组织；注入的凭据适配器负责凭据读写，事件交接快捷键重绑、主题与菜单刷新。即时预览仅覆盖当前呈现，不修改 `Config`；同时保存其他设置也不会写入未确认的预览 |
-| 应用通知历史 | `InboxGlobal` 内的 `Inbox` | 进程共享；每窗一个 `NotificationBell` | 本机有界持久化，与 daemon 和系统通知中心解耦 |
-
-逻辑 pane 不等于当前可见的分屏叶。PiP 和停放改变 `Tab.presentation` 的可见投影，不删除完整逻辑树中的会话，也不能被同步差分解释成 `PaneClose`。休眠与会话恢复使用各自的生命周期规则，不能仅凭视图未挂载就销毁 PTY。
-
-### 设置保留在根包
-
-[#343](https://github.com/dlivxpr/lyrel/issues/343) 比较了 [#339](https://github.com/dlivxpr/lyrel/issues/339) 解耦前后的 Windows x64 增量构建。在同一个临时 worktree 分别预热 `4af2fe82` 和 `bb4ef622`，使用 rustc 1.100.0 和 `CARGO_INCREMENTAL=1 pwsh -NoProfile -File scripts/cargo-windows.ps1 build --locked -p lyrel --lib`。每个版本先改单个设置值并构建，再在该热缓存上只改窗口值。表中是 Cargo 的单次 `Finished` 耗时，不含首次预热，不是抽 crate 前后的对照。
-
-| 改动 | 解耦前 | 解耦后 |
-| --- | ---: | ---: |
-| 终端设置的滚动倍率 `STEP: 0.25 → 0.5`（`pages.rs` → `sections/terminal.rs`） | 64 s | 41.04 s |
-| 窗口 `app.rs` 的 `SIDE_PANEL_MAX_RATIO: 0.5 → 0.55` | 37.27 s | 30.87 s |
-
-四次样本均只重新编译根 `lyrel`。样本说明现有失效范围，无法单独证明分包收益或把耗时差归因于解耦。`SettingsWindow` GPUI 测试可独立验证快捷键事件、主题预览与凭据往返。设置保留在根包，其窗口、主题和快捷键装配继续使用现行编译与发布边界。
-
-根 `LICENSE` 中的 Zorite／Glim MIT 和第三方通知未改动。Windows x64 的 0.3.5 本地打包验收比对了 ZIP 解包内容和 Inno 暂存载荷，两个 `LICENSE.txt` 均与根 `LICENSE` 字节一致。macOS app 与 ZIP 使用相同的根许可证，实际 macOS 包未验收。
+| 状态 | 所有者 | 边界 |
+|---|---|---|
+| 机器、工作区、标签页与 pane 记录 | daemon 的 `MachineStore` | 唯一事务和持久化入口 |
+| PTY、SSH channel、历史与图片 | daemon pane | 持有真实进程和会话资源 |
+| 客户端机器镜像 | GUI `MachineMirrors` | 拉取期间重放本地写，不用旧快照覆盖新操作 |
+| 布局与可见呈现 | 窗口的 tab／pane 状态 | PiP 和停放不删除逻辑会话 |
+| 文件树与 SCM | 各窗口能力模块 | 结果核对 Host 实例和目标身份 |
+| 文档与保存 | `EditorPanelState`／`EditorBuffers` | 按 Host 和文档身份加载、保存、处理冲突 |
+| 终端客户端 | `RemoteTerminal`／`TerminalView` | 派生显示状态不替代 daemon |
+| 设置与凭据 | 桌面设置窗口 | 凭据留在系统安全存储，不下沉 server |
 
 <a id="host-boundary"></a>
 ## Host 与线程边界
 
-工作区路径属于对应 Host，不默认属于桌面文件系统。文件、Git、搜索、目录监视和进程查询使用 `Host`／`SharedHost`：`LocalHost` 操作当前机器，`RemoteHost` 将请求编码到 control 连接，由目标侧执行。
+工作区路径属于对应机器。文件、Git、搜索、监视与进程操作必须经 `Host`／`SharedHost`，不能用本机文件系统解释远端路径。
 
-GUI 通过 `HostOps::run`／`run_in` 将阻塞操作交给 Host 工作线程，再通过 GPUI context 应用结果与展示错误。窗口侧异步沿用 `cx.spawn` 与 executor；daemon 使用 std 线程和 channel，SSH 引擎另有 Tokio runtime。不能把这些执行环境当成同一个 runtime，也不能在 UI 线程等待静默 socket reader 退出。
+GUI 通过 `HostOps` 把阻塞 Host 操作放到工作线程；daemon 使用 std 线程/channel，SSH 引擎另有 Tokio runtime。不要在 UI 线程执行阻塞 I/O，也不要混用这些异步环境。
 
-异步结果同时受目标身份与连接生命周期约束。同一个 `HostId` 可以跨重连保持不变，但新的 `SharedHost` 实例代表新的连接；文件索引、树、搜索、quick-open 和仓库请求不能让旧实例的结果覆盖新实例。Host 路径判断也由对应 Host 决定，不能用桌面 OS 的路径规则解析远端路径。
-
-系统凭据存储留在 GUI。共享核心只保存无秘密的 `CredentialRef` 与配置模型，认证提示经既有 SSH prompt／机器级队列处理，不把钥匙串依赖或 GUI 交互下沉到 headless server。
+异步结果必须核对目标身份和连接代次。重连后旧 Host 实例的迟到结果不能覆盖新状态。
 
 <a id="ipc"></a>
 ## 两套 IPC 协议
 
-control 与 pane 分别协商协议；应用版本、control 版本和 pane 版本是三个独立标识。当前组合如下：
+| 协议 | 当前版本 | 用途 |
+|---|---:|---|
+| control | 25 | Host 操作、机器树、文件／Git、会话操作与预览请求 |
+| pane | 20 | 创建／附着、输入输出、图形、进度与终端状态 |
 
-| 协议 | 源码常量 | 当前版本 | 承载内容 |
-| --- | --- | ---: | --- |
-| control | `daemon/control.rs` 的 `CONTROL_VERSION` | 25 | Host 操作、机器树、工作区附着、文件／Git 流、主机指标、SQLite、会话操作、进程终止、目录用量、有界 Git 版本读取、`PreviewOpen` 预览请求与事件，以及受控 Host stdio 子进程 |
-| pane | `daemon/protocol.rs` 的 `PROTOCOL_VERSION` | 20 | 创建／附着／观察、终端输入输出及模式、智能体状态、带发生 ID 的 OSC 通知、图形回放、程序进度、pane 颜色、XTGETTCAP 和 Glyph 状态 |
+当前远端 server 名为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
 
-本地 Unix 使用私有 Unix socket，Windows 使用经认证的 loopback TCP；远端通过 SSH／stdio 桥接这些流。远端 server 文件名包含两套版本，当前为 `lyrel-server-c25p20`，Windows 加 `.exe`。
-
-control 的 HELLO 在请求循环前核对版本与 features。增删 wire 消息变体需提升 control 版本，可安全忽略的字段才使用 feature 协商。pane 在实际 endpoint 上先协商版本和有限图形容量，再创建或附着会话；不兼容连接不能先启动 shell 再报告错误。
-
-工作区附着与 pane 输入控制权是不同层级。工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。替换控制器不移除 observer，慢 observer 的独立背压不能阻塞控制器输出。
-
-远端安装先核对目标平台、安装许可、资产来源、SHA-256 和实际协议，再发布程序。缺包、校验或协议失败不会回退其他产品的资产或静默忽略功能，具体路径见[远程安装](/remote/workspaces/#what-gets-installed)。
+增删 control wire 变体须提升 `CONTROL_VERSION`；可忽略字段通过 feature 协商。pane 先协商版本与图形容量，再创建或附着会话。工作区接管与 pane 输入控制权是不同权限，observer 始终只读。
 
 <a id="terminal-data-flow"></a>
 ## 终端输出与绘制
 
-终端使用一条有序输出流连接会话权威与桌面派生状态；文字、几何、模式和图形不能各自建立竞争消费者。
+1. daemon 从 PTY 或 SSH channel 按序读取输出，维护文字、几何、模式与图形状态。
+2. 新客户端先取得一致回放基线，再进入实时输出。
+3. 客户端 reader／writer 分别处理有序流和输入背压。
+4. `TerminalView` 管理交互与生命周期，`TerminalElement` 负责唯一绘制管线。
+5. 隐藏 pane 继续消费必要状态，但普通输出不触发整窗重绘。
 
-1. daemon 的平台生命周期接入 PTY／child 或原生 SSH channel；launch 准备 shell、环境与工作目录，reader 按输出顺序推进 pane 状态。
-2. daemon 保存有界文字回放和几何分段，同时维护 Kitty 图片资源、独立放置、历史锚点与播放时间线。订阅者先获得一致的回放基线，再进入实时输出。
-   pane 级 Glyph Protocol glossary 同样由 daemon 权威持有：只接受 pinned v1.12 校验通过的 `glyf`（PUA、simple/unhinted、64 KiB wire/decoded、1024 FIFO），按请求的 `reply` 级别回复；接受的 `r`/`c` 原样按流位置重发，拒绝/畸形体剥离，RIS 在同一有序位置清空。`q` 不进入消费者：daemon 只向当前 controller 发起一次有界请求，捕获请求位置的 glossary 位，由 controller 用实际字体 fallback 回答 system 位，daemon 写唯一回复；无 controller 时保持静默，旧 token/重复答案丢弃。GUI 仅从接受体或权威投影重建每 pane 派生绘制（revision、FIFO 镜像），按 §8.5 的 pad → size → align 顺序处理声明 extent 或解码点 bbox（未声明 `contain` 受 em 上限），以主字体实际 baseline 对齐并 clip 到未扣 padding 的 render span，用单元格 effective foreground 绘制。`width=2` 只扩像素 span，末列、非空或已由邻格自行绘制的空白回退一列；不安装字体，不改 logical width、光标推进、换行、选择、复制、raw codepoint、普通 fallback、Powerline/boxdraw 或 Kitty placeholder。前景、几何、baseline、span、注册 revision 与 display scale 每帧参与派生，不复用紧凑 slot/version。
-   绘制在 snapshot acquisition 时把注册资源身份（`Arc<GlyphView>`）捕获进单元格：live 单元格在下一次成功帧采用当前注册；未完成同步帧、grid 竞争复用帧与阅读行保留其捕获版本，直到该 buffer／reading 正常退休，最后一个 owner 释放后才回收 outline。RIS 仍按既有破坏性阅读重置规则丢弃阅读呈现并清空 live registry，不留下陈旧呈现代理。旧 endpoint 缺少 `glyph-registry`／`glyph-state` feature 时消费者不派生、不应答并提示更新 daemon。完整单色支持正常启用，不增加默认关闭的实验开关；GUI 仅向实际声明 `glyph-support` 的 endpoint 发送 `SubscribeGlyphRender`，daemon 仅在当前 controller 声明完整绘制能力时回答 `s`，且只广告 `fmt=glyf`。CLI／observer／仅订阅 state 的旧消费者、脱离及后续未声明能力的替代 controller 不继承该广告；远端以实际 pane 协商为准，不以本机 GUI 版本代替，也不自动替换 server 或终止 pane。
-   接受的 glossary 不再依赖文字 ring 恢复：daemon 在 `glyph-registry` 之上新增可忽略的 `glyph-state` feature 与 client opt-in，附着时在 ring／图形／颜色回放之后发送有界全量 `GlyphState`（generation + 插入序注册；聚合 wire ≤4 MiB、decoded ≤8 MiB）。未 opt-in 的旧 client 不会收到 kind 72／73，controller 未 opt-in 时 `q` 保持静默；回放文字中的 glyph body 不用于派生。`c`／RIS 在流位置递增 generation，消费者原子替换 registry 并忽略更旧 generation，退休 link 的迟到结果由 link generation 隔离。同一 pane-session 的 Unix `exec` handoff 显式携带该 frame；磁盘 scrollback 剥离完整 glyph APC，旧 handoff 与 daemon 死亡后的新 shell 不复活旧 registry。超过聚合 wire／decoded 预算的注册明确失败，不静默丢弃已接受定义。
-3. 桌面的 `PaneHandshake` 完成路由与接入，`PaneConnection` 配对 reader／writer；`ReaderTask` 管理一次 reader 生命周期，`FrameReader` 顺序消费帧并推进 Rio 网格、模式、解码与回放位置。`LinkWriter` 管理输入队列和背压。
-4. `TerminalLifecycle` 拥有事件 receiver 与批量唤醒，`TerminalView` 适配交互、标题、agent 活动和通知。transport 断开不等于 child 退出，只有真实进程退出才产生 `ChildExited`。
-5. `TerminalElement` 保留唯一的 `request_layout` → `prepaint` → `paint` 管线和命中几何。稳态 grid 锁竞争时保留上一有效帧并重试；输入仍读取 live 模式，不以旧帧模式解释新按键。
-
-隐藏 pane 继续消费输出、更新必要状态并释放退休图片资源，但普通输出不触发整窗重绘。daemon 持有图片权威，桌面只保留受预算约束的解码／绘制缓存；图片回收与连接退休不能通过隐藏副本绕过资源上限。
-
-单窗格进度由 `PaneFacts` 保存一个可选 `PaneProgress`，复用 `output_marks` 与原有 `OscTokenizer`
-按顺序折叠 `OSC 9;4` 和命令边界。pane v18 引入 `DaemonMsg::Progress`，它在 attach 基线发送当前状态（包括清空）。桌面使用该状态，支持的同进程 handoff 可携带它。磁盘 scrollback、机器树和新 Shell 均不携带该状态。
-`ProgressChanged` 只通知 tab owner 更新语义状态，不调用 agent lifecycle 或绕过隐藏 pane 的输出绘制门控。
-标签页汇总直接从所属全部终端叶子的当前状态派生，包括未聚焦、隐藏和停放的叶子；它不写入机器树或
-会话布局，也不经 agent payload 传递。成员变化、重连与重建后由新叶子及其 daemon 基线自然更新汇总；
-休眠标签页没有叶子，因而没有瞬时进度可显示。
-
-同步更新期间，解析、协议应答和输入模式仍实时推进，桌面只延迟发布新的文字、光标和图片帧。结束标记或既有 150 ms fail-safe 解除冻结；CLI `capture --plain` 重建最新收到的状态，不等待 GUI 已提交帧。图形协议范围与历史验收记录见[终端内联图片](/getting-started/concepts/#终端内联图片)。
-
-XTGETTCAP 同样只有 daemon 一个实时应答者，不随 controller 附着／脱离转移。
-reader 复用既有有界 control-string framing，Rio public parser 识别 DCS header，完整且不超限的查询才进入
-daemon 的 Rio `Handler::xtgettcap_response`；生成应答按解码名字重写为保守白名单。
-查询 payload 不进入 replay ring、GUI 或 CLI parser，取消／超限查询也不会借普通输出路径绕过限制。
-桌面 callback 对旧 snapshot 中残留的查询保持静默；实际 pane 协商必须确认 `xtgettcap-owner`，
-不能以本机 build 的 feature 列表替代远端 endpoint 的保证。具体白名单和 `8192` 字节限制见
-[终端能力发现](/terminal/mouse-and-scrolling/#xtgettcap-discovery)。
+同步更新只延迟桌面发布，不暂停 daemon 解析或协议应答。文字与图片资源有界；桌面缓存不能成为第二份会话权威。
 
 <a id="async-lifecycle"></a>
-## 创建、重连与结果失效
+## 创建、重连与失效
 
-异步工作必须证明自己仍属于当前目标，不能以一次任务完成作为安装结果、关闭对象或夺取焦点的依据。
-
-- **创建：**`app/pane_binding.rs` 放置 connecting slot 并启动 `PendingPane`。结果领取核对工作区和 slot Entity；关闭、替换或离开后，晚到结果无权安装。只有原 slot 仍持有焦点时，完成安装才交接焦点。
-- **附着：**attach-only 只附着原 pane。静默、断流、图形容量不足或握手失败不证明 pane 消失；只有明确的“pane 不存在”应答允许放弃原会话。
-- **连接：**`WindowConnection` 用不复用的 `AttemptId` 关联窗口尝试和创建意图，`RemoteLinks` 独占共享机器重连与 relink。窗口流程结束不等于关闭共享机器连接。
-- **链接替换：**先退休旧 reader／decoder 代次，再安装 successor、替换 writer、重新发布 viewport 并同步尺寸；旧帧、事件与解码完成不能污染新连接。
-- **布局恢复：**`WindowSync` 用 epoch 隔离旧批次和恢复结果。`Full` 与 `Additive` 的删除权限不同；尚在创建、重建失败或未获知的标签页不能被推断为已经关闭，只有明确关闭意图才允许删除。
-
-自动重连不争抢其他客户端持有的工作区；主动接管与自动恢复的权限不同。恢复中的本地新操作优先于旧快照，详见[远程工作区的重连与同步](/remote/workspaces/#reattaching)。
+- 创建结果必须仍属于原工作区和 connecting slot。
+- attach-only 只附着原 pane；断流不等于 pane 已退出。
+- 替换连接先退休旧 reader／decoder，再接收 successor。
+- 自动重连不抢占其他客户端的工作区；显式接管与自动恢复权限不同。
+- 本地新操作优先于拉取返回的旧快照。
 
 <a id="persistence"></a>
-## 持久化和恢复
+## 持久化与恢复
 
-机器树、窗口偏好与终端历史各有存储，不把 GUI 的最后一次显示当作机器上的全部会话。
+| 数据 | 位置／所有者 | 边界 |
+|---|---|---|
+| 配置与无秘密 SSH 资料 | 实例配置目录 | 系统凭据不序列化到机器树 |
+| 机器树与布局 | daemon `machine.json` | 恢复记录不复活已退出进程 |
+| 客户端视图与窗口 | `views.json`、`window.json` | 不替代机器树 |
+| 有界终端文字 | daemon replay 与 `scrollback/` | 存活附着与 daemon 重启后的恢复是不同路径 |
+| 图片 | 存活 daemon 的会话资源 | 不新增图片磁盘持久化 |
 
-| 数据 | 存储／所有者 | 恢复边界 |
-| --- | --- | --- |
-| 配置与 SSH 资料 | 实例配置目录中的配置文件 | 保存偏好与无秘密的引用；目录解析由共享配置层负责 |
-| 机器树 | `MachineStore` 写入 `machine.json` | 保留工作区、标签页、pane 记录和布局；不使已结束进程复活 |
-| 客户端工作区视图 | `WindowViews` 写入 `views.json` | 记录本客户端打开的工作区、远端引用与视图偏好，不代替机器树 |
-| 窗口几何 | `WindowState` 写入 `window.json` | 恢复有效尺寸与位置，不拥有会话 |
-| 终端文字历史 | daemon 的有界 replay 与 `scrollback/` 存储后缀 | 存活 attach 使用内存回放；daemon 重启后的磁盘文字恢复是另一条路径 |
-| 终端图片 | 存活 pane daemon 的资源与放置 | 仅在历史与预算允许范围内重新附着；不新增图片磁盘缓存 |
-| SSH 秘密 | GUI 使用系统凭据存储 | 不序列化到机器树，也不交给 headless server 的配置模型 |
+关闭 GUI 后重连保留原会话；daemon 停止后重建的是新 shell。agent resume 是独立能力，不等于原进程仍存活。
 
-`MachineStore` 对结构变更先校验，在锁内修改并同步持久化，失败回滚，接受后按序发布通知。pane facts 与活跃时间沿用延迟写盘，不承诺每条通知前都已落盘；连接 attachment 只在内存中。机器文件使用原子写入、间隔备份与损坏隔离，路径查询本身不迁移数据。
+## 编辑器与 agent
 
-配置目录覆盖顺序为 `--config-dir`、`LYREL_CONFIG_DIR`、便携模式、默认目录。机器树与外观提示默认跟随实例配置目录，显式 `LYREL_DATA_DIR` 可覆盖两者；隔离运行不能意外共写真实实例的数据。
+普通文本与 Markdown 使用原生视图；draw.io 使用固定离线 WebView 引擎。编辑器拥有 Host/path、dirty、保存与冲突，Markdown editor 只拥有文档和编辑呈现。live/source 共用原文与撤销历史；MDX 为 source-only。
 
-关闭 GUI 后重新附着存活 daemon，保留的是原会话。daemon 或机器重启后，布局恢复需要重新创建 shell；当前 GUI 只向支持 `restore-scrollback` 的本地 daemon 请求磁盘文字回放，远端 daemon 重启后的 shell 重建不请求该历史。agent 的 resume 是独立能力，不等于 shell 或图片跨 daemon 重启存活。
-
-Unix 的 daemon handoff 是独立的升级路径：通过 exec 继承本地 PTY 与进程，不等同于普通停启；原生 SSH pane 不随它保活。Windows 不支持这条 handoff 路径，不能据此承诺升级后原 shell 存活。
-
-## 编辑器与 agent 的边界
-
-普通文本、Markdown 与终端使用原生视图。draw.io 文档使用固定的离线 WebView 引擎。另有独立的侧面板「浏览器」工具，使用 Windows WebView2 或 macOS WKWebView 加载网页，工作区 HTML 文件经所属 Host 的只读回环服务提供。[浏览器使用说明](/window/side-panel/#browser)
-
-文件缓冲区按 Host 与文档身份加载、监视和保存。编辑器用工作区、`HostId`、目标文档／分组与请求序号核对结果，恢复另有 `context_epoch`；这与文件树按 Host adapter 实例隔离不是同一机制。
-
-Markdown 只有独立维护的 Zorite-derived `lyrel-markdown-editor` 默认即时编辑路线，GUI 仅经 GPUI Kit/Fast。工作台拥有 Host/path、dirty、save/close 与状态，`lyrel-document` 的 `text` 模块（default-features off）共享原 Apache-2.0 codec/EditorConfig；editor 不依赖 app/core。live/source 不建立第二份源文或 history，所有 source range edit/Undo/Redo 走同一 `DocumentEvent`。Document 在同一事务中更新 LF 原文与逐行表示，保存捕获源文、格式、表示和原 owning Host/path，不以焦点视图决定异步目标。
-
-每个 presentation 都安装 writing、table/code、owning-Host 图片/链接、结构公式及 Mermaid provider。普通链接采用 release 单击，caret 附近按上游语义显露标记；不保留旧 Ctrl+Click-only、始终隐藏标记或旧 WYSIWYG fallback。MDX 是 source-only，旧 rich component/inspector/workspace embed 已退役；frontmatter 和未知语法保留源码，不执行项目组件。公式与图形在 native Rust 中呈现，不使用浏览器或 Node.js 编辑器。
-
-远程 Markdown 图片由桌面装配注入代理解析器，依次采用 `config.json`、系统和环境变量配置；工作台控制请求的重定向拒绝、超时和下载上限。Markdown editor 只接收各自可选的 typed provider，不感知 Host 或文件路径。
-
-Markdown 的 `element` 模块协调布局、shaping、prepaint 和绘制，具体构造的计算与绘制由各阶段的内部函数负责；`render` 装配滚动与输入，`render_menus` 只呈现当前菜单。量化 shaping band 在跨视口跳转时请求有限的补帧，非聚焦 caret 行仍保留真实 shaping；prepaint 和 paint 转移布局与命中数据而不复制整个帧。
-
-当前已接入的源码例外涵盖 pinned Zorite `9f069c73a56b06efc84fb7abb700beb50083c827` 的 MIT editor/bidi/ratex 16 文件；registry `zorite-markdown =0.10.1` 仅提供 GUI-free syntax。`UPSTREAM.toml` 记录原始 Git blob 摘要和本地适配，MIT notices 与字体许可进入根 `LICENSE` 并沿平台打包链分发。保留 imported bidi mapping 与超长 nowrap 行的 source-preserving 有界视觉布局；#235 为 `not_planned`，不是 native long-line 或 full RTL 已修复的证明，完整 RTL 仍在已批准验收范围之外。全部源码接线与验收边界见 `HOST_CAPABILITIES.md`；最终 native/实窗/平台与真实 SSH 结果分别记录。#279 的格式源码复用已按下方[上游源码复用与适配](#file-source-reuse)与各模块 `UPSTREAM.toml` 实施，逐格式来源、适配与拒绝理由以这些记录为准。LSP 仍属于桌面，headless 不引入 GUI。
-
-以上来源记录说明历史引入范围，不是当前目录结构或后续同步契约。已经导入的源码可按 Lyrel 模块职责重构，不要求保留上游文件边界或为本地重构更新上游 blob 记录；源文件通知、根 `LICENSE` 和打包许可仍须保留。下方新导入源码的许可与来源核对规则不变。
-
-coding agent 在真实 PTY 中运行自己的原生 TUI。命令识别、状态 hooks、会话历史、resume／fork 与启动任务投递是独立能力；hooks／产品 SDK bridge 是状态观测与任务交互通道，不替代 agent 界面。内置产品与能力边界见[agent 概览](/agents/overview/)和[会话操作](/agents/sessions/)，其中 pi 与 omp 是独立产品，名称识别不构成全部能力已经验收的声明。
+coding agent 在自己的真实 PTY 中运行原生 TUI。状态 hooks、历史、resume／fork 与启动任务分别是独立能力，不能因识别命令名就假定全部可用。
 
 <a id="file-capability-design"></a>
-## 文件能力扩展设计（已实现能力与验收边界）
+## 文件能力
 
-本节记录文件能力的架构约束。#280 的静态图片、#281 的版本化分段读取、#282 的 GIF／TIFF、#283 的 SVG 源码／安全预览、#284／#285 的 PDF 页／缩放／大纲／选字／搜索、#286 的 EPUB 阅读、#287／#288 的 CSV／TSV、#289–#294 的 JSON／YAML／TOML／XML、#295／#296 的只读 SQLite 浏览与 #297／#298 的离线 draw.io 预览／编辑均已接入各自的文档与工作台流程。产品范围、逐格式支持深度及实际验收边界以[文件能力扩展设计](/window/side-panel/#file-format-plan)及各专节为准；源码接入不表示双平台实窗、系统 IME、真实 SSH 或性能验收通过，Office、Notebook、kernel 与 Plotly 仍不在本轮范围。
+工作台统一拥有文档身份、Host/path、打开、dirty、保存和冲突。格式引擎负责解析、投影与局部编辑，不直接操作文件树或绕过 Host 保存。
 
-### 文件打开与状态归属
-
-文件打开入口需要按格式选择文本编辑、只读阅读或格式编辑，不再要求所有文件先成为文本 buffer。#280 已按这条规则拆开共同文档生命周期与内容种类：
-
-- 工作台继续拥有文档身份、所属 Host/path、打开请求、dirty、保存／另存为／冲突／关闭、tabs/groups 和焦点交接。格式实现不直接操作文件树或绕过所属 Host 写盘。
-- `EditorBuffers` 将读取结果分为 `Loaded::Text`、`Image`、`Drawio`、`Sqlite`、`Book`（EPUB）和 `Pdf`。格式加载结果可携带可见错误，例如坏图、受保护的文档或无法打开的数据库读取视图。
-- `EditorInput::is_text()` 区分文本输入与专用格式文档。保存、dirty、gutter、LSP、查找和跳转各按对应输入类型分派。
-- 源码可编辑格式保留一份权威原文。表格和结构树只提交针对当前 revision 的局部编辑，源码视图与格式视图共享撤销历史；光标、选择、滚动和布局仍归各 presentation。
-- 格式识别结合文件名与内容探针，格式错误必须可见。已识别容器先于通用 ZIP 处理，不把 EPUB 误当压缩包，也不因识别失败而执行系统关联程序。#280 的探针只认 PNG／JPEG／WebP／ICO 的魔数；BMP 只按扩展名进入，避免把以 `BM` 开头的文本从编辑器手里抢走。
-- 加载、解析、解码与渲染在后台完成，结果核对文档、所属 Host、连接代次和 revision。关闭或替换目标后，迟到结果不得安装资源、写盘或夺取焦点。#280 的图片读取沿用同一 pending／foreground 代次核对，标签页关闭后迟到的解码结果不会安装文档。
-
-### Host 读取与大文件传输
-
-当前 `Host::read_file` 仍是有上限的整文件读取，供文本与既有小文件流程使用；大图片预览和图片文档打开走新增的版本化获取路径 `Host::open_read`，不靠抬高 4 MiB 文本上限或 control 帧上限。
-
-- 读取会话在打开时绑定一个文件版本。`LocalHost` 在打开数据句柄之前先建立平台写入租约：Unix 用 `(dev, ino)` 对象身份和内核推进、用户态无法回写的 `ctime`，不需要额外句柄；Windows 另开一个异步句柄向卷申请 read-cache opportunistic lock（`FSCTL_REQUEST_OPLOCK` 的 `OPLOCK_LEVEL_CACHE_READ`，等价 Level 2），租约 break 是 advisory 的，不阻塞写者，也不依赖 100ns 时间戳——同一时钟 tick 内的等长写入、或把 mtime 写回旧值，都会让旧会话以 `FileChanged` 失败。每段读取前后都复核租约、句柄指纹（长度、`LastWriteTime`／`ChangeTime`、卷序号／文件索引）与路径身份；原子替换、删除或读取期间写入返回 `FileChanged`，不会把两个版本的字节拼成成功原件。
-- 平台限制：远端 SMB／UNC 路径的 oplock 请求会被网络重定向器拒绝，不维护 oplock 的卷也可能拒绝；此时 `LocalHost::open_read` 明确返回 `Unsupported`，消费者据此决定是否有界整文件读取回退，不会用“时间戳看起来没变”冒充版本证明。Unix 本机读取不额外申请租约，`ctime` 已是单调证据。Windows 的租约覆盖 NTFS／ReFS，且允许其他读者并发持有；拿不到 change metadata 或租约都按版本化读取不可用处理。
-- control v17 增加 `OpenRead`／`ReadChunk`／`CloseRead`、`FileChanged` 与 `host-file-range-v1` feature；`RemoteHost` 只在 peer 通告 `host-file-range-v1` 时使用，缺能力时返回 `Unsupported`，不会把整文件读取伪装成分段。服务端每条连接持有有界数量的打开会话，空闲回收，连接退出时全部释放。
-- 分段是拉式、有界的：默认每段 256 KiB，服务端拒绝超过 4 MiB 的段请求；交互 control 帧在段与段之间取得输出锁，不必等整份文件写完。客户端传输工作内存有独立的 256 MiB 账本，超额显式失败，与解码像素（16M）和图片缓存（256 MiB）预算分开。
-- 消费者：Markdown 内联图片按段加载并显示进度；文档、所属 Host、连接代次或来源失效时取消在途读取，已读缓冲与远端会话随之释放；图片文档打开复用同一路径。无分段能力的 Host（例如 SFTP pane host 或未升级 peer）在既有 32 MiB 图片输入预算内沿用有上限的整文件读取，更大的输入仍显式失败。
-- 本切片只在内存中聚合与解码，不创建预览临时文件，因此缓存不会成为原件或新的保存目标，也不形成跨会话内容归档。
-
-预算单位与失败效果写在 `crates/lyrel-protocol/src/host/transfer/mod.rs` 的 `BUDGETS` 表；256 KiB／4 MiB／256 MiB 是设计边界，不是实测吞吐。真实 SSH、原生窗口与性能测量仍按各自验收边界单独记录。
-
-SQLite 在所属 Host 执行受限只读查询，按分页传回 schema 与必要记录，不默认传输整个远端库。`lyrel-core/src/host/sqlite/` 移植 Glim `browser.rs` 的标识符引用、单绑定参数 predicate、稳定顺序、列窗、count、page 与 value 分块；`sqlite.rs::Snapshot` 的 main／WAL／journal 文件复制被明确排除。
-
-- 打开时以 `READ_ONLY` 连接、`query_only`、`DEFENSIVE`、`trusted_schema=OFF` 与拒绝写／ATTACH／通用带值 PRAGMA 的 authorizer 固定一条 `BEGIN DEFERRED` 读取视图；仅为列元数据开放带表名的 `table_xinfo`，不放行 journal／恢复操作。schema 列表、列元数据与每一页都来自同一数据库版本。只读打开仍可能正常协调或创建 `-shm`，但不写数据／schema、不改 journal 模式、不 checkpoint、不加载扩展；需要 WAL 恢复才能打开时返回明确拒绝，不升级为写打开。
-- 每个视图有 30 秒 idle 与 180 秒绝对寿命，进程级 reaper 在无后续请求时也会退役；单 Host 最多 64 个视图。过期视图以 `StaleView` 返回，GUI 显示刷新提示并打开新身份，不把旧页冒充当前数据。
-- 取消绑定到请求而非视图：`Requests` 的请求级 interrupt hook 调用 `sqlite3_interrupt`，progress handler 同时检查令牌与查询秒预算；旧 cancel 不能停止同一视图上后续页。连接断开时服务端清空该连接的全部视图。
-- wire 为 control v18 的 `ControlRequest::Sqlite`／`ReplyOk::Sqlite`，能力名 `sqlite-browse-v1`。缺少能力的 peer 在发送前返回 `Unsupported`，不返回假空 schema。GUI 不在本地读取同名路径：`RemoteHost` 把请求发给实际 daemon，映射 Host 在测试宿主中同样转到其根目录。
-- 值保留 NULL、精确 INTEGER、REAL 位模式（含非有限值）、原始 TEXT 与 BLOB 字节；页面携带页号、列窗与 `more`，不拼接另一视图的数据。`SqliteQuery` 没有任意 SQL 字段，所有标识符先对照视图 schema 再引用，search 始终是绑定参数。
-- GUI 文档在 `loading`、空 schema、错误、刷新与取消时都有可见状态；架构列表显示表／视图与存储的 SQL 定义，分页与列窗来自同一视图。#296 补齐可见筛选、表头三态排序与完整值检查器：筛选与排序作为 `SqliteQuery` 字段随同一受限 SQL 走，检查器经 `sqlite_value` 按字节偏移分块读取，并把 cell 身份绑定到 view／epoch／query_rev——筛选、排序或换视图之后打开的值不会冒充新查询的单元格。
-
-新增 wire 消息前读取 `crates/lyrel-protocol/src/daemon/{control,protocol}.rs`，按现有规则升级 control 版本；可安全忽略的字段才通过 feature 协商。新客户端遇到缺少能力的远端必须明确提示，不显示假空结果。只读引擎在 `lyrel-core` 继续使用 `rusqlite`（`bundled` + `hooks`），来源见 `crates/lyrel-core/UPSTREAM.toml` 与根 `LICENSE`；不进入 `lyrel-protocol` 或 CLI 生产依赖。真实 SSH、原生窗口、系统 IME 与 macOS 结果仍按各自验收边界单独记录。
+大文件使用有界、版本化读取和独立传输预算；不能把不同版本的字节拼成成功原件。SQLite 在所属 Host 执行受限只读查询，不默认下载整个远端库。格式范围和限制见[支持的格式](/window/side-panel/#file-format-plan)。
 
 <a id="file-source-reuse"></a>
-### 上游源码复用与适配
+## 上游源码复用
 
-默认保留 Lyrel 的现有所有者，移植并改造 Glim／Zorite 对应实现，只为缺失能力和必要适配补代码。读过上游后从零重写同等算法，不算完成复用要求。固定来源为 [Glim `fc2183f2c5f27ddfcdc4badbab6d83d50616831b`](https://github.com/glimapp/glim/tree/fc2183f2c5f27ddfcdc4badbab6d83d50616831b) 与 [Zorite `9f069c73a56b06efc84fb7abb700beb50083c827`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827)。这是设计基线，不是可用性或平台验证结论。
+第三方 Rust 依赖默认使用正式 registry，不引入 Git、自定义 path 或 `[patch]`。批准的固定源码例外仅限：
 
-#279 新增的源码导入例外仅涵盖下表列出的 Glim MIT 实现、Zorite 独立 MIT `crates/gpui-pdf` 及这些模块实际需要、逐文件核对过许可的最小辅助代码。清单外新增能力、整个应用、Zorite GPL 应用胶水、Notebook／白板、品牌、字体、图标和未经许可核对的夹具／资源不在授权内；需要扩大范围时先在对应 ticket 取得明确决定。原 editor/bidi/ratex 例外继续按原范围维护，不改写为整仓授权。
+- #236 Zorite MIT editor／bidi 与 #241 ratex GUI；
+- #279 清单中的固定 Glim MIT 与 Zorite MIT `gpui-pdf` 格式模块。
 
-每张实现票按以下顺序交付：
+逐文件来源、原始摘要、许可与本地适配以各模块 `UPSTREAM.toml`、crate notices 和根 `LICENSE` 为准。不得扩展到 GPL 应用代码或清单外资源。
 
-1. 阅读下表对应的固定源码，列出保留的算法／交互、上游缺口和适配点。已有兼容 registry 发布能保留该实现时直接依赖；需要修改源码才能适配时，在允许范围内导入为 Lyrel 自有模块，不修改 Cargo 缓存，不引入 Git／第三方 path／`[patch]`。其余依赖继续使用正式 registry。
-2. 导入前按既有 `crates/lyrel-markdown-editor/UPSTREAM.toml` 约定记录仓库、revision、原路径、原始 Git blob 的 SHA-256、许可／版权、本地路径、负责 ticket 与本地修改。保留源文件 notices，测试／夹具单独登记，实际分发同步携带许可证；本轮仅确定此流程，不预填尚未导入文件的摘要。
-3. 保留可用解析、几何、导航、虚拟化和查询逻辑；将 GUI 适配到唯一 Kit/Fast，将文件操作交给 Lyrel owning Host，将编辑提交接入同一源码／history。按能力落到现有所有者或必要的独立模块，不照搬上游应用壳、会话数据库或另建通用插件框架。
-4. 许可证、正确性、平台、安全或保真存在具体不匹配时，记录对应源码与接口约束，替换最小部分，保留其余实现。不能仅以“GUI 类型不同”“代码太旧”或偏好新抽象为由重写整项；整项从零替代需先在对应 ticket 取得明确决定。上游本身不具备的行为明确列为补齐工作，不降级已确认范围。
-5. 实现阶段另行运行适用的上游回归与 Lyrel 生产消费者，记录复用来源、本地差异和实际结果。源码清单、上游测试或编译成功都不能代替产品验收；本次方案评审不执行这些验证。
+## 修改位置与验证
 
-### 逐格式源码清单与缺口
+先修改领域所有者，再适配消费者，不在另一个入口复制实现。Host 错误使用 `io::Result`，二进制边界使用 `anyhow`；GUI 通过统一 Host 调度与错误通知呈现失败。
 
-下表中的 Glim 路径均相对于固定仓库的 `crates/`；`glim-services` 为读取／解析，`glim-core` 为模型，`glim-app` 为交互。允许从列出的 reader 文件提取并改造必要的交互／展示逻辑，不整体引入旧 GPUI 应用壳。GUI 版本不同不是重新发明解析、选择或分页算法的理由；无法直接保留的 UI 接线以当前 Kit/Fast 控件适配。
-
-| 工单／能力 | 优先复用源码 | 保留与适配 | 已知缺口及排除部分 |
-| --- | --- | --- | --- |
-| #280，共享文档与静态图片 | Lyrel `lyrel-workbench-editor/src/code_editor/` 下的 `buffers.rs`、`saving.rs`、`markdown/images.rs`；Glim `glim-core/src/document.rs`、`glim-services/src/documents/registry.rs` 仅作内容分类参考 | 已实现：泛化 `Loaded` 为文本／图片两种内容，`EditorInput::is_text()` 守住文本契约，解码、像素预算、纹理 lease 与保存／关闭所有者全部复用 Lyrel 现有模块；新增 `decode_static` 不接受 SVG | 未导入任何上游文件，因此无 `UPSTREAM.toml`；Glim 的 macOS ImageIO、`sips`、`qlmanage` 与 Glim session 未使用。GIF／TIFF 已由 #282 接入，本行不把它们算作 #280 已交付 |
-| #281，大文件读取 | Lyrel `Host`／control 与现有预算；Glim `glim-core/src/resources.rs`、`glim-services/src/work.rs`、`work/scheduler.rs` 的适用预算／取消逻辑 | 已实现：`Host::open_read` 绑定打开版本，control v17 增加 `OpenRead`／`ReadChunk`／`CloseRead` 与 `FileChanged`；Markdown 图片预览与图片文档是生产消费者，取消接入现有 HostOps 与有界拉式分段。保留 Glim 的链式取消、`reserve_working` 准入与具名预算机制，逐文件摘要见 `crates/lyrel-protocol/UPSTREAM.toml` | 未导入 Glim `paged.rs` 的 Unix 文件身份、`files.rs`、本机 watcher、异步 scheduler 或整个资源服务；SFTP pane host 仍未实现分段能力，保持原有整文件流程 |
-| #282，GIF／TIFF | [Glim `glim-services/src/media.rs`](https://github.com/glimapp/glim/blob/fc2183f2c5f27ddfcdc4badbab6d83d50616831b/crates/glim-services/src/media.rs) 的 GIF 部分、`media/raster.rs` | 已实现：`image_document/gif.rs` 移植 `GifPlayback` 的合成、Keep／Background／Previous disposal、透明、interlace、finite／infinite repeat 与逐行解码，输入改为 owning Host 字节，输出接 `Bitmap`／纹理 lease；打开时一次核准 64 MiB 合成预算，不足即明确拒绝而不降质，可见时才推进帧。多页 TIFF 用 registry `tiff` 枚举页表、按 presentation 的页请求解码，复用同一取景与文档生命周期。原始摘要与适配见 `image_document/UPSTREAM.toml` | 未导入 Glim `media/raster.rs` 的 `RasterFrame` 与预览降采样（Lyrel 租约与真实分辨率契约替代）；Glim TIFF 走 Swift ImageIO，故按票用正式 `tiff` crate 补齐，不另造 decoder。原生窗口、真实远端与性能仍未验收 |
-| #283，SVG | Lyrel `markdown/images.rs`、`lyrel-markdown-editor` 共享 `Document`；固定 Glim `glim-services/src/svg_preview.rs`（`fc2183f2`，原始 SHA-256 `ab4339d6f153c82bef5c2dd142b4dfb6f19edff55dd8ccfd88ec1db41df7ddb7`）的纯尺寸规则 | 已实现：`.svg` 打开为 plain-source `EditorState` 上的逐行保真源码，预览复用 `decode_svg_source` 的安全 usvg/resvg 解析与 `Bitmap` 租约；每文件一个 `SvgDocument`，每分组独立 `SvgView`；无 `viewBox` 时保留 300×150 默认视口并解析绝对单位，只调整光栅目标尺寸，不改源码或已解析几何；按 Document 身份、revision 与请求代次安装 | 纯尺寸源码的逐文件导入记录见 `svg_document/UPSTREAM.toml`；未搬流式净化、data-image 重编码、`qlmanage`／`sips`、临时文件或浏览器文档。嵌套 file／network／data image 仍被拒绝；原生窗口、真实 SSH、macOS 与性能未验收 |
-| #284，PDF 阅读 | 已实现：pinned Zorite MIT [`crates/gpui-pdf/src/`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827/crates/gpui-pdf/src) 的 `lib.rs` parse／password／render／`keep_window`／scale、`text.rs`、`outline.rs` 与 `forms.rs` 显示部分，导入 GUI-free `crates/lyrel-document` 的 `pdf` 模块 | 保留页窗口、缩放纯函数与单页渲染；解析／密码／光栅化改用正式 registry `hayro =0.8.0` 并在 Host 线程外完成；`PdfDocument` 持有不可变字节，`PdfView` 每组独立页／缩放／位图窗口，接既有 `Bitmap` lease、文档 revision／generation／attempt 取消与源字节完整性检查。补齐 named destination、目的地坐标、旋转页链接、文本裁剪／阅读顺序／Type3／UTF-8 修复；无 `/AP` 字段用解密后真实值叠加只读文本，不写回 | 未导入 `PdfView` 应用壳、表单写值、`set_form_value`、`normalize_form_appearances`、标注／高亮编辑或 GPL app；不同时引入第二 GPUI。现代 AES、真实产品窗口／SSH／macOS／DPI／性能仍按各自验收记录，#285 已完成选字／搜索 UI |
-| #285，PDF 大纲与文本 | 已实现：复用 #284 `lyrel-document` 的 `pdf` 模块已移植的文本几何（`select`/`selected_text`/`find_matches`/阅读顺序）、outline／named destination 与 request identity；上游 GPUI 交互不导入，`PdfView` 以归一化几何重实现 | 保留有界提取（页文本层 16 页缓存、2 路并发、单任务扫掠）、selection／copy 与 match grouping；补齐大纲点击／键盘导航（`XYZ` 坐标与 `/Names`、`/Dests` 命名目的地、`/Fit` 整页对齐）、页内／旋转页链接热点、查找条（Enter／Shift-Enter 步进、当前命中描边）、旋转／缩放后的高亮与选区对齐、显式“无文本层”与页级失败计数 | 不另建 reader；不整篇无界提取；不把空搜索结果断言为词不存在，不宣称 OCR；Enter/Shift-Enter 不在 PDF 上下文绑 FindNext/FindPrevious（TOC 键盘导航优先） |
-| #286，EPUB | [Glim `glim-services/src/books/mod.rs`](https://github.com/glimapp/glim/blob/fc2183f2c5f27ddfcdc4badbab6d83d50616831b/crates/glim-services/src/books/mod.rs)、`books/preferences.rs` 校验部分、`glim-core/src/books.rs`、`glim-app/src/views/reader/books.rs` 与 `books/view.rs` 的适用交互 | 已接入：GUI-free `lyrel-document` 的 `epub` 模块保留容器／OPF／spine／目录、章节净化、路径与偏好校验；`BookDocument` 持有所属 Host 的一致字节、章节缓存和后台全书索引，`BookView` 持有各呈现的焦点／章节／滚动与阅读控件，复用 Kit 文本和图片租约。阅读状态以 Host／路径存入本机独立配置；原始摘要和适配见 crate 与 `book_view/UPSTREAM.toml` | 补齐全书搜索、固定版式与 DRM 拒绝、后台插图解码和可见失败；替换 Glim 本机 FS、偏好存储和旧 GPUI 接线。不导入 FB2／CBZ、书内脚本或任意 CSS；工作台回归不代替原生、真实 SSH、双平台与性能验收 |
-| #287–#288，CSV／TSV | [Glim `glim-services/src/csv.rs`](https://github.com/glimapp/glim/blob/fc2183f2c5f27ddfcdc4badbab6d83d50616831b/crates/glim-services/src/csv.rs)、`glim-core/src/table.rs`、`glim-app/src/views/reader/csv.rs` 与 `csv/view.rs` | 移植记录读取、行列分页、完整值与导航逻辑，按现有 Kit 控件适配表格；接 Lyrel source／history | 上游只有只读表格，无保真写回；已补记录／字段源区间、稳定身份、视图排序筛选与 `csv_document/edit.rs` 的局部 mutation（单元格、表格粘贴、行列增删），每次逻辑操作是共享 Document 的一次 revision 校验 history 记录，不序列化整表，不拿显示行号当写入身份 |
-| #289–#291，JSON 系列 | [Glim `glim-services/src/json.rs`](https://github.com/glimapp/glim/blob/fc2183f2c5f27ddfcdc4badbab6d83d50616831b/crates/glim-services/src/json.rs) 的 JSONC 词法处理、`glim-core/src/structured.rs`、`glim-app/src/views/reader/json.rs` 与 `json/view.rs` 的适用树交互 | #289 已实现：保留展开、导航与完整值交互，扩充 occurrence／source range，用 registry `jsonc-parser` 替换 Value 模型；#290 已实现：在共享 `structure_view` 与源码范围上补最小 mutation 层与共享 `structure_edit` 面板，改值／改名／增删成员经同一 `Document::replace_ranges` 成为一条 history，写入前按 revision 与整篇解析复核；树焦点下的撤销／重做经同一 `EditorState::undo_document`／`redo_document`，不另建 history 或隐式切换源码模式；#291 已实现：JSONL／NDJSON 逐行记录身份、记录内值／键／数组编辑、整行改值、插入与删除记录，只解析目标记录并在写入前复核该行，未触及行与无效邻居保留原字节，命令同样经共享 history／保存生命周期 | 上游 `serde_json::Value` 树会丢重复键／原拼写，NDJSON 转数组，均不能作为生产权威模型；不移植整篇格式化来冒充局部编辑，不采用 CST 整篇 `to_string()` 写回，也不扩大到 JSON5 |
-| #292–#294，YAML／TOML／XML | 复用 #289 移植的树交互与 Lyrel history；Glim `glim-services/src/graph.rs` 的 YAML／XML 分支仅作输入／展示差异参考 | #292 已实现：registry `yaml-edit =0.3.6`（`default-features=false`）在后台提供无损 CST，投影多文档／锚点／别名／tag／标量原拼写与 byte range；mutation 用同一 parser 校验片段（含共享面板多行 block scalar 与 flow 复杂键）并规划最小 splice，写入前复核整篇与 revision；`yaml_document/UPSTREAM.toml` 记录被拒绝的 Glim YAML→JSON 投影与依赖来源。#293 已实现：registry `toml_edit 0.25.19` 只读 `Document::parse` 原区间、局部 splice、交错表／AoT 保留，不使用 `DocumentMut` 整篇回写。两者共用 `structure_rows`／`StructureEditPanel`／Document history（含树焦点 undo_document／redo_document）、保存与冲突所有者。#294 已实现：registry `xmlparser =0.13.6` 保留元素／属性／文本／CDATA／注释／PI／声明 byte range，`roxmltree 0.21.2` 以 `allow_dtd:false`、`entity_resolver: None` 做良构与命名空间解析；`xml_document/projection.rs` 按源码顺序建树，`mutation.rs` 用 `(path, kind, range, key_range, value_range)` 重解析目标并只规划局部 splice，写入前复核整篇良构性、命名空间与预算，经共享 `Document::replace_ranges` 成为一条 history，树焦点撤销／重做共用同一 history。DTD／外部实体不解析、不访问文件或网络 | Glim YAML／XML 是有损只读投影；不移植 YAML→JSON 或扁平 XML 数据模型。不移植 YAML→JSON 或扁平 XML 数据模型，也不声称现有代码已支持 XML CDATA 等保真要求 |
-| #295–#296，SQLite | [Glim `glim-services/src/sqlite/browser.rs`](https://github.com/glimapp/glim/blob/fc2183f2c5f27ddfcdc4badbab6d83d50616831b/crates/glim-services/src/sqlite/browser.rs)、`glim-core/src/table.rs`、`glim-app/src/views/reader/sqlite.rs` 与 `sqlite/view.rs` | 移植受限 SQL 构造、列／分页／筛选／排序／完整值读取及交互；连接与查询移到 owning Host，保留值类型，补 read-view 生命周期 | 明确排除 `sqlite.rs::Snapshot` 的 main／WAL／journal 文件复制；不沿用每次查询独立连接而未声明的跨页语义或把显示文本当无损值 |
-| #297–#298，draw.io | 固定版本官方离线引擎。Glim `glim-services/src/drawio.rs::decode_page` 仅作压缩格式辅助代码／夹具来源 | #297 接入只读预览，#298 接入编辑。引擎通过会话内的 `POST .../commit/<seq>` 或 `POST .../sync/<seq>` 将修改送回所属文档。工作台使用文档共享历史执行撤销和重做。保存先等待 sync 确认，再通过同一 Host 写入。未保存状态、外部冲突和关闭提示沿用既有生命周期。来源与许可见 `assets/drawio/` 下的 `UPSTREAM.toml`、`PROVENANCE.json` 和 `THIRD-PARTY-NOTICES.md` | 固定发行的 `extensions.min.js`（LGPL libavoid、EPL ELK）没有公开对应源码，分发包也排除了 MathJax、模板、字体和 PlantUML。该切片接入了 wry 的 WKWebView 宿主与同一桥接协议，包含 `lyrel://app` 自定义 scheme、CSP 以及对导航、弹窗、下载、权限和拖放的限制。该切片的 macOS 原生窗口、输入法和跨平台验收尚未完成 |
-| #299，集成接受 | 各模块实际 `UPSTREAM.toml`、根 `LICENSE` notices、`assets/drawio` 来源／分发闭包与 Lyrel 原生产消费者 | 已核对 13 份来源记录（#280–#298 的 12 个新模块记录及既有 `lyrel-markdown-editor`）：59 条 source 记录（51 imported、5 adapted、3 evaluated／rejected）、5 条 dependency、5 条 extension；缓存中的原始上游字节与记录的 SHA-256 逐项一致，本地目标路径均存在，拒绝项带具体理由。根 `LICENSE` 按 `Cargo.lock` 修正了过期的 roxmltree 0.21.1 项；Glim／Zorite／draw.io notices 与导入夹具按现有清单进入分发。新增生产工作台混合格式与同名双 Host 消费者，真实 SSH 混合读／编辑／保存／独立重开作为显式 `--ignored` 用例 | 不把静态来源核对当运行验收。Windows／macOS 实窗、系统 IME、整包安装／更新、最终平台 CI 与隔离性能仍是独立边界；`ignored` 的真实 SSH 用例需显式 fixture，未运行时保持未验证 |
-
-Glim 的测试代码可从上述模块内联测试与 `glim-services/tests/reader_boundaries.rs`、`reader_session_regressions.rs` 提取适用场景；`assets/reader-contracts/table.csv`、`table.json`、`sqlite.sql`、`book.epub.json` 仅在逐项核对来源许可后使用。Zorite PDF 的合成测试位于四个 `src/*.rs` 内，不能据此宣称存在完整实文档夹具。保留场景而替换 `/usr/bin/sqlite3`、`/usr/bin/zip` 等平台生成方式；不导入无关格式测试或第三方整包资产。
-
-PDF 文本定位的 UTF-8 字节推进、裁剪／命名目标与表单 appearance 偏差已按实现记录修复：`crates/lyrel-document` 的 `pdf` 模块保留可用算法，同时修正 byte-index 边界、保留裁剪栈、解析 named destination，并把无 `/AP` 表单改为解密后的只读值叠加，而不是写回合成外观。draw.io 与各格式消费者仍按各自测试与验收记录核对，不机械复制上游缺陷，也不据未执行的静态推断声称已通过。
-
-### draw.io 的局部引擎例外
-
-draw.io 的文档引擎只加载固定引擎和核验过的资源。工作区 HTML 预览走独立的侧面板「浏览器」及 Host 路由。
-
-工作台向引擎提供当前文档内容；引擎返回编辑结果和状态，不直接选择本机／远端路径或写入原件。桥接校验消息来源、文档身份、请求与版本，拒绝旧文档回调。格式内部 Undo／Redo、dirty、保存、外部冲突、焦点与关闭要经过同一生产流程验证，不能仅用“导出 XML 成功”替代。
-
-离线引擎禁止默认云存储、网络图片、远程导出、插件、自动打开外链或任意本机文件访问。自托管默认端点并不天然离线，必须核对并关闭网络入口；链接与文件访问由工作台按所属 Host 和权限处理。引擎无权限读取未交付的其他文件。
-
-draw.io 引擎、图形库、模板、字体和其他资源分别核对版本、来源、许可与分发通知，不从顶层 Apache-2.0 或 MIT 声明推导整个资源包具有相同条款。Rust 侧适用上方限定的源码导入例外，其余依赖仍使用 registry；GUI 仍只经 Kit/Fast，不引入 GPL 应用代码。
-
-#297 的实际交付边界：`assets/drawio/viewer-static.min.js` 是 v32.6.10 发行 WAR 的官方只读 viewer 成员，SHA-256 为 `dfa1cfb4ef24320b67131405da88511e7baba48621ddd5260eea8ec5f6425928`；它包含 draw.io 图形引擎、shapes 与 stencils，但没有 `extensions.min.js`。固定发行没有公开 libavoid 的对应源码／binding／构建，也没有 ELK port 的公开精确源码，因此该文件不分发；MathJax、模板、`img/`、字体与 PlantUML 同样不在分发闭包。公共 `UPSTREAM.toml` 单独记录 assets 目录（引擎、shapes、stencils），`PROVENANCE.json` 记录 WAR 与成员的 SHA-256，并明确该成员与固定公开树 blob 不同、不能声称由公共树可复现。
-
-`drawio_engine` 只提供固定 viewer 的只读渲染，不把它扩展成通用浏览器：所有资源来自固定 manifest，Windows 由原生 `WebResourceRequested`、macOS 由 WKWebView 自定义 scheme handler 精确匹配，未知路径、跨源、导航、popup、下载、权限、脚本对话框和外部 drop 均被拒绝或明确报告；shell 与 engine 页面分别有严格 CSP，engine iframe 只允许 `allow-scripts allow-same-origin`。token／session／seq 由原生在导航完成后只注入顶层 shell，engine iframe 不持有 token；关闭、重载或替换文档会丢弃旧 surface 与 session。#298 之后同一 bridge 承载编辑：`engine-bridge` 在固定引擎的 Graph/Editor 上启用真实模型编辑、mxUndoManager 监听与系统剪贴板转换；文档内容只经会话作用域的 commit POST 回到 `DrawioDocument`（parse 拒绝则保留旧字节、同字节 sync 只推进 committed 代数），保存经 sync flush 等待已确认修订再写。撤销／重做、dirty、冲突、另存为与关闭仍由工作台文档权威负责；引擎无文件所有权，也不能把任意本机路径或网络资源引入会话。
-
-macOS 自定义协议回调需要 `Send + Sync`，因此仅纯 Rust 会话／序号／关闭状态与事件发送端放在 `Arc<parking_lot::Mutex<_>>` 中串行访问；原生 `WKWebView` 仍保留在主线程的 `Rc<RefCell<_>>` 内。协议响应、IPC、命令和关闭使用同一会话，释放锁后才执行原生脚本或销毁视图，不通过不安全的线程标记跨线程操作 WebView，也不放宽 origin／token／资源清单校验。
-
-#297 的边界是：Windows 直接 WebView2 宿主（`webview2-com 0.39.1`；`assets/windows/webview2/WebView2Loader.dll` 按 Microsoft WebView2 SDK 条款随构建 staged）已在隔离的普通产品窗口验收：固定引擎实际渲染多页 flow、AWS stencils、压缩 XML 和内嵌 `data:image/svg+xml`，页与缩放控件驱动真实页面；controller 使用 host-local bounds，截图不使用临时 Win32 reposition。内嵌 SVG 使用 draw.io 自身的 marker-less base64 约定（`data:image/svg+xml,<base64>`，引擎再规范化为 `;base64`）；带字面 `;base64` 的 style 会被 draw.io style parser 在分号处截断，属于非 draw.io 保存格式，不作为支持缺口。macOS 已有基于 wry `=0.57.2` 的真实 WKWebView 宿主源码（自定义 `lyrel` scheme、non-persistent store、CSP response headers、navigation/new-window/download/permission/drag 拒绝、IPC token 校验），但本机没有 macOS，实际运行／CI 证据尚未取得；真实远端、中文 IME、焦点、DPI、双平台与性能均未验收。headless 测试只证明资源哈希、请求策略、bridge 状态机与生产工作台文档语义，不能替代这些原生证据。
-
-以上为 #297 的历史引入与验收。当前 Windows MSVC 构建通过 `WebView2LoaderStatic.lib` 静态链接 SDK loader，并继续使用已安装的系统 WebView2 Runtime。[Windows SDK 许可与加载说明](https://github.com/dlivxpr/lyrel/blob/main/assets/windows/webview2/README.md)
-
-### 实现前提与验收证据
-
-共享入口和 Host 读取基础优先，其后依次完成位图／SVG、PDF／EPUB、CSV／结构化文本、SQLite／draw.io。顺序不缩减已确认范围；各格式的当前依赖、后台工作、wire 能力与验证边界以其实现条目和产品文档为准，不把早期设计评审当作运行证据。
-
-PDF 引擎的格式兼容、保真文本编辑模型、SQLite 的并发读取与 draw.io 的离线集成都是必须验证的技术前提。具体库版本、预算数字及发布资源在验证后确定，不在本节虚构已测结果。验收覆盖独立重开、原件完整性、Undo／Redo、本地／真实远端、两桌面平台和实际 UI；完整清单见产品文档，不以只读源码核对代替。
-
-## 桌面本地服务
-
-通知、本地化与用量账号属于桌面应用，不是远端工作区状态。
-
-- **通知历史：**`lyrel-ui-base` 记录应用收到的 Toast，最多保留 500 条；内存修改在 GPUI 事件循环串行执行，单一 writer 按同序原子写盘。窗口 shell 负责解析并打开通知来源；历史不是 daemon 事件日志，也不读取系统通知中心。
-- **本地化：**`lyrel-ui-base` 以 `L10nKey` 维护 `en`／`zh-CN`，`system` 只是选择模式。配置热重载按变化刷新窗口、菜单、快捷键与 Windows Explorer 动词，不用 PTY locale 决定界面语言。
-- **用量账号：**`ui::settings::usage` 的账号和 `lyrel-usage` 凭据域仅供桌面用量查询，与 SSH 凭据、远端 Host 和 agent 配置分离。
-
-## 修改位置与验证边界
-
-修改共享行为时先找领域所有者，再补消费者适配；不在另一个入口复制同一套实现。
-
-| 修改内容 | 源码入口 |
-| --- | --- |
-| 进程角色与桌面启动 | [`src/lib.rs::run`](https://github.com/dlivxpr/lyrel/blob/main/src/lib.rs)（[`src/main.rs`](https://github.com/dlivxpr/lyrel/blob/main/src/main.rs) 为薄 binary）、[`lyrel-server` 入口](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-server/src/main.rs) |
-| 会话值与持久化 | [`lyrel-protocol/src/core/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-protocol/src/core)、[`lyrel-core/src/core/machine/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-core/src/core/machine) |
-| Host 契约与执行 | [`lyrel-protocol/src/host/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-protocol/src/host)、[`lyrel-core/src/host/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-core/src/host)、[`lyrel-ui-base/src/host_ops.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-ui-base/src/host_ops.rs) |
-| PTY、pane 与 SSH 路由 | [`daemon/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-core/src/daemon) |
-| 窗口装配 | [`ui/app.rs`](https://github.com/dlivxpr/lyrel/blob/main/src/ui/app.rs)、[`ui/`](https://github.com/dlivxpr/lyrel/tree/main/src/ui) |
-| 终端连接、交互与绘制 | [`lyrel-terminal`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-terminal) |
-| 文档工作台、LSP 与 draw.io | [`lyrel-workbench-editor`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-workbench-editor) |
-| CLI 命令与依赖替换点 | [`lyrel-cli/src/`](https://github.com/dlivxpr/lyrel/tree/main/crates/lyrel-cli/src)，沿用 `Backend` trait |
-
-桌面只支持 Windows／macOS；Linux 保留 protocol、core、server、CLI、GUI-free 文档、insights 与 `lyrel-test-support`。协议修改触发桌面、Linux headless 和 server 产物验证；共享夹具触发桌面与 Linux headless 验证。Windows 使用已核验、配套分发的官方 ConPTY。依赖与平台选择见[安装指南](/getting-started/installation/)，编译成功不推导原生或跨平台行为通过。
-
-验证需匹配被修改的边界：共享行为使用对应 core／server／CLI 用例和真实 daemon／PTY 路径；GUI 行为还需实际窗口观察；Unix、Windows、macOS 与真实 SSH 的证据分别记录。历史工单中的测试计数、二进制身份、失败与未验证项保留在原记录，不作为当前源码已重新验收的声明。
-
-以下为 #266 的历史窄验证（Windows，真实 PTY → 隔离 daemon → 生产 `TerminalView`）。当前 glyph 局部消费者已移入 `lyrel-terminal`，测试命令改用 `-p lyrel-terminal --lib`；`native_terminal` 仍由根包运行。Windows 在 `--locked` 下通过 ConPTY wrapper 执行，夹具准备见[测试与验证](/developers/testing/)。
-
-- `pwsh scripts/cargo-windows.ps1 test -p lyrel-core --lib glyph_`：25 passed（PUA、reply 0/1/2、composite/hinted、64 KiB wire/decoded、abort、split APC、1024 FIFO、RIS、q 请求位置 glossary、真实 extract→consume 管线）。
-- `pwsh scripts/cargo-windows.ps1 test -p lyrel --lib glyph_consumer_real_pty`：1 passed（真实 q/r/c 回复字节、生产绘制 path/effective fg、replace/clear、raw codepoint）。
-- `pwsh scripts/cargo-windows.ps1 test -p lyrel --lib a_glyph_query`：2 passed（reader→view→Client71 单答案）。
-- `--features native-markdown-tests --test native_terminal glyph_native`：真实字体 coverage 与生产绘制入口；原生窗口像素、WSL 与真实 SSH 仍由父验收，不在本页记为通过。
-
-#270 的实际客户端后台检查点为 `c3d5eb53`：正式 `omp/18.20.0` 在隔离 HOME／profile 中无 prompt 启动，关闭 tools、LSP、extensions、skills、rules、context files 和标题生成；真实 PTY → daemon → rooted 生产消费者完成 support → bundle 注册 → coverage confirmation，并用默认主字体 `Hack` 将实际注册的 `U+F0311` 绘制为 1 条 path，1 passed／0 failed／0 ignored。harness 只发送终端回复，不向真实客户端注入 fixture 的 `SEND` 命令。此为后台消费者绘制证据，不是 Windows 原生窗口像素、OS DPI、最终组合、WSL 或真实 SSH 的完整单色验收，也不宣称 macOS 原生通过。
-
-去除临时诊断后的检查点 `3a5942b6`：`cargo fmt --check`、core `glyph_` 38 项、GUI `glyph_` 31 项均通过；GUI 的 2 项忽略分别为私有 PTY sender 和另行显式运行的真实 omp 用例。完整 `q/s + DA1` 排序与 controller render opt-in 替换均实际通过；随后真实 `omp/18.20.0` 单项再次通过，1 passed／0 failed／0 ignored。上述均为窄验证，不是完整 workspace 或原生窗口通过声明。
-
-Windows fixture 的初次 DA1 交换需与真实客户端一样完成 ConPTY 初始化：Microsoft 的 [`InputStateMachineEngine::ActionCsiDispatch`](https://github.com/microsoft/terminal/blob/main/src/terminal/parser/InputStateMachineEngine.cpp) 会将首条 DA1 回复用于宿主属性，而不送入应用 stdin。排序用例在初始化后仍将 `s`／`q` 与 DA1 放在同一 write 中，并精确比较两条真实回复及先后顺序，不通过延长超时或丢弃 sentinel 断言规避该平台行为。
-
+验证匹配改动边界：core／server／CLI 走真实对应路径，GUI 行为还需实际窗口观察。Windows、macOS、Linux headless 与真实 SSH 的结果分别记录，不能互相替代。
 
 <a id="spec-258-acceptance"></a>
-### #258：统一候选的验证边界
-
-2026-11-14 的产品验证使用冻结源码 `2c0fcd7d`：Windows workspace、独立无过滤 CLI E2E、WSL 原生 Linux 完整 features 的 headless workspace，以及真实 Windows→Linux SSH 恢复路径均已执行。Windows 本机另实际运行 `native_terminal`，3 passed／0 failed／0 ignored；该 runner 使用真实 OS 字体与生产绘制入口，但窗口和 display scale 仍由 test platform 驱动，不能代替实窗或系统 DPI 验收。
-
-同源隔离 Windows 实窗使用普通主字体 `Hack`，验证默认／declared Glyph、五种 size、width-two 的空白邻格与非空邻格回退、最后列裁切、替换／清除、主副屏切换、有效前景与字体 15→18 的缩放。真实滚轮进入保留阅读后，后台替换已获注册成功的 Glyph，冻结行仍显示旧方形；返回 live 后，同一 codepoint 显示新条形。未结束的 synchronized update 在既有 fail-safe 后实际绘制，显式 ESU 在 15 秒后才发送；此记录不声称在 150 ms 内截获旧帧。
-
-原始注册字节经 9 MiB 非滚动输出淘汰、Node producer 退出后，新的 GUI 进程在同一存活 daemon／pane 恢复注册；只重发普通 codepoint 文本，不重发定义。正式 `omp/18.20.0` 也在该原生窗口以隔离 profile、无 prompt、关闭 tools／LSP／discovery／标题生成启动，注册 bundle 并显示 `U+F0311`、`U+F12B7`；未调用模型。实际字体 path 证据与原生画面分别保留，不将安装过 Nerd Font 当成成功依据。
-
-后续提交至 `8fb1795d` 仅修正测试／验证接缝和记录，未改变上述生产代码。对应 [CI](https://github.com/dlivxpr/lyrel/actions/runs/43541885955) 全部必需 job 已成功；macOS 实际 checkout 为 `032a4e77`，library 3,106 passed／0 failed／37 ignored，原 inactive-main 图形压力用例明确通过，native terminal 3 项与 native Markdown 37 项均通过。该 CI 的自动化结果不改标为本机产品二进制版本，也不推导 macOS 实窗通过。
-
-同一候选已完成授权的实际系统缩放：单显示器 Q27G4Z 从 100% 改为 125%，等窗口完成 `WM_DPICHANGED` 后核验 Glyph 几何，再恢复 100%；没有重新注册 Glyph，也未留下系统缩放改动。
-
-OSC 22 另以真实 OS cursor 采样核验 `Hand`、`SizeWE`、`SizeNESW`，以及不支持名称、空请求、分片 reset、RIS 的安全回退。采样只计自有 GUI PID 的终端内容：选择、armed link、右键菜单与工作台 divider 覆盖应用请求；相邻 pane 不继承请求，TUI divider 可实际拖动，返回 shell 后恢复 `IBeam`。未打开测试链接，也未向用户实例输入。
-
-增强键盘原生 recorder 请求 flags `31`，有效回复为 `27`；方向键、F3、Ctrl+Q 与 Shift+Tab 均记录到 press 和配对 release。系统微软拼音实际显示 `zhong` 候选，Space 提交“中”后 PTY 只收到一次 `ESC[0;1;20013u`。随后 `zhong'wen` 预编辑期间没有 PTY 输入，Escape 取消后也没有泄漏文字或孤立 release。
-
-同一冻结候选另在真实 Windows pane 完成颜色／进度／鼠标组合：OSC 覆盖与查询样本的 ANSI-1、ANSI-2、默认前景和背景像素分别一致，颜色 producer 退出后背景仍保留，reset 后露出当前 Dark 默认；chrome 像素未变。光标色获得真实查询回复，但该轮 bar 的像素取点落入背景，不计为原生光标色通过。两个同标签页的真实 producer 分别验证 42%、非焦点 pane 错误优先、多任务不显示虚构百分比、单 pane clear 后保留另一 pane 的暂停 61%，正常退出后清除。
-
-随后在同一 `2c0fcd7d` 实窗以独立场景补测 OSC 12：查询返回 `rgb:ffff/0000/0000`，取得终端输入焦点后的 steady block caret 与独立背景参考色块，在保存截图中的取样均为 `[255,0,0]`，相邻终端背景为 `[24,24,26]`。原无光标或取点落空的截图仍保留为无效探针，不冒充产品失败；producer 正常退出并用 OSC 112 恢复默认，只关闭新增测试 pane。
-
-最大化并收起侧栏后，真实 pane 为 234×52：Ctrl 点击第 229 列得到 1005 UTF-8 press／release，坐标字段包含 `c4 85`；切换 1006 后，同位置 Alt 点击得到 `CSI < 8 ; 229 ; 8 M/m`。DECRQM 随生效编码从 `1005=1,1006=2` 切到 `1005=2,1006=1`，`1015=0` 始终如实拒绝。该列超过 legacy 上限 222，不将脚本建议的第 241 列写成实际点击位置；退出后恢复窗口大小和鼠标模式。
-
-真实 Neovim `0.12.6` 的 WSL TUI 在该 Windows ConPTY pane 中执行公开 `vim.tty.query`：`Co=256`、`RGB=8/8/8` 为正答，`Ms/TN/sixel/iterm2/cols/lines/Glyph/unknown` 为负答，共 10 组 PASS、无 FAIL。负答按客户端自身一秒期限回退；实际 `TERM=xterm-256color`、`TERM_PROGRAM=nil`，未冒充其他产品，也不是 `--headless` 或仅加载 Lua 的证明。
-
-新 GUI 的旧后端负例也经过实际产品路由和窗口：使用已有 local-stdio 入口，经只转发字节的私有 Windows bridge 与固定 host-key 的 OpenSSH 连接既有 Linux pane v18 服务。GUI 在创建 shell 前显示 `pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`；没有点击重试、安装或替换。旧 daemon PID `40673`、pane 数 `0`、control `16`、pane `18` 及 server hash 均未变，本机 daemon PID `15104` 的两个自有 pane 也保持存活。control 路径可连接不代表 pane 能力兼容；空 workspace／tab 的测试元数据不等于已启动远端 shell。
-
-尚缺同一候选的硬件持键 repeat 证据：自动化 `holdKeys` 的 0.8 秒与 2.2 秒输入都只产生一组 press／release，没有事件类型 `2`，不能当作系统自动连发通过。用户当前不便执行人工持键，要求保留该缺口。#258、#273 与 #278 仍未完成，PR 保持 draft；已有 headless held-event 回归、原生 press／release 与 IME 结果不替代缺失证据。macOS 实窗仍未验收。
-
-#### 独立审查后的修复候选
-
-`dff8666c` 修正两项生产所有权缺陷：绘制快照保留 Kitty placeholder 的占用身份，`width=2` Glyph 不再借用被隐藏为普通空格的邻格；daemon 仅向声明 `SubscribeGlyphRender` 的当前 controller 路由字体 coverage 查询，CLI／observer 的 `GlyphState` 投影凭证不再充当字体应答凭证。公开注册记录标为非穷尽，四个无调用包装已移除；不改变 wire kind、协议版本、字体权威或资源预算。
-
-冻结该候选后实际执行的窄验证如下；Windows 的两个 ignored 分别为私有 PTY sender 和需显式提供正式 omp 的用例，不计已执行。
-
-| 验证路径 | passed | failed | ignored |
-| --- | ---: | ---: | ---: |
-| Windows library `glyph_`（含生产消费者） | 32 | 0 | 2 |
-| WSL 原生 Linux、完整 features 的 core Glyph | 38 | 0 | 0 |
-| Unix 新 shell 不继承旧注册 | 1 | 0 | 0 |
-
-Windows 另完成格式检查与实际 app 构建，关键 GUI／core 输入在运行前后 SHA-256 相同；不可变 app SHA-256 为 `d02082173c117291dda77d1513719a916798f37b153697ecce0e5aea8bc3baad`。只正常关闭旧自有 GUI，再以新 GUI 附着原 daemon `15104` 与 pane `3`，没有重注册或重发场景：同一张方形 Glyph 在普通空白邻格前仍可借两格，在 placeholder 邻格前缩回一格。保存截图按同一区域量取纯红像素，普通空白前始终为 18，placeholder 前由 18 降为 8；这是下采样截图的墨迹跨度，不是逻辑列宽或 GPU 原始分辨率。producer 的注册与 draw 事件前后仍各一次，原键盘 recorder 所在 pane `1` 也持续存活。
-
-上述新候选窄验证不改标旧候选的完整 workspace／SSH／DPI／IME 记录；此前缺失的硬件 repeat 已按下方原生证据补齐，macOS 实窗仍不计已验。
-
-修复候选的 [CI 43560374362](https://github.com/dlivxpr/lyrel/actions/runs/43560374362) 已全部成功，PR HEAD 为 `dff8666c`，三个主平台实际 checkout 均为 synthetic merge `0dbd87c56f3d0ddb4969f9242348394b39ccdec9`。以下列出主套件与真实非零 CLI E2E；各项失败数均为零，`—` 表示该平台没有此桌面目标，ignored 不计通过。native runner 仍不能替代 macOS 实窗或物理持键。
-
-| CI 平台 | library passed／ignored | core passed／ignored | CLI E2E passed | native Markdown passed | native terminal passed |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Windows | 3,055／39 | 1,878／28 | 28 | 37 | 3 |
-| macOS | 3,107／37 | 2,012／28 | 29 | 37 | 3 |
-| Linux headless | — | 2,001／34 | 29 | — | — |
-
-硬件持键 repeat 最终在同一候选上实际完成：人工在 pane `1` 的 `kitty_keyboard_boundary.mjs events 31` recorder（有效 flags `27`）中两次真实按住 Space，PTY 依次收到 `ESC[32;1;32u` press、110 个与 45 个连续的 `ESC[32;1:2;32u` repeat（Kitty event type 2），各以 `ESC[32;1:3u` release 结束；此前 `holdKeys` 自动持键 0.8s／2.2s 均只有 press+release，从未产生 `:2` repeat 事件，不能替代此原生证据。原始事件流见 `final-native-2c0fcd7d/config/scrollback/1.bin` 与 `keyboard-hold-repeat-evidence.json`，实窗截图显示连续 `:2` repeat 后接单条 `:3` release。至此 #273／#278 的全部必需人工验收完成，仅剩 macOS 实窗为既定边界外。
+历史候选的测试计数、截图和未验证项保留在原 issue／PR，不在本页堆叠，也不作为当前源码已重新验收的声明。
 
 ## 相关架构决策记录
 
-以下 ADR 保存在仓库内部文档目录，不在本站发布；需要更深的历史理由时经 GitHub 查阅：
+- [ADR 0001：IME 与模糊](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
+- [ADR 0002：HTML 回环预览](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
+- [ADR 0003：结构化源码](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
+- [ADR 0004：LSP 与即时导航](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
+- [ADR 0005：GitHub Pages 文档站](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
 
-| ADR | 主题 |
-| --- | --- |
-| [ADR 0001](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md) | IME 预编辑期间的模糊策略 |
-| [ADR 0002](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md) | 经 Host 只读回环服务提供 HTML 预览 |
-| [ADR 0003](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md) | 代码编辑器上的结构化源码（control v25 受控 stdio 子进程的来源） |
-| [ADR 0004](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md) | LSP 与即时导航回退 |
-| [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md) | 文档站迁移到 GitHub Pages + Astro Starlight |
-
-完整目录见仓库的 [ADR 列表](https://github.com/dlivxpr/lyrel/tree/main/docs/adr)。
+构建与测试入口见[构建与开发](/developers/building/)和[测试与验证](/developers/testing/)。

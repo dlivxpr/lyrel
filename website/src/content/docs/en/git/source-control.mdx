@@ -40,7 +40,7 @@ With the cursor in the commit message box, press <kbd>⌘ ⏎</kbd> to commit. A
 
 Commit drafts are kept per **Host + worktree root**, not per pane or branch name. Switching checkouts, closing the tool tab, or a temporary disconnect does not actively delete drafts; quitting the app does not save them either.
 
-A submitted commit request does not mean the commit succeeded. The existing cleanup rule deletes the draft only when the original repository's HEAD has changed and the input box still holds the exact text that was sent; messages you keep editing during execution are preserved. Validation rejections and Git failures keep the message, and a failure also releases the cleanup state that waits for a HEAD change, so a later unrelated commit cannot accidentally clear the draft. Cancelling the amend confirmation neither closes amend mode nor starts draft cleanup. "Commit & Push/Sync" only continues after a successful commit; on failure or cancellation the follow-up steps do not run.
+A submitted commit request does not mean the commit succeeded. The existing cleanup rule deletes the draft only when the original repository's HEAD has changed and the input box still holds the exact text that was sent; messages you keep editing during execution are preserved. Validation rejections and Git failures keep the message, and a failure also releases the cleanup state that waits for a HEAD change, so a later unrelated commit cannot accidentally clear the draft.
 
 <a id="branches-and-remotes"></a>
 ## Branches and remotes
@@ -57,7 +57,7 @@ The sync button next to it pulls and then pushes; if the branch has no upstream 
 
 Search Everywhere's **Git** category also offers commit, stage, switch branch, new branch, and sync actions, and you can bind shortcuts to them in Settings.
 
-Hiding the SCM panel does not disable these global commands. After the last consumer leaves, worktree state and file decorations are still reclaimed; when a command needs state, it reads on demand in the background through the corresponding Host, for that command only — it does not re-acquire a resident cache or start watching. A failed read shows an error notification; once the Host connection instance has been replaced, stale reads cannot continue operating. Commit & Push/Sync still run in sequence, each step after the previous one succeeds.
+Hiding the SCM panel does not disable these global commands. After the last consumer leaves, worktree state and file decorations are still reclaimed; when a command needs state, it reads on demand in the background through the corresponding Host, for that command only — it does not re-acquire a resident cache or start watching. A failed read shows an error notification; once the Host connection instance has been replaced, stale reads cannot continue operating.
 
 <Aside type="caution">
   Checking out does not stash your changes for you. If a checkout would overwrite uncommitted changes in the working tree, git refuses the checkout; lyrel shows git's original refusal as a notification instead of bypassing the restriction.

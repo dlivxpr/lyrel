@@ -1,4 +1,6 @@
 ---
+import { Icon } from '@astrojs/starlight/components';
+import type { StarlightIcon } from '@astrojs/starlight/types';
 import { homeHref } from './home-links.mjs';
 
 interface Props {
@@ -7,35 +9,51 @@ interface Props {
 
 const { locale = 'zh' } = Astro.props;
 
-const copy = {
+interface SectionCard {
+  icon: StarlightIcon;
+  name: string;
+  line: string;
+  path: string;
+}
+
+const copyByLocale: Record<'zh' | 'en', { eyebrow: string; heading: string; cards: SectionCard[] }> = {
   zh: {
-    heading: '文档导航',
+    eyebrow: '文档栏目',
+    heading: '按需直达每一份文档。',
     cards: [
-      { name: '使用指南', line: '从安装到窗口、终端、编程 agent、远程开发与个性化设置。', path: '/guide/' },
-      { name: 'CLI', line: '用 lyrel 命令脚本化窗格、发送输入并编排 agent。', path: '/cli/' },
-      { name: '参考', line: '配置键、键盘快捷键、更新、隐私与故障排查。', path: '/reference/' },
-      { name: '开发者', line: '架构、构建、测试与协议演进。', path: '/developers/' },
+      { icon: 'open-book', name: '使用指南', line: '从安装到窗口、终端、编程 agent、远程开发与个性化设置。', path: '/guide/' },
+      { icon: 'laptop', name: 'CLI', line: '用 lyrel 命令脚本化窗格、发送输入并编排 agent。', path: '/cli/' },
+      { icon: 'information', name: '参考', line: '配置键、键盘快捷键、更新、隐私与故障排查。', path: '/reference/' },
+      { icon: 'puzzle', name: '开发者', line: '架构、构建、测试、协议演进与贡献规范。', path: '/developers/' },
     ],
   },
   en: {
-    heading: 'Documentation',
+    eyebrow: 'Documentation',
+    heading: 'Jump straight to what you need.',
     cards: [
-      { name: 'Guide', line: 'From installation to window, terminal, coding agents, remote development, and customization.', path: '/guide/' },
-      { name: 'CLI', line: 'Script panes, send input, and orchestrate agents with the lyrel command.', path: '/cli/' },
-      { name: 'Reference', line: 'Configuration keys, keyboard shortcuts, updates, privacy, and troubleshooting.', path: '/reference/' },
-      { name: 'Developers', line: 'Architecture, building, testing, and protocol evolution.', path: '/developers/' },
+      { icon: 'open-book', name: 'Guide', line: 'From installation to window, terminal, coding agents, remote work, and customization.', path: '/guide/' },
+      { icon: 'laptop', name: 'CLI', line: 'Script panes, send input, and orchestrate agents with the lyrel command.', path: '/cli/' },
+      { icon: 'information', name: 'Reference', line: 'Configuration keys, keyboard shortcuts, updates, privacy, and troubleshooting.', path: '/reference/' },
+      { icon: 'puzzle', name: 'Developers', line: 'Architecture, building, testing, protocol evolution, and contributing.', path: '/developers/' },
     ],
   },
-}[locale];
+};
+const copy = copyByLocale[locale];
 ---
 
 <section class="lh-section">
-  <h2 class="lh-h">{copy.heading}</h2>
+  <div class="lh-section-head">
+    <p class="lh-eyebrow">{copy.eyebrow}</p>
+    <h2 class="lh-h-display">{copy.heading}</h2>
+  </div>
   <div class="lh-sections-grid">
     {
       copy.cards.map((card) => (
         <a class="lh-section-card" href={homeHref(locale, card.path)}>
-          <span class="lh-section-card-name">{card.name}</span>
+          <span class="lh-section-card-head">
+            <Icon name={card.icon} size="1rem" />
+            <span class="lh-section-card-name">{card.name}</span>
+          </span>
           <span class="lh-section-card-line">{card.line}</span>
         </a>
       ))

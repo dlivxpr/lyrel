@@ -28,7 +28,7 @@ Right-click a row for **Copy**, **Paste**, **Edit** (**Open** for directories), 
 
 While the "Files" tab is visible, the browser re-reads the current directory in the background roughly every two seconds along the existing transfer polling; creations, renames, and deletions by the remote shell, agents, or other processes are reflected automatically with no manual refresh. Slow connections stretch the refresh interval, and a single poll never stacks up multiple directory requests.
 
-Background checks show no navigation loading state and never reset the scroll position; while you are editing a file name or path, updates are deferred and your input is preserved. An unchanged directory triggers no redraw; a failed read keeps the old listing and later polls keep checking. After closing or hiding the "Files" tab, switching panes, navigating to another directory, or reconnecting, stale requests cannot overwrite the current directory; the panel's own creations, renames, deletions, and completed uploads still refresh immediately.
+Background checks show no navigation loading state and never reset the scroll position; while you are editing a file name or path, updates are deferred and your input is preserved. An unchanged directory triggers no redraw; a failed read keeps the old listing and later polls keep checking.
 
 <a id="editing"></a>
 ## Editing

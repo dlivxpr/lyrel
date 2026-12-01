@@ -7,8 +7,7 @@ sidebar:
 
 import { Aside } from '@astrojs/starlight/components';
 
-lyrel provides an editor at the shell prompt. Nothing to install, no plugins to load
-— as long as a supported shell starts in the pane, the prompt gains the features below.
+lyrel provides an editor at the shell prompt. Nothing to install, no plugins to load — as long as a supported shell starts in the pane, the prompt gains the features below.
 
 This layer takes over input only at the shell prompt. While a foreground agent is running (including TUIs that use the main screen rather than the alternate screen),
 arrow keys, characters, and IME commits go straight to the program; for example, omp's ask popup uses <kbd>↑</kbd>／<kbd>↓</kbd>
@@ -55,8 +54,7 @@ As you type, a gray suggestion from history appears ahead of the caret, completi
 | Keep typing | Narrow the suggestion's match |
 | Type anything that doesn't match | The suggestion disappears |
 
-Suggestions come straight from your existing shell history — no separate database to build up first,
-and history persists across sessions and restarts.
+Suggestions come straight from your existing shell history — no separate database to build up first, and history persists across sessions and restarts.
 
 <a id="tab-completion-with-descriptions"></a>
 ## Tab completion with descriptions
@@ -85,14 +83,12 @@ While a remote directory listing is in progress, a waiting hint is shown; a list
 
 `view/completion_adapter.rs` keeps the GPUI task scheduling, menu presentation, and window side effects on `TerminalView`, while `PromptInput` coordinates keys and text input; the adapter creates no new entity, lock, or completion state. Async results are handed to the completion owner for judgment via the current Host/directory context and request generation — the waiting state of a new request must not be cleared before judging whether a result is stale. `terminal/input.rs` continues to handle only keyboard-protocol encoding and the IME-yield determination; platform input registration still uses the same pane entity and the current frame's candidate-window geometry.
 
-The targeted tests and native smoke after the responsibility migration are executed centrally on the integration branch; they cannot be recorded as passed before they actually run. Native acceptance uses an isolated dev configuration: in a real shell, type a path with multiple candidates, select one, press Enter to accept, keep typing, and confirm the whole line is preserved and not yet executed; then submit and check the shell received the complete command. During a slow remote listing, edit, cancel, switch directory/Host, and complete again in turn, confirming that late successes or failures can neither replace new suggestions nor resurrect old errors; check the successful-empty listing, the failure hint, and dismissing the hint with the next keystroke separately.
+The targeted tests and native smoke after the responsibility migration are executed centrally on the integration branch; they cannot be recorded as passed before they actually run. During a slow remote listing, edit, cancel, switch directory/Host, and complete again in turn, confirming that late successes or failures can neither replace new suggestions nor resurrect old errors; check the successful-empty listing, the failure hint, and dismissing the hint with the next keystroke separately.
 
 <a id="syntax-highlighting"></a>
 ## Syntax highlighting
 
-As you type, the parts of the command line are colored in real time: commands, options, arguments, paths,
-quoted strings, operators, and comments. It is a fast lexer,
-not a shell parser — it never changes what actually runs.
+As you type, the parts of the command line are colored in real time: commands, options, arguments, paths, quoted strings, operators, and comments. It is a fast lexer, not a shell parser — it never changes what actually runs.
 
 <a id="line-editing"></a>
 ## Line editing
@@ -114,10 +110,7 @@ Everything readline does still works — this layer builds on top of it rather t
 <a id="typing-with-an-ime"></a>
 ## Typing with an IME
 
-Input methods for pinyin, kana, Korean, and the like work in the pane the same way as in a text field:
-the preedit is shown directly at the caret, and only confirmed text reaches the program.
-Switching to another input area cancels the uncommitted preedit of the original area; to keep the text, confirm the candidate in the original area first,
-then move focus. Uncommitted candidates are not carried over as text for the new input field.
+Input methods for pinyin, kana, Korean, and the like work in the pane the same way as in a text field: the preedit is shown directly at the caret, and only confirmed text reaches the program. Switching to another input area cancels the uncommitted preedit of the original area; to keep the text, confirm the candidate in the original area first, then move focus.
 
 Which handler receives a key is decided by two rules:
 
@@ -128,11 +121,7 @@ Which handler receives a key is decided by two rules:
   the report-all-keys mode of the kitty keyboard protocol, the input method yields,
   so the program receives the raw input.
 
-After a program exits abnormally, lyrel clears leftover Kitty keyboard state on the main and alternate screens
-once its own shell integration confirms the command ended or the daemon confirms the prompt returned,
-so the next program does not inherit the old Escape/Ctrl+C encoding.
-Reattaching a pane restores by the same command boundaries; keyboard modes the program renegotiates afterwards remain in effect.
-Generic OSC 133 marks in an ordinary TUI or a copied transcript do not by themselves clear the keyboard state of a running program.
+After a program exits abnormally, lyrel clears leftover Kitty keyboard state on the main and alternate screens once its own shell integration confirms the command ended or the daemon confirms the prompt returned, so the next program does not inherit the old Escape/Ctrl+C encoding. Reattaching a pane restores by the same command boundaries; keyboard modes the program renegotiates afterwards remain in effect. Generic OSC 133 marks in an ordinary TUI or a copied transcript do not by themselves clear the keyboard state of a running program.
 
 ### Negotiated key events
 
@@ -157,8 +146,7 @@ Rendering CJK text well is a separate topic — see
 <a id="multi-line-commands"></a>
 ## Multi-line commands
 
-Whether a command wraps automatically or you split it across lines yourself, it can be edited in place.
-The grid shifts to keep the caret visible instead of scrolling the whole screen away.
+Whether a command wraps automatically or you split it across lines yourself, it can be edited in place. The grid shifts to keep the caret visible instead of scrolling the whole screen away.
 
 When the prompt itself takes up most of the line — say, a deep working directory or a busy theme —
 input starts on the next line instead, using the pane's full width.
@@ -177,7 +165,7 @@ The newline key can be rebound as `InsertNewline` in **Settings → Keybindings*
 <a id="which-shells"></a>
 ## Which shells are supported
 
-Lyrel enables prompt integration in zsh, Bash, fish, PowerShell, and WSL shells that meet the injection conditions, and also supports local Nushell. Remote Nushell, elvish, and xonsh can run in panes, but Lyrel does not auto-inject prompt integration for them. Auto-injection is likewise skipped when you configure shell startup arguments yourself.
+Lyrel enables prompt integration in zsh, Bash, fish, PowerShell, and WSL shells that meet the injection conditions, and also supports local Nushell. Remote Nushell, elvish, and xonsh can run in panes, but Lyrel does not auto-inject prompt integration for them.
 
 The integration also reports the working directory, each command's exit code, and where the prompt starts —
 the sidebar's branch information, the "command finished" notification, and `lyrel procs` are all built on top of this.
@@ -218,8 +206,7 @@ What you keep is everything the shell integration reports: prompt boundaries, wo
 the "command finished" notification, the sidebar's branch information, and `lyrel procs`.
 This setting changes who owns line editing, not the integration itself.
 
-The setting applies immediately to already-open panes — no restart needed;
-a command line you have half typed is handed to the shell rather than discarded.
+The setting applies immediately to already-open panes — no restart needed; a command line you have half typed is handed to the shell rather than discarded.
 
 <Aside type="tip">
   Use this setting if you value the shell's own history traversal — shared history across panes,

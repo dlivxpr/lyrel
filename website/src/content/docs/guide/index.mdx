@@ -5,20 +5,46 @@ sidebar:
   label: 概览
 ---
 
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
 使用指南按主题组织 Lyrel 的日常使用文档，覆盖从安装到窗口、终端、编程 agent、远程开发、Git 与个性化设置的完整内容。
 
 ## 开始使用
 
-- [简介](/introduction/)——Lyrel 是什么，有何不同。
-- [安装](/getting-started/installation/)——macOS、Windows 桌面安装与源码构建。
-- [首次启动](/getting-started/first-launch/)——开始工作前值得调整的几项设置。
-- [核心概念](/getting-started/concepts/)——机器、工作区、标签页、窗格与后台服务器。
+<CardGrid>
+  <Card title="简介" icon="open-book">
+    Lyrel 是什么、为什么会话不随窗口关闭，以及与普通终端的差异。[阅读简介 →](/introduction/)
+  </Card>
+  <Card title="安装" icon="download">
+    macOS、Windows 桌面安装、Linux headless server 与源码构建。[开始安装 →](/getting-started/installation/)
+  </Card>
+  <Card title="首次启动" icon="rocket">
+    花几分钟调好 shell、字体、主题与快捷键。[首次配置 →](/getting-started/first-launch/)
+  </Card>
+  <Card title="核心概念" icon="clock">
+    机器、工作区、标签页、窗格与后台 Session Daemon。[理解模型 →](/getting-started/concepts/)
+  </Card>
+</CardGrid>
 
-## 更多主题
+## 日常工作流
 
-- [窗口与分屏](/window/tabs-and-splits/)——组织标签页、窗格与侧面板。
-- [终端输入](/terminal/prompt/)——提示符、补全、历史与剪贴板。
-- [编程 agent](/agents/overview/)——状态、会话与编排。
-- [远程开发](/remote/workspaces/)——SSH、SFTP、转发与远程工作区。
-- [Git 工作流](/git/source-control/)——更改、内容感知 Diff 与工作树。
-- [个性化设置](/customization/settings/)——主题、字体与快捷键。
+<CardGrid>
+  <Card title="窗口与分屏" icon="window">
+    组织标签页、分屏窗格、随处搜索与右侧面板。[查看窗口 →](/window/tabs-and-splits/)
+  </Card>
+  <Card title="终端输入" icon="pen">
+    命令提示符、历史建议、剪贴板、链接与滚动行为。[查看终端 →](/terminal/prompt/)
+  </Card>
+  <Card title="编程 agent" icon="comment-alt">
+    实时状态追踪、需要介入时的通知、会话恢复与多窗格编排。[查看 agent →](/agents/overview/)
+  </Card>
+  <Card title="远程开发" icon="server">
+    原生 SSH、SFTP、端口转发与远端原生工作区。[查看远程 →](/remote/workspaces/)
+  </Card>
+  <Card title="Git 工作流" icon="code-branch">
+    源代码管理面板、内容感知 Diff 与工作树操作。[查看 Git →](/git/source-control/)
+  </Card>
+  <Card title="个性化设置" icon="setting">
+    配置项、主题配色、字体排印与键盘快捷键。[查看设置 →](/customization/settings/)
+  </Card>
+</CardGrid>

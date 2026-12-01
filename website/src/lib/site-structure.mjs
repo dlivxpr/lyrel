@@ -30,6 +30,7 @@ export function siteUrl(path = '/') {
  * `prefixes` lists the locale-less route prefixes owned by the section and
  * is used by the verifier to assert per-section sidebar isolation.
  */
+/** @type {{id: string, dir: string, icon: import('@astrojs/starlight/types').StarlightIcon, label: string, en: string, prefixes: string[]}[]} */
 export const SECTIONS = [
   {
     id: 'guide',
@@ -42,7 +43,7 @@ export const SECTIONS = [
   {
     id: 'cli',
     dir: 'cli',
-    icon: 'terminal',
+    icon: 'laptop',
     label: 'CLI',
     en: 'CLI',
     prefixes: ['cli'],

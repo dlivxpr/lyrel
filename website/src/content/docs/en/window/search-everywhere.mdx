@@ -47,7 +47,7 @@ Every action can be found by its name in any language lyrel supports, so an Engl
 
 The **Sessions** tab queries the native history on the Host the current workspace belongs to. For sources and support coverage, see the [agents overview](/en/agents/overview/#which-agents).
 
-Sessions appear under the name you or the agent gave them; without one, they show the question you originally asked, along with the working directory, branch, and last-used time. Subagent sessions, archived sessions, and sessions that never received a prompt are not shown. Search matches the title, directory, branch, and session ID.
+Sessions appear under the name you or the agent gave them; without one, they show the question you originally asked, along with the working directory, branch, and last-used time. Subagent sessions, archived sessions, and sessions that never received a prompt are not shown.
 
 On <kbd>⏎</kbd>, Lyrel first focuses a pane already confirmed to be running that same session. If a session with the same ID is open but its storage identity cannot be confirmed, the reason is shown and the resume stops. When a launch is needed, an idle Shell on the same Host in the same directory with no pending input can be reused; otherwise a pane is created on the right. If the session directory is unavailable, the reason is reported.
 
@@ -57,7 +57,7 @@ On <kbd>⏎</kbd>, Lyrel first focuses a pane already confirmed to be running th
 - **Copy session ID**
 - **Remove from list** — hides the row (kept in `hidden_agent_sessions` in `config.json`); the agent's own history files are untouched
 
-Resuming in a remote workspace keeps using the owning Host and requires the remote server to support the corresponding session capability. Forking is offered only for supported agents and opens in a new tab on the owning Host. Search loads sessions per source in the background, so results from different sources may arrive in turn.
+Resuming in a remote workspace keeps using the owning Host and requires the remote server to support the corresponding session capability. Forking is offered only for supported agents and opens in a new tab on the owning Host.
 
 <a id="connecting-to-a-host"></a>
 ## Connecting to a host

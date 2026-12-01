@@ -101,8 +101,7 @@ This switch does the same job as Ghostty's `font-thicken` and iTerm2's thin-stro
   A cell is exactly one advance width of the primary font, and wide characters (CJK) are pinned to exactly two cells. These characters fill their slots seamlessly only when the ideograph advance of the CJK fallback font is **exactly twice** the Latin advance of the primary font.
 </Aside>
 
-The bundled Hack has an advance of 0.60205em, so a double-cell slot is 1.2041em wide; every system-bundled CJK font (Microsoft YaHei, PingFang SC, Noto Sans CJK) has an advance of 1.0em.
-Those glyphs are left-aligned within their slots, leaving a gap of about 0.2em to the right of each character.
+The bundled Hack has an advance of 0.60205em, so a double-cell slot is 1.2041em wide; every system-bundled CJK font (Microsoft YaHei, PingFang SC, Noto Sans CJK) has an advance of 1.0em. Those glyphs are left-aligned within their slots, leaving a gap of about 0.2em to the right of each character.
 
 [Maple Mono NF CN](https://github.com/subframe7536/maple-font) is in the desktop platforms' default fallback chain for exactly this reason: its Latin advance is 0.6em and its CJK advance 1.2em, matching Hack's double-cell slots precisely. It comes first in the Windows fallback chain; on macOS it sits after Menlo and Hasklug, which cover Latin text and Nerd Font glyphs first. It is referenced by name only, not bundled (about 20 MB per weight) — once installed, lyrel picks it up automatically with no configuration change.
 
