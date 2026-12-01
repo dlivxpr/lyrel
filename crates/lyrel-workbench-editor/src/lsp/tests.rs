@@ -2574,7 +2574,9 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
             let panel = cx.new(|cx| {
                 let mut p = EditorPanelState::new(window, cx);
                 p.set_auto_save_delay(Duration::from_millis(40));
-                p.set_format_on_save_timeout(Duration::from_millis(80));
+                // Give step 2 plenty of headroom under loaded CI runners; step 3
+                // tightens this to 80ms right before testing timeout fallback.
+                p.set_format_on_save_timeout(Duration::from_secs(5));
                 p
             });
             let indent = lyrel_document::text::detect_indent("fn a(){}\n", "rust");
@@ -2670,15 +2672,7 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
             });
         })
         .unwrap();
-    let fmt_req = loop {
-        cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/formatting" {
-                break msg;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let fmt_req = wait_for_method(cx, &mut srv, "textDocument/formatting");
     srv.respond_ok(
         fmt_req["id"].clone(),
         json!([{
@@ -2703,19 +2697,12 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
                 s.replace_text_in_range(Some(0..len), "fn d(){}\n", window, cx);
             });
             panel.update(cx, |panel, cx| {
+                panel.set_format_on_save_timeout(Duration::from_millis(80));
                 panel.save(buf_id, false, &root, window, cx);
             });
         })
         .unwrap();
-    let _timeout_req = loop {
-        cx.run_until_parked();
-        if let Some(msg) = srv.try_next() {
-            if msg["method"] == "textDocument/formatting" {
-                break msg;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let _timeout_req = wait_for_method(cx, &mut srv, "textDocument/formatting");
     // Intentionally do NOT respond — wait for bounded timeout (80ms) to expire.
     // Note: LspClient::request_inner uses `smol::Timer::after(timeout)` (real wall clock),
     // so pump_until waits ~80ms real time for the fallback write.
