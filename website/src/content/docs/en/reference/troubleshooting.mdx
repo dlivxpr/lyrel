@@ -1,0 +1,178 @@
+---
+title: "Troubleshooting"
+description: "Common problems and what they actually mean."
+sidebar:
+  order: 6
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<a id="start-here"></a>
+## Start here
+
+```bash
+lyrel doctor
+```
+
+One table shows whether the server is reachable, whether its protocol matches this binary, the three environment variables, PID/uptime/panes, and the number of machine connections. Most of the problems below can be narrowed down from this table.
+
+<a id="lyrel-command-not-found"></a>
+## `lyrel: command not found`
+
+The app adds the CLI to PATH on first launch. If the command is not found:
+
+- Check that **Settings → Integrations → Install the lyrel command to PATH** is on.
+- On Unix, it creates a symlink in a directory your PATH already includes, trying `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/bin`, `~/.cargo/bin`; if PATH contains none of them, add one.
+- On Windows, the install directory is appended to the user PATH; open a new shell for it to take effect.
+- A `lyrel` you installed yourself is never replaced, so an older copy earlier on PATH wins.
+
+Inside a lyrel pane the command always works, because panes inherit the app's environment.
+
+<a id="the-server-is-unreachable"></a>
+## The server is unreachable
+
+`lyrel doctor` reports this, and the GUI cannot open panes.
+
+Start the server with `lyrel server start`. If you are an agent or a script, **do not do this** — tell the user instead. Starting a server the user did not ask for changes what their GUI connects to.
+
+Read the logs:
+
+```bash
+lyrel server logs
+```
+
+The log level defaults to `info`; no environment variable is needed. `lyrel.log` records UTC dates, process role/PID, version, daemon lifecycle and recovery attempts, pane lifecycle, and persistence failures. Identical consecutive messages are logged at most five times per 30 seconds; when the next different message appears or the next time window begins, the number of suppressed messages is reported. `crash.log` keeps Rust panic backtraces, and `daemon-stderr.log` records the background server's stderr in size-bounded chunks.
+
+Each log keeps three numbered archives (`.1` is the newest). The run and stderr logs rotate at 4 MiB; the panic log rotates at 256 KiB. On Unix, new log files are accessible only to the current user. The files live in the config directory currently in effect. The config directory resolves as `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default; Unix defaults to `~/.config/lyrel`, Windows to `%APPDATA%\lyrel`. When troubleshooting a restart problem, include the archived logs as well.
+
+Set `LYREL_LOG=debug` or `trace` **before starting the app/server** for more detailed diagnostics; `LYREL_LOG=off` disables the run and stderr logs (panic reporting stays on). `RUST_LOG` is the fallback and accepts the same simple levels, not module filter expressions. An invalid or empty value falls back to `info`. Diagnostic logs never record terminal input/output or environment dumps. Error messages, paths, and library stderr may still contain private information, though — review logs before sharing them.
+
+A failed handshake no longer automatically terminates a daemon that still holds the server lock. It reports that the server is still running; wait a moment and retry. An explicit background-server restart still ends its sessions.
+
+<a id="panes-came-back-empty"></a>
+## Restored panes came back empty
+
+A crash, `kill -9`, or a system restart kills the shell — that part is unavoidable. But the *screen contents* should come back: lyrel saves a bounded tail of each pane's output (256 KiB) and hands it to the pane reopened with the same ID.
+
+That content can be restored only once. If a pane is restored, then closed, then opened again, there is nothing left to restore the second time. This is by design, not a bug.
+
+Sessions holding only a prompt, terminal control sequences, or blank content do not save an old screen and show no "restored" separator; the tab layout is still kept and a new shell starts. Real command output — valid content that was displayed without going through command submission — remains restorable; the presence of historical commands is not used as a substitute for output.
+
+<a id="the-background-server-is-still-running-build"></a>
+## "The background server is still running &lt;build&gt;"
+
+lyrel updated in place, so the app is new, but the panes are still served by the previous build. Restarting the server activates the new build and **ends every process in every pane**. There is no rush — wait until the panes are idle.
+[Updates →](/reference/updates/)
+
+<a id="a-remote-machine-will-not-connect"></a>
+## A remote machine will not connect
+
+| Message | Meaning |
+|---|---|
+| *"running an old lyrel server that this copy cannot talk to"* | The remote server predates the protocol version this client uses. Let lyrel update it — this ends every session on that machine. |
+| *"running a newer lyrel server than this copy"* | Update your local lyrel, or replace the remote server. |
+| *"answered, but not as a lyrel server"* | Something else is listening, or that binary is not the program lyrel expects. |
+| *"lyrel no longer has a way to reach &lt;machine&gt;"* | The SSH connection dropped. Reconnect from the switcher. |
+
+`lyrel -m <machine>` by design never opens a new connection — it uses a connection the local server already holds. Connect from the GUI first.
+
+<a id="-or--r-is-not-doing-what-i-expect"></a>
+## <kbd>⇥</kbd> or <kbd>⌃ R</kbd> is not doing what I expect
+
+Both have their own switches; when off, the key goes straight back to the shell:
+
+- **Settings → Terminal → Prompt & Command History → Tab Completion**
+- **Settings → Terminal → Prompt & Command History → Command History Search**
+
+If they do nothing at all in some pane, that pane's shell most likely has no [shell integration](/reference/shell-integration/). Shells like elvish and xonsh run fine but do not get the prompt layer.
+
+<a id="the-directory-stopped-following-my-shell"></a>
+## The directory stopped following my shell
+
+The file panel, new split panes, and the sidebar's repository grouping all follow the directory the pane's shell reports (`OSC 7`). If you keep running `cd` yet the pane stays in the same directory, something in the pane is not reporting it.
+
+A common cause is starting another shell by hand. lyrel injects [shell integration](/reference/shell-integration/) only into the shell it started for the pane — nothing else: running `zsh` at a bash prompt gives that nested shell no integration. Locally you usually cannot tell, because oh-my-zsh reports the directory itself, but its working-directory reporter sits at the end of `lib/termsupport.zsh`, after this code:
+
+```zsh
+if [[ -n "$INSIDE_EMACS" || -n "$SSH_CLIENT" || -n "$SSH_TTY" ]]; then
+  return
+fi
+```
+
+So over SSH, sshd sets those variables, the file stops loading right there, and the directory reporter is never defined; only the title hook above that line still runs. A nested zsh on a remote host then reports its directory to neither side, and the pane keeps showing wherever the outer shell was.
+
+**Make it the shell lyrel starts.** On the remote host:
+
+```sh
+chsh -s /bin/zsh      # then reconnect
+```
+
+lyrel asks the host for `$SHELL` on connect and bootstraps *that* shell. That is what moves the integration into your zsh, with oh-my-zsh still working alongside it. Starting `zsh` from a login script, or `exec zsh` from `.bashrc`, does not help: both run after the shell lyrel set up, or replace it outright.
+
+**Or report the directory yourself.** If you cannot change the login shell, add the following to the remote `~/.zshrc`. It restores directory tracking only — not prompt marks or command status:
+
+```zsh
+# Report the working directory to lyrel (OSC 7).
+autoload -Uz add-zsh-hook
+__lyrel_cwd() { printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "${PWD//\%/%25}" }
+add-zsh-hook precmd __lyrel_cwd
+```
+
+It is also safe to keep afterwards: when lyrel *does* provide integration for that shell, the two hooks simply report the same directory twice. The bash equivalent uses `PROMPT_COMMAND`:
+
+```bash
+__lyrel_cwd() { printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "${PWD//%/%25}"; }
+PROMPT_COMMAND="__lyrel_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+```
+
+A pane that never reports its directory can also have two other causes:
+
+- **The shell is outside lyrel's integration coverage.** Locally, injection supports zsh, bash, fish, PowerShell, and nushell; over SSH, zsh, bash, and fish. If the remote host's `$SHELL` is something else, no bootstrap runs and nothing is reported.
+- **You gave the shell custom arguments in `shell` or a `custom_shells` entry**, which turns injection off by design.
+
+Where lyrel can see the pane's processes, it falls back to reading the foreground process's working directory. That is why an unintegrated shell in a **remote workspace** usually keeps up. But the fallback polls and samples only while the pane produces output, so after a `cd` it may not update until the pane prints again. **SSH panes** (processes on the far side) and local panes on **Windows** have no such fallback.
+
+<a id="-b-types--instead-of-moving-a-word"></a>
+## <kbd>⌥ B</kbd> types `∫` instead of moving a word
+
+That is macOS's default behavior. Turn on **Settings → Keyboard & Mouse → Keyboard → Use Option (⌥) as Meta**.
+
+<a id="cjk-characters-have-a-gap-on-the-right"></a>
+## CJK characters have a gap on the right
+
+Your CJK fallback font advances at 1.0em per character while the primary font is 0.60205em, so the glyphs cannot fill the two columns they occupy. Install [Maple Mono NF CN](https://github.com/subframe7536/maple-font) — it already sits at the front of the fallback chain and matches Hack exactly — or change the primary font.
+[Full explanation →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/fonts.mdx#cjk-and-the-two-column-grid)
+
+<a id="a-theme-in-my-themes-folder-is-not-showing-up"></a>
+## A theme in my themes folder is not showing up
+
+Settings lists the theme and the reason under **Not loaded from the themes folder**. Usually a required key is missing: `background`, `foreground`, `accent`, and `ansi` are all required, and `ansi` must contain eight `normal` entries and eight `bright` entries.
+
+<a id="my-configjson-edits-did-nothing"></a>
+## My `config.json` edits did nothing
+
+If the file cannot be parsed, lyrel starts with the default configuration and keeps the original as `config.json.corrupt` — check whether that file exists. Otherwise, note that:
+
+- Out-of-range numbers are **clamped into the valid range**, not applied as written.
+- Unrecognized enum values fall back to the default and log a message.
+- `scrollback_limit` applies to **new** panes only.
+- Unknown action names in `keybindings` are skipped with a warning.
+
+<a id="selecting-text-inside-vim--less-selects-the-apps-own-thing"></a>
+## Selecting text inside vim / less selects the app's own thing
+
+Hold <kbd>⇧</kbd> while dragging to keep the gesture local, or turn off **Settings → Keyboard & Mouse → Mouse → Report mouse events to applications**.
+
+<a id="lyrel-capture---head--1-printed-a-rust-panic"></a>
+## `lyrel capture … | head -1` printed a Rust panic
+
+That is how old builds behaved when the read end went away. The data you asked for was still delivered. With such a build, redirect to a file first and take the part you need from the file instead of piping into `head`. Current builds exit `141` on Unix, exactly like `cat`.
+
+<a id="still-stuck"></a>
+## Still stuck
+
+<CardGrid>
+  <Card title="Report an issue" icon="github">
+    [Include the output of `lyrel doctor` and your platform.](https://github.com/dlivxpr/lyrel/issues/new)
+  </Card>
+</CardGrid>
