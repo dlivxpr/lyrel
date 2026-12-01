@@ -322,6 +322,56 @@ pub fn open_named_workspace_from_cli(cx: &mut App, workspace: WorkspaceId) {
     }
 }
 
+/// Opens a workspace created on a connected remote machine (`lyrel -m <machine>
+/// new --open`) in the local desktop GUI when no GUI is running on the remote
+/// host itself (#533).
+pub fn open_remote_workspace_from_cli(
+    cx: &mut App,
+    machine_key: &str,
+    remote_workspace: WorkspaceId,
+) {
+    let Some(target) = resolve_remote_target_for_machine(machine_key) else {
+        log::warn!("ignoring remote GuiOpen for unrecognized machine key '{machine_key}'");
+        return;
+    };
+    let client_workspace = WorkspaceStore::claim_remote(
+        cx,
+        lyrel_core::core::session::RemoteRef::new(target, remote_workspace),
+    );
+    crate::ui::remote_workspace::RemoteLinks::ensure_running(cx);
+    open_named_workspace_from_cli(cx, client_workspace);
+}
+
+fn resolve_remote_target_for_machine(
+    machine_key: &str,
+) -> Option<lyrel_core::core::session::RemoteTarget> {
+    if let Some(target) = crate::ui::remote_connect::origin_target(machine_key) {
+        return Some(target);
+    }
+    if let Some(distro) = machine_key.strip_prefix("wsl:") {
+        if !distro.is_empty() {
+            return Some(lyrel_core::core::session::RemoteTarget::Wsl {
+                distro: distro.to_string(),
+            });
+        }
+        return None;
+    }
+    if machine_key.contains('|') {
+        return None;
+    }
+    let (user, rest) = machine_key.split_once('@')?;
+    let (host, port) = rest.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    if user.is_empty() || host.is_empty() {
+        return None;
+    }
+    Some(lyrel_core::core::session::RemoteTarget::Direct {
+        user: user.to_string(),
+        host: host.to_string(),
+        port,
+    })
+}
+
 pub fn open_from_cli(cx: &mut App, path: Option<std::path::PathBuf>) {
     // Only the GUI process knows which of its windows was focused most recently.
     // The daemon deliberately routes to a process, then leaves window selection
@@ -1396,5 +1446,31 @@ mod tests {
                 "delete_from_tree noted the remove it fired"
             );
         });
+    }
+
+    #[test]
+    fn resolve_remote_target_for_machine_handles_ssh_wsl_and_invalid_keys() {
+        use lyrel_core::core::session::RemoteTarget;
+
+        assert_eq!(
+            resolve_remote_target_for_machine("me@build-box:2222"),
+            Some(RemoteTarget::Direct {
+                user: "me".into(),
+                host: "build-box".into(),
+                port: 2222,
+            })
+        );
+        assert_eq!(
+            resolve_remote_target_for_machine("wsl:Ubuntu-24.04"),
+            Some(RemoteTarget::Wsl {
+                distro: "Ubuntu-24.04".into(),
+            })
+        );
+        assert_eq!(resolve_remote_target_for_machine("wsl:"), None);
+        assert_eq!(
+            resolve_remote_target_for_machine("me@inner:22|jump:me@bastion:22"),
+            None
+        );
+        assert_eq!(resolve_remote_target_for_machine("invalid"), None);
     }
 }

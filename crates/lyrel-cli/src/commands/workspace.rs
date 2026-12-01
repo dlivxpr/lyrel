@@ -117,6 +117,7 @@ fn ws_detach(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
 pub(super) fn new_workspace(
     path: Option<String>,
     open: bool,
+    machine: Option<&str>,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
     let ws = match backend.control(ControlRequest::WorkspaceCreate {
@@ -143,36 +144,57 @@ pub(super) fn new_workspace(
     // stealing the screen, and the switcher lists it either way.
     let opened = match open {
         false => false,
-        true => match backend.control(ControlRequest::GuiOpen {
-            path: None,
-            workspace: Some(ws.id),
-        }) {
-            Ok(ReplyOk::Bool(opened)) => {
-                // The workspace exists by the time we ask, so an unreachable
-                // GUI is worth a word and not an exit code: failing here would
-                // read as "nothing was made".
-                if !opened {
-                    eprintln!(
-                        "lyrel: no GUI is running on this machine; \
-                         the workspace was made all the same"
-                    );
-                }
-                opened
-            }
-            Ok(other) => bail!("the server answered GuiOpen with {other:?}"),
-            Err(error) => {
-                eprintln!(
-                    "lyrel: could not ask the GUI to open it ({error:#}); \
-                     the workspace was made all the same"
-                );
-                false
-            }
-        },
+        true => open_created_workspace(ws.id, machine, backend)?,
     };
     report(
         ws.id.to_string(),
         json!({ "id": ws.id.to_string(), "pane": pane, "opened": opened }),
     )
+}
+
+fn open_created_workspace(
+    workspace: lyrel_protocol::core::session::WorkspaceId,
+    machine: Option<&str>,
+    backend: &mut dyn Backend,
+) -> Result<bool> {
+    match backend.control(ControlRequest::GuiOpen {
+        path: None,
+        workspace: Some(workspace),
+        machine: None,
+    }) {
+        Ok(ReplyOk::Bool(true)) => Ok(true),
+        Ok(ReplyOk::Bool(false)) => {
+            if machine.is_some() {
+                match backend.open_remote_workspace_in_local_gui(workspace) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "lyrel: could not ask the GUI to open it ({error:#}); \
+                             the workspace was made all the same"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            // The workspace exists by the time we ask, so an unreachable
+            // GUI is worth a word and not an exit code: failing here would
+            // read as "nothing was made".
+            eprintln!(
+                "lyrel: no GUI is running on this machine; \
+                 the workspace was made all the same"
+            );
+            Ok(false)
+        }
+        Ok(other) => bail!("the server answered GuiOpen with {other:?}"),
+        Err(error) => {
+            eprintln!(
+                "lyrel: could not ask the GUI to open it ({error:#}); \
+                 the workspace was made all the same"
+            );
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(test)]

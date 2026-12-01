@@ -285,6 +285,10 @@ pub mod feature {
     pub const LSP_PROCESS_V1: &str = "lsp-process-v1";
     /// Whole-host process listing and verified single-process termination.
     pub const HOST_PROCS: &str = "host-procs-v1";
+    /// `ControlRequest::GuiOpen` and `ControlEvent::GuiOpen` accept an optional
+    /// `machine` route origin key so a remote `lyrel -m <machine> new --open`
+    /// can hand off to a local desktop GUI (#533). Additive on v26.
+    pub const GUI_OPEN_REMOTE: &str = "gui-open-remote-v1";
 }
 
 pub use crate::host::{
@@ -503,6 +507,12 @@ pub enum ControlRequest {
         /// wrong one.
         #[serde(default)]
         workspace: Option<WorkspaceId>,
+        /// Optional remote route origin key (e.g. `user@host:port` or
+        /// `wsl:<distro>`) when asking a local desktop GUI to open a workspace
+        /// created on a connected remote machine (#533). Gated on
+        /// [`feature::GUI_OPEN_REMOTE`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
 
     /// An agent's request to show one page in the Side Panel of the control
@@ -1194,6 +1204,8 @@ pub enum ControlEvent {
         path: Option<String>,
         #[serde(default)]
         workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// One preview an agent requested, delivered only to the control link
     /// that holds the pane's workspace and negotiated preview support
@@ -2457,6 +2469,12 @@ mod tests {
             ControlRequest::GuiOpen {
                 path: Some("/home/me/proj".into()),
                 workspace: None,
+                machine: None,
+            },
+            ControlRequest::GuiOpen {
+                path: None,
+                workspace: Some(WorkspaceId::new()),
+                machine: Some("me@build-box:22".into()),
             },
             ControlRequest::PreviewOpen {
                 pane: 7,
@@ -2713,6 +2731,12 @@ mod tests {
             ControlEvent::GuiOpen {
                 path: Some("/home/me/proj".into()),
                 workspace: Some(WorkspaceId::new()),
+                machine: None,
+            },
+            ControlEvent::GuiOpen {
+                path: None,
+                workspace: Some(WorkspaceId::new()),
+                machine: Some("me@build-box:22".into()),
             },
             ControlEvent::PreviewOpen {
                 workspace: WorkspaceId::new().to_string(),
@@ -3426,6 +3450,7 @@ mod tests {
                 R::GuiOpen {
                     path: None,
                     workspace: None,
+                    machine: None,
                 },
                 s(5),
             ),
