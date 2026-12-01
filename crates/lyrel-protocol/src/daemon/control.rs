@@ -105,7 +105,11 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// A peer without `lsp-process-v1` is never sent stdio process requests.
 /// v26 adds whole-host process snapshots (`HostProcs`) and verified
 /// whole-host process termination (`HostEndProcess`) gated by `host-procs-v1`.
-pub const CONTROL_VERSION: u32 = 26;
+/// v27 adds server-side same-host copy (`CopyPath`, gated by `host-copy-v1`)
+/// and chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
+/// `CancelWrite` + `ReplyOk::WriteOpened`, gated by `host-file-write-v1`),
+/// removing the 63 MiB single-frame ceiling for remote file operations (#530).
+pub const CONTROL_VERSION: u32 = 27;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -285,6 +289,14 @@ pub mod feature {
     pub const LSP_PROCESS_V1: &str = "lsp-process-v1";
     /// Whole-host process listing and verified single-process termination.
     pub const HOST_PROCS: &str = "host-procs-v1";
+    /// Server-side same-host file/directory copy (`ControlRequest::CopyPath`),
+    /// preserving executable/permission bits without pulling bytes through the
+    /// client (#530). A peer without it is never asked; callers see `Unsupported`.
+    pub const HOST_COPY: &str = "host-copy-v1";
+    /// Chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
+    /// `CancelWrite`), removing the single-frame ceiling (#530). A peer without
+    /// it is never asked; callers see `Unsupported`.
+    pub const FILE_WRITE: &str = "host-file-write-v1";
 }
 
 pub use crate::host::{
@@ -369,6 +381,33 @@ pub enum ControlRequest {
 
     WriteFile {
         path: String,
+    },
+    /// Open a streaming write session targeting `path` on the peer. Gated on
+    /// [`feature::FILE_WRITE`]; answers [`ReplyOk::WriteOpened`].
+    OpenWrite {
+        path: String,
+    },
+    /// Append the accompanying binary request blob (up to `SEGMENT_BYTES_MAX`)
+    /// to an open write session. Gated on [`feature::FILE_WRITE`].
+    WriteChunk {
+        session: u64,
+    },
+    /// Flush and atomically publish an open write session at its target path.
+    /// Gated on [`feature::FILE_WRITE`]; answers [`ReplyOk::Meta`].
+    CommitWrite {
+        session: u64,
+    },
+    /// Abort an open write session and discard its temporary staging file.
+    /// Safe for a peer to ignore when the session is already gone.
+    CancelWrite {
+        session: u64,
+    },
+    /// Server-side copy of a file or directory tree on the owning Host,
+    /// preserving permission bits without transferring payload bytes through
+    /// the client. Gated on [`feature::HOST_COPY`].
+    CopyPath {
+        from: String,
+        to: String,
     },
     CreateFileNew {
         path: String,
@@ -820,8 +859,14 @@ impl ControlRequest {
             // instead of a dead link.
             PaneEndProcessPlan { .. } => Duration::from_secs(10),
             PaneEndProcess { .. } => Duration::from_secs(15),
-            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } => Duration::from_secs(30),
-            OpenRead { .. } | CloseRead { .. } => Duration::from_secs(5),
+            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } | WriteChunk { .. } => {
+                Duration::from_secs(30)
+            }
+            OpenRead { .. } | CloseRead { .. } | OpenWrite { .. } | CancelWrite { .. } => {
+                Duration::from_secs(5)
+            }
+            CommitWrite { .. } => Duration::from_secs(30),
+            CopyPath { .. } => Duration::from_secs(300),
             // The server's own progress handler ends a query on its seconds
             // budget; this deadline sits past it, so the peer still gets to
             // report the timeout as a SQLite error instead of a dead link.
@@ -888,7 +933,9 @@ impl ControlRequest {
     pub fn takes_blob(&self) -> bool {
         matches!(
             self,
-            ControlRequest::WriteFile { .. } | ControlRequest::StdioWrite { .. }
+            ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteChunk { .. }
+                | ControlRequest::StdioWrite { .. }
         )
     }
 
@@ -941,6 +988,10 @@ pub enum ReplyOk {
     ReadOpened {
         session: u64,
         meta: Meta,
+    },
+    /// One open streaming write session.
+    WriteOpened {
+        session: u64,
     },
     /// One revision-addressed file version; `present` separates an absent
     /// side from an empty file, and `len` is the byte count of the blob that
@@ -4147,7 +4198,7 @@ mod tests {
             EndProcessOutcome, EndProcessState, HostProcEntry, HostProcs, ProcIdentity,
         };
 
-        assert_eq!(CONTROL_VERSION, 26);
+        assert!(CONTROL_VERSION >= 26);
         assert_eq!(feature::HOST_PROCS, "host-procs-v1");
 
         let reqs = vec![

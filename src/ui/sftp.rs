@@ -267,7 +267,7 @@ pub(crate) fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
     out
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut value = bytes as f64;
     let mut unit = 0;
