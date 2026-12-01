@@ -119,7 +119,7 @@ no separate SSH image model is built. Remote applications should prefer transfer
 the remote daemon that owns the PTY, according to its own capabilities and paths—never looked up by the same name on the desktop filesystem.
 This is different from the OSC 5522 **clipboard** feature below and does not require enabling remote clipboard permission.
 
-Local and remote ends use the same [IPC versioning and negotiation rules](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc). Animation frames, partial edits, composition, single-frame deletion, parent-child images, and playback are managed by the surviving daemon that owns the pane. The desktop re-samples the viewport after taking the grid lock and re-reports after the first Screen or a reconnect. When image resources run short, the owning daemon verifies each consumer's protection state before returning a result to the requester.
+Local and remote ends use the same [IPC versioning and negotiation rules](/en/developers/architecture/#ipc). Animation frames, partial edits, composition, single-frame deletion, parent-child images, and playback are managed by the surviving daemon that owns the pane. The desktop re-samples the viewport after taking the grid lock and re-reports after the first Screen or a reconnect. When image resources run short, the owning daemon verifies each consumer's protection state before returning a result to the requester.
 
 The remote daemon's encoded resources, metadata, and partial/verification work are accounted separately from the desktop's sources, derived pixels,
 decode work, and atlas/GPU; an SSH reconnect exempts none of the budgets. Restore is limited to what the same surviving daemon

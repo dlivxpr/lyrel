@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
 
-从 [GitHub Releases](https://github.com/dlivxpr/lyrel/releases) 获取 stable 安装包和校验和。源码工作区版本以 [`Cargo.toml`](https://github.com/dlivxpr/lyrel/blob/main/Cargo.toml) 为准。macOS 正式包采用 ad-hoc 签名，升级后可能需要重新授予系统权限。Windows 包未签名。缺少所需安装包时，可从本项目源码构建。[更新与签名限制](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)
+从 [GitHub Releases](https://github.com/dlivxpr/lyrel/releases) 获取 stable 安装包和校验和。源码工作区版本以 [`Cargo.toml`](https://github.com/dlivxpr/lyrel/blob/main/Cargo.toml) 为准。macOS 正式包采用 ad-hoc 签名，升级后可能需要重新授予系统权限。Windows 包未签名。缺少所需安装包时，可从本项目源码构建。[更新与签名限制](/reference/updates/)
 
 桌面端支持 macOS、Windows，字体内嵌于二进制文件。Windows 的侧面板「浏览器」和 draw.io 预览需要系统 WebView2 Runtime。
 Linux 不再提供 GUI、AppImage 或桌面 updater；共享核心、server、CLI、SSH 远程开发与 Windows WSL 仍受支持。
@@ -87,14 +87,14 @@ lyrel，不接管其他产品的安装，也不自动读取、迁移或清理其
     `.lyrel-inno-install`（`inno-v1`）互斥；请勿互相复制或移除。
     便携数据不等于“无系统痕迹”：CLI 自动安装可以写入用户 PATH，通知可以创建
     lyrel 的开始菜单快捷方式；若不需要 CLI 安装，可在设置中关闭。
-    请参阅 [config.json](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx#where-the-directory-comes-from)。
+    请参阅 [config.json](/reference/configuration/#where-the-directory-comes-from)。
 
     无需预先安装其他组件。可执行文件静态链接 Visual C++
     运行时，因此不需要预先安装“Visual C++ 2015–2022 Redistributable”。
 
     <Aside type="note">
       完整 Windows 分发附带 Linux musl `lyrel-server`，位于
-      `server/lyrel-server-linux-x86_64-musl`，供 WSL 离线使用。完整 stable 手动打包在缺少该真实资产时直接失败，不产出缺 WSL server 的分发包。非完整开发副本的 WSL 连接仍会如实报告缺少随包 server，不回退下载。请参阅[远程工作区](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)。
+      `server/lyrel-server-linux-x86_64-musl`，供 WSL 离线使用。完整 stable 手动打包在缺少该真实资产时直接失败，不产出缺 WSL server 的分发包。非完整开发副本的 WSL 连接仍会如实报告缺少随包 server，不回退下载。请参阅[远程工作区](/remote/workspaces/)。
     </Aside>
   </TabItem>
 
@@ -120,7 +120,7 @@ lyrel，不接管其他产品的安装，也不自动读取、迁移或清理其
 
 启用自动检查时，Lyrel 在启动时及之后每六小时查询 stable 更新。手动检查可在「设置 → 关于」点击「立即检查」。下载并校验完成后，选择「更新并重新启动」并确认安装。同页的「更新」分组包含自动检查、后台下载和代理设置。
 
-筛选、校验及各平台安装限制见[更新说明](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)。
+筛选、校验及各平台安装限制见[更新说明](/reference/updates/)。
 
 lyrel 独立初版为 `0.1.0`；缺少匹配包时不会回退下载上游安装包。
 
@@ -129,9 +129,9 @@ lyrel 独立初版为 `0.1.0`；缺少匹配包时不会回退下载上游安装
 
 Windows／macOS 使用 stable Rust 工具链与仓库已有锁文件；Windows 使用 `pwsh scripts/cargo-windows.ps1 build --locked`，macOS 使用 `cargo build --locked`。应用二进制为 `lyrel-app`，CLI 为 `lyrel`，headless server 为 `lyrel-server`，桌面更新程序为 `lyrel-updater`。Linux 按下文排除桌面包；GUI-free `lyrel-document` 与 `lyrel-insights` 仍参与 headless 检查。
 
-GUI 通过 `gpui-kit =0.11.0` 的 `gpui-fast` feature 使用 Fast `0.1.19` 系列。应用导入、组件和测试宏使用 `gpui_kit` facade。GUI HTTP 使用 `gpui-pre-reqwest-client =0.3.14`，与 Fast 共用 `gpui-pre-http-client 0.3.14`。Rio 锁定为 `0.5.32`。构建和运行证据以实际候选版本为准，macOS 原生验收由 [#167](https://github.com/dlivxpr/lyrel/issues/167) 跟踪。
+GUI 通过 `gpui-kit =0.12.0` 的 `gpui-fast` feature 使用 Fast `0.1.20` 系列。应用导入、组件和测试宏使用 `gpui_kit` facade。GUI HTTP 使用 `gpui-pre-reqwest-client =0.3.15`，与 Fast 共用 `gpui-pre-http-client 0.3.15`。Rio 锁定为 `0.5.32`。构建和运行证据以实际候选版本为准，macOS 原生验收由 [#167](https://github.com/dlivxpr/lyrel/issues/167) 跟踪。
 
-`Cargo.lock` 会收录可选后端及其他平台依赖。用 `cargo tree --locked -p lyrel --target x86_64-pc-windows-msvc -e features -i gpui-fast@0.1.19` 检查 Windows 依赖。macOS 用 `--target aarch64-apple-darwin -i gpui-fast-macos@0.1.19` 核对 `font-kit`，并用 `-i gpui-pre-http-client@0.3.14` 核对 HTTP 类型。升级依赖时按 `Cargo.lock` 更新查询版本。
+`Cargo.lock` 会收录可选后端及其他平台依赖。用 `cargo tree --locked -p lyrel --target x86_64-pc-windows-msvc -e features -i gpui-fast@0.1.20` 检查 Windows 依赖。macOS 用 `--target aarch64-apple-darwin -i gpui-fast-macos@0.1.20` 核对 `font-kit`，并用 `-i gpui-pre-http-client@0.3.15` 核对 HTTP 类型。升级依赖时按 `Cargo.lock` 更新查询版本。
 
 自定义 `RenderOnce` 使用 `#[derive(IntoElement)]` 时，显式从 Kit 根导入 `use gpui_kit::IntoElement`（或使用完整 `#[derive(gpui_kit::IntoElement)]` 路径），不要只从 `prelude::*` 取得同名 derive。Kit 根保留了可解析 facade 路径的官方宏；Fast prelude 的同名宏仍生成 `gpui::` 路径，应用无需为它增加 engine 依赖或 alias。普通 trait／builder 仍可继续使用现有 prelude。
 
@@ -204,7 +204,7 @@ GUI 终端镜像、CLI 文本捕获和 daemon 图片状态统一使用正式 `ri
 
 #236／#241 的受限源码导入已经接入：`lyrel-markdown-editor` 独立维护固定 Zorite `9f069c73a56b06efc84fb7abb700beb50083c827` 的 MIT `zorite-editor 0.11.3`、`gpui-bidi 0.1.1`、`ratex-gpui 0.4.1` 共 16 个源文件；不复制 GPL 应用编排，不修改 Cargo 下载缓存或引入第二个 GUI engine。`zorite-markdown =0.10.1` 为关闭默认 view feature 的正式语法依赖。原始 Git blob 的 SHA-256、来源与本地适配见 crate 的 `UPSTREAM.toml`；完整 MIT 与独立字体 notices 见 `licenses/` 与根 `LICENSE`，Host 能力和最终验收边界见 `HOST_CAPABILITIES.md`。
 
-#279 另批准待实施的 Glim MIT 格式模块与 Zorite MIT `gpui-pdf` 源码复用，固定来源、逐格式范围和导入步骤见[上游源码复用与适配](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#file-source-reuse)。需要修改的允许文件作为 Lyrel 自有模块维护，逐文件保留原始摘要、许可和本地变更；其他依赖仍使用 registry，不加入 Git／第三方 path／`[patch]`。这不是整包导入 Glim、Zorite GPL 应用或任意资源的授权，也不表示这些格式已接入。实施时须把实际导入代码、测试夹具与 draw.io 资源各自的 notices 纳入平台分发。
+#279 另批准待实施的 Glim MIT 格式模块与 Zorite MIT `gpui-pdf` 源码复用，固定来源、逐格式范围和导入步骤见[上游源码复用与适配](/developers/architecture/#file-source-reuse)。需要修改的允许文件作为 Lyrel 自有模块维护，逐文件保留原始摘要、许可和本地变更；其他依赖仍使用 registry，不加入 Git／第三方 path／`[patch]`。这不是整包导入 Glim、Zorite GPL 应用或任意资源的授权，也不表示这些格式已接入。实施时须把实际导入代码、测试夹具与 draw.io 资源各自的 notices 纳入平台分发。
 
 Rio `0.5.29` 不再由 `Processor` 暂存同步输出；解析、协议应答和输入模式始终实时推进。桌面在实际 snapshot／paint 发布点保留上次完整文字、光标和图片 display list，结束标记或 lyrel 既有 **150 ms** fail-safe 才使新帧可发布；每次开始标记会重新计时。reader 自己推进静默链路的期限，不采用 Rio 默认的 1000 ms，也不新增设置。图形资源仍由 daemon 决定，桌面只保留已计入原预算的呈现 lease；隐藏 pane 不因输出新增重绘。CLI `capture --plain` 独立重建最新收到状态，不等待 GUI committed frame。此语义及新回归不等于候选已经通过构建／原生／性能验收，实际命令、退出码与证据由 #168 的集中检查点记录。
 
@@ -214,13 +214,13 @@ Markdown 的生产 primary/secondary 均接入 owning-Host 图片、预览、插
 
 结构公式使用指定 MIT `ratex-gpui` 的二维模型与正式 GUI-free RaTeX `0.1.15` renderer，真实 native seat/commit/cancel provider 已安装；Mermaid 使用下方的正式 Merman 管线，不引入项目 JavaScript。未知语法和排除的 notebook 构造保持源码访问，不显示假可用控件。`unicode-bidi =0.3.18` 与 imported bidi 映射保留；#235 已按 `not_planned` 关闭，不代表原生长行或 full RTL 已修复。保留超过 65,536 逻辑像素的 source-preserving 有界视觉折行，完整 RTL 仍在批准验收范围外。`lyrel-document` 的默认构建只包含工作台与 editor 共用的 Apache-2.0 编码、BOM、逐行表示和 EditorConfig 策略。
 
-正式 `gpui-base =0.9.1` 已发布 `RenderContext::with_foreground_ranges` 和 `Caret`／`CaretAffinity`、`caret_for_position`／`position_for_caret`，分别提供 keyed leaf 的 render-local 前景色与软换行两侧 caret。应用接入和真实消费者验证仍须单独完成；新 API 的发布不代表完整 bidi／RTL 或超长 nowrap 行的 paint／geometry 已修复。相关原始失败和后续结果保留在 [#235](https://github.com/dlivxpr/lyrel/issues/235) 及[Markdown 核心验收记录](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#204-当前核心证据与明确缺口)，不通过 Git/path/patch、修改下载源码或替换渲染器绕过正式发布边界。
+正式 `gpui-base =0.9.1` 已发布 `RenderContext::with_foreground_ranges` 和 `Caret`／`CaretAffinity`、`caret_for_position`／`position_for_caret`，分别提供 keyed leaf 的 render-local 前景色与软换行两侧 caret。应用接入和真实消费者验证仍须单独完成；新 API 的发布不代表完整 bidi／RTL 或超长 nowrap 行的 paint／geometry 已修复。相关原始失败和后续结果保留在 [#235](https://github.com/dlivxpr/lyrel/issues/235) 及[Markdown 核心验收记录](/window/side-panel/#204-当前核心证据与明确缺口)，不通过 Git/path/patch、修改下载源码或替换渲染器绕过正式发布边界。
 
 桌面用量的浏览器 LocalStorage 读取使用 `rusty-leveldb 4.0.2` 与 `rusqlite 0.42.0`（`bundled`）。SQLite 随 crate 构建，需要平台 C/C++ 编译工具链。其他依赖见 `Cargo.lock`。
 
 Windows Chromium Cookie 的 AES-GCM 解密使用正式 registry 的 `aes-gcm =0.11.1`，保留 `zeroize` feature。升级精确版本依赖时，须同步 `Cargo.toml` 与 `Cargo.lock`；仅更新锁文件会被 `--locked` 拒绝。
 
-共享核心使用 `sysinfo =0.40.1`，关闭默认 features，启用 `system` 和 `network`。CPU／RAM 与非回环接口的网络速率经同一 Host／control 采样契约提供。网络采样不可用时保留空值。桌面呈现见[活动监视器](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#activity-monitor)。
+共享核心使用 `sysinfo =0.40.1`，关闭默认 features，启用 `system` 和 `network`。CPU／RAM 与非回环接口的网络速率经同一 Host／control 采样契约提供。网络采样不可用时保留空值。桌面呈现见[活动监视器](/window/side-panel/#activity-monitor)。
 `System::new()` 与 `System::host_name()` 在该版本返回 `Result`：不支持的平台保留 `Unsupported`，
 其他初始化／主机名错误通过既有 Host 错误路径呈现，不用空主机名或零值冒充成功。
 CPU／RAM 的 refresh 方法仍返回 `()`，没有可传播的刷新错误；采样器校验公开值，无法独立辨别失败后仍有效的旧值。
@@ -282,7 +282,7 @@ CPU／RAM 的 refresh 方法仍返回 `()`，没有可传播的刷新错误；�
     LIBGSSAPI_IMPL=mit cargo test --locked "${headless[@]}"
     ```
 
-    这组 feature 保留普通 headless 验证范围。`cargo test --all-features` 还会编译三个真实 SSH 专项测试目标，具备端点时按[真实 SSH 回归](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx#native-ssh-tests)单独启用。独立静态 server 使用下文的 musl 构建入口。
+    这组 feature 保留普通 headless 验证范围。`cargo test --all-features` 还会编译三个真实 SSH 专项测试目标，具备端点时按[真实 SSH 回归](/remote/ssh/#native-ssh-tests)单独启用。独立静态 server 使用下文的 musl 构建入口。
 
     资源受限时使用 `-j1`；若继承的 wrapper 不可用，可仅对本次命令设置 `RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=`，不要改用户全局 Cargo 配置。完整测试会复制真实 runner 并创建 Unix socket，`TMPDIR` 与 target 必须有足够空间；本轮 `/tmp` 是有限 tmpfs，实际 ENOSPC 后将任务自有 target 迁至原生 ext4，并仅在进程中设置较短的自有 `TMPDIR`。不要删除用户缓存或通过缩小测试范围绕过资源失败。项目仍使用 stable Rust，不把本轮 Rust/Cargo `1.99.1` 固定为项目要求。
 
@@ -294,7 +294,7 @@ CPU／RAM 的 refresh 方法仍返回 `()`，没有可传播的刷新错误；�
 
 <Aside type="caution">
   从源码构建的版本不会自行更新，也不会替换已安装副本的服务器。如果同时运行两者，请参阅
-  [故障排查](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/troubleshooting.mdx)。
+  [故障排查](/reference/troubleshooting/)。
 </Aside>
 
 ### 固定上游迁移的验收边界（#175／#199）
@@ -333,7 +333,7 @@ Mermaid Host 使用正式 `merman =0.9.2`（`default-features=false`，`all-diag
 
 固定 draw.io 引擎的 Apache-2.0、选用的 DOMPurify Apache-2.0、各内嵌 MIT／Zlib 组件、shape／stencil 使用条款，以及 Windows WebView2 SDK 的原始许可与声明均并入同一根 `LICENSE`；原始副本和来源分别保留在 `assets/drawio/` 与 `assets/windows/webview2/`。不扩大包根目录或 updater 的受管路径。
 
-`.mdx` 使用 source-only，不再引入旧 Ox Content rich component/inspector 投影。frontmatter、未知构造、原始空白和逐行行尾保持完整。`.md`/`.markdown` 的即时编辑和 source 模式共用 Document/history，模式切换不整理原文。当前配置与实际证据边界见[编辑器说明](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#markdown-editor-design)。
+`.mdx` 使用 source-only，不再引入旧 Ox Content rich component/inspector 投影。frontmatter、未知构造、原始空白和逐行行尾保持完整。`.md`/`.markdown` 的即时编辑和 source 模式共用 Document/history，模式切换不整理原文。当前配置与实际证据边界见[编辑器说明](/window/side-panel/#markdown-editor-design)。
 
 ## 在专用工作树中手动打包
 
@@ -445,7 +445,7 @@ Draft PR 默认走快速层，按作用域选择 Windows 和 Linux。标记 Read
 
 桌面 CI 的 `preflight` 解析并检查锁定的生产依赖图。`main` 的桌面生产构建及 `scope=full` 的手动构建保留独立 updater 和 Windows CRT 断言。默认 PR 测试在统一的 `native-markdown-tests,test-support` 图中编译真实二进制，Windows 同时构建图形夹具和待检查的 updater。原生字体 `native_markdown`、`native_terminal` 与 CLI 端到端 harness 独立执行，doctest 也单独运行。
 
-Linux headless 的普通 nextest 运行启用文档引擎、GSSAPI 和共享测试夹具。三个 `native_ssh_*` 集成目标需要显式启用 `lyrel-server/native-ssh-tests` 和真实 SSH 主机，见 [SSH 专项验收](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx#native-ssh-tests)。生产构建仍可用 `--all-features`。编译、逐例测试和整个 job 各有独立的超时限制，实际值见工作流。
+Linux headless 的普通 nextest 运行启用文档引擎、GSSAPI 和共享测试夹具。三个 `native_ssh_*` 集成目标需要显式启用 `lyrel-server/native-ssh-tests` 和真实 SSH 主机，见 [SSH 专项验收](/remote/ssh/#native-ssh-tests)。生产构建仍可用 `--all-features`。编译、逐例测试和整个 job 各有独立的超时限制，实际值见工作流。
 
 `239a1b4c` 的 macOS 日志中，测试编译于 `14:48:12` 开始，根包于 `14:55:35` 开始编译，未使用代码诊断持续至 `15:07:00`，`15:18:25` 达到 30 分钟上限，尚未进入测试执行。旧入口把 `src/main.rs` 同时作为产品 binary 与原生 test target，并随自定义 runner 编译全部 `cfg(test)` 模块。共享 library 与独立 feature-gated 原生入口移除这个重复编译边界；步骤拆分不延长原有 30 分钟编译上限，也不据日志推断所有耗时均来自警告或断言卡死。新候选仍须取得自己的完整平台结果。
 
@@ -467,7 +467,7 @@ node scripts/rerun-failed-ci.cjs <run-id>
 草稿汇总先解析远端标签及附注标签链，确认最终目标为真实提交；创建 Release 时，`target_commitish` 使用该提交的完整 SHA，不直接填写版本标签名。无法解析、非提交目标或无效 SHA 会在创建草稿／上传资产前失败；无需为解决此 API 参数错误配置代码签名证书。
 桌面与 server 并行编译，桌面一次编译 GUI、CLI 和 updater。Windows 打包只等待本平台编译和真实 WSL musl server，macOS 打包只等待本平台编译，不跨平台互相阻塞。编译与打包间使用 tar 保留可执行权限，归档及恢复均使用相对路径，避免 GNU tar 把 Windows 的 `drive:` 绝对路径当作远程主机；已压缩包不再做外层压缩。Thin LTO 和单 codegen unit 的发行配置不变。
 
-正式发布与 CI 的发布流程验证共用 `.github/workflows/release-build.yml`。它只授予 `contents: read` 和 `actions: read`，仅生成构建／打包 artifacts，不包含创建草稿或发布的 job。CI 调用不传 Apple 签名凭据；正式 Release 也允许无凭据的 ad-hoc macOS 包，继续执行架构、完整签名及归档校验。若维护者主动配置 Apple 凭据，打包脚本沿用既有证书签名与可选公证路径，不自动申请凭据。草稿写权限只留在 `.github/workflows/release.yml` 的汇总 job，身份与权限限制见[更新说明](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)。发布流程变化需要真实打包验证，不能只用普通 Rust 测试替代。
+正式发布与 CI 的发布流程验证共用 `.github/workflows/release-build.yml`。它只授予 `contents: read` 和 `actions: read`，仅生成构建／打包 artifacts，不包含创建草稿或发布的 job。CI 调用不传 Apple 签名凭据；正式 Release 也允许无凭据的 ad-hoc macOS 包，继续执行架构、完整签名及归档校验。若维护者主动配置 Apple 凭据，打包脚本沿用既有证书签名与可选公证路径，不自动申请凭据。草稿写权限只留在 `.github/workflows/release.yml` 的汇总 job，身份与权限限制见[更新说明](/reference/updates/)。发布流程变化需要真实打包验证，不能只用普通 Rust 测试替代。
 
 可信 main push 在三个独立 server 构建及平台断言成功后上传 `ci-server-<target>`，保存 7 天。Release 可复用同仓库、同 SHA、已完整成功的 main CI 产物；PR、fork 和手动 CI 产物不作为发布来源。下载固定 artifact ID，核验来源 run、目标、文件 SHA-256、Cargo 输入及 Rust／Zig／SDK 构建契约，再执行原有静态链接／Mach-O／签名检查。缺失、过期、下载失败或契约不匹配时正常重新构建，不放宽校验；Windows server 不参与此复用。该机制不是字节级可重现构建声明。路径裁剪未生成该 SHA 的 server artifact 时，同样由 Release 正常构建。
 
@@ -496,7 +496,7 @@ gh workflow run release.yml --repo dlivxpr/lyrel --ref main \
 
 项目交付文件中的产品标识、资源路径与当前文档统一使用 lyrel；保留适用的原始版权、许可证与第三方来源，不将上游成果改称本项目原创。隔离 fixture 使用中性的外部产品标识，继续验证其他产品的数据和进程不受影响。
 
-验收记录必须注明实际构建基线、命令、平台、退出结果、真实 GUI 截图与清理边界，分别列出确定性 fixture、真实进程链路和外部前提；Windows 本机观察不代表 Unix、签名、公证、远端部署或在线更新已通过。当前智能体能力与未验收边界见[会话契约](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx#acceptance-status)。
+验收记录必须注明实际构建基线、命令、平台、退出结果、真实 GUI 截图与清理边界，分别列出确定性 fixture、真实进程链路和外部前提；Windows 本机观察不代表 Unix、签名、公证、远端部署或在线更新已通过。当前智能体能力与未验收边界见[会话契约](/agents/sessions/#acceptance-status)。
 
 <a id="uninstalling"></a>
 ## 卸载

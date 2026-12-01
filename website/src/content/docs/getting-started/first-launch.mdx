@@ -16,7 +16,7 @@ import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 <a id="1-pick-a-theme"></a>
 ## 1. 选择主题
 
-打开「设置 → 外观 → 主题」。Lyrel 内置 13 款主题，默认使用 Light。[内置主题列表](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx#built-in)
+打开「设置 → 外观 → 主题」。Lyrel 内置 13 款主题，默认使用 Light。[内置主题列表](/customization/themes/#built-in)
 
 开启**跟随系统**，即可分别选择浅色和深色主题；
 lyrel 随后会实时跟随操作系统的外观切换。
@@ -27,7 +27,7 @@ lyrel 随后会实时跟随操作系统的外观切换。
 而*跟随主题*会使用主题自身的设置。Windows 上还提供**背景材质**选择器（Mica、
 Acrylic 等）。
 
-[进一步了解主题 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx)
+[进一步了解主题 →](/customization/themes/)
 
 <a id="2-choose-your-shell"></a>
 ## 2. 选择 shell
@@ -56,7 +56,7 @@ Acrylic 等）。
 <a id="4-if-you-use-coding-agents-install-the-hooks"></a>
 ## 4. 如果使用编程智能体，请安装钩子
 
-打开「设置 → 集成」管理钩子。Lyrel 可从窗格进程识别六种内置智能体，包括 Antigravity CLI（`agy`）。状态圆点、等待通知和 `lyrel wait` 的状态报告依赖各智能体的集成。按需安装或移除钩子，支持的操作与已验证范围因产品而异。[智能体状态与集成](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)
+打开「设置 → 集成」管理钩子。Lyrel 可从窗格进程识别六种内置智能体，包括 Antigravity CLI（`agy`）。状态圆点、等待通知和 `lyrel wait` 的状态报告依赖各智能体的集成。按需安装或移除钩子，支持的操作与已验证范围因产品而异。[智能体状态与集成](/agents/status/)
 
 <a id="5-know-what-quit-does"></a>
 ## 5. 了解退出的行为
@@ -98,7 +98,7 @@ shell。
 则会直接透传，因此未被重新映射的 tmux 按键绑定仍会传递给
 当前运行的程序。
 
-[进一步了解按键绑定 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/keybindings.mdx)
+[进一步了解按键绑定 →](/customization/keybindings/)
 
 <a id="where-things-live"></a>
 ## 文件存放位置
@@ -109,7 +109,7 @@ shell。
 | 自定义主题 | `~/.config/lyrel/themes/` | `%APPDATA%\lyrel\themes\` |
 
 设置窗口中的所有更改都会写入 `config.json`，你也可以手动编辑它，
-详见[配置参考](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx)。
+详见[配置参考](/reference/configuration/)。
 配置目录的优先级从高到低为：`--config-dir` > `LYREL_CONFIG_DIR` > Windows 便携版的 `data` 目录 > 平台默认目录。
 上表列出的是平台默认位置；设置 `LYREL_CONFIG_DIR` 可以将整个配置目录迁移到其他位置。
 开发环境使用 `.lyrel-dev`。
@@ -122,6 +122,6 @@ shell。
     工作区、标签页、窗格，以及管理它们的服务器。[核心概念 →](/getting-started/concepts/)
   </Card>
   <Card title="命令提示符" icon="forward-slash">
-    建议、补全和历史搜索——你最常接触的部分。[命令提示符 →](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/prompt.mdx)
+    建议、补全和历史搜索——你最常接触的部分。[命令提示符 →](/terminal/prompt/)
   </Card>
 </CardGrid>

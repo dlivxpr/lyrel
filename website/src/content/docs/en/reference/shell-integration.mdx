@@ -101,9 +101,9 @@ Also run the existing `bash_preserves_native_prompt_and_trap_contracts_over_a_re
 
 | Signal | Sequence | Used for |
 |---|---|---|
-| Prompt start / input start | `OSC 133;A`, `133;B` | The [prompt layer](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/prompt.mdx): suggestions, completion, multi-line editing |
+| Prompt start / input start | `OSC 133;A`, `133;B` | The [prompt layer](/en/terminal/prompt/): suggestions, completion, multi-line editing |
 | Command submitted | `OSC 133;C` | Telling that a command is running; agent detection on Windows, where ConPTY provides no foreground process group |
-| Command finished, with exit code | `OSC 133;D` | "Finished after 42 s" notifications, failure marks in [history](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/history.mdx) |
+| Command finished, with exit code | `OSC 133;D` | "Finished after 42 s" notifications, failure marks in [history](/en/terminal/history/) |
 | Working directory | `OSC 7` | Opening new tabs and splits in the right place, the sidebar's repository grouping, git branch display |
 | Editing mode (vi / emacs) | `OSC 133;V` | Keeping lyrel's key handling consistent with your shell mode |
 | Window title | `OSC 0` | Tab titles. Set only for PowerShell — zsh, bash, and fish already set their own titles, and lyrel reads what they print |
@@ -161,9 +161,9 @@ On your own machine this usually goes unnoticed, because prompt frameworks repor
 To give that shell integration, make it the shell lyrel starts:
 
 - **Remote host.** lyrel asks the host for `$SHELL` on connect and bootstraps that shell, so switch with `chsh -s /bin/zsh` and reconnect. Setting a login script that runs `zsh` under **Advanced → Session** does *not* achieve this — those lines are typed into the session after the shell has already started, so like any other manual start they only create nesting. `exec zsh` in `.bashrc` does not work either: it replaces the process lyrel already set up.
-- **Local panes.** Set **Settings → Terminal → Shell → Program** (or `shell` in the [configuration](/reference/configuration/)) and leave **Arguments** empty — arguments you supply turn injection off.
+- **Local panes.** Set **Settings → Terminal → Shell → Program** (or `shell` in the [configuration](/en/reference/configuration/)) and leave **Arguments** empty — arguments you supply turn injection off.
 
-[If the file panel stopped following the nested shell's directory changes →](/reference/troubleshooting/#the-directory-stopped-following-my-shell)
+[If the file panel stopped following the nested shell's directory changes →](/en/reference/troubleshooting/#the-directory-stopped-following-my-shell)
 
 <a id="per-pane-history"></a>
 ## One history per pane
@@ -172,7 +172,7 @@ With `per_pane_history` enabled, this feature also depends on the integration to
 
 The exact sequence: the pane's private file is first seeded with your real history so it does not start blank; how much was seeded is recorded; `$HISTFILE` is then repointed; and finally, when the pane closes, everything after that mark is merged back.
 
-[More about history →](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/history.mdx#one-history-or-one-per-pane)
+[More about history →](/en/terminal/history/#one-history-or-one-per-pane)
 
 <a id="remote-shells"></a>
 ## Remote shells

@@ -157,7 +157,7 @@ Git 的新增/修改标记种子为绿 `#2F8A52` / `#4CC27A`、琥珀 `#B7791F` 
   #236 以 Zorite `9f069c73a56b06efc84fb7abb700beb50083c827` 的实际 MIT editor/bidi/ratex 源码为唯一默认实现，替代旧 #204 的独立模仿方案；caret-local 标记显露和普通单击链接采用上游语义，不继续强制隐藏光标附近所有标记或 Ctrl+Click-only。
   文档内部宽度、字体层级、行距、段距、列表、表格、代码块与 contextual controls 按参考实现；窗口、终端、文件树、全局状态栏、主题与缩放仍遵循 Lyrel shell。宽表按可用页面宽度分配列宽并折行，单元格随列高等比增长；只有页面窄到每个列的最小可读宽度仍放不下时才保留表内横向滚动。关闭自动换行时，文档以最宽行决定横向内容宽度，并由底部常显水平滚动条平移阅读；开启自动换行时内容始终贴合页面宽度。不得为普通内容引入旧式整行展开控件。
   未编辑源文、逐行行尾、BOM/encoding、未知语法与 attached-formula spelling 均须保持；文档权威/history/revision 与各 presentation 的选择/focus/scroll/IME/layout 分离。图片、表格/代码、二维公式、Mermaid、插入及颜色 picker 在 primary/secondary 的生产路线均已接入，旧 Lyrel inspectors/workspace embeds 与 rich MDX 已退役；不显示排除构造的 inert 控件或恢复旧 fallback。
-  最终同源参考实窗必须验证 Light/Dark、docked/full、narrow/zoom、连续输入与紧凑 disclosure，源码接线和 native-font 消费者不代替产品体验。保留 extreme nowrap 有界视觉折行与 bidi 映射，不插入源换行或减少内容；#235 已按 `not_planned` 关闭，完整 RTL 仍排除在批准验收范围外，不宣称 SDK 修复。能力归属与原14项消费者迁移见 `crates/lyrel-markdown-editor/HOST_CAPABILITIES.md`；#237 基础及 `docs/window/side-panel.mdx` 中 #204 的历史证据不转移为 #245 最终候选通过证明。
+  最终同源参考实窗必须验证 Light/Dark、docked/full、narrow/zoom、连续输入与紧凑 disclosure，源码接线和 native-font 消费者不代替产品体验。保留 extreme nowrap 有界视觉折行与 bidi 映射，不插入源换行或减少内容；#235 已按 `not_planned` 关闭，完整 RTL 仍排除在批准验收范围外，不宣称 SDK 修复。能力归属与原14项消费者迁移见 `crates/lyrel-markdown-editor/HOST_CAPABILITIES.md`；#237 基础及 `website/src/content/docs/window/side-panel.mdx` 中 #204 的历史证据不转移为 #245 最终候选通过证明。
 - **SFTP 浏览器**：行与本地文件树一致（26px、圆角 6、16px 图标辅助色、文件名侧栏标题色、大小等宽数字）；
   编辑框为无边框淡底井（圆角 7）；传输进度为正文色细条压在淡底轨道上，失败才转红。
 - **面板里的主按钮**（SFTP 确认、添加转发、SSH 断线条的重连）：反色中性，同对话框主按钮。
@@ -620,7 +620,8 @@ lyrel 使用已批准的 C「弦弧」图形：开放双臂、独立短弦和连
 | `assets/tray.svg` | 单色定稿；macOS 托盘 template image，系统根据菜单栏背景提供前景色 |
 | `assets/favicon.ico` | 彩色定稿，16/24/32/48/64/128/256 像素帧；`build.rs` 嵌入 Windows EXE，Inno Setup 安装器使用同一资源 |
 | `assets/lyrel.icns` | 彩色定稿，32/64/128/256/512/1024 像素图像；macOS bundle 脚本输入 |
-| `docs/logo/logo.svg`、`docs/favicon.ico` | 彩色定稿；`docs/docs.json` 的深浅背景共用图标与 favicon，文档页面亦使用同一 logo |
+| `website/public/assets/lyrel-icon.svg`、`website/public/favicon.ico` | 彩色定稿；独立文档站的图标与 favicon |
+| `website/public/assets/lyrel-mark.svg`、`website/src/assets/lyrel-mark-{light,dark}.svg` | 单色定稿；文档站头按亮暗表面使用相应前景色 |
 | `assets/social-preview.png` | 定稿图形居中置于定稿底色，2560×1280；既有社交分享素材，不包含历史产品名或性能宣传 |
 
 资源生产者与消费方使用统一的 lyrel 文件名；`assets/lyrel.icns` 复制到 bundle 内的

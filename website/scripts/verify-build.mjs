@@ -34,6 +34,19 @@ import {
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
 const BASE = SITE_BASE;
+const REQUIRED_ROUTES = [
+  '', 'guide', 'cli', 'reference', 'developers', 'introduction',
+  ...['installation', 'first-launch', 'concepts'].map((name) => `getting-started/${name}`),
+  ...['tabs-and-splits', 'sidebar', 'search-everywhere', 'search', 'side-panel'].map((name) => `window/${name}`),
+  ...['prompt', 'history', 'selection-and-clipboard', 'links', 'mouse-and-scrolling'].map((name) => `terminal/${name}`),
+  ...['overview', 'status', 'sessions', 'orchestration'].map((name) => `agents/${name}`),
+  ...['ssh', 'sftp', 'port-forwarding', 'workspaces'].map((name) => `remote/${name}`),
+  ...['source-control', 'diffs', 'worktrees'].map((name) => `git/${name}`),
+  ...['settings', 'themes', 'fonts', 'keybindings'].map((name) => `customization/${name}`),
+  ...['overview', 'reference', 'agent-skill'].map((name) => `cli/${name}`),
+  ...['configuration', 'keyboard-shortcuts', 'shell-integration', 'updates', 'privacy', 'troubleshooting'].map((name) => `reference/${name}`),
+  ...['architecture', 'building', 'testing', 'protocol', 'contributing'].map((name) => `developers/${name}`),
+];
 
 let failures = 0;
 let checks = 0;
@@ -144,6 +157,13 @@ const htmlFiles = allFiles.filter((file) => file.endsWith('.html'));
 const pages = htmlFiles.map((file) => ({ file, ...classify(file) }));
 const contentPages = pages.filter((page) => !isRedirectPage(loadHtml(page.file)));
 const redirectPages = pages.filter((page) => isRedirectPage(loadHtml(page.file)));
+for (const locale of ['root', 'en']) {
+  const routes = new Set(contentPages.filter((page) => page.locale === locale).map((page) => page.route));
+  for (const slug of REQUIRED_ROUTES) {
+    const route = slug ? `/${slug}/` : '/';
+    check(routes.has(route), `required public page missing: ${locale}:${route}`);
+  }
+}
 
 // --- 1. Route parity -------------------------------------------------------
 console.log('\n[1] Chinese/English route parity');
@@ -306,6 +326,7 @@ console.log('\n[5] Link and asset integrity under the base path');
 
     for (const { kind, value } of refs) {
       if (!value) continue;
+      check(!/^https:\/\/github\.com\/dlivxpr\/lyrel\/blob\/main\/docs\/.*\.mdx(?:#|$)/.test(value), `${label}: link to retired public source: ${value}`);
       if (/^(https?:|mailto:|tel:|data:|blob:)/i.test(value)) continue;
       linkCount += 1;
       if (value.startsWith('#')) {
@@ -410,6 +431,26 @@ console.log('\n[9] Homepage section entry points');
     }
   }
   ok('homepage links to all four sections in both locales');
+}
+
+console.log('\n[10] Top-level section navigation');
+for (const page of contentPages) {
+  const $ = loadHtml(page.file);
+  const nav = $('nav[aria-label="文档栏目"], nav[aria-label="Documentation sections"]');
+  const links = nav.find('a[href]');
+  check(links.length === 4, `${page.route} (${page.locale}): expected four top navigation links`);
+  for (const section of SECTIONS) {
+    const href = `${localeBase(page.locale)}/${section.dir}/`;
+    check(links.toArray().some((link) => $(link).attr('href') === href), `${page.route}: top navigation missing ${href}`);
+  }
+  $('.sl-markdown-content a[href]').each((_, link) => {
+    const href = $(link).attr('href');
+    if (!href?.startsWith(`${BASE}/`) || href.startsWith(`${BASE}/assets/`)) return;
+    const target = resolveDistFile(splitHref(href.slice(BASE.length)).path);
+    if (target?.endsWith('.html')) {
+      check(classify(target).locale === page.locale, `${page.route} (${page.locale}): body link changes language: ${href}`);
+    }
+  });
 }
 
 // --- Summary -----------------------------------------------------------------

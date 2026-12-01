@@ -277,7 +277,7 @@ JSON：`{"agents":[...]}`，每项的 `state.since_ms` 为进入状态时 daemon
 | `--timeout` | 无 | N 秒后放弃，以 `124` 退出 |
 | `--interval` | `500` | 轮询间隔，单位为毫秒（50–3,600,000） |
 
-状态来自两个来源。其中四种是由代理的[钩子](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)
+状态来自两个来源。其中四种是由代理的[钩子](/agents/status/)
 报告的自身状态；最后三种则描述窗格本身的情况：
 
 | 状态 | 含义 |
@@ -304,7 +304,7 @@ JSON：`{"agents":[...]}`，每项的 `state.since_ms` 为进入状态时 daemon
 对智能体状态，`--changed` 比较当前的 `(status, activity)` 与首次轮询的值。状态已经在首次采样前变化时，可能错过该状态。同一状态下的活动计数变化也可以满足条件。
 
 JSON 返回 `pane`、`status`、`matched`、`stale`、`activity`、`message`、`session_id`。`stale: true` 表示结果相对首次采样没有变化，可能属于上一轮。匹配条件时退出码为 `0`。窗格先退出且未匹配时返回 `1` 和 `status: "exit"`。无法判断空闲时也可能返回 `1`，此时 `status` 为 `unknown`，`free_unknown` 说明原因。超时时以 `124` 退出，返回 `matched: false`、`timed_out: true`，以及适用时的 `free_unknown`。
-[编排 →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/orchestration.mdx)
+[编排 →](/agents/orchestration/)
 
 <a id="lyrel-events"></a>
 ### `lyrel events`
@@ -327,7 +327,7 @@ JSON 返回 `pane`、`status`、`matched`、`stale`、`activity`、`message`、`
 
 检查安装情况：三个环境变量、服务器是否响应、服务器的控制和协议版本是否
 与当前二进制文件匹配、pid/运行时长/窗格数、机器连接数量，
-以及各个代理的[状态钩子](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)情况。
+以及各个代理的[状态钩子](/agents/status/)情况。
 如果不在 lyrel shell 中，还会添加一条说明。
 
 钩子这一行可以解释一个常见疑问：没有钩子，代理就不会报告任何状态，
@@ -409,7 +409,7 @@ JSON 包含分组的 `id`、`name` 和 `folder`（或 `null`）。
 ## `worktree` — 每个任务一个检出目录
 
 创建与 GUI 的**新建工作树**相同的工作树
-（参见[工作树](https://github.com/dlivxpr/lyrel/blob/main/docs/git/worktrees.mdx)），供脚本使用，
+（参见[工作树](/git/worktrees/)），供脚本使用，
 也供代理将任务交给其他代理。仅在本机运行 git；不接受 `-m`。
 
 | 命令 | 效果 | JSON |

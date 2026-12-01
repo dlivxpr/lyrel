@@ -83,7 +83,7 @@ cat /tmp/t.rc /tmp/t.log
 Checking `free` adds one polling request. Lyrel only queries whether a pane is idle when `free` was explicitly requested and that poll read none of the listed agent states.
 
 <Aside type="caution">
-  Local panes can use the process tree and shell prompt markers to determine idleness. For SSH panes where only the connection's local end is observable, the remote prompt marker is the basis for judging remote activity. A pane created by `lyrel run` may look idle because the command is the root process—use `run`'s exit result directly. For the exact conditions, see the [`wait` reference](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms).
+  Local panes can use the process tree and shell prompt markers to determine idleness. For SSH panes where only the connection's local end is observable, the remote prompt marker is the basis for judging remote activity. A pane created by `lyrel run` may look idle because the command is the root process—use `run`'s exit result directly. For the exact conditions, see the [`wait` reference](/en/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms).
 </Aside>
 
 <Aside type="note">
@@ -111,7 +111,7 @@ lyrel send "$PANE" --key down --key enter      # answer it
 lyrel send "$PANE" --key C-c                   # or just stop it
 ```
 
-Keys are sent as individual events, 200 ms apart, so a TUI in raw mode recognizes them as a key sequence rather than a paste. The [full key list](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-send-pane-text-enter-key-key) is in the reference.
+Keys are sent as individual events, 200 ms apart, so a TUI in raw mode recognizes them as a key sequence rather than a paste. The [full key list](/en/cli/reference/#lyrel-send-pane-text---enter---key-key) is in the reference.
 
 <a id="when-an-agent-never-moves"></a>
 ## When an agent never moves
@@ -137,7 +137,7 @@ Lyrel does not install anything into agents' skill directories for this—no tog
 npx skills add dlivxpr/lyrel
 ```
 
-That skill covers the pane-operations part—where panes are, how to open one, how to send to a pane, how to read a pane, and the rules below—see the [agent skill](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx). The `wait` step is covered on this page.
+That skill covers the pane-operations part—where panes are, how to open one, how to send to a pane, how to read a pane, and the rules below—see the [agent skill](/en/cli/agent-skill/). The `wait` step is covered on this page.
 
 A skill was chosen deliberately over a global instruction: until it is needed, only a one-line skill description enters the context, so an agent that never drives other panes pays nothing extra for it.
 
@@ -157,4 +157,4 @@ A skill was chosen deliberately over a global instruction: until it is needed, o
   for humans, not for agents: it closes every orphaned pane on this machine, including
   ones other people left behind mid-command.
 
-The complete agent-facing contract is in the [skill documentation](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx).
+The complete agent-facing contract is in the [skill documentation](/en/cli/agent-skill/).

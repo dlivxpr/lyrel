@@ -14,7 +14,7 @@ Once you connect through Lyrel's SSH host entry, the "Files" panel uses a real S
 
 The panel opens at the directory the pane's shell is currently in, and follows subsequent directory changes reported by the same pane—including subdirectories within the same repository and directories outside it. Browsing to another folder manually is not repeatedly yanked back by an unchanged shell directory; following resumes the next time the shell reports a different directory. When you switch panes, if that pane's shell directory has not changed, the last browsed folder is restored; if it has changed, the new directory opens. **Go to Shell Directory** in the overflow menu jumps back to the shell's directory at any time.
 
-If Lyrel cannot determine the directory (the remote shell has not reported it), the pane's last browsed folder opens; on first use, the remote login directory opens. Directory following depends on [shell integration](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/shell-integration.mdx) or the remote daemon's cwd reports; without a report, the directory is never guessed from terminal text.
+If Lyrel cannot determine the directory (the remote shell has not reported it), the pane's last browsed folder opens; on first use, the remote login directory opens. Directory following depends on [shell integration](/en/reference/shell-integration/) or the remote daemon's cwd reports; without a report, the directory is never guessed from terminal text.
 
 Directories expand/collapse as a tree, just like the local file rail; clicking a folder does not replace the browsing root, and clicking a file still opens it in the built-in editor. Expanded subdirectories also participate in background refreshes. The path bar, Go Up, and **Go to Shell Directory** switch the browsing root explicitly.
 
@@ -33,7 +33,7 @@ Background checks show no navigation loading state and never reset the scroll po
 <a id="editing"></a>
 ## Editing
 
-Just like in the local file tree, clicking a text file opens it in the [built-in editor](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx); saving writes back through the same connection. For files the editor cannot handle (binary files or files over the 4 MB limit), the panel tells you; right-click → **Download** to get those files instead.
+Just like in the local file tree, clicking a text file opens it in the [built-in editor](/en/window/side-panel/); saving writes back through the same connection. For files the editor cannot handle (binary files or files over the 4 MB limit), the panel tells you; right-click → **Download** to get those files instead.
 
 <a id="transferring"></a>
 ## Transferring

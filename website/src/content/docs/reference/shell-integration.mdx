@@ -101,9 +101,9 @@ cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a
 
 | 信号 | 序列 | 用途 |
 |---|---|---|
-| 提示符开始 / 输入开始 | `OSC 133;A`、`133;B` | [提示符层](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/prompt.mdx)：建议、补全、多行编辑 |
+| 提示符开始 / 输入开始 | `OSC 133;A`、`133;B` | [提示符层](/terminal/prompt/)：建议、补全、多行编辑 |
 | 命令已提交 | `OSC 133;C` | 判断命令正在运行；在 ConPTY 不提供前台进程组信息的 Windows 上检测智能体 |
-| 命令已完成，并附带退出码 | `OSC 133;D` | “耗时 42 秒后完成”通知、[历史记录](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/history.mdx)中的失败标记 |
+| 命令已完成，并附带退出码 | `OSC 133;D` | “耗时 42 秒后完成”通知、[历史记录](/terminal/history/)中的失败标记 |
 | 工作目录 | `OSC 7` | 让新标签页和拆分窗格在正确的位置打开、侧边栏的仓库分组、git 分支显示 |
 | 编辑模式（vi / emacs） | `OSC 133;V` | 让 lyrel 的按键处理与你的 shell 模式保持一致 |
 | 窗口标题 | `OSC 0` | 标签页标题。仅为 PowerShell 设置这一项——zsh、bash 和 fish 已经会自行设置标题，lyrel 会读取它们输出的标题 |
@@ -172,7 +172,7 @@ Lyrel 提示符编辑器需要 Shell 报告当前提示符。没有有效报告�
 
 具体顺序是：先用你的实际历史记录填充窗格的私有文件，避免从空白开始；记录填充了多少内容；重新设置 `$HISTFILE` 的指向；最后在窗格关闭时，将该标记之后的全部内容合并回去。
 
-[进一步了解历史记录 →](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/history.mdx#one-history-or-one-per-pane)
+[进一步了解历史记录 →](/terminal/history/#one-history-or-one-per-pane)
 
 <a id="remote-shells"></a>
 ## 远程 shell

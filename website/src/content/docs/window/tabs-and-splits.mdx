@@ -10,7 +10,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Aside type="note">
   按键以 macOS 写法标注。Windows 上的大多数窗口操作将 <kbd>⌘</kbd> 换为
   <kbd>Ctrl ⇧</kbd>；准确组合键见
-  [键盘快捷键](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/keyboard-shortcuts.mdx)。
+  [键盘快捷键](/reference/keyboard-shortcuts/)。
 </Aside>
 
 <a id="tabs"></a>
@@ -78,7 +78,7 @@ daemon 权威保存；`Tab` 保留同步后的呈现与客户端本地组合布�
 重新挂载同一 pane 仍能恢复当前状态；支持的 Unix 同会话 handoff 也保留它。daemon 死亡后的新 Shell
 不会从旧屏幕文字恢复进度。恢复状态本身不重放通知、剪贴板或响铃副作用。
 
-进度快照从 pane v18 开始提供。实际端点仍需协商当前的 [IPC 版本](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc)。版本不兼容时 Lyrel 会提示更新，已有 daemon 或 Shell 继续运行。
+进度快照从 pane v18 开始提供。实际端点仍需协商当前的 [IPC 版本](/developers/architecture/#ipc)。版本不兼容时 Lyrel 会提示更新，已有 daemon 或 Shell 继续运行。
 重复的相同进度不会反复通知标签所有者，隐藏终端仍解析输出而不按输出速率请求全窗重绘。
 
 原生检查入口为 `node scripts/terminal-progress.mjs`，仅在隔离配置和自有 pane 中运行。

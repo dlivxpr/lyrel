@@ -16,7 +16,7 @@ or use Search Everywhere (<kbd>⌘ P</kbd> → *Settings*).
 <a id="1-pick-a-theme"></a>
 ## 1. Pick a theme
 
-Open **Settings → Appearance → Theme**. Lyrel ships 13 built-in themes and uses Light by default. [Built-in theme list](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx#built-in)
+Open **Settings → Appearance → Theme**. Lyrel ships 13 built-in themes and uses Light by default. [Built-in theme list](/en/customization/themes/#built-in)
 
 Turn on **Follow System** to pick separate light and dark themes;
 lyrel then follows the operating system's appearance in real time.
@@ -27,7 +27,7 @@ Opacity is set in the same page's **Opacity** option. Opacity applies to all the
 while *Follow Theme* uses the theme's own setting. Windows also offers a **Background material** picker (Mica,
 Acrylic, and more).
 
-[Learn more about themes →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx)
+[Learn more about themes →](/en/customization/themes/)
 
 <a id="2-choose-your-shell"></a>
 ## 2. Choose your shell
@@ -56,7 +56,7 @@ leave it off if you need to type accented characters.
 <a id="4-if-you-use-coding-agents-install-the-hooks"></a>
 ## 4. If you use coding agents, install the hooks
 
-Open **Settings → Integrations** to manage hooks. Lyrel recognizes six built-in agents from pane processes, including Antigravity CLI (`agy`). Status dots, waiting notifications, and `lyrel wait` status reports depend on each agent's integration. Install or remove hooks as needed; supported operations and verified coverage vary by product. [Agent status and integrations](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)
+Open **Settings → Integrations** to manage hooks. Lyrel recognizes six built-in agents from pane processes, including Antigravity CLI (`agy`). Status dots, waiting notifications, and `lyrel wait` status reports depend on each agent's integration. Install or remove hooks as needed; supported operations and verified coverage vary by product. [Agent status and integrations](/en/agents/status/)
 
 <a id="5-know-what-quit-does"></a>
 ## 5. Know what quit does
@@ -98,7 +98,7 @@ Pressing the prefix key alone sends it to the shell after about a second; the pr
 is passed straight through, so tmux key bindings that were not remapped still reach
 the program currently running.
 
-[Learn more about key bindings →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/keybindings.mdx)
+[Learn more about key bindings →](/en/customization/keybindings/)
 
 <a id="where-things-live"></a>
 ## Where things live
@@ -109,7 +109,7 @@ the program currently running.
 | Custom themes | `~/.config/lyrel/themes/` | `%APPDATA%\lyrel\themes\` |
 
 Every change made in the Settings window is written to `config.json`, which you can also edit by hand —
-see the [configuration reference](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx).
+see the [configuration reference](/en/reference/configuration/).
 Config directory precedence, highest first: `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default.
 The table above lists the platform defaults; setting `LYREL_CONFIG_DIR` moves the entire config directory elsewhere.
 Development builds use `.lyrel-dev`.
@@ -122,6 +122,6 @@ Development builds use `.lyrel-dev`.
     Workspaces, tabs, panes, and the server that manages them. [Core concepts →](/en/getting-started/concepts/)
   </Card>
   <Card title="Prompt" icon="forward-slash">
-    Suggestions, completion, and history search — the part you will touch the most. [Prompt →](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/prompt.mdx)
+    Suggestions, completion, and history search — the part you will touch the most. [Prompt →](/en/terminal/prompt/)
   </Card>
 </CardGrid>

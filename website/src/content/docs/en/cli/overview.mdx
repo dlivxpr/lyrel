@@ -9,7 +9,7 @@ import { Aside, Card } from '@astrojs/starlight/components';
 
 `lyrel` is a lightweight, non-interactive client for the lyrel server. Every subcommand runs and then exits; `--json` makes the output machine-readable. **No GUI required** — panes are managed by the server.
 
-It ships with every installer and is added to PATH at startup, so it works from any terminal on this machine. [Installation →](/getting-started/installation/#the-lyrel-command)
+It ships with every installer and is added to PATH at startup, so it works from any terminal on this machine. [Installation →](/en/getting-started/installation/#the-lyrel-command)
 
 <a id="start-with-doctor"></a>
 ## Start with `doctor`
@@ -111,7 +111,7 @@ lyrel procs %83
 
 This shows the process tree inside the pane, indented by depth, with the foreground process marked `*`, plus the ports those processes are listening on. **When only the depth-0 shell entry remains, the command is done.** That is far more reliable than grepping the screen for a sentinel that may wrap or echo twice.
 
-For agents, use [`lyrel wait`](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/orchestration.mdx) instead of polling.
+For agents, use [`lyrel wait`](/en/agents/orchestration/) instead of polling.
 
 <a id="looking-around"></a>
 ## Looking around
@@ -137,10 +137,10 @@ lyrel -m devbox run -- cargo test
 ```
 
 `-m` routes through a connection the local server already holds. It never opens a new one — connect from the GUI first.
-[Remote workspaces →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)
+[Remote workspaces →](/en/remote/workspaces/)
 
 <Card title="Full command reference" icon="open-book">
-  [Every subcommand, flag, and JSON shape.](/cli/reference/)
+  [Every subcommand, flag, and JSON shape.](/en/cli/reference/)
 </Card>
 
 ## Implementation ownership and regression verification

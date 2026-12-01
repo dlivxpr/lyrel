@@ -40,7 +40,7 @@ lyrel preview http://localhost:5173
 lyrel preview ./dist/index.html
 ```
 
-可传入绝对 `http`／`https` 地址，或受支持的 HTML 文件路径。相对路径以源窗格的工作目录为准。请求会展开该工作区的「浏览器」，在文档区显示预览，并保留终端键盘焦点。每个智能体窗格复用一个预览页签。详情中的 `%窗格` 标明来源，窗格关闭后显示 `%窗格（已关闭）`。完整输入格式和服务端要求见 [CLI 参考](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-preview-url---pane-pane)。
+可传入绝对 `http`／`https` 地址，或受支持的 HTML 文件路径。相对路径以源窗格的工作目录为准。请求会展开该工作区的「浏览器」，在文档区显示预览，并保留终端键盘焦点。每个智能体窗格复用一个预览页签。详情中的 `%窗格` 标明来源，窗格关闭后显示 `%窗格（已关闭）`。完整输入格式和服务端要求见 [CLI 参考](/cli/reference/#lyrel-preview-url---pane-pane)。
 
 本地和远端工作区都沿用该窗口已经核验的 Host 路由。远端工作区里的 `localhost` 地址先经 Host 转发验证，再加载转发后的端点；不会把本机同名端口当作远端服务。
 
@@ -66,7 +66,7 @@ lyrel preview ./dist/index.html
 
 窗格内运行的进程树已移至「活动监视器」；「信息」保留会话与端口两个区域，原有行悬停操作（复制工作目录 / SSH 主机 / 分支、在 Finder 中显示）与端口点击复制、打开行为不变。
 
-将鼠标悬停在某一行上时，该行右端会显示可用操作：工作目录、SSH 主机和分支旁会显示**复制**；对于本机可访问的工作目录，还会显示**在 Finder 中显示** / **打开文件夹**。点击 `+N −M` 计数可打开[差异浮层](https://github.com/dlivxpr/lyrel/blob/main/docs/git/diffs.mdx)，与点击侧边栏中的计数效果相同。
+将鼠标悬停在某一行上时，该行右端会显示可用操作：工作目录、SSH 主机和分支旁会显示**复制**；对于本机可访问的工作目录，还会显示**在 Finder 中显示** / **打开文件夹**。点击 `+N −M` 计数可打开[差异浮层](/git/diffs/)，与点击侧边栏中的计数效果相同。
 
 原生 SSH 连接没有报告远端登录 shell 时，shell 行显示 `—`，不会把本机默认的 PowerShell 等程序显示为远端 shell。原生 SSH 窗格的进程树由远端 `ps`（POSIX）或 `Get-CimInstance Win32_Process`（Windows PowerShell）采样，从远端 `sshd` 下最新的登录 shell 开始；同一连接上并发的多个会话可能都显示最新那个 shell 的树。原生 SSH 不探测远端监听端口，因此端口区域会说明探测不可用，而不是把空列表当作“没有监听”。
 
@@ -118,7 +118,7 @@ Windows 和 Linux daemon 支持结束已核验的进程。macOS 保留只读进�
 - **将文件拖出**到 Finder 或 Explorer，将其复制到那里。
 - **从桌面拖入文件**，将其复制到光标下的文件夹中。拖到文件夹行上会复制到该文件夹；拖到文件行上会复制到该文件所在的文件夹；拖到文件树下方的空白区域则会复制到文件树的根目录。文件夹会完整复制，可执行位会保留；如果名称已被占用，会先询问，而不是直接替换。
 
-这两个方向也都适用于[远程工作区](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)：在一台机器上读取，在另一台机器上写入，大小上限为单个控制帧所能承载的数据量——超出后，面板会提示你使用 [SFTP](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/sftp.mdx)。
+这两个方向也都适用于[远程工作区](/remote/workspaces/)：在一台机器上读取，在另一台机器上写入，大小上限为单个控制帧所能承载的数据量——超出后，面板会提示你使用 [SFTP](/remote/sftp/)。
 
 批量删除确认中的完整目标列表单独滚动，数量再多也不会将取消／删除按钮挤出窗口；取消不执行删除。
 
@@ -170,7 +170,7 @@ Windows 和 Linux daemon 支持结束已核验的进程。macOS 保留只读进�
 
 搜索范围与文件树显示的内容一致：无论文件夹是否位于仓库中，其 `.gitignore` 都会生效，并且会跳过点文件和点目录。二进制文件和超过 1 MB 的文件也会被跳过。当达到 2,000 个匹配行、单文件 100 个匹配行、20,000 个文件或十秒中的任一限制时，搜索就会停止，并在结果下方说明——缩小查询范围即可查看其余结果。
 
-在[远程工作区](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)中，搜索在远程机器上运行，只有匹配结果通过网络传输。如果远程 `lyrel-server` 的版本早于此功能，则无法搜索；选项卡会明确说明并提示更新服务器，而不是显示空结果。SSH 窗格的文件通过 [SFTP](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/sftp.mdx) 浏览，无法对其执行搜索——如需搜索，请将该主机作为远程工作区打开。
+在[远程工作区](/remote/workspaces/)中，搜索在远程机器上运行，只有匹配结果通过网络传输。如果远程 `lyrel-server` 的版本早于此功能，则无法搜索；选项卡会明确说明并提示更新服务器，而不是显示空结果。SSH 窗格的文件通过 [SFTP](/remote/sftp/) 浏览，无法对其执行搜索——如需搜索，请将该主机作为远程工作区打开。
 
 <a id="source-control"></a>
 ## 源代码管理
@@ -181,7 +181,7 @@ Windows 和 Linux daemon 支持结束已核验的进程。macOS 保留只读进�
 
 无变化的状态探测复用已发布的 SCM 状态和文件装饰，不重复生成装饰索引或通知面板呈现。真实变更仍更新完整结果；筛选、分组计数、暂存范围与 Host 失效规则不变。
 
-[源代码管理 →](https://github.com/dlivxpr/lyrel/blob/main/docs/git/source-control.mdx)
+[源代码管理 →](/git/source-control/)
 
 <a id="github"></a>
 ## GitHub
@@ -209,7 +209,7 @@ Windows 和 Linux daemon 支持结束已核验的进程。macOS 保留只读进�
 
 对于配置了 GitHub 远程地址的仓库，信息选项卡会增加一个 **GitHub** 行。它会在当前分支所跟踪的远程仓库上打开该分支；如果分支尚未推送，则打开仓库页面。
 
-GitHub 上的 Markdown 来自陌生人，因此渲染时有两项限制：只加载由 GitHub 自身托管的图片，例如粘贴到议题中的截图；其他图片会转换为可在浏览器中打开的链接。此外，会禁用所有并非打开网页或电子邮件的链接。参见[哪些数据会离开你的机器](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/privacy.mdx#what-leaves-your-machine)。
+GitHub 上的 Markdown 来自陌生人，因此渲染时有两项限制：只加载由 GitHub 自身托管的图片，例如粘贴到议题中的截图；其他图片会转换为可在浏览器中打开的链接。此外，会禁用所有并非打开网页或电子邮件的链接。参见[哪些数据会离开你的机器](/reference/privacy/#what-leaves-your-machine)。
 
 <a id="the-editor"></a>
 ## 编辑器
@@ -350,7 +350,7 @@ Office 与 Notebook 整项排除本轮：不新增 DOC／DOCX、XLS／XLSX、PPT
 
 本轮采用复用并改造上游源码的路线，不把 Glim／Zorite 仅当作界面参考。保留 Lyrel 现有文档与 Host 所有权；文件阅读、表格、结构树及数据库浏览优先移植 Glim 的对应 MIT 模块，PDF 优先移植 Zorite 独立 MIT `gpui-pdf`。已有正式依赖能满足集成时直接使用；必须改源码才能适配时，在受限清单内导入并维护，只为上游缺失或不兼容的部分补充实现。
 
-来源固定为 [Glim `fc2183f2`](https://github.com/glimapp/glim/tree/fc2183f2c5f27ddfcdc4badbab6d83d50616831b) 与 [Zorite `9f069c73`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827/crates/gpui-pdf)。逐格式入口、许可范围、保真缺口及导入记录要求见[上游源码复用与适配](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#file-source-reuse)；各 ticket 必须交付复用来源到本地实现的记录及生产路径证据，不能用“已参考”替代源码复用。整项改为从零实现需先在对应 ticket 取得明确决定。
+来源固定为 [Glim `fc2183f2`](https://github.com/glimapp/glim/tree/fc2183f2c5f27ddfcdc4badbab6d83d50616831b) 与 [Zorite `9f069c73`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827/crates/gpui-pdf)。逐格式入口、许可范围、保真缺口及导入记录要求见[上游源码复用与适配](/developers/architecture/#file-source-reuse)；各 ticket 必须交付复用来源到本地实现的记录及生产路径证据，不能用“已参考”替代源码复用。整项改为从零实现需先在对应 ticket 取得明确决定。
 
 上游的本机路径、macOS 框架、不同 GPUI 类型和有损保存需要适配，不能覆盖 Lyrel 的 Host、Kit/Fast、安全与保真契约。Zorite 的 GPL 应用胶水和 Notebook／白板不在源码许可例外中；draw.io 仍复用固定离线引擎，不把 Glim 的有限形状解析当作完整兼容。具体差异必须在原件完整性、输入、保存和独立重开中验证，不能靠缩减本节范围解决。
 
@@ -1164,7 +1164,7 @@ MDX 的可视化编辑不等于执行 React 页面。以下组件需要专用原
 
 正式 `ox_content_parser 3.4.0` 的 quoted JSX 属性保留原始文本切片，表达式和 ESM 只存源码。适配公开 AST 后，未完成 `&amp`／`&#38` 的原消费者与实窗编辑均已通过；不捕获 panic、不复制私有实现、不改写输入或削弱保存字节。普通 Markdown 解析路径不变。
 
-`docs/introduction.mdx` 中的卡片和步骤属于专用映射对象；`docs/index.mdx` 中的函数、条件表达式和 `.map()` 不会执行，因此不承诺还原该动态页面。组件描述与嵌套编辑可参考 [MDXEditor 的 JSX 编辑模型](https://mdxeditor.dev/editor/docs/jsx)，不引入其 Web 编辑运行时。
+历史样本 [`docs/introduction.mdx`](https://github.com/dlivxpr/lyrel/blob/89c8df2d/docs/introduction.mdx) 中的卡片和步骤属于专用映射对象；旧首页 [`docs/index.mdx`](https://github.com/dlivxpr/lyrel/blob/89c8df2d/docs/index.mdx) 中的函数、条件表达式和 `.map()` 不会执行，因此不承诺还原该动态页面。组件描述与嵌套编辑可参考 [MDXEditor 的 JSX 编辑模型](https://mdxeditor.dev/editor/docs/jsx)，不引入其 Web 编辑运行时。
 
 #### 图片资源与网络访问
 
@@ -1175,7 +1175,7 @@ MDX 的可视化编辑不等于执行 React 页面。以下组件需要专用原
 - 撤销插图或放弃文档修改不自动删除已创建图片，避免删除其他文档引用的文件；接受可能留下未引用资源的取舍。
 - 点击即时编辑中的图片会显露该图片原始语法，并把插点放入 alt／引用源码内部，可继续编辑 alt、URL 或引用标识；这不是打开链接或联网加载的授权。`Right`、`Shift` 和跨图片选择／复制仍按完整原子边界处理，不因点击显露路径改变原始 Markdown 剪贴板表示。
 - HTTP(S) 外链图片默认不请求，主动加载后才联网；本机或 SSH 文件图片通过所属 Host 读取，不按外链处理。
-- 本节策略只针对文件编辑器，不改变 GitHub 面板现有图片策略。实现外链加载时同步更新[隐私说明](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/privacy.mdx#what-leaves-your-machine)。
+- 本节策略只针对文件编辑器，不改变 GitHub 面板现有图片策略。实现外链加载时同步更新[隐私说明](/reference/privacy/#what-leaves-your-machine)。
 
 #### 实现前的验证门槛
 

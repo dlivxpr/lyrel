@@ -40,7 +40,7 @@ lyrel preview http://localhost:5173
 lyrel preview ./dist/index.html
 ```
 
-It accepts absolute `http`/`https` addresses or supported HTML file paths. Relative paths resolve against the source pane's working directory. The request expands that workspace's Browser, shows the preview in the document area, and keeps terminal keyboard focus. Each agent pane reuses one preview tab. The detail marks its source with `%pane`, shown as `%pane (closed)` after the pane closes. For the full input format and server requirements, see the [CLI reference](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-preview-url---pane-pane).
+It accepts absolute `http`/`https` addresses or supported HTML file paths. Relative paths resolve against the source pane's working directory. The request expands that workspace's Browser, shows the preview in the document area, and keeps terminal keyboard focus. Each agent pane reuses one preview tab. The detail marks its source with `%pane`, shown as `%pane (closed)` after the pane closes. For the full input format and server requirements, see the [CLI reference](/en/cli/reference/#lyrel-preview-url---pane-pane).
 
 Both local and remote workspaces use the window's already-verified Host route. A `localhost` address in a remote workspace is first validated through Host forwarding, and the forwarded endpoint is what loads — a same-named local port is never mistaken for the remote service.
 
@@ -66,7 +66,7 @@ Info shows the current workspace's **context pane**: the last valid terminal pan
 
 The process tree of what runs in the pane has moved to Activity Monitor; Info keeps the session and ports areas, with the original row-hover actions (copy working directory / SSH host / branch, reveal in Finder) and port click-to-copy and open behavior unchanged.
 
-Hovering a row reveals its available actions at the row's right end: **Copy** next to the working directory, SSH host, and branch; and for a locally reachable working directory, **Reveal in Finder** / **Open Folder**. Clicking the `+N −M` counts opens the [diff overlay](https://github.com/dlivxpr/lyrel/blob/main/docs/git/diffs.mdx), same as clicking the counts in the sidebar.
+Hovering a row reveals its available actions at the row's right end: **Copy** next to the working directory, SSH host, and branch; and for a locally reachable working directory, **Reveal in Finder** / **Open Folder**. Clicking the `+N −M` counts opens the [diff overlay](/en/git/diffs/), same as clicking the counts in the sidebar.
 
 When a native SSH connection has not reported the remote login shell, the shell row shows `—` — a local default like PowerShell is never displayed as the remote shell. A native SSH pane's process tree is sampled from the remote `ps` (POSIX) or `Get-CimInstance Win32_Process` (Windows PowerShell), starting from the newest login shell under the remote `sshd`; several concurrent sessions on the same connection may all show that newest shell's tree. Native SSH does not probe remote listening ports, so the ports area states that probing is unavailable rather than presenting an empty list as "nothing listening".
 
@@ -118,7 +118,7 @@ The file tree follows the context pane, with the same root rules for local and r
 - **Drag files out** to Finder or Explorer to copy them there.
 - **Drag files in from the desktop** to copy them into the folder under the cursor. Dropping on a folder row copies into that folder; dropping on a file row copies into that file's folder; dropping on the empty area below the tree copies into the tree's root. Folders copy whole, executable bits are preserved, and an occupied name asks first instead of replacing outright.
 
-Both directions also work in [remote workspaces](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx): read on one machine, write on another, capped by what a single control frame can carry — beyond that, the panel points you to [SFTP](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/sftp.mdx).
+Both directions also work in [remote workspaces](/en/remote/workspaces/): read on one machine, write on another, capped by what a single control frame can carry — beyond that, the panel points you to [SFTP](/en/remote/sftp/).
 
 The full target list in the batch-delete confirmation scrolls on its own, so no matter how many targets there are, the cancel/delete buttons are never pushed out of the window; cancelling deletes nothing.
 
@@ -170,7 +170,7 @@ Three toggles sit at the end of the search box:
 
 The search scope matches what the file tree shows: a folder's `.gitignore` applies whether or not the folder is in a repository, and dotfiles and dot-directories are skipped. Binary files and files over 1 MB are skipped too. The search stops at 2,000 matched lines, 100 matched lines per file, 20,000 files, or ten seconds — whichever comes first — and says so below the results; narrow the query to see the rest.
 
-In [remote workspaces](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx), the search runs on the remote machine and only matches travel the network. A remote `lyrel-server` older than this feature cannot search; the tab says so explicitly and prompts to update the server instead of showing empty results. SSH panes' files are browsed via [SFTP](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/sftp.mdx) and cannot be searched — to search, open that host as a remote workspace.
+In [remote workspaces](/en/remote/workspaces/), the search runs on the remote machine and only matches travel the network. A remote `lyrel-server` older than this feature cannot search; the tab says so explicitly and prompts to update the server instead of showing empty results. SSH panes' files are browsed via [SFTP](/en/remote/sftp/) and cannot be searched — to search, open that host as a remote workspace.
 
 <a id="source-control"></a>
 ## Source control
@@ -181,7 +181,7 @@ After creating or cloning a repository, enter that worktree and the Changes pane
 
 A no-change status probe reuses the published SCM state and file decorations, without regenerating the decoration index or notifying panel presentation. Real changes still update the full results; filtering, group counts, staging scope, and Host invalidation rules are unchanged.
 
-[Source control →](https://github.com/dlivxpr/lyrel/blob/main/docs/git/source-control.mdx)
+[Source control →](/en/git/source-control/)
 
 <a id="github"></a>
 ## GitHub
@@ -209,7 +209,7 @@ Without a token, public repositories still work, subject to GitHub's unauthentic
 
 For a repository with a GitHub remote configured, the Info tab gains a **GitHub** row. It opens the current branch on the remote the branch tracks; if the branch has not been pushed, it opens the repository page instead.
 
-Markdown on GitHub comes from strangers, so rendering has two limits: only images hosted by GitHub itself load — say, screenshots pasted into an issue; other images become links that open in the browser. In addition, every link that does not open a web page or an email is disabled. See [What leaves your machine](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/privacy.mdx#what-leaves-your-machine).
+Markdown on GitHub comes from strangers, so rendering has two limits: only images hosted by GitHub itself load — say, screenshots pasted into an issue; other images become links that open in the browser. In addition, every link that does not open a web page or an email is disabled. See [What leaves your machine](/en/reference/privacy/#what-leaves-your-machine).
 
 <a id="the-editor"></a>
 ## The editor
@@ -350,7 +350,7 @@ Common scenarios include corrupt files, no permission, resource over-limit, canc
 
 This round follows the reuse-and-adapt-upstream-source route, not treating Glim/Zorite as mere UI references. Lyrel's existing document and Host ownership is kept; file reading, tables, structure trees, and database browsing prefer porting the corresponding Glim MIT modules, and PDF prefers porting Zorite's standalone MIT `gpui-pdf`. Where an official dependency already satisfies integration, it is used directly; where adaptation requires changing source, the import happens within the restricted list and is maintained — new implementation only fills what upstream lacks or cannot fit.
 
-Sources are pinned to [Glim `fc2183f2`](https://github.com/glimapp/glim/tree/fc2183f2c5f27ddfcdc4badbab6d83d50616831b) and [Zorite `9f069c73`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827/crates/gpui-pdf). Per-format entry points, license scope, fidelity gaps, and import-record requirements are in [upstream source reuse and adaptation](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#file-source-reuse); every ticket must deliver the record from reused source to local implementation plus production-path evidence — "referenced" never substitutes for source reuse. Switching a whole item to from-scratch implementation requires an explicit decision in the corresponding ticket first.
+Sources are pinned to [Glim `fc2183f2`](https://github.com/glimapp/glim/tree/fc2183f2c5f27ddfcdc4badbab6d83d50616831b) and [Zorite `9f069c73`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827/crates/gpui-pdf). Per-format entry points, license scope, fidelity gaps, and import-record requirements are in [upstream source reuse and adaptation](/en/developers/architecture/#file-source-reuse); every ticket must deliver the record from reused source to local implementation plus production-path evidence — "referenced" never substitutes for source reuse. Switching a whole item to from-scratch implementation requires an explicit decision in the corresponding ticket first.
 
 Upstream local paths, macOS frameworks, different GPUI types, and lossy saves all need adaptation — they cannot override Lyrel's Host, Kit/Fast, safety, and fidelity contracts. Zorite's GPL application glue and Notebook/whiteboard are not in the source-license exceptions; draw.io still reuses the pinned offline engine, and Glim's limited shape parsing is never treated as full compatibility. Concrete differences must be verified in original integrity, input, save, and independent reopen — never resolved by shrinking this section's scope.
 
@@ -1156,7 +1156,7 @@ Clicking a property or body text only edits; the independent "Open target" stand
 
 The official `ox_content_parser 3.4.0` keeps raw text slices for quoted JSX attributes, and expressions and ESM store source only. After adapting the public AST, the original consumers and real-window edits of incomplete `&amp`/`&#38` both passed; no panic catching, no private-implementation copying, no input rewriting, and no weakened save bytes. The ordinary Markdown parse path is unchanged.
 
-The cards and steps in `docs/introduction.mdx` are dedicated mapping objects; the functions, conditional expressions, and `.map()` in `docs/index.mdx` never execute, so that dynamic page's restoration is not promised. Component description and nested editing may reference [MDXEditor's JSX editing model](https://mdxeditor.dev/editor/docs/jsx) — its Web editing runtime is not introduced.
+The cards and steps in the historical [`docs/introduction.mdx` sample](https://github.com/dlivxpr/lyrel/blob/89c8df2d/docs/introduction.mdx) are dedicated mapping objects; the functions, conditional expressions, and `.map()` in the [old `docs/index.mdx` homepage](https://github.com/dlivxpr/lyrel/blob/89c8df2d/docs/index.mdx) never execute, so that dynamic page's restoration is not promised. Component description and nested editing may reference [MDXEditor's JSX editing model](https://mdxeditor.dev/editor/docs/jsx) — its Web editing runtime is not introduced.
 
 #### Image resources and network access
 
@@ -1167,7 +1167,7 @@ Image insertion and loading observe these rules:
 - Undoing an illustration insertion or discarding document changes never auto-deletes created images — avoiding deleting files other documents reference; the tradeoff of possibly leaving unreferenced resources is accepted.
 - Clicking an image in instant editing reveals that image's original syntax and places the insertion point inside the alt/reference source, allowing continued editing of alt, URL, or reference identifier; this is not authorization to open the link or load from the network. `Right`, `Shift`, and cross-image selection/copying still follow complete atomic boundaries — the original Markdown clipboard representation never changes because of click-reveal paths.
 - HTTP(S) external images are not requested by default — networking happens only after active loading; local or SSH file images are read through the owning Host and are not treated as external links.
-- This section's policy targets only the file editor and does not change the GitHub panel's existing image policy. When implementing external-link loading, update the [privacy notes](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/privacy.mdx#what-leaves-your-machine) in sync.
+- This section's policy targets only the file editor and does not change the GitHub panel's existing image policy. When implementing external-link loading, update the [privacy notes](/en/reference/privacy/#what-leaves-your-machine) in sync.
 
 #### Pre-implementation verification gates
 

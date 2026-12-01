@@ -119,7 +119,7 @@ me@[2001:db8::1]:22
 负责 PTY 的远端 daemon 按自己的能力与路径读取，不在桌面文件系统上查找同名路径。
 这与下方 OSC 5522 **剪贴板**功能不同，也不要求开启远程剪贴板权限。
 
-本地与远端使用同一套 [IPC 版本与协商规则](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc)。动画帧、局部编辑、合成、单帧删除、父子图与播放由持有该窗格的存活 daemon 管理。桌面在取得 grid 锁后重新采样视口，并在首次收到 Screen 或重连后重新上报。图片资源不足时，所属 daemon 核验各消费者的保护状态，再向请求端返回结果。
+本地与远端使用同一套 [IPC 版本与协商规则](/developers/architecture/#ipc)。动画帧、局部编辑、合成、单帧删除、父子图与播放由持有该窗格的存活 daemon 管理。桌面在取得 grid 锁后重新采样视口，并在首次收到 Screen 或重连后重新上报。图片资源不足时，所属 daemon 核验各消费者的保护状态，再向请求端返回结果。
 
 远端 daemon 的编码资源、元数据、partial／校验工作，与桌面的 source、派生像素、
 解码工作及 atlas／GPU 分别计账；SSH 重连不豁免任何预算。恢复仅限同一存活 daemon

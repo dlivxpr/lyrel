@@ -331,10 +331,6 @@
   text-decoration: underline;
 }
 
-.lh-ext {
-  flex-shrink: 0;
-}
-
 .lh-home .lh-colophon {
   margin: 2rem 0 0;
   padding-top: 1.5rem;

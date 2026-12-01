@@ -45,7 +45,7 @@ Every action can be found by its name in any language lyrel supports, so an Engl
 <a id="resuming-a-past-session"></a>
 ## Resuming a past session
 
-The **Sessions** tab queries the native history on the Host the current workspace belongs to. For sources and support coverage, see the [agents overview](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#which-agents).
+The **Sessions** tab queries the native history on the Host the current workspace belongs to. For sources and support coverage, see the [agents overview](/en/agents/overview/#which-agents).
 
 Sessions appear under the name you or the agent gave them; without one, they show the question you originally asked, along with the working directory, branch, and last-used time. Subagent sessions, archived sessions, and sessions that never received a prompt are not shown. Search matches the title, directory, branch, and session ID.
 
@@ -72,7 +72,7 @@ me@devbox:2222
 
 You can also type a full command line — `ssh -p 2222 -J jump me@devbox` connects with exactly those options, while `ssh devbox` resolves the alias in `~/.ssh/config` just like `ssh` does. A single word with nothing else is treated as a search term, not an address.
 
-Saved hosts are listed by name; pressing <kbd>⌘ E</kbd> on one opens its editor instead of connecting. **SSH: Add Connection** in the Actions tab takes you to the Hosts tab. [SSH →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)
+Saved hosts are listed by name; pressing <kbd>⌘ E</kbd> on one opens its editor instead of connecting. **SSH: Add Connection** in the Actions tab takes you to the Hosts tab. [SSH →](/en/remote/ssh/)
 
 <a id="sending-context-to-an-agent"></a>
 ## Sending context to an agent
@@ -83,4 +83,4 @@ Two actions hand what's in front of you to the coding agent running in a pane, a
 - **Agent: Send Git Diff for Review** — the repository's `git diff`.
 
 If no agent is running, lyrel says so instead of typing the content into your shell.
-[Agents →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx)
+[Agents →](/en/agents/overview/)

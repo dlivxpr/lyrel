@@ -278,7 +278,7 @@ Blocks until the pane reaches one of the given states.
 | `--timeout` | none | Give up after N seconds, exiting `124` |
 | `--interval` | `500` | Poll interval in milliseconds (50–3,600,000) |
 
-States come from two sources. Four of them are the agent's own status as reported by its [hooks](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx);
+States come from two sources. Four of them are the agent's own status as reported by its [hooks](/en/agents/status/);
 the last three describe the pane itself:
 
 | State | Meaning |
@@ -293,7 +293,7 @@ the last three describe the pane itself:
 so it is checked only when explicitly requested and none of the requested agent states has matched yet.
 When waiting for `free`, `--changed` requires observing busy first and idle after. A command that starts and finishes before the first sample or between two samples can make the wait time out. When you need to reliably correlate one command's result, use `lyrel exec` or `lyrel run` to get the output and exit code.
 
-A local pane is judged idle through its process tree and [shell prompt marks](/reference/shell-integration/). Even with deeper processes present, being confirmed at the prompt counts as idle. If an SSH process tree only describes the local end of the connection, the remote shell prompt is the evidence for remote activity.
+A local pane is judged idle through its process tree and [shell prompt marks](/en/reference/shell-integration/). Even with deeper processes present, being confirmed at the prompt counts as idle. If an SSH process tree only describes the local end of the connection, the remote shell prompt is the evidence for remote activity.
 
 If the remote host has no shell integration loaded, there is no local way to tell an idle remote prompt from a running remote command.
 `wait` reports exactly that: `status: unknown`, exit code `1`, and a `free_unknown` string naming the host,
@@ -304,7 +304,7 @@ and it gives up only when `free` is the only state that could still produce an a
 For agent states, `--changed` compares the current `(status, activity)` with the first poll's values. When the state changed before the first sample, that state may be missed. An activity-count change within the same state also satisfies the condition.
 
 JSON returns `pane`, `status`, `matched`, `stale`, `activity`, `message`, `session_id`. `stale: true` means the result did not change relative to the first sample and may belong to the previous round. Exit code `0` on a match. If the pane exits first without matching, returns `1` with `status: "exit"`. When idleness cannot be determined it may also return `1`, with `status` `unknown` and `free_unknown` explaining why. On timeout it exits `124`, returning `matched: false`, `timed_out: true`, and `free_unknown` where applicable.
-[Orchestration →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/orchestration.mdx)
+[Orchestration →](/en/agents/orchestration/)
 
 <a id="lyrel-events"></a>
 ### `lyrel events`
@@ -327,7 +327,7 @@ build info, and socket path. The JSON is the `ServerStatus` object itself
 
 Checks the installation: the three environment variables, whether the server responds, whether its control and protocol versions
 match this binary, pid/uptime/pane count, the number of machine connections,
-and the state of each agent's [status hooks](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx).
+and the state of each agent's [status hooks](/en/agents/status/).
 If you are not inside a lyrel shell, a note saying so is added.
 
 The hooks line explains a common confusion: without hooks an agent reports no status at all,
@@ -409,7 +409,7 @@ otherwise the agent running in the tab, then the last segment of the working dir
 ## `worktree` — one checkout per task
 
 Creates the same kind of worktree as the GUI's **New Worktree**
-(see [worktrees](https://github.com/dlivxpr/lyrel/blob/main/docs/git/worktrees.mdx)), for scripts
+(see [worktrees](/en/git/worktrees/)), for scripts
 and for agents handing tasks to other agents. Git runs on this machine only; `-m` is not accepted.
 
 | Command | Effect | JSON |

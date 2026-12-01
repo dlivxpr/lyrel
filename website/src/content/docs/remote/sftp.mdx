@@ -14,7 +14,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 面板会在窗格中 shell 当前所在的目录打开，并跟随同一窗格后续报告的目录变化，包括同一仓库内的子目录和仓库外的目录。手动浏览其他文件夹不会被未变化的 shell 目录反复拉回；shell 下次报告不同目录时才恢复跟随。切换窗格时，如果该窗格的 shell 目录未变化，会恢复上次浏览的文件夹；如果已变化，则打开新目录。溢出菜单中的**转到 Shell 目录**可让你随时跳回 shell 所在的目录。
 
-如果 lyrel 无法确定目录（远程 shell 未报告其目录），则打开该窗格上次浏览的文件夹；首次使用时打开远程登录目录。目录跟随依赖 [shell 集成](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/shell-integration.mdx) 或远端 daemon 的 cwd 报告；缺少报告时不会通过终端文字猜测目录。
+如果 lyrel 无法确定目录（远程 shell 未报告其目录），则打开该窗格上次浏览的文件夹；首次使用时打开远程登录目录。目录跟随依赖 [shell 集成](/reference/shell-integration/) 或远端 daemon 的 cwd 报告；缺少报告时不会通过终端文字猜测目录。
 
 目录与本地文件栏一样按树状展开／收起，单击文件夹不会替换浏览根目录；单击文件仍在内置编辑器打开。展开的子目录也参与后台刷新。路径栏、上一级和**转到 Shell 目录**用于显式切换浏览根目录。
 
@@ -33,7 +33,7 @@ import { Aside } from '@astrojs/starlight/components';
 <a id="editing"></a>
 ## 编辑
 
-与本地文件树中的操作相同，单击文本文件即可在[内置编辑器](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx)中打开；保存时会通过同一条连接直接写回文件。对于编辑器无法处理的文件（二进制文件或超过 4 MB 限制的文件），面板会给出提示；请右键单击 → **下载**来获取这些文件。
+与本地文件树中的操作相同，单击文本文件即可在[内置编辑器](/window/side-panel/)中打开；保存时会通过同一条连接直接写回文件。对于编辑器无法处理的文件（二进制文件或超过 4 MB 限制的文件），面板会给出提示；请右键单击 → **下载**来获取这些文件。
 
 <a id="transferring"></a>
 ## 传输

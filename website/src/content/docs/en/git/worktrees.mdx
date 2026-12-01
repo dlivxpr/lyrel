@@ -40,7 +40,7 @@ Every field is prefilled with a suggested value that you can accept as-is or ove
 </Aside>
 
 After you confirm, lyrel creates the worktree, copies what `.worktreeinclude` specifies, opens a tab inside it, runs `.lyrel/setup` first, and then starts the agent.
-The [sidebar](https://github.com/dlivxpr/lyrel/blob/main/docs/window/sidebar.mdx) groups it under the same repository as the parent checkout and shows its independent branch.
+The [sidebar](/en/window/sidebar/) groups it under the same repository as the parent checkout and shows its independent branch.
 
 The first task and the working-directory command are rendered for the default shell reported by the target Host, never guessed from the platform the GUI runs on.
 For example, a Windows desktop connected to a Linux Host uses the remote shell's argument quoting and execution syntax — it does not send PowerShell's `& omp`/`& hermes`.
@@ -134,8 +134,8 @@ lyrel worktree ls
 lyrel worktree rm quiet-otter
 ```
 
-See the [CLI reference](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#worktree--one-checkout-per-task).
+See the [CLI reference](/en/cli/reference/#worktree--one-checkout-per-task).
 
 <Aside type="tip">
-  Pair this with [agent sessions](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx): give each agent its own worktree, and two independent agent instances can work in the same repository without touching each other's files.
+  Pair this with [agent sessions](/en/agents/sessions/): give each agent its own worktree, and two independent agent instances can work in the same repository without touching each other's files.
 </Aside>

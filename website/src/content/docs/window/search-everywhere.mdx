@@ -45,7 +45,7 @@ sidebar:
 <a id="resuming-a-past-session"></a>
 ## 恢复历史会话
 
-**会话**标签页查询当前工作区所属 Host 上的原生历史。来源及支持范围见[智能体概览](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#which-agents)。
+**会话**标签页查询当前工作区所属 Host 上的原生历史。来源及支持范围见[智能体概览](/agents/overview/#which-agents)。
 
 会话以你或智能体为其指定的名称显示；如果没有名称，则显示你最初提出的问题，同时列出运行目录、分支及上次使用时间。子智能体会话、已归档会话以及从未收到任何提问的会话不会显示。搜索会匹配标题、目录、分支和会话 ID。
 
@@ -72,7 +72,7 @@ me@devbox:2222
 
 也可以输入完整的命令行——`ssh -p 2222 -J jump me@devbox` 会严格使用这些选项进行连接，而 `ssh devbox` 会像 `ssh` 一样解析 `~/.ssh/config` 中的别名。单独输入一个不带其他内容的词会被视为搜索词，而不是地址。
 
-已保存的主机按名称列出；在某个主机上按 <kbd>⌘ E</kbd> 会打开编辑界面，而不是连接。“操作”标签页中的 **SSH：添加连接**会带你前往“主机”标签页。[SSH →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)
+已保存的主机按名称列出；在某个主机上按 <kbd>⌘ E</kbd> 会打开编辑界面，而不是连接。“操作”标签页中的 **SSH：添加连接**会带你前往“主机”标签页。[SSH →](/remote/ssh/)
 
 <a id="sending-context-to-an-agent"></a>
 ## 向智能体发送上下文
@@ -83,4 +83,4 @@ me@devbox:2222
 - **智能体：发送 Git 差异以供审查**——仓库的 `git diff`。
 
 如果没有智能体正在运行，lyrel 会给出提示，而不会将内容输入到你的 shell 中。
-[智能体 →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx)
+[智能体 →](/agents/overview/)

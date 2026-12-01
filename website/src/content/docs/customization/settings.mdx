@@ -61,10 +61,10 @@ SSH 主机与集成页面的智能体列表在内容超出列表高度时独立�
     键盘快捷键、将 Option 用作 Meta、鼠标行为、选择，以及剪贴板。[键盘快捷键 →](/customization/keybindings/)
   </Card>
   <Card title="SSH" icon="server">
-    最近使用和已保存的主机，可直接在此打开和编辑各主机，以及主机密钥安全设置。[SSH →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)
+    最近使用和已保存的主机，可直接在此打开和编辑各主机，以及主机密钥安全设置。[SSH →](/remote/ssh/)
   </Card>
   <Card title="集成" icon="puzzle">
-    每台机器上的 AI 智能体钩子，以及 PATH 中的 lyrel 命令。[集成 →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/status.mdx)
+    每台机器上的 AI 智能体钩子，以及 PATH 中的 lyrel 命令。[集成 →](/agents/status/)
   </Card>
   <Card title="技能" icon="open-book">
     在明确选择的机器与项目中浏览来源；审查后安装 GitHub 技能，检查并保护性更新共享安装，确认具体路径后安全移除及清理精确关联链接。
@@ -79,7 +79,7 @@ SSH 主机与集成页面的智能体列表在内容超出列表高度时独立�
     按服务商管理 Kimi Code、Command Code、StepFun Plan、DeepSeek 和 Xiaomi MiMo 账户，查看套餐额度或 API 余额，仅页面可见时按所选节奏刷新。
   </Card>
   <Card title="关于" icon="information">
-    版本与更新检查、更新偏好与代理、设置文件，以及 lyrel 服务端。[更新 →](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)
+    版本与更新检查、更新偏好与代理、设置文件，以及 lyrel 服务端。[更新 →](/reference/updates/)
   </Card>
 </CardGrid>
 
@@ -494,14 +494,14 @@ Homebrew 等单行 POSIX env/exec wrapper 使用其显式声明的字面量绝�
 | macOS / Linux | `~/.config/lyrel/config.json` |
 | Windows | `%APPDATA%\lyrel\config.json` |
 
-SSH 主机单独保存在同一目录下的 `servers.json`。[servers.json →](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx#ssh)
+SSH 主机单独保存在同一目录下的 `servers.json`。[servers.json →](/reference/configuration/#ssh)
 用量账户的非秘密元数据与快照保存在 `usage-accounts.json`；API key 仅保存在桌面本机系统凭据库的 `lyrel-usage` 服务中，不随配置同步。
 
 可通过 `--config-dir` 或 `LYREL_CONFIG_DIR` 将整个目录（包括配置、主题和状态）移至其他位置。配置目录的优先级为：`--config-dir` > `LYREL_CONFIG_DIR` > Windows 便携模式的 `data` 目录 > 平台默认目录。
 
 `--config-dir` 不会自动关闭 CLI 的 PATH 安装或更新检查／下载。隔离验证实例应显式设置 `install_cli_on_path: false`、`check_for_updates: false`、`auto_download_updates: false`，并使用自有平台与 agent 配置目录、清除继承的 pane／workspace／control 端点；不能只替换 lyrel 配置目录就视为全部副作用已隔离。
 
-你可以手动编辑此文件；少数选项只能在文件中设置。有关每个配置键、类型及默认值，请参阅[配置参考](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx)。
+你可以手动编辑此文件；少数选项只能在文件中设置。有关每个配置键、类型及默认值，请参阅[配置参考](/reference/configuration/)。
 
 <a id="how-it-handles-mistakes"></a>
 ### 如何处理错误

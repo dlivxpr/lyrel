@@ -22,7 +22,7 @@ The first sample needs to establish a CPU baseline; connecting, reconnecting, di
 When switching from local to remote, back from remote to local, or between two remote machines, the old host's numbers never hang under the new host's name.
 Switching tabs, focusing the PiP, or focusing a terminal pane within the same workspace does not change what is measured. Multiple windows on the same host share sampling, and polling stops after the last terminal workflow for it is gone.
 
-The metrics use the `host-metrics-v1` capability and messages available since control v16; control is currently v24. The pane protocol evolves independently and is currently v20. For the protocol split, see [Architecture](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc).
+The metrics use the `host-metrics-v1` capability and messages available since control v16; control is currently v24. The pane protocol evolves independently and is currently v20. For the protocol split, see [Architecture](/en/developers/architecture/#ipc).
 Reconnecting re-verifies the server instance and rejects results that arrive late from the old connection. When the capability is missing, the normal control connection is kept and only the metrics are marked unavailable.
 
 
@@ -219,4 +219,4 @@ lyrel -m devbox run -- cargo test
 
 `-m` matches either the full connection key (`me@devbox:22`) or just the hostname. It uses connections the local server *already* holds—it never creates one; when nothing matches, it tells you plainly instead of guessing. Connect from the switcher first.
 
-[CLI overview →](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/overview.mdx)
+[CLI overview →](/en/cli/overview/)

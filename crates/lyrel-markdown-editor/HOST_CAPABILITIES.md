@@ -2,7 +2,7 @@
 
 ## 当前交付边界
 
-本清单描述 #236 集成源码的生产入口与验收合同。`.md`/`.markdown` 只有 Zorite-derived 默认即时编辑路线，`.mdx` 为 source-only；没有旧 WYSIWYG fallback、双编辑器设置或兼容旧投影的测试内核。#237—#244 的共享文档、写作、资源与文件生命周期均已接入；下文分票交接中的“尚待执行”描述当时的源码交付边界，不覆盖后续集成者的实际结果。最终无探针 Windows 产品、完整 native、真实 SSH／系统 IME、平台／分发与负责人接受边界统一记录在 `docs/window/side-panel.mdx` 的“#236 最终集成验收与负责人接受边界”；未验证组合仍不计通过。
+本清单描述 #236 集成源码的生产入口与验收合同。`.md`/`.markdown` 只有 Zorite-derived 默认即时编辑路线，`.mdx` 为 source-only；没有旧 WYSIWYG fallback、双编辑器设置或兼容旧投影的测试内核。#237—#244 的共享文档、写作、资源与文件生命周期均已接入；下文分票交接中的“尚待执行”描述当时的源码交付边界，不覆盖后续集成者的实际结果。最终无探针 Windows 产品、完整 native、真实 SSH／系统 IME、平台／分发与负责人接受边界统一记录在 `website/src/content/docs/window/side-panel.mdx` 的“#236 最终集成验收与负责人接受边界”；未验证组合仍不计通过。
 
 源码基准固定为 [Zorite `9f069c73a56b06efc84fb7abb700beb50083c827`](https://github.com/packetThrower/zorite/tree/9f069c73a56b06efc84fb7abb700beb50083c827)。原始 16 文件摘要、版本和适配范围见 `UPSTREAM.toml`；摘要对应 pinned Git blob，不是本地适配文件的摘要。MIT 原文见 `licenses/` 与分发根 `LICENSE`。导入限于 editor/bidi/ratex-gpui，不包含 GPL 应用编排；`zorite-markdown =0.10.1` 仍是关闭默认 view feature 的 registry 语法依赖。GPUI 只经 `gpui-kit` 的 Fast 类型，不建立第二个 GUI runtime。
 
@@ -62,7 +62,7 @@
 - 工作台局部测试：`cargo test --locked -p lyrel-workbench-editor --lib`。整窗生命周期与装配回归仍用 `cargo test --locked -p lyrel --lib`；`src/ui/code_editor/markdown/foundation.rs` 经生产生命周期覆盖共享 Host 与 composition 场景。
 - native 字体目标：`cargo test --locked -p lyrel --features native-markdown-tests --test native_markdown -- --nocapture`。runner 将真实 text system 接入 deterministic test platform，不创建产品 OS 窗口；test settle 须通过 SDK `simulate_next_frame` 执行平台帧回调，pointer move 后再 down/up，不能仅以 `render_frame` 冒充完整输入/帧生命周期。它验证 native 字体几何和生产消费者，不替代实际产品窗口、系统中文 IME 或真实 SSH。
 - #238 工作台窄入口：`cargo test --locked -p lyrel --lib ui::code_editor::markdown::resources_tests`；native registry 包含 owning-Host paste/history/save-reopen、三项 wrapped link 消费者、native preview/zoom/resize/drop，以及完整3768 B resources fixture（固定SHA）live尾部输入/保存/Undo。插图由#244的插入命令/slash派发真实`InsertImage`，不增加常驻整行图片工具栏。`#241` 的完整400034 B mixed-tall 及 hard-break formula 消费者同时使用真实 ImageHost，不能以无bitmap源文测试代替。所有新命令在分票阶段按约定未执行，Windows实窗、真实local/SSH、macOS与最终checks由集成者验收。
-- Linux：按[安装指南](../../docs/getting-started/installation.mdx)的 headless 矩阵运行；`lyrel-document` 参与 GUI-free 验证，桌面包不进入 Linux 选包。
+- Linux：按[安装指南](../../website/src/content/docs/getting-started/installation.mdx)的 headless 矩阵运行；`lyrel-document` 参与 GUI-free 验证，桌面包不进入 Linux 选包。
 - Release 输入/导航/scroll/Undo-memory、系统 IME、真实 SSH 与跨平台结果由集成者保存精确 commit、固定 fixtures、执行序列、display 条件、命令、退出码和未验前提。早先实现的历史验收不自动转移到本源码导入。
 - 文件保真专项：`cargo test --locked -p lyrel --lib ui::code_editor::saving`；native selector `saving::fidelity` 包括编码往返、显式策略、第二视图在途快照、首次保存失败、编码取消/转换和目标冲突/重命名。Markdown普通保存不执行EditorConfig代码清理；显式去尾空白只删对应字节，Undo恢复原表示。另存为写入失败不改变原path/untitled，转换到MDX仅改变各view源码策略，不重建Document。
 

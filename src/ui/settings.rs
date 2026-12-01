@@ -724,7 +724,7 @@ mod tests {
         );
         assert_eq!((sel, custom), (Some(1), None));
 
-        // 50,000 is the value `docs/reference/configuration.mdx` puts in its
+        // 50,000 is the value `website/src/content/docs/reference/configuration.mdx` puts in its
         // example config, so this is what following the documentation shows.
         let (sel, custom) = preset_choice(&SCROLLBACK_BUCKETS, 50_000, group_thousands);
         assert_eq!(sel, None, "50,000 is not one of the presets");

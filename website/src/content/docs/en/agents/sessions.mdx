@@ -228,7 +228,7 @@ To avoid mistaking a window for the complete list, 501 metadata entries are quer
 and hitting the cap is explicitly reported as an incomplete list rather than silently showing truncated history. This limitation remains open.
 Statistics use the independent `hermes_statistics(&SessionOperation)`/`HermesStatistics` and `hermes-statistics-v1`,
 isolated from `hermes-history-v1` and the OpenCode capability; old peers never receive unknown requests.
-Statistics keep the official response's tokens and actual/natively estimated costs; for limits and date semantics, see [Settings → Statistics](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/settings.mdx#hermes-原生历史统计).
+Statistics keep the official response's tokens and actual/natively estimated costs; for limits and date semantics, see [Settings → Statistics](/en/customization/settings/#hermes-native-history-statistics).
 
 A non-empty first task uses the official TTY keep-alive entry `hermes chat <effective arguments> --query=<complete task>`.
 The inline value keeps `-`-prefixed tasks from being options; the explicit `chat` prevents subcommand-shaped input from being diverted, and Chinese, multi-line,

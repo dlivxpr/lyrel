@@ -2749,7 +2749,7 @@ mod tests {
         // (#550).
         //
         // The numbers themselves are the support surface
-        // `docs/reference/configuration.mdx` publishes, so pin them: narrowing
+        // `website/src/content/docs/reference/configuration.mdx` publishes, so pin them: narrowing
         // either side is a documented behaviour change, not a refactor.
         assert_eq!((FONT_SIZE_MIN, FONT_SIZE_MAX), (4.0, 256.0));
         assert_eq!((LINE_HEIGHT_MIN, LINE_HEIGHT_MAX), (0.5, 4.0));

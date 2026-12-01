@@ -62,7 +62,7 @@ Sessions holding only a prompt, terminal control sequences, or blank content do 
 ## "The background server is still running &lt;build&gt;"
 
 lyrel updated in place, so the app is new, but the panes are still served by the previous build. Restarting the server activates the new build and **ends every process in every pane**. There is no rush — wait until the panes are idle.
-[Updates →](/reference/updates/)
+[Updates →](/en/reference/updates/)
 
 <a id="a-remote-machine-will-not-connect"></a>
 ## A remote machine will not connect
@@ -84,14 +84,14 @@ Both have their own switches; when off, the key goes straight back to the shell:
 - **Settings → Terminal → Prompt & Command History → Tab Completion**
 - **Settings → Terminal → Prompt & Command History → Command History Search**
 
-If they do nothing at all in some pane, that pane's shell most likely has no [shell integration](/reference/shell-integration/). Shells like elvish and xonsh run fine but do not get the prompt layer.
+If they do nothing at all in some pane, that pane's shell most likely has no [shell integration](/en/reference/shell-integration/). Shells like elvish and xonsh run fine but do not get the prompt layer.
 
 <a id="the-directory-stopped-following-my-shell"></a>
 ## The directory stopped following my shell
 
 The file panel, new split panes, and the sidebar's repository grouping all follow the directory the pane's shell reports (`OSC 7`). If you keep running `cd` yet the pane stays in the same directory, something in the pane is not reporting it.
 
-A common cause is starting another shell by hand. lyrel injects [shell integration](/reference/shell-integration/) only into the shell it started for the pane — nothing else: running `zsh` at a bash prompt gives that nested shell no integration. Locally you usually cannot tell, because oh-my-zsh reports the directory itself, but its working-directory reporter sits at the end of `lib/termsupport.zsh`, after this code:
+A common cause is starting another shell by hand. lyrel injects [shell integration](/en/reference/shell-integration/) only into the shell it started for the pane — nothing else: running `zsh` at a bash prompt gives that nested shell no integration. Locally you usually cannot tell, because oh-my-zsh reports the directory itself, but its working-directory reporter sits at the end of `lib/termsupport.zsh`, after this code:
 
 ```zsh
 if [[ -n "$INSIDE_EMACS" || -n "$SSH_CLIENT" || -n "$SSH_TTY" ]]; then
@@ -141,7 +141,7 @@ That is macOS's default behavior. Turn on **Settings → Keyboard & Mouse → Ke
 ## CJK characters have a gap on the right
 
 Your CJK fallback font advances at 1.0em per character while the primary font is 0.60205em, so the glyphs cannot fill the two columns they occupy. Install [Maple Mono NF CN](https://github.com/subframe7536/maple-font) — it already sits at the front of the fallback chain and matches Hack exactly — or change the primary font.
-[Full explanation →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/fonts.mdx#cjk-and-the-two-column-grid)
+[Full explanation →](/en/customization/fonts/#cjk-and-the-two-column-grid)
 
 <a id="a-theme-in-my-themes-folder-is-not-showing-up"></a>
 ## A theme in my themes folder is not showing up

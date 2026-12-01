@@ -107,6 +107,8 @@ export const INTERNAL_ROUTE_PREFIXES = [
   'research',
   'ci-optimization',
   'agents/domain',
+  'agents/issue-tracker',
+  'agents/triage-labels',
   'design-system',
   'workbench-ui',
   'brand',

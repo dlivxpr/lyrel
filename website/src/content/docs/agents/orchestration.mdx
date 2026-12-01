@@ -83,7 +83,7 @@ cat /tmp/t.rc /tmp/t.log
 检查 `free` 会增加一次轮询请求。只有显式请求 `free`，且该次轮询未读到所列的智能体状态时，Lyrel 才查询窗格是否空闲。
 
 <Aside type="caution">
-  本机窗格可借助进程树和 Shell 提示符标记判断空闲。对只能观察到连接本地端的 SSH 窗格，远端提示符标记是判断远端活动的依据。`lyrel run` 创建的窗格可能因为命令就是根进程而看似空闲，请直接使用 `run` 的退出结果。具体条件见 [`wait` 参考](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms)。
+  本机窗格可借助进程树和 Shell 提示符标记判断空闲。对只能观察到连接本地端的 SSH 窗格，远端提示符标记是判断远端活动的依据。`lyrel run` 创建的窗格可能因为命令就是根进程而看似空闲，请直接使用 `run` 的退出结果。具体条件见 [`wait` 参考](/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms)。
 </Aside>
 
 <Aside type="note">
@@ -111,7 +111,7 @@ lyrel send "$PANE" --key down --key enter      # 作出回应
 lyrel send "$PANE" --key C-c                   # 或者直接停止它
 ```
 
-按键会以独立事件发送，间隔为 200 ms，因此处于原始模式的 TUI 会将其识别为按键序列，而不是粘贴内容。[完整的按键列表](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-send-pane-text-enter-key-key)见参考文档。
+按键会以独立事件发送，间隔为 200 ms，因此处于原始模式的 TUI 会将其识别为按键序列，而不是粘贴内容。[完整的按键列表](/cli/reference/#lyrel-send-pane-text---enter---key-key)见参考文档。
 
 <a id="when-an-agent-never-moves"></a>
 ## 当智能体的状态始终不变时
@@ -137,7 +137,7 @@ lyrel 不会为此向智能体的技能目录安装任何内容——**设置 �
 npx skills add dlivxpr/lyrel
 ```
 
-该技能涵盖窗格操作这一部分——窗格在哪里、如何打开窗格、向窗格发送内容、读取窗格内容，以及下文的规则——参见[智能体技能](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx)。`wait` 步骤则在本页说明。
+该技能涵盖窗格操作这一部分——窗格在哪里、如何打开窗格、向窗格发送内容、读取窗格内容，以及下文的规则——参见[智能体技能](/cli/agent-skill/)。`wait` 步骤则在本页说明。
 
 这里刻意采用技能而非全局指令：在需要使用它之前，只有一行技能描述会进入上下文，因此，从不操作其他窗格的智能体无需为它付出额外开销。
 
@@ -157,4 +157,4 @@ npx skills add dlivxpr/lyrel
   清理工具，而不是供智能体使用的：它会关闭本机上的所有孤立窗格，包括
   其他人在命令执行中途遗留的窗格。
 
-面向智能体的完整约定见[技能文档](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/agent-skill.mdx)。
+面向智能体的完整约定见[技能文档](/cli/agent-skill/)。

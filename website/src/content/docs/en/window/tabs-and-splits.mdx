@@ -9,7 +9,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 <Aside type="note">
   Keys are written in macOS notation. On Windows, most window operations replace <kbd>⌘</kbd> with
-  <kbd>Ctrl ⇧</kbd>; see [Keyboard shortcuts](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/keyboard-shortcuts.mdx) for the exact combinations.
+  <kbd>Ctrl ⇧</kbd>; see [Keyboard shortcuts](/en/reference/keyboard-shortcuts/) for the exact combinations.
 </Aside>
 
 <a id="tabs"></a>
@@ -76,7 +76,7 @@ State is kept by the still-living daemon pane and does not depend on the origina
 remounting the same pane still restores the current state; supported same-session Unix handoffs keep it too. A new shell after daemon death
 does not recover progress from old screen text. Restoring state never replays notification, clipboard, or bell side effects.
 
-Progress snapshots are available from pane v18. The actual endpoints still negotiate the current [IPC version](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#ipc). On a version mismatch, Lyrel prompts to update while existing daemons and shells keep running.
+Progress snapshots are available from pane v18. The actual endpoints still negotiate the current [IPC version](/en/developers/architecture/#ipc). On a version mismatch, Lyrel prompts to update while existing daemons and shells keep running.
 Identical repeated progress does not re-notify tab owners, and hidden terminals still parse output without requesting full-window repaints at output rate.
 
 The native inspection entry is `node scripts/terminal-progress.mjs`, running only in an isolated configuration with its own panes.

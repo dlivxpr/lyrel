@@ -151,7 +151,7 @@ control's HELLO checks the version and features before the request loop. Adding 
 
 Workspace attachment and pane input control are different levels. A workspace takeover updates the machine record and the live attachment registry; a pane's controller can type, while observers stay read-only. Replacing the controller does not remove observers, and a slow observer's independent backpressure must not block the controller's output.
 
-A remote install verifies the target platform, the install license, the asset source, the SHA-256, and the actual protocol before publishing the program. A missing package, a failed check, or a protocol failure never falls back to another product's assets or silently ignores features; the concrete path is in [remote installation](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx#what-gets-installed).
+A remote install verifies the target platform, the install license, the asset source, the SHA-256, and the actual protocol before publishing the program. A missing package, a failed check, or a protocol failure never falls back to another product's assets or silently ignores features; the concrete path is in [remote installation](/en/remote/workspaces/#what-gets-installed).
 
 <a id="terminal-data-flow"></a>
 ## Terminal output and painting
@@ -184,7 +184,7 @@ the daemon's Rio `Handler::xtgettcap_response`; generated answers are rewritten 
 Query payloads enter neither the replay ring, the GUI, nor the CLI parser, and cancelled/over-limit queries cannot borrow the ordinary output path to bypass limits.
 The desktop callback stays silent on queries left over in old snapshots; the actual pane negotiation must confirm `xtgettcap-owner` —
 the local build's feature list cannot substitute for the remote endpoint's guarantee. The concrete whitelist and the `8192`-byte limit are in
-[terminal capability discovery](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/mouse-and-scrolling.mdx#xtgettcap-discovery).
+[terminal capability discovery](/en/terminal/mouse-and-scrolling/#xtgettcap-discovery).
 
 <a id="async-lifecycle"></a>
 ## Creation, reconnects, and result invalidation
@@ -197,7 +197,7 @@ Async work must prove it still belongs to the current target; a task's completio
 - **Link replacement:** retire the old reader/decoder generation first, then install the successor, swap the writer, republish the viewport, and sync sizes; old frames, events, and decode completions must not pollute the new connection.
 - **Layout recovery:** `WindowSync` isolates old batches and recovery results with epochs. `Full` and `Additive` carry different deletion permissions; tabs still being created, failed to rebuild, or not yet learned of must not be inferred closed — only an explicit close intent permits deletion.
 
-Automatic reconnects never fight another client for a held workspace; proactive takeover and automatic recovery carry different permissions. During recovery, new local operations take precedence over old snapshots — see [reconnecting and syncing remote workspaces](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx#reattaching).
+Automatic reconnects never fight another client for a held workspace; proactive takeover and automatic recovery carry different permissions. During recovery, new local operations take precedence over old snapshots — see [reconnecting and syncing remote workspaces](/en/remote/workspaces/#reattaching).
 
 <a id="persistence"></a>
 ## Persistence and recovery
@@ -224,7 +224,7 @@ The Unix daemon handoff is a separate upgrade path: it inherits local PTYs and p
 
 ## The editor and agent boundary
 
-Plain text, Markdown, and the terminal use native views. draw.io documents use the pinned offline WebView engine. A separate side-panel "browser" tool loads web pages with Windows WebView2 or macOS WKWebView; workspace HTML files are served through the owning Host's read-only loopback service. [Browser usage notes](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#browser)
+Plain text, Markdown, and the terminal use native views. draw.io documents use the pinned offline WebView engine. A separate side-panel "browser" tool loads web pages with Windows WebView2 or macOS WKWebView; workspace HTML files are served through the owning Host's read-only loopback service. [Browser usage notes](/en/window/side-panel/#browser)
 
 File buffers load, watch, and save by Host and document identity. The editor checks results against the workspace, `HostId`, target document/group, and request sequence; recovery additionally uses `context_epoch`. This is not the same mechanism as the file tree's per-Host-adapter-instance isolation.
 
@@ -240,12 +240,12 @@ The currently integrated source exception covers 16 MIT editor/bidi/ratex files 
 
 The provenance records above describe historical introduction scope — they are not the current directory structure or a future sync contract. Already-imported source may be refactored along Lyrel's module responsibilities; upstream file boundaries need not be preserved, nor upstream blob records updated for local refactors. Source-file notices, the root `LICENSE`, and packaging licenses must still be preserved. The license and provenance review rules for newly imported source below are unchanged.
 
-Coding agents run their own native TUIs in real PTYs. Command recognition, state hooks, session history, resume/fork, and launch-task delivery are independent capabilities; hooks/the product SDK bridge are state-observation and task-interaction channels, not a replacement for the agent interface. Built-in products and capability boundaries are in the [agent overview](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx) and [session operations](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx); pi and omp are independent products, and name recognition is not a claim that every capability has been accepted.
+Coding agents run their own native TUIs in real PTYs. Command recognition, state hooks, session history, resume/fork, and launch-task delivery are independent capabilities; hooks/the product SDK bridge are state-observation and task-interaction channels, not a replacement for the agent interface. Built-in products and capability boundaries are in the [agent overview](/en/agents/overview/) and [session operations](/en/agents/sessions/); pi and omp are independent products, and name recognition is not a claim that every capability has been accepted.
 
 <a id="file-capability-design"></a>
 ## File-capability extension design (shipped capabilities and acceptance boundaries)
 
-This section records the architectural constraints of the file capabilities. #280's static images, #281's versioned segmented reads, #282's GIF/TIFF, #283's SVG source/safe preview, #284/#285's PDF pages/zoom/outline/selection/search, #286's EPUB reading, #287/#288's CSV/TSV, #289–#294's JSON/YAML/TOML/XML, #295/#296's read-only SQLite browsing, and #297/#298's offline draw.io preview/editing are all integrated into their respective document and workbench flows. Product scope, per-format support depth, and actual acceptance boundaries follow the [file-capability extension design](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#file-format-plan) and its dedicated sections; source integration does not mean dual-platform real-window, system IME, real SSH, or performance acceptance has passed. Office, Notebook, kernels, and Plotly remain out of scope for this round.
+This section records the architectural constraints of the file capabilities. #280's static images, #281's versioned segmented reads, #282's GIF/TIFF, #283's SVG source/safe preview, #284/#285's PDF pages/zoom/outline/selection/search, #286's EPUB reading, #287/#288's CSV/TSV, #289–#294's JSON/YAML/TOML/XML, #295/#296's read-only SQLite browsing, and #297/#298's offline draw.io preview/editing are all integrated into their respective document and workbench flows. Product scope, per-format support depth, and actual acceptance boundaries follow the [file-capability extension design](/en/window/side-panel/#file-format-plan) and its dedicated sections; source integration does not mean dual-platform real-window, system IME, real SSH, or performance acceptance has passed. Office, Notebook, kernels, and Plotly remain out of scope for this round.
 
 ### File opening and state ownership
 

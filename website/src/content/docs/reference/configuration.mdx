@@ -56,7 +56,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `ui_font_size` | number | `16` | 界面的根字号，单位为 px（12–24）。 |
 | `ui_font_family` | string | — | 终端网格之外所有界面元素的字体。未设置时使用系统 UI 字体。 |
 
-[更多字体说明 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/fonts.mdx)
+[更多字体说明 →](/customization/fonts/)
 
 <a id="theme-and-window"></a>
 ## 主题与窗口
@@ -75,9 +75,9 @@ import { Aside } from '@astrojs/starlight/components';
 | `startup_mode` | enum | `"normal"` | `normal`、`maximized`、`fullscreen`。 |
 | `remember_window_size` | bool | `true` | 按上次的大小和位置重新打开窗口。 |
 | `restore_session` | bool | `true` | 恢复上次窗口的标签页、分屏和目录。 |
-| `gui_language` | enum | `"system"` | 选择模式：`system`、`en`、`zh-CN`。`system` 读取操作系统最高优先界面语言，明确简体中文时使用 `zh-CN`，其他情况使用 `en`；显式脚本优先于地区。旧日语、俄语及无效值回退 `en`，仅加载不重写文件。[规则详情 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/settings.mdx#language) |
+| `gui_language` | enum | `"system"` | 选择模式：`system`、`en`、`zh-CN`。`system` 读取操作系统最高优先界面语言，明确简体中文时使用 `zh-CN`，其他情况使用 `en`；显式脚本优先于地区。旧日语、俄语及无效值回退 `en`，仅加载不重写文件。[规则详情 →](/customization/settings/#language) |
 
-内置主题 ID 为 `light`、`one_light`、`catppuccin_latte`、`rose_pine_dawn`、`dark`、`dracula`、`harbor`、`one_dark_pro`、`rose_pine`、`catppuccin_mocha`、`gruvbox_dark`、`nord`、`tokyo_night`。自定义主题 ID 来自文件名。[更多主题说明 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx)
+内置主题 ID 为 `light`、`one_light`、`catppuccin_latte`、`rose_pine_dawn`、`dark`、`dracula`、`harbor`、`one_dark_pro`、`rose_pine`、`catppuccin_mocha`、`gruvbox_dark`、`nord`、`tokyo_night`。自定义主题 ID 来自文件名。[更多主题说明 →](/customization/themes/)
 
 <a id="tabs-sidebar-panels"></a>
 ## 标签页、侧边栏与面板
@@ -92,7 +92,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `right_panel_visible` | bool | `false` | |
 | `right_panel_width` | number | `260` | 像素（100–2000）。 |
 | `right_panel_tab` | enum | `"info"` | `info`、`changes`、`files`。 |
-| `diff_view` | enum | `"split"` | 可选 `split`（并排）、`unified`（统一）和 `content`（内容感知）。全局生效。[差异视图](https://github.com/dlivxpr/lyrel/blob/main/docs/git/diffs.mdx#side-by-side-or-unified) |
+| `diff_view` | enum | `"split"` | 可选 `split`（并排）、`unified`（统一）和 `content`（内容感知）。全局生效。[差异视图](/git/diffs/#side-by-side-or-unified) |
 | `diff_content_preset` | enum | `"minimal"` | 内容感知的着色预设。`minimal`（精简）突出语义变更，`full`（完整）也显示括号、分隔符和缩进的改动。 |
 | `document_layout` | enum | `"dock"` | 打开的文件或差异视图的显示位置：`dock` 停靠在终端旁，`fill` 覆盖工作区。此项决定新标签页的初始布局，之后各标签页分别保留自己的布局。 |
 | `document_ratio` | number | `0.5` | 停靠列相对于终端列的宽度比例（0.2–0.8）。预设宽度值为 `0.333`、`0.5`、`0.667`。 |
@@ -102,7 +102,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 标签导航固定在左侧，窗口六按钮常驻。加载旧配置时精准移除 `tab_bar_position` 和 `auto_hide_titlebar_buttons`，不将整个配置重写为默认值；其他键（含当前版本不识别的键）、主题、字体、opacity、快捷键及工作区文件均保留。侧栏收起状态仍由 `sidebar_collapsed` 控制。
 
-`.md`、`.markdown` 默认使用 Zorite-derived native Markdown 编辑器；live/source 共用文档与 history，`ToggleDocumentPreview` 保留。`.mdx` 为 source-only，不恢复旧 rich component 系统。旧 `editor_markdown_preview` 键仍按未知键忽略；没有替代设置、只读预览偏好或双编辑器切换开关。当前源码导入与各 Host 能力的交付/验收状态见[编辑器说明](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#markdown-editor-design)。
+`.md`、`.markdown` 默认使用 Zorite-derived native Markdown 编辑器；live/source 共用文档与 history，`ToggleDocumentPreview` 保留。`.mdx` 为 source-only，不恢复旧 rich component 系统。旧 `editor_markdown_preview` 键仍按未知键忽略；没有替代设置、只读预览偏好或双编辑器切换开关。当前源码导入与各 Host 能力的交付/验收状态见[编辑器说明](/window/side-panel/#markdown-editor-design)。
 
 “新建 Markdown 文档”（`EditorNewMarkdownFile`）从开始创建 native 文档，首次另存为建议 `.md`。普通文本新建与终端 scrollback 导出不自动转换。图片插入／截图粘贴／拖入需先保存文档，由所属Host写入唯一命名的同级assets；HTTP(S)图片在资源行主动加载前不请求，加载由本机client发出且不跟随重定向。没有自动联网配置或旧provider回退。新接线的实际native／local／SSH结果按当前候选分别记录，不沿用旧实现证据。
 
@@ -147,7 +147,7 @@ import { Aside } from '@astrojs/starlight/components';
 | `copy_on_select` | bool | `false` | |
 | `clipboard_trim_trailing_spaces` | bool | `false` | |
 | `macos_option_as_alt` | bool | `false` | <kbd>⌥</kbd>+按键发送转义组合键，而不是输入特殊字符。 |
-| `keybindings` | object | `{}` | `{"SplitRight": "cmd-d"}`。[语法 →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/keybindings.mdx) |
+| `keybindings` | object | `{}` | `{"SplitRight": "cmd-d"}`。[语法 →](/customization/keybindings/) |
 | `keybinding_preset` | string | `"default"` | 也可设为 `"tmux"`。 |
 | `prefix` | string | `"ctrl-b"` | tmux 预设的前缀键。 |
 
@@ -185,14 +185,14 @@ import { Aside } from '@astrojs/starlight/components';
 | 键 | 类型 | 默认值 | |
 |---|---|---|---|
 | `agent_commands` | object | `{}` | 将显式包装命令映射到受支持标识：`{"work-pi": "pi"}`。目标仅允许 `omp`、`kimi`、`pi`、`opencode`、`hermes`；未知或退役目标忽略。 |
-| `agent_launch` | object | `{}` | 按受支持标识指定快速启动命令行：`{"omp": "omp --model selected"}`。未设置时以正式可执行文件名启动，退役标识的旧条目不执行。[更多说明 →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#quick-launch) |
+| `agent_launch` | object | `{}` | 按受支持标识指定快速启动命令行：`{"omp": "omp --model selected"}`。未设置时以正式可执行文件名启动，退役标识的旧条目不执行。[更多说明 →](/agents/overview/#quick-launch) |
 | `agent_frecency` | object | `{}` | 由 lyrel 写入：记录每个智能体的运行频率和最近运行时间，用于快速启动排序。 |
 | `restore_agent_sessions` | bool | `true` | 恢复丢失的窗格时，重新启动智能体对话。 |
 | `install_cli_on_path` | bool | `true` | 启动时将内置的 `lyrel` 命令加入 PATH。 |
 
-[智能体标识 →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#your-own-wrapper)
+[智能体标识 →](/agents/overview/#your-own-wrapper)
 
-退役智能体的快捷键、启动条目和专属 `copy_join_wrapped` 不再生效，但不会使其他配置加载失败，也不会映射为另一个产品。仅加载配置不为清理而强制重写文件。普通复制、通用 shell 与现有工作进程保持可用；旧 hooks 由用户[核对 lyrel 归属后手工清理](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#retired-hooks)。
+退役智能体的快捷键、启动条目和专属 `copy_join_wrapped` 不再生效，但不会使其他配置加载失败，也不会映射为另一个产品。仅加载配置不为清理而强制重写文件。普通复制、通用 shell 与现有工作进程保持可用；旧 hooks 由用户[核对 lyrel 归属后手工清理](/agents/overview/#retired-hooks)。
 
 
 <a id="ssh"></a>

@@ -151,7 +151,7 @@ control 的 HELLO 在请求循环前核对版本与 features。增删 wire 消�
 
 工作区附着与 pane 输入控制权是不同层级。工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。替换控制器不移除 observer，慢 observer 的独立背压不能阻塞控制器输出。
 
-远端安装先核对目标平台、安装许可、资产来源、SHA-256 和实际协议，再发布程序。缺包、校验或协议失败不会回退其他产品的资产或静默忽略功能，具体路径见[远程安装](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx#what-gets-installed)。
+远端安装先核对目标平台、安装许可、资产来源、SHA-256 和实际协议，再发布程序。缺包、校验或协议失败不会回退其他产品的资产或静默忽略功能，具体路径见[远程安装](/remote/workspaces/#what-gets-installed)。
 
 <a id="terminal-data-flow"></a>
 ## 终端输出与绘制
@@ -184,7 +184,7 @@ daemon 的 Rio `Handler::xtgettcap_response`；生成应答按解码名字重写
 查询 payload 不进入 replay ring、GUI 或 CLI parser，取消／超限查询也不会借普通输出路径绕过限制。
 桌面 callback 对旧 snapshot 中残留的查询保持静默；实际 pane 协商必须确认 `xtgettcap-owner`，
 不能以本机 build 的 feature 列表替代远端 endpoint 的保证。具体白名单和 `8192` 字节限制见
-[终端能力发现](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/mouse-and-scrolling.mdx#xtgettcap-discovery)。
+[终端能力发现](/terminal/mouse-and-scrolling/#xtgettcap-discovery)。
 
 <a id="async-lifecycle"></a>
 ## 创建、重连与结果失效
@@ -197,7 +197,7 @@ daemon 的 Rio `Handler::xtgettcap_response`；生成应答按解码名字重写
 - **链接替换：**先退休旧 reader／decoder 代次，再安装 successor、替换 writer、重新发布 viewport 并同步尺寸；旧帧、事件与解码完成不能污染新连接。
 - **布局恢复：**`WindowSync` 用 epoch 隔离旧批次和恢复结果。`Full` 与 `Additive` 的删除权限不同；尚在创建、重建失败或未获知的标签页不能被推断为已经关闭，只有明确关闭意图才允许删除。
 
-自动重连不争抢其他客户端持有的工作区；主动接管与自动恢复的权限不同。恢复中的本地新操作优先于旧快照，详见[远程工作区的重连与同步](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx#reattaching)。
+自动重连不争抢其他客户端持有的工作区；主动接管与自动恢复的权限不同。恢复中的本地新操作优先于旧快照，详见[远程工作区的重连与同步](/remote/workspaces/#reattaching)。
 
 <a id="persistence"></a>
 ## 持久化和恢复
@@ -224,7 +224,7 @@ Unix 的 daemon handoff 是独立的升级路径：通过 exec 继承本地 PTY 
 
 ## 编辑器与 agent 的边界
 
-普通文本、Markdown 与终端使用原生视图。draw.io 文档使用固定的离线 WebView 引擎。另有独立的侧面板「浏览器」工具，使用 Windows WebView2 或 macOS WKWebView 加载网页，工作区 HTML 文件经所属 Host 的只读回环服务提供。[浏览器使用说明](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#browser)
+普通文本、Markdown 与终端使用原生视图。draw.io 文档使用固定的离线 WebView 引擎。另有独立的侧面板「浏览器」工具，使用 Windows WebView2 或 macOS WKWebView 加载网页，工作区 HTML 文件经所属 Host 的只读回环服务提供。[浏览器使用说明](/window/side-panel/#browser)
 
 文件缓冲区按 Host 与文档身份加载、监视和保存。编辑器用工作区、`HostId`、目标文档／分组与请求序号核对结果，恢复另有 `context_epoch`；这与文件树按 Host adapter 实例隔离不是同一机制。
 
@@ -240,12 +240,12 @@ Markdown 的 `element` 模块协调布局、shaping、prepaint 和绘制，具�
 
 以上来源记录说明历史引入范围，不是当前目录结构或后续同步契约。已经导入的源码可按 Lyrel 模块职责重构，不要求保留上游文件边界或为本地重构更新上游 blob 记录；源文件通知、根 `LICENSE` 和打包许可仍须保留。下方新导入源码的许可与来源核对规则不变。
 
-coding agent 在真实 PTY 中运行自己的原生 TUI。命令识别、状态 hooks、会话历史、resume／fork 与启动任务投递是独立能力；hooks／产品 SDK bridge 是状态观测与任务交互通道，不替代 agent 界面。内置产品与能力边界见[agent 概览](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx)和[会话操作](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx)，其中 pi 与 omp 是独立产品，名称识别不构成全部能力已经验收的声明。
+coding agent 在真实 PTY 中运行自己的原生 TUI。命令识别、状态 hooks、会话历史、resume／fork 与启动任务投递是独立能力；hooks／产品 SDK bridge 是状态观测与任务交互通道，不替代 agent 界面。内置产品与能力边界见[agent 概览](/agents/overview/)和[会话操作](/agents/sessions/)，其中 pi 与 omp 是独立产品，名称识别不构成全部能力已经验收的声明。
 
 <a id="file-capability-design"></a>
 ## 文件能力扩展设计（已实现能力与验收边界）
 
-本节记录文件能力的架构约束。#280 的静态图片、#281 的版本化分段读取、#282 的 GIF／TIFF、#283 的 SVG 源码／安全预览、#284／#285 的 PDF 页／缩放／大纲／选字／搜索、#286 的 EPUB 阅读、#287／#288 的 CSV／TSV、#289–#294 的 JSON／YAML／TOML／XML、#295／#296 的只读 SQLite 浏览与 #297／#298 的离线 draw.io 预览／编辑均已接入各自的文档与工作台流程。产品范围、逐格式支持深度及实际验收边界以[文件能力扩展设计](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#file-format-plan)及各专节为准；源码接入不表示双平台实窗、系统 IME、真实 SSH 或性能验收通过，Office、Notebook、kernel 与 Plotly 仍不在本轮范围。
+本节记录文件能力的架构约束。#280 的静态图片、#281 的版本化分段读取、#282 的 GIF／TIFF、#283 的 SVG 源码／安全预览、#284／#285 的 PDF 页／缩放／大纲／选字／搜索、#286 的 EPUB 阅读、#287／#288 的 CSV／TSV、#289–#294 的 JSON／YAML／TOML／XML、#295／#296 的只读 SQLite 浏览与 #297／#298 的离线 draw.io 预览／编辑均已接入各自的文档与工作台流程。产品范围、逐格式支持深度及实际验收边界以[文件能力扩展设计](/window/side-panel/#file-format-plan)及各专节为准；源码接入不表示双平台实窗、系统 IME、真实 SSH 或性能验收通过，Office、Notebook、kernel 与 Plotly 仍不在本轮范围。
 
 ### 文件打开与状态归属
 

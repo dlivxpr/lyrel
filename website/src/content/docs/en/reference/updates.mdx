@@ -132,7 +132,7 @@ a lyrel backup from an interrupted replacement is never discarded as if the upda
 ## Release assets and verification prerequisites
 
 For desktop packages, exact platform/architecture suffixes, the WSL server layout, and the manual build entry points, see
-[Installation and manual packaging](/getting-started/installation/#在专用工作树中手动打包). Every stable release uses one unified version and ships
+[Installation and manual packaging](/en/getting-started/installation/#manual-packaging-in-a-dedicated-worktree). Every stable release uses one unified version and ships
 `checksums.txt`, whose lines are a SHA-256 and a bare asset file name.
 macOS updates select the ZIP; Windows selects Setup or the portable ZIP by installation form; there is no Linux desktop package or AppImage update. Installing and verifying the Linux remote server, and the Windows bundled WSL server, are unaffected.
 When the exact package or checksum entry is missing, or verification fails, no replacement is performed.
@@ -160,7 +160,7 @@ currently exist, so no completed install or update can be claimed for Windows or
 Use a reserved desktop test login session and Release distribution packages from two known commits, denoted `OLD` and `NEW` (`NEW` has the higher version).
 Keep the `checksums.txt` each version generated, and independently compare SHA-256 by exact asset name before executing any program from a package for the first time.
 The offline ConPTY preparation command on Windows is `pwsh scripts/prepare-conpty.ps1 -Offline`; the remaining packaging steps are in
-[manual packaging and verification](/getting-started/installation/#在专用工作树中手动打包). On macOS, use local packages that are already signed with matching signing requirements.
+[manual packaging and verification](/en/getting-started/installation/#manual-packaging-in-a-dedicated-worktree). On macOS, use local packages that are already signed with matching signing requirements.
 
 1. Create an isolated run directory per sample, with `config/`, `work/`, `tmp/`, and an evidence directory. The GUI, updater, and CLI
    share the absolute path `LYREL_CONFIG_DIR=<run directory>/config` to avoid connecting to the everyday daemon. Write `config.json` first with

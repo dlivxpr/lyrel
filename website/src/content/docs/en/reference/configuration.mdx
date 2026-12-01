@@ -35,7 +35,7 @@ The config directory holds everything an instance needs to keep — not just `co
 
 1. `--config-dir <dir>` on the command line — e.g. `lyrel-app.exe --config-dir D:\lyrel-data`, or `lyrel-app --config-dir ~/lyrel-alt` on other platforms. The app passes the argument to the server it launches, so the entire instance's data moves to this directory.
 2. The `LYREL_CONFIG_DIR` environment variable. Unlike the command-line flag, it also affects launch paths whose arguments you cannot control directly — **Open in lyrel** from Explorer, desktop launchers, and the `lyrel` command in other terminals.
-3. **Windows portable mode**: after unpacking the portable ZIP, a `data` folder next to `lyrel-app.exe` (that ZIP carries a `.lyrel-portable` file). See [Installation](/getting-started/installation/).
+3. **Windows portable mode**: after unpacking the portable ZIP, a `data` folder next to `lyrel-app.exe` (that ZIP carries a `.lyrel-portable` file). See [Installation](/en/getting-started/installation/).
 4. The platform default directory from the table above.
 
 Two directories mean two independent instances, each with its own server and sessions.
@@ -56,7 +56,7 @@ Two directories mean two independent instances, each with its own server and ses
 | `ui_font_size` | number | `16` | The UI root font size in px (12–24). |
 | `ui_font_family` | string | — | Font for every UI element outside the terminal grid. When unset, the system UI font is used. |
 
-[More about fonts →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/fonts.mdx)
+[More about fonts →](/en/customization/fonts/)
 
 <a id="theme-and-window"></a>
 ## Theme and window
@@ -75,9 +75,9 @@ Two directories mean two independent instances, each with its own server and ses
 | `startup_mode` | enum | `"normal"` | `normal`, `maximized`, `fullscreen`. |
 | `remember_window_size` | bool | `true` | Reopen windows at their last size and position. |
 | `restore_session` | bool | `true` | Restore the last window's tabs, splits, and directories. |
-| `gui_language` | enum | `"system"` | Selection mode: `system`, `en`, `zh-CN`. `system` reads the operating system's highest-priority interface language, using `zh-CN` when it is explicitly Simplified Chinese and `en` otherwise; an explicit script beats the region. Legacy Japanese, Russian, and invalid values fall back to `en`; loading never rewrites the file. [Rules in detail →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/settings.mdx#language) |
+| `gui_language` | enum | `"system"` | Selection mode: `system`, `en`, `zh-CN`. `system` reads the operating system's highest-priority interface language, using `zh-CN` when it is explicitly Simplified Chinese and `en` otherwise; an explicit script beats the region. Legacy Japanese, Russian, and invalid values fall back to `en`; loading never rewrites the file. [Rules in detail →](/en/customization/settings/#language) |
 
-Built-in theme IDs are `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn`, `dark`, `dracula`, `harbor`, `one_dark_pro`, `rose_pine`, `catppuccin_mocha`, `gruvbox_dark`, `nord`, and `tokyo_night`. Custom theme IDs come from the file name. [More about themes →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/themes.mdx)
+Built-in theme IDs are `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn`, `dark`, `dracula`, `harbor`, `one_dark_pro`, `rose_pine`, `catppuccin_mocha`, `gruvbox_dark`, `nord`, and `tokyo_night`. Custom theme IDs come from the file name. [More about themes →](/en/customization/themes/)
 
 <a id="tabs-sidebar-panels"></a>
 ## Tabs, sidebar, and panels
@@ -92,7 +92,7 @@ Built-in theme IDs are `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn
 | `right_panel_visible` | bool | `false` | |
 | `right_panel_width` | number | `260` | Pixels (100–2000). |
 | `right_panel_tab` | enum | `"info"` | `info`, `changes`, `files`. |
-| `diff_view` | enum | `"split"` | `split` (side by side), `unified`, or `content` (Content-Aware Diff). Applies globally. [Diff views](https://github.com/dlivxpr/lyrel/blob/main/docs/git/diffs.mdx#side-by-side-or-unified) |
+| `diff_view` | enum | `"split"` | `split` (side by side), `unified`, or `content` (Content-Aware Diff). Applies globally. [Diff views](/en/git/diffs/#side-by-side-or-unified) |
 | `diff_content_preset` | enum | `"minimal"` | The Content-Aware coloring preset. `minimal` highlights semantic changes; `full` also shows changes to brackets, separators, and indentation. |
 | `document_layout` | enum | `"dock"` | Where opened files or diff views appear: `dock` docks next to the terminal, `fill` covers the workspace. This decides the initial layout of new tabs; each tab keeps its own layout afterwards. |
 | `document_ratio` | number | `0.5` | Width ratio of the docked column to the terminal column (0.2–0.8). The preset widths are `0.333`, `0.5`, and `0.667`. |
@@ -102,7 +102,7 @@ Built-in theme IDs are `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn
 
 Tab navigation is fixed on the left, and the six window buttons are always present. Loading an old configuration surgically removes `tab_bar_position` and `auto_hide_titlebar_buttons` rather than rewriting the whole configuration to defaults; all other keys (including keys the current version does not recognize), themes, fonts, opacity, shortcuts, and workspace files are preserved. The sidebar collapsed state is still controlled by `sidebar_collapsed`.
 
-`.md` and `.markdown` use the Zorite-derived native Markdown editor by default; live/source share the document and history, and `ToggleDocumentPreview` is preserved. `.mdx` is source-only — the old rich component system is not coming back. The legacy `editor_markdown_preview` key is still ignored as an unknown key; there is no replacement setting, read-only preview preference, or dual-editor toggle. Delivery and acceptance status for the current source import and each Host capability is in the [editor notes](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#markdown-editor-design).
+`.md` and `.markdown` use the Zorite-derived native Markdown editor by default; live/source share the document and history, and `ToggleDocumentPreview` is preserved. `.mdx` is source-only — the old rich component system is not coming back. The legacy `editor_markdown_preview` key is still ignored as an unknown key; there is no replacement setting, read-only preview preference, or dual-editor toggle. Delivery and acceptance status for the current source import and each Host capability is in the [editor notes](/en/window/side-panel/#markdown-editor-design).
 
 "New Markdown Document" (`EditorNewMarkdownFile`) creates a native document from the start and suggests `.md` on the first save-as. Plain-text creation and terminal scrollback export are not auto-converted. Image insertion / screenshot paste / drag-in require the document to be saved first; the owning Host writes uniquely named sibling assets. HTTP(S) images are not requested until actively loaded from the resource row; loading is issued by the local client and does not follow redirects. There is no automatic networking configuration or legacy provider fallback. Actual native/local/SSH results for the new wiring are recorded per current candidate and do not carry over evidence from the old implementation.
 
@@ -111,8 +111,8 @@ Tab navigation is fixed on the left, and the six window buttons are always prese
 
 | Key | Type | Default | |
 |---|---|---|---|
-| `shell` | object | — | `{"program": "fish", "args": ["-l"]}`. When unset, the platform default is used. Any `args` you provide are used verbatim at launch and also turn off that shell's [shell integration](/reference/shell-integration/) — omit the field to keep integration. |
-| `custom_shells` | array | `[]` | Extra entries in the new-tab menu: `[{"label": "Ubuntu", "program": "wsl.exe", "args": ["-d", "Ubuntu"]}]`. Launched strictly as configured, listed after detected shells — until you open that list they sit under **Other Shells** in the menu; in Search Everywhere's "Terminal" tab they appear as *Shell:* followed by their label. Giving an entry arguments also makes lyrel skip its [shell integration](/reference/shell-integration/), so it gets no prompt marks, working-directory tracking, or command-finish notifications; if the entry has no arguments and the shell is recognized by lyrel, integration is enabled just like the auto-detected entries next to it. Entries missing `program` are skipped; entries missing `label` are named after the program. |
+| `shell` | object | — | `{"program": "fish", "args": ["-l"]}`. When unset, the platform default is used. Any `args` you provide are used verbatim at launch and also turn off that shell's [shell integration](/en/reference/shell-integration/) — omit the field to keep integration. |
+| `custom_shells` | array | `[]` | Extra entries in the new-tab menu: `[{"label": "Ubuntu", "program": "wsl.exe", "args": ["-d", "Ubuntu"]}]`. Launched strictly as configured, listed after detected shells — until you open that list they sit under **Other Shells** in the menu; in Search Everywhere's "Terminal" tab they appear as *Shell:* followed by their label. Giving an entry arguments also makes lyrel skip its [shell integration](/en/reference/shell-integration/), so it gets no prompt marks, working-directory tracking, or command-finish notifications; if the entry has no arguments and the shell is recognized by lyrel, integration is enabled just like the auto-detected entries next to it. Entries missing `program` are skipped; entries missing `label` are named after the program. |
 | `working_directory` | object | `{"strategy":"inherit"}` | `strategy` is `inherit`, `home`, or `custom`; when `custom`, `path` is used. |
 | `env` | object | `{}` | Environment variables added to every pane. |
 | `scrollback_limit` | number | `10000` | Scrollback lines per pane (100–100,000). Applies to new panes only. |
@@ -147,7 +147,7 @@ Tab navigation is fixed on the left, and the six window buttons are always prese
 | `copy_on_select` | bool | `false` | |
 | `clipboard_trim_trailing_spaces` | bool | `false` | |
 | `macos_option_as_alt` | bool | `false` | <kbd>⌥</kbd>+key sends the escape chord instead of typing a special character. |
-| `keybindings` | object | `{}` | `{"SplitRight": "cmd-d"}`. [Syntax →](https://github.com/dlivxpr/lyrel/blob/main/docs/customization/keybindings.mdx) |
+| `keybindings` | object | `{}` | `{"SplitRight": "cmd-d"}`. [Syntax →](/en/customization/keybindings/) |
 | `keybinding_preset` | string | `"default"` | May also be `"tmux"`. |
 | `prefix` | string | `"ctrl-b"` | The prefix key for the tmux preset. |
 
@@ -185,14 +185,14 @@ In the implementation, `LinkInteraction` in `crates/lyrel-terminal/src/link.rs` 
 | Key | Type | Default | |
 |---|---|---|---|
 | `agent_commands` | object | `{}` | Maps explicit wrapper commands to supported identities: `{"work-pi": "pi"}`. Targets are limited to `omp`, `kimi`, `pi`, `opencode`, `hermes`; unknown or retired targets are ignored. |
-| `agent_launch` | object | `{}` | Quick-launch command lines per supported identity: `{"omp": "omp --model selected"}`. When unset, the official executable name is launched; stale entries for retired identities are not executed. [More →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#quick-launch) |
+| `agent_launch` | object | `{}` | Quick-launch command lines per supported identity: `{"omp": "omp --model selected"}`. When unset, the official executable name is launched; stale entries for retired identities are not executed. [More →](/en/agents/overview/#quick-launch) |
 | `agent_frecency` | object | `{}` | Written by lyrel: how often and how recently each agent ran, for quick-launch ordering. |
 | `restore_agent_sessions` | bool | `true` | Restart agent conversations when recovering lost panes. |
 | `install_cli_on_path` | bool | `true` | Add the bundled `lyrel` command to PATH at startup. |
 
-[Agent identities →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#your-own-wrapper)
+[Agent identities →](/en/agents/overview/#your-own-wrapper)
 
-Shortcuts, launch entries, and the dedicated `copy_join_wrapped` of retired agents no longer take effect, but they do not make the rest of the configuration fail to load, nor are they mapped onto another product. Loading a configuration never force-rewrites the file for cleanup. Plain copying, generic shells, and existing worker processes stay available; old hooks are cleaned up manually by the user [after verifying lyrel ownership](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#retired-hooks).
+Shortcuts, launch entries, and the dedicated `copy_join_wrapped` of retired agents no longer take effect, but they do not make the rest of the configuration fail to load, nor are they mapped onto another product. Loading a configuration never force-rewrites the file for cleanup. Plain copying, generic shells, and existing worker processes stay available; old hooks are cleaned up manually by the user [after verifying lyrel ownership](/en/agents/overview/#retired-hooks).
 
 
 <a id="ssh"></a>
@@ -232,7 +232,7 @@ Only stable updates are offered; there is no update-channel configuration.
 | `auto_download_updates` | bool | `true` | Download and verify in the background; installing still needs your confirmation. Size follows the actual release assets. |
 | `http_proxy` | string | — | Used only for lyrel's own update checks, downloads, and remote server installs. Accepts `http://…` or `socks5://…`; does not change the proxy of programs running in panes. |
 
-[Updates →](/reference/updates/)
+[Updates →](/en/reference/updates/)
 
 <a id="keys-lyrel-manages-itself"></a>
 ## Keys lyrel manages itself

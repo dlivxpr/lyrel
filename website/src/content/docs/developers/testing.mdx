@@ -48,7 +48,7 @@ Windows 将 `cargo test` 换成 `pwsh scripts/cargo-windows.ps1 test ...`；`.ca
 
 - 完整桌面测试前可预构建夹具进程：`cargo build --locked --workspace --features native-markdown-tests,test-support --bin lyrel-graphics-fixture`（Windows 用 wrapper）。普通单包测试在缺失／过期时有锁地按需构建；自定义 Cargo 产物目录无法自动识别时，用 `LYREL_GRAPHICS_FIXTURE_BIN` 指定实际 exe，测试仍校验源码身份。
 - 真实终端 PTY 回归在非标准 Git Bash 安装（如 Scoop）下需对本次测试进程设置 `LYREL_TEST_GIT_BASH` 为真实 `bash.exe` 路径；指定路径不存在即失败，不改用其他 shell。
-- 真实 SSH 集成目标 `native_ssh_graphics`、`native_ssh_lifecycle`、`native_ssh_surface` 需要 `lyrel-server` 的 `native-ssh-tests` feature，指定测试目标并传入 `--ignored`，前提见 [SSH 文档](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx)。普通 headless 测试按安装指南选择 feature，避免 `--all-features` 编译这三个目标；联网及真实 SSH/LSP 的 ignored 用例只在具备前提时显式执行。
+- 真实 SSH 集成目标 `native_ssh_graphics`、`native_ssh_lifecycle`、`native_ssh_surface` 需要 `lyrel-server` 的 `native-ssh-tests` feature，指定测试目标并传入 `--ignored`，前提见 [SSH 文档](/remote/ssh/)。普通 headless 测试按安装指南选择 feature，避免 `--all-features` 编译这三个目标；联网及真实 SSH/LSP 的 ignored 用例只在具备前提时显式执行。
 - `Host` 契约复用 `crates/lyrel-core/src/host/conformance.rs`，由 `cfg(test)` 或 `test-support` 启用。`lyrel-server` 的 `insights_conformance` 经 `lyrel-insights` 公开接口验证 skills 与统计：所有平台运行本地适配器，Unix 另运行真实 `lyrel-server --stdio`。
 
 ## nextest 与 harness=false 边界
