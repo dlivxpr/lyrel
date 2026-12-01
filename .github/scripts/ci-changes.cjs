@@ -236,12 +236,15 @@ async function hasOpenPullRequest(env, { branch, repository }, sha) {
   return defer;
 }
 
-// 不进入编译或打包的输入：文档站内容、仓库代理说明、issue 模板、发行说明式
-// crates/*/LICENSE.md、自动化脚本自身的单测与分类器。任何不在此列的未知路径
-// 都落到下面的保守分支，绝不因为「看起来像文档」而跳过编译。
+// 不进入编译或打包的输入：内部文档、Astro 文档站（website/）及其部署 workflow、
+// 仓库代理说明、issue 模板、发行说明式 crates/*/LICENSE.md、自动化脚本自身的单测
+// 与分类器。任何不在此列的未知路径都落到下面的保守分支，绝不因为「看起来像文档」
+// 而跳过编译。
 function isPreflightOnly(file) {
   return (
     /^docs\/.*\.(mdx?|json|css|html|svg|ico)$/.test(file) ||
+    /^website\//.test(file) ||
+    file === '.github/workflows/docs.yml' ||
     /^scripts\/bench\/[^/]+\.md$/.test(file) ||
     /^[^/]+\.md$/.test(file) ||
     /^\.agent\//.test(file) ||
