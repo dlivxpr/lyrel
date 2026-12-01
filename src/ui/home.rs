@@ -121,8 +121,19 @@ pub(crate) fn waiting_for(secs: u64) -> String {
 /// name a directory on another one, and this machine's home says nothing
 /// about those (#580). `None` shows the path in full.
 pub(crate) fn display_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    display_path_for_os(path, home, Some(std::env::consts::OS))
+}
+
+/// [`display_path`] parameterized by the target host's OS (`Host::os()`), so
+/// macOS `/private/` normalization follows the target host rather than the
+/// desktop client.
+pub(crate) fn display_path_for_os(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+    target_os: Option<&str>,
+) -> String {
     let text = path.to_string_lossy();
-    let text = lyrel_ui_base::path_display::readable_path(&text);
+    let text = lyrel_ui_base::path_display::readable_path_for_os(&text, target_os);
     // Same home-abbreviation the Info panel and tab strip use: separators
     // normalized, case folded (#544).
     let shortened = lyrel_ui_base::path_display::abbreviate_home(&text, home).into_owned();
@@ -145,7 +156,7 @@ pub(crate) fn display_path(path: &std::path::Path, home: Option<&std::path::Path
 /// longer half, which happens when a single component overruns the whole
 /// budget and there is nothing else left to show.
 fn snap_to_separator(tail: &str) -> &str {
-    let Some(cut) = tail.find('/') else {
+    let Some(cut) = tail.find(['/', '\\']) else {
         return tail;
     };
     let (dropped, kept) = tail.split_at(cut);
@@ -734,6 +745,12 @@ mod tests {
         );
         // Already on a boundary: nothing is dropped.
         assert_eq!(snap_to_separator("/src/ui/i18n"), "/src/ui/i18n");
+        // Windows backslash separators snap identically to `/`.
+        assert_eq!(
+            snap_to_separator(r"eeply\nested\projects"),
+            r"\nested\projects"
+        );
+        assert_eq!(snap_to_separator(r"\src\ui\i18n"), r"\src\ui\i18n");
     }
 
     #[test]

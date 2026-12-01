@@ -112,6 +112,7 @@ pub(super) fn handshake<R: Read>(
         home: home_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        os: host.os().map(str::to_string),
         agent_environment: host.agent_environment().ok(),
         features,
         instance: crate::daemon::control::server_instance().to_string(),

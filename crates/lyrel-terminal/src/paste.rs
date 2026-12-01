@@ -74,7 +74,7 @@ impl PasteUploads {
         self.uploads
             .iter()
             .map(|upload| match &upload.started {
-                Ok(started) => started.remote.clone(),
+                Ok(started) => remote_path_for_shell(&started.remote),
                 Err(_) => upload.local.to_string_lossy().into_owned(),
             })
             .collect()
@@ -200,7 +200,8 @@ impl StartedUpload {
                 }
                 SftpJobState::Done => {
                     // 文件再收紧为 0600；目录内容仍由已验证的 0700 暂存目录保护。
-                    if !self.is_dir {
+                    // Windows SFTP 远端不支持 POSIX chmod，跳过以免多余往返。
+                    if !self.is_dir && !is_windows_remote_path(&self.remote) {
                         let (route, path) = (route.clone(), self.remote.clone());
                         cx.background_spawn(async move {
                             SftpClient::op(&route, SftpOp::Chmod { path, mode: 0o600 })
@@ -367,12 +368,7 @@ fn prune_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute, dir: &str
         if entry.name == "." || entry.name == ".." || !staged_entry_expired(entry.mtime, now) {
             continue;
         }
-        remove_remote_tree(
-            route,
-            &lyrel_core::daemon::ssh::sftp::remote_join(dir, &entry.name),
-            entry.kind,
-            0,
-        );
+        remove_remote_tree(route, &staging_path_join(dir, &entry.name), entry.kind, 0);
     }
 }
 
@@ -404,7 +400,7 @@ fn remove_remote_tree(
             if child.name == "." || child.name == ".." {
                 continue;
             }
-            let child_path = lyrel_core::daemon::ssh::sftp::remote_join(path, &child.name);
+            let child_path = staging_path_join(path, &child.name);
             remove_remote_tree(route, &child_path, child.kind, depth + 1);
         }
     }
@@ -441,7 +437,7 @@ fn start_paste_uploads(
     sources: &[std::path::PathBuf],
 ) -> Result<Vec<PasteUpload>, String> {
     use lyrel_core::daemon::protocol::{SftpOp, SftpOpResult, SftpTransferKind, SftpTransferSpec};
-    let paste_dir = lyrel_core::daemon::ssh::sftp::remote_join(dir, &paste_dir_name());
+    let paste_dir = staging_path_join(dir, &paste_dir_name());
     if let SftpOpResult::Error(e) = SftpClient::op(
         route,
         SftpOp::Mkdir {
@@ -462,7 +458,7 @@ fn start_paste_uploads(
                 let is_dir = std::fs::metadata(local)
                     .map_err(|e| format!("{}: {e}", local.display()))?
                     .is_dir();
-                let remote = lyrel_core::daemon::ssh::sftp::remote_join(&paste_dir, &name);
+                let remote = staging_path_join(&paste_dir, &name);
                 let job = SftpClient::transfer_start(
                     route,
                     SftpTransferSpec {
@@ -487,7 +483,50 @@ fn start_paste_uploads(
         .collect())
 }
 
-/// Whether a prepared staging directory may be uploaded into.
+/// Whether `home` returned by SFTP `Realpath(".")` is a usable absolute home
+/// directory on either a POSIX (`/home/u`) or Windows (`C:\Users\u`,
+/// `C:/Users/u`, `/C:/Users/u`, `\\srv\share`) remote host.
+pub(crate) fn is_valid_remote_home(home: &str) -> bool {
+    home.starts_with('/')
+        || lyrel_core::host::path::has_windows_drive_prefix(home)
+        || home.starts_with("\\\\")
+}
+
+/// Whether a remote staging path belongs to a Windows host (including OpenSSH
+/// SFTP's `/C:/Users/...` spelling).
+pub(crate) fn is_windows_remote_path(path: &str) -> bool {
+    lyrel_core::host::path::detect_separator(path) == '\\'
+        || path
+            .strip_prefix('/')
+            .is_some_and(lyrel_core::host::path::has_windows_drive_prefix)
+}
+
+/// Join a child component onto a remote staging directory, preserving `/` for
+/// POSIX and OpenSSH `/C:/...` SFTP paths and `\` for native Windows paths.
+pub(crate) fn staging_path_join(dir: &str, name: &str) -> String {
+    if dir.starts_with('/') {
+        lyrel_core::daemon::ssh::sftp::remote_join(dir, name)
+    } else if is_windows_remote_path(dir) {
+        lyrel_core::host::path::join(Path::new(dir), name, '\\')
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        lyrel_core::daemon::ssh::sftp::remote_join(dir, name)
+    }
+}
+
+/// Convert an OpenSSH Windows SFTP path (`/C:/Users/dev/...`) into a native
+/// Windows shell path (`C:\Users\dev\...`) before pasting into a remote pane.
+pub(crate) fn remote_path_for_shell(remote: &str) -> String {
+    if let Some(rest) = remote.strip_prefix('/')
+        && lyrel_core::host::path::has_windows_drive_prefix(rest)
+    {
+        return rest.replace('/', "\\");
+    }
+    remote.to_string()
+}
+
+/// Whether a prepared staging directory may be uploaded into on a POSIX host.
 ///
 /// The mode is what a `stat` reported *after* a `chmod 0700` the daemon
 /// watched succeed, which is the ownership proof: POSIX only lets a file's
@@ -495,15 +534,32 @@ fn start_paste_uploads(
 /// exactly `0700` is one the SSH user owns and nobody else can enter. A
 /// symlink is refused outright because `stat` follows links, so a link planted
 /// at the staging path would otherwise be judged by its target.
+#[cfg_attr(not(test), allow(dead_code))]
 fn staging_dir_is_safe(
     is_symlink: bool,
     kind: Option<lyrel_core::daemon::protocol::SftpEntryKind>,
     mode: u32,
 ) -> bool {
+    staging_dir_is_safe_for(false, is_symlink, kind, mode)
+}
+
+/// [`staging_dir_is_safe`] parameterized by whether the remote host is Windows.
+///
+/// Windows NTFS ACLs do not expose POSIX `0700` mode bits over SFTP, so on a
+/// Windows remote host a non-symlink directory under the user's home is safe
+/// without requiring POSIX mode `0700`. POSIX hosts retain the strict `0700`
+/// ownership proof.
+fn staging_dir_is_safe_for(
+    is_windows: bool,
+    is_symlink: bool,
+    kind: Option<lyrel_core::daemon::protocol::SftpEntryKind>,
+    mode: u32,
+) -> bool {
     use lyrel_core::daemon::protocol::SftpEntryKind;
-    !is_symlink
-        && matches!(kind, Some(SftpEntryKind::Dir))
-        && mode & 0o7777 == REMOTE_CLIPBOARD_MODE
+    if is_symlink || !matches!(kind, Some(SftpEntryKind::Dir)) {
+        return false;
+    }
+    is_windows || (mode & 0o7777 == REMOTE_CLIPBOARD_MODE)
 }
 
 /// Create and verify the per-user staging directory, answering the absolute
@@ -517,7 +573,7 @@ fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Resu
             path: ".".to_string(),
         },
     ) {
-        SftpOpResult::Link(home) if home.starts_with('/') => home,
+        SftpOpResult::Link(home) if is_valid_remote_home(&home) => home,
         SftpOpResult::Error(e) => return Err(e),
         other => {
             return Err(format!(
@@ -525,9 +581,10 @@ fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Resu
             ));
         }
     };
+    let is_windows = is_windows_remote_path(&home);
     let mut dir = home;
     for component in REMOTE_CLIPBOARD_PATH {
-        dir = lyrel_core::daemon::ssh::sftp::remote_join(&dir, component);
+        dir = staging_path_join(&dir, component);
         // An existing directory fails here with EEXIST; the checks below are
         // what decide whether this one is ours, so the result carries no
         // information worth branching on.
@@ -538,18 +595,20 @@ fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Resu
     {
         return Err(format!("{dir} is a symlink to {target}"));
     }
-    if let SftpOpResult::Error(e) = SftpClient::op(
-        route,
-        SftpOp::Chmod {
-            path: dir.clone(),
-            mode: REMOTE_CLIPBOARD_MODE,
-        },
-    ) {
-        return Err(format!("{dir} is not owned by this session: {e}"));
+    if !is_windows {
+        if let SftpOpResult::Error(e) = SftpClient::op(
+            route,
+            SftpOp::Chmod {
+                path: dir.clone(),
+                mode: REMOTE_CLIPBOARD_MODE,
+            },
+        ) {
+            return Err(format!("{dir} is not owned by this session: {e}"));
+        }
     }
     match SftpClient::op(route, SftpOp::Stat { path: dir.clone() }) {
         SftpOpResult::Stat(entry)
-            if staging_dir_is_safe(false, Some(entry.kind), entry.permissions) =>
+            if staging_dir_is_safe_for(is_windows, false, Some(entry.kind), entry.permissions) =>
         {
             Ok(dir)
         }
@@ -559,6 +618,121 @@ fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Resu
         )),
         SftpOpResult::Error(e) => Err(e),
         other => Err(format!("unexpected reply for {dir}: {other:?}")),
+    }
+}
+
+/// Stage local clipboard files or images onto a remote host via the [`Host`]
+/// RPC seam (`RemoteHost`) when SFTP is unavailable or refused (#537).
+///
+/// Uses `host.join` and `host.create_dir` so Windows remote `lyrel-server`
+/// hosts receive native `\` paths without POSIX `/` or `chmod 0700` checks.
+pub fn stage_via_host(
+    host: &dyn lyrel_core::host::Host,
+    home: &Path,
+    sources: &[PathBuf],
+) -> Result<Vec<(PathBuf, Result<String, String>)>, String> {
+    let mut staging_dir = home.to_path_buf();
+    for component in REMOTE_CLIPBOARD_PATH {
+        staging_dir = host.join(&staging_dir, component);
+    }
+    host.create_dir(&staging_dir, true)
+        .map_err(|e| format!("could not create {}: {e}", staging_dir.display()))?;
+    let meta = host
+        .stat(&staging_dir)
+        .map_err(|e| format!("could not stat {}: {e}", staging_dir.display()))?;
+    if meta.is_symlink || !meta.is_dir {
+        return Err(format!(
+            "{} is not a safe staging directory",
+            staging_dir.display()
+        ));
+    }
+
+    let paste_dir = host.join(&staging_dir, &paste_dir_name());
+    host.create_dir(&paste_dir, true)
+        .map_err(|e| format!("could not create {}: {e}", paste_dir.display()))?;
+
+    let mut results = Vec::with_capacity(sources.len());
+    for local in sources {
+        let outcome = (|| -> Result<String, String> {
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| lyrel_core::daemon::ssh::sftp::safe_local_name(n))
+                .ok_or_else(|| format!("{} has no file name", local.display()))?;
+            let target = host.join(&paste_dir, &name);
+            stage_local_entry_to_host(host, local, &target, 0)?;
+            Ok(target.to_string_lossy().into_owned())
+        })();
+        results.push((local.clone(), outcome));
+    }
+    Ok(results)
+}
+
+fn stage_local_entry_to_host(
+    host: &dyn lyrel_core::host::Host,
+    local: &Path,
+    remote: &Path,
+    depth: usize,
+) -> Result<(), String> {
+    const MAX_DEPTH: usize = 64;
+    let meta = std::fs::metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
+    if meta.is_dir() {
+        if depth >= MAX_DEPTH {
+            return Err(format!(
+                "directory nesting exceeds limit: {}",
+                local.display()
+            ));
+        }
+        host.create_dir(remote, true)
+            .map_err(|e| format!("{}: {e}", remote.display()))?;
+        let entries = std::fs::read_dir(local).map_err(|e| format!("{}: {e}", local.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", local.display()))?;
+            let child_name = entry.file_name().to_string_lossy().into_owned();
+            if !lyrel_core::daemon::ssh::sftp::safe_local_name(&child_name) {
+                continue;
+            }
+            let child_remote = host.join(remote, &child_name);
+            stage_local_entry_to_host(host, &entry.path(), &child_remote, depth + 1)?;
+        }
+        return Ok(());
+    }
+
+    // Prefer streaming `open_write` so files larger than a single RPC frame
+    // still stage cleanly; fall back to `write_file` on older peers.
+    match host.open_write(remote) {
+        Ok(mut writer) => {
+            use std::io::Read as _;
+            let mut file =
+                std::fs::File::open(local).map_err(|e| format!("{}: {e}", local.display()))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = writer.write_segment(&buf[..n]) {
+                            writer.cancel();
+                            return Err(format!("{}: {e}", remote.display()));
+                        }
+                    }
+                    Err(e) => {
+                        writer.cancel();
+                        return Err(format!("{}: {e}", local.display()));
+                    }
+                }
+            }
+            writer
+                .commit()
+                .map_err(|e| format!("{}: {e}", remote.display()))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let bytes = std::fs::read(local).map_err(|e| format!("{}: {e}", local.display()))?;
+            host.write_file(remote, &bytes)
+                .map_err(|e| format!("{}: {e}", remote.display()))?;
+            Ok(())
+        }
+        Err(err) => Err(format!("{}: {err}", remote.display())),
     }
 }
 
@@ -691,6 +865,198 @@ mod tests {
             0o100700
         ));
         assert!(!staging_dir_is_safe(false, None, 0o040700));
+    }
+
+    #[test]
+    fn windows_remote_staging_accepts_windows_homes_and_ntfs_dirs_without_posix_chmod() {
+        use lyrel_core::daemon::protocol::SftpEntryKind;
+
+        assert!(is_valid_remote_home("/home/dev"));
+        assert!(is_valid_remote_home(r"C:\Users\dev"));
+        assert!(is_valid_remote_home("C:/Users/dev"));
+        assert!(is_valid_remote_home("/C:/Users/dev"));
+        assert!(!is_valid_remote_home("relative/dir"));
+
+        assert!(is_windows_remote_path(r"C:\Users\dev"));
+        assert!(is_windows_remote_path("/C:/Users/dev"));
+        assert!(!is_windows_remote_path("/home/dev"));
+
+        assert_eq!(
+            staging_path_join(r"C:\Users\dev", ".cache"),
+            r"C:\Users\dev\.cache"
+        );
+        assert_eq!(
+            staging_path_join("/C:/Users/dev", ".cache"),
+            "/C:/Users/dev/.cache"
+        );
+        assert_eq!(
+            remote_path_for_shell("/C:/Users/dev/.cache/lyrel/clipboard/paste-1/a.png"),
+            r"C:\Users\dev\.cache\lyrel\clipboard\paste-1\a.png"
+        );
+        assert_eq!(
+            remote_path_for_shell("/home/dev/.cache/lyrel/clipboard/paste-1/a.png"),
+            "/home/dev/.cache/lyrel/clipboard/paste-1/a.png"
+        );
+
+        // Windows remote dir with NTFS mode 0 or 0777 is safe; symlinks are still rejected.
+        assert!(staging_dir_is_safe_for(
+            true,
+            false,
+            Some(SftpEntryKind::Dir),
+            0
+        ));
+        assert!(staging_dir_is_safe_for(
+            true,
+            false,
+            Some(SftpEntryKind::Dir),
+            0o040777
+        ));
+        assert!(!staging_dir_is_safe_for(
+            true,
+            true,
+            Some(SftpEntryKind::Dir),
+            0o040777
+        ));
+        assert!(!staging_dir_is_safe_for(
+            true,
+            false,
+            Some(SftpEntryKind::File),
+            0o100777
+        ));
+    }
+
+    #[test]
+    fn stage_via_host_stages_file_onto_windows_remote_host_without_sftp() {
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output,
+            SearchHit, ShellInventory, WatchSub,
+        };
+        use std::collections::HashMap;
+        use std::io;
+        use std::sync::Mutex;
+
+        struct WinStagingHost {
+            dirs: Mutex<Vec<PathBuf>>,
+            files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        }
+        impl Host for WinStagingHost {
+            fn id(&self) -> HostId {
+                HostId::from_connection_key("ssh-direct:win@box:22")
+            }
+            fn os(&self) -> Option<&str> {
+                Some("windows")
+            }
+            fn separator(&self) -> char {
+                '\\'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                lyrel_core::host::path::is_absolute(p, '\\')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                unimplemented!()
+            }
+            fn stat(&self, p: &Path) -> io::Result<Meta> {
+                let is_dir = self.dirs.lock().unwrap().iter().any(|d| d == p);
+                Ok(Meta {
+                    is_dir,
+                    is_symlink: false,
+                    len: 0,
+                    mtime: None,
+                    readonly: false,
+                })
+            }
+            fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+                unimplemented!()
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                unimplemented!()
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                unimplemented!()
+            }
+            fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(p.to_path_buf(), bytes.to_vec());
+                Ok(Meta {
+                    is_dir: false,
+                    is_symlink: false,
+                    len: bytes.len() as u64,
+                    mtime: None,
+                    readonly: false,
+                })
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn create_dir(&self, p: &Path, _: bool) -> io::Result<()> {
+                self.dirs.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+                unimplemented!()
+            }
+            fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+                unimplemented!()
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                unimplemented!()
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                unimplemented!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("shot.png");
+        std::fs::write(&src, b"\x89PNG-fake-bytes").unwrap();
+
+        let host = WinStagingHost {
+            dirs: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::new()),
+        };
+        let results = stage_via_host(
+            &host,
+            Path::new(r"C:\Users\dev"),
+            std::slice::from_ref(&src),
+        )
+        .expect("stage via host");
+        assert_eq!(results.len(), 1);
+        let staged_path = results[0].1.as_ref().expect("staged file path");
+        assert!(
+            staged_path.starts_with(r"C:\Users\dev\.cache\lyrel\clipboard\paste-"),
+            "expected Windows backslash staging path, got {staged_path}"
+        );
+        assert!(staged_path.ends_with(r"\shot.png"), "{staged_path}");
+        let written = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&PathBuf::from(staged_path))
+            .cloned();
+        assert_eq!(written.as_deref(), Some(&b"\x89PNG-fake-bytes"[..]));
     }
 
     #[test]

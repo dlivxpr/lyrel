@@ -108,7 +108,7 @@ pub use image_document::{ImageActualSize, ImageFit, ImageZoomIn, ImageZoomOut};
 /// JSON 结构树的键盘上下文：撤销／重做只在树持有键盘时走共享 history。
 pub use json_document::KEY_CONTEXT as JSON_KEY_CONTEXT;
 pub use nav::KEY_CONTEXT as NAV_KEY_CONTEXT;
-pub use nav::{BreadcrumbFacts, NavOpen, path_segments};
+pub use nav::{BreadcrumbFacts, NavOpen, path_segments, path_segments_for_sep};
 pub use strip::{PICKER_LIST_MAX_H, PICKER_ROW_H, PICKER_W};
 /// The chords that belong to the editor's text field and still have to work
 /// while the header strip holds the keyboard.

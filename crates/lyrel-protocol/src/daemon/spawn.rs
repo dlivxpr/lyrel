@@ -2073,6 +2073,7 @@ mod tests {
                 build: build.to_string(),
                 separator: '/',
                 home: "/home/test".into(),
+                os: None,
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test".into(),

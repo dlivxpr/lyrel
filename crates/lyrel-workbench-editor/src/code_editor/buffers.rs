@@ -1308,9 +1308,13 @@ impl EditorBuffers {
             })
             .map(|file| file.path.clone())
             .collect();
+        let sep = host
+            .as_ref()
+            .map(|h| h.separator())
+            .unwrap_or(std::path::MAIN_SEPARATOR);
         let dirs = files
             .iter()
-            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .filter_map(|path| lyrel_core::host::path::parent(path, sep))
             .collect();
         self.watched_files = files;
         if dirs == self.watched_dirs && !changed_host {
@@ -2257,14 +2261,18 @@ fn decode_file(
 /// stopping at the first one that declares itself the root.
 fn read_editorconfig(h: &dyn lyrel_core::host::Host, path: &Path) -> EditorConfig {
     let mut configs = Vec::new();
-    for dir in path.ancestors().skip(1).take(EDITORCONFIG_DEPTH) {
-        let file = h.join(dir, lyrel_document::text::EDITORCONFIG);
+    for dir in lyrel_core::host::path::ancestors(path, h.separator())
+        .into_iter()
+        .skip(1)
+        .take(EDITORCONFIG_DEPTH)
+    {
+        let file = h.join(&dir, lyrel_document::text::EDITORCONFIG);
         let Ok(bytes) = h.read_file(&file, 64 * 1024) else {
             continue;
         };
         let contents = String::from_utf8_lossy(&bytes).into_owned();
         let root = lyrel_document::text::is_root(&contents);
-        configs.push((dir.to_path_buf(), contents));
+        configs.push((dir, contents));
         if root {
             break;
         }
@@ -2361,6 +2369,114 @@ mod tests {
         assert_eq!(
             classify_external_change(true, false, mt(1, 0), Observed::Missing),
             ExternalChange::Ignore
+        );
+    }
+
+    #[test]
+    fn read_editorconfig_walks_windows_remote_ancestors() {
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output,
+            SearchHit, ShellInventory, WatchSub,
+        };
+        use std::io;
+        use std::sync::Mutex;
+
+        struct WinConfigHost {
+            probed: Mutex<Vec<PathBuf>>,
+        }
+        impl Host for WinConfigHost {
+            fn id(&self) -> HostId {
+                HostId::from_connection_key("ssh-direct:win@box:22")
+            }
+            fn os(&self) -> Option<&str> {
+                Some("windows")
+            }
+            fn separator(&self) -> char {
+                '\\'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                lyrel_core::host::path::is_absolute(p, '\\')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                unimplemented!()
+            }
+            fn stat(&self, _: &Path) -> io::Result<Meta> {
+                unimplemented!()
+            }
+            fn read_file(&self, p: &Path, _: u64) -> io::Result<Vec<u8>> {
+                self.probed.lock().unwrap().push(p.to_path_buf());
+                if p == Path::new(r"C:\work\proj\.editorconfig") {
+                    Ok(b"root = true\n[src/*.rs]\nindent_size = 2\nend_of_line = crlf\n".to_vec())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+                }
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                unimplemented!()
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                unimplemented!()
+            }
+            fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+                unimplemented!()
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn create_dir(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+                unimplemented!()
+            }
+            fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+                unimplemented!()
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                unimplemented!()
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                unimplemented!()
+            }
+        }
+
+        let host = WinConfigHost {
+            probed: Mutex::new(Vec::new()),
+        };
+        let cfg = read_editorconfig(&host, Path::new(r"C:\work\proj\src\lib.rs"));
+        assert_eq!(cfg.indent_size, Some(2));
+        assert_eq!(
+            cfg.end_of_line,
+            Some(lyrel_document::text::LineEnding::CrLf)
+        );
+        // Stopped at `root = true` in `C:\work\proj\.editorconfig` after probing `src`.
+        assert_eq!(
+            host.probed.lock().unwrap().as_slice(),
+            &[
+                PathBuf::from(r"C:\work\proj\src\.editorconfig"),
+                PathBuf::from(r"C:\work\proj\.editorconfig"),
+            ]
         );
     }
 }

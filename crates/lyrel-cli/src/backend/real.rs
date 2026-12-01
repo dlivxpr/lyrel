@@ -916,6 +916,7 @@ mod tests {
                     build: "test-remote".into(),
                     separator: local.separator(),
                     home: home.to_string_lossy().into_owned(),
+                    os: local.os().map(str::to_string),
                     agent_environment,
                     features: vec![feature::CONTROL.into()],
                     instance: "remote-hooks-test".into(),

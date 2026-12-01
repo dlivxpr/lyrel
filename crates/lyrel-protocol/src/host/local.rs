@@ -288,6 +288,10 @@ impl Host for LocalHost {
         })?(dir)
     }
 
+    fn os(&self) -> Option<&str> {
+        Some(std::env::consts::OS)
+    }
+
     fn separator(&self) -> char {
         std::path::MAIN_SEPARATOR
     }

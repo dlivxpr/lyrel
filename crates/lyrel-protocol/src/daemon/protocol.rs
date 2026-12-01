@@ -185,6 +185,12 @@ pub const FEATURE_STATIC_SIXEL: &str = "static-sixel";
 /// claim a restore that never happened.
 pub const FEATURE_RESTORE_SCROLLBACK: &str = "restore-scrollback";
 
+/// The daemon opens panes inside Windows ConPTY (conhost). Advertised only on
+/// Windows daemons (`lyrel-server` and local daemon) so any desktop client —
+/// including macOS connecting to a remote Windows `lyrel-server` — selects
+/// ConPTY cursor, reflow, and input handling instead of `PtySource::Raw` (#537).
+pub const FEATURE_CONPTY: &str = "conpty";
+
 /// The daemon can replace its own binary without stopping, keeping every pty
 /// and everything running on one — `ClientMsg::Handoff`. Advertised only where
 /// it can actually be done, which is where `execve` exists, so a client can use
@@ -293,6 +299,9 @@ impl DaemonVersion {
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
+        }
+        if cfg!(windows) {
+            features.push(FEATURE_CONPTY.to_string());
         }
         DaemonVersion {
             protocol: PROTOCOL_VERSION,

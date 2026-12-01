@@ -118,6 +118,38 @@ fn a_routed_pane_reads_a_raw_pty_whatever_the_client_was_built_for() {
 }
 
 #[test]
+fn remote_windows_server_advertising_conpty_selects_conpty_handling() {
+    let spec: NativeSshSpec =
+        serde_json::from_str(r#"{"host":"win-box","port":22,"user":"dev","auth_mode":"auto"}"#)
+            .unwrap();
+    let route = PaneRoute::Remote {
+        header: Box::new(lyrel_core::daemon::router::RouteHeader::ssh(spec)),
+        resize_echo: true,
+    };
+    let win_version = lyrel_core::daemon::protocol::DaemonVersion {
+        protocol: lyrel_core::daemon::protocol::PROTOCOL_VERSION,
+        build: "test".into(),
+        features: vec![lyrel_core::daemon::protocol::FEATURE_CONPTY.into()],
+        instance: "win-remote".into(),
+    };
+    let linux_version = lyrel_core::daemon::protocol::DaemonVersion {
+        protocol: lyrel_core::daemon::protocol::PROTOCOL_VERSION,
+        build: "test".into(),
+        features: vec![lyrel_core::daemon::protocol::FEATURE_HANDOFF.into()],
+        instance: "linux-remote".into(),
+    };
+
+    assert_eq!(
+        PtySource::for_handshake(&route, Some(&win_version)),
+        PtySource::LocalConpty
+    );
+    assert_eq!(
+        PtySource::for_handshake(&route, Some(&linux_version)),
+        PtySource::Raw
+    );
+}
+
+#[test]
 fn a_conpty_frame_that_shows_the_cursor_over_an_erase_keeps_the_cell_it_hid_on() {
     assert_eq!(
         cursor_after_conpty_frame(

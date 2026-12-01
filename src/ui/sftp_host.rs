@@ -13,11 +13,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use lyrel_core::host::ShellInventory;
 
 use crate::daemon::protocol::{SftpEntry, SftpEntryKind, SftpOp, SftpOpResult};
-use crate::daemon::ssh::sftp::remote_parent;
 use lyrel_terminal::sftp_client::SftpClient;
 use lyrel_ui_base::host_ops::{Entry, Host, HostId, MTime, Meta, Output, SearchHit, WatchSub};
 use lyrel_ui_base::route::SftpRoute;
@@ -25,12 +25,25 @@ use lyrel_ui_base::route::SftpRoute;
 pub(crate) struct SftpHost {
     id: HostId,
     route: SftpRoute,
+    /// Detected remote path separator (`b'/'` by default; latches to `b'\\'`
+    /// as soon as a Windows path is observed from the server or caller).
+    separator: AtomicU8,
 }
 
 impl SftpHost {
     pub(crate) fn new(route: SftpRoute) -> Self {
         let id = HostId::from_connection_key(&route.connection_key());
-        SftpHost { id, route }
+        SftpHost {
+            id,
+            route,
+            separator: AtomicU8::new(b'/'),
+        }
+    }
+
+    pub(crate) fn observe_path(&self, path: &str) {
+        if lyrel_core::host::path::detect_separator(path) == '\\' {
+            self.separator.store(b'\\', Ordering::Relaxed);
+        }
     }
 
     fn op(&self, op: SftpOp) -> io::Result<SftpOpResult> {
@@ -95,16 +108,24 @@ impl Host for SftpHost {
         self.id
     }
 
+    fn os(&self) -> Option<&str> {
+        (self.separator() == '\\').then_some("windows")
+    }
+
     fn separator(&self) -> char {
-        '/'
+        self.separator.load(Ordering::Relaxed) as char
     }
 
     fn is_absolute(&self, p: &Path) -> bool {
-        p.to_string_lossy().starts_with('/')
+        let raw = rpath(p);
+        self.observe_path(&raw);
+        lyrel_core::host::path::is_absolute_str(&raw, self.separator())
     }
 
     fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
-        let entries = SftpClient::list(&self.route, &rpath(dir)).map_err(sftp_io)?;
+        let raw = rpath(dir);
+        self.observe_path(&raw);
+        let entries = SftpClient::list(&self.route, &raw).map_err(sftp_io)?;
         Ok(entries
             .iter()
             .map(|e| Entry {
@@ -118,15 +139,19 @@ impl Host for SftpHost {
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
-        match self.op(SftpOp::Stat { path: rpath(p) })? {
+        let raw = rpath(p);
+        self.observe_path(&raw);
+        match self.op(SftpOp::Stat { path: raw })? {
             SftpOpResult::Stat(entry) => Ok(meta_from_entry(&entry)),
             _ => Err(unexpected("Stat")),
         }
     }
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+        let raw = rpath(p);
+        self.observe_path(&raw);
         match self.op(SftpOp::ReadFile {
-            path: rpath(p),
+            path: raw,
             max_bytes,
         })? {
             SftpOpResult::File { bytes, .. } => Ok(bytes),
@@ -135,8 +160,13 @@ impl Host for SftpHost {
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-        match self.op(SftpOp::Realpath { path: rpath(p) })? {
-            SftpOpResult::Link(resolved) => Ok(PathBuf::from(resolved)),
+        let raw = rpath(p);
+        self.observe_path(&raw);
+        match self.op(SftpOp::Realpath { path: raw })? {
+            SftpOpResult::Link(resolved) => {
+                self.observe_path(&resolved);
+                Ok(PathBuf::from(resolved))
+            }
             _ => Err(unexpected("Realpath")),
         }
     }
@@ -185,6 +215,7 @@ impl Host for SftpHost {
 
     fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
         let path = rpath(p);
+        self.observe_path(&path);
         if !recursive {
             self.op(SftpOp::Mkdir { path })?;
             return Ok(());
@@ -192,14 +223,17 @@ impl Host for SftpHost {
         // SFTP mkdir has no `-p`; walk down from the root, tolerating every
         // prefix that already exists, then let a stat of the full path be the
         // judge of whether the walk actually arrived.
+        let sep = self.separator();
         let mut prefixes = vec![path.clone()];
-        let mut cursor = path.clone();
-        loop {
-            let parent = remote_parent(&cursor);
-            if parent == cursor || parent == "/" {
+        let mut cursor = PathBuf::from(&path);
+        while let Some(parent) = lyrel_core::host::path::parent(&cursor, sep) {
+            let parent_str = parent.to_string_lossy().into_owned();
+            if parent_str == "/"
+                || (sep == '\\' && parent_str.len() <= 3 && parent_str.ends_with(":\\"))
+            {
                 break;
             }
-            prefixes.push(parent.clone());
+            prefixes.push(parent_str);
             cursor = parent;
         }
         for prefix in prefixes.into_iter().rev() {
@@ -294,6 +328,30 @@ mod tests {
         assert_eq!(a.id(), b.id());
         assert_ne!(a.id(), c.id());
         assert!(!a.id().is_local());
+    }
+
+    #[test]
+    fn sftp_host_detects_remote_windows_separators_and_joins_accordingly() {
+        let host = SftpHost::new(SftpRoute::new(42, None));
+        assert_eq!(host.separator(), '/');
+        assert_eq!(host.os(), None);
+        assert!(host.is_absolute(Path::new("/home/dev")));
+        assert_eq!(
+            host.join(Path::new("/home/dev"), "src"),
+            PathBuf::from("/home/dev/src")
+        );
+
+        assert!(host.is_absolute(Path::new(r"C:\work\proj")));
+        assert_eq!(host.separator(), '\\');
+        assert_eq!(host.os(), Some("windows"));
+        assert_eq!(
+            host.join(Path::new(r"C:\work\proj"), "src"),
+            PathBuf::from(r"C:\work\proj\src")
+        );
+        assert_eq!(
+            host.join(Path::new(r"C:\work\proj"), r"D:\other\file.rs"),
+            PathBuf::from(r"D:\other\file.rs")
+        );
     }
 
     #[test]

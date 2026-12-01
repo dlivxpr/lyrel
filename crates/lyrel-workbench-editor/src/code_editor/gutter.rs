@@ -293,10 +293,14 @@ fn fetch_base(h: &dyn lyrel_core::host::Host, path: &Path) -> Fetched {
         root: None,
         bytes: None,
     };
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+    let sep = h.separator();
+    let (Some(dir), Some(name)) = (
+        lyrel_core::host::path::parent(path, sep),
+        lyrel_core::host::path::file_name(path, sep),
+    ) else {
         return none;
     };
-    let Some(root) = h.repo_root(dir).ok().flatten() else {
+    let Some(root) = h.repo_root(&dir).ok().flatten() else {
         return none;
     };
     let root = lyrel_core::core::path_spelling::spelling_on_buf(h.id(), root);
@@ -305,7 +309,7 @@ fn fetch_base(h: &dyn lyrel_core::host::Host, path: &Path) -> Fetched {
     // markers".
     let spec = format!(":./{name}");
     let bytes = h
-        .git(dir, &["show", &spec])
+        .git(&dir, &["show", &spec])
         .ok()
         .filter(|out| out.success())
         .map(|out| out.stdout);
@@ -1315,5 +1319,114 @@ mod tests {
         let plain = fetch_base(&*host, &outside.join("x.txt"));
         assert!(plain.bytes.is_none());
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn fetch_base_uses_host_separator_for_windows_remote_paths() {
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output,
+            SearchHit, ShellInventory, WatchSub,
+        };
+        use std::io;
+        use std::sync::Mutex;
+
+        struct WinGitHost {
+            calls: Mutex<Vec<(PathBuf, Vec<String>)>>,
+        }
+        impl Host for WinGitHost {
+            fn id(&self) -> HostId {
+                HostId::from_connection_key("ssh-direct:win@box:22")
+            }
+            fn os(&self) -> Option<&str> {
+                Some("windows")
+            }
+            fn separator(&self) -> char {
+                '\\'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                lyrel_core::host::path::is_absolute(p, '\\')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                unimplemented!()
+            }
+            fn stat(&self, _: &Path) -> io::Result<Meta> {
+                unimplemented!()
+            }
+            fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+                unimplemented!()
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                unimplemented!()
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                unimplemented!()
+            }
+            fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+                unimplemented!()
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn create_dir(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+                assert_eq!(p, Path::new(r"C:\work\proj\src"));
+                Ok(Some(PathBuf::from(r"C:\work\proj")))
+            }
+            fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+                self.calls.lock().unwrap().push((
+                    cwd.to_path_buf(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
+                Ok(Output {
+                    status: Some(0),
+                    stdout: b"fn main() {}\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                unimplemented!()
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                unimplemented!()
+            }
+        }
+
+        let host = WinGitHost {
+            calls: Mutex::new(Vec::new()),
+        };
+        let fetched = fetch_base(&host, Path::new(r"C:\work\proj\src\lib.rs"));
+        assert_eq!(fetched.root, Some(PathBuf::from(r"C:\work\proj")));
+        assert_eq!(fetched.bytes.as_deref(), Some(&b"fn main() {}\n"[..]));
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(
+            calls.as_slice(),
+            &[(
+                PathBuf::from(r"C:\work\proj\src"),
+                vec!["show".to_string(), ":./lib.rs".to_string()]
+            )]
+        );
     }
 }
