@@ -3,14 +3,34 @@ title: Developers
 description: Architecture, building, testing, and protocol evolution — engineering documentation for contributors.
 sidebar:
   label: Overview
+  order: 1
 ---
 
-The Developers section is for Lyrel contributors and covers:
+import { Card, CardGrid } from '@astrojs/starlight/components';
 
-- **Architecture** — crate layering, the responsibilities of the GUI, CLI, Session Daemon, and server, and the Host abstraction boundary.
-- **Building & Development** — the Windows ConPTY Cargo wrapper, macOS builds, Linux headless package selection, and isolated dev configuration.
-- **Testing & Verification** — where unit tests live, PTY/SSH test fixtures, native glyph main-thread constraints, and the zero-warning bar.
-- **Protocol & IPC** — control protocol versioning, feature negotiation, and the remote SSH/stdio bridge wiring.
-- **Design System & Contributing** — neutral/semantic color roles, interaction states, localization rules, and PR conventions.
+The Developers section is for Lyrel contributors and covers architecture, building, testing, protocol evolution, and the design system.
 
-These guides are being written and will appear automatically in the sidebar. For deeper historical rationale, see the repository's [ADR directory](https://github.com/dlivxpr/lyrel/tree/main/docs/adr); the current architecture notes live in the [repository architecture document](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx).
+<CardGrid>
+  <Card title="Architecture" icon="sitemap">
+    Crate layering, the responsibilities of the GUI, CLI, Session Daemon, and server, the Host abstraction, and state ownership.
+    [Read the architecture](/en/developers/architecture/)
+  </Card>
+  <Card title="Building & Development" icon="laptop">
+    The Windows ConPTY Cargo wrapper, the macOS toolchain, Linux headless package selection, and isolated dev configuration.
+    [Start building](/en/developers/building/)
+  </Card>
+  <Card title="Testing & Verification" icon="approve-check">
+    Where unit tests live, PTY/SSH test fixtures, native glyph main-thread constraints, and the zero-warning bar.
+    [Learn about testing](/en/developers/testing/)
+  </Card>
+  <Card title="Protocol & IPC" icon="random">
+    Control protocol versioning, feature negotiation, and the remote SSH/stdio bridge wiring.
+    [Read the protocol guide](/en/developers/protocol/)
+  </Card>
+  <Card title="Design System & Contributing" icon="pencil">
+    Neutral/semantic color roles, interaction states, localization rules, and PR conventions.
+    [Start contributing](/en/developers/contributing/)
+  </Card>
+</CardGrid>
+
+For deeper historical rationale, see the repository's [ADR directory](https://github.com/dlivxpr/lyrel/tree/main/docs/adr); the architecture page ends with links to the ADRs most relevant to the current design.

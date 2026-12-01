@@ -1,0 +1,73 @@
+---
+title: 设计规范与贡献
+description: 界面颜色与交互角色、本地化规则、Host 边界与 PR 约定——让贡献与工作台保持一致。
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页汇总贡献 UI 或文档改动时必须遵守的界面约束、本地化规则与交付约定。完整界面约束（逐界面布局、动效与验收记录）以仓库内部的[界面设计规范](https://github.com/dlivxpr/lyrel/blob/main/docs/design-system.md)为准，本页不替代它；代码分层与修改入口见[项目架构](/developers/architecture/)。
+
+## 界面颜色取自语义角色
+
+应用界面引用 `lyrel-ui-base` 的 `Neutrals`、`Interactions`、`Semantics` 与主题组件映射，不在页面里另配颜色。这套规范约束应用界面本身，不重写 shell、TUI 或代码语法的颜色——ANSI 是用户内容，不能拿来充当 UI 的错误／成功配色。
+
+| 角色 | 使用位置 |
+| --- | --- |
+| `Neutrals.background` | 工作内容、设置内容、输入框等安静的基础表面 |
+| `Neutrals.rail` / `Neutrals.sidebar` | 左侧标签栏 / 右侧面板，仅用细分隔线划界 |
+| `Neutrals.popover` | 菜单、随处搜索、对话框等浮层 |
+| `foreground` / `muted_foreground` | 正文与当前项 / 描述、路径、快捷键等次级文字 |
+| `border` / `divider` / `Interactions.input_border` | 控件边界与区域分隔，强弱有别 |
+| `Interactions.primary` | 保存、连接等实色主操作，成对配置前景色 |
+| `Interactions.choice` | 菜单的键盘当前行，区别于鼠标 hover |
+| `Semantics.danger` / `warning` / `success` / `info` | 失败与破坏性动作 / 需留意状态 / 成功 / 信息与链接 |
+
+默认浅色以暖白 `#FCFCFB` 为底、正文 `#1C1C1E`、强调色 `#1F6BF0`；默认深色为 `#18181A` / `#ECECED` / `#78A8F5`。红／绿／琥珀的状态含义不随主题或 ANSI 槽位变化。所有文字、状态色和主按钮前景色须在实际背景上达到 4.5:1 对比度；辅助文字不叠加透明度来「弱化」。
+
+## 状态不能混用
+
+- **Rest**：中性、稳定；工具按钮不因鼠标移出而消失。
+- **Hover**：轻微中性填充，只用于可交互目标。
+- **Selected**：持久的当前位置；侧栏当前行与面板页签用中性底 + medium，不用强调色，也不画额外横条。
+- **Keyboard focus**：清晰的强调色焦点环／当前行，不能仅靠 hover 表达。
+- **Pressed**：同一色系的短暂加深，不跳到另一个主题色。
+- **Disabled**：保留边界与标签，不能像可执行的主按钮。
+- **Error**：状态色、说明和恢复入口一起出现；普通 Git 修改不升级为错误。
+
+同屏不能把所有选中项都画成主按钮：每个任务区只突出一个主操作。标签页关闭按钮等局部覆盖层必须使用所在行的实际背景，不复用过期色值。
+
+## 图标、文字与间距
+
+- 界面 SVG 使用 24×24 坐标系、1.8 线宽、圆端点；工具栏按 16px 显示，命中区 32px；行内辅助按钮至少保留 24px 命中区域。
+- 菜单项、命令和操作按钮的名称不以 `…` 结尾（即使选中后打开表单）；该规则不适用于状态提示与输入占位文字。
+- 字号跟随界面缩放：正文 14/16rem，说明 12/16rem，章节标题 16/16rem；辅助文字在内容、侧栏、浮层背景上均须达到 4.5:1。
+- 以 4px 为间距基础：紧密内容 4–8，行内 8–12，区块 24–32。侧栏标签行圆角 7px，浮层 10px。
+
+## 本地化规则
+
+- 界面文案经 `lyrel-ui-base` 的 `L10nKey` 维护，新增或修改 key 时同步 `en` 与 `zh-CN` 两份翻译；`system` 是配置模式，不是第三种翻译语言。
+- OS 界面语言解析不能用 PTY locale 替代；配置热重载按变化刷新窗口、菜单、快捷键与 Windows Explorer 动词。
+- 产品术语对齐根 `GLOSSARY.md`：侧面板（side panel）与侧边栏（sidebar）是两个区域、工作区（workspace）与工作树（worktree）不同、窗格（pane）、内容感知 Diff（Content-Aware Diff）、即时导航（Instant Navigation）；侧面板「浏览器」工具的文案统一为「在浏览器中打开」，不译作 built-in browser。
+
+## 工程底线速查
+
+- **Host 边界**：工作区路径可能属于远端。文件、Git、监视等经 `Host` / `SharedHost` 注入，GUI 通过 `lyrel-ui-base` 的 `HostOps` 在线程池执行；不用本地文件系统解释远端路径，不在 UI 线程执行阻塞 Host 调用。
+- **错误处理**：Host／文件错误用 `io::Result`，二进制边界用 `anyhow` 上下文；GUI 经 `HostOps::run_in` 与 error notification 呈现失败，保留 CLI 错误链与子进程退出码。
+- **终端热路径**：修改终端输出路径时保留隐藏 pane 通知门控，不因不可见输出触发整窗重绘。
+- **GPUI 惯例**：沿用 `Entity`、`Global`、`cx.spawn`、`background_executor`；GUI 只经 `gpui-kit` 官方 Fast 类型。daemon 的 std 线程／channel 与 SSH 引擎的 Tokio runtime 不混作同一个异步环境。
+- **IPC 修改**：先读 `control.rs` 与 `protocol.rs`，按[协议与 IPC](/developers/protocol/)的规则提版本或加 feature。
+- **文档同步**：修改了 `AGENTS.md` 记录的行为时同步更新该文件；仓库内部文档（`docs/`、`AGENTS.md`、Skill）使用简体中文，对外产品站（`website/`）中英双语 1:1。
+
+## PR 与提交约定
+
+- Git 提交信息、issue 与 PR 的标题、正文、评论使用英文；路径、命令、代码和 API 保留原文。
+- 最终 PR 以 squash 合入，不制造 merge-commit 气泡、不重写主分支；更新已发布分支只用 `--force-with-lease`。
+- 交付以当前检出的 zero-warning 为标准；行为变更附带真实运行证据（命令、退出码、关键日志），并区分已运行、跳过和未验证项。
+- 桌面交互验收优先后台自动化；CI／headless／截图不替代原生 UI、SSH、中文 IME、安装与在线更新验收。各平台证据分别记录，Windows 通过不替代 Unix 或 macOS。
+- 分支策略与清理边界遵循仓库的 GitHub 工作指南；本地任务完成并验证即可，提交、推送、合并与公开发布以任务授权为准。
+
+<Aside type="tip">
+文档站本身的贡献契约（双语 1:1、组件映射、链接与资产规则）见仓库的 [`website/AGENTS.md`](https://github.com/dlivxpr/lyrel/blob/main/website/AGENTS.md)；文档站点的架构决策见 [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)。
+</Aside>

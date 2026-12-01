@@ -3,14 +3,34 @@ title: 开发者
 description: 架构、构建、测试与协议演进——面向贡献者的工程文档。
 sidebar:
   label: 概览
+  order: 1
 ---
 
-开发者栏目面向 Lyrel 的贡献者，覆盖：
+import { Card, CardGrid } from '@astrojs/starlight/components';
 
-- **架构**——crate 分层、GUI／CLI／Session Daemon／Server 的职责边界与 Host 抽象。
-- **构建与开发**——Windows ConPTY 包装脚本、macOS 构建、Linux headless 选包与隔离开发配置。
-- **测试与验证**——单元测试归属、PTY／SSH 测试夹具、native 字形主线程约束与 zero-warning 标准。
-- **协议与 IPC**——control 协议版本演进、feature 协商与远端 SSH／stdio 桥接。
-- **设计规范与贡献**——中性／语义颜色角色、交互状态、本地化规则与 PR 约定。
+开发者栏目面向 Lyrel 的贡献者，覆盖架构、构建、测试、协议演进与设计规范。
 
-这些指南正在编写中，完成后会自动出现在左侧导航。更深入的历史决策记录见仓库的 [ADR 目录](https://github.com/dlivxpr/lyrel/tree/main/docs/adr)；当前架构说明见[仓库架构文档](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx)。
+<CardGrid>
+  <Card title="项目架构" icon="sitemap">
+    crate 分层、GUI／CLI／Session Daemon／Server 的职责边界、Host 抽象与状态归属。
+    [阅读架构](/developers/architecture/)
+  </Card>
+  <Card title="构建与开发" icon="laptop">
+    Windows ConPTY 包装脚本、macOS 工具链、Linux headless 选包与隔离开发配置。
+    [开始构建](/developers/building/)
+  </Card>
+  <Card title="测试与验证" icon="approve-check">
+    单元测试归属、PTY／SSH 测试夹具、native 字形主线程约束与 zero-warning 标准。
+    [了解测试](/developers/testing/)
+  </Card>
+  <Card title="协议与 IPC" icon="random">
+    control 协议版本演进、feature 协商与远端 SSH／stdio 桥接。
+    [阅读协议](/developers/protocol/)
+  </Card>
+  <Card title="设计规范与贡献" icon="pencil">
+    中性／语义颜色角色、交互状态、本地化规则与 PR 约定。
+    [参与贡献](/developers/contributing/)
+  </Card>
+</CardGrid>
+
+更深入的历史决策记录见仓库的 [ADR 目录](https://github.com/dlivxpr/lyrel/tree/main/docs/adr)；架构页末尾列出了与现行设计直接相关的 ADR 链接。
