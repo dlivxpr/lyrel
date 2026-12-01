@@ -61,12 +61,20 @@ function changedFiles(env, event, after = checkoutSha(env)) {
     }
     git('merge-base', '--is-ancestor', before, after);
   } else if (env.GITHUB_EVENT_NAME === 'pull_request') {
-    before = event.pull_request?.base?.sha;
-    const head = event.pull_request?.head?.sha;
-    if (!SHA.test(before) || !SHA.test(head)) throw new Error('PR range is incomplete');
+    const { base, head } = event.pull_request ?? {};
+    before = base?.sha;
+    if (!SHA.test(before) || !SHA.test(head?.sha)) throw new Error('PR range is incomplete');
     const parents = git('show', '-s', '--format=%P', after).trim().split(' ');
-    if (parents.length !== 2 || parents[0] !== before || parents[1] !== head) {
+    if (parents.length !== 2 || parents[1] !== head.sha) {
       throw new Error('checkout is not the expected PR merge commit');
+    }
+    if (parents[0] !== before) {
+      // GitHub can regenerate the merge ref after the event's target branch advances.
+      if (!base.ref) throw new Error('PR base branch is missing');
+      const target = git('show-ref', '--verify', '--hash', `refs/remotes/origin/${base.ref}`).trim();
+      git('merge-base', '--is-ancestor', before, parents[0]);
+      git('merge-base', '--is-ancestor', parents[0], target);
+      before = parents[0];
     }
   } else if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
     before = git('merge-base', '--all', 'refs/remotes/origin/main', after).trim();

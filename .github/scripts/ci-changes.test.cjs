@@ -443,6 +443,25 @@ test('PR classification includes the whole tested merge instead of only its last
     [true, true, false, false]);
 });
 
+test('a PR merge ref based on an advanced target excludes the target-only packaging changes', (t) => {
+  const repo = repository(t);
+  repo.git('checkout', '--quiet', '-b', 'feature');
+  const head = repo.commit({ 'crates/lyrel-server/src/main.rs': 'fn main() {}' });
+  repo.git('checkout', '--quiet', 'main');
+  const base = repo.commit({ '.github/workflows/release-build.yml': 'name: Target-only packaging change' });
+  repo.git('update-ref', 'refs/remotes/origin/main', base);
+  repo.git('merge', '--quiet', '--no-ff', 'feature', '-m', 'test merge');
+  const merge = repo.git('rev-parse', 'HEAD');
+  const classify = (base) => repo.classify({ pull_request: { base, head: { sha: head } } }, merge, 'pull_request');
+
+  assert.deepEqual(scopes(classify({ ref: 'main', sha: repo.before })), [true, true, true, false]);
+
+  // An unrelated checkout first parent or a rewritten target still fails closed.
+  assert.deepEqual(scopes(classify({ ref: 'main', sha: head })), [true, true, true, true]);
+  repo.git('update-ref', 'refs/remotes/origin/main', repo.before);
+  assert.deepEqual(scopes(classify({ ref: 'main', sha: repo.before })), [true, true, true, true]);
+});
+
 test('unavailable, rewritten, mismatched, or manually selected ranges fall back to full validation', (t) => {
   const repo = repository(t);
   const after = repo.commit({ 'docs/start.mdx': '# Docs' });
