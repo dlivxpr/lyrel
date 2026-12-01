@@ -15,6 +15,7 @@ from resvg_py import svg_to_bytes
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 DOCS = ROOT / "docs"
+WEBSITE = ROOT / "website" / "public"
 SVG_NS = "http://www.w3.org/2000/svg"
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ICNS_SIZES = (32, 64, 128, 256, 512, 1024)
@@ -46,10 +47,11 @@ def main() -> None:
     mark = (DOCS / "brand/lyrel-mark.svg").read_text(encoding="utf-8")
 
     # 保留既有消费路径；所有彩色表面都直接使用定稿，不另存一份手工几何。
-    for path in (ASSETS / "app-icon.svg", ASSETS / "logo.svg", DOCS / "logo/logo.svg"):
+    for path in (ASSETS / "app-icon.svg", ASSETS / "logo.svg", WEBSITE / "assets/lyrel-icon.svg"):
         write_svg(path, icon)
     # macOS 将透明单色图形作为 template image，最终前景由系统菜单栏提供。
     write_svg(ASSETS / "tray.svg", mark)
+    write_svg(WEBSITE / "assets/lyrel-mark.svg", mark)
 
     color_images = {size: render(icon, size) for size in set(ICO_SIZES + ICNS_SIZES)}
     for name, size in (("app-icon.png", 1024), ("logo.png", 1024), ("logo@256.png", 256)):
@@ -62,7 +64,7 @@ def main() -> None:
         sizes=[(size, size) for size in ICO_SIZES],
         append_images=[color_images[size] for size in ICO_SIZES[:-1]],
     )
-    for path in (ASSETS / "favicon.ico", DOCS / "favicon.ico"):
+    for path in (ASSETS / "favicon.ico", WEBSITE / "favicon.ico"):
         path.write_bytes(ico.getvalue())
         print(f"ICO {path.relative_to(ROOT)} frames={ICO_SIZES}")
 

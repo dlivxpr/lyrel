@@ -119,7 +119,7 @@ lyrel preview ./dist/index.html
 
 传入绝对 `http`／`https` 地址或 `.html`、`.htm`、`.xhtml` 文件路径。相对路径以窗格工作目录为准。省略 `--pane` 时使用 `$LYREL_PANE`。同一窗格复用一个预览页签，终端保留键盘焦点。远端回环 URL 由所属 Host 转发。
 
-成功表示请求已投递给对应工作区的窗口。截图与反馈由用户从「分享」入口明确发送。输入格式、GUI 要求及 JSON 字段见[预览参考](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/reference.mdx#lyrel-preview-url---pane-pane)。
+成功表示请求已投递给对应工作区的窗口。截图与反馈由用户从「分享」入口明确发送。输入格式、GUI 要求及 JSON 字段见[预览参考](https://dlivxpr.github.io/lyrel/cli/reference/#lyrel-preview-url---pane-pane)。
 
 **全新的窗格可能吞掉 Enter。** 如果 shell 仍在处理启动文件——提示符框架、`fastfetch` 或任何登录时绘制界面的程序——它可能接收你发送的文本，却丢掉随后到达的回车，使得命令只停留在提示符行上而未执行。不会有任何报告提示此事：`send` 成功了，而窗格看起来只是一个尚未开始工作的工作智能体。因此，在向刚创建的窗格发送第一条命令后，应读取屏幕，检查命令是否确实已离开提示符开始执行：
 
@@ -192,7 +192,7 @@ lyrel pane close "$PANE"
 
 即使你不读其他内容，也必须遵守其中四条规则：
 
-- **使用已确认的原生交互入口。** 内置产品包括 omp、Kimi Code、pi、OpenCode 2.x、Hermes 和 Antigravity CLI（`agy`）。按各产品的正式接口及已确认能力投递任务。遇到无法交互投递的产品，保留错误和任务。各项能力及验收条件见[智能体概览](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx#which-agents)。
+- **使用已确认的原生交互入口。** 内置产品包括 omp、Kimi Code、pi、OpenCode 2.x、Hermes 和 Antigravity CLI（`agy`）。按各产品的正式接口及已确认能力投递任务。遇到无法交互投递的产品，保留错误和任务。各项能力及验收条件见[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/#which-agents)。
 - **写入文件的工作智能体必须有自己的 git worktree。** 两个智能体共用一个检出目录，会互相覆盖，并破坏用户的工作树。
 - **从 git 收集结果，而不是从屏幕收集。** 告诉工作智能体提交更改，然后读取 diff。屏幕只是一个矩形，顶部内容已经滚走。
 - **向新窗格首次发送内容后，确认命令已离开提示符开始执行**——即执行上文所述的 Enter 被吞检查。

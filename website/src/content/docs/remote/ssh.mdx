@@ -1,0 +1,93 @@
+---
+title: "SSH"
+description: "快速连接、主机配置、凭据、跳板与远程图片。"
+sidebar:
+  order: 1
+---
+
+Lyrel 使用原生 Rust SSH 栈，不在连接失败时回退到系统 `ssh`。凭据可存入操作系统钥匙串，认证提示显示在窗格内。
+
+<a id="four-ways-to-connect"></a>
+## 连接方式
+
+- **快速连接**：在全局搜索（<kbd>⌘ P</kbd>）输入 `me@devbox`、`me@devbox:2222` 或 `me@[2001:db8::1]:22`。
+- **已保存主机**：在**设置 → SSH → 主机**管理，并从全局搜索打开。
+- **SSH 别名**：读取 `~/.ssh/config` 的常用字段，也可导入为 Lyrel 主机。
+- **远程工作区**：让文件、Git 和窗格都由远端 server 提供，见[远程工作区](/remote/workspaces/)。
+
+<a id="profiles"></a>
+## 主机配置
+
+| 字段 | 用途 |
+|---|---|
+| 名称／主机／用户 | 显示名、地址和登录用户 |
+| 身份验证 | 自动、GSSAPI、密码、密钥、代理或双重验证 |
+| 跳板主机 | 已保存主机或 `ProxyJump` 链 |
+| 端口转发 | 随连接建立的规则 |
+
+**默认设置**由所有主机继承。主机保存在 `servers.json`，密码和密钥口令进入系统钥匙串，不写入该文件。
+
+<a id="advanced"></a>
+### 高级选项
+
+可按需配置身份文件、代理转发、`ProxyCommand`、SOCKS5／HTTP 代理、算法、保活、超时、X11、Shell 集成和远程剪贴板。留空表示使用默认值。
+
+`ProxyCommand` 直接执行指定程序和参数，不自动解释 Shell 语法。
+
+<a id="inline-images"></a>
+## 终端图片
+
+原生 SSH 工作区复用本机窗格的图片协议与恢复机制。远端程序应直接传输像素或 PNG；文件路径由负责 PTY 的远端 daemon 解读，不会在桌面查找同名文件。
+
+这与远程剪贴板是不同能力，不要求开启剪贴板权限。
+
+<a id="native-ssh-tests"></a>
+### 维护者：真实 SSH 测试
+
+测试需要专用 Linux 账号、隔离 HOME、固定 host-key 和匹配版本的 `lyrel-server`。不要使用真实工作账号。
+
+通过 `LYREL_TEST_SSH_HOST`、`PORT`、`USER`、`IDENTITY`、`KNOWN_HOSTS`、`REMOTE_HOME`、`NODE` 等变量提供测试端点；私钥只传本机路径，不写入日志。
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests \
+  --test native_ssh_graphics -- --ignored --nocapture --test-threads=1
+```
+
+Windows 使用 `pwsh scripts/cargo-windows.ps1 test`，其余参数不变。其他目标与前提见[测试与验证](/developers/testing/)。
+
+<a id="docker-ssh-traffic-437"></a>
+容器端点仅用于隔离测试，仍需使用同一固定 host-key 和独立 HOME。
+
+<a id="copying-a-remote-image-to-this-machine"></a>
+## 远程图片写入本机剪贴板
+
+受支持程序可通过 OSC 5522 写入 PNG、JPEG、GIF 或 WebP 图片。先在主机的**高级 → 安全 → 远程剪贴板图像**中启用；默认关闭，避免任意终端输出替换剪贴板。
+
+图片上限为 16 MiB。仅给你信任的远程程序开启此权限。
+
+<a id="authentication-prompts"></a>
+## 身份验证
+
+密码、密钥口令和双重验证提示在窗格内显示，可选择**记住（钥匙串）**。
+
+GSSAPI 仅在启用 `gssapi` feature 的 Unix 构建中可用，使用系统 Kerberos 凭据，不保存到 Lyrel 配置。Windows 不提供该认证实现。
+
+<a id="host-keys"></a>
+## 主机密钥
+
+默认使用 `known_hosts` 验证。首次连接需要确认指纹；密钥变化必须明确输入 `yes` 才能覆盖。拒绝或取消不会写入新信任。
+
+**设置 → SSH → 安全 → 验证主机密钥**控制普通验证，但不会豁免 `@revoked` 撤销记录。
+
+<a id="reconnecting"></a>
+## 重新连接
+
+使用 <kbd>⌘ ⇧ R</kbd> 或全局搜索中的**SSH：重新连接**。这会重启当前窗格的 SSH 会话，适用于休眠或网络变化后恢复。
+
+<a id="what-is-not-supported"></a>
+## 限制
+
+- 不回退到系统 `ssh` 二进制。
+- 不支持 `~/.ssh/config` 的 `Match`、`canonicalize*` 或 GSSAPI 指令。
+- OpenSSH host certificate 的 CA 信任不在当前支持范围内。
+- 远程工作区与普通 SSH 窗格的文件、会话能力不同，不能混用本机路径。

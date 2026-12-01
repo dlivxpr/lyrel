@@ -1,0 +1,25 @@
+---
+title: CLI
+description: lyrel 命令——脚本化窗格、发送输入、读取屏幕、编排编程 agent。
+sidebar:
+  label: 概览
+  order: 0
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+`lyrel` 命令行让脚本和智能体也能驱动工作台：打开窗格、发送按键、读取屏幕，并阻塞等待直到智能体需要你介入。
+
+CLI 与 GUI 连接同一个 Session Daemon，无需窗口存活；每个窗格导出 `LYREL_PANE`、`LYREL_WS` 和 `LYREL_CONFIG_DIR` 供脚本定位目标。启用「设置 → 集成 → 将 lyrel 命令安装到 PATH」即可自动加入 PATH。
+
+<CardGrid>
+  <Card title="命令总览" icon="laptop">
+    目标定位规则（`-m` / `-w` / `-t`）、窗格操作与常见脚本流程。[阅读总览 →](/cli/overview/)
+  </Card>
+  <Card title="命令参考" icon="list-format">
+    全部子命令、参数选项、JSON 输出格式与退出码约定。[查阅参考 →](/cli/reference/)
+  </Card>
+  <Card title="Agent 技能" icon="puzzle">
+    让编程 agent 通过 CLI 自主操作窗格与委派任务，技能源码位于 [`skills/lyrel`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel)。[查看技能 →](/cli/agent-skill/)
+  </Card>
+</CardGrid>

@@ -1,0 +1,63 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+const releasesHref = 'https://github.com/dlivxpr/lyrel/releases';
+
+const copy = {
+  zh: {
+    ctaHeading: '关闭窗口，会话仍在。',
+    ctaSub: '免费、开源，基于 Rust 与 GPUI Kit 构建。',
+    downloadCta: '下载 Lyrel',
+    docsCta: '阅读文档 →',
+    links: [
+      { label: 'GitHub', href: 'https://github.com/dlivxpr/lyrel' },
+      { label: 'Releases', href: releasesHref },
+      { label: 'Issues', href: 'https://github.com/dlivxpr/lyrel/issues' },
+      { label: 'Changelog', href: 'https://github.com/dlivxpr/lyrel/blob/main/CHANGELOG.md' },
+    ],
+    colophonPre: '以 Apache-2.0 许可证发布。基于 l0ng-ai 的 Apache-2.0 终端源码（',
+    colophonLink: 'tty7',
+    colophonPost: '）独立开发。',
+  },
+  en: {
+    ctaHeading: 'Your shells will still be there.',
+    ctaSub: 'Free and open source. Built with Rust and GPUI Kit.',
+    downloadCta: 'Download Lyrel',
+    docsCta: 'Read the docs →',
+    links: [
+      { label: 'GitHub', href: 'https://github.com/dlivxpr/lyrel' },
+      { label: 'Releases', href: releasesHref },
+      { label: 'Issues', href: 'https://github.com/dlivxpr/lyrel/issues' },
+      { label: 'Changelog', href: 'https://github.com/dlivxpr/lyrel/blob/main/CHANGELOG.md' },
+    ],
+    colophonPre: 'Released under the Apache-2.0 license. Independently developed from l0ng-ai\u2019s Apache-2.0 terminal sources (',
+    colophonLink: 'tty7',
+    colophonPost: ').',
+  },
+}[locale];
+---
+
+<section class="lh-section lh-final-cta">
+  <h2 class="lh-h-display">{copy.ctaHeading}</h2>
+  <p class="lh-lead-center">{copy.ctaSub}</p>
+  <div class="lh-hero-actions">
+    <a class="lh-btn lh-btn-primary" href={releasesHref}>{copy.downloadCta}</a>
+    <a class="lh-btn lh-btn-outline" href={homeHref(locale, '/guide/')}>{copy.docsCta}</a>
+  </div>
+</section>
+
+<footer class="lh-footer">
+  <div class="lh-community-links">
+    {copy.links.map((link) => (
+      <a href={link.href}>{link.label}</a>
+    ))}
+  </div>
+  <p class="lh-colophon">
+    {copy.colophonPre}<a href="https://github.com/l0ng-ai/tty7">{copy.colophonLink}</a>{copy.colophonPost}
+  </p>
+</footer>

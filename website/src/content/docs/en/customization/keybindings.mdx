@@ -1,0 +1,156 @@
+---
+title: "Keybindings"
+description: "Rebind any action, chord sequences, and the tmux preset."
+sidebar:
+  order: 4
+---
+
+**Settings → Keyboard & Mouse → Keyboard shortcuts** (<kbd>⌘ ,</kbd>) lists every shortcut in the app,
+grouped the same way as Search Everywhere. The search box at the top of Settings
+finds this page too: type the name of a feature — `split`,
+`commit`, `sftp`. Action names are searchable as well. Manually set bindings are saved in the `keybindings` object in `config.json`, and you can use the action names there to find the corresponding settings row.
+
+## Rebinding
+
+Click a shortcut, then press the new keys. A 650ms pause after the last valid keystroke ends the recording and tries to save; keep typing to delay the commit.
+
+| | |
+|---|---|
+| Press keys | Sets the binding |
+| Keep pressing | Chains a sequence — <kbd>⌃ B</kbd> first, then <kbd>X</kbd> |
+| <kbd>Esc</kbd> | Cancels |
+| <kbd>⌫</kbd> | Deletes the last key — or, pressed as the first key, leaves the action **without a shortcut** |
+
+To leave the number tab shortcuts to terminal programs, unbind the corresponding "Jump to tab N" bindings. macOS defaults to <kbd>⌘ 1</kbd> through <kbd>⌘ 9</kbd>; Windows defaults to <kbd>Alt 1</kbd> through <kbd>Alt 9</kbd>. Once cleared, the row shows `—`, and **Reset** restores the default.
+
+If the recorded combination is already taken by another action, the row first shows the conflict and the original action's name;
+the combination moves only when you click **Replace** — the original action keeps its other shortcuts.
+Clicking **Cancel** or pressing <kbd>Esc</kbd> installs nothing.
+Switching settings sections or closing Settings ends the recording, and a stale recording's delayed commit cannot affect a reopened Settings window.
+
+Implementation-wise, `ShortcutEditor` in `src/ui/settings/shortcuts/editor.rs` belongs directly to the standalone settings window's
+`SettingsState`, owning in-page search, the recording subscription, conflicts, hints, and the generation in one place, and maintaining
+these transitions through `capture`, `commit`, `resolve_conflict`, and cancel/retire interfaces.
+The window only adapts GPUI input and timing; after accepting a `ShortcutChange` it still follows the existing `update_config`
+save and `keymap::rebind` paths; dirty state on save failure, retry/discard, and cross-page confirmation policies remain with the settings coordination layer.
+Timing results also check the page input's retained identity and generation, so an old window session or a stale recording cannot write late;
+the original subscription is released on exit — no new event-dispatch framework, and no change to focus handoff, presets, defaults, or key interpretation.
+
+**Restore all defaults** at the bottom undoes every rebinding at once. This action
+cannot be undone.
+
+## Actions without default shortcuts
+
+Some actions are deliberately published unbound because no obviously free keys exist: pane resizing and swapping, workspace selection, most git commands, SFTP, and right-side panel and settings-section navigation. They all appear in Search Everywhere and can all be bound here.
+
+<a id="navigation-focus"></a>
+## Keyboard entries into navigation areas
+
+While the terminal or editor holds focus, Tab and the arrow keys still belong to the content. Enter a navigation area through the actions below; run them by name in Search Everywhere, or rebind them in Settings.
+
+| Entry | Action name | macOS | Windows/Linux |
+| --- | --- | --- | --- |
+| Focus the terminal tab sidebar | `FocusTerminalTabNavigation` | <kbd>⌘ ⇧ L</kbd> | <kbd>Ctrl ⇧ L</kbd> |
+| Focus the right panel tabs | `FocusRightPanelNavigation` | No default binding | No default binding |
+| Focus the settings section navigation | `FocusSettingsNavigation` | No default binding | No default binding |
+| Focus the left/right editor group | `EditorFocusLeftGroup`/`EditorFocusRightGroup` | <kbd>⌘ ⌥ ←</kbd>/<kbd>⌘ ⌥ →</kbd> | <kbd>Ctrl Alt ←</kbd>/<kbd>Ctrl Alt →</kbd> |
+| Focus the current group's document tabs | `FocusDocumentTabNavigation` | <kbd>⌘ ⌥ T</kbd> | <kbd>Ctrl Alt T</kbd> |
+| Open the all-documents list (`+N`) | `EditorDocumentOverflow` | <kbd>⌘ ⌥ ⇧ T</kbd> | <kbd>Ctrl Alt ⇧ T</kbd> |
+
+The terminal tab sidebar entry only expands the sidebar and focuses the currently visible tab or its group header — it does not switch sessions. While search, settings, a close confirmation, a switcher, a worktree prompt, or a document overlay is open, this entry does not steal focus; inside editor text, <kbd>⌘ ⇧ L</kbd>/<kbd>Ctrl ⇧ L</kbd> still belongs to `SelectAllOccurrences`. The document tab entry requires the code panel to be visible with files in it — it does not open the panel for you.
+
+Once inside, each area follows its keyboard contract:
+
+- Each navigation group has a single roving Tab stop. Tab leaves the group, and Shift+Tab returns via that group's roving stop — there is no per-item Tab traversal.
+- The right panel and document tabs use Left/Right; settings sections and the terminal tab sidebar use Up/Down. Arrow keys only move focus and wrap around; Home/End go to the first/last item; they never activate another page, session, or document.
+- Enter/Space manually activates the focused item and keeps navigation focus. The terminal sidebar's group headers collapse or expand with the same keys; pointer activation still hands focus to the content as before.
+- Escape, when navigation itself holds focus and no overlay sits above, returns to the owning content: the right panel returns to the pre-entry focus, Settings returns to the current page without closing, the terminal sidebar returns to the active pane, and document tabs return to the current group's text. Escape is local behavior of each surface, not a separately rebindable action.
+- The terminal sidebar traverses only visible group headers and tabs; collapsed items occupy no stop. After a close or reorder, focus is kept by stable identity and never activates another session as a side effect.
+- The shared document tabs follow the focused editor group and remember each group's focus separately. The `+N` list filters as you type, Up/Down moves the highlight, Enter selects and focuses the text, and Escape returns to the document tab or the text depending on where it was opened from; no document-tab scrolling or document dragging is added.
+
+## Editing `config.json` instead
+
+```json
+{
+  "keybindings": {
+    "NextTab": "ctrl-alt-]",
+    "SplitRight": ["cmd-d"],
+    "ResizePaneLeft": "ctrl-alt-left",
+    "ToggleFullscreen": ""
+  }
+}
+```
+
+An action's value takes one of two forms:
+
+| Value | Meaning |
+|---|---|
+| `"ctrl-alt-]"` | **Adds** this shortcut. The defaults keep working — <kbd>⌃ ⇥</kbd> still opens the tab switcher |
+| `["cmd-d"]` | **Replaces**: only these shortcuts, nothing else. List several to have several |
+| `""` or `[]` | **Unbinds** the action |
+
+Recording a shortcut on the settings page is a replacement, so it writes the list form. If a shortcut you add is already used by another action, the one you added wins.
+
+lyrel has followed these rules since `0.1.0`. The old product's shortcut configuration is not read or migrated automatically; recording a shortcut in lyrel writes the list and replaces the defaults. When editing the configuration directly, use the list form to replace defaults — for example `"NewTab": ["cmd-shift-n"]`.
+
+The syntax is modifiers joined by `-`, then the key. Steps of a multi-stroke
+chord are separated by spaces.
+
+| Token | Meaning |
+|---|---|
+| `secondary` | <kbd>⌘</kbd> on macOS, <kbd>Ctrl</kbd> elsewhere |
+| `cmd` · `ctrl` · `alt` · `shift` | Literal modifiers |
+| `ctrl-b n` | A two-key sequence |
+
+To leave a key to the program running in the terminal, unbind the action that occupies it. For example, vim's tab keys:
+
+```json
+{
+  "keybindings": {
+    "ActivateTab1": [], "ActivateTab2": [], "ActivateTab3": [],
+    "ActivateTab4": [], "ActivateTab5": [], "ActivateTab6": [],
+    "ActivateTab7": [], "ActivateTab8": [], "ActivateTab9": []
+  }
+}
+```
+
+Unknown action names, invalid keys, or values that are neither a shortcut nor a list of shortcuts are skipped with a warning in the log — they do not break the rest of your bindings.
+
+The full action list is on the [Keyboard shortcuts](/en/reference/keyboard-shortcuts/)
+page.
+
+## The tmux preset
+
+**Settings → Keyboard & Mouse → Keyboard shortcuts → Preset → tmux** remaps the pane and tab actions onto a
+prefix key — <kbd>⌃ B</kbd> by default, changeable in the **Prefix** field next to
+it.
+
+| | |
+|---|---|
+| <kbd>⌃ B</kbd> <kbd>C</kbd> · <kbd>X</kbd> | New tab · Close tab |
+| <kbd>⌃ B</kbd> <kbd>%</kbd> · <kbd>"</kbd> | Split right · Split down |
+| <kbd>⌃ B</kbd> <kbd>←→↑↓</kbd> | Move focus |
+| <kbd>⌃ B</kbd> <kbd>⌃ ←→↑↓</kbd> | Resize panes |
+| <kbd>⌃ B</kbd> <kbd>O</kbd> · <kbd>;</kbd> | Next pane · Previous pane |
+| <kbd>⌃ B</kbd> <kbd>&#123;</kbd> · <kbd>&#125;</kbd> | Swap with previous pane · next pane |
+| <kbd>⌃ B</kbd> <kbd>Z</kbd> | Zoom pane |
+| <kbd>⌃ B</kbd> <kbd>N</kbd> · <kbd>P</kbd> | Next tab · Previous tab |
+| <kbd>⌃ B</kbd> <kbd>1</kbd>…<kbd>9</kbd> | Jump to a tab |
+
+Two details that make it survive daily use:
+
+- **Pressing the prefix alone** is passed to the shell after about a second, so when you really mean
+  "move back one character", <kbd>⌃ B</kbd> still works.
+- **The prefix plus an unbound key** passes straight through to the terminal, so the
+  tmux bindings you did not remap still reach the running program.
+
+## Some less obvious defaults
+
+| | |
+|---|---|
+| <kbd>⇧ ⏎</kbd> · <kbd>⌥ ⏎</kbd> | Insert a newline at the prompt instead of submitting (`InsertNewline`) |
+| <kbd>⌘ ⇧ ⏎</kbd> | Zoom the focused pane |
+| <kbd>⌘ ⇧ E</kbd> | Toggle the code panel |
+| <kbd>⌘ ⇧ R</kbd> | Restart the SSH session in this pane |
+| <kbd>⌘ ⇧ O</kbd> | Workspace switcher |
+| <kbd>⌘ ⇧ N</kbd> | New workspace |

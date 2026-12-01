@@ -1,0 +1,93 @@
+---
+title: "SSH"
+description: "Quick connections, host profiles, credentials, jump hosts, and remote images."
+sidebar:
+  order: 1
+---
+
+Lyrel uses a native Rust SSH stack and does not fall back to the system `ssh` after a failed connection. Credentials can use the operating system keychain, and authentication prompts appear inside the pane.
+
+<a id="four-ways-to-connect"></a>
+## Ways to connect
+
+- **Quick connect:** enter `me@devbox`, `me@devbox:2222`, or `me@[2001:db8::1]:22` in Search Everywhere (<kbd>⌘ P</kbd>).
+- **Saved hosts:** manage them in **Settings → SSH → Hosts** and open them through Search Everywhere.
+- **SSH aliases:** read common fields from `~/.ssh/config`, or import aliases as Lyrel hosts.
+- **Remote workspaces:** let a remote server provide files, Git, and panes. See [remote workspaces](/en/remote/workspaces/).
+
+<a id="profiles"></a>
+## Host profiles
+
+| Field | Purpose |
+|---|---|
+| Name / host / user | Display label, address, and login user |
+| Authentication | Auto, GSSAPI, password, key, agent, or two-factor |
+| Jump host | A saved host or `ProxyJump` chain |
+| Port forwarding | Rules established with the connection |
+
+**Defaults** apply to every host. Profiles live in `servers.json`; passwords and key passphrases use the system keychain rather than this file.
+
+<a id="advanced"></a>
+### Advanced options
+
+Configure identity files, agent forwarding, `ProxyCommand`, SOCKS5/HTTP proxies, algorithms, keepalives, timeouts, X11, shell integration, and remote clipboard access as needed. Empty fields use their defaults.
+
+`ProxyCommand` executes the specified program and arguments directly without automatically interpreting shell syntax.
+
+<a id="inline-images"></a>
+## Terminal images
+
+Native-SSH workspaces reuse the local pane graphics and recovery path. Remote programs should transfer pixels or PNG directly. File paths are interpreted by the remote daemon that owns the PTY, never by searching for a same-named desktop file.
+
+This is separate from remote clipboard access and does not require clipboard permission.
+
+<a id="native-ssh-tests"></a>
+### Maintainers: real SSH tests
+
+Use a dedicated Linux account, isolated HOME, pinned host key, and a `lyrel-server` matching the build under test. Never use a real work account.
+
+Provide the endpoint through variables such as `LYREL_TEST_SSH_HOST`, `PORT`, `USER`, `IDENTITY`, `KNOWN_HOSTS`, `REMOTE_HOME`, and `NODE`. Pass only the local private-key path, never its contents in logs.
+
+```bash
+cargo test --locked -p lyrel-server --features native-ssh-tests \
+  --test native_ssh_graphics -- --ignored --nocapture --test-threads=1
+```
+
+On Windows, use `pwsh scripts/cargo-windows.ps1 test` with the same remaining arguments. See [testing and verification](/en/developers/testing/) for other targets and prerequisites.
+
+<a id="docker-ssh-traffic-437"></a>
+Container endpoints are for isolated testing and still require the same pinned host key and independent HOME.
+
+<a id="copying-a-remote-image-to-this-machine"></a>
+## Remote images in the local clipboard
+
+Supported programs can write PNG, JPEG, GIF, or WebP images through OSC 5522. Enable **Advanced → Security → Remote clipboard images** for the host first. It is off by default so arbitrary terminal output cannot replace the clipboard.
+
+Images are limited to 16 MiB. Enable this permission only for remote programs you trust.
+
+<a id="authentication-prompts"></a>
+## Authentication
+
+Password, key-passphrase, and two-factor prompts appear inside the pane, with an optional **Remember (keychain)** action.
+
+GSSAPI is available only in Unix builds with the `gssapi` feature and uses system Kerberos credentials, not Lyrel configuration. Windows does not provide this authentication implementation.
+
+<a id="host-keys"></a>
+## Host keys
+
+`known_hosts` verification is enabled by default. A first connection requires fingerprint confirmation; a changed key requires an explicit `yes` to override. Declining or cancelling writes no new trust.
+
+**Settings → SSH → Security → Verify host keys** controls ordinary verification but never bypasses `@revoked` records.
+
+<a id="reconnecting"></a>
+## Reconnecting
+
+Use <kbd>⌘ ⇧ R</kbd> or **SSH: Reconnect** in Search Everywhere. This restarts the current pane's SSH session after sleep or network changes.
+
+<a id="what-is-not-supported"></a>
+## Limitations
+
+- No fallback to the system `ssh` binary.
+- No `Match`, `canonicalize*`, or GSSAPI directives from `~/.ssh/config`.
+- CA trust for OpenSSH host certificates is not currently supported.
+- Remote workspaces and plain SSH panes have different file and session capabilities; local paths cannot be substituted.

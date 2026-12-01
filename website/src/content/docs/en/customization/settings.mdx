@@ -1,0 +1,84 @@
+---
+title: "Settings"
+description: "Settings sections, motion, skills, sessions, and usage."
+sidebar:
+  order: 1
+---
+
+Press <kbd>⌘ ,</kbd> (Windows: <kbd>Ctrl ,</kbd>) or click the settings icon at the left of the status bar. Use the search field at the top to find a setting directly.
+
+<a id="the-seven-sections"></a>
+## Settings sections
+
+| Section | Contents |
+|---|---|
+| General | Language, startup and recovery, default terminal, tabs, notifications |
+| Appearance | Themes, fonts, motion, transparency, cursor |
+| Toolbar | Host resource metrics and status-bar components |
+| Terminal | Shell, working directory, prompt, history, scrollback, links |
+| Keyboard & Mouse | Shortcuts, Option/Meta, selection, clipboard |
+| SSH | Hosts, authentication, jump hosts, host keys |
+| Integrations | Agent hooks and `lyrel` PATH installation |
+| Skills / Statistics / Sessions | Native data and skill management on the selected machine |
+| Usage | Provider accounts, plan quotas, or API balances |
+| About | Version, updates, proxy, and configuration files |
+
+The status-bar bell stores the local app-notification inbox. It can jump to sources that still exist, but does not read the system notification center, raw terminal output, or credentials. Clearing it only affects local records.
+
+<a id="motion"></a>
+## Motion
+
+**Settings → Appearance → Motion** offers three choices:
+
+- `system`: follow the operating system; the default.
+- `reduce`: use stable endpoints and reduce transitions and activity animation.
+- `allow`: allow UI transitions even when the OS requests reduced motion.
+
+This only affects Lyrel's interface, not terminal bytes, cursor behavior, or a TUI's own animation.
+
+## Skills
+
+1. In **Settings → Skills**, choose the local computer or a connected remote machine.
+2. For project skills, enter an absolute project path on that machine.
+3. Browse, review, install, update, or remove shared skills.
+
+GitHub downloads happen on the desktop. Remote installation transfers only skill content and source records, never GitHub credentials. Existing same-named directories are preserved by default; replacement and removal require explicit confirmation. Discovering a skill does not prove an agent has enabled it.
+
+## Sessions
+
+Browse supported agent histories on one host and filter by directory, title, or native ID. Resume focuses an exact session that is already open when possible. A busy pane is never reused forcibly.
+
+<a id="skills-statistics-usage-boundaries"></a>
+## Statistics and usage
+
+- **Statistics** reads native histories from supported agents on the selected machine to show tokens, costs, and activity. Directory, date, and cost semantics belong to each source.
+- **Usage** shows provider plan quotas or API balances and refreshes only while visible at your chosen cadence.
+- Local and remote data are never mixed. An older server without the required capability prompts for an update.
+- For sources that use a browser session, you must explicitly choose the browser and profile. Never put tokens, cookies, or passwords in commands, URLs, or configuration files.
+
+Credentials use secure system storage. Unknown states remain unknown instead of being represented as empty data or zero.
+
+<a id="search-and-edit"></a>
+## Editing and saving
+
+Settings search only filters the interface; it does not modify values. Review input before saving. Closing with unsaved changes prompts for confirmation.
+
+<a id="the-settings-file"></a>
+## Settings file
+
+| Platform | Default location |
+|---|---|
+| macOS / Linux | `~/.config/lyrel/config.json` |
+| Windows | `%APPDATA%\lyrel\config.json` |
+
+Use `--config-dir` or `LYREL_CONFIG_DIR` to override the entire directory. See the [configuration reference](/en/reference/configuration/) for individual keys.
+
+<a id="how-it-handles-mistakes"></a>
+### Configuration errors
+
+If the file cannot be parsed, Lyrel starts with defaults, attempts to preserve `config.json.corrupt`, and records the reason. It does not silently overwrite the original.
+
+<a id="language"></a>
+## Language
+
+`gui_language` supports `system`, `en`, and `zh-CN`. `system` reads the OS interface language: Simplified Chinese selects `zh-CN`; other languages select `en`. This is the UI language, not a terminal locale or a third translation language.

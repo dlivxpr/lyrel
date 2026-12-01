@@ -6,7 +6,7 @@ lyrel 是基于 l0ng-ai 的 Apache-2.0 终端源码独立开发的 Rust/GPUI 终
 
 产品/根包为 `lyrel`，GUI 为 `lyrel-app`，CLI crate/命令为 `lyrel-cli` / `lyrel`，共享核心为 `lyrel-core`，server 为 `lyrel-server`，updater 为 `lyrel-updater`。独立 stable 版本、`LYREL_*` 环境变量、数据与凭据命名空间不自动读取、迁移或接管其他产品实例；更名不重置 IPC 协议版本。仓库：`https://github.com/dlivxpr/lyrel`。
 
-GUI/CLI 经 `lyrel-protocol` 连接独立 Session Daemon；`lyrel-core` 重导出协议并持有 daemon、PTY、shell/coding agent 和 SSH/stdio 远端接线。会话不依赖窗口存活；GUI 的 `--daemon` 与 headless `lyrel-server` 使用同一实现。正式架构见 `docs/reference/architecture.mdx`。
+GUI/CLI 经 `lyrel-protocol` 连接独立 Session Daemon；`lyrel-core` 重导出协议并持有 daemon、PTY、shell/coding agent 和 SSH/stdio 远端接线。会话不依赖窗口存活；GUI 的 `--daemon` 与 headless `lyrel-server` 使用同一实现。正式架构见 `website/src/content/docs/developers/architecture.mdx`。
 
 ## 修改入口
 
@@ -24,13 +24,13 @@ GUI/CLI 经 `lyrel-protocol` 连接独立 Session Daemon；`lyrel-core` 重导�
 | `crates/lyrel-cli/src/cli.rs`、`crates/lyrel-cli/src/backend.rs` | CLI 参数契约；依赖替换沿用 `Backend` trait 分层 |
 | `crates/lyrel-document/`、`crates/lyrel-markdown-editor/` | GUI-free 文本 codec 与 `formats` 引擎；Markdown editor 只启用 codec，不反向依赖工作台 |
 | `crates/lyrel-insights/` | 经 Host 执行 skills 和统计，拥有 GitHub 与用量数据；GPUI 设置呈现和系统凭据留在根包 |
-| `crates/lyrel-updater/` | Windows／macOS 更新程序、共享布局与安装计划；行为与打包契约见 `docs/reference/updates.mdx` |
+| `crates/lyrel-updater/` | Windows／macOS 更新程序、共享布局与安装计划；行为与打包契约见 `website/src/content/docs/reference/updates.mdx` |
 | `crates/lyrel-protocol/src/core/config.rs` | 配置解析与进程覆盖；GPUI 包装和测试写盘守卫由 `lyrel-ui-base` 持有 |
 | `crates/lyrel-test-support/` | 跨包 PTY、协议与 SSH 测试夹具及 `lyrel-graphics-fixture` 进程；测试以 dev-dependency 复用 |
 | `Cargo.toml`、`Cargo.lock`、`.cargo/config.toml` | workspace、统一版本、features、锁定依赖与开发别名 |
-| `scripts/`、`.github/`、`docs/docs.json` | 开发与平台脚本、CI/发布工作流、文档导航 |
+| `scripts/`、`.github/`、`website/` | 开发与平台脚本、CI/发布工作流、独立双语文档站；站点开发见 `website/AGENTS.md` |
 
-14 个包的生产依赖分层见 `docs/reference/architecture.mdx`。根包与 updater、UI base、Markdown editor、terminal、workbench editor、content-diff 仅在 Windows／macOS 构建；Linux headless 的选包命令见开发 Skill。终端与编辑工作台独立编译，不相互依赖。
+14 个包的生产依赖分层见 `website/src/content/docs/developers/architecture.mdx`。根包与 updater、UI base、Markdown editor、terminal、workbench editor、content-diff 仅在 Windows／macOS 构建；Linux headless 的选包命令见开发 Skill。终端与编辑工作台独立编译，不相互依赖。
 
 ## 工程底线
 
@@ -60,7 +60,7 @@ GUI/CLI 经 `lyrel-protocol` 连接独立 Session Daemon；`lyrel-core` 重导�
 | 触发条件 | 入口 |
 | --- | --- |
 | 探索产品代码或领域概念 | `docs/agents/domain.md` 及任务涉及的正式文档 |
-| UI、布局、交互或文案 | `gpui-kit`、`gpui-kit-design-guides`、`docs/design-system.md`；语言解析见 `docs/customization/settings.mdx` |
+| UI、布局、交互或文案 | `gpui-kit`、`gpui-kit-design-guides`、`docs/design-system.md`；语言解析见 `website/src/content/docs/customization/settings.mdx` |
 | 编辑 Markdown editor | `crates/lyrel-markdown-editor/HOST_CAPABILITIES.md` |
 | 构建、测试、ConPTY、平台与运行验收 | `.agent/skills/lyrel-development/SKILL.md` |
 | issue/PR、分诊、依赖、分支同步或交付清理 | `.agent/skills/lyrel-github/SKILL.md` |

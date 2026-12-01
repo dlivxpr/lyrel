@@ -1,0 +1,167 @@
+---
+title: "Coding Agents"
+description: "Lyrel ships built-in support only for omp, Kimi Code, pi, OpenCode 2.x, Hermes, and Antigravity, keeping each agent's native interface."
+sidebar:
+  order: 1
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+Lyrel recognizes the coding agents running in your panes and builds features around them. It does not wrap, proxy, or replace their interfaces: whichever agent you start is the agent that runs, in a plain PTY, with its own UI.
+
+
+<a id="which-agents"></a>
+## Which agents are supported
+
+Only the following six built-in identities are kept. Recognizing a command name does not mean status, history, resume, fork, or the first task has passed acceptance on a release build; each of those capabilities depends on upstream interfaces, integration consent, and its own acceptance run.
+
+| Avatar | Agent | Command | Version and native image capability | Evidence boundary |
+|---|---|---|---|---|
+| ![omp](/assets/agents/omp.svg) | omp (Oh My Pi) | `omp` | Session bridge 18.12.1; 18.18.6 adds a native streaming fenced-SVG consumer | #255 ran streaming and static images in an isolated Windows production window and the headless consumer matrix; native macOS/Linux windows and real remote SSH were not run |
+| ![Kimi Code](/assets/agents/kimi.png) | Kimi Code | `kimi` | Session bridge 2.2.0; user-pasted image thumbnails from pinned `e2770e37bd19` (source package 2.5.1) | #255 ran the pinned native components and the production terminal consumer (Windows); this is not a promise of assistant/toolResult/SVG or historical image replay, and macOS/Linux were not run |
+| ![pi](/assets/agents/pi.svg) | pi | `pi` | Session bridge 1.3.0; 1.4.0 static toolResult images, no fenced SVG | #255 ran scoped discovery, statically saved sessions, and real window remounting; macOS/Linux were not run |
+| ![OpenCode 2.x](/assets/agents/opencode.svg) | OpenCode 2.x | `opencode`, `opencode2` | Session bridge 2.0.32; 2.2.0 user attachments / eligible tool-result cards, controlled by `session.image_preview` | #255 ran scoped/inline false, a full configuration byte audit, and real window replay; macOS/Linux were not run |
+| ![Hermes](/assets/agents/hermes.png) | Hermes | `hermes` | Session bridge 0.22.2; images precisely baseline the release 0.23.1 `image.render`/`InlineImage` | #255 ran isolated pinned native components and a real window; older pet builds still do not prove chat images, and macOS/Linux were not run |
+| ![Antigravity](/assets/agents/antigravity.svg) | Antigravity | `agy` | #383 provides quick launch, pane recognition, and linked-worktree first tasks (`--prompt-interactive`, verified on 1.5.15); hooks/status #384 and history/precise resume #385 are wired in; Fork #386 is closed per upstream 1.5.15 limitations (not a verified implementation) | Native PTY and real `agy` turns have not been accepted in a local real window; remote SSH/WSL and macOS evidence is recorded per ticket |
+
+omp and pi are independent products and share no command identity, configuration, or session source. Kimi refers to the current official Kimi Code; data from the archived product is not migrated. Only OpenCode 2.x is maintained; the version is not probed before every launch, and a same-named 1.x may still be recognized by name, but no legacy integration is loaded and inapplicable interfaces are never treated as successful.
+
+Image-specific results are not equivalent to all native integration gates being complete. In this round, the Kimi/Hermes fixtures drove pinned upstream native components through real PTYs, isolated daemons, and the production `RemoteTerminal`/`TerminalView` to check complete pixels, positioning, and unmount/remount; this is not acceptance of the full CLI, OS clipboard paste, final GPU pixels, or real SSH. For versions, executed commands, and boundaries, see the [terminal image compatibility notes](/en/getting-started/concepts/#native-static-matrix). Each agent keeps its native UI and lifecycle; Markdown, SVG, paths, and URLs are never interpreted in the PTY.
+
+The Kitty compatibility identity for known agents is provided only in command scope; ordinary shells are unchanged. No image protocol is forced and no user display preference is rewritten. pi uses its own `PI_IMAGE_PROTOCOL` and `terminal.images`/`terminal.showImages`, not omp's options; Kimi only commits to its existing pasted-image thumbnail; Hermes 0.23.1's `display.inline_images=off` remains authoritative; OpenCode requires the user to [opt in to history previews](/en/getting-started/concepts/#opencode-preview-opt-in). Full launch/manual/resume/fork wiring is owned by #250; #255 verified quick launch, manual scoping, and the resume path in an isolated Windows production window, but native static fixtures still do not replace the full CLI, the OS clipboard, or real remote acceptance.
+
+Currently known runtime limitations:
+
+- **Hermes immediate identity**: the official plain-CLI observer reports session identity only after the first turn is built or a command event occurs; binding cannot be reliable before the first event, and IDs are never guessed from internal breadcrumbs or the screen.
+- **Kimi initial task**: automatic first-task handoff that preserves the native TUI is not yet implemented; a non-empty task is explicitly rejected before any worktree/pane is created, rather than silently switching to non-interactive mode and calling it done.
+
+Detection recognizes common command variants: full paths, `.cmd` or `.exe` suffixes on Windows,
+environment-variable assignments preceding the command, and interpreter-launched forms
+(`node .../pi/cli.js`).
+
+<a id="your-own-wrapper"></a>
+### Your own wrapper
+
+If you launch agents through a wrapper script, map the script name to the corresponding agent in `config.json`:
+
+```json
+{
+  "agent_commands": {
+    "work-omp": "omp",
+    "work-pi": "pi"
+  }
+}
+```
+
+Keys are your explicit command aliases; values can only be `omp`, `kimi`, `pi`, `opencode`, `hermes`, or `antigravity`. Legacy built-in aliases without an official basis (such as `kimi-code`) are no longer recognized automatically; if you need a wrapper script, configure its target explicitly.
+
+<a id="quick-launch"></a>
+## Quick launch
+
+Every agent Lyrel finds on `PATH` appears as an entry in Search Everywhere: **Agent:
+omp**, **Agent: pi**, and so on, ordered by usage frequency—type `agent` in its
+"Terminal" tab to list them. The "New Tab" menu lists the agents you have actually run, up to three;
+**Other Agents** opens the same list so you can pick from the rest. **New Agent Tab**
+(<kbd>⌘ ⇧ A</kbd> on macOS, unbound on other platforms) launches the agent you used last.
+
+Each launch opens a new tab in the current tab's directory and types the agent command into its shell,
+so the agent is detected, tracked, and resumed exactly as if you had typed the command yourself—when you exit the agent, you return to the command prompt.
+Every `Agent: …` command can also be bound to a keyboard shortcut via `LaunchAgent:<slug>`.
+
+By default, an agent starts as its official executable with no arguments (`omp`, `kimi`, `pi`, `opencode`, `hermes`, `agy`). Use `agent_launch` to specify a custom command line:
+
+```json
+{
+  "agent_launch": {
+    "omp": "omp --model selected",
+    "pi": "work-pi"
+  }
+}
+```
+
+A wrapper script named here (such as `work-pi` above) is recognized as the corresponding agent without adding an `agent_commands` entry.
+To keep the launch arguments a running agent is using, right-click its pane and choose **Set Current Launch Arguments as Default**;
+Lyrel writes those arguments into `agent_launch`, but strips any session-resume arguments and any prompt.
+
+Quick launch and resume use the target Host's actual shell; when no shell is explicitly specified, it is resolved from that Host's `ShellInventory` default rather than guessed from the desktop OS for a remote shell. When a command is rejected, the UI keeps an error notification that explains how to recover: edit `agent_launch`, or start manually in a new pane; it never just logs and leaves an unexplained empty shell. The public image policy still only affects the corresponding child process, and explicitly disabled items are preserved on resume.
+
+Quick launch for omp (including literal wrapper commands in `agent_launch.omp` and panes in a connection) now provides the Kitty compatibility identity only for that command: `TERM_PROGRAM=kitty`, `TERM_PROGRAM_VERSION` cleared, the real identity/version preserved via `LC_TERMINAL=lyrel`, `LC_TERMINAL_VERSION`, and the existing `LYREL`, and `PI_NO_DECCARA=1` set to disable rectangular SGR that is not yet supported. Ordinary shells remain `TERM_PROGRAM=lyrel`; no Kitty identity is left behind after the command ends. An explicit command-level `TERM_PROGRAM` takes precedence, and no image protocol is forced nor omp's image display preferences rewritten. Full-path coverage for resume/fork and manual shell interception is completed separately under #250; this quick-launch change is not extrapolated as accepted.
+
+The new official `omp/18.18.6` loopback SSE consumer is separate from the existing static saved-session replay: it sends an SVG fence segment by segment through the public provider interface, asserting in the production `RemoteTerminal`/`TerminalView` two complete intermediate rasters and the final pixels, clipping, layering, text-image ordering, and the disappearance of the old placement. For test code and commands, see the [terminal image compatibility notes](/en/getting-started/concepts/#omp-loopback-streaming). #255 ran this consumer in an isolated Windows production window and the headless consumer matrix; this does not mean native macOS/Linux windows or real remote SSH have passed.
+
+Antigravity is wired in under the same rules: quick launch is offered whenever `agy` is on PATH and absent from the list when not installed; a rejected command uses the same unified actionable error notification.
+The worktree creation dialog offers it a "Task" input, and the first task is launched interactively in the target checkout via the native `--prompt-interactive`
+(`--prompt` is a one-shot non-interactive mode and is never used as a substitute). A manually started `agy` is recognized the same way;
+older-version peers keep the pane stream and all other agent features when the Antigravity identity is missing.
+
+Saved `agy` 1.5.15 conversations come from its CLI data directory `.gemini/antigravity-cli`: Lyrel reads
+the `search_schema_version` of `conversation_summaries.db` (currently v3) and the root-level CLI records read-only, then validates the precise identity against
+`conversations/<id>.db`, `brain/<id>/.system_generated/logs/transcript.jsonl`, and
+`--conversation <id>`. Other data directories for desktop Antigravity 2.0/the IDE, subagent conversations, and unknown index versions
+are never mixed in or guessed; a source failure only affects that source, and other agents' history remains available. Before resuming, the native ID and the recorded
+working directory are re-verified; an existing pane with the same ID is focused directly, and no second writer is started. If upstream actually opened a different conversation, the
+`conversationId` reported by the observer hook triggers a "not an exact resume" error notification, and the new conversation is preserved. Antigravity's native delete is still unavailable,
+and Fork stays closed per the [#386 gate](/en/agents/sessions/#antigravity-fork-gate): the official `/fork` only switches the
+terminal that issued it, and there is no non-interactive CLI entry point for independent creation.
+
+In a remote workspace, Lyrel cannot read the remote computer's `PATH`, so it only offers agents it has already seen running on that remote computer:
+start one manually once and the agent joins the list. A wrapper script named in the local `agent_launch` is recognized remotely only if the same name is also configured in the remote
+`config.json`.
+
+<a id="what-you-get-for-free"></a>
+## What you get for free
+
+Just run an agent in a pane, and you get:
+
+<CardGrid>
+  <Card title="Brand avatars" icon="star">
+    Tab markers and sidebar entries show which agent is running where, staying legible even with ten tabs open.
+  </Card>
+  <Card title="Git context" icon="code-branch">
+    Entries show the branch and workspace diff, refreshing continuously as the agent works.
+  </Card>
+  <Card title="Session resume" icon="clock">
+    With a real session identity and a valid upstream interface, resume in the original working environment; failures are reported explicitly, never silently replaced with an empty conversation. [Learn more →](/en/agents/sessions/)
+  </Card>
+  <Card title="Context handoff" icon="comment">
+    Send the current selection or the repository's `git diff` as a prompt to a running agent through actions.
+  </Card>
+</CardGrid>
+
+<a id="what-needs-a-hook"></a>
+## What needs a hook
+
+Live status—**working**, **needs your input**, **turn finished**—comes from the agent itself, delivered through approved hooks or plugins. A finished turn does not mean success; failures, interruptions, and rejections must keep their actual reasons.
+
+Manage the currently wired channels in **Settings → Integrations**; a name on the recognition list is not a promise that every capability is complete. [Status & Notifications →](/en/agents/status/)
+
+<a id="retired-hooks"></a>
+## Upgrades and legacy hooks
+
+Programs outside the list can still be run manually in a plain shell; they simply no longer get dedicated recognition, launch entries, status, history, or session operations. Retired and unknown identities only remove the agent annotation; they never close an existing PTY, shell, or working process. Unix handoff continues to use the existing descriptor-inheritance mechanism; Windows has no lossless `execve` handoff, and a restart cannot be treated as proof that processes were preserved. Control and pane each keep their own protocol negotiation; incompatible components are explicitly refused, and protocol numbers are never reset.
+
+Retired entries in legacy `agent_launch`, `agent_commands`, usage frequencies, and `LaunchAgent:<slug>` shortcuts no longer take effect and are not mapped to another product; the rest of the configuration still loads. Loading configuration alone never force-rewrites files for cleanup. The dedicated `copy_join_wrapped` and `CopyRaw` are retired; ordinary terminal copy remains available.
+
+Lyrel **does not automatically scan for, refresh, uninstall, or delete old hooks of agents outside the list**, nor does it upgrade global programs. When cleanup is needed, perform the following manual review on the target machine:
+
+1. Back up the specific configuration files first, and check the profile/home/config directories you actually use; do not recursively scan or delete entire user directories.
+2. Only claim entries whose command contains both `agent-hook <retired slug>` and an executable path that genuinely belongs to Lyrel: `lyrel-app`, `lyrel-server`, or `lyrel-server-c<control>p<pane>`. The bare appearance of `agent-hook`, the word `lyrel`, or residence in a similar directory is not proof of ownership. Other programs' hooks do not belong to Lyrel.
+3. In a shared JSON hook-map, remove only the command objects you have verified; keep other commands, matchers, and settings in the same group. From an original named set, remove only the one set confirmed to belong to Lyrel; in TOML, remove only the verified hook entries/commands, not whole configuration tables.
+4. An exclusively generated file or plugin directory may only be removed when its header carries `// lyrel agent-hook <slug>`/`/* lyrel agent-hook <slug>`, or the execution command in its content genuinely points to Lyrel; if custom content is present, review item by item instead of bulk-deleting by file name. For projects already registered with an upstream plugin manager, such as Muse, verify the install location and manifest, then use that product's own uninstall entry.
+5. The review scope may include legacy products' `.claude`, `.codex`, `.trae/cli`, `.gemini`, `.factory`, `.qwen`, `.qoder`, `.qoder-cn`, `.codebuddy`, `.cursor`, `.empryo`, `.jcode`, `.copilot/hooks`, `.grok/hooks`, `.agents/plugins/lyrel`, `.prime/agent/extensions/lyrel`, and Lyrel's `agent-hooks/muse` bundle; these are only manual locating hints and do not mean all of these directories belong to Lyrel.
+6. Do not delete accounts, credentials, history, sessions, archived Kimi data, or installed programs; do not end running tasks for the sake of cleanup. When ownership is unclear, keep the entry and record its path—never guess.
+
+<a id="where-to-go-next"></a>
+## Where to go next
+
+<CardGrid>
+  <Card title="Status & Notifications" icon="information">
+    Hooks, status dots, and the tray icon. [Learn more →](/en/agents/status/)
+  </Card>
+  <Card title="Sessions" icon="code-branch">
+    Resume sessions, fork session branches, and copy session IDs. [Learn more →](/en/agents/sessions/)
+  </Card>
+  <Card title="Orchestration" icon="puzzle">
+    Drive one agent from another with `lyrel wait`. [Learn more →](/en/agents/orchestration/)
+  </Card>
+</CardGrid>

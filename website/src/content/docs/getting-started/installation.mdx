@@ -1,0 +1,93 @@
+---
+title: 安装
+description: macOS、Windows 安装与源码构建。
+sidebar:
+  order: 1
+---
+
+import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
+
+从 [GitHub Releases](https://github.com/dlivxpr/lyrel/releases) 下载匹配的安装包与校验和。
+
+<Tabs>
+  <TabItem label="macOS">
+
+仅支持 Apple 芯片、macOS 15 或更新版本。下载 `lyrel-<version>-macos-arm64.dmg`，将 **lyrel** 拖入“应用程序”。
+
+当前包使用 ad-hoc 签名，未经 Developer ID 签名或 Apple 公证；升级后可能需要重新授予系统权限。
+
+  </TabItem>
+  <TabItem label="Windows">
+
+支持 x86-64 Windows：
+
+- `lyrel-<version>-windows-x86_64-setup.exe`：安装版，提供开始菜单和卸载程序。
+- `lyrel-<version>-windows-x86_64.zip`：便携版，解压后运行 `lyrel-app.exe`。
+
+浏览器和 draw.io 预览需要系统 WebView2 Runtime；终端和普通文件不依赖它。Windows 包未进行发行者签名。
+
+  </TabItem>
+</Tabs>
+
+Linux 仅提供 headless server 与 CLI，不提供桌面 GUI 或 AppImage。
+
+### 便携数据
+
+ZIP 默认仍使用 `%APPDATA%\lyrel`。需要把配置和会话放在程序旁时，保留包内 `.lyrel-portable` 标记及其旁的 `data` 目录。迁移前从托盘选择**退出并停止服务器**，再将现有配置复制到 `data`。
+
+目录优先级：`--config-dir` → `LYREL_CONFIG_DIR` → 便携 `data` → 平台默认目录。便携模式不代表没有系统入口或 PATH 修改。
+
+<a id="the-lyrel-command"></a>
+## `lyrel` 命令
+
+桌面安装包附带 CLI。启用**设置 → 集成 → 将 lyrel 命令安装到 PATH**后，应用会尝试配置本机 PATH；不会替换其他来源的同名命令。
+
+macOS 在可写候选目录创建符号链接，Windows 将应用目录添加到用户 PATH。CLI 不可用时可查看[安装诊断](/reference/troubleshooting/#lyrel-command-not-found)。
+
+<a id="updating"></a>
+## 更新
+
+在**设置 → 关于**手动检查，或启用自动检查和后台下载。安装前需要明确确认。
+
+- macOS：兼容更新通常保留本地 daemon 和会话。
+- Windows：安装会停止 daemon，原进程结束，布局和历史恢复到新 shell。
+
+包选择、校验和代理见[更新说明](/reference/updates/)。
+
+<a id="building-from-source"></a>
+## 从源码构建
+
+使用 stable Rust 和仓库锁文件。Windows 必须先准备固定的 ConPTY，再通过 wrapper 构建：
+
+```powershell
+git clone https://github.com/dlivxpr/lyrel
+cd lyrel
+pwsh scripts/prepare-conpty.ps1
+pwsh scripts/cargo-windows.ps1 build --release --locked
+```
+
+macOS 需要完整 Xcode 和 macOS SDK 26+：
+
+```bash
+git clone https://github.com/dlivxpr/lyrel
+cd lyrel
+source .github/scripts/select-macos-sdk.sh
+cargo build --release --locked
+```
+
+Linux 选包、依赖和测试见[构建与开发](/developers/building/)。源码构建不会自动更新，也不会替换已安装实例的服务器。
+
+### 在专用工作树中手动打包
+
+<Aside type="caution">
+打包脚本会删除当前工作目录的 `dist/`。仅在专用、可丢弃的工作树中运行 `.github/scripts/bundle-windows.ps1` 或 `bundle-macos.sh`；包格式与发布前提以这些脚本和 release workflow 为准。
+</Aside>
+
+<a id="uninstalling"></a>
+## 卸载
+
+- **macOS**：退出并停止服务器后删除应用。按需移除指向该应用的 `lyrel` 符号链接；`~/.config/lyrel` 不会自动删除。
+- **Windows 安装版**：通过“添加或删除程序”卸载。默认配置目录不会自动删除。
+- **Windows ZIP**：先执行 `lyrel-app.exe --unregister-explorer-menu`（若注册过），退出并停止服务器，再删除解压目录；删除便携 `data` 也会删除其中数据。
+
+不要移除其他安装或产品提供的同名文件。

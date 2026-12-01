@@ -1,0 +1,48 @@
+---
+import { homeHref } from './home-links.mjs';
+
+// Starlight `Hero` component override (wired in astro.config.mjs). Only pages
+// with `hero` frontmatter render it — currently just the two homepages (#500),
+// so docs pages keep the default PageTitle. The h1 must keep id="_top"
+// (Starlight's PAGE_TITLE_ID): the skip link and deep links target it.
+const locale = Astro.locals.starlightRoute.locale === 'en' ? 'en' : 'zh';
+const releasesHref = 'https://github.com/dlivxpr/lyrel/releases';
+
+const copy = {
+  zh: {
+    badge: '开源 · Rust 编写',
+    titleLine1: '关掉窗口，',
+    titleLine2: '工作照常继续。',
+    sub: '关闭窗口或切换工作区，后台 Session Daemon 仍让你的 shell、构建任务和编程 agent 持续运行——本地与远程工作区融为一体。',
+    downloadCta: '下载 Lyrel',
+    docsCta: '阅读文档 →',
+    platforms: 'macOS (Apple Silicon) · Windows (x86_64) · Linux Server & CLI',
+  },
+  en: {
+    badge: 'Open source · written in Rust',
+    titleLine1: 'A terminal workbench',
+    titleLine2: 'you can leave running.',
+    sub: 'Close the window or switch workspaces — the background Session Daemon keeps your shells, builds, and coding agents alive across local and remote machines.',
+    downloadCta: 'Download Lyrel',
+    docsCta: 'Read the docs →',
+    platforms: 'macOS (Apple Silicon) · Windows (x86_64) · Linux Server & CLI',
+  },
+}[locale];
+---
+
+<section class="lh-hero">
+  <div class="lh-hero-glow" aria-hidden="true"></div>
+  <div class="lh-hero-badge">
+    <span class="lh-hero-badge-dot" aria-hidden="true"></span>
+    <span>{copy.badge}</span>
+  </div>
+  <h1 id="_top" data-page-title class="lh-hero-title">
+    {copy.titleLine1}<br />{copy.titleLine2}
+  </h1>
+  <p class="lh-hero-sub">{copy.sub}</p>
+  <div class="lh-hero-actions">
+    <a class="lh-btn lh-btn-primary" href={releasesHref}>{copy.downloadCta}</a>
+    <a class="lh-btn lh-btn-outline" href={homeHref(locale, '/guide/')}>{copy.docsCta}</a>
+  </div>
+  <p class="lh-hero-platforms">{copy.platforms}</p>
+</section>

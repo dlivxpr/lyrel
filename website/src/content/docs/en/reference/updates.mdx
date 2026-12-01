@@ -1,0 +1,203 @@
+---
+title: "Updates"
+description: "How stable updates are filtered, downloaded, verified, installed, and recovered from failure."
+sidebar:
+  order: 4
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+Open "Settings → About" to see the version, check manually, or install an update. The "Updates" group on the About page controls automatic checks, background downloads, and the app HTTP proxy.
+<a id="channels"></a>
+Updates use stable releases only; there is no channel switching.
+
+lyrel's independent first version/tag is `0.1.0`/`v0.1.0`, and the only release source is
+[`dlivxpr/lyrel`](https://github.com/dlivxpr/lyrel/releases). Available platform assets are whatever the corresponding release page lists;
+when no lyrel release package exists, there is no fallback to upstream downloads, and a local fixture cannot be claimed as a successful online update.
+
+<a id="how-it-works"></a>
+## Check, download, and install
+
+<Steps>
+
+1. **Check stable releases**
+
+   The app checks at startup and every six hours afterwards. Set `check_for_updates: false` to disable automatic checks;
+   **Check now** still checks manually.
+
+   The updater pages through this project's `/releases` list, skipping drafts, prereleases, non-desktop releases, and releases whose
+   desktop package version does not match the tag, then picks the highest stable version by SemVer rather than relying on publish time or
+   GitHub's manually chosen latest. Both `0.1.0` and `v0.1.0` are accepted; only a stable newer than the current version prompts an update —
+   the same version (including one differing only in build metadata) and older versions never trigger an upgrade.
+
+2. **Download and verify in the background**
+
+   `auto_download_updates` defaults to `true`. The app only selects a package that exactly matches the current platform, architecture, and
+   installation form, and verifies integrity against `checksums.txt`. When no matching package or checksum exists, it neither guesses another
+   package nor skips verification — it explains why and keeps a link to the releases page.
+
+   A finished download is not consent to install. A verified package waits for the user to choose; background downloads can be turned off on
+   metered connections. Package sizes follow the actual release assets — no speculative download sizes are given for unpublished lyrel packages.
+
+3. **Install and relaunch**
+
+   Once the user chooses to install, the dedicated `lyrel-updater` checks the package version and installation layout; macOS additionally checks
+   code-signing requirements. The About page keeps retryable update failures and failures the installer explicitly reported. Manually installing
+   the same or a newer version clears the old version's retry prompt. When a portable replacement is interrupted, the About page separately shows
+   the recoverable backup. The user can discard a staged package or cancel a download. A Windows install stops the Lyrel daemon. After relaunch,
+   shells are created from the saved layout; the processes in the original panes end. macOS keeps the existing daemon. The new GUI checks the local
+   daemon with its own protocol and reports the GUI version and check result to the updater. Diagnostics go to `update.log`. On a failed start, a
+   layout that supports rollback restores the original installation. While a window is still running, a check timeout keeps the current
+   installation and sessions. Stale check and download results never overwrite the state after the user updated.
+
+   "Later" only postpones the prompt; it never permanently ignores that version. Installing at the next launch also requires an explicit choice;
+   an install that needs elevated privileges cannot run as an unattended next-launch update.
+
+</Steps>
+
+<a id="platform-notes"></a>
+## Platform notes
+
+<details>
+<summary>macOS</summary>
+
+Automatic updates require a safely replaceable app bundle and a writable directory. When that is not met, install manually from the releases page.
+The updater replaces the whole `.app` at its original install path; it does not preserve permissions by moving the install directory.
+
+**The current ad-hoc packages cannot provide a stable signer identity across upgrades.** Even with an unchanged `CFBundleIdentifier`
+and signing identifier, the `cdhash` in the default designated requirement changes with the code; isolated signing verification confirmed that
+after two different binaries are ad-hoc signed with the same identifier, the latter cannot satisfy the former's requirement. This is a confirmed
+identity-condition gap that prevents permissions from carrying over stably — not a completed TCC re-authorization experiment across upgrades.
+No TCC database was read or modified, and no real permission was requested under the guise of testing.
+
+At this stage, official releases continue to ship ad-hoc packages with the fixed bundle ID `io.github.dlivxpr.lyrel`;
+Developer ID and Apple notarization are not required, and a release is allowed with no Apple credentials configured. Architecture, full
+code signature, official archive SHA-256, expected version, and download-origin checks are all retained — none of these boundaries is relaxed
+because of the signing posture.
+
+**You may still need to re-grant system permissions after upgrading; this version does not solve permission continuity.** If the project later
+moves to Developer ID signing with the same Team and identifier, one manual install of the full new package is needed, followed by re-authorization.
+The updater never crosses the two signing postures automatically: an ad-hoc install only accepts ad-hoc updates with the same identifier;
+a certificate-signed install requires the new package to actually satisfy the current install's requirement and is never downgraded to ad-hoc.
+Do not evade identity checks by stripping signatures, resetting TCC, or disabling system security features.
+
+A continuous signing identity does not mean every permission stops asking forever; macOS version, specific permission policies, a change of signing Team, or a bundle ID change can still trigger re-authorization. Notarization is a release security check — it grants no user permissions such as Accessibility or Full Disk Access.
+
+If an old version's bundled updater already reported `codesign did not report a designated requirement`,
+manually install the full fixed package from this project's releases page once; editing the source does not replace the old helper already installed.
+Do not strip signatures, bypass the checksum, or replace individual executables. For the difference between requirements and ad-hoc, see
+[Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
+When the protocol is compatible, the new GUI reuses the local server so shells keep running across the update; when the protocol is incompatible,
+it explicitly asks whether to keep or restart the server.
+
+</details>
+<details>
+<summary>Windows</summary>
+
+Automatic updates recognize the markers, updater, and directory permissions of Inno Setup and portable ZIP installs.
+`.lyrel-inno-install` must be `inno-v1` and `.lyrel-portable` must be `portable-v1`;
+if both exist or the content is invalid, automatic install is refused rather than guessing the installation form. The installer uses the dedicated AppId
+`{E57DD2B4-E65D-4F13-9E2E-8D929125780A}` and does not recognize old products' install registrations.
+Windows cannot replace a running daemon image, so an update stops this product's services first and explains the impact before user confirmation.
+An all-users install may require UAC elevation; layouts that cannot be safely identified or replaced keep the manual install entry.
+The Windows desktop package installs the paired runtime and MIT notice into `conpty/<ConPTY package version>/`.
+A directory is reused when digests match; a runtime version change writes a new directory. After installation, lyrel renames DLLs sitting in the
+program root from the old-style layout so other applications cannot load them via `PATH`. Old files still in use
+are cleaned up once released. If a same-version directory is corrupted, the update stops — close lyrel and reinstall the full release package.
+
+An old Inno updater may fail to launch the new Setup because a root-directory DLL is locked. In that case, download the full new Setup,
+verify the release SHA-256, and install manually once. The old portable updater cannot read the new ZIP layout. Verify the new ZIP and extract it to
+a new directory. If you use a portable data directory, quit the old lyrel and stop its server first, then copy `data/` into the new directory.
+With the default config directory, no configuration migration is needed.
+
+The new portable updater uses a target manifest verified against the whole release ZIP to check paired digests, architecture, and file versions, and prepares the target runtime before replacing program files. After relaunch, the GUI reports its own version and the local daemon's protocol compatibility.
+
+A portable package contains at most 4096 ZIP entries; the directory metadata, each entry's compressed and uncompressed size, and the cumulative uncompressed size of all entries must each stay under 1 GiB. Before parsing the full directory, the updater checks the declared and actual resource bounds of the directory records, and also examines ZIP64 metadata; forging a smaller entry count cannot bypass the limits. These limits do not change how downloads work: the updater still reads the whole ZIP into memory.
+
+</details>
+
+Staging, replacement, backup restore, and cleanup only ever touch lyrel's own installations and resources. A portable update keeps `data/`;
+a lyrel backup from an interrupted replacement is never discarded as if the update had succeeded. Other products' installations, markers, staging, and data take no part in scanning or recovery.
+
+## Release assets and verification prerequisites
+
+For desktop packages, exact platform/architecture suffixes, the WSL server layout, and the manual build entry points, see
+[Installation and manual packaging](/en/getting-started/installation/#manual-packaging-in-a-dedicated-worktree). Every stable release uses one unified version and ships
+`checksums.txt`, whose lines are a SHA-256 and a bare asset file name.
+macOS updates select the ZIP; Windows selects Setup or the portable ZIP by installation form; there is no Linux desktop package or AppImage update. Installing and verifying the Linux remote server, and the Windows bundled WSL server, are unaffected.
+When the exact package or checksum entry is missing, or verification fails, no replacement is performed.
+
+### macOS signing and notarization status
+
+Current macOS release packages are ad-hoc signed, without Developer ID signing or Apple notarization; Windows packages are likewise unsigned by a publisher. Ad-hoc signing only satisfies code-integrity and Apple Silicon execution requirements — it provides no trusted publisher identity, no Gatekeeper guarantee, and no guarantee that system authorizations survive upgrades.
+
+Maintainers may later configure `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_SIGNING_IDENTITY`, and `APPLE_TEAM_ID` themselves, and provide full notarization credentials via
+`ASC_KEY_P8`/`ASC_KEY_ID`/`ASC_ISSUER_ID` or `APPLE_ID`/`APPLE_PASSWORD`. The packaging scripts keep the existing optional certificate-signing/notarization path,
+but those credentials are not a prerequisite for the current releases, the scripts never apply for them automatically,
+and certificates, private keys, or passwords must never be committed to the repository.
+
+
+Release-list/asset-selection fixtures and updater tests can only prove deterministic contracts. A real online update needs a published, non-draft/non-prerelease new version of this project, the corresponding platform packages, and real checksums; platform installs, UAC, macOS signing/notarization, and failure recovery must each be accepted in an authorized isolated environment. Those online release prerequisites do not currently exist, so no completed install or update can be claimed for Windows or macOS; Linux keeps only server/CLI and is outside desktop update acceptance.
+
+### Re-testing install, update, and recovery with local assets
+
+Use a reserved desktop test login session and Release distribution packages from two known commits, denoted `OLD` and `NEW` (`NEW` has the higher version).
+Keep the `checksums.txt` each version generated, and independently compare SHA-256 by exact asset name before executing any program from a package for the first time.
+The offline ConPTY preparation command on Windows is `pwsh scripts/prepare-conpty.ps1 -Offline`; the remaining packaging steps are in
+[manual packaging and verification](/en/getting-started/installation/#manual-packaging-in-a-dedicated-worktree). On macOS, use local packages that are already signed with matching signing requirements.
+
+1. Create an isolated run directory per sample, with `config/`, `work/`, `tmp/`, and an evidence directory. The GUI, updater, and CLI
+   share the absolute path `LYREL_CONFIG_DIR=<run directory>/config` to avoid connecting to the everyday daemon. Write `config.json` first with
+   `install_cli_on_path: false`, `check_for_updates: false`, `auto_download_updates: false`,
+   `restore_session: true`, `show_tray_icon: false`, and `notify_on_command_finish: "never"`.
+   Use a test login session without real credentials or agent configuration. On Windows, place a `CACHEDIR.TAG` in the run directory to trigger the start-menu write skip at launch.
+   Point the test process tree's `TEMP` and `TMP` at `tmp/` to isolate old staging-directory scans.
+2. On Windows, unpack `OLD`'s portable ZIP into an empty subdirectory of the run directory. On macOS, mount `OLD`'s DMG with `hdiutil attach -readonly -nobrowse`
+   to a private directory, copy `lyrel.app` with `ditto`, then unmount the image. Launch the GUI via the installed copy's absolute path.
+   Verify versions with the bundled CLI's `lyrel --version` plus the Windows GUI/updater PE `ProductVersion` or macOS
+   `CFBundleShortVersionString` / `CFBundleVersion`.
+3. Create and show a fixture workspace with `lyrel new --open <work> --json`, and save `lyrel ws tree <id> --json`.
+   Keep this workspace's window as the reopen target. Run a shell command in that pane that produces a short unique line, and record the directory and shell PID (supported shells).
+   Confirm the initial marker is displayed and read back by `lyrel capture %<pane> --plain --scrollback`.
+   The recovery sample and the update sample each start from a fresh `OLD` copy with the same fixture content.
+4. Copy the updater from the `OLD` copy into a private staging directory. `stage` is a freshly created empty directory — on macOS, a sibling of `lyrel.app` on the same volume.
+   Run the `NEW` preflight through the real helpers in the table below, requiring exit code `0`. `pid` is the fixture GUI's PID.
+   On Windows, start the install helper first, then quit the fixture GUI normally, and the helper waits for `pid`. A helper started externally on macOS holds no parent-child
+   relationship with the GUI, so quit the fixture GUI normally, confirm it has exited, and only then run the install command. The helper reopens the window itself.
+   Give every stage a consistent timeout. On Windows, wait on the process handle for the GUI-subsystem helper's exit and read the exit code.
+   Put logs and the outcome in an evidence directory outside `stage`, so updater cleanup cannot remove them. `asset` is the zip's bare file name; `version` is `NEW`'s version.
+5. The recovery sample uses the same successful preflight. For the install stage, replace `checksums` with a private copy whose digest for the `NEW` entry alone is wrong.
+   Expect the helper's re-verification to fail and to reopen `OLD` itself, with a non-zero exit code, `ok` false in the outcome, and `detail` naming the digest mismatch.
+   A successful update sample should yield exit code `0`, `ok: true`, and `NEW`. This recovery scenario covers reopening after a pre-replacement refusal.
+6. In the automatically reopened window, compare the workspace, pane layout, directories, and the earlier marker, then type another command into the current pane and wait for the new result line.
+   For example, on Windows configure the fixture shell as `{"program":"cmd.exe","args":["/D"]}` and type `for %I in (OK) do @echo LYREL448_7621%I`.
+   On macOS, type `printf '%s%s\n' LYREL448_7621 OK`. Both check for the complete standalone result line `LYREL448_7621OK`, excluding the input echo.
+   Re-resolve the pane with `ws tree` and keep the capture as supporting evidence. A successful Windows replacement stops the daemon; acceptance is the original layout and history restored into a new shell.
+   macOS's compatible update and pre-replacement failure recovery should preserve the original shell. When a sample ends, close the fixture GUI and run `lyrel server stop` with the same config,
+   keep the evidence, and clean up the directories this sample created.
+
+The table's arguments are positional; quote paths containing spaces as single arguments. The replacement commands both append `--config-dir <config> --result-file <outcome.json>`.
+
+| Platform | Preflight | Replacement |
+| --- | --- | --- |
+| Windows portable | `lyrel-updater.exe verify-portable <zip> <checksums> <asset> <version> <stage>` | `lyrel-updater.exe install-portable <pid> <zip> <checksums> <asset> <install-dir> <version> <log> <stage>` |
+| macOS | `lyrel-updater verify <lyrel.app> <zip> <checksums> <asset> <stage> <version>` | `lyrel-updater install <pid> <lyrel.app> <zip> <checksums> <asset> <stage> <version> <log>` |
+
+The timing points are: starting package verification/installation, first usable shell shown, preflight start, replacement helper launch, helper exit, and the reopened window showing the new command's result. Alternate baseline and candidate on the same reserved hardware, recording each stage's duration, sample counts, run-to-run variance, and the CPU time and peak memory of the GUI, daemon, updater, and related child processes.
+
+<a id="the-background-server-is-still-running-build"></a>
+## The background server is still running an old build
+
+After the GUI updates, panes may still be served by the previously started server. Settings shows its build.
+
+<a id="proxies"></a>
+## Proxies
+
+Update checks and downloads resolve proxy sources in this order:
+
+1. `http_proxy` in `config.json`, e.g. `http://127.0.0.1:7890` or `socks5://127.0.0.1:1080`.
+2. The platform system proxy (Windows registry, macOS `SCDynamicStore`).
+3. `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`.
+
+Programs running in panes are unaffected by this configuration — they keep using their own environment variables.

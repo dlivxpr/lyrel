@@ -1,0 +1,25 @@
+---
+title: CLI
+description: The lyrel command — script panes, send input, read screens, and orchestrate coding agents.
+sidebar:
+  label: Overview
+  order: 0
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+The `lyrel` command line lets scripts and agents drive the workbench: open panes, send keys, read screens, and block until an agent needs your attention.
+
+The CLI talks to the same Session Daemon as the GUI, so no window needs to stay open. Every pane exports `LYREL_PANE`, `LYREL_WS`, and `LYREL_CONFIG_DIR` for scripting. Enable **Settings → Integrations → Install the lyrel command to PATH** to add the bundled CLI to PATH automatically.
+
+<CardGrid>
+  <Card title="Command Overview" icon="laptop">
+    Target selection (`-m` / `-w` / `-t`), pane operations, and common scripting workflows. [Read overview →](/en/cli/overview/)
+  </Card>
+  <Card title="Command Reference" icon="list-format">
+    All subcommands, flags, JSON output shapes, and exit codes. [Open reference →](/en/cli/reference/)
+  </Card>
+  <Card title="Agent Skill" icon="puzzle">
+    Let coding agents drive panes and delegate work via CLI; skill source lives in [`skills/lyrel`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel). [Read skill guide →](/en/cli/agent-skill/)
+  </Card>
+</CardGrid>

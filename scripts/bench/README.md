@@ -96,7 +96,7 @@ fps 的定义保持不变——从火焰开始运行起的总帧数 / 经过的�
 
 用 `rustc --edition 2024 scripts/bench/document_history_441.rs -o <生成器路径>` 编译夹具生成器，再执行 `<生成器路径> <新的用例目录>`。每轮用不同目录，父目录需已存在。`replace.md` 与 `typing.md` 的原始字节相同，各为 1,048,576 B，含 UTF-8 BOM、CRLF/LF 混合行尾、非 BMP 字符和无末尾换行。用 Windows 的 `fc.exe /b` 或 macOS 的 `cmp` 与 `expected/` 中对应文件逐字节比较。
 
-为当前 Release 候选创建隔离配置和专用 daemon，并关闭 PATH 安装、更新检查和自动下载。通过 `lyrel-app --config-dir <隔离配置目录> --open-path <夹具绝对路径>` 打开首个用例。随后可通过文件侧面板打开同一目录中的其他夹具。保持默认 Markdown 即时编辑、下述键序列、窗口布局、缩放和显示刷新率一致。编辑历史测量时使用英文键盘，系统 IME 验收单独执行。参见[配置隔离说明](../../docs/customization/settings.mdx)。
+为当前 Release 候选创建隔离配置和专用 daemon，并关闭 PATH 安装、更新检查和自动下载。通过 `lyrel-app --config-dir <隔离配置目录> --open-path <夹具绝对路径>` 打开首个用例。随后可通过文件侧面板打开同一目录中的其他夹具。保持默认 Markdown 即时编辑、下述键序列、窗口布局、缩放和显示刷新率一致。编辑历史测量时使用英文键盘，系统 IME 验收单独执行。参见[配置隔离说明](../../website/src/content/docs/customization/settings.mdx)。
 
 1. `replace.md` 从第 2 行第 1 列开始，每行选中开头 `a` 并输入一次 `x`。Windows 可先 `Ctrl+G` 输入 `2:1` 确认，随后用 `Shift+Right`、`x`。每次输入显示后，用 `Down`、`Home` 到下一行，再选区、输入。第 2–101 行各改 1 次。只把每次 `x` 到显示正确行的新字形计入输入样本。最后保存并比较 `replace-100.bin`。
 2. 用编辑器的普通 Undo 连续撤销 100 次。每步恢复对应的 `a` 单字符选区，光标在选区末尾。第 50 次和第 100 次分别保存并比较 `replace-050.bin` 和 `original.bin`。再 Redo 100 次，每步变回 `x` 并折叠选区至字后。第 50 次和第 100 次分别保存并比较 `replace-050.bin` 和 `replace-100.bin`。耗尽时再执行对应命令没有效果。

@@ -1,0 +1,155 @@
+---
+title: 项目架构
+description: 进程边界、状态归属、Host 抽象与恢复规则。
+sidebar:
+  order: 2
+---
+
+Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon 管理本机或远端会话；窗口关闭不结束 daemon 持有的进程。
+
+## Workspace 分层
+
+14 个 crate 按协议、核心、桌面能力和测试支持分层：
+
+| crate | 核心职责 |
+|---|---|
+| `lyrel`（`lyrel-app`） | 窗口装配、标签页、文件／SCM、设置与系统凭据 |
+| `lyrel-ui-base` | 共享桌面配置、主题、通知、工作区视图与 Host 调度 |
+| `lyrel-terminal` | pane 客户端、终端输入与绘制，不拥有权威 PTY |
+| `lyrel-workbench-editor` | 文档生命周期、格式视图、Markdown、LSP 与 draw.io |
+| `lyrel-protocol` | wire、同步 IPC、配置、Host 契约与无引擎 LocalHost |
+| `lyrel-core` | daemon、持久化、PTY、SSH、RemoteHost 与只读 SQLite |
+| `lyrel-cli` | `lyrel` 命令；生产路径只依赖 protocol |
+| `lyrel-server` | headless daemon 与 stdio bridge；唯一生产依赖是 core |
+| `lyrel-document` | GUI-free 文本 codec 与 `formats` 引擎 |
+| `lyrel-markdown-editor` | 原生 Markdown `Document` 与编辑呈现 |
+| `lyrel-insights` | skills、统计、GitHub 与桌面用量数据 |
+| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎 |
+| `lyrel-updater` | Windows／macOS 更新程序与安装计划 |
+| `lyrel-test-support` | 跨包 PTY、协议和 SSH 测试夹具 |
+
+关键边界：protocol/core 不依赖 GPUI；CLI 不链接 SSH、Tokio、SQLite 或 PTY 引擎；terminal 与 workbench editor 不相互依赖。桌面七包只在 Windows／macOS 构建，Linux 使用 headless 选包。
+
+## 进程与连接
+
+```mermaid
+flowchart LR
+    GUI[lyrel-app] <-->|control / pane| Local[本机 daemon]
+    CLI[lyrel CLI] <-->|control / pane| Local
+    Local <-->|SSH / WSL stdio| Bridge[lyrel-server bridge]
+    Bridge <-->|control / pane| Remote[远端 daemon]
+    Local --> PTY[本机 PTY 与程序]
+    Remote --> RPTY[远端 PTY、文件与 Git]
+```
+
+远端 daemon 是远程工作区的会话权威，stdio bridge 只是连接进程。原生 SSH 窗格无需远端安装 server；远程工作区则需要。
+
+<a id="state-ownership"></a>
+## 模块与状态归属
+
+| 状态 | 所有者 | 边界 |
+|---|---|---|
+| 机器、工作区、标签页与 pane 记录 | daemon 的 `MachineStore` | 唯一事务和持久化入口 |
+| PTY、SSH channel、历史与图片 | daemon pane | 持有真实进程和会话资源 |
+| 客户端机器镜像 | GUI `MachineMirrors` | 拉取期间重放本地写，不用旧快照覆盖新操作 |
+| 布局与可见呈现 | 窗口的 tab／pane 状态 | PiP 和停放不删除逻辑会话 |
+| 文件树与 SCM | 各窗口能力模块 | 结果核对 Host 实例和目标身份 |
+| 文档与保存 | `EditorPanelState`／`EditorBuffers` | 按 Host 和文档身份加载、保存、处理冲突 |
+| 终端客户端 | `RemoteTerminal`／`TerminalView` | 派生显示状态不替代 daemon |
+| 设置与凭据 | 桌面设置窗口 | 凭据留在系统安全存储，不下沉 server |
+
+<a id="host-boundary"></a>
+## Host 与线程边界
+
+工作区路径属于对应机器。文件、Git、搜索、监视与进程操作必须经 `Host`／`SharedHost`，不能用本机文件系统解释远端路径。
+
+GUI 通过 `HostOps` 把阻塞 Host 操作放到工作线程；daemon 使用 std 线程/channel，SSH 引擎另有 Tokio runtime。不要在 UI 线程执行阻塞 I/O，也不要混用这些异步环境。
+
+异步结果必须核对目标身份和连接代次。重连后旧 Host 实例的迟到结果不能覆盖新状态。
+
+<a id="ipc"></a>
+## 两套 IPC 协议
+
+| 协议 | 当前版本 | 用途 |
+|---|---:|---|
+| control | 25 | Host 操作、机器树、文件／Git、会话操作与预览请求 |
+| pane | 20 | 创建／附着、输入输出、图形、进度与终端状态 |
+
+当前远端 server 名为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
+
+增删 control wire 变体须提升 `CONTROL_VERSION`；可忽略字段通过 feature 协商。pane 先协商版本与图形容量，再创建或附着会话。工作区接管与 pane 输入控制权是不同权限，observer 始终只读。
+
+<a id="terminal-data-flow"></a>
+## 终端输出与绘制
+
+1. daemon 从 PTY 或 SSH channel 按序读取输出，维护文字、几何、模式与图形状态。
+2. 新客户端先取得一致回放基线，再进入实时输出。
+3. 客户端 reader／writer 分别处理有序流和输入背压。
+4. `TerminalView` 管理交互与生命周期，`TerminalElement` 负责唯一绘制管线。
+5. 隐藏 pane 继续消费必要状态，但普通输出不触发整窗重绘。
+
+同步更新只延迟桌面发布，不暂停 daemon 解析或协议应答。文字与图片资源有界；桌面缓存不能成为第二份会话权威。
+
+<a id="async-lifecycle"></a>
+## 创建、重连与失效
+
+- 创建结果必须仍属于原工作区和 connecting slot。
+- attach-only 只附着原 pane；断流不等于 pane 已退出。
+- 替换连接先退休旧 reader／decoder，再接收 successor。
+- 自动重连不抢占其他客户端的工作区；显式接管与自动恢复权限不同。
+- 本地新操作优先于拉取返回的旧快照。
+
+<a id="persistence"></a>
+## 持久化与恢复
+
+| 数据 | 位置／所有者 | 边界 |
+|---|---|---|
+| 配置与无秘密 SSH 资料 | 实例配置目录 | 系统凭据不序列化到机器树 |
+| 机器树与布局 | daemon `machine.json` | 恢复记录不复活已退出进程 |
+| 客户端视图与窗口 | `views.json`、`window.json` | 不替代机器树 |
+| 有界终端文字 | daemon replay 与 `scrollback/` | 存活附着与 daemon 重启后的恢复是不同路径 |
+| 图片 | 存活 daemon 的会话资源 | 不新增图片磁盘持久化 |
+
+关闭 GUI 后重连保留原会话；daemon 停止后重建的是新 shell。agent resume 是独立能力，不等于原进程仍存活。
+
+## 编辑器与 agent
+
+普通文本与 Markdown 使用原生视图；draw.io 使用固定离线 WebView 引擎。编辑器拥有 Host/path、dirty、保存与冲突，Markdown editor 只拥有文档和编辑呈现。live/source 共用原文与撤销历史；MDX 为 source-only。
+
+coding agent 在自己的真实 PTY 中运行原生 TUI。状态 hooks、历史、resume／fork 与启动任务分别是独立能力，不能因识别命令名就假定全部可用。
+
+<a id="file-capability-design"></a>
+## 文件能力
+
+工作台统一拥有文档身份、Host/path、打开、dirty、保存和冲突。格式引擎负责解析、投影与局部编辑，不直接操作文件树或绕过 Host 保存。
+
+大文件使用有界、版本化读取和独立传输预算；不能把不同版本的字节拼成成功原件。SQLite 在所属 Host 执行受限只读查询，不默认下载整个远端库。格式范围和限制见[支持的格式](/window/side-panel/#file-format-plan)。
+
+<a id="file-source-reuse"></a>
+## 上游源码复用
+
+第三方 Rust 依赖默认使用正式 registry，不引入 Git、自定义 path 或 `[patch]`。批准的固定源码例外仅限：
+
+- #236 Zorite MIT editor／bidi 与 #241 ratex GUI；
+- #279 清单中的固定 Glim MIT 与 Zorite MIT `gpui-pdf` 格式模块。
+
+逐文件来源、原始摘要、许可与本地适配以各模块 `UPSTREAM.toml`、crate notices 和根 `LICENSE` 为准。不得扩展到 GPL 应用代码或清单外资源。
+
+## 修改位置与验证
+
+先修改领域所有者，再适配消费者，不在另一个入口复制实现。Host 错误使用 `io::Result`，二进制边界使用 `anyhow`；GUI 通过统一 Host 调度与错误通知呈现失败。
+
+验证匹配改动边界：core／server／CLI 走真实对应路径，GUI 行为还需实际窗口观察。Windows、macOS、Linux headless 与真实 SSH 的结果分别记录，不能互相替代。
+
+<a id="spec-258-acceptance"></a>
+历史候选的测试计数、截图和未验证项保留在原 issue／PR，不在本页堆叠，也不作为当前源码已重新验收的声明。
+
+## 相关架构决策记录
+
+- [ADR 0001：IME 与模糊](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
+- [ADR 0002：HTML 回环预览](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
+- [ADR 0003：结构化源码](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
+- [ADR 0004：LSP 与即时导航](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
+- [ADR 0005：GitHub Pages 文档站](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+
+构建与测试入口见[构建与开发](/developers/building/)和[测试与验证](/developers/testing/)。

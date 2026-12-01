@@ -1,0 +1,65 @@
+---
+title: "Mouse, scrolling, and bell"
+description: "Scrolling, selection, mouse reporting, font size, and bell."
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## Scrolling
+
+Adjust these options in **Settings → Terminal → Scrolling**:
+
+| Setting | Default | Description |
+|---|---|---|
+| Scrollback | 10,000 lines | Per-pane history; applies to new panes |
+| Scroll speed | 1.0 | Wheel multiplier; trackpads are unaffected |
+| Smooth scrolling | On | Spreads one wheel notch across several frames |
+
+After you leave the live edge, Lyrel preserves your reading position. Background programs cannot rewrite the text you are reading by clearing or repainting their active screen. Click **Return to live** at the bottom or start typing to return to the latest output.
+
+Resizing reflows text while attempting to retain your reading position. Evicted history is never resurrected.
+
+## Pointer
+
+Adjust these options in **Settings → Keyboard & Mouse → Mouse**:
+
+| Setting | Description |
+|---|---|
+| Focus follows mouse | Hover over a pane to focus it |
+| Hide mouse while typing | Hide the pointer while typing and restore it on movement |
+| Report mouse events to applications | Programs such as vim, tmux, and `htop` receive clicks and scrolling |
+
+<Aside type="tip">
+Hold <kbd>⇧</kbd> while dragging to use Lyrel's text selection inside a program that enables mouse reporting.
+</Aside>
+
+Mouse events go only to the pane handling the gesture, not to an adjacent program when a drag crosses a boundary.
+
+### Application-requested pointer shapes
+
+Terminal programs can request text, pointer, and resize cursors through OSC 22. Menus, text selection, and link actions take priority. Unknown names safely fall back to a system cursor. Kitty pointer stacks and query extensions are not included.
+
+<a id="xtgettcap-discovery"></a>
+### Terminal capability discovery
+
+For maintainers, XTGETTCAP is answered exclusively by the pane's daemon using a conservative capability allowlist and bounded requests. Local GUI capabilities are not advertised as remote support. Queries do not enter text replay and are not answered by multiple clients.
+
+## Font size
+
+| Action | Effect |
+|---|---|
+| <kbd>⌘ +</kbd> / <kbd>⌘ −</kbd> | Increase / decrease terminal text size |
+| <kbd>⌘ 0</kbd> | Restore the configured size |
+| Configured modifier + wheel | Wheel zoom; no modifier is assigned by default |
+
+Terminal and interface font sizes are independent. Configure wheel zoom with `mouse_zoom_modifier` in **Settings → Keyboard & Mouse → Mouse**.
+
+## Bell
+
+In **Settings → Terminal → Bell**, choose whether `^G` is disabled, produces a visual flash, plays a system sound, or does both. See your current setting and the [configuration reference](/en/reference/configuration/) for the active value.
+
+## Command-finished notifications
+
+In **Settings → General → Notifications**, choose never, when unfocused, or always, and set the minimum command duration. See [status and notifications](/en/agents/status/) for agent notifications.

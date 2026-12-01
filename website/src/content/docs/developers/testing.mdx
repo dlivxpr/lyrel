@@ -1,0 +1,78 @@
+---
+title: 测试与验证
+description: 单元测试归属、PTY／SSH 测试夹具、native 字形主线程约束、CI 分层与 zero-warning 交付标准。
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页说明 Lyrel 的测试布局与交付门禁：改动应该配什么验证、测试写在哪一层、哪些约束不能绕过。构建入口与平台前提见[构建与开发](/developers/building/)。
+
+## 测试归属与隔离
+
+- 普通桌面单元测试归 library（`--lib`），不以 `--bin lyrel-app` 的零用例结果代替行为证据。GUI 测试使用 `#[gpui_kit::test]` / `TestAppContext`，异步集成使用 `#[tokio::test]`。
+- 配置、socket 和子进程必须隔离：集成用例使用 `CARGO_BIN_EXE_*` 的真实二进制、`tempfile::TempDir`、隔离 socket／配置目录与子进程清理；GUI 写配置前调用 `lyrel-ui-base` 的 `pin_test_config_dir()`。
+- 按改动选择最小相关检查和真实运行场景，不默认运行整个 workspace；只改文档、规则或 Skill 时检查其引用与行为边界，不启动无关产品构建。
+- 行为变更还需运行受影响路径的真实场景，并保留命令、退出码和关键日志。
+
+## zero-warning 交付标准
+
+当前检出的 Cargo 检查、构建和测试以 zero-warning 为交付标准；遗留 warning 逐条说明理由。缺运行时、平台或外部工具时不能跳过后宣称完整通过——报告实际运行的命令、退出码，并区分已运行、跳过、前提缺失和未验证项。
+
+## 测试命令
+
+| 目的 | 命令 |
+| --- | --- |
+| 桌面 library 测试 | `cargo test --locked -p lyrel -p lyrel-ui-base -p lyrel-terminal -p lyrel-workbench-editor --lib` |
+| 同步 wire／Host 协议 | `cargo t-protocol` |
+| core / CLI E2E | `cargo test --locked -p lyrel-core` / `cargo test --locked -p lyrel-cli --test cli_e2e` |
+| 文本 codec / 文档格式引擎 | `cargo test --locked -p lyrel-document --no-default-features` / `cargo test --locked -p lyrel-document --all-features` |
+| 桌面 updater 测试 | `cargo test --locked -p lyrel-updater` |
+| native Markdown / 终端 | `cargo test --locked -p lyrel --features native-markdown-tests --test native_markdown` / `... --test native_terminal` |
+| 全成员测试 | `cargo test --workspace --locked` |
+
+Windows 将 `cargo test` 换成 `pwsh scripts/cargo-windows.ps1 test ...`；`.cargo/config.toml` 的 `t-*` 别名（`t-check`、`t-protocol`、`t-core`、`t-lib`、`t-editor`、`t-cli`、`t-native-md`、`t-native-term`）封装了常用 feature 组合。native 字形测试保留 OS 主线程约束（见下节），不能移回 libtest worker。
+
+## native 字形消费者的主线程约束
+
+`native_markdown` 与 `native_terminal` 是 `harness = false` 目标（非默认的 `native-markdown-tests` feature）：进程 `main` 在 OS 主线程创建并持有原生平台（`current_platform(false)`），不能移回 libtest worker——macOS AppKit 与 Windows 字体平台都不允许在测试 worker 线程初始化。Windows 的 `current_platform(true)` 是 Noop 字体，不能替代 DirectWrite 证据。
+
+- 测试支持 feature 不扩大成默认产品 feature；普通测试 `--no-fail-fast` 不能代替独立 native 目标。
+- 每个消费者使用独立 `TestAppContext` 与真实工作台 lifecycle；未知 exact selector 与零匹配 substring filter 返回 exit `2`，不算通过。
+- 这些消费者不替代 GPU 实窗、系统 IME 或真实 SSH 验收。
+
+## PTY 与 SSH 测试夹具
+
+`lyrel-test-support` 是独立的 GPUI-free 测试夹具包：真实 PTY／protocol producer、native-SSH 夹具，以及轻量 `lyrel-graphics-fixture` daemon／PTY producer 进程。各包以 dev-dependency 复用，不链接 GUI，也不属于发行程序。
+
+- 完整桌面测试前可预构建夹具进程：`cargo build --locked --workspace --features native-markdown-tests,test-support --bin lyrel-graphics-fixture`（Windows 用 wrapper）。普通单包测试在缺失／过期时有锁地按需构建；自定义 Cargo 产物目录无法自动识别时，用 `LYREL_GRAPHICS_FIXTURE_BIN` 指定实际 exe，测试仍校验源码身份。
+- 真实终端 PTY 回归在非标准 Git Bash 安装（如 Scoop）下需对本次测试进程设置 `LYREL_TEST_GIT_BASH` 为真实 `bash.exe` 路径；指定路径不存在即失败，不改用其他 shell。
+- 真实 SSH 集成目标 `native_ssh_graphics`、`native_ssh_lifecycle`、`native_ssh_surface` 需要 `lyrel-server` 的 `native-ssh-tests` feature，指定测试目标并传入 `--ignored`，前提见 [SSH 文档](/remote/ssh/)。普通 headless 测试按安装指南选择 feature，避免 `--all-features` 编译这三个目标；联网及真实 SSH/LSP 的 ignored 用例只在具备前提时显式执行。
+- `Host` 契约复用 `crates/lyrel-core/src/host/conformance.rs`，由 `cfg(test)` 或 `test-support` 启用。`lyrel-server` 的 `insights_conformance` 经 `lyrel-insights` 公开接口验证 skills 与统计：所有平台运行本地适配器，Unix 另运行真实 `lyrel-server --stdio`。
+
+## nextest 与 harness=false 边界
+
+CI 用 cargo-nextest 跑 libtest 目标（每用例独立进程、单用例超时），配置在 `.config/nextest.toml`：默认与 `ci` profile 均 `retries = 0`、`fail-fast = false`，慢用例 120 秒告警、三倍周期后终止。没有已证明 flaky 的用例，不为整体放宽重试。
+
+<Aside type="note">
+nextest 只跑 libtest 目标：`harness = false` 的 `native_markdown`、`native_terminal` 与 `cli_e2e` 由 `-E 'not binary(...)'` 排除，再用 `cargo test --test <name>` 单独执行。新增 harness=false 目标必须同步加入排除清单，否则 nextest 因该二进制不支持 `--list` 而失败（fail closed）。doctest 不由 nextest 执行，CI 单独保留 `cargo test --doc`，避免文档示例悄悄变成 0 用例。
+</Aside>
+
+## CI 分层
+
+`.github/workflows/ci.yml` 的结构：
+
+1. **preflight**：变更分类（`ci-changes.cjs`）、`cargo fmt --check`、Host 边界、`workspace-graph.cjs` 生产依赖图、`.github/scripts/*.test.cjs` 自动化回归、actionlint 与脚本语法检查。失败不启动重型验证；纯文档 PR 只保留 preflight。
+2. **build & test**：按分类结果的矩阵运行。Windows／macOS 编译并执行桌面与 headless 测试图（统一 `native-markdown-tests,test-support`），Linux 跑 headless workspace；native 目标与 CLI E2E 单独执行。Windows 另跑 ConPTY wrapper 检查与静态 CRT 断言。
+3. **server 产物**：完整层级下构建静态 musl（x86_64／aarch64）与 macOS（aarch64）server，校验静态性／自包含性；仅可信 main push 上传产物。
+4. **release-validation**：发布流程变更在 `scope=full` 时实际编译、打包并校验，无发布权限。
+
+Draft PR 默认只跑 Windows + Linux 快速层；Ready for Review 或 `ci:full` 标签恢复完整三平台门禁。CI 统一 `--locked`：锁文件漂移在 PR 失败，而不是落到贡献者工作树。CI 关闭增量编译以缩小缓存归档；逐例测试超时与失败不写缓存策略不变。
+
+## 验收诚实边界
+
+- Windows 通过不替代 Unix；CI／headless／截图不替代原生 UI、SSH、中文 IME、安装和在线更新验收。很多 server 集成用例受 `cfg(unix)` 限制。
+- 桌面交互验证优先后台窗口自动化；只有依赖前台焦点或后台无法完成时才申请所需授权。
+- 终端输出热路径的隐藏 pane 通知门控必须保留：不因不可见输出触发整窗重绘，修改后需验证门控仍然生效。
+- 报告实际命令、退出码和关键日志；历史工单中的测试计数与验收记录保留在原记录，不作为当前源码已重新验收的声明。架构页末尾保留的 [#258 验证边界](/developers/architecture/#spec-258-acceptance)是这种记录的范例。

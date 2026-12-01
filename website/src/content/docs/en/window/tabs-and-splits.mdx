@@ -1,0 +1,94 @@
+---
+title: "Tabs and splits"
+description: "Open, arrange, move, and restore terminal panes."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note">
+Shortcuts use macOS notation. Most window operations on Windows replace <kbd>⌘</kbd> with <kbd>Ctrl ⇧</kbd>. See [keyboard shortcuts](/en/reference/keyboard-shortcuts/) for exact bindings.
+</Aside>
+
+<a id="tabs"></a>
+## Tabs
+
+| Action | Shortcut |
+|---|---|
+| New / close | <kbd>⌘ T</kbd> / <kbd>⌘ W</kbd> |
+| Reopen the last closed tab | <kbd>⌘ ⇧ T</kbd> |
+| Go to tab 1–9 | <kbd>⌘ 1</kbd> … <kbd>⌘ 9</kbd> |
+| Previous / next | <kbd>⌃ ⇥</kbd> / <kbd>⌃ ⇧ ⇥</kbd> |
+
+A new tab inherits the current pane's directory. Right-click to rename, split, copy the directory or session ID, and close other/right-hand tabs.
+
+Each tab remembers its last focused pane. Closing a window does not stop daemon-owned sessions; reopening attaches to the saved identities and layout.
+
+<a id="splits"></a>
+## Splits
+
+| Action | Shortcut |
+|---|---|
+| Split right / down | <kbd>⌘ D</kbd> / <kbd>⌘ ⇧ D</kbd> |
+| Next / previous pane | <kbd>⌘ ]</kbd> / <kbd>⌘ [</kbd> |
+| Directional focus | <kbd>⌘ ⌥ ← → ↑ ↓</kbd> |
+| Zoom current pane | <kbd>⌘ ⇧ ⏎</kbd> |
+| Full-screen window | <kbd>⌘ ⏎</kbd> |
+
+Splits inherit the current working directory. Resize and swap commands are available in Search Everywhere and can be assigned custom shortcuts.
+
+<a id="pane-menu"></a>
+### Pane menu
+
+The handle at the top of a pane offers paste, split, move, park, picture-in-picture, history search, clear, restart shell, and close operations. The menu always targets the pane where it was opened.
+
+- **Clear screen** preserves history; **Clear screen and scrollback** clears both.
+- **Restart shell** terminates the current process and recreates it with the original machine, directory, and shell configuration.
+- **Open scrollback in editor** creates an unsaved document you can save explicitly; it does not silently create a temporary file.
+
+<a id="picture-in-picture"></a>
+### Picture-in-picture
+
+Picture-in-picture (PiP) floats the original terminal at the bottom-right of the content area, with input, selection, and scrolling intact. A tab has at most one PiP.
+
+Drag its title or lower-right corner to move and resize. Restore returns it to the tiled layout. PiP does not create a second process or follow you to another tab.
+
+<a id="parked-panes"></a>
+### Parked panes
+
+Choose **Park pane** in the menu, or drag its handle to the parking target at the top of the content area. The shell and agent keep running with the same pane ID.
+
+The deck in the center of the title bar shows parked panes. Select a card for a preview, then **Restore** only that pane. Previews do not receive terminal input. Parking every pane does not create a placeholder shell.
+
+<a id="rearranging-by-dragging"></a>
+## Drag to rearrange
+
+Drag a pane's top handle:
+
+- Another pane's edge: split at that edge.
+- Its center: swap positions.
+- The content area's outside edge: create a full-width or full-height row/column.
+- The parking target: park the pane.
+
+Highlighting indicates a valid destination. <kbd>Escape</kbd> cancels an uncommitted gesture.
+
+<a id="making-one-tab-a-pane-of-another"></a>
+## Merge one tab into another
+
+Drag a tab from the left onto a target pane area to merge its panes into the current tab. Running processes are not restarted, and the original tab name is not transferred.
+
+<a id="making-a-pane-a-tab-of-its-own"></a>
+## Move a pane into its own tab
+
+Drag a pane handle into the left tab navigation. An insertion cursor shows the destination. The original session and output continue without restarting.
+
+<a id="closing-something-that-is-busy"></a>
+## Closing a busy pane
+
+When a pane or tab still runs a command or agent task, Lyrel explains what is running and asks for confirmation. Cancelling leaves the process untouched.
+
+<a id="where-the-tabs-live"></a>
+## Tab navigation location
+
+Tabs remain in the left [sidebar](/en/window/sidebar/). <kbd>⌘ B</kbd> toggles that sidebar; <kbd>⌘ J</kbd> toggles the right [side panel](/en/window/side-panel/). Split and panel buttons also remain in the window's upper-right corner.

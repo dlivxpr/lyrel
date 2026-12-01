@@ -1,0 +1,78 @@
+---
+title: "Privacy & Permissions"
+description: "Which permissions macOS asks lyrel for and why, and which ones lyrel itself holds."
+sidebar:
+  order: 5
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<a id="why-macos-asks-lyrel-for-permission"></a>
+## Why macOS asks lyrel for permission
+
+Panes are spawned from lyrel's own executable, so when a program you run asks macOS for access to a protected resource, macOS attributes the request to **lyrel.app**, not to that program.
+
+If lyrel declared no usage-description strings, such a request would be **denied outright with no prompt at all**, and the program would look broken for no reason.
+
+So lyrel declares the corresponding usage descriptions, and what you see is the normal one-time permission prompt:
+
+<CardGrid>
+  <Card title="Devices" icon="laptop">
+    Camera · Microphone · Bluetooth · Location · Motion
+  </Card>
+  <Card title="Personal data" icon="notes">
+    Contacts · Calendars · Reminders · Photo library
+  </Card>
+  <Card title="System" icon="setting">
+    Local network · Apple Events · Speech recognition · System administration
+  </Card>
+</CardGrid>
+
+<Aside type="caution">
+  **Declaring a usage description is not the same as holding the permission.**
+  lyrel.app itself has not been granted these permissions. Every prompt you see corresponds to a program you ran in a pane, and you can revoke the permission under **System Settings →
+  Privacy & Security**.
+</Aside>
+
+<a id="full-disk-access"></a>
+### Full Disk Access
+
+Apple defines no usage-description key for this. Accessing `~/Library/Mail`,
+`~/Library/Messages`, `~/Library/Safari`, or `~/Library/Containers` requires manual authorization under **System Settings → Privacy & Security → Full Disk Access**.
+
+<a id="what-leaves-your-machine"></a>
+## What leaves your machine
+
+| | |
+|---|---|
+| **Update checks** | Pages through this project's GitHub releases API at startup and every six hours afterwards. Matching new stable packages and their checksums are downloaded in the background by default; installing still requires explicit consent. `check_for_updates: false` disables automatic checks; `auto_download_updates: false` disables background downloads. A missing installer never falls back to an upstream download. |
+| **Remote server installs** | SSH prefers a matching local asset; otherwise it downloads from this project's releases page and verifies. The download can happen before the first install confirmation; the confirmation gates the remote write. WSL copies the matching asset from the local machine. |
+| **SSH and remote workspaces** | When connected to a host you chose, terminal input goes to that host and terminal output comes back from it. Actively browsing or editing remote files also transfers the requested data over that connection. |
+| **The GitHub tab** | Only while you use it: requests the issues, pull requests, comments, and changed files of the repository the focused pane is in from `api.github.com`. The request goes out from this machine even when the repository lives in a remote workspace; when you are signed in through `gh`, the request carries the GitHub CLI token. |
+| **The native Markdown editor** | Never requests external HTTP(S) images just because a document is opened, focused, or its mode switched. The resource row names the target; only after you actively load it does the local client request that URL, honoring `http_proxy` and refusing redirects. Relative file reads and screenshot/drag-in attachment writes always bind to the document's owning Host — no fallback to a same-named local path. Current delivery and acceptance boundaries are in the [editor notes](/en/window/side-panel/#markdown-editor-design). |
+| **The Browser** | Opened web pages load in the native WebView; network requests go to the sites you open and to the resource addresses those pages request. Workspace HTML previews are read through the owning Host. |
+
+Lyrel sends no product telemetry. Update checks and downloads, SSH server release-asset downloads, and manually loaded Markdown HTTP(S) images use the app's HTTP proxy configuration. SSH sessions pick direct connection, jump host, or connection proxy per SSH profile. [Update proxy notes](/en/reference/updates/#proxies)
+
+The GitHub tab itself stores no credentials. On each connection it obtains a token from `GH_TOKEN`,
+`GITHUB_TOKEN`, or `gh auth token`, keeps the result in memory only, and never writes it to disk or logs. Images in issue and pull-request bodies are fetched only when GitHub hosts them (e.g. a screenshot pasted into an issue, on `*.githubusercontent.com`); every other image renders as a link, so opening an issue never tells a third-party image host that you read it.
+[The GitHub tab →](/en/window/side-panel/#github)
+
+After a repository is renamed or transferred, GitHub API redirects within the same domain keep the authorization; redirects to another domain, or downgrades from HTTPS to HTTP, never carry the token forward.
+
+The native editor's file-image policy is independent of the GitHub tab and does not apply the auto-loading rules for GitHub-hosted images. HTTP(S) authorization is recorded per resource URL actually shown in the current document; it lapses when the resource is deleted, the document changes path, or it is closed. Safe-URL navigation allows only HTTP(S)/mailto; SSH files are never handed to local default applications.
+
+Formulas and Mermaid use native Rust rendering/structured-editing Hosts — no Node.js/Chromium or project JavaScript is introduced; rendering never fetches file/network resources automatically. MDX project components, dynamic expressions, functions, and import/export stay as source and are never executed as React. `.md`/`.markdown` use the single Zorite-derived live/source same-document route; `.mdx` is source-only. Full offline/security/cross-platform results are verified per candidate — pass records from historical implementations do not transfer to this replacement.
+
+<a id="what-is-stored-and-where"></a>
+## What is stored, and where
+
+The config directory resolves in this order: `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default. Unix defaults to `~/.config/lyrel/`, Windows to `%APPDATA%\lyrel\`. `<config>` in the table below means the config directory actually in effect.
+
+| | |
+|---|---|
+| Settings, themes, window state | The config directory — by default `~/.config/lyrel/` (on Windows, `%APPDATA%\lyrel\`) |
+| Saved SSH hosts | `<config>/servers.json`, mode `0600` on Unix. Stores addresses, usernames, and key paths — no secrets. |
+| SSH passwords and key passphrases | **The OS keychain** — never in `config.json` or `servers.json`, never written to disk in plaintext |
+| The tail of each pane's scrollback buffer | `<config>/scrollback/*.bin`, mode `0600` on Unix, protected by the config directory's ACL on Windows. At most 256 KiB per pane, kept only until it can no longer be requested: closing a pane deletes its file immediately, a restore consumes the file, and periodic cleanup reclaims the rest. |
+| Shell history | Still lives in your shell's own files, exactly as before — unless you enabled per-pane history, in which case records are merged back into that file. |

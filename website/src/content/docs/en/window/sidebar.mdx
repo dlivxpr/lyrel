@@ -1,0 +1,86 @@
+---
+title: "Sidebar"
+description: "Tabs group themselves by repository, pinned groups stay on top, and every row shows its branch, diff counts, and agent status."
+sidebar:
+  order: 2
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+The left sidebar is lyrel's only tab navigation, showing each tab's repository, current branch, changes, and coding-agent status; the horizontal top-tab mode is gone.
+
+The window's top-left corner keeps the lyrel mark and a rounded three-button group: sidebar toggle, Search Everywhere, and new tab, in that order. With the sidebar expanded, the next row is a full-width workspace switcher showing the current workspace's real initial avatar, name, and up/down chevrons; click it to open the familiar switcher. Even a maximized document never covers these entries.
+
+Press <kbd>⌘ B</kbd> (Windows: <kbd>Ctrl ⇧ B</kbd>) to show or hide the sidebar. Drag its right edge to resize; merely hovering the edge shows no blue highlight, but drag feedback and keyboard focus remain. Tab filtering lives entirely in Search Everywhere — the sidebar no longer duplicates an input box.
+
+<a id="groups"></a>
+## Groups
+
+The sidebar groups tabs by repository automatically. You can pin the groups you want to keep.
+
+**Automatic groups** sit below the pinned ones. Every unpinned tab lands in the group of the git repository its working directory belongs to — linked worktrees join their owning repository, submodules get their own group — while SSH tabs group by connected host, so `/home/ubuntu` on two machines belongs to two different groups.
+Everything else lands in the **Ungrouped** area at the end. Automatic groups follow the tab's working directory, not its history: `cd` into another repository and the row moves; switching branches does not. When the last tab leaves, the group disappears.
+
+**Pinned groups** sit on top, each marked with a ◆ next to its name, in the order you arranged, and stay until you delete them — an empty group keeps its place and shows a **+ New Tab** row.
+Tabs in a pinned group never leave on their own. There are two kinds of pinned groups:
+
+- A **folder group** is bound to a directory. Tabs whose working directory *enters* that folder join it — tabs opened there, tabs that `cd` in, and tabs in worktrees of that folder's repository. When folders nest, the deepest one wins, so pinning a monorepo and a package inside it sends the package's tabs to the package's group.
+  If you drag a tab out of the group while it is still inside the folder, it stays out until it leaves the folder and re-enters. Hover the group header to see the folder path; click ◆ to unpin and return its tabs to automatic grouping.
+- A **label group** is just a name, collecting tabs that belong together for reasons beyond directories. Tabs must be moved in and out of it manually.
+
+Ways to pin a group:
+
+| Goal | How |
+|---|---|
+| Turn an automatic group into a folder group | Click ◆ on its header, or drag the header up into the pinned area |
+| Create a folder group from a folder | Drag the folder from Finder onto the sidebar, choose **Pin as Group** on it in the Files panel, or run **Open Folder as Group** from Search Everywhere |
+| Create a label group | Right-click a tab → **Move to Group → New Group**, or run **New Group** from Search Everywhere |
+
+Right-click a pinned group's header to rename it, attach a folder (**Set Folder** or **Use Current Tab's Folder**), clear the attached folder, open a tab in it, or delete the group. Deleting a group closes no tabs: its tabs return to automatic grouping. Automatic groups cannot be renamed — pin one first. The **+** on a header opens a tab in that group's folder (a label group opens wherever <kbd>⌘ T</kbd> would), and <kbd>⌘ T</kbd> itself makes the new tab join the current tab's group.
+
+Groups, their order, and their collapsed state are saved with the workspace, so every window that opens it — and the next launch — shows the same state.
+
+**Settings → General → Automatic Grouping** turns automatic grouping off. With it off, unpinned tabs appear as one flat list below the pinned groups; pinned groups always show.
+
+<a id="what-a-row-tells-you"></a>
+## What a row tells you
+
+<CardGrid>
+  <Card title="Who is running in it" icon="comment-alt">
+    When a coding agent runs in the tab, its brand avatar appears with a status dot — blue while working, amber when it needs your input, green when done.
+  </Card>
+  <Card title="Where it is" icon="code-branch">
+    The pane's git branch, refreshed on `cd` and at the end of every command.
+  </Card>
+  <Card title="What has changed" icon="analytics">
+    Worktree diff as `+N −M`. Click the counts to open the [diff overlay](/en/git/diffs/).
+  </Card>
+  <Card title="Whether you have seen it" icon="star">
+    If a coding agent finished a turn while you were looking elsewhere, the tab shows an unread marker. An agent tab also offers *Mark as Unread* in its right-click menu once it has a finished turn to mark.
+  </Card>
+</CardGrid>
+
+<a id="rearranging"></a>
+## Rearranging
+
+Drag a row to reorder it within its group, and drag a group header to move the whole group — pinned groups move only among pinned groups, automatic ones only among automatic ones. Drag a row onto a pinned group to add it there; drag it anywhere below the pinned groups to hand it back to automatic grouping. A row cannot be dragged directly into an automatic group: its membership is decided by the working directory, so move it with `cd`.
+
+Drag a row out into the pane area and it stops being a standalone session: it becomes a pane of the tab on screen, the drop position shown by the highlighted region. Drag the other way — grab a pane's drag handle and drop it on the sidebar — and it gets a row of its own, inserted between the two rows the insertion cursor indicates. See [Making one tab a pane of another](/en/window/tabs-and-splits/#making-one-tab-a-pane-of-another).
+
+<a id="naming"></a>
+## Naming
+
+Almost no tab has a deliberately set name, so the sidebar resolves the display name in this order:
+
+1. The name you set (right-click → **Rename Tab**)
+2. The title the shell reports — usually the running command
+3. With no title at all, a positional name like **Shell 3**
+
+`lyrel tab ls` answers the same question with more information, because a script has no screen to look at. Its `label` falls back through name, the coding agent running in the tab ("omp"), the last segment of the working directory, and the foreground process — while `name` always keeps the actually set name, so a script can tell a real name from a stand-in.
+
+<a id="the-switcher"></a>
+## The switcher
+
+<kbd>⌘ ⇧ O</kbd> opens the workspace switcher: on the left, every workspace on every machine you are connected to; on the right, the selected workspace's tabs. Typing filters both sides, <kbd>⇥</kbd> moves into the tab column, and <kbd>⏎</kbd> opens.
+
+You can also rename a workspace here, open it in a new window, stop it, or connect to a machine with saved connection profiles.

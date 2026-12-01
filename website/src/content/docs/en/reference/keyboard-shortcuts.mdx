@@ -1,0 +1,194 @@
+---
+title: "Keyboard Shortcuts"
+description: "Every default shortcut, and the action names for rebinding."
+sidebar:
+  order: 2
+---
+
+**Settings → Keyboard & Mouse → Keyboard Shortcuts** (<kbd>⌘ ,</kbd>) is the live version of this page —
+it shows the bindings *your installed app* is using. What follows are the factory defaults.
+
+<a id="tabs-and-workspaces"></a>
+## Tabs and workspaces
+
+| Action | macOS | Windows |
+|---|---|---|
+| New tab | <kbd>⌘ T</kbd> | <kbd>Ctrl ⇧ T</kbd> |
+| Close pane / tab | <kbd>⌘ W</kbd> | <kbd>Ctrl ⇧ W</kbd> |
+| Reopen closed tab | <kbd>⌘ ⇧ T</kbd> | <kbd>Alt ⇧ T</kbd> |
+| Next tab · Previous tab | <kbd>⌘ ⇧ ]</kbd> · <kbd>⌘ ⇧ [</kbd> | <kbd>Ctrl PgDn</kbd> · <kbd>Ctrl PgUp</kbd> |
+| Recent-tabs switcher (hold to browse, release to pick) | <kbd>⌃ ⇥</kbd> · <kbd>⌃ ⇧ ⇥</kbd> | Same |
+| Jump to tab 1–9 | <kbd>⌘ 1</kbd>…<kbd>⌘ 9</kbd> | <kbd>Alt 1</kbd>…<kbd>Alt 9</kbd> |
+| New workspace | <kbd>⌘ ⇧ N</kbd> | <kbd>Ctrl ⇧ N</kbd> |
+| Switch workspace | <kbd>⌘ ⇧ O</kbd> | <kbd>Ctrl ⇧ O</kbd> |
+| New window | <kbd>⌘ N</kbd> | — |
+| New agent tab | <kbd>⌘ ⇧ A</kbd> | — |
+| Jump to the next agent that needs attention | <kbd>⌘ ⇧ U</kbd> | <kbd>Ctrl ⇧ U</kbd> |
+
+<a id="panes"></a>
+## Panes
+
+| Action | macOS | Windows |
+|---|---|---|
+| Split right | <kbd>⌘ D</kbd> | <kbd>Ctrl ⇧ D</kbd> |
+| Split down | <kbd>⌘ ⇧ D</kbd> | <kbd>Ctrl Alt ⇧ D</kbd> |
+| Next pane · Previous pane | <kbd>⌘ ]</kbd> · <kbd>⌘ [</kbd> | <kbd>Ctrl ⇧ ]</kbd> · <kbd>Ctrl ⇧ [</kbd> |
+| Focus left / right / up / down pane | <kbd>⌘ ⌥ ←→↑↓</kbd> | <kbd>Alt ←→↑↓</kbd> |
+| Zoom pane | <kbd>⌘ ⇧ ⏎</kbd> | <kbd>Ctrl ⇧ ⏎</kbd> |
+| Enter full screen | <kbd>⌘ ⏎</kbd> | <kbd>F11</kbd> |
+
+When focus is on a window control, <kbd>Tab</kbd> reaches the rounded handle at the top of a pane; press <kbd>Enter</kbd>
+to open the standard menu. The handle appears on keyboard focus — no mouse hover required; arrow keys select,
+and <kbd>Escape</kbd> closes the menu and returns to the pane. While the terminal is focused, <kbd>Tab</kbd> still goes
+to the shell for completion; you can run the [full pane commands](/en/window/tabs-and-splits/#pane-menu) from Search Everywhere without moving focus to the handle first.
+Menu shortcuts follow your current bindings, and pane zooming does not change the font size.
+
+The picture-in-picture commands `TogglePanePip` (toggle the current pane) and `RestorePanePip` (restore the current tab's PiP)
+have no default shortcuts; run them from Search Everywhere or bind them yourself. They change neither shell identity, UI font size, nor the existing split shortcuts.
+The PiP move/resize handles support Tab navigation among window controls; once focused, use arrow keys, and Enter/Escape returns to the original terminal.
+The terminal's own arrow keys and Tab are not intercepted by the geometry controls; mouse moves and resizes never change the keyboard input target.
+
+The parking command `ParkPane` collapses the current tiled or PiP pane; `RestoreParkedPane` opens the keyboard preview of the
+first card in the current tab's deck, and activating the card's **Restore** restores the selected pane. Neither has a default
+shortcut; run them from Search Everywhere or bind them yourself. Restoring affects only the selected card, not every pane;
+<kbd>Escape</kbd> closes the preview without unparking. The preview takes no terminal input, and parking changes neither
+shell identity nor the CLI's `%PANE`.
+
+
+<a id="view"></a>
+## View
+
+| Action | macOS | Windows |
+|---|---|---|
+| Search Everywhere | <kbd>⌘ P</kbd> | <kbd>Ctrl ⇧ P</kbd> |
+| Toggle left sidebar | <kbd>⌘ B</kbd> | <kbd>Ctrl ⇧ B</kbd> |
+| Toggle right panel | <kbd>⌘ J</kbd> | <kbd>Ctrl ⇧ J</kbd> |
+| Toggle code panel | <kbd>⌘ ⇧ E</kbd> | <kbd>Ctrl ⇧ E</kbd> |
+| Increase font size · Decrease font size · Reset font size | <kbd>⌘ +</kbd> · <kbd>⌘ −</kbd> · <kbd>⌘ 0</kbd> | <kbd>Ctrl +</kbd> · <kbd>Ctrl −</kbd> · <kbd>Ctrl 0</kbd> |
+| Wheel-zoom font size | Off by default; configurable to <kbd>⌘</kbd> + wheel | Off by default; configurable to <kbd>Ctrl</kbd> + wheel |
+
+Pick the modifier under "Settings → Keyboard & Mouse → Mouse → Wheel zoom". The config file uses `mouse_zoom_modifier`; `platform` corresponds to the keys in the table.
+
+The sidebar, Search Everywhere, and new-tab buttons at the top left, and the split-right, split-down, and right-panel buttons at the top right, stay available when the sidebar is collapsed and the document is filling. Button tooltips show the actual shortcuts for the current platform and your custom bindings; the `ToggleTabSidebar` horizontal-layout command is gone. After <kbd>Escape</kbd> closes Search Everywhere, input returns to the terminal or document you were in.
+
+<a id="navigation"></a>
+## Navigation areas
+
+| Action | Action name | macOS | Windows／Linux |
+|---|---|---|---|
+| Focus the terminal tab sidebar | `FocusTerminalTabNavigation` | <kbd>⌘ ⇧ L</kbd> | <kbd>Ctrl ⇧ L</kbd> |
+| Focus the right-panel tabs | `FocusRightPanelNavigation` | No default binding | No default binding |
+| Focus the settings section navigation | `FocusSettingsNavigation` | No default binding | No default binding |
+| Focus the left/right editor group | `EditorFocusLeftGroup`／`EditorFocusRightGroup` | <kbd>⌘ ⌥ ←</kbd>／<kbd>⌘ ⌥ →</kbd> | <kbd>Ctrl Alt ←</kbd>／<kbd>Ctrl Alt →</kbd> |
+| Focus the current group's document tabs | `FocusDocumentTabNavigation` | <kbd>⌘ ⌥ T</kbd> | <kbd>Ctrl Alt T</kbd> |
+| Open the all-documents list (`+N`) | `EditorDocumentOverflow` | <kbd>⌘ ⌥ ⇧ T</kbd> | <kbd>Ctrl Alt ⇧ T</kbd> |
+
+Within a navigation group, use the arrow keys and Home/End to move, Enter/Space to activate manually, and Escape to return to the owning content. Entry scope, sidebar grouping, `+N` focus restoration, and the key exceptions inside editor text are covered in [keyboard access to navigation areas](/en/customization/keybindings/#navigation-focus).
+
+<a id="terminal"></a>
+## Terminal
+
+| Action | macOS | Windows |
+|---|---|---|
+| Find in terminal | <kbd>⌘ F</kbd> | <kbd>Ctrl ⇧ F</kbd> |
+| Find next · previous | <kbd>⌘ G</kbd> · <kbd>⌘ ⇧ G</kbd> | <kbd>F3</kbd> · <kbd>⇧ F3</kbd> |
+| Clear scrollback | <kbd>⌘ K</kbd> | <kbd>Ctrl ⇧ K</kbd> |
+| Copy · Paste | <kbd>⌘ C</kbd> · <kbd>⌘ V</kbd> | <kbd>Ctrl ⇧ C</kbd> · <kbd>Ctrl ⇧ V</kbd> · <kbd>⇧ Insert</kbd> |
+| Insert newline (at the prompt) | <kbd>⇧ ⏎</kbd> · <kbd>⌥ ⏎</kbd> | Same |
+| Fuzzy history search | <kbd>⌃ R</kbd> | Same |
+| Accept ghost-text suggestion | <kbd>→</kbd> | Same |
+| Completion menu | <kbd>⇥</kbd> | Same |
+
+On Windows, plain <kbd>Ctrl V</kbd> also pastes at the shell prompt.
+In full-screen applications (vim, less, tmux) the chord is passed through to the application unchanged,
+so its meaning is up to the application (visual block mode in vim); in those applications
+use <kbd>Ctrl ⇧ V</kbd> or <kbd>⇧ Insert</kbd> to paste.
+
+This convenience corresponds to the **Paste (outside full-screen apps)** binding, which you can change yourself.
+Clearing this binding hands <kbd>Ctrl V</kbd> to the shell in all cases,
+including readline's `quoted-insert`:
+
+```json
+{ "keybindings": { "AlternatePaste": "" } }
+```
+
+Conversely, binding "Paste" itself to this chord pastes on every screen, matching Windows Terminal's default behavior:
+
+```json
+{ "keybindings": { "PasteText": "ctrl-v" } }
+```
+
+Every <kbd>Ctrl</kbd> chord that represents a control code is passed through to the running program:
+<kbd>Ctrl 6</kbd> and <kbd>Ctrl ⇧ 6</kbd> are `^^` (vim's alternate file),
+<kbd>Ctrl /</kbd> and <kbd>Ctrl ⇧ −</kbd> are `^_` (readline's undo),
+and <kbd>Ctrl 3</kbd> is Escape. The plain <kbd>Ctrl</kbd> chords lyrel keeps
+are all combinations that do not represent control codes: <kbd>Ctrl ⇥</kbd> switches to the next tab,
+and on Windows <kbd>Ctrl +</kbd> · <kbd>Ctrl −</kbd> · <kbd>Ctrl 0</kbd>
+adjust the font size.
+
+<a id="git-and-ssh"></a>
+## Git and SSH
+
+| Action | macOS | Windows |
+|---|---|---|
+| Commit (cursor in the commit message box) | <kbd>⌘ ⏎</kbd> | <kbd>Ctrl ⏎</kbd> |
+| Save (in the editor) | <kbd>⌘ S</kbd> | <kbd>Ctrl S</kbd> |
+| Restart SSH session | <kbd>⌘ ⇧ R</kbd> | <kbd>Ctrl ⇧ R</kbd> |
+
+<a id="application"></a>
+## Application
+
+| Action | macOS | Windows |
+|---|---|---|
+| Settings | <kbd>⌘ ,</kbd> | <kbd>Ctrl ,</kbd> |
+| Close window (keep background sessions) | <kbd>⌘ ⇧ W</kbd> | — |
+| Keyboard shortcuts | <kbd>⌘ /</kbd> | — |
+| Hide lyrel · Hide others · Minimize | <kbd>⌘ H</kbd> · <kbd>⌘ ⌥ H</kbd> · <kbd>⌘ M</kbd> | — |
+| Quit | <kbd>⌘ Q</kbd> | <kbd>Ctrl ⇧ Q</kbd> |
+
+"Close window" uses the existing `CloseWindow` action, distinct from <kbd>⌘ W</kbd> for closing panes/tabs.
+It still asks how to handle unsaved documents; cancelling leaves the window and your edits untouched. Closing a window does not terminate
+the shells, builds, or agent tasks the daemon holds — reopen the workspace to continue. Windows gains no new default binding; on every
+platform you can override or clear this action's shortcut in Settings or the `keybindings` configuration.
+
+<a id="actions-with-no-default-key"></a>
+## Actions with no default key
+
+All of the following can be found in Search Everywhere, and all can be bound under **Settings →
+Keybindings**:
+
+| Group | Actions |
+|---|---|
+| Tabs | `RenameTab` · `NewWorktreeTab` · `MoveTabLeft` · `MoveTabRight` · `CloseOtherTabs` · `CloseTabsToTheRight` · `CopyWorkingDirectory` · `MarkTabUnread` · `HibernateTab` |
+| Panes | `ResizePaneLeft/Right/Up/Down` · `SwapPaneNext` · `SwapPanePrev` · `MovePaneToTab` · `TogglePanePip` · `RestorePanePip` · `ParkPane` · `RestoreParkedPane` · `OpenScrollbackInEditor` · `ClearPaneScreen` · `RestartPaneShell` |
+| Workspaces | `SelectWorkspace1`…`SelectWorkspace9` · `RenameWorkspace` · `StopWorkspace` · `DeleteWorkspace` |
+| Agents | `ForkAgentSession` (plus `Right` / `Left` / `Down` / `Up`) · `CopyAgentSessionId` · `LaunchAgent:<slug>` (one per agent, e.g. `LaunchAgent:omp`) |
+| Git | `ScmStageAll` · `ScmUnstageAll` · `ScmDiscardAll` · `ScmCommitAmend` · `ScmRefresh` · `ScmSync` · `ScmPush` · `ScmPull` · `ScmFetch` · `ScmCheckoutBranch` · `ScmCreateBranch` · `ScmToggleGraph` · `ToggleDiffViewMode` |
+| Panels | `ShowRightPanelInfo` · `ShowRightPanelFiles` · `ShowRightPanelSearch` · `ShowRightPanelChanges` · `ShowRightPanelGitHub` · `FocusRightPanelNavigation` |
+| Documents | `EditorNewMarkdownFile` (New Markdown Document) · `ToggleDocumentFill` · `DocumentWidthThird` · `DocumentWidthHalf` · `DocumentWidthTwoThirds` · `ToggleDocumentPreview` (toggle Markdown instant editing / source) · `ToggleDocumentWrap` |
+| SSH | `ToggleSftp` · `ShowSshForwards` · `OpenSshProfiles` |
+| Application | `About` · `CheckForUpdates` · `OpenDocumentation` · `OpenProject` (opens the [project homepage](https://github.com/dlivxpr/lyrel)) · `ReportIssue` · `ShowAll` · `ZoomWindow` · `FocusSettingsNavigation` |
+
+`EditorNewMarkdownFile` has no default shortcut; run "New Markdown Document" from Search Everywhere or bind it yourself. It creates a native Markdown document and suggests the `.md` extension on save-as; plain-text creation (including `Ctrl+N` in the editor) and `OpenScrollbackInEditor` still use the plain text editor. `ToggleDocumentPreview` keeps its original action identity, so existing custom shortcuts keep toggling the same Markdown document between instant editing and source, with both modes sharing one undo history.
+
+The parked deck has no default global shortcut; use `RestoreParkedPane` to open the keyboard preview. Both the deck and the "More…" list support
+arrow keys and <kbd>Home</kbd>／<kbd>End</kbd>; the list also supports <kbd>Page Up</kbd>／<kbd>Page Down</kbd>.
+<kbd>Enter</kbd> previews first, then restores the current pane. <kbd>Escape</kbd> in the list preview returns to the list first,
+then closes the list and returns focus; these keys are only handled while the deck/list has focus and never intercept shell input.
+
+<a id="rebinding-syntax"></a>
+## Rebinding syntax
+
+```json
+{
+  "keybindings": {
+    "ResizePaneLeft": "ctrl-alt-left",
+    "ToggleSftp": "secondary-shift-y",
+    "ScmSync": "ctrl-b s"
+  }
+}
+```
+
+`secondary` means <kbd>⌘</kbd> on macOS and <kbd>Ctrl</kbd> on other platforms.
+A space separates the steps of a multi-step shortcut.
+[More →](/en/customization/keybindings/)

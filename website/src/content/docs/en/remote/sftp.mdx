@@ -1,0 +1,58 @@
+---
+title: "SFTP"
+description: "Browse files on the machine at the other end of the connection."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Once you connect through Lyrel's SSH host entry, the "Files" panel uses a real SFTP client over the same connection—no second login, no re-entering your password. You can also open it via *SSH: Remote Files* in Search Everywhere.
+
+<a id="browsing"></a>
+## Browsing
+
+The panel opens at the directory the pane's shell is currently in, and follows subsequent directory changes reported by the same pane—including subdirectories within the same repository and directories outside it. Browsing to another folder manually is not repeatedly yanked back by an unchanged shell directory; following resumes the next time the shell reports a different directory. When you switch panes, if that pane's shell directory has not changed, the last browsed folder is restored; if it has changed, the new directory opens. **Go to Shell Directory** in the overflow menu jumps back to the shell's directory at any time.
+
+If Lyrel cannot determine the directory (the remote shell has not reported it), the pane's last browsed folder opens; on first use, the remote login directory opens. Directory following depends on [shell integration](/en/reference/shell-integration/) or the remote daemon's cwd reports; without a report, the directory is never guessed from terminal text.
+
+Directories expand/collapse as a tree, just like the local file rail; clicking a folder does not replace the browsing root, and clicking a file still opens it in the built-in editor. Expanded subdirectories also participate in background refreshes. The path bar, Go Up, and **Go to Shell Directory** switch the browsing root explicitly.
+
+Typing `ssh` yourself in a local shell is a different path: Lyrel only shows that process's terminal output and has no reusable app-managed SSH/SFTP connection to it, so it cannot automatically browse the target machine's files. Even if the remote side reports an `OSC 7` path, it is never opened as a local path. To use the remote file panel, use Lyrel's SSH host entry or open a [remote workspace](/en/remote/workspaces/).
+
+Right-click a row for **Copy**, **Paste**, **Edit** (**Open** for directories), **Download**, **Follow Symbolic Link**, **Rename**, **chmod**, and delete. The overflow menu also offers **New Folder**, **New File**, **Upload Files**, **Upload Folders**, and **Refresh**; upload commands on a directory row target that directory.
+
+**Ctrl-click** toggles multi-selection (Cmd on macOS), and **Shift-click** selects a continuous range of visible rows; modifier-key selection never opens files or expands directories. Right-clicking an already-selected item preserves the whole set. **Ctrl+C/Ctrl+V** (Cmd on macOS) or the right-click menu copies and pastes actual files and directories; pasting onto a directory row targets that directory, keyboard paste targets the current browsing root, and name conflicts ask first. Copying preserves the source connection—remote paths are never treated as local files; individual files remain subject to the control-frame size limit, so use download/upload transfers for large files.
+
+**Delete** (Cmd+Backspace on macOS) batch-deletes the selection. The confirmation lists the host, the count, and the full paths; overly long lists scroll within the content area while the Cancel and Delete buttons stay visible. Cancelling changes nothing; partial failures keep the successful results and report the failed paths. After leaving a directory or switching SSH panes, a stale confirmation cannot delete files through the new connection.
+
+While the "Files" tab is visible, the browser re-reads the current directory in the background roughly every two seconds along the existing transfer polling; creations, renames, and deletions by the remote shell, agents, or other processes are reflected automatically with no manual refresh. Slow connections stretch the refresh interval, and a single poll never stacks up multiple directory requests.
+
+Background checks show no navigation loading state and never reset the scroll position; while you are editing a file name or path, updates are deferred and your input is preserved. An unchanged directory triggers no redraw; a failed read keeps the old listing and later polls keep checking.
+
+<a id="editing"></a>
+## Editing
+
+Just like in the local file tree, clicking a text file opens it in the [built-in editor](/en/window/side-panel/); saving writes back through the same connection. For files the editor cannot handle (binary files or files over the 4 MB limit), the panel tells you; right-click → **Download** to get those files instead.
+
+<a id="transferring"></a>
+## Transferring
+
+| Direction | How |
+|---|---|
+| Download | Right-click → **Download**; files and directories both work—directories download recursively into this machine's Downloads folder, and symbolic links inside directories are not followed |
+| Upload files | **Upload Files**, with multi-select; you can also drag files into the panel |
+| Upload directories | **Upload Folders**, with multi-select |
+
+Uploads are first written under a temporary name and renamed to the target name when complete, so a half-transferred file never looks like a finished one. If the target name is taken, you are asked before it is replaced.
+
+**Transfer History** in the overflow menu shows every transfer with its progress and lets you cancel ongoing ones. The panel's title bar summarizes the current state, such as *"2 transfers in progress · 64%"*.
+
+<a id="permissions"></a>
+## Permissions
+
+**chmod** accepts octal permission modes (`755`, `600`). The inline editor shows the current mode before you change it.
+
+<Aside type="tip">
+  For files in a [remote workspace](/en/remote/workspaces/), you usually never need SFTP at all: the "Files" panel reads and writes files directly through the connection, and the built-in editor saves changes back to the remote machine.
+</Aside>

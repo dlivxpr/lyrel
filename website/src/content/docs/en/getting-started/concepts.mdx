@@ -1,0 +1,79 @@
+---
+title: Core concepts
+description: Machines, workspaces, tabs, panes, and the background server.
+sidebar:
+  order: 3
+---
+
+Lyrel organizes work as **machine → workspace → tab → pane**. The background server owns sessions; the window displays and controls them.
+
+<a id="pane"></a>
+## Pane
+
+A pane runs a shell or program and displays its input and output. Every pane has a stable ID such as `%42`, used by both the CLI and `$LYREL_PANE`.
+
+<a id="tab"></a>
+## Tab
+
+A tab contains panes and their split layout. Its title uses your custom name first, then an agent name or the working-directory name.
+
+<a id="workspace"></a>
+## Workspace
+
+A workspace usually represents a project and contains a set of tabs. Each window shows one workspace. Local and remote workspaces share the same switcher.
+
+<a id="the-server"></a>
+## Background server
+
+**Closing a window does not stop its shells.** The Session Daemon keeps builds, agents, and SSH sessions running. Reopen Lyrel to attach to them.
+
+- Choose **Quit and stop server** in the tray menu to end the processes it manages.
+- After the server stops, the layout can return, but shells are new processes.
+- Local panes can restore bounded text written to disk. This does not keep the original process or images alive across a server restart.
+
+See [session recovery troubleshooting](/en/reference/troubleshooting/#panes-came-back-empty).
+
+<a id="what-survives-what"></a>
+### What each operation preserves
+
+| | Close tab | Close window | Stop server |
+|---|:--:|:--:|:--:|
+| Original process | ✗ | ✓ | ✗ |
+| Layout | ✗ | ✓ | ✓ |
+| Bounded text history | ✗ | ✓ | ✓ |
+| Supported agent conversation | ✗ | ✓ | ✓ |
+
+Agent recovery requires its integration. After a server restart, Lyrel resumes a saved conversation rather than reviving the original process.
+
+### Terminal images
+
+Panes can display images emitted through supported graphics protocols. Images belong to the live session, not the text history, and are not guaranteed to survive a server restart.
+
+<a id="omp-loopback-streaming"></a>
+<a id="pi-native-image-replay"></a>
+<a id="opencode-preview-opt-in"></a>
+<a id="native-static-matrix"></a>
+
+Agent detection is independent of image display. See [pointer and scrolling](/en/terminal/mouse-and-scrolling/) for terminal behavior and [SSH](/en/remote/ssh/#inline-images) for remote images.
+
+<a id="machines"></a>
+## Machines
+
+The local computer and each remote machine have their own server, workspaces, and sessions. Files, Git data, and processes belong to the pane's machine, not the desktop's filesystem.
+
+```bash
+lyrel -m devbox ls
+```
+
+[Remote workspaces →](/en/remote/workspaces/)
+
+<a id="the-three-environment-variables"></a>
+## Three environment variables
+
+| Variable | Purpose |
+|---|---|
+| `LYREL_PANE` | Current pane ID and the default target of `send`, `capture`, and related commands. |
+| `LYREL_WS` | Current workspace ID. |
+| `LYREL_CONFIG_DIR` | Instance configuration directory used by the CLI to find the server. |
+
+Programs launched in a pane inherit these variables. Continue with [tabs and splits](/en/window/tabs-and-splits/) or the [CLI overview](/en/cli/overview/).

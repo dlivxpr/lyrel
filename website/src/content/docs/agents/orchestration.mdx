@@ -1,0 +1,160 @@
+---
+title: "智能体编排"
+description: "让一个智能体为另一个智能体打开窗格、等待它，并读取结果。"
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+一旦智能体的状态可以由程序查询，一个智能体就能运行另一个智能体。lyrel 为这个循环提供了原语，而不必依赖屏幕抓取。
+
+<a id="the-loop"></a>
+## 循环流程
+
+```bash
+# 1. 为执行任务的智能体分配一个窗格
+PANE=$(lyrel split --v)
+
+# 2. 交给它一项任务
+lyrel send "$PANE" 'omp "为解析器添加测试"' --enter
+
+# 3. 等待，直到它需要你介入或完成任务
+lyrel wait "$PANE" --until waiting,done --changed --timeout 600
+
+# 4. 读取执行情况
+lyrel capture "$PANE" --plain
+
+# 5. 清理
+lyrel pane close "$PANE"
+```
+
+整个流程就是这样。值得关注的是第三步。
+
+<a id="lyrel-wait"></a>
+## `lyrel wait`
+
+```bash
+lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval MS]
+```
+
+阻塞等待，直到窗格进入你指定的某个状态。
+
+| 标志 | 默认值 | |
+|---|---|---|
+| `--until` | `waiting,done,exit` | 哪些状态会结束等待——见下文 |
+| `--changed` | 关闭 | 比较当前报告与首次轮询。等待 `free` 时还须先观察到忙碌 |
+| `--timeout` | 无 | 经过指定秒数后放弃等待，以退出码 124 退出 |
+| `--interval` | 500 ms | 轮询间隔 |
+
+退出码专为脚本设计：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 已到达你指定的某个状态 |
+| `124` | 等待超时——遵循 `timeout(1)` 的惯例，因此可以区分“尚未完成”和“发生故障” |
+| `1` | 窗格先退出且未匹配时，JSON 的 `status` 为 `exit`。仅等待 `free` 或 `free,exit` 且无法判断空闲时，`status` 为 `unknown`，`free_unknown` 给出原因 |
+
+响应中包含智能体自身的消息及其原生会话 ID，因此一旦唤醒，就可以直接采取行动。
+
+<a id="the-states"></a>
+### 状态
+
+其中四个是智能体自身的[状态](/agents/status/)。另外三个与窗格有关，因为值得等待的不只有智能体：
+
+| 状态 | 含义 |
+|---|---|
+| `idle` `working` `waiting` `done` | 智能体钩子最近报告的状态 |
+| `no-agent` | 此窗格中没有任何程序报告状态——可能是普通 shell，也可能是缺少钩子的智能体 |
+| `free` | 前台命令已退出；窗格已回到未运行前台命令的 shell |
+| `exit` | 窗格已不存在。无论你是否指定此状态，它都会结束所有等待 |
+
+<a id="waiting-on-a-command-instead-of-an-agent"></a>
+### 等待命令，而不是智能体
+
+智能体会报告自己何时完成。`cargo test` 不会——因此，对于普通窗格，需要判断的是 shell 前台是否仍有程序在运行，而 `free` 回答的正是这个问题：
+
+```bash
+lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
+lyrel wait "$PANE" --until free --changed --timeout 900
+cat /tmp/t.rc /tmp/t.log
+```
+
+检查 `free` 会增加一次轮询请求。只有显式请求 `free`，且该次轮询未读到所列的智能体状态时，Lyrel 才查询窗格是否空闲。
+
+<Aside type="caution">
+  本机窗格可借助进程树和 Shell 提示符标记判断空闲。对只能观察到连接本地端的 SSH 窗格，远端提示符标记是判断远端活动的依据。`lyrel run` 创建的窗格可能因为命令就是根进程而看似空闲，请直接使用 `run` 的退出结果。具体条件见 [`wait` 参考](/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms)。
+</Aside>
+
+<Aside type="note">
+  没有智能体的窗格会报告 `no-agent`，**而不是** `idle`。正因如此，不能用 `--until idle` 来表示“命令已完成”——`idle` 是智能体对自身状态的描述，忙碌的 shell 从不会报告它。
+</Aside>
+
+<a id="why-changed-matters"></a>
+### 为什么 `--changed` 很重要
+
+服务器保存的状态是**持续状态，而不是事件**。`done` 会一直保持到下一轮开始；`waiting` 会一直保持到智能体再次行动。
+
+`--changed` 比较当前的 `(status, activity)` 与首次轮询取得的值。它可减少上一轮状态造成的误判，但如果新状态先于首次采样出现，就可能等到超时。同一状态下的活动计数也可以变化。结合 `stale`、`activity` 和本轮实际产出来判断进展。
+
+等待 `free` 时，`--changed` 要求先观测到忙碌再回到空闲。加快轮询可以缩小漏过短命令的窗口。需要可靠关联命令与退出码时，使用 `lyrel exec`、`lyrel run`，或等待这次命令独有的结果文件出现。
+
+<a id="answering-a-prompt"></a>
+## 回应提示
+
+执行任务的智能体停在 `waiting` 状态时，通常正在显示某种需要按键而非文本来回应的内容——例如通过方向键操作的权限提示、菜单，或需要关闭的 TUI。`send --key` 可以模拟按键：
+
+```bash
+lyrel wait "$PANE" --until waiting --changed   # 它需要你介入
+lyrel capture "$PANE" --plain | tail -20       # 查看它在询问什么
+lyrel send "$PANE" --key down --key enter      # 作出回应
+lyrel send "$PANE" --key C-c                   # 或者直接停止它
+```
+
+按键会以独立事件发送，间隔为 200 ms，因此处于原始模式的 TUI 会将其识别为按键序列，而不是粘贴内容。[完整的按键列表](/cli/reference/#lyrel-send-pane-text---enter---key-key)见参考文档。
+
+<a id="when-an-agent-never-moves"></a>
+## 当智能体的状态始终不变时
+
+`lyrel wait` 超时且 `lyrel agents` 的状态持续不变时，先检查窗格中的提示、错误和本轮产出。用 `lyrel doctor` 查看钩子安装状态。已安装的钩子也可能尚未加载或上报失败，可在「设置 → 集成」查看对应集成的诊断。
+
+<a id="watching-everything-at-once"></a>
+## 同时查看所有智能体
+
+```bash
+lyrel agents          # 本机上的所有智能体：窗格、智能体、状态、消息
+lyrel agents --json   # 相同信息，采用可解析的格式
+```
+
+如果你自己也是智能体，你也会出现在该列表中。
+
+<a id="teaching-an-agent-to-do-this"></a>
+## 教会智能体执行这些操作
+
+lyrel 不会为此向智能体的技能目录安装任何内容——**设置 → 集成**中的任何开关都不会写入技能，以后也不会。智能体需要了解的内容随仓库提供，以技能的形式由你自行安装：
+
+```bash
+npx skills add dlivxpr/lyrel
+```
+
+该技能涵盖窗格操作这一部分——窗格在哪里、如何打开窗格、向窗格发送内容、读取窗格内容，以及下文的规则——参见[智能体技能](/cli/agent-skill/)。`wait` 步骤则在本页说明。
+
+这里刻意采用技能而非全局指令：在需要使用它之前，只有一行技能描述会进入上下文，因此，从不操作其他窗格的智能体无需为它付出额外开销。
+
+<a id="rules-of-the-road"></a>
+## 操作准则
+
+<Aside type="caution">
+  本机上的窗格承载着他人的真实工作，其中一些窗格里还有正在执行任务的其他智能体。凡是并非由你创建的内容，都应视为只读。
+</Aside>
+
+- **绝不要向不是由你打开的窗格执行 `send`。** 先检查 `lyrel agents`。
+- **绝不要关闭不是由你创建的窗格、标签页或工作区。**
+- **不要擅自执行 `server stop` 或 `server restart`。** 停止或非原位重启会终止该服务器管理的会话。
+- **清理你自己创建的内容**——完成后执行 `lyrel pane close %83`。
+  被中断的 `run` 会留下窗格；`lyrel pane ls --all` 可以显示这些窗格，
+  `lyrel pane close --orphans` 可以清除它们。最后这个命令是供人类使用的
+  清理工具，而不是供智能体使用的：它会关闭本机上的所有孤立窗格，包括
+  其他人在命令执行中途遗留的窗格。
+
+面向智能体的完整约定见[技能文档](/cli/agent-skill/)。

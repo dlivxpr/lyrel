@@ -1,0 +1,50 @@
+---
+title: "Agent sessions"
+description: "Resume conversations, fork sessions, and copy session IDs."
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Lyrel obtains native session IDs through agent integrations. Resume and fork operations run on the machine that owns the session; same-named sessions on another host are not read or copied.
+
+<a id="resume-after-a-restart"></a>
+## Resume after a restart
+
+Closing a window does not stop an agent. After the server stops, Lyrel can reopen supported conversations from the saved layout and native session ID. This resumes the conversation, not the original process.
+
+- Set `restore_agent_sessions: false` to disable automatic resume.
+- Explicitly exiting an agent clears its automatic resume information.
+- Picture-in-picture and parking change presentation only; they do not create a session or change its ID.
+
+<Aside type="note">
+Resume requires the agent's native records and integration support. Failures remain explicit; Lyrel does not substitute an empty conversation.
+</Aside>
+
+<a id="fork-a-live-session"></a>
+## Fork a live session
+
+Right-click a pane to fork into a split, or a tab/sidebar entry to fork into a new tab. The original conversation stays unchanged; the new conversation continues from the same history.
+
+OpenCode, Oh My Pi, pi, Kimi Code, and Hermes are supported, subject to native version, storage, and integration capabilities. Lyrel calls the agent's own fork operation rather than copying internal databases or session files.
+
+If the native fork succeeds but the new pane fails, retry opens the already-created target instead of forking again. If the creation result is unknown, inspect the agent's native history before retrying.
+
+<a id="copy-the-session-id"></a>
+## Copy the session ID
+
+Choose **Copy session ID** in a tab's context menu or through Search Everywhere. Use it with the corresponding product's native resume command or include it in a bug report.
+
+<a id="antigravity-fork-gate"></a>
+## Antigravity limitation
+
+Lyrel can read supported root-level Antigravity CLI sessions and prepare exact resume, but it does not offer an independent workbench Fork. Native `/fork` switches the current terminal's conversation, which cannot satisfy both an unchanged source pane and a verified new pane.
+
+<a id="acceptance-status"></a>
+## Known limitations
+
+- Capabilities depend on the agent's official version, native history format, and enabled integration.
+- Local, remote SSH/WSL, and macOS support must be verified separately; a successful build does not prove a real conversation resumed.
+- This page does not guarantee every combination of multi-turn conversations, approvals, background tasks, and active writes.
+- If native records or identity cannot be verified, Lyrel reports an error instead of falling back to a local path.

@@ -1,0 +1,498 @@
+---
+title: "Command Reference"
+description: "Every command, its flags, and the JSON emitted with --json."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<a id="global-flags"></a>
+## Global flags
+
+May appear anywhere on the command line, before or after the subcommand.
+
+| Flag | Effect |
+|---|---|
+| `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local server already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). SSH connections only; if the connection is down, or there is a jump/proxy chain, the request is refused with an explanation rather than reconnecting. |
+| `--json` | Print one JSON object on stdout instead of a human-readable table. |
+| `-q, --quiet` | Print nothing on success. Errors still go to stderr. |
+
+<a id="environment"></a>
+## Environment
+
+Set inside every lyrel pane and inherited by everything launched from it.
+
+| Variable | Meaning |
+|---|---|
+| `LYREL_PANE` | The current pane's id, e.g. `71` or `%71` (both forms accepted). Default target for `split`, `send`, `capture`, `procs`, `wait`, and `pane close`. |
+| `LYREL_WS` | The current pane's workspace id. Default workspace for `run --keep`, `tab new`, `tab ls`, and `ws tree`. |
+| `LYREL_CONFIG_DIR` | The server's config directory, which the CLI uses to find the right server. No socket path needed. |
+
+Outside a lyrel shell, commands that need a target address fail with:
+`not inside a lyrel shell — pass an explicit %pane/@tab/workspace`.
+
+Picture-in-picture (PiP) and parked panes still belong to their original workspace and tab, keeping the same `%PANE`, ownership, and session identity.
+`pane ls`/`tab ls`/`ws tree` discover them through the full logical tree, and `send`, `capture`, `procs`, and `wait`
+keep addressing the original pane; even when every pane is parked, no extra shell is created. Parking clears neither shell environment variables nor history,
+and restoring only changes where the pane is displayed — it does not restart the command. `pane close %PANE` still closes exactly that target and no other parked pane.
+
+PiP and parking are presentation states, not new CLI pane types; there are currently no dedicated CLI PiP/Park subcommands.
+A control client uses `PaneSetPresentation { workspace, pane, pip, fallback, restore }` to change PiP,
+`PanePark { workspace, pane, restore }` to park, and `PaneRestore { workspace, pane, fallback }` to restore.
+Normal operations pass `restore: None`; when a tree is rebuilt during sync, the saved original-relationship record is carried along so the pre-hide restore position is not overwritten.
+Restore targets only the selected pane: the original split relationship wins, then the current valid neighbor; with no tiled panes it fills the area.
+A pane parked from PiP restores as tiled and does not automatically re-enter PiP. Versions with the daemon must match (control 16, pane still 7).
+
+Parking and restore relationships persist and broadcast with the owning machine's layout; card previews, hover, and keyboard focus exist only locally in the GUI
+and never change CLI targets. An exited process does not come back to life on Restore; a stale restore request for a closed pane fails —
+a dead id can never be mapped onto another session. Process recovery after a daemon restart still follows the existing rules and does not guarantee the original process keeps running.
+Geometry is committed through the separate `PaneSetPipGeometry { workspace, pane, geometry }`; position and size are saved as proportional intent,
+and each GUI resolves and constrains the full overlay against its own content area and UI scale. Requests carry no focus, hover, or pointer-capture information,
+change none of the CLI's input, capture, and lifecycle commands, and leave the pane protocol version untouched.
+
+<a id="exit-codes"></a>
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | The command failed; one line on stderr prefixed with `lyrel:` |
+| `2` | Usage error: unknown command, missing argument, or wrong type |
+| `124` | `lyrel wait` timed out (following the `timeout(1)` convention) |
+| `141` | Unix only: the read end went away — e.g. piping into `head -1`, where SIGPIPE terminates the process exactly the way it terminates `cat`. This is not a failure. Windows has no equivalent signal to emulate, so the same situation returns 0. |
+| *other* | Only from `lyrel run`, which passes the child's exit code through unchanged |
+
+If `run` cannot learn the child's exit code, it prints an explanation on stderr and exits 1,
+while including `"exit_code_known": false` in the JSON, so a real exit code 1
+can be told apart from the substitute value.
+
+<a id="top-level-verbs"></a>
+## Top-level verbs
+
+<a id="lyrel-path"></a>
+### `lyrel [PATH]`
+
+With no subcommand, drives the GUI. If a window is already running, asks it to come to the front and open a tab at `PATH`;
+if no window is registered, launches the app.
+JSON: `{"path","delivered","launched"}`. `delivered` means an existing window accepted the request;
+`launched` means a new process was started.
+
+With no `PATH`, only activates the app. Does not accept `-m`: this command drives the GUI on *this* machine.
+
+<a id="lyrel-ls"></a>
+### `lyrel ls`
+
+Same as `ws ls`. Table: `WORKSPACE NAME TABS PANES ATTACHED`.
+JSON: `{"workspaces":[{"id","name","tabs","panes","attached"}]}`.
+
+`ATTACHED` is the host currently occupying the workspace — a GUI window or another client;
+`-` when nobody is attached.
+
+<a id="lyrel-run---keep---cwd-dir---ws-workspace----cmd"></a>
+### `lyrel run [--keep] [--cwd DIR] [--ws WORKSPACE] -- CMD...`
+
+Creates a pane running `CMD`, streams its output to stdout, waits for the command to finish,
+and exits with its exit code. The command must come after `--`.
+
+- `--keep` keeps the pane as a new tab afterwards. This option needs a workspace, so provide
+  `--ws` or `$LYREL_WS`; a missing workspace is an error, never a silent fallback.
+- `--cwd` sets the working directory. `--ws` also sets the pane's `LYREL_WS`.
+- Interrupting `run` may leave an orphan pane — see `pane ls --all`.
+
+JSON: `{"pane","exit","exit_code_known","kept"}`, printed **after** the streamed output.
+The combined output stream is not valid JSON — read the last line.
+
+<a id="lyrel-new-path---open"></a>
+### `lyrel new [PATH] [--open]`
+
+Creates a workspace with its first tab and shell, under `PATH` when one is given.
+Prints the workspace id. JSON: `{"id","pane","opened"}`.
+
+If a GUI is running on this machine, `--open` also opens a window showing the workspace.
+Without it the workspace still appears in the switcher, just waiting to be opened.
+
+<a id="lyrel-split-pane---v--h---ratio-r"></a>
+### `lyrel split [%PANE] (--v|--h) [--ratio R]`
+
+Alias of `pane split`. Splits `%PANE` (default `$LYREL_PANE`),
+starting a shell in the same working directory. Exactly one axis is required:
+`--v`/`--vertical` places the new pane below, `--h`/`--horizontal` places it to the right.
+`--ratio` (default `0.5`) is the share the *existing* pane keeps, clamped to
+`0.05`–`0.95`; e.g. `--ratio 70` silently becomes `0.95` rather than erroring.
+Prints `%NN`. JSON: `{"pane"}`.
+
+<a id="lyrel-send-pane-text---enter---key-key"></a>
+### `lyrel send [%PANE] [TEXT] [--enter] [--key KEY]…`
+
+Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key enter`,
+appending a CR after the text, or pressing Enter alone when there is no text. So
+`lyrel send %42 --enter` executes whatever is already typed in pane 42.
+With a single argument, that argument is the text and the pane comes from `$LYREL_PANE`;
+but a bare `%42` (or unprefixed `42`, the form `pane ls --json` prints)
+is treated as an error about missing text rather than as input, unless `--key` says what to do.
+Only the `%`-marked form makes `--enter` count as that keystroke:
+`lyrel send 83 --enter` is rejected because it could mean typing `83` into the current pane
+or pressing Enter in pane 83. The error message gives both disambiguated spellings
+(`send %83 --enter`, `send %PANE 83 --enter`).
+A `%` followed by digits that still fails to parse (like `%3x`) is an address error
+and is never sent to the current pane as text; text that merely starts with `%`
+(`%s/foo/bar/`, `%!sort`) is typed verbatim, as is content with no marker that is not purely numeric
+(`3x`, `+5`). To type an address-shaped string, name the pane as well:
+`lyrel send %42 %3x`.
+
+`--key` presses a key instead of typing characters. It is usually what you want
+when a program is already running in the pane: answering a prompt that only takes arrow keys,
+using `escape` to dismiss a TUI, or `C-c` to stop a build. Repeat it to form key sequences,
+and combine it with `TEXT`; the text is sent first.
+
+| | |
+|---|---|
+| Named keys | `enter` `escape` `tab` `backtab` `space` `backspace` `delete` `up` `down` `right` `left` `home` `end` `pageup` `pagedown` |
+| Chords | `C-<char>` (Ctrl, e.g. `C-c`), `M-<char>` (Alt) |
+| Aliases | `return` `cr` `esc` `del` `bs` `shift-tab` `pgup` `pgdn` `pgdown` |
+
+Key names are case-insensitive; an unknown name is a usage error (exit code `2`)
+raised before anything is sent: sending half a key sequence to a running pane is worse than sending nothing.
+There is one case exception: Alt is implemented by prefixing ESC, so its character is sent strictly as written —
+`M-X` is not `M-x` (Ctrl is unaffected; `C-c` and `C-C` are the same byte).
+Each key is delivered as an independent event, 200 milliseconds apart,
+so a raw-mode TUI reads the sequence as keystrokes rather than a paste.
+
+JSON: `{"pane","sent","enter","keys"}`.
+
+<a id="lyrel-capture-pane---plain---scrollback---tail-n"></a>
+### `lyrel capture [%PANE] [--plain] [--scrollback] [--tail N]`
+
+Replays pane contents. Three independent options:
+
+**Replay range**: by default the newest scrollback segment; with `--scrollback`, the entire ring buffer.
+Resizing splits the ring buffer into segments, so for a pane that has never been resized
+the two are identical.
+
+<Aside type="caution">
+  The default range is decided by when the pane was last **resized**, and resizing is a window event,
+  not an event in the pane's output. A resize seals the segment holding everything printed so far and opens a new one;
+  on Unix the shell responds to SIGWINCH by redrawing the prompt.
+  So right after a resize the newest segment may contain only the redrawn prompt
+  while the command output still sits in the previous segment. Nothing in the byte stream distinguishes
+  a redraw from real output, so `capture` cannot decide for you. When reading a pane whose window size
+  may have changed — that is, any pane under the GUI — use `--scrollback`;
+  add `--tail N` if you want the end rather than the whole ring buffer.
+</Aside>
+
+**Output form**: without `--plain`, the stored bytes come out with ANSI escape sequences intact,
+decoded as UTF-8 (invalid bytes become U+FFFD). With `--plain`,
+the bytes are replayed through the terminal grid and the text they produce is printed.
+
+`--plain` uses the terminal state received and parsed live this time, not a cache of the GUI's last painted frame; it works with no GUI attached. Even when an application has begun a synchronized update (DEC mode 2026) but not yet sent the terminator, the text received is still captured. The GUI keeps showing the last complete frame until the terminator or the 150 ms presentation fail-safe, so during synchronization the CLI can run ahead of the picture; capture itself never waits for that presentation deadline.
+
+Post-sync comparisons must use the same replay range, terminal geometry, and modes: the current GUI viewport cannot be compared directly against a capture that includes the full scrollback. The range and resize segmentation rules above still apply; 150 ms does not change capture's existing replay collection.
+
+**Line count**: by default every line is printed; `--tail N` prints only the last `N` lines,
+answering "how did the last command end?" without piping through `tail(1)`
+(which Windows does not have).
+Trimming happens last, after `--plain` has decided how to break lines:
+a soft-wrapped logical line still counts as one line in the grid, so `--plain --tail 1`
+returns the complete final line, not just the row it ended up displayed on.
+`N` must be at least 1, otherwise returning nothing could be mistaken for a blank pane.
+The daemon still replays the full ring buffer; what is saved is pipe processing, not network transfer.
+
+What is returned is a snapshot at subscription time. A daemon that supports the replay-end marker replays terminal bytes and pane state to the CLI without waiting for image replay. If the connection drops before the snapshot is confirmed complete, the CLI reports failure.
+
+JSON: `{"pane","text","bytes"}`. `text` is what was printed, with `--tail` applied;
+`bytes` is the number of bytes the replay carried, counted before `--plain` rendering or `--tail` trimming.
+It helps distinguish the cases where `text` is empty: `0` means the pane has never printed anything;
+a non-zero byte count with no text means those bytes produced nothing visible on screen
+(e.g. the pane was cleared). The latter case also prints a line on stderr,
+so the hint is visible even to scripts that never read the JSON.
+
+<a id="lyrel-preview-url---pane-pane"></a>
+### `lyrel preview URL_OR_PATH [--pane %PANE]`
+
+Requests a preview in the "Browser" of the workspace this pane belongs to. The target may be an absolute `http`/`https` URL, a `.html`/`.htm`/`.xhtml` file path, or a `file://` URI of the same kind whose host part is empty or `localhost`. Relative paths are resolved by the owning daemon against the pane's working directory. HTML file preview requires the server and the receiving window to support `preview-html-v1`. `about:blank`, non-HTML files, remote `file://` hosts, and other protocols are refused. When `--pane` is omitted, `$LYREL_PANE` is used.
+
+```bash
+lyrel preview http://localhost:5173
+lyrel preview ./dist/index.html
+```
+
+The preview page is selected in the target workspace's window, but the terminal's keyboard focus
+**does not** move, and unrelated windows are not activated. An agent pane keeps a single preview tab:
+requesting again moves the same tab to the new address. Local and remote workspaces both follow the window's
+already-verified Host routing; remote loopback addresses are forwarded through the Host first —
+a same-numbered local port is never mistaken for the remote service.
+
+Success means the request was delivered to a window. Only when the user clicks "Share" on the preview page in the side panel,
+fills in feedback, and clicks "Send to %pane" does the workbench capture the current page, write the PNG into the screenshot
+directory of the Host that owns the pane, and send the screenshot's absolute path plus the feedback as a prompt to the original
+agent pane. Before sending, it verifies the pane still belongs to that workspace and Host, the connection is alive, and no other
+client has taken over; if the pane is closed or its identity no longer matches, the panel shows the reason and does **not** send.
+The request is only delivered to a window link that currently holds the workspace and declared preview consumption in its
+handshake; when no such GUI consumes the request, the command fails with a non-zero exit code and an explanation.
+
+A successful JSON response contains `pane`, `workspace`, `delivered`. URL targets return `url`; HTML file targets return `file`.
+
+<a id="lyrel-procs-pane"></a>
+### `lyrel procs [%PANE]`
+
+Shows the process tree inside the pane, indented by depth, with the foreground process marked `*`;
+a second table then lists the ports those processes are listening on. When both are empty it prints
+`nothing running in this pane`.
+
+JSON: `{"procs":[{"pid","name","depth","foreground"}],"ports":[{"port","pid","name","addr"}],"context":{...}}`.
+`addr` is the address the socket is bound to (`*`, `0.0.0.0`, `127.0.0.1`,
+`[::1]`, or a specific interface address).
+
+`context` says how much of the pane the process listing actually covers:
+`{"remote","local_pty","at_prompt","remote_prompt_seen"}`.
+The process tree always belongs to *this* machine, so for a pane sitting at the local end of a connection
+it lists tunnel processes, not the work running remotely.
+For a pane routed to a remote daemon, `local_pty` is `false`
+(there is no local process table to walk); in the other cases `remote` names the host.
+`at_prompt` comes from the pane's own shell integration and does not appear before its first mark.
+Older servers omit `context` entirely.
+
+<a id="lyrel-agents"></a>
+### `lyrel agents`
+
+Lists every pane running a recognized coding agent. Table:
+`PANE AGENT STATUS FOR MESSAGE`, with status one of `idle` / `working` / `waiting` /
+`done`. `FOR` is how long the state has held continuously (e.g. `45s`, `3m`, `2h`, `4d`);
+when an old server provides no timestamp it shows `-` rather than treating the state as just entered.
+JSON: `{"agents":[...]}`, where each entry's `state.since_ms` is the Unix millisecond timestamp on the daemon clock when the state was entered;
+the field may be absent, and when the remote clock runs ahead the displayed duration floors at zero. Repeated events with the same state do not reset the duration.
+When an agent's status hooks are missing or outdated, a `"diagnostics"` array is attached as well.
+The table gained the `FOR` column, so scripts parsing by fixed column positions need updating; automation should prefer `--json`.
+
+<a id="lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms"></a>
+### `lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval MS]`
+
+Blocks until the pane reaches one of the given states.
+
+| Flag | Default | |
+|---|---|---|
+| `--until` | `waiting,done,exit` | See the state table below |
+| `--changed` | off | Only accept reports that changed relative to the first poll. `free` additionally requires having observed busy; `exit` always ends the wait |
+| `--timeout` | none | Give up after N seconds, exiting `124` |
+| `--interval` | `500` | Poll interval in milliseconds (50–3,600,000) |
+
+States come from two sources. Four of them are the agent's own status as reported by its [hooks](/en/agents/status/);
+the last three describe the pane itself:
+
+| State | Meaning |
+|---|---|
+| `idle` `working` `waiting` `done` | The agent's status |
+| `no-agent` | Nothing here is reporting status: could be a plain shell, or an agent without hooks installed |
+| `free` | The pane's shell has no program running in the foreground and can accept input now |
+| `exit` | The pane itself no longer exists. Ends every wait whether or not it was requested |
+| `unknown` | Only ever reported, never a wait target: there is simply no way to tell whether it is idle. See below |
+
+`free` waits for a **command** rather than an agent, and it is the only state that makes each poll issue one extra request,
+so it is checked only when explicitly requested and none of the requested agent states has matched yet.
+When waiting for `free`, `--changed` requires observing busy first and idle after. A command that starts and finishes before the first sample or between two samples can make the wait time out. When you need to reliably correlate one command's result, use `lyrel exec` or `lyrel run` to get the output and exit code.
+
+A local pane is judged idle through its process tree and [shell prompt marks](/en/reference/shell-integration/). Even with deeper processes present, being confirmed at the prompt counts as idle. If an SSH process tree only describes the local end of the connection, the remote shell prompt is the evidence for remote activity.
+
+If the remote host has no shell integration loaded, there is no local way to tell an idle remote prompt from a running remote command.
+`wait` reports exactly that: `status: unknown`, exit code `1`, and a `free_unknown` string naming the host,
+instead of polling until `--timeout`. It first allows one poll of grace so a handshake still in progress can finish;
+and it gives up only when `free` is the only state that could still produce an answer:
+`--until done,free` keeps waiting for `done`.
+
+For agent states, `--changed` compares the current `(status, activity)` with the first poll's values. When the state changed before the first sample, that state may be missed. An activity-count change within the same state also satisfies the condition.
+
+JSON returns `pane`, `status`, `matched`, `stale`, `activity`, `message`, `session_id`. `stale: true` means the result did not change relative to the first sample and may belong to the previous round. Exit code `0` on a match. If the pane exits first without matching, returns `1` with `status: "exit"`. When idleness cannot be determined it may also return `1`, with `status` `unknown` and `free_unknown` explaining why. On timeout it exits `124`, returning `matched: false`, `timed_out: true`, and `free_unknown` where applicable.
+[Orchestration →](/en/agents/orchestration/)
+
+<a id="lyrel-events"></a>
+### `lyrel events`
+
+Streams server events continuously until interrupted, one event per line, including pane exits,
+agent status changes, workspace control takeovers, and incremental layout changes.
+`--json` turns the output into NDJSON. This command blocks forever —
+run it with a timeout or in the background.
+
+<a id="lyrel-status"></a>
+### `lyrel status`
+
+Same as `server status`: pid, uptime, pane count, dialect versions,
+build info, and socket path. The JSON is the `ServerStatus` object itself
+(`pid`, `uptime_secs`, `panes`, `control_version`,
+`protocol_version`, `build`, `socket`).
+
+<a id="lyrel-doctor"></a>
+### `lyrel doctor`
+
+Checks the installation: the three environment variables, whether the server responds, whether its control and protocol versions
+match this binary, pid/uptime/pane count, the number of machine connections,
+and the state of each agent's [status hooks](/en/agents/status/).
+If you are not inside a lyrel shell, a note saying so is added.
+
+The hooks line explains a common confusion: without hooks an agent reports no status at all,
+so `lyrel agents` shows it sitting still and `lyrel wait` waits until it times out.
+Outdated hooks fail in the same silent way. Hooks are installed locally,
+so with `-m` this line shows `unknown`.
+
+JSON: `{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}`.
+The context fields are booleans, not values; each `hooks` field is a list of agent slugs.
+
+<a id="ws--workspaces"></a>
+## `ws` — workspaces
+
+A workspace may be named by name, full id, or unique id prefix (the 8-character prefix
+`lyrel ls` prints). An ambiguous name or prefix is an error listing the candidates.
+
+| Command | Effect | JSON |
+|---|---|---|
+| `ws ls` | List all workspaces | `{"workspaces":[...]}` |
+| `ws tree [WORKSPACE]` | Show one workspace as a tree: tabs, split axes and ratios, panes and their working directories | The full workspace object: `{"id","name","last_active","active_tab","groups":{"pinned":[…]},"tabs":[{"id","name","group","last_auto","root",…}]}` |
+| `ws new [NAME]` | Create an empty workspace (no tabs, no panes) | `{"id","name"}` |
+| `ws rename WORKSPACE NAME` | Name or rename | `{"id","name"}` |
+| `ws rm WORKSPACE` | Remove the workspace and hang up its panes | `{"removed"}` |
+| `ws attach WORKSPACE` | Become its controlling client | `{"attached","took_over_from"}` |
+| `ws detach WORKSPACE` | Release control without interrupting anything | `{"detached"}` |
+
+<Aside type="caution">
+  `ws rm` hangs up the panes the workspace holds. If the command reports that some panes
+  could not be hung up, they keep running as orphan panes owned by no workspace.
+  Find them with `pane ls --all` and close them one by one.
+</Aside>
+
+If you want something usable right after creation, prefer `lyrel new <path>` over `ws new`:
+`ws new` leaves an empty workspace you must populate yourself, while `lyrel new --json`
+returns both the workspace and the pane id in one go.
+
+The `root` node in `ws tree --json` uses externally tagged format,
+so a leaf is `{"Leaf":{"pane":31}}` and
+a split is `{"Split":{"axis","ratio","a","b"}}`,
+with `a`/`b` nested the same way.
+
+<a id="tab--tabs"></a>
+## `tab` — tabs
+
+`@N` numbers tabs in tree order **across the whole machine**, consecutively from `@1`.
+The numbering shifts whenever a workspace or tab is created or removed, so resolve it immediately before use.
+Full tab UUIDs are also accepted: `@<uuid>`.
+
+| Command | Effect | JSON |
+|---|---|---|
+| `tab ls [WORKSPACE]` | List a workspace's tabs | `{"workspace","tabs":[{"ordinal","id","name","label","agent","group","panes":[…],"hibernated"}]}` |
+| `tab new [WORKSPACE] [--cwd DIR]` | Add a tab holding a new shell | `{"tab","pane"}` |
+| `tab new [WORKSPACE] --pane %PANE` | Add a tab for a pane that is already running | `{"tab","pane"}` |
+| `tab close @TAB` | Close the tab and every pane in it | `{"closed"}` |
+| `tab rename @TAB NAME` | Name or rename | `{"tab","name"}` |
+| `tab move @TAB INDEX` | Reposition within its workspace | `{"tab","to"}` |
+
+`--pane` rehomes a pane rather than creating a new one: it builds a tab around a pane the server
+is already running, bringing an orphan pane back onto the screen. Only panes not held by any tab are accepted;
+to add a pane to an existing tab, use `pane split`.
+With no `WORKSPACE` given and no `LYREL_WS`, the pane returns to the workspace it was originally created for —
+the `owner` printed by `pane ls --all`. The initial info is rebuilt from the pane registry,
+so the tab uses the pane's recorded working directory (unless overridden with `--cwd`),
+but the shell or SSH config the pane was originally launched with is not preserved:
+when the tab holding the pane closes, the tree deletes that pane's record and only the registry remains.
+This only matters if the shell later terminates, because by then there is no original information left to restore from.
+
+`GROUP` is the sidebar pinned group the tab belongs to, shown as its name or the last segment of its folder path;
+for tabs the GUI grouped automatically it is `-`.
+The JSON includes the group's `id`, `name`, and `folder` (or `null`).
+Automatic groups are not listed: the GUI derives them from each tab's working directory
+and stores nothing about them.
+
+`label` falls back through the best available information: a name if someone set one,
+otherwise the agent running in the tab, then the last segment of the working directory, and finally the foreground process.
+`name` stays as-is, so scripts can tell a real assigned name from a substitute.
+
+<a id="worktree--one-checkout-per-task"></a>
+## `worktree` — one checkout per task
+
+Creates the same kind of worktree as the GUI's **New Worktree**
+(see [worktrees](/en/git/worktrees/)), for scripts
+and for agents handing tasks to other agents. Git runs on this machine only; `-m` is not accepted.
+
+| Command | Effect | JSON |
+|---|---|---|
+| `worktree new [NAME] [--branch B] [--from REF] [--agent A] [--task TEXT] [--no-setup] [--ws WORKSPACE] [--repo DIR]` | Create a worktree, open a tab in it, run `.lyrel/setup` first, then the agent | `{"path","branch","base","tab","pane","setup","port","copied","skipped","command"}` |
+| `worktree ls [--repo DIR]` | List all of a repository's checkouts; mark the lyrel-managed ones and show the panes working in each | `{"worktrees":[{"path","branch","main","managed","panes"}]}` |
+| `worktree rm NAME\|PATH [--force] [--close-panes] [--repo DIR]` | Remove a lyrel worktree, snapshotting first | `{"path","branch","snapshot","branch_kept","closed_panes"}` |
+
+```bash
+lyrel worktree new --agent opencode --task "Fix the flaky login test"
+```
+
+`new` prints the path first, so `cd "$(lyrel worktree new | head -1)"` works.
+Unless `--no-setup` is given, the setup script runs: the GUI asks before running a repository's script the first time,
+but anyone who can run this command could run that script by hand anyway.
+While any pane is still working inside the checkout, `rm` refuses;
+pass `--close-panes` to close those panes first.
+
+<a id="pane--panes"></a>
+## `pane` — panes
+
+| Command | Effect | JSON |
+|---|---|---|
+| `pane ls [WORKSPACE]` | List panes with their workspace, tab, working directory, and liveness marker (`asleep` for panes of hibernated tabs) | `{"panes":[…]}` |
+| `pane ls --all` | List the server's full pane registry, including orphans | `{"panes":[…],"orphans":N}` |
+| `pane split …` | Exactly the top-level `split` | `{"pane"}` |
+| `pane close [%PANE…]` | Close panes; their shells are hung up | `{"closed":[…]}` |
+| `pane close --orphans` | Close every pane not held by any workspace | `{"closed":[…]}` |
+
+`--all` exposes leaked panes. Each entry looks like
+`{"pane","workspace","orphan","owner","title","cwd","live"}`:
+`owner` is the id of the workspace allowed to attach the pane (omitted when no workspace may),
+and `orphan: true` means no workspace holds it. An interrupted `run` leaves an orphan here,
+as does a `ws rm` that reported panes it could not hang up.
+
+An orphan pane is not necessarily useless — its shell may still be doing real work —
+so there are two ways for it to leave this list.
+`tab new --pane %<id>` puts it back into a tab;
+that is the recovery path when the pane was orphaned because its workspace disappeared rather than by an interrupted `run`.
+The other way is `pane close`.
+
+`--orphans` cleans up exactly these panes. It closes only panes `pane ls --all`
+lists as orphans and never touches workspace-held panes;
+with nothing to clean it returns an empty list rather than an error, so scripts need no pre-check.
+If one pane cannot be closed, the batch is not abandoned: the rest are still attempted,
+the error goes to stderr, and the command exits 1 returning
+`{"closed":[…],"failed":[…]}` — the lists needed to retry.
+
+<Aside type="caution">
+  `--orphans` closes every orphan pane on this machine, and an orphan may still be doing real work:
+  an interrupted `run` leaves its command running. Look at `pane ls --all` first.
+</Aside>
+
+`title` is usually the command being run, such as `omp`, `nvim`, or `cargo`,
+so `pane ls --all --json` can quickly find "the pane running X".
+
+<a id="machine--remotes"></a>
+## `machine` — remote machines
+
+`machine ls` lists this machine plus every connection the server holds:
+`MACHINE KIND CONNECTED`. JSON: `{"machines":[{"key","kind","connected"}]}`.
+
+<a id="server--the-daemon"></a>
+## `server` — the daemon
+
+| Command | Effect |
+|---|---|
+| `server status` | Same as `lyrel status` |
+| `server logs` | Print the log path and up to the last 40 lines, then exit. Default log level is `info`; `LYREL_LOG=off` disables logging |
+| `server start` | Start the server on this machine |
+| `server stop` | Stop the server: **every pane on this machine dies** |
+| `server restart [--hard]` | When the endpoint supports handoff, tries an in-place restart by default, which can keep local PTY sessions. With `--hard`, or when the endpoint does not support handoff, stops and starts, ending the original sessions |
+
+Automation should check the JSON's `sessions_kept`. A refused in-place restart is reported as an error. If the daemon exits during handoff, the CLI tries to start a new one.
+
+<Aside type="caution">
+  Do not run `start`, `stop`, or `restart` on someone else's behalf.
+  They change or destroy what the user's GUI is currently connected to.
+</Aside>
+
+<a id="not-implemented-yet"></a>
+## Not implemented yet
+
+The following commands parse, then exit 1 with an explanation:
+
+- `ws stop`: the control dialect has no stop-workspace request yet
+- `machine connect` / `machine disconnect`: use the GUI's connection manager

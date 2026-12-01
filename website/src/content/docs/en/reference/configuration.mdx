@@ -1,0 +1,244 @@
+---
+title: "config.json"
+description: "Every configuration key lyrel reads, with types and defaults."
+sidebar:
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+| | |
+|---|---|
+| macOS / Linux | `~/.config/lyrel/config.json` |
+| Windows | `%APPDATA%\lyrel\config.json` |
+| Windows portable mode | `<folder containing lyrel-app.exe>\data\config.json` |
+| Override the whole directory | `LYREL_CONFIG_DIR` or `--config-dir` |
+
+Missing keys use their defaults. Range correction for parseable numbers is handled per field. For example, non-positive values for `font_size`, `line_height`, and `ui_font_size` restore the default, while other valid numbers are clamped to the allowed range. A field of the wrong type also fails configuration parsing — writing a negative number into the unsigned `scrollback_limit`, for instance. When parsing fails, the default configuration is used and a copy of the original file is saved.
+
+```json
+{
+  "font_family": "JetBrains Mono",
+  "font_size": 14,
+  "theme_follow_system": true,
+  "theme_preset_light": "one_light",
+  "theme_preset_dark": "dracula",
+  "macos_option_as_alt": true,
+  "scrollback_limit": 50000
+}
+```
+
+<a id="where-the-directory-comes-from"></a>
+## Where the directory comes from
+
+The config directory holds everything an instance needs to keep — not just `config.json`, but also themes, sessions, scrollback buffers, history, and the background server's socket. The following sources are listed from highest to lowest priority; the first match wins:
+
+1. `--config-dir <dir>` on the command line — e.g. `lyrel-app.exe --config-dir D:\lyrel-data`, or `lyrel-app --config-dir ~/lyrel-alt` on other platforms. The app passes the argument to the server it launches, so the entire instance's data moves to this directory.
+2. The `LYREL_CONFIG_DIR` environment variable. Unlike the command-line flag, it also affects launch paths whose arguments you cannot control directly — **Open in lyrel** from Explorer, desktop launchers, and the `lyrel` command in other terminals.
+3. **Windows portable mode**: after unpacking the portable ZIP, a `data` folder next to `lyrel-app.exe` (that ZIP carries a `.lyrel-portable` file). See [Installation](/en/getting-started/installation/).
+4. The platform default directory from the table above.
+
+Two directories mean two independent instances, each with its own server and sessions.
+
+<a id="typography"></a>
+## Typography
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `font_family` | string | `"Hack"` | Primary font. Hack is bundled with the app. |
+| `font_fallbacks` | string[] | Platform font list | Fallback fonts in order. Platform-bundled fonts are appended after the ones you list. |
+| `font_family_bold` | string | — | A separately specified bold font. |
+| `font_family_italic` | string | — | A separately specified italic font. |
+| `font_features` | object | — | OpenType tags, e.g. `{"calt": true, "liga": 1}`. Each tag is four letters or digits. |
+| `font_thicken` | bool | `true` | macOS: lets font smoothing thicken strokes, most visible on light text. `false` draws glyphs at their own weight. Takes effect after restart. |
+| `font_size` | number | `15` | Terminal text size in px (4–256). |
+| `line_height` | number | `1.4` | Multiple of the font size (0.5–4). |
+| `ui_font_size` | number | `16` | The UI root font size in px (12–24). |
+| `ui_font_family` | string | — | Font for every UI element outside the terminal grid. When unset, the system UI font is used. |
+
+[More about fonts →](/en/customization/fonts/)
+
+<a id="theme-and-window"></a>
+## Theme and window
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `theme_preset` | string | `"light"` | The current theme ID. |
+| `theme_follow_system` | bool | `false` | Follow the operating system's appearance. |
+| `theme_preset_light` | string | `"light"` | The light theme used when following the system. |
+| `theme_preset_dark` | string | `"dark"` | The dark theme used when following the system. |
+| `theme_legible_palette` | bool | `true` | Lighten or darken bright ANSI colors that are hard to read on the background. |
+| `window_opacity` | number | — | 0.2–1.0. Follows the theme when unset. |
+| `window_blur` | bool | — | Blur the content behind a translucent window (macOS). Follows the theme when unset. |
+| `window_backdrop` | enum | `"auto"` | Windows only: `auto`, `blur`, `mica`, `mica-alt`, `acrylic`, `off`. |
+| `dim_inactive_panes` | bool | `true` | Dim panes that do not have focus. |
+| `startup_mode` | enum | `"normal"` | `normal`, `maximized`, `fullscreen`. |
+| `remember_window_size` | bool | `true` | Reopen windows at their last size and position. |
+| `restore_session` | bool | `true` | Restore the last window's tabs, splits, and directories. |
+| `gui_language` | enum | `"system"` | Selection mode: `system`, `en`, `zh-CN`. `system` reads the operating system's highest-priority interface language, using `zh-CN` when it is explicitly Simplified Chinese and `en` otherwise; an explicit script beats the region. Legacy Japanese, Russian, and invalid values fall back to `en`; loading never rewrites the file. [Rules in detail →](/en/customization/settings/#language) |
+
+Built-in theme IDs are `light`, `one_light`, `catppuccin_latte`, `rose_pine_dawn`, `dark`, `dracula`, `harbor`, `one_dark_pro`, `rose_pine`, `catppuccin_mocha`, `gruvbox_dark`, `nord`, and `tokyo_night`. Custom theme IDs come from the file name. [More about themes →](/en/customization/themes/)
+
+<a id="tabs-sidebar-panels"></a>
+## Tabs, sidebar, and panels
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `new_tab_position` | enum | `"after-current"` | May also be `end`. |
+| `confirm_close` | enum | `"when-busy"` | Whether to ask before closing a tab or pane: `never`, `when-busy` (a program or agent is still running), `always` (ask even when the shell is idle). However this is set, `ssh_warn_on_close` is still honored. |
+| `sidebar_auto_grouping` | bool | `true` | Group unpinned tabs by repository (SSH tabs by host). When off, a flat list appears below the pinned groups; pinned groups always show. Pinned groups and collapsed state are saved with the workspace, not here. |
+| `sidebar_width` | number | `220` | Pixels (100–2000). |
+| `sidebar_collapsed` | bool | `false` | |
+| `right_panel_visible` | bool | `false` | |
+| `right_panel_width` | number | `260` | Pixels (100–2000). |
+| `right_panel_tab` | enum | `"info"` | `info`, `changes`, `files`. |
+| `diff_view` | enum | `"split"` | `split` (side by side), `unified`, or `content` (Content-Aware Diff). Applies globally. [Diff views](/en/git/diffs/#side-by-side-or-unified) |
+| `diff_content_preset` | enum | `"minimal"` | The Content-Aware coloring preset. `minimal` highlights semantic changes; `full` also shows changes to brackets, separators, and indentation. |
+| `document_layout` | enum | `"dock"` | Where opened files or diff views appear: `dock` docks next to the terminal, `fill` covers the workspace. This decides the initial layout of new tabs; each tab keeps its own layout afterwards. |
+| `document_ratio` | number | `0.5` | Width ratio of the docked column to the terminal column (0.2–0.8). The preset widths are `0.333`, `0.5`, and `0.667`. |
+| `scm_graph_expanded` | bool | `false` | Whether the history area is expanded by default. |
+| `editor_soft_wrap` | bool | `false` | Whether soft wrap is enabled when files open in the code panel. Kept in sync with the status bar's "Soft wrap" toggle and remembers the last setting. |
+| `show_tray_icon` | bool | `true` | Tray / menu bar status icon. |
+
+Tab navigation is fixed on the left, and the six window buttons are always present. Loading an old configuration surgically removes `tab_bar_position` and `auto_hide_titlebar_buttons` rather than rewriting the whole configuration to defaults; all other keys (including keys the current version does not recognize), themes, fonts, opacity, shortcuts, and workspace files are preserved. The sidebar collapsed state is still controlled by `sidebar_collapsed`.
+
+`.md` and `.markdown` use the Zorite-derived native Markdown editor by default; live/source share the document and history, and `ToggleDocumentPreview` is preserved. `.mdx` is source-only — the old rich component system is not coming back. The legacy `editor_markdown_preview` key is still ignored as an unknown key; there is no replacement setting, read-only preview preference, or dual-editor toggle. Delivery and acceptance status for the current source import and each Host capability is in the [editor notes](/en/window/side-panel/#markdown-editor-design).
+
+"New Markdown Document" (`EditorNewMarkdownFile`) creates a native document from the start and suggests `.md` on the first save-as. Plain-text creation and terminal scrollback export are not auto-converted. Image insertion / screenshot paste / drag-in require the document to be saved first; the owning Host writes uniquely named sibling assets. HTTP(S) images are not requested until actively loaded from the resource row; loading is issued by the local client and does not follow redirects. There is no automatic networking configuration or legacy provider fallback. Actual native/local/SSH results for the new wiring are recorded per current candidate and do not carry over evidence from the old implementation.
+
+<a id="terminal"></a>
+## Terminal
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `shell` | object | — | `{"program": "fish", "args": ["-l"]}`. When unset, the platform default is used. Any `args` you provide are used verbatim at launch and also turn off that shell's [shell integration](/en/reference/shell-integration/) — omit the field to keep integration. |
+| `custom_shells` | array | `[]` | Extra entries in the new-tab menu: `[{"label": "Ubuntu", "program": "wsl.exe", "args": ["-d", "Ubuntu"]}]`. Launched strictly as configured, listed after detected shells — until you open that list they sit under **Other Shells** in the menu; in Search Everywhere's "Terminal" tab they appear as *Shell:* followed by their label. Giving an entry arguments also makes lyrel skip its [shell integration](/en/reference/shell-integration/), so it gets no prompt marks, working-directory tracking, or command-finish notifications; if the entry has no arguments and the shell is recognized by lyrel, integration is enabled just like the auto-detected entries next to it. Entries missing `program` are skipped; entries missing `label` are named after the program. |
+| `working_directory` | object | `{"strategy":"inherit"}` | `strategy` is `inherit`, `home`, or `custom`; when `custom`, `path` is used. |
+| `env` | object | `{}` | Environment variables added to every pane. |
+| `scrollback_limit` | number | `10000` | Scrollback lines per pane (100–100,000). Applies to new panes only. |
+| `cursor_style` | enum | `"block"` | `block`, `bar`, `underline`. |
+| `prompt_cursor_style` | enum | `"follow"` | The cursor at the shell prompt: `follow`, `block`, `bar`, `underline`. `follow` uses `cursor_style` everywhere; other values make only the programs the shell runs use `cursor_style`. For example, with `bar` here and `cursor_style: "block"`, the prompt shows a bar cursor while a TUI that does not set its own cursor shape shows a block. A shell prompt in vi mode keeps its own cursor shape. |
+| `cursor_blink` | bool | `true` | |
+| `bell` | enum | `"none"` | `none`, `visual`, `audible`, `both`. |
+| `per_pane_history` | bool | `false` | Use a separate shell history file per pane. |
+
+<a id="mouse-and-scrolling"></a>
+## Mouse and scrolling
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `mouse_scroll_multiplier` | number | `1.0` | 0.1–10. |
+| `smooth_scroll` | bool | `true` | Smooths wheel scrolling notch by notch. Trackpads are unaffected. |
+| `mouse_reporting` | bool | `true` | Lets full-screen applications handle clicks and scrolling. |
+| `mouse_zoom_modifier` | enum | `"none"` | Modifier combined with the wheel to adjust font size: `platform` (⌘ on macOS, Ctrl elsewhere), `ctrl`, `alt`, `none` (the wheel never zooms). |
+| `mouse_hide_while_typing` | bool | `true` | |
+| `focus_follows_mouse` | bool | `false` | |
+
+<a id="input-and-clipboard"></a>
+## Input and clipboard
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `prompt_editor` | bool | `true` | lyrel edits input at the shell prompt. When off, every keystroke at the prompt goes to the shell, whose own line editor (ZLE, readline) does the editing. Shell integration stays enabled. |
+| `tab_completion` | bool | `true` | Press <kbd>⇥</kbd> for lyrel's completion menu. When off, the key goes to the shell. Requires `prompt_editor`. |
+| `history_search` | bool | `true` | Press <kbd>⌃ R</kbd> for lyrel's fuzzy history search. When off, the key goes to the shell. Requires `prompt_editor`. |
+| `smart_select` | bool | `true` | Double-click selects URLs, paths, bracket pairs, or CJK words. |
+| `word_separators` | string | See below | Characters that separate words. Used when smart select is off. |
+| `copy_on_select` | bool | `false` | |
+| `clipboard_trim_trailing_spaces` | bool | `false` | |
+| `macos_option_as_alt` | bool | `false` | <kbd>⌥</kbd>+key sends the escape chord instead of typing a special character. |
+| `keybindings` | object | `{}` | `{"SplitRight": "cmd-d"}`. [Syntax →](/en/customization/keybindings/) |
+| `keybinding_preset` | string | `"default"` | May also be `"tmux"`. |
+| `prefix` | string | `"ctrl-b"` | The prefix key for the tmux preset. |
+
+The default `word_separators` includes the comma, the box-drawing vertical bar, the backtick, the pipe, the colon, single and double quotes, the space, the six bracket characters, angle brackets, and the tab:
+
+```json
+{ "word_separators": ",│`|:\"' ()[]{}<>\t" }
+```
+
+<a id="links"></a>
+## Links
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `link_url` | bool | `true` | Underline URLs and open them on ⌘/Ctrl+click. |
+| `link_file_open` | string | `internal` | How file links open: `internal` (the lyrel editor, jumping to the line), `system` (the OS file association), `command`. Files on another machine always use `internal`. |
+| `link_file_command` | string | — | The command used to open file links when `link_file_open: command`. Substitutes `{path}`, `{line}`, `{column}`; options whose value is missing are removed. |
+| `ssh_loopback_forward` | bool | `true` | Forward ports that remote panes start serving, and open their `localhost:PORT` links through those forwards. |
+
+Relative file paths are resolved against the pane's working directory first, then against the containing repository's root; remote paths use the owning Host's path format — a remote `/`, drive letter, or `~` is never interpreted as a local path. Built-in navigation preserves the line and column of file links; directory links are handed to the file tree for positioning. A same-named file existing locally does not prove a path printed by another machine is valid.
+
+In the implementation, `LinkInteraction` in `crates/lyrel-terminal/src/link.rs` independently holds path probing, the repository root, hover and modifier keys, and the target captured by the right-click menu. A Host, directory, or grid-size change invalidates stale async results; after the target changes, only the current pointer position is re-resolved. `TerminalView` keeps its original GPUI identity and only schedules Host tasks, draws hints, and emits navigation requests. The menu's open, copy path, reveal in folder, and default-app actions use the target captured at right-click time; built-in navigation restores the workspace by the identity of the pane that issued the request, so a source pane that has disappeared or changed Host ownership never opens a same-named file in the current workspace by mistake.
+
+<a id="notifications"></a>
+## Notifications
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `notify_on_command_finish` | enum | `"unfocused"` | `never`, `unfocused`, `always`. |
+| `notify_threshold_secs` | number | `10` | How long a command must run before it can notify (1–3600 seconds). |
+
+<a id="agents"></a>
+## Agents
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `agent_commands` | object | `{}` | Maps explicit wrapper commands to supported identities: `{"work-pi": "pi"}`. Targets are limited to `omp`, `kimi`, `pi`, `opencode`, `hermes`; unknown or retired targets are ignored. |
+| `agent_launch` | object | `{}` | Quick-launch command lines per supported identity: `{"omp": "omp --model selected"}`. When unset, the official executable name is launched; stale entries for retired identities are not executed. [More →](/en/agents/overview/#quick-launch) |
+| `agent_frecency` | object | `{}` | Written by lyrel: how often and how recently each agent ran, for quick-launch ordering. |
+| `restore_agent_sessions` | bool | `true` | Restart agent conversations when recovering lost panes. |
+| `install_cli_on_path` | bool | `true` | Add the bundled `lyrel` command to PATH at startup. |
+
+[Agent identities →](/en/agents/overview/#your-own-wrapper)
+
+Shortcuts, launch entries, and the dedicated `copy_join_wrapped` of retired agents no longer take effect, but they do not make the rest of the configuration fail to load, nor are they mapped onto another product. Loading a configuration never force-rewrites the file for cleanup. Plain copying, generic shells, and existing worker processes stay available; old hooks are cleaned up manually by the user [after verifying lyrel ownership](/en/agents/overview/#retired-hooks).
+
+
+<a id="ssh"></a>
+## SSH
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `verify_host_keys` | bool | `true` | |
+| `ssh_warn_on_close` | bool | `false` | Confirm before closing an active connection. |
+
+<a id="serversjson"></a>
+### servers.json
+
+Saved hosts do not live in `config.json`; they live in `servers.json` in the same directory, so you can sync `config.json` between machines without also syncing the server list. The file is written with `0600` permissions and read as tolerantly as `config.json`; if it cannot be parsed, lyrel keeps a copy at `servers.json.corrupt` and stops saving the file until it is repaired.
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `ssh_profiles` | array | `[]` | Managed through **Settings → SSH**. Secrets live in the OS keychain and are never stored here. |
+| `ssh_profile_frecency` | object | `{}` | How often and how recently each host was used, for ordering. Written by the app. |
+
+If a legacy `config.json` still contains `ssh_profiles`, the first lyrel that supports split storage splits it on read: it writes `servers.json` first, then removes the two keys from `config.json`, leaving everything else untouched. If both files contain hosts, `servers.json` wins and the copy in `config.json` is removed on the next settings save.
+
+Each object in `ssh_profiles` may also set:
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `remote_clipboard_write` | bool | `false` | Allow programs on this SSH host to write PNG, JPEG, GIF, or WebP images to the local clipboard via OSC 5522. |
+
+<a id="updates-and-network"></a>
+## Updates and network
+
+Only stable updates are offered; there is no update-channel configuration.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `check_for_updates` | bool | `true` | Check for stable releases at startup and every six hours afterwards. |
+| `auto_download_updates` | bool | `true` | Download and verify in the background; installing still needs your confirmation. Size follows the actual release assets. |
+| `http_proxy` | string | — | Used only for lyrel's own update checks, downloads, and remote server installs. Accepts `http://…` or `socks5://…`; does not change the proxy of programs running in panes. |
+
+[Updates →](/en/reference/updates/)
+
+<a id="keys-lyrel-manages-itself"></a>
+## Keys lyrel manages itself
+
+`shell_frecency` and `command_frecency` record how often and how recently shells were opened or commands run, so the new-tab menu and Search Everywhere can order them. They are written by the app — no manual editing needed.
+
+<Aside type="note">
+  If the file cannot be parsed, lyrel starts with the default configuration, keeps the original file as `config.json.corrupt`, and logs the reason. It never silently overwrites what you wrote.
+</Aside>

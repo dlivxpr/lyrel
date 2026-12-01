@@ -1,0 +1,123 @@
+---
+title: First Launch
+description: A few settings worth adjusting before you start working.
+sidebar:
+  order: 2
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+When you open lyrel, you see a window with one tab and one shell, plus the tab sidebar on the left. Every setting below is optional, but these are the ones you will likely adjust sooner or later — so it is worth spending five minutes on them now.
+
+Press <kbd>⌘ ,</kbd> (<kbd>Ctrl ,</kbd> on Windows) to open Settings,
+or use Search Everywhere (<kbd>⌘ P</kbd> → *Settings*).
+
+<a id="1-pick-a-theme"></a>
+## 1. Pick a theme
+
+Open **Settings → Appearance → Theme**. Lyrel ships 13 built-in themes and uses Light by default. [Built-in theme list](/en/customization/themes/#built-in)
+
+Turn on **Follow System** to pick separate light and dark themes;
+lyrel then follows the operating system's appearance in real time.
+
+Terminal programs can query light/dark with `CSI ?996n` even when no window is attached: the background server reads the last appearance hint applied by a window and answers with the default **Light** when the hint is missing or invalid. When a window owns the pane, the window answers with the current theme; replay after a reconnect does not re-answer historical queries.
+
+Opacity is set in the same page's **Opacity** option. Opacity applies to all themes,
+while *Follow Theme* uses the theme's own setting. Windows also offers a **Background material** picker (Mica,
+Acrylic, and more).
+
+[Learn more about themes →](/en/customization/themes/)
+
+<a id="2-choose-your-shell"></a>
+## 2. Choose your shell
+
+**Settings → Terminal → Shell.** Leave **Program** empty to use the platform's default shell.
+You can also enter an executable name from PATH or an absolute path
+(`zsh`, `fish`, `pwsh`, `nu`, `/opt/homebrew/bin/bash`), and set **Arguments**,
+for example `-l` to start a login shell. Arguments are split by command-line rules,
+so anything containing spaces needs quotes: `-c "echo hi"` is two arguments, not
+three.
+
+**Start directory** decides where a *brand-new* shell opens: lyrel's launch directory
+(the default), your home directory, or a fixed path. However you set it, new tabs and split panes
+still inherit the current active pane's directory.
+
+<a id="3-macos-only-decide-what-option-does"></a>
+## 3. macOS only: decide what Option does
+
+**Settings → Keyboard & Mouse → Keyboard → Use Option (⌥) as Meta.**
+
+When off (the default), <kbd>⌥ B</kbd> types `∫`, matching macOS's long-standing behavior.
+When on, it sends the escape sequences shells expect, so <kbd>⌥ B</kbd> moves forward
+one word and <kbd>⌥ ⌫</kbd> deletes one word. Turn it on if you live in readline;
+leave it off if you need to type accented characters.
+
+<a id="4-if-you-use-coding-agents-install-the-hooks"></a>
+## 4. If you use coding agents, install the hooks
+
+Open **Settings → Integrations** to manage hooks. Lyrel recognizes six built-in agents from pane processes, including Antigravity CLI (`agy`). Status dots, waiting notifications, and `lyrel wait` status reports depend on each agent's integration. Install or remove hooks as needed; supported operations and verified coverage vary by product. [Agent status and integrations](/en/agents/status/)
+
+<a id="5-know-what-quit-does"></a>
+## 5. Know what quit does
+
+A regular **Quit** closes the window, but the background server keeps running.
+Your shells, builds, and the agents' current turns all keep executing, and lyrel reconnects
+to them the next time you open it.
+
+To actually stop everything, use **Quit and Stop Server** in the tray icon menu.
+It warns you explicitly first: anything still running in your shells will be terminated,
+but tabs and layouts are kept and new shells start when you reopen
+lyrel.
+
+<Aside type="note">
+  This is why you do not need tmux here. Persistence is not something your shell
+  configuration provides — it is implemented by the server underneath.
+  [Core concepts →](/en/getting-started/concepts/)
+</Aside>
+
+<a id="6-tune-the-notifications"></a>
+## 6. Tune the notifications
+
+**Settings → General → Notifications.** By default, when a foreground command that has run
+for more than 10 seconds finishes, lyrel sends a desktop notification — but only when the window
+is not focused. You can set **Notify when commands finish** to *Never* or *Always*,
+and adjust the threshold if 10 seconds does not fit your work.
+
+Agent notifications ("Authorization needed…", "Finished in 42s") follow the same policy.
+
+<a id="7-coming-from-tmux"></a>
+## 7. Coming from tmux?
+
+**Settings → Keyboard & Mouse → Keyboard Shortcuts → Preset → tmux** remaps pane and tab operations to
+prefix-key combinations, with <kbd>⌃ B</kbd> as the default prefix. <kbd>⌃ B</kbd> <kbd>C</kbd> opens a tab,
+<kbd>⌃ B</kbd> <kbd>%</kbd> splits the pane, and <kbd>⌃ B</kbd> followed by arrow keys moves focus.
+
+Pressing the prefix key alone sends it to the shell after about a second; the prefix plus an unbound key is passed straight through, so tmux key bindings that were not remapped still reach the program currently running.
+
+[Learn more about key bindings →](/en/customization/keybindings/)
+
+<a id="where-things-live"></a>
+## Where things live
+
+| | macOS / Linux (headless only) | Windows |
+|---|---|---|
+| Settings file | `~/.config/lyrel/config.json` | `%APPDATA%\lyrel\config.json` |
+| Custom themes | `~/.config/lyrel/themes/` | `%APPDATA%\lyrel\themes\` |
+
+Every change made in the Settings window is written to `config.json`, which you can also edit by hand —
+see the [configuration reference](/en/reference/configuration/).
+Config directory precedence, highest first: `--config-dir` > `LYREL_CONFIG_DIR` > the Windows portable `data` directory > the platform default.
+The table above lists the platform defaults; setting `LYREL_CONFIG_DIR` moves the entire config directory elsewhere.
+Development builds use `.lyrel-dev`.
+
+<a id="next"></a>
+## Next
+
+<CardGrid>
+  <Card title="Core Concepts" icon="open-book">
+    Workspaces, tabs, panes, and the server that manages them. [Core concepts →](/en/getting-started/concepts/)
+  </Card>
+  <Card title="Prompt" icon="forward-slash">
+    Suggestions, completion, and history search — the part you will touch the most. [Prompt →](/en/terminal/prompt/)
+  </Card>
+</CardGrid>

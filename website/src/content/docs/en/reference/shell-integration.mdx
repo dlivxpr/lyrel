@@ -1,0 +1,176 @@
+---
+title: "Shell Integration"
+description: "What lyrel injects into your shell, and what it enables."
+sidebar:
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A terminal that can only see bytes cannot tell a prompt from output, nor whether a command has finished or hung. lyrel's shell integration closes that gap: the shell reports where the prompt starts, what command was submitted, the command's exit code, and the directory it is in.
+
+**You don't install it.** It is injected when a pane's shell starts; run the same shell anywhere else and it stays out of the way.
+
+<a id="which-shells"></a>
+## Which shells
+
+| Shell | Injection method |
+|---|---|
+| **zsh** | Uses a temporary `ZDOTDIR` whose files load yours first, then lyrel's. The inherited `ZDOTDIR`, a configured `env.ZDOTDIR`, and the directory set by `.zshenv` are all preserved as the user config directory; the integration redirector stays in use during startup and the user directory is restored before the first prompt. |
+| **bash** | Uses an rcfile that loads your own configuration files first. |
+| **fish** | Uses a `-C` initialization command. |
+| **PowerShell** | Uses an encoded initialization command that wraps the existing `prompt` function and PSReadLine's line reader. |
+| **nushell** | Uses a `--config` wrapper whose `config.nu` loads your configuration first, then adds lyrel's hooks. Local panes only. |
+| **WSL** *(Windows)* | Bootstraps the distribution's shell with the same scripts. |
+| **Remote panes** | Bootstraps zsh, Bash, fish, or a detected PowerShell over SSH; there is no remote Nushell bootstrap. Toggle under **Settings → SSH →** a profile **→ Advanced → Session → Shell Integration**. |
+
+Once enabled, the integration sets `LYREL_SHELL_INTEGRATION` to prevent double injection when shells nest. It does not carry the integration into nested shells — [shells you start yourself](#shells-you-start-yourself) get no integration.
+
+<Aside type="note">
+  If the shell was started with arguments *you* supplied — `shell.args` or a `custom_shells` entry — lyrel does not interfere, because injection would conflict with the flags you chose. Arguments lyrel's own detection provides (Git Bash's `-i -l`, a WSL entry's `--distribution`) are exempt, so those entries still get integration.
+</Aside>
+
+Bash 4.4 and later still report command start through the public `PS0`, preserving the user's `PS0`; the command environment is applied in the parent shell's chained `DEBUG` action and cannot modify the parent process from inside `PS0`'s command substitution. Bash 3.2 uses the same environment lifecycle and the existing `DEBUG` compatibility path. A user `DEBUG` action still runs first, keeping its status/skip semantics; if bash-preexec is already installed, only its public function array is hooked into — it is never installed or downloaded. `PROMPT_COMMAND` scalars/arrays, history settings, command status, and prompt marks continue under the original contract.
+
+The chained `DEBUG` tail call preserves `$_` after the user action as the last argument: Bash restores `$?` from before the trap (4.4+ also restores `PIPESTATUS`) but does not restore `$_` on the integration's behalf. So in the sequence `: LAST_ARGUMENT` → the prompt-boundary `for` → user prompt hooks, the internal `BASH_COMMAND` does not overwrite the user's last argument. Without a user trap, a compound conditional that leaves `$_` alone is used instead of a bare `:` that would clear it; Bash 3.2 and the PS0 path follow the same rule. Bash 3.2's native `DEBUG` limitation around `PIPESTATUS` keeps its existing compatibility boundary — no pipeline status is fabricated.
+
+## Command-scoped environment for agents
+
+The integrated zsh, Bash, fish, and PowerShell recognize directly typed `omp`, `kimi`, `pi`, `opencode`, `opencode2`, and `hermes`, including literal arguments, leading environment assignments, and quoted absolute paths. Only that one launch gets `TERM_PROGRAM=kitty`, a cleared `TERM_PROGRAM_VERSION`, and `LC_TERMINAL=lyrel` with `LC_TERMINAL_VERSION=$LYREL` preserving the true origin; when the remote side provides no `LYREL`, the version of lyrel that built the bootstrap script is used, and `TERM` is never changed. omp additionally gets `PI_NO_DECCARA=1`. Hermes 0.23.1's public detector does not read `TERM_PROGRAM`, so only Hermes gets a default `KITTY_WINDOW_ID=lyrel` — explicit markers (including empty strings) are never overwritten, and `image.render` is never forced.
+
+The next prompt restores the previous set/unset/empty values and export attributes; success, failure, Ctrl+C, and supported background launches all share the same lifecycle. PowerShell's literal `$env:KEY='value'; omp ...` is that shell's leading-assignment form, and the seven terminal/inline-config fields are restored before the prompt. Windows PowerShell 5.1 and pwsh before 7.5 on Windows treat an empty `Env:` assignment and a null .NET setter value as deletion; only within a recognized direct agent launch do explicit empty literal assignments to these seven fields switch to the system setter in the actually executed text, preserving assignment order, explicit identity priority, original history/OSC text, and argv. pwsh 7.5+ keeps native empty assignments. Unset fields are always removed through the `Env:` provider, so PowerShell 7.5+ cannot turn `$null` passed to the .NET setter into an empty string; explicit empty and non-empty values are each restored verbatim. Other commands, fields, and complex expressions are not rewritten; when a constrained language mode cannot use the system setter, the launch fails loudly rather than claiming empty values were preserved.
+
+Explicit command-level `TERM_PROGRAM`/version wins. `PI_IMAGE_PROTOCOL`, `PI_FORCE_IMAGE_PROTOCOL`, placeholder-off, and the agent's own graphics/inline-images settings are never enabled or rewritten. `OPENCODE_CLI_CONFIG_CONTENT` is not generated, merged, or admitted into any persisted scope; existing inline configuration is left as-is.
+
+The recognizer never treats a pipeline, compound command, substitution, or arbitrary interpreter as a simple launch. Bash only intervenes when the fully submitted history text corresponds to the current simple command; with history off, or input hidden by `HISTIGNORE`/`ignorespace`, it conservatively falls back without touching history configuration. Use the explicit scoping syntax below for these forms.
+
+PowerShell 5.1 has no trailing `&` background operator; use `Start-Job`/`Wait-Job` and provide the target agent's command scope explicitly inside the job (an arbitrary scriptblock is not auto-recognized as a direct launch). Real PTY consumers generate the job's local environment through the production launch encoder and check that restoration inside the job does not leak into the parent prompt; pwsh 7 additionally keeps checks for the automatic scope of a direct `omp ... &` and next-prompt restoration. `AmpersandNotAllowed` in old logs was a parse failure, not evidence of a valid background launch.
+
+Local Nushell does not guess launches from `pre_execution` without command text; instead it defines small `def --wrapped` wrappers for the six official names, invoking the external program of the same name via `with-env`. Arguments stay a list, and `^` preserves external executable/PATH resolution; there is no PATH shim and no substitute binary. Absolute paths, `^omp`, your own same-named commands/aliases, or complex wrappers should use explicit `with-env`; no remote Nushell auto-integration is claimed.
+
+Quick launch, `agent_launch`, explicit `agent_commands` mappings, resume/fork, and connecting panes all carry the same defaults through the known agent's launch preparation, preserving the chosen Host/shell and explicit non-sensitive selectors. A connecting pane keeps its agent intent separately; Hermes's default marker is only added when the target shell executes, so an existing non-empty/empty marker is never overwritten by the client. Wrapper script contents are not parsed, and credential scope is not widened. Custom launch commands should be a literal executable and argv (a wrapper may be any user script); launches that need a shell expression show why they are unsupported instead of guessing replay semantics.
+
+### Explicit fallback without automatic integration
+
+Nested shells, unsupported shells, disabled integration, custom shell args, manual wrappers, or conservatively rejected command forms do not automatically become Kitty. Give only the target agent a local environment, e.g.:
+
+```bash
+TERM_PROGRAM=kitty TERM_PROGRAM_VERSION='' LC_TERMINAL=lyrel LC_TERMINAL_VERSION="$LYREL" PI_NO_DECCARA=1 omp
+```
+
+PowerShell can set the environment in a new child shell, leaving the parent prompt unaffected (use your actually installed `pwsh` or `powershell`; do not paste the POSIX prefix into PowerShell):
+
+```powershell
+pwsh -NoProfile -Command '$env:TERM_PROGRAM="kitty"; $env:TERM_PROGRAM_VERSION=$null; $env:LC_TERMINAL="lyrel"; $env:LC_TERMINAL_VERSION=$env:LYREL; $env:PI_NO_DECCARA="1"; & omp'
+```
+
+Nushell uses native scoping, not `KEY=value`:
+
+```nu
+with-env {TERM_PROGRAM: kitty, TERM_PROGRAM_VERSION: '', LC_TERMINAL: lyrel, LC_TERMINAL_VERSION: $env.LYREL, PI_NO_DECCARA: '1'} { ^omp }
+```
+
+For other agents, drop omp's `PI_NO_DECCARA`; Hermes may add `KITTY_WINDOW_ID=lyrel` to that command environment. Keep your own protocol-disabling parameters; do not set a global `TERM_PROGRAM=kitty`, change `TERM`, or add PATH shims for compatibility.
+
+### Verification and evidence boundaries
+
+The following new consumer commands were **not executed** during this sub-ticket's implementation; a zero test exit still requires checking for `skipping:` — a missing shell must not be recorded as a pass. POSIX cases compile only on Unix and need real Bash/zsh/fish with a PTY; Bash must be pointed at 3.2, 4.4+, and 5.1+ respectively via `LYREL_TEST_BASH`. Structured-shell cases need `pwsh`/`nu`, with executables specifiable via `LYREL_TEST_PWSH`/`LYREL_TEST_NU`; Windows additionally needs the repository's verified ConPTY. The PowerShell cases must run separately against Windows PowerShell 5.1's `powershell.exe` and an installed `pwsh` 7; both cover public jobs, with pwsh 7 additionally covering the background operator. The fixes for PS5.1 empty assignment and the background parse error have not been rerun; pre-fix pwsh 7 pass records are not carried over as evidence for this commit. Remote bootstrap additionally needs an isolated SSH host and the original pin/Host prerequisites; the local PTYs below do not substitute for remote acceptance.
+
+```text
+cargo test --locked -p lyrel-core daemon::shell_integration::tests::bash_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core daemon::shell_integration::tests::zsh_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core daemon::shell_integration::tests::fish_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core daemon::shell_integration::tests::powershell_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core daemon::shell_integration::tests::nushell_manual_agent_wrappers_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core host::session_operations::tests::every_known_agent_wrapper_receives_scoped_identity -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core host::session_operations::tests::nushell_scoped_launch_preserves_arguments_and_parent_environment -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core host::session_operations::tests::known_hermes_launch_preserves_inherited_and_command_marker_values -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core host::session_operations::tests::prepared_resume_delivers_identity_and_explicit_policy_to_a_native_child -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-core core::agent_hooks::tests::hook_process_preserves_terminal_scope_without_inline_config_or_credentials -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_mapped_launch_keeps_its_agent_environment -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_known_launch_keeps_opaque_wrapper_intent -- --exact --nocapture --test-threads=1
+```
+
+Also run the existing `bash_preserves_native_prompt_and_trap_contracts_over_a_real_pty`, `bash_escapes_and_truncates_submitted_commands_over_a_real_pty`, `bootstrap_scripts_parse_under_their_real_shells`, and the per-platform prompt-cycle contracts. The new pending consumer exists to check that commands delivered late to the target pane can execute in the real target shell; it is not evidence of native window/GPU/real agent image or SSH passes.
+
+`bash_preserves_prompt_state_without_a_user_debug_trap_over_a_real_pty` adds scalar/array prompt regression coverage without a user `DEBUG` action. This fix ran no tests, builds, lint, or formatting; the existing Linux Bash 5.2.21 `prompt lost $_` failure record stands only as pre-fix evidence, not as a post-fix pass.
+
+
+<a id="what-it-reports"></a>
+## What it reports
+
+| Signal | Sequence | Used for |
+|---|---|---|
+| Prompt start / input start | `OSC 133;A`, `133;B` | The [prompt layer](/en/terminal/prompt/): suggestions, completion, multi-line editing |
+| Command submitted | `OSC 133;C` | Telling that a command is running; agent detection on Windows, where ConPTY provides no foreground process group |
+| Command finished, with exit code | `OSC 133;D` | "Finished after 42 s" notifications, failure marks in [history](/en/terminal/history/) |
+| Working directory | `OSC 7` | Opening new tabs and splits in the right place, the sidebar's repository grouping, git branch display |
+| Editing mode (vi / emacs) | `OSC 133;V` | Keeping lyrel's key handling consistent with your shell mode |
+| Window title | `OSC 0` | Tab titles. Set only for PowerShell — zsh, bash, and fish already set their own titles, and lyrel reads what they print |
+
+The command start/end marks lyrel injects carry an `;aid=lyrel` attribution attribute, e.g.
+`OSC 133;C;omp;aid=lyrel` and `OSC 133;D;0;aid=lyrel`.
+Only these boundaries may update Windows's shell-command recognition basis; generic `OSC 133` output blocks a TUI emits itself, or replays of historical output,
+do not clear the icon of an agent still running. The attribute distinguishes protocol origins; it is not a security credential.
+Newly created shell panes load the new injection scripts after an update; already-running shells are never rewritten or restarted automatically.
+
+The daemon's foreground facts are maintained by the private `PaneFacts` in `crates/lyrel-core/src/daemon/pane/facts.rs`;
+`facts/output_marks.rs` interprets shell/agent marks, directories, and titles, `facts/reader.rs`
+holds the parse state and sampling cadence of the single output stream, and `facts/probes.rs` handles platform process observation.
+PTY and native SSH output enter fact conversion in the same order; pane clients receive ordered state frames, and machine clients
+read the changed facts. Facts still use the original pane-state lock — no separate lock or async output consumer is created for sampling;
+machine facts are published only after that lock is released. Shell launch injection and bounded replay remain with the original `launch` and `replay` modules.
+OSC titles and directories in output are parsed once, land in pane state, and only then is the batch of raw output broadcast to clients;
+after the following completion mark arrives, an immediate pane-list query shows the same batch of titles and directories — no extra polling round needed.
+Machine-tree notifications, foreground running state, and the periodic/prompt-triggered agent, remote-context, and directory probes all run after the output broadcast,
+so those bytes never wait on the slow paths. The Host locality check needed for image reception still happens before parsing; shell/agent marks
+still go through foreground-prompt suppression and the original remote-history scoping rules — publishing titles/directories early bypasses none of that.
+`osc_title` is maintained separately from the live-probed foreground-process `title`; OSC updates never replace foreground process metadata.
+Plain output with no OSC title/directory update skips the early-landing pane-state lock, fact application, and machine-tree publication;
+a title reset `Some("")` still counts as a real update. The existing fact-observation path after output is unchanged.
+
+The near-end shell, nested programs, and the remote prompt are not the same fact: a prompt forwarded by a foreground program cannot enable the near-end editor, but the mark's own prompt reading still tells whether the remote side is busy. Every switch of remote context clears the old directory and integration proof; a new remote context in the same output batch lands first, and only then is its first prompt recorded. Permission for indirect image files/shared memory must still re-prove Host locality at the receiving boundary; a cached process group or remote UI context alone never grants local file read access.
+
+Platform verification must be recorded separately: macOS's directory fallback relies on the PTY foreground process group and `proc_pidinfo`,
+Linux on readable `/proc/<pid>/cwd` and argv; both real-argv scenarios need `bash` and a local PTY.
+Windows ConPTY has no equivalent foreground process group/directory fallback — agent recognition relies on shell
+command marks carrying `aid=lyrel`, and the title fallback uses a local process snapshot; a Windows green does not prove the Unix probes verified.
+Real native SSH and nested-SSH locality scenarios additionally need an isolated remote host, a verified host key, and the matching shell —
+local paths or plain mark fixtures must not stand in for remote run evidence.
+
+<a id="what-turns-off-without-it"></a>
+## What turns off without it
+
+The Lyrel prompt editor needs the shell to report the current prompt. Without a valid report, Lyrel's ghost-text suggestions, completion menu, and fuzzy history search do not take over input.
+
+Command-finish notifications and failure marks need reliable command boundaries and exit codes. Directory tracking can use the foreground-process probing supported on the corresponding platform.
+
+The working-directory fallback deserves a closer look, because it is not available everywhere. Where lyrel can see a pane's processes, it instead reads the foreground process's own working directory — including local panes on macOS or Linux, and panes in remote workspaces, where the host's `lyrel-server` does the reading. This is polling, not active reporting: it samples only while the pane produces output, at most twice per second, so after a `cd` the displayed directory may not update until the pane prints again. **Windows** local panes and panes connected to an **SSH host** have no fallback at all — the process table on the far side of `ssh` cannot be read, so if the shell does not report its directory, the pane keeps showing the last reported one.
+
+<a id="shells-you-start-yourself"></a>
+## Shells you start yourself
+
+Injection happens when the pane's shell *starts*. Typing `zsh` at a bash prompt — or `bash`, `sh`, `docker exec … sh` — makes the second shell a new process started by your shell, not by lyrel. It emits no prompt marks and no `OSC 7`, and the pane keeps showing the directory the outer shell last reported until you exit back to it.
+
+On your own machine this usually goes unnoticed, because prompt frameworks report the directory themselves: oh-my-zsh does it via `omz_termsupport_cwd` in `lib/termsupport.zsh`. **Over SSH it is different.** When `SSH_CLIENT` or `SSH_TTY` is set, that file returns early, so on a remote host a zsh you started by hand reports no directory at all, and lyrel cannot report it on its behalf.
+
+To give that shell integration, make it the shell lyrel starts:
+
+- **Remote host.** lyrel asks the host for `$SHELL` on connect and bootstraps that shell, so switch with `chsh -s /bin/zsh` and reconnect. Setting a login script that runs `zsh` under **Advanced → Session** does *not* achieve this — those lines are typed into the session after the shell has already started, so like any other manual start they only create nesting. `exec zsh` in `.bashrc` does not work either: it replaces the process lyrel already set up.
+- **Local panes.** Set **Settings → Terminal → Shell → Program** (or `shell` in the [configuration](/en/reference/configuration/)) and leave **Arguments** empty — arguments you supply turn injection off.
+
+[If the file panel stopped following the nested shell's directory changes →](/en/reference/troubleshooting/#the-directory-stopped-following-my-shell)
+
+<a id="per-pane-history"></a>
+## One history per pane
+
+With `per_pane_history` enabled, this feature also depends on the integration to work. The integration runs *after* your own rc files — which is exactly what makes the feature possible: `$HISTFILE` is yours to set and can point anywhere, and nothing outside the shell can know where it points before that.
+
+The exact sequence: the pane's private file is first seeded with your real history so it does not start blank; how much was seeded is recorded; `$HISTFILE` is then repointed; and finally, when the pane closes, everything after that mark is merged back.
+
+[More about history →](/en/terminal/history/#one-history-or-one-per-pane)
+
+<a id="remote-shells"></a>
+## Remote shells
+
+For remote workspaces or SSH panes, the same scripts are sent through the connection at login, so remote panes report working directories, exit codes, and prompt marks just like local ones. To turn this off for a specific host, go to that profile's **Advanced → Session**.

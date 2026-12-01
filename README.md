@@ -24,17 +24,17 @@
 
 Shell 和窗格由后台服务器管理，而不是窗口。以下所有特性都建立在这一点之上。
 
-- **持久会话**：退出应用后，后台服务器继续运行 Shell。机器重启后，Lyrel 恢复已保存的布局，在其中启动新 Shell。文字历史与智能体会话的恢复条件见[核心概念](docs/getting-started/concepts.mdx#what-survives-what)。
+- **持久会话**：退出应用后，后台服务器继续运行 Shell。机器重启后，Lyrel 恢复已保存的布局，在其中启动新 Shell。文字历史与智能体会话的恢复条件见[核心概念](https://dlivxpr.github.io/lyrel/getting-started/concepts/#what-survives-what)。
 - **智能体感知**：识别 omp、Kimi Code、pi、OpenCode 2.x、Hermes 和 Antigravity CLI。其他程序仍可在普通 Shell 中运行。
 - **可由智能体编排** — 一个智能体可以为另一个智能体打开窗格、交接任务、等待并读取结果，无论 GUI 是否运行
 - **编辑器级输入** — 建议、补全、高亮、历史搜索，无需安装插件
 - **远程开发** — 通过原生 SSH 协议栈工作，文件、仓库、窗格和 git 数据均保留在远程机器上
-- **原生 Markdown 文档**：`.md`/`.markdown` 默认使用独立维护的 Zorite-derived 编辑器，live/source 共用文档与撤销历史；`.mdx` 仅编辑源码，不执行组件。文件、图片与相对链接归文档所属 Host，保留编码/BOM 与逐行行尾。行为、依赖及尚未验收的组合见[编辑器说明](docs/window/side-panel.mdx#markdown-editor-design)；MIT 源码与字体归属见[完整许可证](LICENSE)。
+- **原生 Markdown 文档**：`.md`/`.markdown` 默认使用独立维护的 Zorite-derived 编辑器，live/source 共用文档与撤销历史；`.mdx` 仅编辑源码，不执行组件。文件、图片与相对链接归文档所属 Host，保留编码/BOM 与逐行行尾。行为、依赖及尚未验收的组合见[编辑器说明](https://dlivxpr.github.io/lyrel/window/side-panel/#markdown-editor-design)；MIT 源码与字体归属见[完整许可证](LICENSE)。
 
 <a id="install"></a>
 ## 安装
 
-lyrel 的独立初版版本为 **0.1.0**。从 [**Releases**](https://github.com/dlivxpr/lyrel/releases) 获取 stable 安装包及 `checksums.txt`，可用资产以对应版本页面为准。macOS 包暂时采用 ad-hoc 签名，未经 Developer ID 签名或 Apple 公证；升级后仍可能需要重新授予系统权限，身份与更新限制见[更新文档](docs/reference/updates.mdx)。Windows 包未签名。桌面端仅支持 macOS、Windows；缺少 lyrel 安装包时，不应回退到上游下载安装包。Linux 保留 `lyrel-core`、`lyrel-server` 和 CLI，Windows／macOS 桌面连接 Linux 的远程开发与 WSL 不受此调整影响。
+lyrel 的独立初版版本为 **0.1.0**。从 [**Releases**](https://github.com/dlivxpr/lyrel/releases) 获取 stable 安装包及 `checksums.txt`，可用资产以对应版本页面为准。macOS 包暂时采用 ad-hoc 签名，未经 Developer ID 签名或 Apple 公证；升级后仍可能需要重新授予系统权限，身份与更新限制见[更新文档](https://dlivxpr.github.io/lyrel/reference/updates/)。Windows 包未签名。桌面端仅支持 macOS、Windows；缺少 lyrel 安装包时，不应回退到上游下载安装包。Linux 保留 `lyrel-core`、`lyrel-server` 和 CLI，Windows／macOS 桌面连接 Linux 的远程开发与 WSL 不受此调整影响。
 
 | | | |
 |---|---|---|
@@ -70,9 +70,9 @@ lyrel 的独立初版版本为 **0.1.0**。从 [**Releases**](https://github.com
 | Antigravity CLI | `agy` | 1.5.15 |
 
 omp 与 pi 是独立产品。Kimi Code 不接管归档产品数据；OpenCode 只维护 2.x 接口，不新增每次启动前的强制版本拦截。
-各项能力、限制和实际运行证据以[智能体概览](docs/agents/overview.mdx)及[会话操作](docs/agents/sessions.mdx)为准。
+各项能力、限制和实际运行证据以[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/)及[会话操作](https://dlivxpr.github.io/lyrel/agents/sessions/)为准。
 
-退役项的旧设置和快捷键不再生效，不映射为其他智能体；已有进程只失去专属身份，不因名单缩减而被终止。lyrel 不自动扫描或清理用户目录中的旧 hooks，不升级全局智能体、不删除账号或历史。[人工清理与升级边界](docs/agents/overview.mdx#retired-hooks)说明如何逐项核对 lyrel 归属。
+退役项的旧设置和快捷键不再生效，不映射为其他智能体；已有进程只失去专属身份，不因名单缩减而被终止。lyrel 不自动扫描或清理用户目录中的旧 hooks，不升级全局智能体、不删除账号或历史。[人工清理与升级边界](https://dlivxpr.github.io/lyrel/agents/overview/#retired-hooks)说明如何逐项核对 lyrel 归属。
 
 这些智能体都不会被包装或代理 — 你启动的就是智能体本身，
 它在普通 PTY 中运行，保留自身的界面。通过包装脚本启动的智能体，
@@ -84,11 +84,13 @@ omp 与 pi 是独立产品。Kimi Code 不接管归档产品数据；OpenCode �
 <a id="documentation"></a>
 ## 文档
 
-完整文档位于 [**`docs/`**](docs/)：
-[项目架构](docs/reference/architecture.mdx) ·
-[键盘快捷键](docs/reference/keyboard-shortcuts.mdx) ·
-[config.json](docs/reference/configuration.mdx) ·
-[CLI 参考](docs/cli/reference.mdx)。面向智能体的 CLI 接口也记录在
+完整双语文档位于 [**Lyrel 文档站**](https://dlivxpr.github.io/lyrel/)（[English](https://dlivxpr.github.io/lyrel/en/)），源码位于 [`website/`](website/)。`docs/` 保留内部工程文档。
+
+
+[项目架构](https://dlivxpr.github.io/lyrel/developers/architecture/) ·
+[键盘快捷键](https://dlivxpr.github.io/lyrel/reference/keyboard-shortcuts/) ·
+[config.json](https://dlivxpr.github.io/lyrel/reference/configuration/) ·
+[CLI 参考](https://dlivxpr.github.io/lyrel/cli/reference/)。面向智能体的 CLI 接口也记录在
 [skills/lyrel/SKILL.md](skills/lyrel/SKILL.md) 中。
 
 使用以下命令安装技能：

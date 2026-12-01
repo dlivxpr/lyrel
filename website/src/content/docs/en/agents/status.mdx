@@ -1,0 +1,74 @@
+---
+title: "Status and notifications"
+description: "Install integrations, recognize waiting states, and send context."
+sidebar:
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Agent integrations let Lyrel distinguish “still working” from “waiting for you” instead of inferring either from an unchanged screen.
+
+<a id="installing-the-hooks"></a>
+## Installing integrations
+
+In **Settings → Integrations**, select a machine, then install, update, or uninstall the integrations you need. Supported behavior depends on the native version; use the diagnostics shown in the interface.
+
+- omp, Kimi Code, pi, OpenCode, Hermes, and Antigravity each have their own native integration.
+- Installation only modifies Lyrel-owned extensions or named entries, preserving other user configuration.
+- Hermes also requires enabling the Lyrel plugin through its native CLI after installation.
+- Remote integrations write to the selected remote Host, never accidentally to the desktop.
+- “Files installed” does not mean “runtime loaded”; missing events do not prove a task is finished.
+
+<Aside type="note">
+These integrations only affect sessions inside Lyrel, not the same agents running in other terminals.
+</Aside>
+
+<a id="the-status-dot"></a>
+## Status dots
+
+| State | Meaning |
+|---|---|
+| Blue `working` | Working |
+| Amber `waiting` | Waiting for permission, an answer, or other human input |
+| Neutral `done` | The turn ended; **this does not imply success** |
+| No dot `idle` | No turn has started |
+
+Results can further distinguish success, failure, interruption, and rejection. Inspect states with `lyrel agents`, or wait for them in scripts with [`lyrel wait`](/en/agents/orchestration/).
+
+<a id="program-status"></a>
+## General program status
+
+Programs without a dedicated integration can report `idle`, `working`, `done`, `blocked`, `error`, or `clear` through OSC 7501. These records are separate from agent hooks and ordinary shell exit status.
+
+`blocked` only means the program says it is waiting. It does not mean you granted permission, answered a question, or allowed Lyrel to take over. Program text is displayed as untrusted plain text, never converted into UI commands or credential prompts.
+
+<a id="notifications"></a>
+## Notifications
+
+**Settings → General → Notifications** controls agent-waiting and turn-finished notifications. By default, notifications appear when the window is unfocused so they do not interrupt the pane you are reading.
+
+Ordinary command notifications use shell-reported exit facts. Nonzero codes show failure; missing codes show unknown instead of assuming success.
+
+Programs can also request desktop notifications through OSC 9, 99, or 777. Duplicate events are reconciled with native integrations.
+
+<a id="the-tray-icon"></a>
+## Tray icon
+
+The tray/menu-bar icon summarizes agents needing attention. Its menu can jump to the corresponding pane or adjust notification policy. Disable it in **Settings → General → Show tray icon**.
+
+## Jump to an agent needing attention
+
+Press <kbd>⌘ ⇧ U</kbd> (Windows: <kbd>Ctrl ⇧ U</kbd>), or run **Agent: Jump to next agent needing attention**. Repeat to cycle through waiting and unread finished turns without creating new sessions.
+
+<a id="sending-an-agent-some-context"></a>
+## Sending context
+
+Run these commands in Search Everywhere:
+
+| Command | Content |
+|---|---|
+| **Agent: Send selection** | Current terminal selection |
+| **Agent: Send Git diff for review** | Current repository's `git diff` |
+
+If no running coding agent is recognized, Lyrel explains that and does not send the content to a plain shell.

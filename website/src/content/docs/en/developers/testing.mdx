@@ -1,0 +1,78 @@
+---
+title: Testing & Verification
+description: Unit test placement, PTY/SSH fixtures, native glyph main-thread constraints, CI layering, and the zero-warning bar.
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This page explains Lyrel's test layout and delivery gates: what verification a change needs, which layer a test belongs to, and which constraints cannot be bypassed. For build entry points and platform prerequisites, see [Building & Development](/en/developers/building/).
+
+## Test placement and isolation
+
+- Ordinary desktop unit tests live in libraries (`--lib`); a zero-test `--bin lyrel-app` result is not behavioral evidence. GUI tests use `#[gpui_kit::test]` / `TestAppContext`; async integration uses `#[tokio::test]`.
+- Configuration, sockets, and child processes must be isolated: integration tests use the real binaries from `CARGO_BIN_EXE_*`, `tempfile::TempDir`, isolated socket/config directories, and child-process cleanup; GUI tests call `pin_test_config_dir()` from `lyrel-ui-base` before writing configuration.
+- Pick the smallest relevant checks and real-run scenarios for the change; do not run the whole workspace by default. Documentation-, rule-, or Skill-only changes check their references and behavioral boundaries without starting unrelated product builds.
+- Behavior changes also require running the affected paths for real, keeping the commands, exit codes, and key logs.
+
+## The zero-warning bar
+
+Cargo checks, builds, and tests on the current checkout are delivered warning-free; every pre-existing warning needs an individual justification. When a runtime, platform, or external tool is missing, do not skip and then claim full passage — report the commands actually run with their exit codes, and distinguish ran / skipped / missing-prerequisite / unverified.
+
+## Test commands
+
+| Purpose | Command |
+| --- | --- |
+| Desktop library tests | `cargo test --locked -p lyrel -p lyrel-ui-base -p lyrel-terminal -p lyrel-workbench-editor --lib` |
+| Sync wire/Host protocol | `cargo t-protocol` |
+| core / CLI E2E | `cargo test --locked -p lyrel-core` / `cargo test --locked -p lyrel-cli --test cli_e2e` |
+| Text codec / document format engine | `cargo test --locked -p lyrel-document --no-default-features` / `cargo test --locked -p lyrel-document --all-features` |
+| Desktop updater tests | `cargo test --locked -p lyrel-updater` |
+| Native Markdown / terminal | `cargo test --locked -p lyrel --features native-markdown-tests --test native_markdown` / `... --test native_terminal` |
+| Full-workspace tests | `cargo test --workspace --locked` |
+
+On Windows, replace `cargo test` with `pwsh scripts/cargo-windows.ps1 test ...`; the `t-*` aliases in `.cargo/config.toml` (`t-check`, `t-protocol`, `t-core`, `t-lib`, `t-editor`, `t-cli`, `t-native-md`, `t-native-term`) wrap the common feature combinations. Native glyph tests keep their OS main-thread constraint (next section) and must not move back into libtest workers.
+
+## The native glyph consumers' main-thread constraint
+
+`native_markdown` and `native_terminal` are `harness = false` targets (behind the non-default `native-markdown-tests` feature): the process `main` creates and holds the native platform on the OS main thread (`current_platform(false)`). They cannot move back into libtest workers — neither macOS AppKit nor the Windows font platform may be initialized on a test worker thread. Windows' `current_platform(true)` is a Noop font and cannot substitute for DirectWrite evidence.
+
+- The test-support feature must not grow into a default product feature; ordinary tests with `--no-fail-fast` do not replace the standalone native targets.
+- Each consumer uses its own `TestAppContext` and the real workbench lifecycle; unknown exact selectors and zero-match substring filters exit with code `2` — that is not a pass.
+- These consumers do not replace GPU real-window, system IME, or real SSH acceptance.
+
+## PTY and SSH test fixtures
+
+`lyrel-test-support` is the standalone GPUI-free fixture package: real PTY/protocol producers, native-SSH fixtures, and the lightweight `lyrel-graphics-fixture` daemon/PTY producer process. Packages reuse it as a dev-dependency; it links no GUI and ships in no release.
+
+- Before full desktop tests you can prebuild the fixture process: `cargo build --locked --workspace --features native-markdown-tests,test-support --bin lyrel-graphics-fixture` (via the wrapper on Windows). Ordinary single-package tests build it on demand under a lock when missing or stale; when a custom Cargo target directory cannot be auto-detected, point `LYREL_GRAPHICS_FIXTURE_BIN` at the actual exe — the tests still verify source identity.
+- Real-terminal PTY regressions under a non-standard Git Bash install (e.g. Scoop) need `LYREL_TEST_GIT_BASH` set to the real `bash.exe` path for that test process; a nonexistent path fails instead of switching shells.
+- The real-SSH integration targets `native_ssh_graphics`, `native_ssh_lifecycle`, and `native_ssh_surface` require `lyrel-server`'s `native-ssh-tests` feature, an explicit test target, and `--ignored`; prerequisites are in the [SSH documentation](/en/remote/ssh/). For ordinary headless tests, select features per the installation guide and avoid `--all-features` compiling those three targets; networked and real SSH/LSP ignored cases run explicitly only when their prerequisites exist.
+- The shared `Host` contract tests live in `crates/lyrel-core/src/host/conformance.rs`, enabled by `cfg(test)` or `test-support`. `lyrel-server`'s `insights_conformance` verifies skills and statistics through `lyrel-insights`' public interface: every platform runs the local adapter, and Unix additionally runs the real `lyrel-server --stdio`.
+
+## nextest and the harness=false boundary
+
+CI runs libtest targets under cargo-nextest (one process per test, per-test timeouts), configured in `.config/nextest.toml`: both the default and `ci` profiles use `retries = 0` and `fail-fast = false`, with slow tests warned at 120 seconds and terminated after three periods. No test is proven flaky, so retries are not broadly relaxed.
+
+<Aside type="note">
+nextest runs libtest targets only: the `harness = false` `native_markdown`, `native_terminal`, and `cli_e2e` are excluded via `-E 'not binary(...)'` and then executed individually with `cargo test --test <name>`. Adding a new harness=false target requires adding it to that exclusion list in the same change — otherwise nextest fails because the binary does not support `--list` (fail closed). Doctests do not run under nextest; CI keeps a separate `cargo test --doc` so documentation examples cannot quietly become zero tests.
+</Aside>
+
+## CI layering
+
+The structure of `.github/workflows/ci.yml`:
+
+1. **preflight**: change classification (`ci-changes.cjs`), `cargo fmt --check`, the Host boundary, the `workspace-graph.cjs` production dependency graph, the `.github/scripts/*.test.cjs` automation regressions, and actionlint plus script syntax checks. Heavy jobs do not start when preflight fails; documentation-only PRs keep preflight alone.
+2. **build & test**: a matrix driven by the classification. Windows/macOS compile and run the desktop and headless test graphs (uniformly with `native-markdown-tests,test-support`), Linux runs the headless workspace; the native targets and the CLI E2E execute separately. Windows additionally runs the ConPTY wrapper checks and the static-CRT assertion.
+3. **Server artifacts**: at the full tier, static musl (x86_64/aarch64) and macOS (aarch64) servers are built and checked for static/self-contained linkage; only trusted main pushes upload artifacts.
+4. **release-validation**: release-process changes are actually compiled, packaged, and verified at `scope=full`, with no publish permissions.
+
+Draft PRs run only the Windows + Linux fast tier by default; Ready for Review or the `ci:full` label restores the full three-platform gate. CI passes `--locked` everywhere: lockfile drift fails on the PR instead of landing on contributors' trees. CI disables incremental compilation to shrink the cache archive; per-test timeouts and the no-cache-on-failure policy are unchanged.
+
+## Honest acceptance boundaries
+
+- A Windows pass does not substitute for Unix; CI, headless runs, and screenshots do not replace native UI, SSH, Chinese IME, installation, and online-update acceptance. Many server integration cases are `cfg(unix)`-gated.
+- Desktop interaction verification prefers background window automation; request foreground authorization only when focus is genuinely required or background automation cannot complete the scenario.
+- Changes to the terminal output hot path must preserve the hidden-pane notification gating: invisible output must not trigger whole-window redraws, and the gating must be re-verified after such changes.
+- Report the actual commands, exit codes, and key logs; test counts and acceptance records from historical tickets stay in their original records and are not claims that the current source has been re-accepted. The [#258 verification boundary](/en/developers/architecture/#spec-258-acceptance) at the end of the architecture page is an example of this kind of record.

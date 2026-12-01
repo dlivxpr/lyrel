@@ -1,0 +1,83 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+const copy = {
+  zh: {
+    eyebrow: '从这里开始',
+    heading: '三步开始使用。',
+    steps: [
+      {
+        num: '1',
+        title: '安装 Lyrel',
+        body: '提供 macOS (Apple Silicon) 与 Windows (x86_64) 原生构建；Linux 提供 headless server 与 CLI。',
+        linkText: '安装说明 →',
+        href: '/getting-started/installation/',
+      },
+      {
+        num: '2',
+        title: '完成首次配置',
+        body: '花几分钟调好默认 shell、字体、主题与快捷键，之后的工作都会顺手很多。',
+        linkText: '首次启动 →',
+        href: '/getting-started/first-launch/',
+      },
+      {
+        num: '3',
+        title: '了解核心概念',
+        body: '工作区、标签页、窗格，以及在背后托住所有会话的 Session Daemon。',
+        linkText: '核心概念 →',
+        href: '/getting-started/concepts/',
+      },
+    ],
+  },
+  en: {
+    eyebrow: 'Start here',
+    heading: 'Up and running in three steps.',
+    steps: [
+      {
+        num: '1',
+        title: 'Install Lyrel',
+        body: 'Native builds for macOS (Apple Silicon) and Windows (x86_64), plus headless server and CLI on Linux.',
+        linkText: 'Installation →',
+        href: '/getting-started/installation/',
+      },
+      {
+        num: '2',
+        title: 'Set it up',
+        body: 'Five minutes of settings that pay for themselves: shell, font, theme, and keybindings.',
+        linkText: 'First launch →',
+        href: '/getting-started/first-launch/',
+      },
+      {
+        num: '3',
+        title: 'Learn the core model',
+        body: 'Workspace, tab, pane — and the Session Daemon underneath that keeps everything alive.',
+        linkText: 'Core concepts →',
+        href: '/getting-started/concepts/',
+      },
+    ],
+  },
+}[locale];
+---
+
+<section class="lh-section">
+  <div class="lh-section-head">
+    <p class="lh-eyebrow">{copy.eyebrow}</p>
+    <h2 class="lh-h-display">{copy.heading}</h2>
+  </div>
+  <div class="lh-steps">
+    {copy.steps.map((step) => (
+      <a class="lh-step-card" href={homeHref(locale, step.href)}>
+        <span class="lh-step-num">{step.num}</span>
+        <span class="lh-step-title">{step.title}</span>
+        <span class="lh-step-body">{step.body}</span>
+        <span class="lh-step-link">{step.linkText}</span>
+      </a>
+    ))}
+  </div>
+</section>

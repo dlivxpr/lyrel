@@ -1,0 +1,32 @@
+---
+title: Reference
+description: Configuration keys, keyboard shortcuts, shell integration, updates, privacy, and troubleshooting.
+sidebar:
+  label: Overview
+  order: 0
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+The Reference section collects documentation you consult for exact behavior: configuration keys, default shortcuts, shell integration, updates, privacy boundaries, and troubleshooting.
+
+<CardGrid>
+  <Card title="Configuration" icon="setting">
+    `config.json` locations, precedence overrides, and every configuration key. [Open configuration →](/en/reference/configuration/)
+  </Card>
+  <Card title="Keyboard Shortcuts" icon="forward-slash">
+    Default keybindings for windows, tabs, splits, terminal, and editor. [Open shortcuts →](/en/reference/keyboard-shortcuts/)
+  </Card>
+  <Card title="Shell Integration" icon="laptop">
+    How shell hooks power working-directory tracking, command boundaries, and prompt features. [Open integration →](/en/reference/shell-integration/)
+  </Card>
+  <Card title="Updates" icon="download">
+    Release feeds, integrity checks, and Windows / macOS update flows. [Open updates →](/en/reference/updates/)
+  </Card>
+  <Card title="Privacy & Permissions" icon="padlock">
+    Local data paths, network boundaries, and OS permission usage. [Open privacy →](/en/reference/privacy/)
+  </Card>
+  <Card title="Troubleshooting" icon="warning">
+    Session recovery, connection diagnostics, rendering, and log inspection. [Open troubleshooting →](/en/reference/troubleshooting/)
+  </Card>
+</CardGrid>

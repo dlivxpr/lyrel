@@ -1,0 +1,61 @@
+---
+title: "Diffs"
+description: "Open diffs from the sidebar or the panel, and choose between side-by-side, unified, and Content-Aware views."
+sidebar:
+  order: 2
+---
+
+<a id="opening-one"></a>
+## Opening a diff
+
+| Entry point | Action |
+|---|---|
+| Sidebar | Click a row's `+N −M` counts |
+| Source control | Choose **Open Changes** on a file, or click the row |
+| History | Click a file in a commit's detail view |
+
+The diff view docks beside the terminal, taking the same column as an opened file, so the pane you were reading stays on screen. Press <kbd>Esc</kbd> to close the diff view; the two buttons at the end of the title bar — the same "Dock / Fill" toggle as for opened files — let the diff view fill the entire window.
+[Learn more about that column →](/en/window/side-panel/#where-it-opens)
+
+<a id="side-by-side-or-unified"></a>
+## Choosing a diff view
+
+Next to the Dock/Fill buttons, choose **Side by Side**, **Unified**, or **Content-Aware**. Side by Side is the default, and the choice is saved as `diff_view` in `config.json`.
+
+Content-Aware keeps syntax highlighting on consecutive code lines and marks added, deleted, modified, and moved ranges in different colors. Long unchanged stretches are collapsed.
+
+Click an **Unchanged** line to expand context. Use the title-bar arrows or <kbd>N</kbd>/<kbd>P</kbd> to jump to the next/previous change. The arrows next to a moved line jump to where the same code was before and after the move. Long lines wrap, and the two side-by-side columns still align line by line.
+
+Toggle **Minimal** and **Full** in the title bar to adjust the coloring scope immediately. The default, Minimal, focuses on semantic changes. Full also marks changes to brackets, separators, and indentation. This preference is saved as `diff_content_preset`. Drag-selecting and copying in either column preserves the tabs from the source code, without line numbers and markers. Added files, deleted files, and the narrower Content-Aware view use a single column.
+
+Content-Aware supports Rust, JavaScript, TypeScript/TSX, Python, Go, C, C++, C#, Java, CSS, HTML, Bash, Kotlin, Lua, PHP, Ruby, Scala, SQL, Swift, JSON, TOML, YAML, and more, and can also read UTF-16/UTF-32 text with a BOM. Unknown text is colored by word and fragment.
+
+### Viewing image differences
+
+In the Content-Aware view, expand an image to see both versions side by side with change boxes. **Changed Regions** zooms both sides to the corresponding spots in sync, and you can step through them one by one. **Diff Heatmap** shows pixel changes as brightness. **Overlay** lets you adjust the opacity of the new version. **Swipe** drags a divider line, and you can also focus the canvas and move it with the Left/Right arrow keys.
+
+GIF and WebP animations are aligned by frame content. Each side shows its original frame count and per-loop duration.
+
+SVG can switch between **Code** and **Visual**. The visual preview loads no external resources, and the source diff remains available when rendering fails. PDF lists changed pages and the count of unchanged pages within the first 200 pages; view thumbnails in the **Grid** and click a page to compare the two versions.
+
+### Viewing archives and fonts
+
+Expand ZIP, EPUB, Office Open XML, JAR, TAR, or TAR.GZ to see added, removed, and modified members. Select a text member for an inline diff, an image member for a visual diff, or a nested archive to keep exploring its members.
+
+Expand TTF, OTF, WOFF, or WOFF2 to see changes in font names, metrics, and glyphs. The **Grid** shows changed glyphs, and clicking a glyph opens a visual comparison. At most 500 changed glyphs are previewed.
+
+<a id="what-it-shows"></a>
+## What it shows
+
+- Every changed file with its status and `+N −M` counts
+- A content preview of **untracked files** up to 4 MB; beyond that, the card reports a read failure instead of showing a silently truncated file
+- When the diff is opened from history, the files of that commit
+
+Two limits keep large diffs from turning into long waits:
+
+| Limit | Value | Behavior |
+|---|---|---|
+| Files rendered | 300 | *"…and N more changed files — run git diff in the terminal to see them."* |
+| Auto-collapse line threshold | 400 lines per file | Large files start collapsed; expand the ones you care about |
+
+When either limit is hit, the overlay says so explicitly — nothing is ever omitted silently.

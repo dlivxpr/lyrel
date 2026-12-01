@@ -21,7 +21,7 @@ lyrel 不设用户账号，不包含遥测、分析或广告追踪，也不出�
 - **GitHub 面板。** 使用该面板时，应用向 GitHub API 请求当前仓库的信息。已登录时使用 `GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth token` 提供的令牌，不单独保存该凭据。
 - **用户运行的程序。** shell、coding agent 和其他在终端中运行的程序有各自的网络行为与隐私政策，不属于 lyrel 的遥测。
 
-详细的数据存储位置与权限说明见 [隐私与权限](docs/reference/privacy.mdx)。
+详细的数据存储位置与权限说明见 [隐私与权限](https://dlivxpr.github.io/lyrel/reference/privacy/)。
 
 ## 政策变更
 

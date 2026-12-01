@@ -1,0 +1,77 @@
+---
+title: "远程工作区"
+description: "让远端机器托管文件、Git、窗格与会话。"
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+普通 SSH 窗格只运行远端 Shell；**远程工作区**让远端 `lyrel-server` 提供整个工作区。文件和仓库留在原机器，不会自动同步到桌面。
+
+<a id="connecting"></a>
+## 连接
+
+1. 按 <kbd>⌘ ⇧ N</kbd>，或在工作区切换器（<kbd>⌘ ⇧ O</kbd>）中选择**新建工作区**。
+2. 选择本机、已保存的 SSH 主机、`~/.ssh/config` 别名或 Windows 的 WSL 发行版。
+3. 首次安装时核对目标路径、版本、来源和 SHA-256，再明确批准。
+4. 打开工作区；之后会与本机工作区一起显示在切换器中。
+
+连接使用既有 SSH 配置、系统凭据和跳板主机。状态栏显示连接与重连状态，资源指标来自工作区所属主机，不使用本机数值代替。
+
+<a id="what-gets-installed"></a>
+## 安装内容
+
+| 项目 | 说明 |
+|---|---|
+| Unix／WSL | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
+| Windows OpenSSH | 用户 `AppData\Local\lyrel\bin\` 下的 server 与配套 ConPTY |
+| 权限 | 安装到用户目录，无需 sudo |
+| 支持主机 | Linux x86-64／aarch64、Apple 芯片 macOS、x64 Windows OpenSSH |
+
+优先使用客户端随包资产；缺少时才从本项目对应 Release 下载。下载和上传必须校验 SHA-256 与实际 control／pane 协议，缺包或校验失败会停止，不选择其他平台资产。
+
+当前组合为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
+
+<a id="reattaching"></a>
+## 重连与接管
+
+远端会话由远端 daemon 持有，关闭本机窗口不会结束它们。网络恢复后自动重连，布局与存活 pane 保持原身份。
+
+如果另一客户端已接管工作区，界面会显示原因，不会争抢控制。需要主动接管时选择 **Take Back**。
+
+恢复期间的旧结果不会覆盖你后来创建的标签页或布局修改；明确关闭与暂时未重建是不同的状态。
+
+<a id="deleting-a-profile"></a>
+## 删除 SSH 配置
+
+删除配置会一并移除其钥匙串凭据和本地工作区条目，确认框会显示数量。**远端机器上的会话不会因此被停止。**
+
+仍连接的条目会在断开后停止自动重连，可以重新配置主机后再次连接。
+
+<a id="keeping-the-server-current"></a>
+## 更新或重启远端 server
+
+协议不兼容时，Lyrel 会提供匹配的 server 更新。安装新程序不等于当前会话已经切换过去。
+
+<Aside type="caution">
+**更新正在使用的 server 或重启 server 会结束它托管的所有 shell、智能体和 SSH 会话。**布局可以恢复，但进程是新启动的。多人共用同一远端账户时尤其要先确认影响。
+</Aside>
+
+<a id="what-a-remote-pane-cannot-do"></a>
+## 限制
+
+- 文件树复制适合小文件；超大传输使用 [SFTP](/remote/sftp/)、`scp` 或 `rsync`。
+- 能力取决于远端 server 版本；缺失时会提示更新，不回退到本机路径。
+- 客户端本机原生 SSH pane 与远端工作区 pane 属于不同机器，即使数字 ID 相同也不混用。
+
+<a id="from-the-cli"></a>
+## CLI
+
+```bash
+lyrel machine ls
+lyrel -m devbox ls
+lyrel -m devbox run -- cargo test
+```
+
+`-m` 只使用本机 daemon **已经建立**的连接，不会自行拨号。先通过工作区切换器连接目标机器。

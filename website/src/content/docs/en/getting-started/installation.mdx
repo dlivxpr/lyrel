@@ -1,0 +1,93 @@
+---
+title: Installation
+description: Install on macOS or Windows, or build from source.
+sidebar:
+  order: 1
+---
+
+import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
+
+Download the matching package and checksums from [GitHub Releases](https://github.com/dlivxpr/lyrel/releases).
+
+<Tabs>
+  <TabItem label="macOS">
+
+Requires Apple Silicon and macOS 15 or later. Open `lyrel-<version>-macos-arm64.dmg` and drag **lyrel** to Applications.
+
+Current packages use ad-hoc signing, not Developer ID signing or Apple notarization. You may need to grant system permissions again after an upgrade.
+
+  </TabItem>
+  <TabItem label="Windows">
+
+Supports x86-64 Windows:
+
+- `lyrel-<version>-windows-x86_64-setup.exe`: installed edition with Start-menu entry and uninstaller.
+- `lyrel-<version>-windows-x86_64.zip`: portable edition; extract it and run `lyrel-app.exe`.
+
+The browser and draw.io previews require the system WebView2 Runtime. Terminals and ordinary files do not. Windows packages are not publisher-signed.
+
+  </TabItem>
+</Tabs>
+
+Linux provides the headless server and CLI only, not a desktop GUI or AppImage.
+
+### Portable data
+
+The ZIP edition uses `%APPDATA%\lyrel` by default. To keep settings and sessions beside the program, retain the bundled `.lyrel-portable` marker and adjacent `data` directory. Before migrating, choose **Quit and stop server** in the tray, then copy your existing configuration into `data`.
+
+Directory precedence is `--config-dir` → `LYREL_CONFIG_DIR` → portable `data` → the platform default. Portable mode does not prevent Start-menu entries or PATH changes.
+
+<a id="the-lyrel-command"></a>
+## The `lyrel` command
+
+Desktop packages include the CLI. Enable **Settings → Integrations → Install the lyrel command on PATH** to let the app configure the local PATH. It does not replace a same-named command from another source.
+
+macOS creates a symbolic link in a writable candidate directory. Windows adds the application directory to the user PATH. If the command is unavailable, see [CLI troubleshooting](/en/reference/troubleshooting/#lyrel-command-not-found).
+
+<a id="updating"></a>
+## Updating
+
+Check manually in **Settings → About**, or enable automatic checks and background downloads. Installation always requires confirmation.
+
+- **macOS:** a compatible update normally preserves the local daemon and sessions.
+- **Windows:** installation stops the daemon. Original processes end; the layout and history are restored to new shells.
+
+See [updates](/en/reference/updates/) for package selection, integrity checks, and proxies.
+
+<a id="building-from-source"></a>
+## Building from source
+
+Use stable Rust and the repository lockfile. On Windows, prepare the pinned ConPTY inputs first and always build through the wrapper:
+
+```powershell
+git clone https://github.com/dlivxpr/lyrel
+cd lyrel
+pwsh scripts/prepare-conpty.ps1
+pwsh scripts/cargo-windows.ps1 build --release --locked
+```
+
+macOS requires full Xcode and macOS SDK 26 or later:
+
+```bash
+git clone https://github.com/dlivxpr/lyrel
+cd lyrel
+source .github/scripts/select-macos-sdk.sh
+cargo build --release --locked
+```
+
+See [building and development](/en/developers/building/) for Linux package selection, dependencies, and tests. Source builds do not update themselves or replace the server of an installed copy.
+
+### Manual packaging in a dedicated worktree
+
+<Aside type="caution">
+Packaging scripts delete `dist/` in the current worktree. Run `.github/scripts/bundle-windows.ps1` or `bundle-macos.sh` only in a dedicated, disposable worktree. Package formats and release prerequisites are defined by those scripts and the release workflow.
+</Aside>
+
+<a id="uninstalling"></a>
+## Uninstalling
+
+- **macOS:** quit and stop the server before deleting the app. Remove its `lyrel` symbolic link if desired. `~/.config/lyrel` is not deleted automatically.
+- **Installed Windows edition:** use Add or Remove Programs. The default configuration directory is retained.
+- **Windows ZIP:** run `lyrel-app.exe --unregister-explorer-menu` if you registered that menu, quit and stop the server, then delete the extracted directory. Deleting portable `data` deletes the data inside it.
+
+Do not remove same-named files belonging to another installation or product.

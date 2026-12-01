@@ -1,0 +1,133 @@
+---
+title: "Side panel"
+description: "Info, files, Git, GitHub, browser, and editor."
+sidebar:
+  order: 5
+---
+
+Press <kbd>⌘ J</kbd> (Windows: <kbd>Ctrl ⇧ J</kbd>) to toggle the right panel. Click **+** to add tools and drag tabs to reorder them. Each workspace saves its own tools, order, and expanded state.
+
+<a id="browser"></a>
+## Browser
+
+Create an `http`/`https` page in **+ → Browser**, or open an HTML file from the file tree. Pages open in the document area and can dock or fill the window. Closing a detail does not remove it from the page list.
+
+Local and remote files are served through a read-only loopback service on their owning Host. A remote `localhost` is never interpreted as the desktop's own service.
+
+<a id="agent-previews"></a>
+## Agent previews
+
+```bash
+lyrel preview http://localhost:5173
+lyrel preview ./dist/index.html
+```
+
+The preview opens in the source pane's workspace. Only when you click **Share** and explicitly send does Lyrel capture a screenshot and return feedback with its path to the source agent pane. Changed pane or Host identities prevent a misdirected send.
+
+<a id="info"></a>
+## Info
+
+Shows the contextual pane's working directory, shell, SSH connection, Git branch and changes, and listening ports. Click a port to copy its address; local ports can open in the browser.
+
+<a id="session-history"></a>
+## Session history
+
+Browse supported agent histories by directory, search titles, and resume conversations. The directory follows the current pane by default, or you can select another worktree in the same repository. An exact session already open receives focus; a busy pane is never forcibly reused.
+
+<a id="activity-monitor"></a>
+## Activity monitor
+
+Inspect the current pane's process tree and its host's resource metrics. Filter by process name or PID, expand branches, and sort siblings by CPU or memory.
+
+Terminating a process lists the targets and requires confirmation. macOS and some native-SSH views are read-only. Unavailable metrics explain why rather than displaying a fabricated zero.
+
+<a id="files"></a>
+## Files
+
+- Click a file to open it in the editor; use the top field to filter names.
+- Ctrl/Cmd-click selects multiple items; Shift selects a range.
+- Copy files and directories through the context menu or Ctrl/Cmd+C and Ctrl/Cmd+V.
+- Deletion lists its targets and requires confirmation. Desktop drag-and-drop also copies files.
+
+Every operation runs on the pane's owning Host. Remote paths never go through the local filesystem; use [SFTP](/en/remote/sftp/) for large transfers.
+
+<a id="search"></a>
+## Content search
+
+Search the current directory in the Files tool. Results are grouped by file, and clicking a match opens its line and column.
+
+Case sensitivity, whole words, and Rust `regex` expressions are supported. Searches respect `.gitignore` and skip dotfiles, binaries, and files over 1 MiB. Result or time limits prompt you to narrow the query. Remote searches run remotely; use a remote workspace rather than a plain SSH pane.
+
+<a id="source-control"></a>
+## Source control
+
+Changes shows merge changes, staged and unstaged edits, and untracked files for the current worktree. Stage, commit, push, and inspect history without leaving the window. Commit drafts belong to their worktree.
+
+[Source control →](/en/git/source-control/)
+
+<a id="github"></a>
+## GitHub
+
+Read issues and pull requests for the current repository, with state and label filters, details, checks, and patches. Lists prioritize recent activity and can load more. Click an item to open its detail in the document area.
+
+<a id="signing-in"></a>
+### Signing in
+
+Reuses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; no separate Lyrel login is needed. For private repositories or exhausted quotas, run `gh auth login` and refresh.
+
+GitHub Enterprise is not supported. Anonymous public-repository access has GitHub's rate limits. External images and non-web links have security restrictions.
+
+<a id="the-editor"></a>
+## Editor
+
+Click a file to open it in the document area. Plain code provides syntax highlighting, search, line/column display, and wrapping controls.
+
+- <kbd>⌘ S</kbd> (Windows: Ctrl+S) saves.
+- <kbd>Esc</kbd> returns to the terminal.
+- External changes reload when there are no local edits; otherwise your edits remain and a conflict is shown.
+- Closing an unsaved document prompts first; failed saves do not proceed with closing.
+
+The same file on one Host can share edits and undo history. Same-named files on different Hosts remain independent.
+
+<a id="where-it-opens"></a>
+### Dock and fill
+
+Documents dock beside the terminal by default. Drag the divider to resize, or switch between **Dock** and **Fill window** in the title bar. Layout is saved per tab. Narrow windows temporarily fill; widening restores the split.
+
+<a id="file-format-plan"></a>
+### Supported formats
+
+Format operations share the same document, undo, save, and conflict lifecycle. Parse failures preserve accessible source or a clear error rather than overwriting the original with empty content.
+
+<a id="static-image-documents"></a>
+<a id="pdf-reading-documents"></a>
+<a id="svg-documents"></a>
+<a id="json-documents"></a>
+<a id="yaml-documents"></a>
+<a id="toml-documents"></a>
+<a id="xml-documents"></a>
+<a id="csv-documents"></a>
+<a id="epub-documents"></a>
+<a id="sqlite-documents"></a>
+
+| Type | Viewing | Editing boundary |
+|---|---|---|
+| PNG, JPEG, WebP, GIF, BMP, TIFF, ICO | Zoom and pan; GIF animation and TIFF pages | Read-only |
+| SVG | Safe native preview and source | Edit source; no scripts or external resources |
+| PDF | Pages, zoom, outline, search, text selection, passwords | Read-only; no OCR when no text layer exists |
+| EPUB | Chapters, search, bookmarks, reading position for DRM-free books | Read-only; no DRM removal |
+| CSV / TSV | Table and source | Cells, rows, and columns; preserve untouched formatting |
+| JSON / JSONC / JSONL / NDJSON | Tree, record view, source navigation | Scoped local edits preserve comments, key order, and untouched lines |
+| YAML / TOML | Tree and source navigation | Local edits preserve representable comments and original structure |
+| XML | Ordered tree and source | Elements, attributes, and text; no external entities |
+| SQLite | Tables/views, schema, pages, filters, sorting | Read-only; no write SQL or extensions |
+| draw.io | Pinned offline engine, pages, zoom | Graphical edits use the same document save/conflict lifecycle |
+
+Dedicated Office, Notebook, kernel, and Plotly preview/editing are not included.
+
+<a id="markdown-editor-design"></a>
+### Markdown
+
+`.md`/`.markdown` use native instant rendering by default and can switch to source. Both modes share one document and undo history. `.mdx` is always source-only and does not execute project components.
+
+Tables, code, Mermaid, structured math, and images are supported. Images are read through the owning Host; network images require an explicit load and never execute embedded code.

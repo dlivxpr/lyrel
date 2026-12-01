@@ -1,0 +1,82 @@
+---
+title: "Selection and clipboard"
+description: "Smart double-click, copy-on-select, and the settings around them."
+sidebar:
+  order: 3
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+## Selection
+
+| | |
+|---|---|
+| Drag | Select a range |
+| Double-click | Select what's under the caret — see below |
+| Triple-click | Select the whole line |
+| <kbd>⇧</kbd>-click | Extend the current selection to the click point |
+| <kbd>⌘ A</kbd> *(macOS)* | Select all — also in the right-click menu and in Search Everywhere on every platform |
+
+Dragging past the top or bottom of the grid auto-scrolls and keeps extending the same selection; when a word-drag reverses back across its starting point, the originally selected word is preserved. In live output, the selection anchor follows the content in the live grid. After leaving live output for stable reading, the selection uses the absolute identity of the same reading lines — painting, the highlight after repaints, and copying never read live cells that were rewritten later; extending a selection across the viewport keeps the lines the selection needs, and copying preserves wide characters, combining characters, soft wraps, and the Tab stops captured at the time. Select-all while reading applies to the presented viewport. Selection and scrolling are maintained together by `SelectionScroll`; clipboard writes still happen in `TerminalView`'s mouse-release or copy-Action adapters; copy-on-select does not clear the highlight. Returning to live output releases the reading selection; the next reading captures afresh.
+
+While a synchronized update pauses presentation, local drag-selection, word/line selection, copying, and link hit-testing borrow the most recently presented cells — they never read the hidden text being updated. During that brief window, select-all covers the presented viewport, and dragging out of bounds does not scroll into unpublished content; when the end marker or the 150 ms fail-safe publishes a new frame, only the synchronized-frame pause is lifted — any established long-term reading state is preserved. A wide character's two cells and combining characters are still copied as the same visible content; new cursor or image positions are never projected onto old text.
+
+### Smart double-click
+
+Double-click doesn't just grab a whitespace-delimited word. It works out what you're pointing at:
+
+| Under the caret | What you get |
+|---|---|
+| A URL | The whole URL — including one the shell wrapped across two lines |
+| A file path | The full path |
+| An email address | The full address |
+| A bracket or quote | Its matching partner, plus everything in between |
+| CJK text | Words segmented by dictionary rather than by character |
+
+Turn it off via **Settings → Keyboard & Mouse → Selection & Clipboard → Smart Selection**.
+With it off, double-click falls back to ordinary word selection using the
+`word_separators` list in `config.json` — the default is:
+
+```
+,│`|:"' ()[]{}<>⇥
+```
+
+## Copy and paste
+
+| | macOS | Windows |
+|---|---|---|
+| Copy | <kbd>⌘ C</kbd> | <kbd>Ctrl ⇧ C</kbd> |
+| Paste | <kbd>⌘ V</kbd> | <kbd>Ctrl ⇧ V</kbd> · <kbd>⇧ Insert</kbd> |
+
+Two settings decide what ends up on the clipboard, both under **Settings → Keyboard & Mouse →
+Selection & Clipboard**:
+
+<CardGrid>
+  <Card title="Copy on select" icon="document">
+    Copy immediately when you select with the mouse — no <kbd>⌘ C</kbd> needed. Off by default.
+  </Card>
+  <Card title="Trim trailing whitespace on copy" icon="pencil">
+    Strip trailing whitespace from the end of every copied line — handy when copying
+    from TUIs that pad lines to the pane width. Off by default.
+  </Card>
+</CardGrid>
+
+<Aside type="note">
+  Pasting multi-line content sends it as typed input, as in any terminal.
+  If the shell supports bracketed paste, the whole block is treated as one paste rather than executed line by line.
+</Aside>
+
+## File and image delivery
+
+Paste-after-copying-files, file drag-and-drop, and composer attachments share the terminal's file delivery path. When the clipboard carries both files and text, files win; plain text still goes to the current input owner and never enters the file-upload flow.
+
+- Local panes use local paths; WSL panes use the existing path translation and never mistake a local file for a remote upload.
+- SSH workspaces and standalone native SSH panes use the pane and `SftpRoute` captured when the request was initiated, preparing a private staging directory and starting the upload in the background. Paths are delivered as soon as the transfer starts — not after the whole file finishes; files are written under a temporary name and renamed once complete.
+- On preparation or startup failure, the existing local-path fallback and notification are preserved; per-file transfer failures keep being reported, and cancellation is not reported as an upload error. Paths dragged out of the remote file tree already belong to the remote and are not uploaded again.
+- Images keep the existing difference between local macOS and other platforms/remotes: local macOS programs that can share the system clipboard keep the SYN route; other supported scenarios prepare an image file and follow the same delivery path.
+
+### Implementation responsibilities and lifecycle
+
+`TerminalView` keeps the same pane, terminal attachment, and focus identity. The private `view::clipboard` adapter handles the GPUI side effects of copy, cut, paste, drag-and-drop, and remote image writes; keyboard, Actions, menus, the workbench, and the composer all call the same set of terminal entry points — no one reimplements delivery policy. Text routing among prompt/raw/composer still reuses the existing input owners. Clipboard classification, shell path quoting, image preparation, and the remote staging/upload lifecycle are maintained by `terminal::paste`, independent of helper functions in the view root module.
+
+Remote image writes remain primarily gated by the daemon's permission decision; when the GUI retains the SSH spec, it additionally rejects requests already explicitly forbidden — not retaining the spec does not mean forbidden. Image MIME, content, and size validation finish in the background; only a result still matching the current relink generation may be written to the system clipboard and reported back to the original requester as `DONE`; permission refusals and invalid content keep `EPERM` and `EINVAL` respectively. Background tasks hold weak view references and do not extend the view's lifetime after it closes; file uploads continue to follow the captured target route and the existing failure-feedback rules.

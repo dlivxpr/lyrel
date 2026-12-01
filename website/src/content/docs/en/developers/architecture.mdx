@@ -1,0 +1,155 @@
+---
+title: Architecture
+description: Process boundaries, state ownership, Host abstraction, and recovery.
+sidebar:
+  order: 2
+---
+
+Lyrel is a native Rust terminal workbench. The GUI and CLI manage local or remote sessions through an independent Session Daemon; closing a window does not stop processes owned by the daemon.
+
+## Workspace layering
+
+Fourteen crates separate protocol, core, desktop capabilities, and test support:
+
+| Crate | Primary responsibility |
+|---|---|
+| `lyrel` (`lyrel-app`) | Window composition, tabs, files/SCM, settings, system credentials |
+| `lyrel-ui-base` | Shared desktop configuration, themes, notifications, workspace views, Host scheduling |
+| `lyrel-terminal` | Pane client, terminal input and painting; does not own the authoritative PTY |
+| `lyrel-workbench-editor` | Document lifecycle, format views, Markdown, LSP, draw.io |
+| `lyrel-protocol` | Wire protocols, synchronous IPC, configuration, Host contracts, engine-free LocalHost |
+| `lyrel-core` | Daemon, persistence, PTY, SSH, RemoteHost, read-only SQLite |
+| `lyrel-cli` | The `lyrel` command; production code depends only on protocol |
+| `lyrel-server` | Headless daemon and stdio bridge; its only production dependency is core |
+| `lyrel-document` | GUI-free text codec and `formats` engine |
+| `lyrel-markdown-editor` | Native Markdown `Document` and editing presentation |
+| `lyrel-insights` | Skills, statistics, GitHub, desktop usage data |
+| `lyrel-content-diff` | GPUI-free content-aware diff engine |
+| `lyrel-updater` | Windows/macOS updater and installation plans |
+| `lyrel-test-support` | Shared PTY, protocol, and SSH test fixtures |
+
+Key boundaries: protocol/core do not depend on GPUI; the CLI does not link SSH, Tokio, SQLite, or PTY engines; terminal and workbench editor remain independent. Seven desktop packages build only on Windows/macOS, while Linux selects headless packages.
+
+## Processes and connections
+
+```mermaid
+flowchart LR
+    GUI[lyrel-app] <-->|control / pane| Local[Local daemon]
+    CLI[lyrel CLI] <-->|control / pane| Local
+    Local <-->|SSH / WSL stdio| Bridge[lyrel-server bridge]
+    Bridge <-->|control / pane| Remote[Remote daemon]
+    Local --> PTY[Local PTY and programs]
+    Remote --> RPTY[Remote PTY, files, Git]
+```
+
+The remote daemon owns remote-workspace sessions; the stdio bridge is only a connection process. A native SSH pane does not require a server on the remote host, while a remote workspace does.
+
+<a id="state-ownership"></a>
+## Modules and state ownership
+
+| State | Owner | Boundary |
+|---|---|---|
+| Machine, workspace, tab, and pane records | Daemon `MachineStore` | Sole transaction and persistence authority |
+| PTY, SSH channel, history, and images | Daemon pane | Owns real processes and session resources |
+| Client machine mirror | GUI `MachineMirrors` | Replays local writes during pulls; stale snapshots cannot overwrite newer operations |
+| Layout and visible presentation | Window tab/pane state | PiP and parking do not delete logical sessions |
+| File tree and SCM | Window capability modules | Results validate Host instance and target identity |
+| Documents and saving | `EditorPanelState` / `EditorBuffers` | Load, save, and resolve conflicts by Host and document identity |
+| Terminal client | `RemoteTerminal` / `TerminalView` | Derived display state does not replace the daemon |
+| Settings and credentials | Desktop settings window | Credentials stay in secure system storage, not the server |
+
+<a id="host-boundary"></a>
+## Host and thread boundaries
+
+A workspace path belongs to its machine. File, Git, search, watch, and process operations must use `Host`/`SharedHost`; never interpret a remote path through the local filesystem.
+
+The GUI schedules blocking Host work through `HostOps`. The daemon uses std threads/channels, and the SSH engine has its own Tokio runtime. Do not perform blocking I/O on the UI thread or conflate these execution environments.
+
+Async results must validate target identity and connection generation. After reconnecting, a late result from the old Host instance cannot overwrite the new state.
+
+<a id="ipc"></a>
+## Two IPC protocols
+
+| Protocol | Current version | Purpose |
+|---|---:|---|
+| control | 25 | Host operations, machine tree, files/Git, session operations, preview requests |
+| pane | 20 | Create/attach, input/output, graphics, progress, terminal state |
+
+The current remote server name is `lyrel-server-c25p20`. App versions and IPC versions evolve independently.
+
+Adding or removing control wire variants requires a `CONTROL_VERSION` bump; ignorable fields use feature negotiation. A pane negotiates version and graphics capacity before creating or attaching a session. Workspace takeover and pane input control are separate permissions; observers are always read-only.
+
+<a id="terminal-data-flow"></a>
+## Terminal output and painting
+
+1. The daemon reads ordered output from the PTY or SSH channel and maintains text, geometry, modes, and graphics.
+2. A new client receives a consistent replay baseline before live output.
+3. Client reader/writer components handle ordered streams and input backpressure.
+4. `TerminalView` manages interaction and lifecycle; `TerminalElement` owns the sole painting pipeline.
+5. Hidden panes continue consuming necessary state without triggering full-window paints for ordinary output.
+
+Synchronized updates delay desktop publication, not daemon parsing or protocol replies. Text and graphics resources are bounded; desktop caches never become a second session authority.
+
+<a id="async-lifecycle"></a>
+## Creation, reconnects, and invalidation
+
+- A creation result must still belong to the original workspace and connecting slot.
+- Attach-only attaches to the original pane; a dropped stream does not prove the pane exited.
+- Connection replacement retires the old reader/decoder before accepting its successor.
+- Automatic reconnect does not seize another client's workspace; explicit takeover and automatic recovery have different permissions.
+- New local operations take precedence over stale snapshots returned by a pull.
+
+<a id="persistence"></a>
+## Persistence and recovery
+
+| Data | Location / owner | Boundary |
+|---|---|---|
+| Configuration and secret-free SSH profiles | Instance configuration directory | System credentials are not serialized into the machine tree |
+| Machine tree and layouts | Daemon `machine.json` | Restored records do not revive exited processes |
+| Client views and windows | `views.json`, `window.json` | Do not replace the machine tree |
+| Bounded terminal text | Daemon replay and `scrollback/` | Live attachment and post-restart recovery are different paths |
+| Images | Live daemon session resources | No new image disk persistence |
+
+Reconnecting after closing the GUI preserves the original session. After the daemon stops, shells are recreated. Agent resume is a separate capability and does not mean the original process survived.
+
+## Editor and agents
+
+Plain text and Markdown use native views; draw.io uses a pinned offline WebView engine. The workbench owns Host/path, dirty state, saving, and conflicts, while the Markdown editor owns the document and editing presentation. Live/source share text and undo history; MDX is source-only.
+
+Coding agents run their native TUI in a real PTY. Status hooks, history, resume/fork, and initial-task delivery are separate capabilities; recognizing a command name does not imply they all work.
+
+<a id="file-capability-design"></a>
+## File capabilities
+
+The workbench owns document identity, Host/path, opening, dirty state, saving, and conflicts. Format engines parse, project, and locally edit content without directly operating the file tree or bypassing Host saves.
+
+Large files use bounded, version-aware reads and independent transfer budgets; bytes from different versions cannot be combined into a successful original. SQLite runs restricted read-only queries on the owning Host rather than downloading an entire remote database. See [supported formats](/en/window/side-panel/#file-format-plan) for product scope and limits.
+
+<a id="file-source-reuse"></a>
+## Upstream source reuse
+
+Third-party Rust dependencies use official registries by default, not Git dependencies, custom paths, or `[patch]`. Approved pinned source exceptions are limited to:
+
+- Zorite MIT editor/bidi from #236 and ratex GUI from #241;
+- The pinned Glim MIT and Zorite MIT `gpui-pdf` format modules listed for #279.
+
+Per-file sources, original hashes, licenses, and local adaptations live in each module's `UPSTREAM.toml`, crate notices, and root `LICENSE`. This does not extend to GPL application code or unlisted resources.
+
+## Changing and verifying code
+
+Change the domain owner first, then adapt consumers; do not duplicate the implementation at another entry point. Host errors use `io::Result`, binary boundaries use `anyhow`, and GUI failures use the shared Host scheduling and notification path.
+
+Match verification to the changed boundary: core/server/CLI exercise their real paths, while GUI behavior also requires real-window observation. Record Windows, macOS, Linux headless, and real SSH results separately rather than substituting one for another.
+
+<a id="spec-258-acceptance"></a>
+Historical candidate test counts, screenshots, and unverified items remain in their original issues/PRs. They are not repeated here or presented as fresh verification of current source.
+
+## Related architecture decisions
+
+- [ADR 0001: IME and blur](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
+- [ADR 0002: HTML loopback preview](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
+- [ADR 0003: Structured source](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
+- [ADR 0004: LSP and instant navigation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
+- [ADR 0005: GitHub Pages documentation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+
+See [building and development](/en/developers/building/) and [testing and verification](/en/developers/testing/) for commands.

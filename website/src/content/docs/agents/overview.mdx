@@ -1,0 +1,167 @@
+---
+title: "编程智能体"
+description: "lyrel 仅内置 omp、Kimi Code、pi、OpenCode 2.x、Hermes、Antigravity，保留各自原生交互界面。"
+sidebar:
+  order: 1
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+lyrel 能识别窗格中运行的编程智能体，并围绕它们提供功能。 它不会封装、代理这些智能体， 也不会替换它们的界面：你启动的是哪个智能体，运行的就是哪个智能体，它在普通 PTY 中运行， 使用自己的 UI。
+
+
+<a id="which-agents"></a>
+## 支持哪些智能体
+
+内置身份只保留以下六种。识别命令名称不等于状态、历史、恢复、分叉或首条任务已经通过正式版本实跑；这些能力分别依赖上游接口、集成授权和对应验收。
+
+| 头像 | 智能体 | 正式命令 | 版本与原生图片能力 | 证据边界 |
+|---|---|---|---|---|
+| ![omp](/assets/agents/omp.svg) | omp（Oh My Pi） | `omp` | 会话桥 18.12.1；18.18.6 增加原生 streaming fenced SVG 消费者 | #255 已在隔离 Windows 生产窗口与 headless consumer 矩阵运行 streaming 与静态图片；macOS／Linux 原生窗口和真实远端 SSH 未运行 |
+| ![Kimi Code](/assets/agents/kimi.png) | Kimi Code | `kimi` | 会话桥 2.2.0；pinned `e2770e37bd19`（源码 package 2.5.1）的用户粘贴图片缩略图 | #255 已运行 pinned 原生组件与生产终端消费者（Windows）；不是 assistant／toolResult／SVG 或历史图片回放承诺，macOS／Linux 未运行 |
+| ![pi](/assets/agents/pi.svg) | pi | `pi` | 会话桥 1.3.0；1.4.0 静态 toolResult 图片，无 fenced SVG | #255 已运行 scoped discovery、静态保存会话与真实窗口重挂载；macOS／Linux 未运行 |
+| ![OpenCode 2.x](/assets/agents/opencode.svg) | OpenCode 2.x | `opencode`、`opencode2` | 会话桥 2.0.32；2.2.0 用户附件／eligible tool-result 卡，由 `session.image_preview` 控制 | #255 已运行 scoped／inline false、完整配置字节审计与真实窗口回放；macOS／Linux 未运行 |
+| ![Hermes](/assets/agents/hermes.png) | Hermes | `hermes` | 会话桥 0.22.2；图片精确以正式 0.23.1 的 `image.render`／`InlineImage` 为基线 | #255 已运行隔离 pinned 原生组件与真实窗口；旧版 pet 仍不证明聊天图片，macOS／Linux 未运行 |
+| ![Antigravity](/assets/agents/antigravity.svg) | Antigravity | `agy` | #383 提供快速启动、窗格识别与链接工作树首任务（`--prompt-interactive`，实测 1.5.15）；hooks/状态 #384、历史／精确恢复 #385 均已接入，Fork #386 已按 1.5.15 上游限制关闭（非已验证实现） | 原生 PTY 与真实 `agy` 轮次未经本机实窗验收；远端 SSH/WSL、macOS 证据按工单记录 |
+
+omp 与 pi 是独立产品，不共用命令身份、配置或会话来源。 Kimi 指现行官方 Kimi Code，不迁移归档产品的数据。 OpenCode 只维护 2.x；不会在每次启动前强制探测版本，同名 1.x 仍可能被名称识别，但不加载旧集成、不把不适用接口当作成功。
+
+图片专项结果不等同于所有原生集成门槛已完成。本轮 Kimi／Hermes 夹具调用 pinned 上游原生组件，经真实 PTY、隔离 daemon、生产 `RemoteTerminal`／`TerminalView` 检查完整像素、位置及卸载／重挂载；它不是完整 CLI、OS 剪贴板粘贴、最终 GPU 像素或真实 SSH 验收。版本、执行命令与边界见[终端图片兼容说明](/getting-started/concepts/#native-static-matrix)。保留每个 agent 的原生 UI 与生命周期，不在 PTY 中解释 Markdown、SVG、路径或 URL。
+
+已知 agent 的 Kitty 兼容身份只在命令作用域提供，普通 shell 不变；不强制图片协议或改写用户显示偏好。pi 使用自己的 `PI_IMAGE_PROTOCOL` 与 `terminal.images`／`terminal.showImages`，不套用 omp 选项；Kimi 只承诺其已有 pasted-image thumbnail；Hermes 0.23.1 的 `display.inline_images=off` 保持权威；OpenCode 必须由用户[启用历史预览](/getting-started/concepts/#opencode-preview-opt-in)。完整启动／手动／恢复／分叉接线由 #250 负责；#255 已在隔离 Windows 生产窗口验证快速启动、手动作用域与恢复路径，但原生静态夹具仍不替代完整 CLI、OS 剪贴板或真实远端验收。
+
+当前已知运行限制：
+
+- **Hermes 即时身份**：plain CLI 的正式 observer 在首轮构建或命令事件后才报告会话身份；首次事件之前仍不能可靠绑定，不从内部 breadcrumb 或屏幕猜测 ID。
+- **Kimi 初始任务**：保留原生 TUI 的自动首任务交接尚未实现；非空任务会在创建工作树／窗格前明确拒绝，不改用非交互模式冒充完成。
+
+检测能够识别常见的命令变体：完整路径、Windows 上的 `.cmd` 或 `.exe` 后缀、
+命令前的环境变量赋值，以及通过解释器启动的形式（`node .../pi/cli.js`）。
+
+<a id="your-own-wrapper"></a>
+### 自定义包装脚本
+
+如果你通过包装脚本启动智能体，请在 `config.json` 中将脚本名称映射到相应智能体：
+
+```json
+{
+  "agent_commands": {
+    "work-omp": "omp",
+    "work-pi": "pi"
+  }
+}
+```
+
+键是你的显式命令别名；值只能是 `omp`、`kimi`、`pi`、`opencode`、`hermes`、`antigravity`。无官方依据的旧内置别名（例如 `kimi-code`）不再自动识别；如需包装脚本，请明确配置其目标。
+
+<a id="quick-launch"></a>
+## 快速启动
+
+lyrel 在 `PATH` 中找到的每个智能体，都会在全局搜索中显示为一个条目：**智能体：
+omp**、**智能体：pi** 等，按使用频率从高到低排列——在其“终端”选项卡中输入 `agent`
+即可列出它们。“新建标签页”菜单会列出你实际运行过的智能体，最多三个；**其他智能体**
+会打开同一列表，供你选择其余智能体。**新建智能体标签页**
+（macOS 上为 <kbd>⌘ ⇧ A</kbd>，其他平台未绑定快捷键）会启动你上次使用的智能体。
+
+每次启动都会在当前标签页的目录中新建一个标签页，并将智能体命令输入其中的 shell，
+因此智能体的检测、跟踪和恢复方式与你手动输入命令完全相同——退出智能体后，你会回到命令提示符。
+每个 `Agent: …` 命令也都可以通过 `LaunchAgent:<slug>` 绑定快捷键。
+
+默认情况下，智能体以不带参数的正式可执行文件启动（`omp`、`kimi`、`pi`、`opencode`、`hermes`、`agy`）。使用 `agent_launch` 指定自定义命令行：
+
+```json
+{
+  "agent_launch": {
+    "omp": "omp --model selected",
+    "pi": "work-pi"
+  }
+}
+```
+
+在这里指定的包装脚本（如上面的 `work-pi`）无需添加 `agent_commands` 条目，就会被识别为对应智能体。
+要保留某个正在运行的智能体所使用的启动参数，请右键单击其窗格，选择**将当前启动参数设为默认值**；
+lyrel 会将这些参数写入 `agent_launch`，但会去掉用于恢复会话的参数以及任何提示词。
+
+快捷启动和恢复会使用目标 Host 的实际 shell；未显式指定 shell 时，从该 Host 的 `ShellInventory` 默认项解析，不按桌面操作系统猜测远端 shell。命令被拒绝时，界面保留错误通知并说明恢复方式：修改 `agent_launch`，或在新窗格手动启动；不会只记录日志后留下无说明的空 shell。公开图片策略仍只影响对应子进程，恢复时保留显式关闭项。
+
+omp 的快速启动（包括 `agent_launch.omp` 的字面量包装命令和连接中的窗格）现在只给该次命令提供 Kitty 兼容身份：`TERM_PROGRAM=kitty`，清空 `TERM_PROGRAM_VERSION`，以 `LC_TERMINAL=lyrel`、`LC_TERMINAL_VERSION` 和既有 `LYREL` 保留真实身份／版本，并设置 `PI_NO_DECCARA=1` 禁用尚不支持的矩形 SGR。普通 shell 仍为 `TERM_PROGRAM=lyrel`；命令结束后不留下 Kitty 身份。显式命令级 `TERM_PROGRAM` 优先，不强制设置图片协议或改写 omp 的图片显示偏好。恢复／分叉和手动 shell 拦截的全路径覆盖另由 #250 完成，不把本次快速启动改动外推为已验收。
+
+新增的正式 `omp/18.18.6` loopback SSE 消费者与既有静态保存会话重放分开：它经公开 provider 接口逐段发送一个 SVG 围栏，在生产 `RemoteTerminal`／`TerminalView` 中断言两种完整中间栅格及最终像素、裁剪、图层、图文顺序和旧放置消失。测试代码及命令见[终端图片兼容说明](/getting-started/concepts/#omp-loopback-streaming)。#255 已在隔离 Windows 生产窗口和 headless consumer 矩阵运行该消费者；这不代表 macOS／Linux 原生窗口或真实远端 SSH 已通过。
+
+Antigravity 同规则接入：`agy` 出现在 PATH 即提供快速启动，未安装时不出现在列表中；命令被拒绝时沿用统一的可操作错误通知。
+工作树新建对话框为其提供“任务”输入框，首条任务经原生 `--prompt-interactive` 在目标 checkout 交互启动
+（`--prompt` 是一次性非交互模式，不会用作替代）。手动启动的 `agy` 以相同方式被识别；
+旧版本 peer 在缺少 Antigravity 身份时保留窗格流及其余智能体功能。
+
+`agy` 1.5.15 的已保存对话来自其 CLI 数据目录 `.gemini/antigravity-cli`：lyrel 以只读方式读取
+`conversation_summaries.db` 的 `search_schema_version`（当前 v3）和根级 CLI 记录，再按
+`conversations/<id>.db`、`brain/<id>/.system_generated/logs/transcript.jsonl` 与
+`--conversation <id>` 校验精确身份。桌面 Antigravity 2.0／IDE 的其他数据目录、子代理对话和未知索引版本
+不会被混入或猜测；来源失败只影响该来源，其他智能体历史仍可用。恢复前重新核对原生 ID 与记录的
+工作目录；已有同 ID 窗格直接聚焦，不启动第二个写入者。若上游实际打开了另一个对话，观察钩子上报的
+`conversationId` 会触发“不是精确恢复”的错误通知，并保留新对话。Antigravity 的原生删除仍不可用，
+Fork 按[#386 门禁](/agents/sessions/#antigravity-fork-gate)保持关闭：官方 `/fork` 只切换发起它的
+终端，没有非交互 CLI 的独立创建入口。
+
+在远程工作区中，lyrel 无法读取远程计算机的 `PATH`，因此只会提供它已在该远程计算机上见过运行的智能体：
+手动启动一次，智能体就会加入列表。本地 `agent_launch` 中指定的包装脚本，只有在远程
+`config.json` 中也配置了该名称，才能在远程被识别。
+
+<a id="what-you-get-for-free"></a>
+## 无需额外配置即可获得的功能
+
+只要在窗格中运行智能体，即可获得：
+
+<CardGrid>
+  <Card title="品牌头像" icon="star">
+    标签页标记和侧边栏条目会显示各处运行的是哪个智能体，即使打开十个标签页也能清晰辨认。
+  </Card>
+  <Card title="Git 上下文" icon="code-branch">
+    条目中显示分支和工作区差异，并随着智能体的工作持续刷新。
+  </Card>
+  <Card title="会话恢复" icon="clock">
+    有真实会话身份及有效上游接口时，在原工作环境恢复；失败明确报告，不静默创建空对话。[了解更多 →](/agents/sessions/)
+  </Card>
+  <Card title="上下文传递" icon="comment">
+    通过操作将当前选中内容或仓库的 `git diff` 作为提示词传递给正在运行的智能体。
+  </Card>
+</CardGrid>
+
+<a id="what-needs-a-hook"></a>
+## 哪些功能需要钩子
+
+实时状态——**工作中**、**需要你输入**、**轮次结束**——来自智能体本身，通过获准的 hooks 或插件传递。轮次结束不代表成功；失败、中断和拒绝需要保留实际原因。
+
+在**设置 → 集成**中管理当前已接通的通道；识别名单中的名称不是全部能力已完成的承诺。[状态与通知 →](/agents/status/)
+
+<a id="retired-hooks"></a>
+## 升级与旧 hooks
+
+名单外程序仍可在普通 shell 中手动运行，只是不再获得专属识别、启动入口、状态、历史或会话操作。退役身份及未知身份只移除智能体标注，不关闭已有 PTY、shell 或工作进程。Unix handoff 延续既有描述符继承机制；Windows 没有无损 `execve` handoff，不能把重启当作进程保留证明。control 与 pane 各自沿用独立协议协商，不兼容组件明确拒绝，不重置协议编号。
+
+旧 `agent_launch`、`agent_commands`、使用频率与 `LaunchAgent:<slug>` 快捷键中的退役项不再生效，也不会映射为另一个产品；其他配置仍可加载。仅加载配置不为清理而强制重写文件。专属的 `copy_join_wrapped` 与 `CopyRaw` 已退役，普通终端复制保持可用。
+
+lyrel **不自动扫描、刷新、卸载或删除名单外智能体的旧 hooks**，也不升级全局程序。需要清理时，由你在目标机器上执行以下人工核对：
+
+1. 先备份具体配置文件，检查你实际使用的 profile／home／配置目录；不要递归扫描或删除整个用户目录。
+2. 只认领命令同时含 `agent-hook <退役 slug>`、且可执行路径确实属于 lyrel 的条目：`lyrel-app`、`lyrel-server` 或 `lyrel-server-c<control>p<pane>`。单独出现 `agent-hook`、`lyrel` 字样或位于类似目录中都不足以证明归属。其他程序的 hooks 不属于 lyrel。
+3. 在共享 JSON hook-map 中只移除核对过的命令对象；同组其他命令、matcher 和设置保留。原来的命名集合只移除确认属于 lyrel 的那一个集合；TOML 只移除核对过的 hook entry／命令，不删除整张配置表。
+4. 独占生成文件或插件目录只有在文件头带 `// lyrel agent-hook <slug>`／`/* lyrel agent-hook <slug>`，或内容中的执行命令确实指向 lyrel 时才可移除；有自定义内容时先逐项核对，不按文件名批量删除。Muse 等已由上游插件管理器登记的项目，请核对安装位置与清单后使用该产品自己的卸载入口。
+5. 核对范围可能包括旧产品的 `.claude`、`.codex`、`.trae/cli`、`.gemini`、`.factory`、`.qwen`、`.qoder`、`.qoder-cn`、`.codebuddy`、`.cursor`、`.empryo`、`.jcode`、`.copilot/hooks`、`.grok/hooks`、`.agents/plugins/lyrel`、`.prime/agent/extensions/lyrel` 和 lyrel 的 `agent-hooks/muse` bundle；这些只是人工定位线索，不代表这些目录全部属于 lyrel。
+6. 不删除账号、凭据、历史、会话、归档 Kimi 数据或已安装程序；不要为清理而结束正在运行的任务。核对不清时保留条目并记录其路径，勿猜测归属。
+
+
+<a id="where-to-go-next"></a>
+## 接下来阅读
+
+<CardGrid>
+  <Card title="状态与通知" icon="information">
+    钩子、状态圆点和托盘图标。[了解更多 →](/agents/status/)
+  </Card>
+  <Card title="会话" icon="code-branch">
+    恢复会话、创建会话分支，以及复制会话 ID。[了解更多 →](/agents/sessions/)
+  </Card>
+  <Card title="编排" icon="puzzle">
+    使用 `lyrel wait` 让一个智能体驱动另一个智能体。[了解更多 →](/agents/orchestration/)
+  </Card>
+</CardGrid>

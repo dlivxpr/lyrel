@@ -1,0 +1,77 @@
+---
+title: "Remote workspaces"
+description: "Let a remote machine host files, Git, panes, and sessions."
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A plain SSH pane runs a remote shell. A **remote workspace** lets a remote `lyrel-server` provide the entire workspace. Files and repositories stay on that machine; nothing is automatically synchronized to the desktop.
+
+<a id="connecting"></a>
+## Connecting
+
+1. Press <kbd>⌘ ⇧ N</kbd>, or choose **New workspace** in the workspace switcher (<kbd>⌘ ⇧ O</kbd>).
+2. Choose the local machine, a saved SSH host, a `~/.ssh/config` alias, or a WSL distribution on Windows.
+3. For a first install, review the target path, version, source, and SHA-256 before explicitly approving it.
+4. Open the workspace. It subsequently appears beside local workspaces in the switcher.
+
+Connections reuse existing SSH profiles, system credentials, and jump hosts. Status bars show connection and reconnect states. Resource metrics come from the workspace's host, never substituted with local values.
+
+<a id="what-gets-installed"></a>
+## What gets installed
+
+| Item | Details |
+|---|---|
+| Unix / WSL | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
+| Windows OpenSSH | Server and matching ConPTY under the user's `AppData\Local\lyrel\bin\` |
+| Permissions | User-directory installation; no sudo |
+| Supported hosts | Linux x86-64/aarch64, Apple-Silicon macOS, x64 Windows OpenSSH |
+
+Bundled client assets are preferred. Only missing assets are downloaded from the corresponding project Release. Downloads and uploads must pass SHA-256 and actual control/pane protocol checks. Missing or invalid packages stop installation rather than selecting a different platform.
+
+The current combination is `lyrel-server-c25p20`. App and IPC versions evolve independently.
+
+<a id="reattaching"></a>
+## Reconnecting and takeover
+
+The remote daemon owns sessions, so closing the desktop window does not stop them. Network recovery triggers reconnection while preserving layout and live pane identities.
+
+If another client has taken over the workspace, Lyrel explains why instead of fighting for control. Choose **Take Back** when you explicitly want control.
+
+Late recovery results cannot overwrite tabs or layout changes you made afterward. Explicit closure is distinct from a temporarily unrestored view.
+
+<a id="deleting-a-profile"></a>
+## Deleting an SSH profile
+
+Deleting a profile also removes its keychain credentials and local workspace entries; the confirmation shows the count. **It does not stop sessions on the remote machine.**
+
+Connected entries stop automatic reconnection after disconnecting. Configure the host again to reconnect later.
+
+<a id="keeping-the-server-current"></a>
+## Updating or restarting the remote server
+
+When protocols differ, Lyrel offers a matching server update. Installing a new program does not mean the current session has switched to it.
+
+<Aside type="caution">
+**Updating the active server or restarting it ends every shell, agent, and SSH session it owns.** Layout can return, but processes start anew. Take special care when several people share the remote account.
+</Aside>
+
+<a id="what-a-remote-pane-cannot-do"></a>
+## Limitations
+
+- File-tree copying suits small files. Use [SFTP](/en/remote/sftp/), `scp`, or `rsync` for large transfers.
+- Capabilities depend on the remote server version. Missing capabilities prompt for an update rather than falling back to local paths.
+- Client-local native SSH panes and remote-workspace panes belong to different machines and are never conflated by equal numeric IDs.
+
+<a id="from-the-cli"></a>
+## CLI
+
+```bash
+lyrel machine ls
+lyrel -m devbox ls
+lyrel -m devbox run -- cargo test
+```
+
+`-m` only uses a connection the local daemon **already holds**; it does not dial a new one. Connect to the target through the workspace switcher first.

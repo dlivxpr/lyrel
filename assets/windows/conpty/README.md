@@ -50,4 +50,4 @@ Windows 源码构建使用 `pwsh scripts/cargo-windows.ps1 build --locked`，测
 
 ## 更新
 
-两个文件是一个整体。更新时修改 `manifest.json` 的包版本、文件版本与完整性摘要，再运行 `pwsh scripts/prepare-conpty.ps1`。桌面升级在不同的目录中写入新版本。旧版本在释放文件锁后清理，升级无需写入被占用的副本。旧版布局的迁移步骤见[更新说明](../../../docs/reference/updates.mdx#平台限制)。当前发行只覆盖 x64。新增发布目标时须同步准备脚本、清单、`crates/lyrel-core/src/conpty_files.rs` 的架构映射与打包脚本。
+两个文件是一个整体。更新时修改 `manifest.json` 的包版本、文件版本与完整性摘要，再运行 `pwsh scripts/prepare-conpty.ps1`。桌面升级在不同的目录中写入新版本。旧版本在释放文件锁后清理，升级无需写入被占用的副本。旧版布局的迁移步骤见[更新说明](../../../website/src/content/docs/reference/updates.mdx#平台限制)。当前发行只覆盖 x64。新增发布目标时须同步准备脚本、清单、`crates/lyrel-core/src/conpty_files.rs` 的架构映射与打包脚本。

@@ -1,0 +1,79 @@
+---
+title: 核心概念
+description: 机器、工作区、标签页、窗格与后台服务器。
+sidebar:
+  order: 3
+---
+
+lyrel 按「机器 → 工作区 → 标签页 → 窗格」组织工作。后台服务器持有会话，窗口负责显示和操作。
+
+<a id="pane"></a>
+## 窗格
+
+窗格运行一个 shell 或程序，显示它的输入与输出。每个窗格都有固定 ID（如 `%42`），CLI 和 `$LYREL_PANE` 都使用它。
+
+<a id="tab"></a>
+## 标签页
+
+标签页保存一组窗格及其分屏布局。标题优先采用你的命名，其次是智能体名称或工作目录名称。
+
+<a id="workspace"></a>
+## 工作区
+
+工作区通常对应一个项目，包含一组标签页。一个窗口显示一个工作区；本地和远程工作区都可以在切换器中打开。
+
+<a id="the-server"></a>
+## 后台服务器
+
+**关闭窗口不会停止 shell。** Session Daemon 继续运行构建、智能体和 SSH 会话，重新打开 lyrel 即可附着。
+
+- 托盘菜单的**退出并停止服务器**才会结束其管理的进程。
+- 服务器停止后，布局可以恢复，但 shell 是新进程。
+- 本机可恢复已落盘的有界文字历史；图片和原进程不会因此跨服务器重启保留。
+
+恢复能力的细节见[故障排查](/reference/troubleshooting/#panes-came-back-empty)。
+
+<a id="what-survives-what"></a>
+### 操作后保留什么
+
+| | 关闭标签页 | 关闭窗口 | 停止服务器 |
+|---|:--:|:--:|:--:|
+| 原进程继续运行 | ✗ | ✓ | ✗ |
+| 布局 | ✗ | ✓ | ✓ |
+| 有界文字历史 | ✗ | ✓ | ✓ |
+| 支持的智能体会话 | ✗ | ✓ | ✓ |
+
+智能体需要自己的集成支持；服务器重启后恢复的是已保存的对话，不是原进程。
+
+### 终端图片
+
+窗格可以直接显示受支持图形协议输出的图片。图片属于存活的会话，不写入文字历史；服务器结束后不保证恢复。
+
+<a id="omp-loopback-streaming"></a>
+<a id="pi-native-image-replay"></a>
+<a id="opencode-preview-opt-in"></a>
+<a id="native-static-matrix"></a>
+
+应用是否被识别为智能体与图片显示无关。协议范围见[终端指针与滚动](/terminal/mouse-and-scrolling/)，远程图片见[SSH](/remote/ssh/#inline-images)。
+
+<a id="machines"></a>
+## 机器
+
+本机和每台远程机器各自拥有服务器、工作区和会话。文件、Git 和进程都在窗格所属机器上，不按本机路径解释。
+
+```bash
+lyrel -m devbox ls
+```
+
+[远程工作区 →](/remote/workspaces/)
+
+<a id="the-three-environment-variables"></a>
+## 三个环境变量
+
+| 变量 | 用途 |
+|---|---|
+| `LYREL_PANE` | 当前窗格 ID，是 `send`、`capture` 等命令的默认目标。 |
+| `LYREL_WS` | 当前工作区 ID。 |
+| `LYREL_CONFIG_DIR` | 当前实例的配置目录，CLI 用它找到服务器。 |
+
+窗格中启动的程序会继承这些变量。下一步可查看[窗口与分屏](/window/tabs-and-splits/)或 [CLI 总览](/cli/overview/)。
