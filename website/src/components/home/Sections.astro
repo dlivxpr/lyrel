@@ -1,0 +1,44 @@
+---
+import { homeHref } from './home-links.mjs';
+
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+const copy = {
+  zh: {
+    heading: '文档导航',
+    cards: [
+      { name: '使用指南', line: '从安装到窗口、终端、编程 agent、远程开发与个性化设置。', path: '/guide/' },
+      { name: 'CLI', line: '用 lyrel 命令脚本化窗格、发送输入并编排 agent。', path: '/cli/' },
+      { name: '参考', line: '配置键、键盘快捷键、更新、隐私与故障排查。', path: '/reference/' },
+      { name: '开发者', line: '架构、构建、测试与协议演进。', path: '/developers/' },
+    ],
+  },
+  en: {
+    heading: 'Documentation',
+    cards: [
+      { name: 'Guide', line: 'From installation to window, terminal, coding agents, remote development, and customization.', path: '/guide/' },
+      { name: 'CLI', line: 'Script panes, send input, and orchestrate agents with the lyrel command.', path: '/cli/' },
+      { name: 'Reference', line: 'Configuration keys, keyboard shortcuts, updates, privacy, and troubleshooting.', path: '/reference/' },
+      { name: 'Developers', line: 'Architecture, building, testing, and protocol evolution.', path: '/developers/' },
+    ],
+  },
+}[locale];
+---
+
+<section class="lh-section">
+  <h2 class="lh-h">{copy.heading}</h2>
+  <div class="lh-sections-grid">
+    {
+      copy.cards.map((card) => (
+        <a class="lh-section-card" href={homeHref(locale, card.path)}>
+          <span class="lh-section-card-name">{card.name}</span>
+          <span class="lh-section-card-line">{card.line}</span>
+        </a>
+      ))
+    }
+  </div>
+</section>

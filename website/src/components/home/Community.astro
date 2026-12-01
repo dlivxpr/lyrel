@@ -1,0 +1,58 @@
+---
+interface Props {
+  locale?: 'zh' | 'en';
+}
+
+const { locale = 'zh' } = Astro.props;
+
+const copy = {
+  zh: {
+    heading: '源码与社区',
+    links: [
+      { label: 'GitHub 仓库', href: 'https://github.com/dlivxpr/lyrel' },
+      { label: 'Releases 下载', href: 'https://github.com/dlivxpr/lyrel/releases' },
+      { label: 'Issues 反馈', href: 'https://github.com/dlivxpr/lyrel/issues' },
+    ],
+    colophonPre: '以 Apache-2.0 许可证发布。基于 l0ng-ai 的 Apache-2.0 终端源码（',
+    colophonLink: 'tty7',
+    colophonPost: '）独立开发。',
+  },
+  en: {
+    heading: 'Source & community',
+    links: [
+      { label: 'GitHub repository', href: 'https://github.com/dlivxpr/lyrel' },
+      { label: 'Releases', href: 'https://github.com/dlivxpr/lyrel/releases' },
+      { label: 'Issue tracker', href: 'https://github.com/dlivxpr/lyrel/issues' },
+    ],
+    colophonPre: 'Released under the Apache-2.0 license. Independently developed from l0ng-ai\u2019s Apache-2.0 terminal sources (',
+    colophonLink: 'tty7',
+    colophonPost: ').',
+  },
+}[locale];
+---
+
+<section class="lh-section">
+  <h2 class="lh-h">{copy.heading}</h2>
+  <div class="lh-community-links">
+    {
+      copy.links.map((link) => (
+        <a href={link.href}>
+          {link.label}
+          <svg class="lh-ext" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <path
+              d="M2 8L8 2M3.5 2H8v4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </a>
+      ))
+    }
+  </div>
+  <p class="lh-colophon">
+    {copy.colophonPre}<a href="https://github.com/l0ng-ai/tty7">{copy.colophonLink}</a>{copy.colophonPost}
+  </p>
+</section>
