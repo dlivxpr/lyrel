@@ -2,7 +2,9 @@ use super::pdf_document::{PdfDocument, PdfLoaded, PdfView};
 use super::sqlite_document::{SqliteDocument, SqliteView};
 use super::*;
 use lyrel_core::core::session::WorkspaceId;
+use lyrel_core::host::read::{is_file_changed, read_file_segmented};
 use lyrel_core::host::sqlite::{SqliteCancel, SqliteOpened};
+use lyrel_core::host::transfer::CancelToken;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Pictures are not text: the workbench image budget is `markdown::images`'.
 const IMAGE_MAX_BYTES: u64 = markdown::images::MAX_BYTES;
@@ -1585,7 +1587,20 @@ impl EditorBuffers {
                     return read_pdf(h, target, meta)
                         .map(|(content, mtime)| Reloaded::Pdf(content, mtime));
                 }
-                let bytes = h.read_file(&target, MAX_FILE_BYTES)?;
+                let read = read_file_segmented(
+                    h,
+                    &target,
+                    MAX_FILE_BYTES,
+                    &CancelToken::default(),
+                    |_| {},
+                )?;
+                let mtime = read.meta.mtime.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "the opened file version has no modification time",
+                    )
+                })?;
+                let bytes = read.bytes;
                 let decoded = if source_reload {
                     lyrel_document::text::decode_source(&bytes)?
                 } else {
@@ -1594,7 +1609,6 @@ impl EditorBuffers {
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
                 })?;
-                let mtime = h.stat(&target).ok().and_then(|meta| meta.mtime);
                 Ok(Reloaded::Text(decoded, mtime))
             },
             move |view, result: std::io::Result<Reloaded>, window, cx| {
@@ -1616,7 +1630,23 @@ impl EditorBuffers {
                     }
                     Err(error) => {
                         log::warn!("editor: reload of {} failed: {error}", file.path.display());
-                        HostOps::notify_err(window, cx, &file.label(), &error);
+                        let context =
+                            t_fmt(L10nKey::EditorReloadFailed, &[("name", &file.label())]);
+                        let reason = match error.kind() {
+                            std::io::ErrorKind::Unsupported if file.input.is_text() => {
+                                Some(L10nKey::EditorReloadVersionUnavailable)
+                            }
+                            _ if is_file_changed(&error) => {
+                                Some(L10nKey::EditorReloadVersionChanged)
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = reason {
+                            let localized = std::io::Error::new(error.kind(), t(reason));
+                            HostOps::notify_err(window, cx, &context, &localized);
+                        } else {
+                            HostOps::notify_err(window, cx, &context, &error);
+                        }
                         return;
                     }
                 };
@@ -1714,7 +1744,7 @@ impl EditorBuffers {
                     || input_lease
                         .is_some_and(|lease| file.input.source_edit_revision(cx) != Some(lease))
                 {
-                    file.conflict = Some(DiskConflict::Changed(mtime));
+                    file.conflict = Some(DiskConflict::Changed(Some(mtime)));
                     cx.notify();
                     return;
                 }
@@ -1724,11 +1754,13 @@ impl EditorBuffers {
                             .as_ref()
                             .is_none_or(|document| document.read(cx).has_composition())
                 }) {
-                    file.conflict = Some(DiskConflict::Changed(mtime));
+                    file.conflict = Some(DiskConflict::Changed(Some(mtime)));
                     cx.notify();
                     return;
                 }
-                file.disk_mtime = mtime;
+                // This is the timestamp of the bytes we are installing. A new
+                // stat could observe a replacement that this read never saw.
+                file.disk_mtime = Some(mtime);
                 file.conflict = None;
                 file.saved_format = decoded.format;
                 let input = file.input.clone();
@@ -1867,7 +1899,7 @@ impl Loaded {
 
 /// 一次重新读取在 Host 线程上得到的东西。
 enum Reloaded {
-    Text(lyrel_document::text::Decoded, Option<MTime>),
+    Text(lyrel_document::text::Decoded, MTime),
     Image(Box<LoadedImage>),
     Drawio(LoadedDrawio),
     Sqlite(LoadedSqlite),
