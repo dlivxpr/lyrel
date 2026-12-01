@@ -1004,15 +1004,24 @@ fn apply_panel(view: &Entity<JsonView>, cx: &mut VisualTestContext) {
 fn dismiss_save_error(cx: &mut VisualTestContext) {
     // 失败通知会遮住右下角的 Apply；像用户一样先关闭通知，不等待动画碰巧移开。
     until(cx, |cx| {
-        cx.update(|window, _| {
-            window
+        cx.update(|window, cx| {
+            if !window
                 .try_find("notification")
                 .is_some_and(|notification| notification.visible())
+            {
+                return false;
+            }
+            window.hover("notification", cx);
+            if window
+                .within("notification")
+                .try_find("close")
+                .is_some_and(|close| close.visible())
+            {
+                window.within("notification").click("close", cx);
+                return true;
+            }
+            false
         })
-    });
-    cx.update(|window, cx| {
-        window.hover("notification", cx);
-        window.within("notification").click("close", cx);
     });
     until(cx, |cx| {
         cx.update(|window, _| window.try_find("notification").is_none())

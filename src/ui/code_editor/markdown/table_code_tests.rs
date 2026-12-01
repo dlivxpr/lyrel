@@ -251,6 +251,83 @@ fn table_code_workbench_controls_history_host_reopen(cx: &mut TestAppContext) {
     workflow(cx);
 }
 
+#[cfg(test)]
+#[gpui_kit::test]
+fn table_insertion_popover_clamps_to_editor_pane_in_split_layout(cx: &mut TestAppContext) {
+    use super::super::test_host::{FileHost, canonical_tempdir};
+
+    let directory = canonical_tempdir();
+    let path = directory.path().join("split-table-popover.md");
+    std::fs::write(&path, "# Split\n\nhello\n").unwrap();
+    let host = FileHost::mapped(HostId(495), directory.path());
+    let (app, mut context, _streams) = harness_with_tabs(cx, 1);
+    context.simulate_resize(gpui_kit::size(px(2200.), px(900.)));
+    app.update_in(&mut context, |app, window, cx| {
+        app.editor_open_on_host(host, Path::new("/split-table-popover.md"), window, cx)
+    });
+    until(&mut context, |context| {
+        app.read_with(context, |app, cx| {
+            with_active_file(app, cx, |_, _| ()).is_some()
+        })
+    });
+    let first = active(&app, &context);
+    app.update_in(&mut context, |app, window, cx| {
+        assert!(app.editor_split(window, cx));
+    });
+    settle(&mut context);
+    let second = active(&app, &context);
+    assert_ne!(first.entity_id(), second.entity_id());
+
+    let (left_pane, right_pane) = context.update(|window, _| {
+        let left = window
+            .find(SharedString::from(format!(
+                "markdown-document-scrollbar-{}",
+                first.entity_id().as_u64()
+            )))
+            .bounds();
+        let right = window
+            .find(SharedString::from(format!(
+                "markdown-document-scrollbar-{}",
+                second.entity_id().as_u64()
+            )))
+            .bounds();
+        (left, right)
+    });
+    assert!(
+        left_pane.right() <= right_pane.left() + px(1.),
+        "expected side-by-side split panes, got left={left_pane:?}, right={right_pane:?}"
+    );
+
+    let end = first.read_with(&context, |view, _| view.text().len());
+    select(&first, end, &mut context);
+    context.update(|window, cx| super::table_code::open_table_picker(&first, window, cx));
+    settle(&mut context);
+
+    let picker_bounds = context.update(|window, _| {
+        let picker = window.find("markdown-table-picker");
+        assert_eq!(picker.focused(), Some(true));
+        picker.bounds()
+    });
+    assert!(
+        picker_bounds.left() >= left_pane.left() - px(1.)
+            && picker_bounds.right() <= left_pane.right() + px(1.),
+        "expected table insertion popover to clamp within its left split pane: picker={picker_bounds:?}, left_pane={left_pane:?}, right_pane={right_pane:?}"
+    );
+
+    context.update(|window, cx| window.press("enter", cx));
+    settle(&mut context);
+    assert!(
+        first.read_with(&context, |view, _| view.text().contains("| --- |")),
+        "pressing Enter in the clamped table picker must insert a table"
+    );
+    context.update(|window, cx| {
+        assert!(
+            first.read(cx).focus_handle(cx).is_focused(window),
+            "inserting a table must return focus to the originating Markdown editor"
+        );
+    });
+}
+
 #[cfg(feature = "native-markdown-tests")]
 pub(super) fn aligned_geometry(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();

@@ -147,16 +147,22 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
             input,
             cx,
         ));
-        // ⌘K ⌘D: a chord whose first key is `ClearScrollback` on macOS. gpui
-        // drops a pending chord that ranks below a complete match, so this
-        // too has to come after lyrel's table. Code editor only: in any other
-        // field ⌘K goes straight through, without waiting for a second key.
+        // ⌘K ⌘D / ⌘K ⌘I: chords whose first key is `ClearScrollback` on macOS.
+        // gpui drops a pending chord that ranks below a complete match, so
+        // these too have to come after lyrel's table. Code editor only: in any
+        // other field ⌘K goes straight through, without waiting for a second
+        // key.
         bindings.push(load_binding(
             "secondary-k secondary-d",
             lyrel_workbench_editor::code_editor::commands::SkipOccurrence,
             Some("(Input && mode == editor) || Editor"),
             cx,
         ));
+        // ShowHover (`secondary-k secondary-i`) and the built-in search/replace
+        // panel actions (`ReplaceNext` / `ReplaceAll`) share a single definition
+        // in `lyrel-workbench-editor` and are replayed here so they outrank
+        // workspace pane bindings such as `ClearScrollback`.
+        bindings.extend(lyrel_workbench_editor::default_editor_action_bindings(cx));
     }
     // The language-server commands, on the keys VS Code taught everyone, and
     // only inside a text field: F2 and F12 in a terminal belong to the
@@ -3783,8 +3789,8 @@ mod gpui_tests {
                 );
             }
 
-            // ⌘K ⌘D in the code editor skips to the next occurrence, and ⌘K
-            // there waits for the chord's second key.
+            // ⌘K ⌘D in the code editor skips to the next occurrence, ⌘K ⌘I
+            // opens LSP hover, and ⌘K waits for the chord's second key.
             let editor = [
                 gpui_kit::KeyContext::parse("Workspace").expect("the context parses"),
                 gpui_kit::KeyContext::parse("Input mode=editor").expect("the context parses"),
@@ -3802,6 +3808,52 @@ mod gpui_tests {
                     lyrel_workbench_editor::code_editor::commands::SkipOccurrence::name_for_type()
                 )
             );
+            let hover_chord = [
+                Keystroke::parse_with_os("secondary-k", native_os()).unwrap(),
+                Keystroke::parse_with_os("secondary-i", native_os()).unwrap(),
+            ];
+            let (hits, _) = keymap.bindings_for_input(&hover_chord, &editor);
+            assert_eq!(
+                hits.first().map(|b| b.action().name()),
+                Some(gpui_kit::component::input::ShowHover::name_for_type())
+            );
+            // ReplaceNext / ReplaceAll work in both the code editor body and
+            // its built-in SearchPanel, without affecting plain inputs.
+            let search_panel = [
+                gpui_kit::KeyContext::parse("Workspace").expect("the context parses"),
+                gpui_kit::KeyContext::parse("SearchPanel").expect("the context parses"),
+                gpui_kit::KeyContext::parse("Input").expect("the context parses"),
+            ];
+            for (keys, expected) in [
+                (
+                    "secondary-shift-1",
+                    gpui_kit::component::input::ReplaceNext::name_for_type(),
+                ),
+                (
+                    "secondary-alt-enter",
+                    gpui_kit::component::input::ReplaceAll::name_for_type(),
+                ),
+            ] {
+                let input = [Keystroke::parse_with_os(keys, native_os()).unwrap()];
+                assert_eq!(
+                    keymap
+                        .bindings_for_input(&input, &editor)
+                        .0
+                        .first()
+                        .map(|b| b.action().name()),
+                    Some(expected),
+                    "{keys} in code editor"
+                );
+                assert_eq!(
+                    keymap
+                        .bindings_for_input(&input, &search_panel)
+                        .0
+                        .first()
+                        .map(|b| b.action().name()),
+                    Some(expected),
+                    "{keys} in SearchPanel"
+                );
+            }
             let (_, pending) = keymap.bindings_for_input(
                 &[Keystroke::parse_with_os("secondary-k", native_os()).unwrap()],
                 &editor,
@@ -3817,6 +3869,15 @@ mod gpui_tests {
                 &field,
             );
             assert!(!pending, "⌘K goes straight through in other fields");
+            let (replace_hits, _) = keymap.bindings_for_input(
+                &[Keystroke::parse_with_os("secondary-shift-1", native_os()).unwrap()],
+                &field,
+            );
+            assert!(
+                !replace_hits.iter().any(|b| b.action().name()
+                    == gpui_kit::component::input::ReplaceNext::name_for_type()),
+                "ReplaceNext does not bind in plain Input outside SearchPanel"
+            );
         });
     }
 

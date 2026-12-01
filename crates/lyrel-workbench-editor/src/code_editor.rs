@@ -2539,11 +2539,20 @@ impl EditorPanelState {
                     "markdown-document-scrollbar-{}",
                     view.entity_id().as_u64()
                 ));
+                let pane_bounds = window
+                    .use_keyed_state(("markdown-pane-bounds", view.entity_id()), cx, |_, _| {
+                        std::rc::Rc::new(std::cell::Cell::new(
+                            None::<gpui_kit::Bounds<gpui_kit::Pixels>>,
+                        ))
+                    })
+                    .read(cx)
+                    .clone();
                 if let Some(resources) = &f.markdown_resources {
                     markdown::images::ImageHost::attach(resources, &view, cx);
                 }
                 v_flex()
                     .id(("markdown-presentation", view.entity_id()))
+                    .relative()
                     .min_w_0()
                     .size_full()
                     .font_family(if view.read(cx).is_live() {
@@ -2553,6 +2562,19 @@ impl EditorPanelState {
                     })
                     .text_size(rems(1.))
                     .text_color(cx.theme().foreground)
+                    .child(
+                        gpui_kit::canvas(
+                            {
+                                let pane_bounds = pane_bounds.clone();
+                                move |bounds, _, _| {
+                                    pane_bounds.set(Some(bounds));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .when(!view.read(cx).is_source_only(), |body| {
                         body.children(
                             f.markdown_resources
@@ -2560,7 +2582,7 @@ impl EditorPanelState {
                                 .map(|resources| markdown::images::controls(resources, &view, cx)),
                         )
                     })
-                    .child(markdown::table_code::render_controls(&view))
+                    .child(markdown::table_code::render_controls(&view, pane_bounds))
                     .children(f.presentations.search(&view))
                     .child(
                         div()
@@ -3958,6 +3980,369 @@ mod tests {
             code.files.len(),
             4,
             "a file already listed is not listed twice"
+        );
+    }
+
+    struct WorkbenchBodyHost {
+        panel: Entity<EditorPanelState>,
+        id: BufferId,
+        tab: TabId,
+        code: TabCode,
+        context_menu_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl gpui_kit::Render for WorkbenchBodyHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::component::menu::ContextMenuExt as _;
+            use std::sync::atomic::Ordering;
+
+            let body = self.panel.update(cx, |panel, cx| {
+                panel.render_body(self.id, 0, self.tab, &self.code, window, cx)
+            });
+            if let Some(menu_opens) = self.context_menu_opens.clone() {
+                div()
+                    .size_full()
+                    .child(body.context_menu(move |menu, _, _| {
+                        menu_opens.fetch_add(1, Ordering::SeqCst);
+                        menu.menu("Custom", Box::new(gpui_kit::NoAction))
+                    }))
+            } else {
+                div().size_full().child(body)
+            }
+        }
+    }
+
+    struct WorkbenchBodyHarness {
+        panel: Entity<EditorPanelState>,
+        input: Entity<EditorState>,
+        id: BufferId,
+        tab: TabId,
+        code: TabCode,
+        vcx: gpui_kit::VisualTestContext,
+    }
+
+    fn open_workbench_body_test_window(
+        cx: &mut gpui_kit::TestAppContext,
+        path: &str,
+        content: &str,
+        context_menu_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> WorkbenchBodyHarness {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            crate::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+
+        let host: SharedHost = lyrel_core::host::local::new();
+        let tab = TabId::new();
+        let mut panel_entity = None;
+        let mut input_entity = None;
+        let mut buf_id = None;
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |window, cx| {
+                    let panel = cx.new(|cx| {
+                        let mut panel = EditorPanelState::new(window, cx);
+                        let indent = lyrel_document::text::detect_indent("", "rust");
+                        let id = panel.buffers.create(
+                            host.clone(),
+                            PathBuf::from(path),
+                            None,
+                            BufferKind::Text,
+                            content.to_string(),
+                            TextFormat::default(),
+                            EditorConfig::default(),
+                            indent,
+                            None,
+                            window,
+                            cx,
+                            |p: &mut EditorPanelState| &mut p.buffers,
+                            |_, _, _| {},
+                        );
+                        input_entity = panel.buffers.get(id).and_then(|f| f.input.code()).cloned();
+                        buf_id = Some(id);
+                        panel
+                    });
+                    let id = buf_id.unwrap();
+                    let mut code = TabCode::new();
+                    code.show(id);
+                    panel_entity = Some(panel.clone());
+                    let view = cx.new(|_| WorkbenchBodyHost {
+                        panel,
+                        id,
+                        tab,
+                        code,
+                        context_menu_opens,
+                    });
+                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+                })
+            })
+            .unwrap();
+
+        let id = buf_id.unwrap();
+        let mut code = TabCode::new();
+        code.show(id);
+        WorkbenchBodyHarness {
+            panel: panel_entity.unwrap(),
+            input: input_entity.expect("code input"),
+            id,
+            tab,
+            code,
+            vcx: gpui_kit::VisualTestContext::from_window(window.into(), cx),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn show_hover_shortcut_opens_hover_popover_at_caret_via_attached_provider(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::input::HoverProvider;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHoverProvider {
+            offsets: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl HoverProvider for RecordingHoverProvider {
+            fn hover(
+                &self,
+                _text: &gpui_kit::component::input::Rope,
+                offset: usize,
+                _window: &mut Window,
+                _cx: &mut gpui_kit::App,
+            ) -> gpui_kit::Task<anyhow::Result<Option<lsp_types::Hover>>> {
+                self.offsets.lock().unwrap().push(offset);
+                gpui_kit::Task::ready(Ok(Some(lsp_types::Hover {
+                    contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                        kind: lsp_types::MarkupKind::Markdown,
+                        value: "```rust\nfn greet(name: &str)\n```".to_string(),
+                    }),
+                    range: None,
+                })))
+            }
+        }
+
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let WorkbenchBodyHarness { input, mut vcx, .. } = open_workbench_body_test_window(
+            cx,
+            "/tmp/hover_demo.rs",
+            "fn greet(name: &str) {}\n",
+            None,
+        );
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.lsp_mut().hover_provider = Some(std::rc::Rc::new(RecordingHoverProvider {
+                    offsets: offsets.clone(),
+                }));
+                state.set_selected_range(5..5, cx);
+                state.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-k cmd-i"
+        } else {
+            "ctrl-k ctrl-i"
+        };
+        vcx.simulate_keystrokes(chord);
+        vcx.run_until_parked();
+
+        assert_eq!(*offsets.lock().unwrap(), vec![5]);
+        input.read_with(&vcx, |state, _| {
+            assert!(
+                state.hover_popover().is_some(),
+                "ShowHover shortcut should open the hover popover at the caret"
+            );
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        input.read_with(&vcx, |state, _| {
+            assert!(
+                state.hover_popover().is_none(),
+                "Escape should dismiss the hover popover"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn replace_next_and_replace_all_shortcuts_operate_through_search_panel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let WorkbenchBodyHarness { input, mut vcx, .. } = open_workbench_body_test_window(
+            cx,
+            "/tmp/replace_demo.rs",
+            "foo bar foo baz foo\n",
+            None,
+        );
+
+        let open_replace_key = if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-h"
+        };
+        let replace_next_key = if cfg!(target_os = "macos") {
+            "cmd-shift-1"
+        } else {
+            "ctrl-shift-1"
+        };
+        let replace_all_key = if cfg!(target_os = "macos") {
+            "cmd-alt-enter"
+        } else {
+            "ctrl-alt-enter"
+        };
+
+        // Select "foo", open built-in search panel in replace mode, tab into
+        // the replace field, and enter "qux".
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(0..3, cx);
+                state.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        vcx.simulate_keystrokes(open_replace_key);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.simulate_input("qux");
+        vcx.run_until_parked();
+
+        // 1. ReplaceNext from inside SearchPanel replaces only the current match.
+        vcx.simulate_keystrokes(replace_next_key);
+        vcx.run_until_parked();
+        input.read_with(&vcx, |state, _| {
+            assert_eq!(
+                state.value().as_ref(),
+                "qux bar foo baz foo\n",
+                "ReplaceNext should replace the current match from the search panel"
+            );
+        });
+
+        // 2. ReplaceAll from the editor body replaces all remaining matches.
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+            window.draw(cx).clear(cx);
+        });
+        vcx.simulate_keystrokes(replace_all_key);
+        vcx.run_until_parked();
+        input.read_with(&vcx, |state, _| {
+            assert_eq!(
+                state.value().as_ref(),
+                "qux bar qux baz qux\n",
+                "ReplaceAll should replace all remaining matches from the editor body"
+            );
+        });
+
+        // 3. With search closed (or find-only), ReplaceNext/ReplaceAll do not mutate text.
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("foo bar foo\n", window, cx);
+                state.set_selected_range(0..3, cx);
+                state.open_search(false, cx);
+                state.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        vcx.simulate_keystrokes(replace_next_key);
+        vcx.simulate_keystrokes(replace_all_key);
+        vcx.run_until_parked();
+        input.read_with(&vcx, |state, _| {
+            assert_eq!(
+                state.value().as_ref(),
+                "foo bar foo\n",
+                "find-only mode must not perform replacements"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn git_diff_gutter_and_window_context_menu_seam_remain_intact(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let menu_opens = Arc::new(AtomicUsize::new(0));
+        let WorkbenchBodyHarness {
+            panel,
+            input,
+            id,
+            tab,
+            code,
+            mut vcx,
+        } = open_workbench_body_test_window(
+            cx,
+            "/tmp/gutter_demo.rs",
+            "line1\nline2\nline3_changed\n",
+            Some(menu_opens.clone()),
+        );
+
+        // 1. Git diff gutter computes both deletion-boundary and modification
+        //    hunks, renders the custom gutter canvas, and toggles inline peek.
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, _| {
+                panel
+                    .buffers
+                    .get_mut(id)
+                    .expect("code buffer")
+                    .gutter
+                    .set_base_for_test("line1\ndeleted\nline2\nline3\n");
+            });
+            let hunks = panel.update(cx, |panel, cx| panel.gutter_hunks_now(id, cx));
+            assert_eq!(hunks.len(), 2, "expected deletion + modification hunks");
+            assert!(
+                hunks[0].new.is_empty(),
+                "first hunk should be a pure deletion boundary marker"
+            );
+            assert!(
+                !hunks[1].new.is_empty(),
+                "second hunk should be a modified line range"
+            );
+
+            // Place caret on line 3 (`line3_changed`) and open inline diff peek.
+            input.update(cx, |state, cx| {
+                state.set_selected_range(12..12, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                assert!(
+                    panel.render_gutter(id, cx).is_some(),
+                    "custom Git diff gutter should render when hunks exist"
+                );
+                panel.gutter_peek_at_cursor(&code, tab, window, cx);
+                assert!(
+                    panel.buffers.get(id).unwrap().gutter.peek_open(),
+                    "inline diff peek should open at the modified hunk"
+                );
+                assert!(
+                    panel.render_gutter_peek(id, tab, &code, cx).is_some(),
+                    "inline diff peek overlay should render while open"
+                );
+                assert!(panel.close_peek(id, cx));
+                assert!(!panel.buffers.get(id).unwrap().gutter.peek_open());
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        // 2. Right-clicking the code editor body invokes the outer window-level
+        //    context menu rather than being swallowed by an inner default menu.
+        vcx.simulate_mouse_down(
+            gpui_kit::point(gpui_kit::px(120.), gpui_kit::px(60.)),
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            menu_opens.load(Ordering::SeqCst),
+            1,
+            "outer window-level context menu should open on right-click"
         );
     }
 }

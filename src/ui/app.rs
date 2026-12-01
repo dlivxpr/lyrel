@@ -2206,10 +2206,7 @@ impl LyrelApp {
                 && crate::ui::keymap::effective_key("PasteText", cx).is_none()
             {
                 // macOS handles Cmd+V in the terminal's raw command-key path.
-                PopupMenuItem::element(lyrel_terminal::view::menus::menu_row_with_hint(
-                    t(label),
-                    Some("secondary-v"),
-                ))
+                pane_menu_item_with_hint(label, Some("secondary-v"))
             } else {
                 PopupMenuItem::new(t(label))
             };
@@ -6227,6 +6224,48 @@ mod shell_menu_gpui_tests {
             );
         });
     }
+    #[gpui_kit::test]
+    fn paste_menu_item_with_hint_exposes_accessibility_label(cx: &mut gpui_kit::TestAppContext) {
+        use super::{L10nKey, pane_menu_item_with_hint, t};
+        use gpui_kit::component::menu::PopupMenu;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        struct MenuHost(gpui_kit::Entity<PopupMenu>);
+        impl gpui_kit::Render for MenuHost {
+            fn render(
+                &mut self,
+                _window: &mut gpui_kit::Window,
+                _cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                self.0.clone()
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (_, menu_vcx) = cx.add_window_view(|window, cx| {
+            MenuHost(PopupMenu::build(window, cx, |menu, _, _| {
+                menu.item(pane_menu_item_with_hint(
+                    L10nKey::AppMenuPaste,
+                    Some("secondary-v"),
+                ))
+            }))
+        });
+        menu_vcx.update(|window, cx| window.render_frame(cx));
+        menu_vcx.update(|window, _| {
+            let paste_item = window.find_by_label(t(L10nKey::AppMenuPaste));
+            assert_eq!(paste_item.role(), Some(gpui_kit::Role::MenuItem));
+        });
+    }
+}
+
+fn pane_menu_item_with_hint(
+    label: L10nKey,
+    hint: Option<&'static str>,
+) -> gpui_kit::component::menu::PopupMenuItem {
+    gpui_kit::component::menu::PopupMenuItem::element(
+        lyrel_terminal::view::menus::menu_row_with_hint(t(label), hint),
+    )
+    .accessibility_label(t(label))
 }
 
 #[cfg(test)]

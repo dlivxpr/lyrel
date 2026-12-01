@@ -706,6 +706,10 @@ fn big_value_database(dir: &Path) -> PathBuf {
     path
 }
 
+fn table_cell_id(row: u32, col: u32) -> gpui_kit::ElementId {
+    ("table-cell", (u64::from(row) << 32) | u64::from(col)).into()
+}
+
 #[gpui_kit::test]
 fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppContext) {
     lyrel_ui_base::i18n::set_locale("en");
@@ -718,7 +722,7 @@ fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppC
     until(&mut cx, |cx| dump(&view, cx).1.len() == 2);
 
     // 真实双击打开 name 列的完整值：第一块、类型与字节区间都可见。
-    cx.update(|window, cx| window.double_click("table-cell-0:2", cx));
+    cx.update(|window, cx| window.double_click(table_cell_id(0, 2), cx));
     until_named(&mut cx, "detail-open", |cx| {
         view.read_with(cx, |view, _| {
             view.detail.as_ref().is_some_and(|detail| !detail.busy)
@@ -808,7 +812,7 @@ fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppC
         view.grid().update(cx, |grid, cx| grid.scroll_to_col(3, cx));
     });
     settle(&mut cx);
-    cx.update(|window, cx| window.double_click("table-cell-0:3", cx));
+    cx.update(|window, cx| window.double_click(table_cell_id(0, 3), cx));
     until_named(&mut cx, "blob-value", |cx| {
         view.read_with(cx, |view, _| {
             view.detail.as_ref().is_some_and(|detail| !detail.busy)
@@ -861,7 +865,7 @@ fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppC
         view.grid().update(cx, |grid, cx| grid.scroll_to_col(4, cx));
     });
     settle(&mut cx);
-    cx.update(|window, cx| window.double_click("table-cell-0:4", cx));
+    cx.update(|window, cx| window.double_click(table_cell_id(0, 4), cx));
     until_named(&mut cx, "real-value", |cx| {
         view.read_with(cx, |view, _| {
             view.detail.as_ref().is_some_and(|detail| !detail.busy)
@@ -897,7 +901,7 @@ fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppC
         view.grid().update(cx, |grid, cx| grid.scroll_to_col(2, cx));
     });
     settle(&mut cx);
-    cx.update(|window, cx| window.double_click("table-cell-1:2", cx));
+    cx.update(|window, cx| window.double_click(table_cell_id(1, 2), cx));
     until_named(&mut cx, "null-open", |cx| {
         view.read_with(cx, |view, _| {
             view.detail.as_ref().is_some_and(|detail| !detail.busy)
@@ -935,7 +939,7 @@ fn the_value_inspector_reads_and_copies_complete_typed_values(tcx: &mut TestAppC
     cx.simulate_keystrokes("escape");
     settle(&mut cx);
     view.read_with(&cx, |view, _| assert!(view.detail.is_none()));
-    cx.update(|window, cx| window.double_click("table-cell-0:2", cx));
+    cx.update(|window, cx| window.double_click(table_cell_id(0, 2), cx));
     until_named(&mut cx, "detail-reopen", |cx| {
         view.read_with(cx, |view, _| {
             view.detail.as_ref().is_some_and(|d| d.value.is_some())

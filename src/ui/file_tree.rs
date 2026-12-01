@@ -2265,7 +2265,6 @@ impl FileTree {
             show_hidden,
             paths_are_local,
         } = row;
-        let danger = cx.theme().danger;
         let mut menu = menu.min_w(px(200.));
         let p = path.to_path_buf();
         let can_delete = tree
@@ -2447,17 +2446,14 @@ impl FileTree {
         menu = menu.separator().item(dotfiles_menu_item(show_hidden, tree));
 
         if can_delete {
-            menu = menu.separator().item(
-                PopupMenuItem::element(move |_window, _cx| {
-                    div().text_color(danger).child(t(L10nKey::Delete))
-                })
-                .on_click({
+            menu = menu
+                .separator()
+                .item(PopupMenuItem::new(t(L10nKey::Delete)).danger().on_click({
                     let tree = tree.clone();
                     move |_, window, cx| {
                         let _ = tree.update(cx, |this, cx| this.delete_selected(window, cx));
                     }
-                }),
-            );
+                }));
         }
         menu
     }

@@ -830,7 +830,7 @@ pub fn run() {
         .detach();
         gpui_kit::init(cx);
         crate::ui::ime::install(cx);
-        lyrel_workbench_editor::lsp::popups::init(cx);
+        lyrel_workbench_editor::init(cx);
         lyrel_workbench_editor::highlighter::warmup_syntect_bundle();
         // Markdown previews resolve their proxy with the same desktop
         // precedence as the updater and installer; the workbench editor

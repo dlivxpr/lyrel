@@ -630,11 +630,13 @@ impl LyrelApp {
         };
         menu.item(
             PopupMenuItem::new(t(L10nKey::MonitorActionEndProcess))
+                .danger()
                 .disabled(!actionable)
                 .on_click(request(false)),
         )
         .item(
             PopupMenuItem::new(t(L10nKey::MonitorActionEndProcessTree))
+                .danger()
                 .disabled(!actionable)
                 .on_click(request(true)),
         )

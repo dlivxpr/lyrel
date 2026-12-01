@@ -504,6 +504,119 @@ pub(super) fn native_scrollbar_drag(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(test)]
+#[gpui_kit::test]
+fn color_picker_dialog_returns_focus_to_markdown_editor_on_close(cx: &mut TestAppContext) {
+    let original = "# Color\n\ncolored text\n";
+    let (_directory, _path, app, mut context, view, _streams) = open(cx, original);
+    let toolbar_focus = app.read_with(&context, |app, cx| {
+        app.editor.read(cx).strip_keyboard.clone()
+    });
+    let editor_focus = view.read_with(&context, |view, cx| view.focus_handle(cx));
+    view.update_in(&mut context, |view, _, cx| {
+        let at = view.text().find("colored").unwrap();
+        view.select_range(at..at + 7, cx);
+    });
+    // Move focus to a non-editor toolbar handle before opening each color
+    // picker dialog so Dialog's automatic prior-focus restoration would return
+    // to the toolbar rather than the Markdown editor.
+    context.update(|window, cx| {
+        toolbar_focus.focus(window, cx);
+    });
+    settle(&mut context);
+    context.update(|window, _| {
+        assert!(
+            toolbar_focus.is_focused(window),
+            "toolbar handle should hold focus before opening text color picker"
+        );
+        assert!(!editor_focus.is_focused(window));
+    });
+
+    // Cancel path: Escape closes the text color dialog and returns focus to the editor.
+    context.update(|window, cx| {
+        editor_focus.dispatch_action(&lyrel_markdown_editor::TextColorPicker, window, cx);
+    });
+    settle(&mut context);
+    assert!(
+        context.debug_bounds("writing-color-apply").is_some(),
+        "text color picker dialog should be open"
+    );
+    context.update(|window, cx| {
+        assert!(
+            !toolbar_focus.is_focused(window) && !editor_focus.is_focused(window),
+            "dialog should hold focus while open"
+        );
+        window.press("escape", cx);
+    });
+    settle(&mut context);
+    assert!(
+        context.debug_bounds("writing-color-apply").is_none(),
+        "text color picker dialog should close on Escape"
+    );
+    context.update(|window, _| {
+        assert!(
+            editor_focus.is_focused(window),
+            "cancelling the text color dialog must return focus to the Markdown editor"
+        );
+        assert!(
+            !toolbar_focus.is_focused(window),
+            "focus must not fall back to the toolbar handle on cancel"
+        );
+    });
+
+    // Apply path: move focus back to the toolbar handle, open highlight color
+    // picker, confirm it, and verify focus returns directly to the editor.
+    context.update(|window, cx| {
+        toolbar_focus.focus(window, cx);
+    });
+    settle(&mut context);
+    context.update(|window, _| {
+        assert!(
+            toolbar_focus.is_focused(window),
+            "toolbar handle should hold focus before opening highlight color picker"
+        );
+        assert!(!editor_focus.is_focused(window));
+    });
+    context.update(|window, cx| {
+        editor_focus.dispatch_action(&lyrel_markdown_editor::HighlightColorPicker, window, cx);
+    });
+    settle(&mut context);
+    let field = context
+        .debug_bounds("writing-color-hex")
+        .expect("highlight color hex input should be visible");
+    context.simulate_click(field.center(), gpui_kit::Modifiers::none());
+    context.update(|window, cx| {
+        window.press("secondary-a", cx);
+        window.input("#abcdef80", cx);
+    });
+    settle(&mut context);
+    let apply = context
+        .debug_bounds("writing-color-apply")
+        .expect("highlight color picker dialog should be open");
+    context.simulate_click(apply.center(), gpui_kit::Modifiers::none());
+    settle(&mut context);
+    assert!(
+        context.debug_bounds("writing-color-apply").is_none(),
+        "highlight color picker dialog should close on apply"
+    );
+    context.update(|window, _| {
+        assert!(
+            editor_focus.is_focused(window),
+            "applying a highlight color must return focus to the Markdown editor"
+        );
+        assert!(
+            !toolbar_focus.is_focused(window),
+            "focus must not fall back to the toolbar handle on apply"
+        );
+    });
+    assert!(
+        view.read_with(&context, |view, _| {
+            view.text().contains("<mark ") && view.text().contains("#abcdef80")
+        }),
+        "applying highlight color must update the Markdown source"
+    );
+}
+
 #[cfg(feature = "native-markdown-tests")]
 pub(super) fn native_cases() -> impl Iterator<Item = crate::native_markdown::Case> {
     [
