@@ -27,7 +27,7 @@ fn chunk(bytes: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     bytes.extend(kind);
     bytes.extend((data.len() as u32).to_le_bytes());
     bytes.extend(data);
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         bytes.push(0);
     }
 }

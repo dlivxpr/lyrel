@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::test::TestEventExt as _;
 
 fn scroll_usage_to_bottom(vcx: &mut VisualTestContext) {
     vcx.update(|window, cx| {

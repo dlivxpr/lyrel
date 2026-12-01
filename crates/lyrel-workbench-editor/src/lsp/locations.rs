@@ -132,6 +132,7 @@ impl EditorPanelState {
 
     /// Shows what a server found: one place is gone to at once, several
     /// are listed for the shell to pick from.
+    #[allow(clippy::too_many_arguments)]
     pub fn lsp_show_places(
         &mut self,
         host: SharedHost,

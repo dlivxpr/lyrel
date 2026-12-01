@@ -319,9 +319,11 @@ fn editor_section_is_right_after_terminal_and_owns_all_editor_and_lsp_entries() 
     }
     lyrel_ui_base::i18n::set_locale("en");
 
-    let mut cfg = Config::default();
-    cfg.editor_auto_save = true;
-    cfg.lsp_remote_mode = lyrel_core::core::config::LspActivationMode::Auto;
+    let cfg = Config(lyrel_core::core::config::Config {
+        editor_auto_save: true,
+        lsp_remote_mode: lyrel_core::core::config::LspActivationMode::Auto,
+        ..Default::default()
+    });
     let modified: Vec<L10nKey> = settings_search_entries()
         .iter()
         .filter(|e| e.modified(&cfg))
