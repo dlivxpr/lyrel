@@ -1,0 +1,179 @@
+---
+title: "The lyrel Command"
+description: "Drive the workbench from scripts, Makefiles, or other agents."
+sidebar:
+  order: 1
+---
+
+import { Aside, Card } from '@astrojs/starlight/components';
+
+`lyrel` is a lightweight, non-interactive client for the lyrel server. Every subcommand runs and then exits; `--json` makes the output machine-readable. **No GUI required** — panes are managed by the server.
+
+It ships with every installer and is added to PATH at startup, so it works from any terminal on this machine. [Installation →](/getting-started/installation/#the-lyrel-command)
+
+<a id="start-with-doctor"></a>
+## Start with `doctor`
+
+```bash
+lyrel doctor
+```
+
+One table answers everything you need to know before doing anything else: whether the server is reachable, whether its protocol matches this binary, and whether `LYREL_CONFIG_DIR` / `LYREL_WS` / `LYREL_PANE` are set — in other words, whether you are running *inside* a lyrel pane.
+
+Being inside a pane matters because subcommands that accept a target address (`split`, `send`, `capture`, `procs`, `wait`, `pane close`) default to `$LYREL_PANE`, and `run --keep` files its pane under `$LYREL_WS`. Outside a pane you must name a target; the error message says so instead of guessing.
+
+<a id="addresses"></a>
+## Addresses
+
+| Form | Means | Stable? |
+|---|---|---|
+| `%42` | A pane | **Yes** — a pane keeps the same id for its whole life |
+| `@7` | A tab, numbered in tree order across the whole machine | **No** — the numbering shifts whenever any workspace or tab appears or disappears |
+| `api` · `76698a44` · full UUID | A workspace by name, unique id prefix, or id | Yes |
+
+Re-resolve `@N` immediately before using it. Pane and workspace ids are safe to keep.
+
+<a id="two-ways-to-run-something"></a>
+## Two ways to run something
+
+<a id="blocking-with-a-real-exit-code"></a>
+### Blocking, with a real exit code
+
+```bash
+lyrel run -- cargo test           # streams to stdout, exits with cargo's code
+lyrel run --cwd /path -- make
+lyrel run --keep -- cargo build   # keeps the pane as a new tab
+```
+
+This is the closest thing to running the command yourself — except it gets a real PTY (so colors, progress bars, and TUIs all behave) and you can watch it happen in the window.
+
+<Aside type="note">
+  Everything after `--` belongs to the child process: `lyrel run -- cargo test --keep`
+  passes `--keep` to cargo, not to lyrel.
+</Aside>
+
+<a id="non-blocking-a-pane-you-talk-to-over-time"></a>
+### Non-blocking: a pane you talk to over time
+
+This is the way worth preferring. Get a pane, give it work, come back to it later.
+
+```bash
+PANE=$(lyrel split --v)                    # or --h; prints "%83"
+lyrel send "$PANE" 'npm run dev' --enter
+# …later
+lyrel capture "$PANE" --plain
+lyrel pane close "$PANE"
+```
+
+If you are not inside a lyrel pane there is nothing to split, so create your own workspace:
+
+```bash
+lyrel new --json /path/to/repo    # {"id": "...", "pane": 83}
+```
+
+<a id="reading-a-pane"></a>
+## Reading a pane
+
+```bash
+lyrel capture %83 --plain
+```
+
+`capture` returns what the server holds. Without `--plain` you get the raw bytes, escape sequences and all. With `--plain` those bytes are replayed through a real terminal grid and the resulting text is returned — which is not the same as stripping escape sequences yourself:
+
+- Lines the shell wrapped at the pane width come back as **one line**
+- A progress bar that rewrote itself with `\r` is read at its **final** value
+- Cursor positioning puts text **where the program put it**, so a TUI screen keeps the layout it was drawn with
+
+Use `--plain` whenever the output is meant for a human.
+
+If all you want is how the last command ended, ask for exactly that:
+
+```bash
+lyrel capture %83 --plain --tail 5
+```
+
+`--tail N` keeps the last N lines of the result, counted after `--plain` has resolved wrapping — so there is no piping through `tail(1)` and one less required tool on PATH.
+
+<Aside type="caution">
+  A screen is a rectangle. What scrolled off the top is gone, and the exit code was never on the screen at all. If what you want is the *result* rather than the *picture*, have the shell write the result somewhere separate:
+
+  ```bash
+  lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
+  ```
+</Aside>
+
+<a id="knowing-when-something-finished"></a>
+## Knowing when something finished
+
+```bash
+lyrel procs %83
+```
+
+This shows the process tree inside the pane, indented by depth, with the foreground process marked `*`, plus the ports those processes are listening on. **When only the depth-0 shell entry remains, the command is done.** That is far more reliable than grepping the screen for a sentinel that may wrap or echo twice.
+
+For agents, use [`lyrel wait`](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/orchestration.mdx) instead of polling.
+
+<a id="looking-around"></a>
+## Looking around
+
+```bash
+lyrel ls              # every workspace: tabs, panes, and attached clients
+lyrel ws tree api     # one workspace as a tree
+lyrel pane ls --all   # every pane, including orphans owned by no workspace
+lyrel agents          # every coding agent and its status
+lyrel status          # server pid, uptime, pane count, build, socket
+lyrel machine ls      # this machine and every connected remote
+lyrel events          # stream server events until interrupted
+```
+
+All of these accept `--json`; `-q` hides success output (errors still print).
+
+<a id="remote-machines"></a>
+## Remote machines
+
+```bash
+lyrel -m devbox ls
+lyrel -m devbox run -- cargo test
+```
+
+`-m` routes through a connection the local server already holds. It never opens a new one — connect from the GUI first.
+[Remote workspaces →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)
+
+<Card title="Full command reference" icon="open-book">
+  [Every subcommand, flag, and JSON shape.](/cli/reference/)
+</Card>
+
+## Implementation ownership and regression verification
+
+The CLI's arguments and aliases are defined in `crates/lyrel-cli/src/cli.rs`;
+`commands::execute` remains the single execution entry point, dispatching each command to its capability through an explicit `match`.
+Each capability receives only the arguments it needs, the address context, and the existing `Backend`, and returns the original `Outcome`;
+`main.rs` still centrally handles JSON, human-readable output, error chains, and child exit codes.
+
+| Owner (`crates/lyrel-cli/src/commands/`) | Responsibility |
+| --- | --- |
+| `workspace.rs`, `tab.rs` | Workspace create/attach/remove, plus tab query, naming, ordering, and orphaned-pane recovery |
+| `pane.rs` | Pane splitting, tree and registry queries, batch close; hangup after workspace/tab removal reuses the same implementation |
+| `execution.rs` | Streaming execution and keeping for `run`, plus shell-integration result and exit-code interpretation for `exec` |
+| `send.rs`, `capture.rs` | Input target disambiguation, key/paste delivery, and raw/grid replay, tail lines, and process queries |
+| `wait.rs`, `agents.rs` | Wait states, remote freeness determination, and diagnostics for agent status and missing hooks |
+| `server.rs`, `diagnostics.rs` | Server/machine queries, event stream, local lifecycle operation constraints, and `doctor` |
+| `worktree.rs`, `launch.rs` | Local Git worktree workflows, and local GUI path resolution and delivery |
+| `target.rs` | Shared machine-snapshot reads and workspace target resolution; keeps no second copy of machine state |
+
+Each capability's execution contract tests live in the adjacent `<capability>/tests.rs` and are still verified through real argument parsing and the `commands::execute`/`Backend` substitution points; shared fixtures maintain only the execution context and known machine/pane data.
+Real CLI E2E tests live by capability under `tests/cli_e2e/`; the existing custom runner handles each scenario's isolated daemon, endpoint readiness, child-process cleanup, and Windows Job Objects, and never connects to the daemon the user is running.
+
+Run from the repository root:
+
+```bash
+cargo test --locked -p lyrel-cli --bin lyrel
+cargo test --locked -p lyrel-cli --test cli_e2e
+cargo test --locked -p lyrel-cli --test cli_e2e -- --nocapture
+cargo test --locked -p lyrel-cli --test cli_e2e -- --nocapture ls_on_an_empty_server
+```
+
+E2E covers workspace/pane creation, send/capture, run streaming and exit codes, exec output and exit codes, server and config routing, the event stream, and worktrees. The runner is not libtest: output goes straight to the terminal, it accepts CI's `--nocapture` without treating it as a test name, and the first remaining argument still filters by name substring and may appear before or after that option.
+Each selected scenario still starts its own daemon, and the runner returns a non-zero exit code when a scenario fails.
+The exec, stdin/paste, and POSIX worktree scenarios keep their existing early-return constraints on Windows; a successful Windows runner does not prove those scenarios ran — run them separately on Unix with shell integration and Git available.
+After merging, also start the compiled CLI/daemon with an isolated config and record the actual output of create/send/capture plus the stdout, stderr, and exit status of run/exec; the commands and scenario descriptions above do not constitute verification that has already passed.
