@@ -1,0 +1,32 @@
+---
+title: lyrel
+description: 终端工作台：会话常驻、远程开发、原生支持 agent。
+template: splash
+hero:
+  tagline: 会话常驻、远程开发、原生支持 agent 的终端工作台。
+  image:
+    light: ../../assets/lyrel-mark-light.svg
+    dark: ../../assets/lyrel-mark-dark.svg
+    alt: lyrel 弦弧标识
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+关闭 Lyrel 后，后台服务器继续管理 Shell 与工作；重新打开即可附着到原会话。Lyrel 使用 Rust 编写，经 GPUI Kit 在 GPU 上渲染，GUI 与 CLI 共享同一个 Session Daemon。
+
+[开始使用 →](/guide/)　[开发者文档 →](/developers/)
+
+<CardGrid>
+  <Card title="使用指南" icon="open-book">
+    从安装到窗口、终端、编程 agent、远程开发与个性化设置的完整使用文档。[进入使用指南 →](/guide/)
+  </Card>
+  <Card title="CLI" icon="forward-slash">
+    用 `lyrel` 命令脚本化窗格、发送输入、读取屏幕并编排编程 agent。[进入 CLI 文档 →](/cli/)
+  </Card>
+  <Card title="参考" icon="information">
+    配置键、键盘快捷键、Shell 集成、更新、隐私与故障排查。[进入参考 →](/reference/)
+  </Card>
+  <Card title="开发者" icon="puzzle">
+    架构、构建、测试与协议演进——面向贡献者的工程文档。[进入开发者文档 →](/developers/)
+  </Card>
+</CardGrid>

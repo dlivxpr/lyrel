@@ -1,0 +1,72 @@
+---
+title: Introduction
+description: The terminal workbench with persistent sessions, remote work, and agents.
+---
+
+import { Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+When you close Lyrel, the background server that is still running keeps managing your shells and work. Reopen Lyrel to reattach to those sessions. After a machine reboot, Lyrel starts new shells from your saved layout, and agents that support resuming can reopen their saved sessions separately.
+
+It is written in Rust and renders on the GPU through [GPUI Kit](https://gpui-kit.com/)'s official `gpui-fast` feature;
+Kit unifies the choice of GPUI Fast and the component/platform layers. The GUI and CLI both use the official `rio-vt 0.5.32` to parse VT,
+while the daemon, PTY, and terminal rendering remain managed by lyrel.
+
+<a id="what-makes-it-different"></a>
+## What makes it different
+
+<CardGrid>
+  <Card title="Sessions that keep running after the app exits" icon="clock">
+    Shells are managed by a background server, not by windows. After you quit lyrel,
+    builds keep going. No tmux to learn or configure. [Core concepts →](/en/getting-started/concepts/)
+  </Card>
+  <Card title="Editor-grade input" icon="pen">
+    Ghost suggestions from history, Tab completion with an explanation for every
+    candidate, syntax highlighting, click to place the cursor, and true multi-line
+    editing. [Prompt →](https://github.com/dlivxpr/lyrel/blob/main/docs/terminal/prompt.mdx)
+  </Card>
+  <Card title="Agent-aware" icon="comment-alt">
+    Built-in identities include omp, Kimi Code, pi, OpenCode 2.x, Hermes, and Antigravity CLI. Status, notifications, history, and resume capabilities depend on the agent version and the integrations you enable. [Coding agents →](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/overview.mdx)
+  </Card>
+  <Card title="Remote work that feels local" icon="server">
+    A native Rust SSH stack with connection profiles, SFTP, and port forwarding;
+    plus remote workspaces that keep files, repositories, and panes on the remote
+    machine. [Remote workspaces →](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx)
+  </Card>
+  <Card title="Git information at a glance" icon="code-branch">
+    Every sidebar row shows its branch and diff counts, alongside a source control
+    panel, a diff overlay, and worktrees managed in a single dialog. [Source control →](https://github.com/dlivxpr/lyrel/blob/main/docs/git/source-control.mdx)
+  </Card>
+  <Card title="Scriptable" icon="forward-slash">
+    The built-in `lyrel` CLI can open panes, send keys, read screens, and block
+    until an agent needs you — so scripts and agents can drive the workbench too. [CLI overview →](https://github.com/dlivxpr/lyrel/blob/main/docs/cli/overview.mdx)
+  </Card>
+</CardGrid>
+
+<a id="start-here"></a>
+## Start here
+
+<Steps>
+1. **Install** — desktop builds support macOS and Windows; Linux keeps the server, the CLI, and remote development from the desktop. [Install →](/en/getting-started/installation/)
+2. **Finish setup** — spend five minutes on the settings that make daily work smoother. [First launch →](/en/getting-started/first-launch/)
+3. **Learn three terms** — workspaces, tabs, panes, and the server behind them. [Core concepts →](/en/getting-started/concepts/)
+</Steps>
+
+<a id="how-fast-exactly"></a>
+## How performance is measured
+
+Reproducible tooling and methodology live in
+[`scripts/bench/`](https://github.com/dlivxpr/lyrel/tree/main/scripts/bench).
+Comparisons must keep the same grid, window visibility, and machine load, and record each terminal's version, build, and raw results.
+`cat` output draining, DOOM-fire frame rate, and GUI/daemon memory measure different things and do not represent the same rendering cost.
+
+<a id="getting-help"></a>
+## Getting help
+
+<CardGrid>
+  <Card title="Issues" icon="github">
+    Report bugs and request features. [github.com/dlivxpr/lyrel/issues →](https://github.com/dlivxpr/lyrel/issues)
+  </Card>
+  <Card title="Changelog" icon="list-format">
+    Changes recorded per release; lyrel starts numbering from its independent initial release 0.1.0. [CHANGELOG.md →](https://github.com/dlivxpr/lyrel/blob/main/CHANGELOG.md)
+  </Card>
+</CardGrid>

@@ -1,0 +1,13 @@
+---
+title: CLI
+description: lyrel 命令——脚本化窗格、发送输入、读取屏幕、编排编程 agent。
+sidebar:
+  label: 概览
+---
+
+`lyrel` 命令行让脚本和智能体也能驱动工作台：打开窗格、发送按键、读取屏幕，并阻塞等待直到智能体需要你介入。
+
+桌面安装包在应用旁附带 `lyrel` CLI；启用「设置 → 集成 → 将 lyrel 命令安装到 PATH」且能找到随包 CLI 时，应用启动会尝试将其加入 PATH。CLI 与 GUI 连接同一个 Session Daemon，无需窗口存活；每个窗格还会导出 `LYREL_PANE`、`LYREL_WS` 和 `LYREL_CONFIG_DIR`，供脚本定位目标。
+
+- 命令总览、命令参考与 agent 技能用法正在从原中文文档迁移，完成后会自动出现在左侧导航。
+- 面向智能体的技能说明现收录于仓库的 [`skills/lyrel`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel)。

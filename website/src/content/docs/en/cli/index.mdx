@@ -1,0 +1,13 @@
+---
+title: CLI
+description: The lyrel command — script panes, send input, read screens, and orchestrate coding agents.
+sidebar:
+  label: Overview
+---
+
+The `lyrel` command line lets scripts and agents drive the workbench: open panes, send keys, read screens, and block until an agent needs your attention.
+
+Desktop installers ship the `lyrel` CLI next to the app; with **Settings → Integrations → Install the lyrel command to PATH** enabled and the bundled CLI available, the app tries to add it to your PATH at launch. The CLI talks to the same Session Daemon as the GUI, so no window needs to stay open. Every pane also exports `LYREL_PANE`, `LYREL_WS`, and `LYREL_CONFIG_DIR` so scripts can address their targets.
+
+- The command overview, command reference, and agent skill usage are being migrated from the original Chinese docs and will appear automatically in the sidebar.
+- The agent-facing skill documentation currently lives in the repository at [`skills/lyrel`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel).

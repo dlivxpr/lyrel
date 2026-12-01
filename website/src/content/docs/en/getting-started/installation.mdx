@@ -1,0 +1,526 @@
+---
+title: Installation
+description: macOS and Windows desktop builds, the retained Linux server/CLI, and how to build from source.
+sidebar:
+  order: 1
+---
+
+import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
+
+Get stable installers and checksums from [GitHub Releases](https://github.com/dlivxpr/lyrel/releases). The source workspace version is defined by [`Cargo.toml`](https://github.com/dlivxpr/lyrel/blob/main/Cargo.toml). macOS release packages are ad-hoc signed, so you may need to re-grant system permissions after upgrading. Windows packages are unsigned. If the installer you need is missing, build from source. [Updates and signing limits](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx)
+
+The desktop app supports macOS and Windows, with fonts embedded in the binary. The side panel's Browser tool and the draw.io preview on Windows require the system WebView2 Runtime.
+Linux no longer ships a GUI, AppImage, or desktop updater; the shared core, server, CLI, SSH remote development, and Windows WSL remain supported.
+
+lyrel uses the independent desktop identity `io.github.dlivxpr.lyrel`, and the Windows installer AppId is
+`{E57DD2B4-E65D-4F13-9E2E-8D929125780A}`. Installation, updates, system entries, and uninstallation only target
+lyrel — they do not take over other products' installations, nor automatically read, migrate, or clean up other products' data.
+
+<Tabs>
+  <TabItem label="macOS">
+    Once the installer is published, download the DMG matching your Mac and drag **lyrel** into the Applications folder.
+
+    | Mac | File |
+    |---|---|
+    | Apple silicon (M1 and later) | `lyrel-<version>-macos-arm64.dmg` |
+
+    The macOS desktop app supports Apple silicon only; there is no Intel build and it does not run on Intel Macs.
+
+    lyrel does not yet provide a build signed with a Developer ID certificate and notarized by Apple, so Gatekeeper is not guaranteed to let it open directly.
+
+    The app is named `lyrel` with bundle identity `io.github.dlivxpr.lyrel`; the Finder app description notes `dlivxpr` while preserving the l0ng-ai/Apache-2.0 origin. This is package metadata, not proof of Apple Developer ID signing or notarization.
+
+    <Aside type="note">
+      The GUI supports macOS 15 and later; the macOS SDK 26+ required for building does not change the runtime floor. This GPUI Fast upgrade must re-run the [#167 native on-device acceptance](https://github.com/dlivxpr/lyrel/issues/167); exemptions from earlier rounds do not apply. Building, installation, input, and signing/notarization are recorded separately — compatibility is not assumed.
+    </Aside>
+
+    The in-app "Set as default terminal" sets the Shell handler for Unix executables and the standard
+    `ssh:` and `x-man-page:` protocol handlers to lyrel; it does not rename these generic protocols.
+    Associations change only when you explicitly choose this action. Notifications use the same bundle identity.
+  </TabItem>
+
+  <TabItem label="Windows">
+    The installer comes in two forms, both built for x86-64 (`x86_64`):
+
+    | File | When to use |
+    |---|---|
+    | `lyrel-<version>-windows-x86_64-setup.exe` | A regular install, with a Start menu entry and an uninstaller. |
+    | `lyrel-<version>-windows-x86_64.zip` | Portable use — extract anywhere and run `lyrel-app.exe`. |
+
+    lyrel does not provide a native ARM64 build; the x86-64 package can be installed and run on ARM64 Windows through emulation.
+
+    The side panel's Browser tool and draw.io viewing/editing use the system WebView2 Runtime. When the runtime is missing, the related views show an error while the terminal and regular files keep working. MSVC builds statically link the SDK loader, so no `WebView2Loader.dll` is needed outside the package. macOS uses the system WKWebView.
+
+    "The same installation" refers only to the current lyrel installation, not other products or copies. The default install directory is
+    `lyrel`; Start menu and desktop shortcuts both point to `lyrel-app.exe` and use
+    `io.github.dlivxpr.lyrel` as the AUMID so the taskbar and notifications can identify the app.
+
+    The installer and app files carry the product name `lyrel`, a description without tech-stack marketing copy, and `dlivxpr` as the publisher/company name. These fields do not replace code signing; an unsigned installer may still be shown as "Unknown publisher" by Windows.
+
+    The installer offers one optional task, off by default: **Add "Open in lyrel" to the folder right-click menu**. It writes shell verb entries under `HKCU`, so it only affects your own Windows account; the uninstaller always removes these entries.
+
+    The portable build can add or remove the same menu entries itself:
+
+    ```powershell
+    lyrel-app.exe --register-explorer-menu
+    lyrel-app.exe --unregister-explorer-menu
+    ```
+
+    **Portable mode.** By default, the ZIP build — like the installed one — keeps settings, sessions, and scrollback in
+    `%APPDATA%\lyrel`. If you want that data next to the program — say, on a USB stick — create an empty folder named `data` next to `lyrel-app.exe`:
+
+    ```text
+    lyrel\
+      lyrel-app.exe
+      lyrel.exe
+      .lyrel-portable
+      data\          <- settings, sessions, and scrollback live here
+    ```
+
+    lyrel uses that folder from the next launch; quit lyrel first (choose **Quit and Stop Server** in the tray menu) so the background server also restarts in the new location.
+    To migrate existing settings, copy the contents of `%APPDATA%\lyrel` into `data`.
+    In-app updates only replace the files shipped in the ZIP, so `data` is preserved.
+    The `lyrel` command in the same folder finds the same data. Config directory precedence is
+    `--config-dir` > `LYREL_CONFIG_DIR` > Windows portable `data` > platform default;
+    Unix defaults to `~/.config/lyrel`, Windows to `%APPDATA%\lyrel`.
+    The contents of `.lyrel-portable` must be `portable-v1`; it is mutually exclusive with the installed build's
+    `.lyrel-inno-install` (`inno-v1`) — do not copy or remove either.
+    Portable data does not mean "no system traces": CLI auto-install can write to the user PATH, and notifications can create
+    lyrel Start menu shortcuts; if you do not want CLI installation, turn it off in Settings.
+    See [config.json](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/configuration.mdx#where-the-directory-comes-from).
+
+    Nothing else needs to be preinstalled. The executables statically link the Visual C++
+    runtime, so the "Visual C++ 2015–2022 Redistributable" is not required.
+
+    <Aside type="note">
+      The full Windows distribution bundles a Linux musl `lyrel-server` at
+      `server/lyrel-server-linux-x86_64-musl` for offline WSL use. A full stable manual packaging run fails outright when this real asset is missing — it never produces a distribution package without the WSL server. A WSL connection from an incomplete dev copy still honestly reports the missing bundled server and never falls back to downloading it. See [Remote workspaces](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/workspaces.mdx).
+    </Aside>
+  </TabItem>
+
+</Tabs>
+
+<a id="the-lyrel-command"></a>
+## The `lyrel` command
+
+Desktop installers ship the `lyrel` CLI next to the app. With **Settings → Integrations → Install the lyrel command to PATH** enabled and the bundled CLI available, the app tries to add it to PATH at launch.
+
+- **On macOS**, it creates a symlink in a writable candidate directory, preferring directories already covered by PATH; candidates include
+  `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/bin`, and `~/.cargo/bin`.
+- **On Windows**, the app directory is appended to the user PATH, and the Inno uninstaller removes that entry. The ZIP build has no uninstall hook and must be cleaned up manually as described below.
+
+A `lyrel` you installed yourself (for example a `cargo install` build or a package-manager copy) is never replaced. To turn this off entirely, uncheck **Settings → Integrations → Install the lyrel command to PATH**.
+
+<Aside type="tip">
+  When auto-install is enabled and the bundled CLI is available, a newly started local daemon inherits the CLI directory. With an existing daemon, the setting disabled, or a missing package, check the actual PATH. On Linux the CLI and server are built and placed independently; see the headless subcommands via `lyrel --help`.
+</Aside>
+
+<a id="updating"></a>
+## Updating
+
+With automatic checks enabled, Lyrel queries for stable updates at launch and every six hours afterwards. For a manual check, click **Check Now** in **Settings → About**. Once the download and verification finish, choose **Update and Restart** and confirm the installation. The **Updates** group on the same page contains automatic checks, background downloads, and proxy settings.
+
+See the [updates reference](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx) for filtering, verification, and per-platform installation limits.
+
+lyrel's independent initial release is `0.1.0`; when no matching package exists, it never falls back to downloading upstream installers.
+
+<a id="building-from-source"></a>
+## Building from source
+
+Windows/macOS use the stable Rust toolchain with the repository's existing lockfile; Windows uses `pwsh scripts/cargo-windows.ps1 build --locked`, macOS uses `cargo build --locked`. The app binary is `lyrel-app`, the CLI is `lyrel`, the headless server is `lyrel-server`, and the desktop updater is `lyrel-updater`. Linux excludes the desktop packages as described below; the GUI-free `lyrel-document` and `lyrel-insights` still participate in headless checks.
+
+The GUI uses the Fast `0.1.19` series through the `gpui-fast` feature of `gpui-kit =0.11.0`. App imports, components, and test macros use the `gpui_kit` facade. GUI HTTP uses `gpui-pre-reqwest-client =0.3.14`, sharing `gpui-pre-http-client 0.3.14` with Fast. Rio is pinned to `0.5.32`. Build and run evidence is recorded against the actual candidate; macOS native acceptance is tracked in [#167](https://github.com/dlivxpr/lyrel/issues/167).
+
+`Cargo.lock` includes optional backends and other platforms' dependencies. Check Windows dependencies with `cargo tree --locked -p lyrel --target x86_64-pc-windows-msvc -e features -i gpui-fast@0.1.19`. On macOS, verify `font-kit` with `--target aarch64-apple-darwin -i gpui-fast-macos@0.1.19`, and HTTP types with `-i gpui-pre-http-client@0.3.14`. When upgrading dependencies, update the queried versions to match `Cargo.lock`.
+
+When a custom `RenderOnce` uses `#[derive(IntoElement)]`, import it explicitly from the Kit root with `use gpui_kit::IntoElement` (or the fully qualified `#[derive(gpui_kit::IntoElement)]` path); do not rely on the same-named derive from `prelude::*`. The Kit root keeps the official macro with a resolvable facade path; the Fast prelude's same-named macro still generates `gpui::` paths, and the app does not need an engine dependency or alias for it. Ordinary traits/builders can keep using the existing prelude.
+
+`0.9.0` marks the public theme record `#[non_exhaustive]`: external callers create it from `Default`/existing constructors and assign fields one by one — struct literals with `..Default::default()` are not allowed. `Window::text_system()` now returns `&Rc<WindowTextSystem>`; the window layout cache is no longer shareable with concurrent callbacks. Background tasks keep carrying `Arc<TextSystem>` and create layout systems inside the task. Merman's text-measurement callback requires `Send + Sync`, so the layout cache owned by that task is reused through mutex access without capturing the window's `Rc`. `Animation` uses the executor clock, and test animation advances use `advance_clock` rather than wall-clock sleeps. Keep one `Root` per window, theme fields/tokens synced with Base, and full delegation to the macOS platform; when maintaining custom GPUI code, check the [official `v0.9.0` release and migration notes](https://github.com/longbridge/gpui-kit/releases/tag/v0.9.0). This round's native workflow, HTTP, and performance results must be recorded separately; macOS on-device acceptance is tracked in [#167](https://github.com/dlivxpr/lyrel/issues/167), and earlier rounds' not-run decisions do not apply to this upgrade.
+
+`lyrel-app` only calls the root package's `run()`; window composition, the terminal, and the editor come from `lyrel`, `lyrel-terminal`, and `lyrel-workbench-editor` respectively. Windows/macOS default-member tests use `cargo test --locked` (the wrapper on Windows) and do not enable the non-default `native-markdown-tests`. To check a single desktop module, use `cargo test --locked -p <package> --lib`; for the Markdown editor's full unit/structural-formula/foundation behavior use `cargo test --locked -p lyrel-markdown-editor` — do not run only `--test foundation`. A zero-test result from the old binary is not behavioral evidence.
+
+To verify the lightweight text codec alone, use `cargo test --locked -p lyrel-document --no-default-features`; to verify the complete GUI-free formats engine, use `cargo test --locked -p lyrel-document --all-features`. The Markdown editor single-package build does not enable `formats`.
+
+To build only the CLI, use `cargo build --locked -p lyrel-cli` (the same wrapper on Windows). That build uses synchronous IPC and the local Host through `lyrel-protocol`, and does not link the daemon's SSH, Tokio, SQLite, or PTY engines; `cli_e2e` is what starts a real daemon via dev-dependencies.
+
+Real native glyph consumers explicitly enable `native-markdown-tests` / `gpui-kit/test-support`; the entry `tests/native_markdown.rs` is `harness = false` and creates and holds `current_platform(false)` on the OS main thread. Each consumer uses an independent `TestAppContext` and the real workbench lifecycle. The current full case list is authoritative via unfiltered `--list`; the item-by-item migration of the original 14 cases and the explicitly retired interactions are in `HOST_CAPABILITIES.md` — do not infer equivalent coverage from counts. Windows `current_platform(true)` is a Noop font and does not replace DirectWrite; macOS AppKit likewise cannot be initialized on a libtest worker. Font prerequisites stay fail-closed; these consumers do not replace GPU real windows, the system IME, or real SSH.
+
+In a terminal meeting the desktop build prerequisites above, compile and run all native cases, then list selectors as needed:
+
+```bash
+cargo test --locked -p lyrel --features native-markdown-tests \
+  --test native_markdown --no-run
+cargo test --locked -p lyrel --features native-markdown-tests \
+  --test native_markdown -- --nocapture
+cargo test --locked -p lyrel --features native-markdown-tests \
+  --test native_markdown -- --list
+```
+
+In Windows PowerShell, write each command on one line — do not copy Bash's line continuations. For a single case, use `cargo test --locked -p lyrel --features native-markdown-tests --test native_markdown -- '<full selector>' --exact --nocapture`; an unknown exact selector and a zero-match substring filter both return exit `2`, not a pass. Filtering is for locating cases only and does not replace a complete unfiltered run. Record all currently registered cases and separately note the migration boundary of the old consumers. A plain `--no-fail-fast` run still cannot replace the standalone native targets; candidate commits get their results re-recorded.
+
+### Local testing and CI layering
+
+`.cargo/config.toml` provides `t-check`, `t-protocol`, `t-core`, `t-lib`, `t-editor`, `t-cli`,
+`t-native-md`, and `t-native-term`. `t-lib` includes the library suites of the window, UI base, terminal, and workbench editor; `t-editor` tests the native Markdown editor separately. macOS uses `cargo t-lib`; Windows uses
+`pwsh scripts/cargo-windows.ps1 t-lib`. Extra Cargo arguments and test filters after `--` pass through as usual.
+Desktop regular/native tests uniformly enable `native-markdown-tests,test-support`, where `test-support`
+keeps the Tokio paused clock and Host contract tests in the test graph, out of the default product. GUI-free single-package tests
+can still run independently — do not compile the entire GUI just to chase identical fingerprints; production vs. test and different package selections can still legitimately recompile.
+The dev profile uses `codegen-units = 256`; Release keeps thin LTO / single CGU.
+The Windows Cargo wrapper uses `opt-level=0` for the root package `lyrel` in the `test` profile, covering regular, native,
+and nextest compile entries. The same experiment on macOS triggered `__eh_frame` link warnings, so the default optimization level is kept there (#415).
+
+The Windows wrapper streams Cargo's diagnostics and non-JSON output live. A plain `test` invokes Cargo only once;
+the official target runner validates and stages the pinned ConPTY before each test binary starts — the DLL is never trusted by size or timestamp.
+`--no-run` still locates the staging directory from `compiler-artifact.executable`.
+With `cargo-nextest` installed, use `pwsh scripts/cargo-windows.ps1 nextest run ...`:
+it first produces binary metadata without running tests, completes staging, then reuses the build per metadata — it does not spin up PowerShell for every nextest case.
+nextest's package/feature selection applies to the compile phase; the run phase keeps profile, filter, and scheduling arguments.
+The `harness = false` entries for native Markdown/terminal and CLI E2E keep running separately; nextest does not
+replace native OS main-thread initialization, and a pass after retries is never backfilled as a first-run success.
+
+CI Draft PRs run only the required Linux headless/Windows verification by default; Ready PRs or those with the `ci:full`
+label restore the full platform gate. Manual CI with the default `scope=ci` checks the production graph, builds, and runs the full test graph just like a PR;
+only `scope=full` additionally runs the full production build and release validation. The static CRT gate for Windows PR/`scope=ci` checks
+the GUI, CLI, and server executables produced by the test graph, and separately builds a plain `lyrel-updater.exe` rather than checking its test harness.
+Test promotion for an identical tree is only allowed when a verifiable complete PR gate has already succeeded; incomplete evidence means a full test run.
+The desktop production build cap is 45 minutes; the Windows and macOS library unit-test compile cap is 60 minutes.
+The job cap is 120 minutes; per-test timeouts and the no-cache-on-failure policy are unchanged.
+CI disables incremental compilation to shrink the `rust-cache` target-directory archive. Local development uses Cargo incremental compilation by default.
+
+`lyrel-test-support` is an independent test-fixture package. Desktop graphics consumers use its GUI-free `lyrel-graphics-fixture` process to drive real daemons/PTYs; the CLI, core, and server reuse the same package's fixture library via dev-dependencies.
+Before a full desktop test run you can prebuild with `cargo build --locked --workspace --features native-markdown-tests,test-support --bin lyrel-graphics-fixture`
+(the wrapper on Windows). Ordinary single-package tests also build it on demand under a lock when missing or stale,
+and never fall back to the GUI libtest; a prebuilt artifact can be specified by absolute path via `LYREL_GRAPHICS_FIXTURE_BIN`,
+but must still match the current fixture/core/protocol source identity. The three explicit SSH integration targets keep their names; ordinary core/server
+integration tests live in `core_integration`/`server_integration`; `--exact` names gain the original file stem as a module prefix.
+Windows' real-ConPTY keyboard regression needs Git Bash; when the installation is not in the product detector's standard location,
+set `LYREL_TEST_GIT_BASH` to the real `bash.exe` path for that test process only. A nonexistent path fails immediately —
+it never switches to another shell, nor modifies product shell detection or user configuration.
+
+Fast's development profile keeps optimizations for the currently enabled core, platform, macros, and Windows/macOS/Apple backends; runtime performance is only compared against same-condition Release. The official `GPUI_VIEW_RETENTION=0` disables view retention at startup to help locate differences (on by default) — it is not a product backend fallback. The official binary's `LYREL_FPS=1` only records terminal paint counts/timings — not retention hit rate, GPU frame latency, or physical input latency. The official `Window::reset_layout_stats()`/`layout_stats()` are only available under `test-support` and include `views_built`, `views_reused`, `nodes_created`, `nodes_reused`, `style_writes`, and per-phase timings; sample them temporarily in an existing rooted consumer when needed — do not add counters to the production hot path. Measure the actual invalidation impact of entity writes in terminal paint before deciding on a fix; keep the single frame buffer/metadata owner, existing lifecycles, and the hidden-pane notification gate.
+
+The GUI terminal mirror, CLI text capture, and daemon image state all use the official `rio-vt =0.5.32` (`default-features = false`). `rio-graphics`, `rio-unicode`, and `rio-grapheme-width` are pinned to `=0.5.32` as well. `lyrel-protocol` always exports the `terminal_width` shared by the input bar and the CLI, using the same version's Unicode segmentation, column width, and emoji variation data; its production path does not depend on the Rio VT grid or graphics library. lyrel keeps its own daemon, PTY, and rendering — it does not adopt Rio's PTY event loop, windowing, or GPU backend, and does not copy width tables or the VT parser. Except for the explicit source-import exceptions below, third-party Rust dependencies come from the official registry, using locked archives and the standard Cargo cache — no modifying downloaded sources or configuring source replacement. Verify the shared type identity and feature boundaries with `cargo tree --locked --workspace --target all -e features -i rio-vt@0.5.32 -i rio-graphics@0.5.32 -i rio-unicode@0.5.32 -i rio-grapheme-width@0.5.32`.
+
+The #236/#241 restricted source imports have landed: `lyrel-markdown-editor` independently maintains 16 source files of the pinned Zorite `9f069c73a56b06efc84fb7abb700beb50083c827` MIT `zorite-editor 0.11.3`, `gpui-bidi 0.1.1`, and `ratex-gpui 0.4.1`; it does not copy GPL application orchestration, does not modify the Cargo download cache, and does not introduce a second GUI engine. `zorite-markdown =0.10.1` is the official syntax dependency with the default view feature disabled. The original Git blob SHA-256s, origins, and local adaptations are in the crate's `UPSTREAM.toml`; the full MIT and separate font notices are in `licenses/` and the root `LICENSE`, and Host capabilities and final acceptance boundaries are in `HOST_CAPABILITIES.md`.
+
+#279 additionally approved the pending Glim MIT format modules and Zorite MIT `gpui-pdf` source reuse; pinned origins, per-format scope, and import steps are in [upstream source reuse and adaptation](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/architecture.mdx#file-source-reuse). Permitted files that need modification are maintained as Lyrel-owned modules, keeping original digests, licenses, and local changes per file; all other dependencies still use the registry — no Git/third-party path/`[patch]` additions. This is not authorization to import Glim wholesale, Zorite GPL applications, or arbitrary resources, nor a claim that these formats are integrated. When implementing, the actual imported code, test fixtures, and draw.io assets must each carry their notices into platform distribution.
+
+Rio `0.5.29` no longer has the `Processor` buffer synchronized output; parsing, protocol replies, and input modes always advance in real time. The desktop keeps the last complete text, cursor, and image display list at the actual snapshot/paint publication point; a new frame becomes publishable only at the end marker or lyrel's existing **150 ms** fail-safe — each start marker restarts the timer. The reader advances the quiet-link deadline itself, does not adopt Rio's 1000 ms default, and adds no setting. Graphics resources remain daemon-decided; the desktop only keeps presentation leases already counted in the original budget; hidden panes gain no repaints from output. CLI `capture --plain` independently rebuilds the latest received state and does not wait for the GUI committed frame. These semantics and new regressions do not mean the candidate has passed build/native/performance acceptance; actual commands, exit codes, and evidence are recorded at #168's centralized checkpoint.
+
+Image transfer in the shared core reuses the official-registry `png 0.18.1` from the lock graph for line-by-line content validation, with zlib continuing on `miniz_oxide 0.9.1`; both are Rust implementations adding no platform PNG/zlib native install step. The desktop still uses the existing `image 0.25` to produce rendered pixels; install per the existing `Cargo.lock` and `--locked` commands — no Git/path/patch third-party sources.
+
+Markdown production primary/secondary both integrate owning-Host images, previews, insert/paste/drop, and plain single-click links; networked images must be actively loaded per resource. Image input is read by a worker and saved to the document's owning Host — remote paths are never treated as local paths. `base64`'s existing browser-credential/terminal uses do not constitute acceptance evidence for the new editor rich clipboard.
+
+Structural formulas use the designated MIT `ratex-gpui` two-dimensional model with the official GUI-free RaTeX `0.1.15` renderer, and the real native seat/commit/cancel provider is installed; Mermaid uses the official Merman pipeline below — no project JavaScript is introduced. Unknown syntax and excluded notebook constructs keep source access, with no fake-available controls. `unicode-bidi =0.3.18` and the imported bidi mapping are retained; #235 was closed as `not_planned`, which does not mean native long lines or full RTL are fixed. Source-preserving bounded visual wrapping beyond 65,536 logical pixels is retained; full RTL remains outside the approved acceptance scope. `lyrel-document`'s default build contains only the Apache-2.0 encoding, BOM, per-line representation, and EditorConfig policy shared by the workbench and the editor.
+
+The official `gpui-base =0.9.1` has published `RenderContext::with_foreground_ranges` and `Caret`/`CaretAffinity`, `caret_for_position`/`position_for_caret`, providing keyed-leaf render-local foreground colors and carets on both sides of soft wraps respectively. App adoption and real-consumer verification must still be completed separately; the new APIs' release does not mean full bidi/RTL or ultra-long nowrap line paint/geometry is fixed. The related original failures and follow-up results are kept in [#235](https://github.com/dlivxpr/lyrel/issues/235) and the [Markdown core acceptance record](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#204-当前核心证据与明确缺口) — do not bypass official release boundaries via Git/path/patch, modifying downloaded sources, or swapping renderers.
+
+Desktop usage-stat browser LocalStorage reads use `rusty-leveldb 4.0.2` and `rusqlite 0.42.0` (`bundled`). SQLite builds with the crate and needs the platform C/C++ toolchain. Other dependencies are in `Cargo.lock`.
+
+Windows Chromium cookie AES-GCM decryption uses the official-registry `aes-gcm =0.11.1`, keeping the `zeroize` feature. When upgrading exact-version dependencies, update `Cargo.toml` and `Cargo.lock` together; updating only the lockfile is rejected by `--locked`.
+
+The shared core uses `sysinfo =0.40.1` with default features off and `system` and `network` enabled. CPU/RAM and non-loopback interface network rates are provided through the same Host/control sampling contract. When network sampling is unavailable, empty values are kept. Desktop presentation is in the [Activity Monitor](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#activity-monitor).
+`System::new()` and `System::host_name()` return `Result` in that version: unsupported platforms keep `Unsupported`,
+and other initialization/hostname errors surface through the existing Host error path — never fake success with empty hostnames or zero values.
+The CPU/RAM refresh methods still return `()` with no propagable refresh error; the sampler validates the public values but cannot independently distinguish stale values that remain valid after an underlying failure.
+The first CPU round only establishes a baseline; requests share at most one snapshot per second, and the baseline is rebuilt after more than ten seconds idle. API basis:
+[sysinfo 0.40.1 `System`](https://docs.rs/sysinfo/0.40.1/sysinfo/struct.System.html).
+
+To run `bash .github/scripts/check-host-boundary.sh` manually, use an LF worktree and make Node.js 22.19+ findable on the same Bash's `PATH` (matching the pi bridge test runtime). The checker scans the root package plus UI base, terminal, and workbench editor, using only the Node.js standard library to resolve Rust test module ownership — it runs no Cargo, compiler, or native desktop; WSL needs the Linux Node, not `node.exe` by mistake.
+External `mod` and literal `include!("...")` files referenced only by `#[cfg(test)]` or the explicit test-only `native-markdown-tests` feature are excluded together; as long as the same file is also referenced by production code, Host checks still apply. Other feature/platform conditions are judged conservatively — an unreferenced file is not exempted just because its name contains `test`.
+
+<Tabs>
+  <TabItem label="macOS">
+    macOS desktop builds need the full Xcode and macOS SDK 26+. CI and Release use `.github/scripts/select-macos-sdk.sh` to pick a compatible toolchain from an explicit `DEVELOPER_DIR` or an installed Xcode. The script records the actual SDK, clang, and metal paths plus `MACOSX_DEPLOYMENT_TARGET=15.0`. The current `runtime_shaders` configuration tolerates a missing offline `metal` compiler. Locally you can source the script in the same Bash, or provide a compliant `DEVELOPER_DIR` and `SDKROOT`. The desktop app's runtime floor is macOS 15; the standalone headless server does not go through that SDK selection step.
+
+    The workspace and dependencies default to `opt-level = 1` for Debug/test builds, reducing the size of unoptimized code and unwind info; existing render/parse hot-path dependencies keep their explicit level `3`. Apple's default compact unwind/DWARF selection, panic unwinding, and backtraces are preserved — no flags that disable compact unwind or silence linker diagnostics; Release configuration is unchanged.
+
+    ```bash
+    git clone https://github.com/dlivxpr/lyrel
+    cd lyrel
+    source .github/scripts/select-macos-sdk.sh
+    cargo build --release --locked
+    ```
+  </TabItem>
+  <TabItem label="Windows">
+    Windows GUI, server, CLI, and test builds share the prepared ConPTY (see `assets/windows/conpty/README.md`).
+    Run `pwsh scripts/prepare-conpty.ps1` on the first build or when the prepared directory is missing/corrupt;
+    `LYREL_CONPTY_DIR` can point at a shared prepared directory. Afterwards use `pwsh scripts/cargo-windows.ps1 build ...`
+    or `pwsh scripts/cargo-windows.ps1 test ...` in place of bare `cargo build`/`cargo test`, with all other arguments unchanged.
+    The script locates the actual executable from Cargo JSON, validates and stages ConPTY, then runs tests — compatible with Cargo 1.100's new artifact layout
+    and independent of fixed `deps/` or `OUT_DIR` depth. `--no-run` only compiles and stages; standalone artifacts outside the source directory must also carry the full file pair and license.
+    Build consumption no longer goes online; Cargo's Rust dependencies still need to be fetched per the lockfile or cached beforehand.
+
+    ```powershell
+    git clone https://github.com/dlivxpr/lyrel
+    cd lyrel
+    pwsh scripts/prepare-conpty.ps1
+    pwsh scripts/cargo-windows.ps1 build --release --locked
+    ```
+
+    If the enabled TLS dependencies need to build `aws-lc-sys`, NASM is required; on x86_64 MSVC you can also set `$env:AWS_LC_SYS_PREBUILT_NASM = '1'` in the build terminal to use the prebuilt assembly objects shipped with that official crate. This option neither disables assembly nor modifies downloaded sources, and you should not lose the project's static CRT flags by overwriting `RUSTFLAGS`.
+
+    Build artifacts such as `cargo run` do not write or rewrite Start menu shortcuts. The taskbar button usually uses the exe's
+    embedded icon; the only exception is when a shortcut pointing to lyrel already exists and its target still exists — a dev window
+    then borrows that installed identity for grouping. If the shortcut target has been deleted, the dev build falls back to the exe's own icon
+    and does not clean up or repair the shortcut — stale entries must be removed manually per the [uninstall instructions](#uninstalling).
+  </TabItem>
+  <TabItem label="Linux (server/CLI)">
+    Build only the GUI-free members: protocol, core, server, CLI, the document engine, insights' skills/statistics/GitHub queries, and the shared test fixtures — no X11/Wayland/desktop font dev libraries needed.
+    The full-feature verification below includes the existing Unix GSSAPI and needs the MIT Kerberos dev package; GSSAPI is still enabled per platform and feature — this does not mean Windows gains that authentication capability.
+
+    The full test suite also needs a **native Linux Node.js 22.19+ that actually supports built-in TypeScript type stripping**. Run `node -p 'process.execPath'`, `node --version`, and `node -p 'process.features.typescript'` first; the last must print `strip` (or `transform` when explicitly enabled). The version number alone is not enough: this round, Ubuntu's `/usr/bin/node` was `22.22.1` yet the capability was still `false`, and the Pi bridge's real `.ts` import failed. After switching to a same-version native Linux distribution package with a verified official SHA-256, selected only in the verification process's `PATH`, the full scope passed — without skipping Pi tests, using the Windows `node.exe`, or adding a product transpile fallback. See [Node.js type stripping](https://nodejs.org/docs/latest-v22.x/api/typescript.html#type-stripping).
+
+    ```bash
+    sudo apt-get install -y pkg-config cmake clang libzstd-dev libssl-dev libkrb5-dev
+    headless=(--workspace --exclude lyrel --exclude lyrel-markdown-editor --exclude lyrel-updater \
+      --exclude lyrel-ui-base --exclude lyrel-terminal --exclude lyrel-workbench-editor \
+      --exclude lyrel-content-diff \
+      --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support)
+    LIBGSSAPI_IMPL=mit cargo build --release --locked "${headless[@]}"
+    LIBGSSAPI_IMPL=mit cargo test --locked "${headless[@]}"
+    ```
+
+    This feature set preserves the ordinary headless verification scope. `cargo test --all-features` also compiles the three dedicated real-SSH test targets; with endpoints available, enable them separately per the [real SSH regression](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx#native-ssh-tests). The standalone static server uses the musl build entry below.
+
+    Use `-j1` under constrained resources; if the inherited wrapper is unavailable, set `RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=` for that command only — do not change the user's global Cargo config. The full suite copies real runners and creates Unix sockets, so `TMPDIR` and the target dir need enough space; this round `/tmp` was a small tmpfs, and after a real ENOSPC the task's own target was moved to native ext4 with a shorter task-owned `TMPDIR` set only in the process. Do not delete user caches or narrow the test scope to bypass resource failures. The project stays on stable Rust; this round's Rust/Cargo `1.99.1` is not pinned as a project requirement.
+
+    **2026-11-05 Linux headless acceptance ([#173](https://github.com/dlivxpr/lyrel/issues/173)):** on Ubuntu `26.04.1`/WSL2 `x86_64`, the full feature scope above at `5df2f286` — Debug build, tests, and Release build — all actually exited `0`; standard tests `2340 passed`, custom real CLI E2E `26 passed`, plus `39 ignored`, without double-counting the nested fixture's `8` subprocess results. Unix daemon/PTY/Host/stdio, unclosed synchronization and quiet capture, Unicode/wrap/resize/scrollback/cursor, and query/replay/session lifecycle were exercised for real. Neither the normal nor the all-features graph contains GPUI or Rio window/GPU/PTY stacks; the four Rio VT/graphics/Unicode/grapheme-width packages are unified at `0.5.29` with VT defaults still off. `31712d8e` only fixed the SSH test fixture's real temp directory; its affected real SSH `5` cases and native lifecycle `1` case were recompiled and all passed, with production source, lockfile, and the Release artifacts above unchanged — this cannot be written up as another full workspace build.
+
+    Same-machine, same-Release-flags, same-native-Node comparison against `069eade7` with real `120×30` geometry, keeping repeated raw samples in `B1/C1/C2/B2` order: producer drain, small/large capture, daemon RSS, and absolute idle CPU showed no repeatable `>5%` cost regression beyond noise. The producer drain median changed `+1.87%` — not paint, FPS, or physical latency; four ~`10 s` idle periods all read `0` CPU ticks (`100 Hz`). Full samples, outliers, ignored items, and historical failures are recorded separately in #173's handoff evidence — no GPU, real Kerberos authentication, or Windows/macOS native acceptance is claimed from them. A GSSAPI-enabled build/dynamic link passing does not mean authentication with a KDC/principal has passed.
+  </TabItem>
+</Tabs>
+
+<Aside type="caution">
+  A build from source does not update itself, nor does it replace the server of an installed copy. If you run both at once, see
+  [Troubleshooting](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/troubleshooting.mdx).
+</Aside>
+
+### Acceptance boundary of the pinned-upstream migration (#175/#199)
+
+The pinned upstream endpoint is `8ad8841e4835e4e6c4e6f4d5a0a16541eaa9107f`; new commits are not followed automatically. [#199](https://github.com/dlivxpr/lyrel/issues/199) preserves the disposition of 34 commits and mixed parts, original failures, artifact hashes, and per-platform run results; feature entries, build success, and native acceptance are not the same conclusion.
+
+Source `18c517f4814f8a37c05ec1e2d39eb0803cb2b34b` — Windows locked workspace Release build, format, real Bash Host boundary, and frozen-artifact CRT checks all exited `0`; that round's full Windows all-features test run exited `101` with three GUI consumer failures, so a partial green cannot be claimed as a full pass. The same source on WSL Ubuntu `26.04` — Linux headless build, dynamic linking, and the full all-features test run — actually exited `0`: standard tests `2350 passed`, default `45 ignored`, plus a separately listed real CLI E2E `29 passed`, without double-counting the eight nested helper runs. Linux used the verified official native Node `22.22.1` without changing the global installation; the frozen GNU/glibc server does not impersonate a release musl asset.
+
+The same product source, at the later docs-only commit `d7ca1f211382af8cbe41983af950c26877888f6d`, ran the full `cargo test --locked --workspace --all-features` with `RUST_TEST_THREADS=4` set in-process and actually exited `0`: standard tests `5220 passed`, default `64 ignored`, plus a separately listed real CLI E2E `28 passed`, without double-counting the eight nested helper runs; no cases were filtered, assertion deadlines extended, or product code modified. In diagnostics at the default 20-way concurrency, a real `git remote -v` grew from ~`0.1s` to `4.3–8.7s`, and the statistics page also hit its existing `5s` deadline; this supports the judgment of full-suite real I/O contention on this machine, does not eliminate the default-concurrency failure risk, and does not backfill the original command's exit code. The concurrency setting was only for that verification run — no global environment or CI changes.
+
+CI run `42111994380` passed the Windows/macOS production and test builds, but the same five stacked-PR consumers reported `the window never stopped drawing` at teardown: the fixture had sent a canonicalized CWD to the pane, but queried the uncanonicalized `TempDir::path()` when waiting for the cache. The original frozen program reproduced the same failure under a private `TMP` junction; the fix only made the five consumers keep and reuse the same canonical CWD, actually `5 passed` in the same aliased scenario with exit `0`, keeping all business assertions, the `30s` deadline, and the quiet-hold condition. This test-only fix changes neither the product nor the CI pass scope; remote results for new commits are recorded separately — old runs are not rewritten as successes.
+
+The later `95229a4e` remote Windows standard tests `5220 passed`, Linux headless standard tests `2350 passed`, and CLI E2E `29 passed`; the macOS retry passed the production build and GUI `3110 passed` (including the original five stacked-PR cases), but a later agent-hook socket-only consumer failed. The old fixture executed the hook in the shell's first command, earlier than the registry-ready barrier promised by `Spawned`; amplifying the real publish window captured `no such pane` and a TTY fallback. The fix only made that fixture release the hook after `Spawned` through a real PTY; all four consumers passed in the same window after removing the injection, and independent CLI/daemon/PTY/hook positive and negative smokes also passed; production source, ownership checks, fallback, assertions, and deadlines unchanged. New complete macOS results are recorded per commit — a Linux smoke cannot substitute. The desktop CI's existing `--nocapture` is treated as a name filter by the custom CLI E2E runner, so CLI cases not executed in that CI do not count as passed; the aforementioned local Windows CLI `28 passed` and Linux CLI `29 passed` are both independent actual-run evidence.
+
+Subsequent acceptance fixes only touched test fixtures: the custom CLI E2E runner now ignores only the existing `--nocapture` output option while keeping name filtering; all `28` cases were actually executed locally in full, passing the original filter, both filter orderings around the option, and the real subprocess exit-code consumer — the old desktop CI zero-test exit is not backfilled as a pass. The Windows-native `ReadConsoleInputW` app actually read exact replies for two DA1s across four input modes, with before/after theme positive controls excluding injection leakage; the initially missing piece was the control client not completing ConPTY's own startup DA1. The existing real E2E first failed with Windows assertions enabled, then the same consumer passed once the initial client answered only live startup queries and was forbidden from answering historical replays — without changing the daemon/ConPTY/application query replies.
+
+The default 20-way risk is kept separately: two bounded experiment rounds — `20` real Git producers plus the three original consumers, then adding four real statistics workflows — actually `3 passed`/`7 passed` respectively, but did not reproduce the original failure; the statistics scan worker's maximum queueing was only `0.222ms`/`2.520ms`. These two rounds are insufficient to attribute or eliminate the full-suite failure, do not prove "purely environmental", and do not admit speculative fixes such as locking, lowering concurrency, relaxing deadlines, or modifying the product.
+
+Commit `a614a51a` ran the complete local `cargo test --locked --workspace --all-features -- --nocapture` at the default `20`-way concurrency without `RUST_TEST_THREADS` and actually exited `0`: standard `5220 passed / 0 failed / 64 ignored`, plus an actual `28 passed` custom CLI E2E, with format and Host boundary also passing. The first temporary driver additionally injected `XDG_STATE_HOME`, which once made the skills fixture — explicitly using the default lock location — unable to find its source record; the single case also failed at ~`0.15s`, and a full pass was only obtained after removing that driver injection. The original wrong environment and failure are preserved; this new green does not retroactively fix the original concurrency red, nor change the product, cases, deadlines, or concurrency.
+
+That commit's CI `42150772767`: Windows standard `5220 passed`/actual CLI `28 passed`, Linux headless standard `2350 passed`/actual CLI `29 passed`, but the macOS GUI ended early at `3109 passed / 1 failed`, with that platform's CLI not yet executed. The SCM missing-commit consumer waited for loaded first and then pumped drawing separately; the old completed state can be legitimately invalidated by a new refresh epoch. A controlled real epoch `3 → 4` produced the same `loaded=false / loading=true` and the original assertion red. The fix only made the test sample state after the current frame completes, removing the stale cross-frame sampling and the meaningless "any drawing happened" count assertion, keeping the loaded/not-loading/missing-commit assertions, real Git reads, and the original `30s` deadline. All five real SCM consumers passed under the same controlled boundary; results after the diagnostics were removed and the new commit's CI are listed separately — old runs are not backfilled as successes.
+
+`cf40329c` locally passed the full default `20`-way workspace again with standard `5220`/actual CLI `28`, format and Host boundary passing; its CI `42156314788` passed the original SCM consumer, Windows/Linux kept passing, but the macOS cross-daemon graphics consumer's single SEND_OK hit ENOSPC before historical resource release, with that platform's CLI again not executed. A real PTY viewport barrier does not prove the old window committed a new frame and retired its old display lease; the test was changed to actually present the scrolled window before cross-source pressure, and to execute real frames while waiting for admission. The production `1s` admission, single offer, original `30s` test deadline, and all pixel/quota/history/teardown assertions are kept — no retries added, no capacity enlarged. The isolated old consumer passes locally, so this adjustment is not written up as a proven remote-scheduling root cause; new commits must obtain their own actual macOS CI results, and original failures are not backfilled.
+
+That source's empty-attention-history and multi-button regressions each executed one case in real consumers; the latter verified interleaved key reporting through a real daemon/PTY. The Windows native window also confirmed the empty-attention hint's history review, copying, and persistence, plus no false reporting for presses outside the window and legitimate cross-pane drags being reported only by the original pane; automation tools serialize multi-button native gestures, so single-button native results are not treated as evidence for interleaved gestures. The no-`/proc` argument ordering and real stop were executed with `sh`/fish in two independent private PID namespaces respectively; this does not replace native macOS `ps`. Public updater `verify-portable` normal and refusal scenarios, single-process symlink watcher, same-origin pinned SSH install/restart, and four Root SSH consumers were each documented — without operating installed apps or user sessions.
+
+Per the user's adjustment, macOS uses actually successful CI as the merge gate, and the stored-toast activation native acceptance under an isolated Windows identity was cancelled; not executed does not mean passed. Native macOS shortcuts, FSEvents, traffic lights, varying-DPI pixels, opener/zombie, and post-update adoption still lack their own on-device evidence. #185's two native windows belong to the same GUI process; workspace contention and reconnection were separately verified by two independent Control clients and Root; the unexecuted independent-GUI-process combination is not a new acceptance hard gate. Root, WSL, or headless results cannot replace the missing native platform boundaries; later fix versions also cannot backfill old commands' exit codes.
+
+### Dependency boundary of the native Markdown editor
+
+`lyrel-markdown-editor` is a desktop-only workspace crate providing the single default native document surface through Kit/Fast; `lyrel-document` is the GUI-free document engine that can be tested independently on Linux. `lyrel-core`, the server, and the CLI do not depend on the GUI. CI's Linux workspace command explicitly excludes the desktop packages; do not infer the workspace selection is correct just because core/server/CLI originally had no GUI dependencies.
+
+The Mermaid Host uses the official `merman =0.9.2` (`default-features=false`, `all-diagrams`, `complete-svg`), full `resvg_safe`, the Kit/Fast `SvgRenderer`, and native font measurement — no Node.js/Chromium/ELK runtime. It derives per-block caches from the shared Document, shows loading/diagnostics, restores source editing, and isolates owner/request/revision; theme font size and pane width participate in the actual graphic geometry. Structural formulas likewise use the native provider, with the RaTeX MIT and font SIL OFL copyrights kept separate.
+
+The root `LICENSE` travels with the release desktop-inputs tar to the platform bundlers: Windows ZIP/Inno as `LICENSE.txt`, macOS app/ZIP/DMG as `Contents/Resources/LICENSE.txt`. The Windows verifier compares the full SHA-256 of the actual unpacked and Inno-staged files; the macOS bundler compares the app and the actual ZIP byte for byte — the existing root allowlist needs no widening. Final artifacts still require actual packaging verification; the source chain and guards do not count as Windows/macOS artifact passes. Native, real-window, system IME, real SSH, and cross-platform evidence are each recorded — see `HOST_CAPABILITIES.md`.
+
+The pinned draw.io engine's Apache-2.0, the chosen DOMPurify Apache-2.0, the embedded MIT/Zlib components, shape/stencil usage terms, and the Windows WebView2 SDK's original licenses and notices are all merged into the same root `LICENSE`; original copies and origins are kept in `assets/drawio/` and `assets/windows/webview2/` respectively. The package root directory and the updater's managed paths are not widened.
+
+`.mdx` uses source-only and no longer introduces the old Ox Content rich component/inspector projection. Frontmatter, unknown constructs, original whitespace, and per-line line endings are preserved intact. `.md`/`.markdown` instant editing and source mode share the Document/history, and switching modes does not tidy the original text. Current configuration and actual evidence boundaries are in the [editor notes](https://github.com/dlivxpr/lyrel/blob/main/docs/window/side-panel.mdx#markdown-editor-design).
+
+## Manual packaging in a dedicated worktree
+
+The scripts in `.github/scripts/` serve both GitHub Actions and manual packaging. These scripts delete the current
+working directory's `dist/`, so they may only run at the root of a dedicated, disposable packaging worktree — never in a worktree
+containing user artifacts. The commands below are verification entries; they do not mean the steps have already been executed on every system. Do not install or
+register the app, or configure signing credentials, for packaging acceptance.
+
+All desktop packages use the same-version GUI, CLI, and updater. `--target` must not be omitted, because the scripts read
+`target/<target>/release/`. The scripts read the stable version directly from the root `Cargo.toml`, initially `0.1.0`;
+the release workflow also requires the tag to equal `v<version>` exactly. For full distribution, do not set the `LYREL_PACKAGE_*`
+switches that skip the updater, and do not infer a new version from old versions or historical release metadata.
+
+### Windows
+
+Requires the MSVC toolchain and Inno Setup 6 (6.7.3 is available on this machine). `ISCC.exe` is discovered from PATH first,
+falling back to `Program Files (x86)/Inno Setup 6/ISCC.exe`. Before packaging, place a real
+x86_64 Linux musl server in `bundled-server/`; do not fake the WSL resource with a placeholder file.
+
+```powershell
+pwsh scripts/prepare-conpty.ps1
+pwsh scripts/cargo-windows.ps1 build --locked --release --target x86_64-pc-windows-msvc -p lyrel -p lyrel-cli -p lyrel-updater
+& ./.github/scripts/bundle-windows.ps1 x86_64-pc-windows-msvc x86_64
+& ./.github/scripts/verify-windows-package.ps1 x86_64
+```
+
+The scripts output an installer and a ZIP. The ZIP root contains `lyrel-app.exe`, `lyrel.exe`, `lyrel-updater.exe`,
+the portable marker, `completions/`, `ConPTY-manifest.json`, and `server/`. The ConPTY file pair and its
+MIT notice live in `conpty/<ConPTY package version>/`. Inno uses the same file layout plus an install-specific marker.
+Package checks do not execute the installer, nor prove that real system registration or uninstallation succeeded. Windows packages remain unsigned.
+
+The ConPTY consumed by the packaging scripts is the same as for dev builds, coming from the directory prepared by `scripts/prepare-conpty.ps1`
+(`LYREL_CONPTY_DIR` or the repository default `.conpty/`), not a copy inside the repository;
+builds, packaging, and the daemon's first pane creation all verify the pinned file digests. Missing, corrupt, wrong-architecture, or wrong-version inputs stop explicitly. After restoring a private runtime, the daemon must be restarted.
+
+### macOS
+
+Run in the Apple silicon macOS toolchain:
+
+```bash
+cargo build --locked --release --target aarch64-apple-darwin -p lyrel -p lyrel-cli -p lyrel-updater
+bash .github/scripts/bundle-macos.sh aarch64-apple-darwin arm64
+```
+
+The DMG and update ZIP both carry `lyrel.app`. `Contents/MacOS/` contains `lyrel-app`, `lyrel`, and
+`lyrel-updater`; `Contents/Resources/` contains `lyrel.icns`, `completions/`, and
+`LICENSE.txt` (the project license and necessary third-party notices).
+The icon is copied from the derived resource of the approved artwork `assets/lyrel.icns`; production scripts and packaging scripts use the same file name.
+The scripts perform architecture and full code-signature checks; without a certificate they use ad-hoc signing, which is not Developer ID
+signing or Apple notarization. Public release in this form is allowed at this stage, but passing Gatekeeper or preserving system permissions across upgrades is not promised, and external signing credentials are not automatically requested or configured.
+
+### Server assets and the SHA-256 manifest
+
+Official assets for all platforms use a unified version/tag and keep the exact naming below. The desktop tag `<arch>` uses `arm64`,
+while the server tag uses `aarch64` — they are not interchangeable; Linux distributes only the headless server, no desktop packages.
+Windows desktop and server are both published for x86-64 only.
+
+| Platform | Desktop packages | Server assets |
+| --- | --- | --- |
+| macOS | `lyrel-<version>-macos-arm64.{dmg,zip}` | `lyrel-server-macos-aarch64` |
+| Windows | `lyrel-<version>-windows-x86_64.zip`, `lyrel-<version>-windows-x86_64-setup.exe` | `lyrel-server-windows-x86_64.zip` |
+| Linux | no desktop packages | `lyrel-server-linux-{aarch64,x86_64}-musl` |
+
+The server embeds the same project license and third-party notices into the binary; run
+`lyrel-server --license` to view them. The same applies after automatic installation to a remote host — no separate license file download needed.
+The Windows server ZIP additionally keeps the bundled `LICENSE.txt` and `LICENSE-ConPTY.txt`.
+
+macOS/Windows servers use `cargo build --release --locked -p lyrel-server --target <target>` in the corresponding toolchain;
+the Linux musl server uses Zig `0.17.0` with cargo-zigbuild. The Release build installs the PyPI package `ziglang==0.17.0.post0` in a temporary Python venv and points `CARGO_ZIGBUILD_PYTHON_PATH` at the corresponding interpreter.
+
+```bash
+CXXFLAGS_x86_64_unknown_linux_musl=-DSIMDUTF_IMPLEMENTATION_ICELAKE=0 \
+  cargo zigbuild --release --locked -p lyrel-server --target x86_64-unknown-linux-musl
+bash .github/scripts/assert-static.sh target/x86_64-unknown-linux-musl/release/lyrel-server
+```
+
+For x86_64 musl, the C++ compilation excludes `simdutf 0.7.0`'s optional Ice Lake backend — incompatible with Zig — via the upstream `SIMDUTF_IMPLEMENTATION_ICELAKE=0` configuration, still selecting AVX2/SSE/scalar implementations per CPU capability; aarch64 and desktop builds are unaffected by this target-specific environment key. CI and Release use the same configuration — no modifying registry sources, and no raising remote CPU requirements by globally enabling AVX-512. The upstream conditional-compilation entry is [simdutf icelake.h](https://github.com/simdutf/simdutf/blob/master/src/simdutf/icelake.h).
+
+The Rust and Zig combination may still output `ignoring deprecated linker optimization setting '1'` — see the
+[Rust upstream record](https://github.com/rust-lang/rust/issues/158192). This comes from rustc automatically passing a link-optimization argument that Zig now ignores; this known false positive is kept, other linker diagnostics stay enabled, and the static-link assertion must still pass.
+
+The WSL server inside the Windows package is pinned to x86_64: after building `x86_64-unknown-linux-musl`, copy the actual binary and name it
+`bundled-server/lyrel-server-linux-x86_64-musl`, then package Windows; never use a placeholder file, and never rename an artifact of another architecture.
+The macOS server keeps ad-hoc signing and the `assert-macho.sh` check; the Windows server uses
+`assert-no-vcruntime.ps1`. Targets and parameters are in `.github/workflows/release-build.yml`.
+
+The Windows server asset is not a bare exe: first prepare the official x64 ConPTY, then pack the built `lyrel-server.exe`, x64 `conpty.dll`/`OpenConsole.exe`, `LICENSE-ConPTY.txt`, and the project `LICENSE.txt` in a flat layout into the ZIP above. The `server-windows` job shares `scripts/prepare-conpty.ps1` with dev builds and re-verifies the pinned SHA-256 before packaging; the whole ZIP is covered by the same `checksums.txt`. Do not merely rename an exe to ZIP, and do not omit the companion files.
+
+After collecting the official desktop and server assets of all platforms into one directory, use the same entry as the workflow:
+
+```bash
+bash .github/scripts/generate-checksums.sh <asset-dir>
+```
+
+This entry needs Bash and GNU coreutils, and generates plus re-verifies the SHA-256 `checksums.txt` sorted by bare file name,
+excluding packaging staging directories. Checksums must match the actual release bytes — a fixture manifest cannot substitute.
+The commands above only build, package, and verify locally — they do not enable Actions, create tags/releases, or perform installations.
+
+### GitHub CI and release
+
+`.github/workflows/ci.yml` first runs `preflight` to check formatting, the Host boundary, workflow and release-script syntax, and automation behavior. PRs check the merged result's diff against the base; pushes check the full `before…after`; standalone manual triggers check the diff against the `main` merge base. When the current branch has an open PR, manual runs defer to the PR's CI and skip the heavy jobs. First pushes, force-pushes, or unverifiable ranges are handled as the full gate.
+Node.js 22 is installed explicitly for automation regression, Host checks, and pi bridge tests; Windows builds prepare the pinned official ConPTY first. The Linux runner is pinned to `ubuntu-24.04`; checkout uses `actions/checkout@v7` with the Node.js 24 runtime.
+
+Draft PRs take the fast tier by default, selecting Windows and Linux by scope. Marking Ready or adding `ci:full` enables macOS and the standalone server builds. A PR's standalone server build only responds to changes in Cargo manifests/lockfile, `.cargo/`, `lyrel-server`, and the static-link and Mach-O assertions. Ordinary `main` pushes keep the standalone server's static-link and Mach-O verification. Documentation changes do not require recompiling desktop or Linux tests.
+
+`main` can reuse the three-platform success records of merged PRs in the same repository. Reuse requires matching the actually tested Git tree and gate definitions. Release validation additionally requires that builds and packaging on that tree have both succeeded. Only when the workspace version field and the corresponding lockfile version change, and the direct parent commit has complete green test evidence, does `main` use the version-commit fast path, keeping the production build and Windows CRT assertions. Insufficient evidence restores normal verification.
+
+The classification entry is `.github/scripts/ci-changes.cjs`; when adding compile inputs, check the paths allowed to skip in sync. `LICENSE` is embedded by the server; directories like `skills/` must not be treated as pure documentation by Markdown suffix. Classification uses `--no-renames` to preserve both ends of a rename; moving files out of source directories still validates the deletion's impact. Check names were consolidated from `changes`/`rustfmt`/`host boundary` to `preflight`; use the new names and the required platform checks when configuring merge gates — do not reference removed names.
+
+Desktop CI's `preflight` parses and checks the locked production dependency graph. `main`'s desktop production build and `scope=full` manual builds keep the standalone updater and Windows CRT assertions. Default PR tests compile real binaries in the unified `native-markdown-tests,test-support` graph, with Windows also building the graphics fixture and the updater under test. The native-font `native_markdown`, `native_terminal`, and CLI end-to-end harnesses run independently, and doctests run separately.
+
+Linux headless ordinary nextest runs enable the document engine, GSSAPI, and shared test fixtures. The three `native_ssh_*` integration targets require explicitly enabling `lyrel-server/native-ssh-tests` and real SSH hosts — see [SSH-specific acceptance](https://github.com/dlivxpr/lyrel/blob/main/docs/remote/ssh.mdx#native-ssh-tests). Production builds can still use `--all-features`. Compilation, per-test, and whole-job timeouts each have independent limits; actual values are in the workflow.
+
+In `239a1b4c`'s macOS log, test compilation started at `14:48:12`, the root package started compiling at `14:55:35`, unused-code diagnostics continued until `15:07:00`, and the 30-minute cap was hit at `15:18:25` — test execution had not yet begun. The old entry made `src/main.rs` both the product binary and the native test target, compiling all `cfg(test)` modules with the custom runner. The shared library and the independent feature-gated native entry removed this duplicate compilation boundary; the step split does not extend the original 30-minute compile cap, and the log is not used to infer that all time went to warnings or assertion stalls. New candidates must still obtain their own complete platform results.
+
+The later `1acd9477` macOS CI passed production checks and builds, but the full test compilation still hit the 30-minute cap; the ordinary library in the log compiled from `20:37:31` to `20:58:24`, before any test ran. The library unit-test precompilation above targets this remaining concurrent-compilation boundary; that log cannot prove the fix candidate has passed — actual results must come from the new commit's CI.
+
+Historical evidence for the earlier compile-budget adjustment is unchanged: PR #201's Windows CI `42081752060` completed the normal build and static CRT assertions, then hit the original 20-minute cap during the test compilation phase, before executing tests; therefore only the compile budget was widened — no cases skipped, and no extended stall protection for actually running tests.
+
+Failure recovery for the same SHA only reruns failed jobs, keeps existing successes, does not replace the original commit with a local new HEAD, and does not loop retries automatically. Preview the failed items first, then execute explicitly:
+
+```bash
+node scripts/rerun-failed-ci.cjs <run-id> --dry-run
+node scripts/rerun-failed-ci.cjs <run-id>
+```
+
+This entry only accepts CI or Release runs of the current repository that have finished with failures or cancellations, using `gh run rerun --failed`. Deterministic code errors should be fixed first, then the new commit verified. `main` and the Release matrix keep collecting results for all platforms. PRs can cancel outdated runs; the fast tier can cancel the rest of a matrix when one platform fails.
+
+For release, point the `v<version>` tag at a CI-passing commit; `.github/workflows/release.yml` assembles the eight platform assets
+and `checksums.txt` and creates a draft. Verify the same commit's CI, assets, and SHA-256, add release notes and signing limitations, then publish as stable.
+Draft assembly first resolves the remote tag and its annotated-tag chain, confirming the final target is a real commit; when creating the Release, `target_commitish` uses that commit's full SHA — never the version tag name directly. Unresolvable, non-commit targets or invalid SHAs fail before draft creation/asset upload; no code-signing certificate needs to be configured to work around this API parameter error.
+Desktop and server compile in parallel; desktop compiles GUI, CLI, and updater in one go. Windows packaging waits only for its own platform's compilation and the real WSL musl server; macOS packaging waits only for its own platform's compilation — no cross-platform blocking. tar preserves executable permissions between compile and package, with relative paths for both archiving and restoring, so GNU tar does not mistake Windows `drive:` absolute paths for remote hosts; already-compressed packages get no outer compression. The thin LTO and single-codegen-unit release configuration is unchanged.
+
+Official releases and CI's release-process validation share `.github/workflows/release-build.yml`. It only grants `contents: read` and `actions: read`, producing only build/packaging artifacts — no job that creates drafts or publishes. CI invocations do not pass Apple signing credentials; official Releases also allow credential-less ad-hoc macOS packages, continuing architecture, full-signature, and archive verification. If a maintainer proactively configures Apple credentials, the packaging scripts follow the existing certificate-signing and optional-notarization path — credentials are never requested automatically. Draft write permission stays only in `.github/workflows/release.yml`'s assembly job; identity and permission limits are in the [updates reference](https://github.com/dlivxpr/lyrel/blob/main/docs/reference/updates.mdx). Release-process changes require real packaging verification — ordinary Rust tests cannot substitute.
+
+Trusted main pushes upload `ci-server-<target>` after the three independent server builds and platform assertions succeed, kept for 7 days. Releases can reuse main CI artifacts from the same repository, same SHA, and fully successful runs; PR, fork, and manual CI artifacts are not release sources. Download by fixed artifact ID, verify the source run, target, file SHA-256, Cargo inputs, and Rust/Zig/SDK build contract, then run the original static-link/Mach-O/signature checks. Missing, expired, failed-download, or contract-mismatched artifacts are simply rebuilt — verification is never relaxed; Windows servers do not participate in this reuse. This mechanism is not a byte-level reproducible-build claim. When path pruning produced no server artifact for that SHA, the Release likewise builds normally.
+
+CI and Release use independent Rust cache keys, isolated by toolchain, target, flags, and dependency hash. Rust archives are written back only on successful `main` runs. Tags and PRs can read the default branch's cache. See [GitHub cache access rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache). Check actual usage with `gh api repos/dlivxpr/lyrel/actions/cache/usage`. A cold cache needs a full compile; release dependencies can be pre-warmed via `main`'s manual release validation.
+
+```bash
+gh workflow run release.yml --repo dlivxpr/lyrel --ref main
+```
+
+A manual run without `tag` only builds, packages, and pre-warms — no draft creation or publishing. If assembly fails, reuse existing complete artifacts via the newer workflow on `main`, without moving the original tag or recompiling:
+
+```bash
+gh workflow run release.yml --repo dlivxpr/lyrel --ref main \
+  -f tag="v<version>" -f reuse_run_id="<run-id>" -f draft_release_id="<draft-id>"
+```
+
+Pass `draft_release_id` explicitly when a draft already exists; omit it otherwise. Reuse must come from the current repository, the current Release workflow, and a source commit exactly matching the tag; production builds must have all succeeded, and the six official artifacts must be complete and unexpired — only the original draft's assembly is allowed to have failed. Stop when conditions do not match; when artifacts are expired or missing, omit `reuse_run_id` and rebuild normally — never skip source or integrity checks.
+
+The assembly entry is `.github/scripts/assemble-release.sh`, using the release ID from the creation response directly and not depending on list visibility; when resuming, only reuse existing draft assets with identical SHA-256. Before every upload, re-verify the exact tag and draft status, rejecting different bytes, prereleases, or already-published versions — never overwrite assets, never auto-publish.
+
+### Maintenance and acceptance after the brand switch
+
+When modifying the install or update chain, check producers and consumers in sync: the GUI/CLI/updater in desktop packages, the bundled server, install markers, platform identities, and checksum bare file names must all match. App versions and IPC protocols evolve separately; the current control/pane numbering is defined by `crates/lyrel-protocol/src/daemon/control.rs` and `protocol.rs` — never renumber for an app version.
+
+Local smokes use the Cargo build tree, an explicit temporary `LYREL_CONFIG_DIR`, and isolated user directories; do not launch real installers, change default-terminal associations, refresh external agent configurations, or treat other products' processes as cleanup targets. After closing the GUI, verify sessions remain accessible via the CLI; cleanup targets only the processes and temporary directories created this time.
+
+Product identifiers, resource paths, and current documentation in project deliverables uniformly use lyrel; applicable original copyrights, licenses, and third-party origins are preserved — upstream work is never rebranded as this project's original work. Isolation fixtures use neutral external-product identities and keep verifying that other products' data and processes are unaffected.
+
+Acceptance records must note the actual build baseline, commands, platform, exit results, real GUI screenshots, and cleanup boundaries, listing deterministic fixtures, real process chains, and external prerequisites separately; Windows local observation does not mean Unix, signing, notarization, remote deployment, or online updates have passed. Current agent capabilities and unaccepted boundaries are in the [session contract](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/sessions.mdx#acceptance-status).
+
+<a id="uninstalling"></a>
+## Uninstalling
+
+<details>
+<summary>macOS</summary>
+
+Quit lyrel (choose **Quit and Stop Server** in the tray menu so the background server stops too), then drag the app to the Trash.
+If the CLI is installed, first confirm the `lyrel` symlink in PATH points to the app being removed, then remove only that link; do not delete same-named commands provided by other installations.
+Settings are kept in `~/.config/lyrel` and are not deleted automatically. To restore the default terminal and protocol associations, explicitly choose the target app in system settings.
+
+</details>
+<details>
+<summary>Windows</summary>
+
+Uninstall lyrel via **Add or remove programs**; its independent AppId does not uninstall other products. The uninstaller removes this install directory's entry from the current user PATH, plus lyrel's own folder right-click registry entries; it does not delete `%APPDATA%\lyrel` settings.
+The ZIP build has no uninstaller: if you previously added the Explorer menu, run `lyrel-app.exe --unregister-explorer-menu` before deleting the program; after quitting and stopping the lyrel server, delete the extracted directory. Remove the ZIP directory from the user PATH as needed, and remove only the `lyrel.lnk` Start menu shortcut pointing to that copy.
+Portable `data` lives inside the extracted directory, so deleting the directory also deletes that data; the default `%APPDATA%\lyrel` is unaffected. Do not remove entries belonging to other products or copies.
+
+</details>
+<details>
+<summary>Linux server/CLI</summary>
+
+Stop this installation's standalone lyrel server first, then remove the corresponding server/CLI files; do not stop other products or copies.
+`~/.config/lyrel` is not deleted automatically. Historical files of the old Linux GUI are not scanned, migrated, or cleaned up by this retirement.
+
+</details>
