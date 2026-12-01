@@ -1395,6 +1395,7 @@ l10n_keys! {
     FileTreeRenameFailed,
     FileTreeDownloadFailed,
     FileTreeDownloaded,
+    FileTreeDownloadedMany,
     FileTreeDownloadTooLarge,
     FileTreeContextOpen,
     FileTreeContextCdHere,
