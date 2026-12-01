@@ -490,9 +490,10 @@ fn epub_and_non_epub_zip_fall_back_cleanly_when_open_read_is_unsupported(tcx: &m
             lyrel_ui_base::i18n::L10nKey::EditorBinaryFile,
             &[("path", &zip_path.display().to_string())],
         );
-        assert_eq!(
-            latest, expected_binary,
-            "non-EPUB .zip should route to binary handling instead of EditorCantRead; got {latest:?}"
+        let download_label = lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::Download);
+        assert!(
+            latest.contains(&expected_binary) && latest.starts_with(download_label),
+            "non-EPUB .zip on a remote host should route to binary download handling instead of EditorCantRead; got {latest:?}"
         );
     }
 }

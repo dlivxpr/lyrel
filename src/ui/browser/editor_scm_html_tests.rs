@@ -1054,16 +1054,27 @@ fn remote_download_and_local_reveal_parity_across_editor_scm_and_binary(cx: &mut
 
     let (remote_id, local_id) = app.read_with(&vcx, |app, cx| {
         let buffers = app.editor.read(cx).buffers();
-        let find_id = |target: &Path| {
-            app.tab_code()
-                .unwrap()
-                .files
-                .iter()
-                .copied()
-                .find(|id| buffers.get(*id).is_some_and(|f| f.path == target))
-                .expect("buffer opened")
-        };
-        (find_id(Path::new("/repo/remote.txt")), find_id(&local_file))
+        let files = &app.tab_code().unwrap().files;
+        let remote_id = files
+            .iter()
+            .copied()
+            .find(|id| {
+                buffers.get(*id).is_some_and(|f| {
+                    f.host.id() == host_id && f.path == Path::new("/repo/remote.txt")
+                })
+            })
+            .expect("remote buffer opened");
+        let local_id = files
+            .iter()
+            .copied()
+            .find(|id| {
+                buffers.get(*id).is_some_and(|f| {
+                    f.host.id().is_local()
+                        && f.path.file_name().and_then(|n| n.to_str()) == Some("local_note.txt")
+                })
+            })
+            .expect("local buffer opened");
+        (remote_id, local_id)
     });
 
     // 1. Local buffer opened inside a remote window retains Open with Default App and Reveal.

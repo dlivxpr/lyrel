@@ -1050,6 +1050,7 @@ mod tests {
         use std::path::PathBuf;
         use std::rc::Rc;
 
+        cx.executor().allow_parking();
         let (view, _creds, mut vcx) = harness_standalone(cx);
         let home = tempfile::tempdir().expect("tempdir");
         let hook_dir = home.path().join(".claude");
@@ -1072,6 +1073,7 @@ mod tests {
             .detach();
             this.open_settings_section(SettingsSection::Agents, window, cx);
             if let Some(s) = this.active_settings_mut() {
+                s.agent_hooks_seq = s.agent_hooks_seq.wrapping_add(1);
                 s.agent_hooks_host = remote_id;
                 s.agent_hooks_states = AgentHooksView::Ready(vec![AgentHookRow {
                     agent: HookAgent::OpenCode,
@@ -1087,7 +1089,13 @@ mod tests {
             window.render_frame(cx);
             window.click(("agent-hooks-reveal", 0usize), cx);
         });
-        vcx.run_until_parked();
+        for _ in 0..200 {
+            vcx.run_until_parked();
+            if !opened.borrow().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         vcx.update(|window, cx| window.render_frame(cx));
 
         let opened = opened.borrow();

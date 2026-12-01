@@ -1420,14 +1420,14 @@ impl LyrelApp {
                 if let Some(link) = HostLinks::get(cx, host) {
                     let client = std::sync::Arc::clone(link.client());
                     cx.background_executor()
-                        .spawn(async move {
+                        .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                             let _ = client.call(
                                 lyrel_core::daemon::control::ControlRequest::WorkspaceRename {
                                     workspace,
                                     name: next_name,
                                 },
                             );
-                        })
+                        }))
                         .detach();
                 }
             }
@@ -1449,11 +1449,11 @@ impl LyrelApp {
         if !ids.is_empty() {
             let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
             cx.background_executor()
-                .spawn(async move {
+                .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                     for pane_id in ids {
                         lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
                     }
-                })
+                }))
                 .detach();
         }
         if cx
@@ -1482,21 +1482,21 @@ impl LyrelApp {
         if let Some(link) = HostLinks::get(cx, host) {
             let client = std::sync::Arc::clone(link.client());
             cx.background_executor()
-                .spawn(async move {
+                .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                     let _ = client.call(
                         lyrel_core::daemon::control::ControlRequest::WorkspaceRemove { workspace },
                     );
-                })
+                }))
                 .detach();
         }
         if !ids.is_empty() {
             let route = crate::ui::remote_workspace::pane_route_for_target(cx, &target);
             cx.background_executor()
-                .spawn(async move {
+                .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                     for pane_id in ids {
                         lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
                     }
-                })
+                }))
                 .detach();
         }
         if cx
