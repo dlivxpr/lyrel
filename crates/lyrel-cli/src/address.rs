@@ -27,6 +27,21 @@ impl Context {
             config_dir: std::env::var(ENV_CONFIG_DIR).ok().filter(|v| !v.is_empty()),
         }
     }
+
+    /// Context scoped to the target machine. When `-m <machine>` is set,
+    /// `$LYREL_PANE` and `$LYREL_WS` belong to the local terminal shell rather
+    /// than the remote daemon, so they must not supply implicit targets or
+    /// own-pane identity. `$LYREL_CONFIG_DIR` still locates the local router.
+    pub fn for_machine(&self, machine: Option<&str>) -> Context {
+        match machine {
+            Some(_) => Context {
+                pane: None,
+                ws: None,
+                config_dir: self.config_dir.clone(),
+            },
+            None => self.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

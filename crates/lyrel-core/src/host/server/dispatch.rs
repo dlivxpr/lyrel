@@ -382,8 +382,12 @@ fn run_request(
             conn.identity.detach(conn.machine.as_deref(), &id)?;
             (ReplyOk::Unit, Vec::new())
         }
-        ControlRequest::GuiOpen { path, workspace } => (
-            ReplyOk::Bool(conn.identity.open_gui(path, workspace)),
+        ControlRequest::GuiOpen {
+            path,
+            workspace,
+            machine,
+        } => (
+            ReplyOk::Bool(conn.identity.open_gui(path, workspace, machine)),
             Vec::new(),
         ),
         ControlRequest::PreviewOpen {

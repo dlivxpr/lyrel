@@ -9,15 +9,24 @@ use crate::address::{self, Context};
 use crate::backend::Backend;
 use crate::output;
 
-pub(super) fn doctor(ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn doctor(
+    ctx: &Context,
+    machine: Option<&str>,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     let mark = |v: &Option<String>| match v {
         Some(value) => format!("set ({value})"),
         None => "missing".to_string(),
     };
+    let mark_target_env = |v: &Option<String>| match (machine, v) {
+        (Some(target), Some(value)) => format!("ignored for -m {target} (local shell: {value})"),
+        (Some(_), None) => "missing".to_string(),
+        (None, value) => mark(value),
+    };
     let mut rows = vec![
         vec![address::ENV_CONFIG_DIR.to_string(), mark(&ctx.config_dir)],
-        vec![address::ENV_WS.to_string(), mark(&ctx.ws)],
-        vec![address::ENV_PANE.to_string(), mark(&ctx.pane)],
+        vec![address::ENV_WS.to_string(), mark_target_env(&ctx.ws)],
+        vec![address::ENV_PANE.to_string(), mark_target_env(&ctx.pane)],
     ];
     let mut server = json!({ "reachable": false });
     let mut hooks: Vec<(HookAgent, HooksState)> = Vec::new();
@@ -79,22 +88,40 @@ pub(super) fn doctor(ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome
         }
     }
     let mut human = output::table(&["CHECK", "RESULT"], &rows);
-    if ctx.config_dir.is_none() && ctx.pane.is_none() {
+    if let Some(target) = machine {
+        human.push_str(&format!(
+            "\ntargeting remote machine '{target}' — local ${} and ${} are ignored; address commands need an explicit %pane/@tab/workspace\n",
+            address::ENV_WS,
+            address::ENV_PANE,
+        ));
+    } else if ctx.config_dir.is_none() && ctx.pane.is_none() {
         human.push_str(
             "\nnot inside a lyrel shell — address commands need an explicit %pane/@tab/workspace\n",
         );
     }
+    let effective = ctx.for_machine(machine);
+    let mut context_json = json!({
+        "config_dir": effective.config_dir.is_some(),
+        "workspace": effective.ws.is_some(),
+        "pane": effective.pane.is_some(),
+    });
+    if let Some(target) = machine {
+        context_json["machine"] = json!(target);
+    }
+    let mut report_json = json!({
+        "context": context_json,
+        "server": server,
+        "hooks": hooks_json(&hooks),
+    });
+    if machine.is_some() {
+        report_json["local_env"] = json!({
+            "workspace": ctx.ws.is_some(),
+            "pane": ctx.pane.is_some(),
+        });
+    }
     let report = Report {
         human,
-        json: json!({
-            "context": {
-                "config_dir": ctx.config_dir.is_some(),
-                "workspace": ctx.ws.is_some(),
-                "pane": ctx.pane.is_some(),
-            },
-            "server": server,
-            "hooks": hooks_json(&hooks),
-        }),
+        json: report_json,
     };
     if report.json["server"]["reachable"] == false {
         // doctor is the verb people run when something is not working, so an

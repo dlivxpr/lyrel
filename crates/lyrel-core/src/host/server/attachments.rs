@@ -144,7 +144,12 @@ impl AttachRegistry {
         }
     }
 
-    fn open_gui(&self, path: Option<String>, workspace: Option<WorkspaceId>) -> bool {
+    fn open_gui(
+        &self,
+        path: Option<String>,
+        workspace: Option<WorkspaceId>,
+        machine: Option<String>,
+    ) -> bool {
         // The newest GUI connection belongs to the most recently started app
         // process. Window recency is resolved inside that process, where GPUI
         // owns the authoritative focus state.
@@ -161,6 +166,7 @@ impl AttachRegistry {
             let event = ControlServerMsg::Event(ControlEvent::GuiOpen {
                 path: path.clone(),
                 workspace,
+                machine: machine.clone(),
             });
             if sink.send(&event).is_ok() {
                 return true;
@@ -302,8 +308,13 @@ impl ConnectionIdentity {
             .preview_open(workspace, pane, url, file, scratch)
     }
 
-    pub(super) fn open_gui(&self, path: Option<String>, workspace: Option<WorkspaceId>) -> bool {
-        self.registry.open_gui(path, workspace)
+    pub(super) fn open_gui(
+        &self,
+        path: Option<String>,
+        workspace: Option<WorkspaceId>,
+        machine: Option<String>,
+    ) -> bool {
+        self.registry.open_gui(path, workspace, machine)
     }
 
     pub(super) fn attach(
@@ -418,12 +429,12 @@ mod gui_registry_tests {
     #[test]
     fn gui_open_is_delivered_only_while_a_gui_is_registered() {
         let registry = AttachRegistry::default();
-        assert!(!registry.open_gui(Some("/work".into()), None));
+        assert!(!registry.open_gui(Some("/work".into()), None, None));
 
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::new(Sink::new(SharedWriter(Arc::clone(&bytes))));
         registry.register_gui(7, sink);
-        assert!(registry.open_gui(Some("/work".into()), None));
+        assert!(registry.open_gui(Some("/work".into()), None, None));
 
         let frame = bytes.lock().unwrap().clone();
         assert_eq!(
@@ -431,11 +442,12 @@ mod gui_registry_tests {
             ControlServerMsg::Event(ControlEvent::GuiOpen {
                 path: Some("/work".into()),
                 workspace: None,
+                machine: None,
             })
         );
 
         registry.unregister_gui(7);
-        assert!(!registry.open_gui(None, None));
+        assert!(!registry.open_gui(None, None, None));
     }
 
     struct NoShutdown;
@@ -542,7 +554,7 @@ mod gui_registry_tests {
             "a holder without preview registration has no target"
         );
         assert!(
-            registry.open_gui(None, None),
+            registry.open_gui(None, None, None),
             "GUI registration is separate"
         );
     }
@@ -555,7 +567,7 @@ mod gui_registry_tests {
         registry.register_gui(7, sink);
 
         let made = WorkspaceId::new();
-        assert!(registry.open_gui(None, Some(made)));
+        assert!(registry.open_gui(None, Some(made), None));
 
         let frame = bytes.lock().unwrap().clone();
         assert_eq!(
@@ -563,8 +575,30 @@ mod gui_registry_tests {
             ControlServerMsg::Event(ControlEvent::GuiOpen {
                 path: None,
                 workspace: Some(made),
+                machine: None,
             }),
             "the GUI has to be told which workspace, not left to guess a window"
+        );
+    }
+
+    #[test]
+    fn gui_open_carries_remote_machine_and_workspace_to_local_gui() {
+        let registry = AttachRegistry::default();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(Sink::new(SharedWriter(Arc::clone(&bytes))));
+        registry.register_gui(7, sink);
+
+        let remote_ws = WorkspaceId::new();
+        assert!(registry.open_gui(None, Some(remote_ws), Some("me@build-box:22".into())));
+
+        let frame = bytes.lock().unwrap().clone();
+        assert_eq!(
+            ControlServerMsg::read(&mut Cursor::new(frame)).unwrap(),
+            ControlServerMsg::Event(ControlEvent::GuiOpen {
+                path: None,
+                workspace: Some(remote_ws),
+                machine: Some("me@build-box:22".into()),
+            }),
         );
     }
 }
