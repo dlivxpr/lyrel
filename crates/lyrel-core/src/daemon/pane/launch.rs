@@ -146,6 +146,7 @@ pub(super) fn build_spawn_config(
     cwd: Option<PathBuf>,
     shell: Option<ShellSpec>,
     workspace: Option<&str>,
+    resume_token: Option<&str>,
 ) -> anyhow::Result<SpawnConfig> {
     let initial_cwd = initial_working_directory(cwd);
     let configured = choose_shell(shell, crate::core::config::shell_command());
@@ -164,13 +165,43 @@ pub(super) fn build_spawn_config(
         args: c.args.clone(),
         args_are_lyrel_defaults: c.args_are_lyrel_defaults,
     });
-    let (cmd, integration_dir) = build_shell_command(configured, &initial_cwd, pane, workspace)?;
+    let (cmd, integration_dir) =
+        build_shell_command(configured, &initial_cwd, pane, workspace, resume_token)?;
     Ok(SpawnConfig {
         cmd,
         initial_cwd,
         integration_dir,
         remote,
         shell,
+    })
+}
+
+pub(super) fn build_resume_spawn_config(
+    pane: u64,
+    exec: &crate::core::program_resume::AuthorizedResumeExec,
+    workspace: Option<&str>,
+    resume_token: &str,
+) -> anyhow::Result<SpawnConfig> {
+    let program = exec
+        .argv
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("resumed command has empty argv"))?;
+    let mut cmd = CommandBuilder::new(program);
+    if exec.argv.len() > 1 {
+        cmd.args(&exec.argv[1..]);
+    }
+    let initial_cwd = Some(exec.cwd.clone());
+    apply_common_command_setup(&mut cmd, &initial_cwd, pane, workspace, program, None);
+    cmd.env(
+        crate::core::program_resume::LYREL_RESUME_TOKEN_ENV,
+        resume_token,
+    );
+    Ok(SpawnConfig {
+        cmd,
+        initial_cwd,
+        integration_dir: None,
+        remote: None,
+        shell: None,
     })
 }
 
@@ -204,6 +235,7 @@ fn build_shell_command(
     initial_cwd: &Option<PathBuf>,
     pane: u64,
     workspace: Option<&str>,
+    resume_token: Option<&str>,
 ) -> anyhow::Result<(CommandBuilder, Option<PathBuf>)> {
     let mut cmd = match &configured {
         Some(chosen) => {
@@ -252,6 +284,9 @@ fn build_shell_command(
         &launched,
         integration.as_ref(),
     );
+    if let Some(token) = resume_token {
+        cmd.env(crate::core::program_resume::LYREL_RESUME_TOKEN_ENV, token);
+    }
     if passive_cmd_prompt {
         let prompt = cmd
             .get_env("PROMPT")
@@ -594,6 +629,7 @@ fn pane_environment(
             .filter(|(k, _)| {
                 !names_capability_env(k)
                     && !k.eq_ignore_ascii_case(crate::core::agent_hooks::LYREL_AGENT_HOOK_EXE_ENV)
+                    && !k.eq_ignore_ascii_case(crate::core::program_resume::LYREL_RESUME_TOKEN_ENV)
             })
             .map(|(k, v)| (k.clone(), v.clone())),
     );
@@ -1232,7 +1268,7 @@ mod tests {
     fn an_unconfigured_pane_still_announces_the_shell_it_runs() {
         // No configured shell means the pane runs the login shell, and naming
         // it is both harmless and correct: it is what the pane is running.
-        let cmd = build_shell_command(None, &Some(PathBuf::from("/tmp")), 1, None)
+        let cmd = build_shell_command(None, &Some(PathBuf::from("/tmp")), 1, None, None)
             .expect("build default shell command")
             .0;
         let shell = cmd
@@ -1551,9 +1587,15 @@ mod tests {
 
     #[test]
     fn spawned_shell_carries_the_lyrel_marker() {
-        let cmd = build_shell_command(None, &Some(PathBuf::from("/tmp")), 42, Some("ws-main"))
-            .expect("build default shell command")
-            .0;
+        let cmd = build_shell_command(
+            None,
+            &Some(PathBuf::from("/tmp")),
+            42,
+            Some("ws-main"),
+            None,
+        )
+        .expect("build default shell command")
+        .0;
         let lyrel = cmd
             .get_env(crate::core::agent_hooks::LYREL_ENV_MARKER)
             .and_then(|v| v.to_str());

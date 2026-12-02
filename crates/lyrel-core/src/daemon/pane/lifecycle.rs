@@ -148,6 +148,10 @@ impl PtyLaunch {
 }
 
 impl PtyParts {
+    pub(super) fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
+    }
+
     #[cfg(unix)]
     pub(super) fn adopt(carried: &mut super::Carried) -> anyhow::Result<(Self, WinSize)> {
         let master = AdoptedMaster::from_fd(carried.master_fd)?;

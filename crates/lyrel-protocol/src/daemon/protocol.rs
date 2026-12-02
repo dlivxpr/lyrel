@@ -280,6 +280,11 @@ pub const FEATURE_VIEWPORT_ATTACH: &str = "viewport-attach";
 /// and probes listening ports for native SSH panes (#549).
 pub const FEATURE_FORWARD_STATE: &str = "forward-state";
 
+/// The daemon supports the OSC 7577 program resume protocol with per-pane
+/// token/MAC authentication, declarative TOML trust rules, and one-shot
+/// restore execution with shell fallback (#548).
+pub const FEATURE_PROGRAM_RESUME: &str = "program-resume";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonVersion {
     pub protocol: u32,
@@ -313,6 +318,7 @@ impl DaemonVersion {
             FEATURE_OBSERVER_REPLAY_END.to_string(),
             FEATURE_VIEWPORT_ATTACH.to_string(),
             FEATURE_FORWARD_STATE.to_string(),
+            FEATURE_PROGRAM_RESUME.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());

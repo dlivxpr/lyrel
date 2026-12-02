@@ -12,6 +12,7 @@ pub(super) enum Part {
     Clipboard(ClipboardEvent),
     Glyph(GlyphPart),
     Capability(Vec<u8>),
+    Resume(Vec<u8>),
 }
 
 /// One daemon-framed Glyph Protocol body, applied in stream order.
@@ -47,6 +48,7 @@ impl Extracted<'_> {
 
 pub(super) fn extract<'a>(
     raw: &'a [u8],
+    resume: &mut crate::daemon::resume::ResumeSniffer,
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
@@ -54,6 +56,41 @@ pub(super) fn extract<'a>(
     discovery: &mut crate::core::xtgettcap::Sniffer,
 ) -> Extracted<'a> {
     graphics.begin_read();
+    use crate::daemon::resume::{ResumeSegment, ResumeSniffed};
+    match resume.sniff(raw) {
+        ResumeSniffed::Plain(bytes) => {
+            extract_after_resume(bytes, clipboard, glyph, graphics, locality, discovery)
+        }
+        ResumeSniffed::Segments(segments) => {
+            let mut parts = Vec::new();
+            for segment in segments {
+                match segment {
+                    ResumeSegment::Report(payload) => parts.push(Part::Resume(payload)),
+                    ResumeSegment::Output(bytes) => {
+                        match extract_after_resume(
+                            &bytes, clipboard, glyph, graphics, locality, discovery,
+                        ) {
+                            Extracted::Plain(_) => {
+                                parts.push(Part::Graphics(Segment::Output(bytes)))
+                            }
+                            Extracted::Parts(extracted) => parts.extend(extracted),
+                        }
+                    }
+                }
+            }
+            Extracted::Parts(parts)
+        }
+    }
+}
+
+fn extract_after_resume<'a>(
+    raw: &'a [u8],
+    clipboard: &mut ClipboardSniffer,
+    glyph: &mut GlyphSniffer,
+    graphics: &mut GraphicsSniffer,
+    locality: &mut impl FnMut() -> Option<bool>,
+    discovery: &mut crate::core::xtgettcap::Sniffer,
+) -> Extracted<'a> {
     use crate::core::xtgettcap::{Segment as DiscoverySegment, Sniffed as DiscoverySniffed};
     match discovery.sniff(raw) {
         DiscoverySniffed::Plain(bytes) => {
@@ -702,6 +739,9 @@ pub(super) fn consume(
                         // Already stripped from terminal output so unauthorized
                         // OSC 52 reads/writes never reach the client.
                     }
+                    Part::Resume(payload) => {
+                        handle_resume_report(state, &payload);
+                    }
                     Part::Clipboard(ClipboardEvent::Write(write)) => {
                         let mut state = state.lock().unwrap();
                         if controller.is_some()
@@ -722,6 +762,94 @@ pub(super) fn consume(
                     }
                 }
             }
+        }
+    }
+}
+
+fn handle_resume_report(state: &Arc<Mutex<PaneState>>, payload: &[u8]) {
+    use crate::core::program_resume::{
+        StoreDecision, authorize_accept, authorize_store, executable_basename, parse_osc_7577,
+        redact_argv, redact_diagnostic_text,
+    };
+
+    let (pane_id, token, last_ts, is_local, shell_pid) = {
+        let st = state.lock().unwrap();
+        let Some(token) = st.resume_token.clone() else {
+            return;
+        };
+        (
+            st.id,
+            token,
+            st.last_resume_ts,
+            st.facts.remote().is_none(),
+            st.shell_pid,
+        )
+    };
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let raw = match parse_osc_7577(payload) {
+        Ok(raw) => raw,
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} rejected OSC 7577 report: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+            return;
+        }
+    };
+
+    let reported_ts = raw.ts;
+    let accepted = match authorize_accept(&raw, &token, now_secs, last_ts, |pid| {
+        shell_pid.is_some_and(|root| crate::daemon::procinfo::tree_contains_pid(root, pid))
+    }) {
+        Ok(accepted) => accepted,
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} failed OSC 7577 accept authorization: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+            return;
+        }
+    };
+
+    match authorize_store(accepted, crate::daemon::resume::local_host_id(), is_local) {
+        Ok(StoreDecision::Clear) => {
+            crate::daemon::resume::forget(pane_id);
+            let mut st = state.lock().unwrap();
+            st.last_resume_ts = Some(reported_ts);
+            st.resume_diagnostic.has_record = false;
+            st.resume_diagnostic.program = None;
+            st.resume_diagnostic.cwd = None;
+            st.resume_diagnostic.redacted_argv.clear();
+            st.resume_diagnostic.last_rejection = None;
+        }
+        Ok(StoreDecision::Store(record)) => {
+            let program = record.argv.first().map(|p| executable_basename(p));
+            let redacted = redact_argv(&record.argv, &[], Some(&token));
+            let cwd = record.cwd.clone();
+            if let Err(err) = crate::daemon::resume::save(pane_id, &record) {
+                let msg = redact_diagnostic_text(
+                    &format!("failed to persist resume record: {err}"),
+                    Some(&token),
+                );
+                log::warn!("pane {pane_id} {msg}");
+                state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+                return;
+            }
+            let mut st = state.lock().unwrap();
+            st.last_resume_ts = Some(reported_ts);
+            st.resume_diagnostic.has_record = true;
+            st.resume_diagnostic.program = program;
+            st.resume_diagnostic.cwd = cwd;
+            st.resume_diagnostic.redacted_argv = redacted;
+            st.resume_diagnostic.last_rejection = None;
+        }
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} failed OSC 7577 store authorization: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
         }
     }
 }

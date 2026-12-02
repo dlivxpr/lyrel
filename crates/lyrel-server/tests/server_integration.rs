@@ -33,6 +33,8 @@ pub mod native_ssh_capabilities;
 mod pane_history;
 #[path = "suite/pane_send_input.rs"]
 mod pane_send_input;
+#[path = "suite/program_resume.rs"]
+mod program_resume;
 #[path = "suite/program_status.rs"]
 mod program_status;
 #[cfg(unix)]
