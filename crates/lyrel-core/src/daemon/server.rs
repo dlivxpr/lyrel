@@ -14,9 +14,18 @@ use crate::daemon::transport::{self, Stream};
 #[path = "graphics_session.rs"]
 mod graphics_session;
 
+const ATTACH_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_ATTACH_TICKETS: usize = 1024;
+
+struct IssuedAttachTicket {
+    pane_id: u64,
+    issued_at: std::time::Instant,
+}
+
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
     reopen_successors: Mutex<HashMap<u64, u64>>,
+    tickets: Mutex<HashMap<String, IssuedAttachTicket>>,
     next_id: AtomicU64,
 }
 
@@ -25,7 +34,74 @@ impl Registry {
         Self {
             panes: Mutex::new(HashMap::new()),
             reopen_successors: Mutex::new(HashMap::new()),
+            tickets: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn issue_attach_tickets(
+        &self,
+        pane_ids: &[u64],
+    ) -> Vec<crate::daemon::control::PaneAttachTicket> {
+        let now = std::time::Instant::now();
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets
+            .retain(|_, entry| now.saturating_duration_since(entry.issued_at) < ATTACH_TICKET_TTL);
+        let mut out = Vec::with_capacity(pane_ids.len());
+        for &pane_id in pane_ids {
+            if let Some(pane) = self.get(pane_id) {
+                let (current_seq, oldest_seq, has_controller, size) = pane.attach_ticket_info();
+                if tickets.len() >= MAX_ATTACH_TICKETS {
+                    // Evict oldest entry to keep store strictly bounded.
+                    if let Some(oldest_key) = tickets
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.issued_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        tickets.remove(&oldest_key);
+                    }
+                }
+                let token = uuid::Uuid::new_v4().to_string();
+                tickets.insert(
+                    token.clone(),
+                    IssuedAttachTicket {
+                        pane_id,
+                        issued_at: now,
+                    },
+                );
+                out.push(crate::daemon::control::PaneAttachTicket {
+                    pane_id,
+                    ticket: Some(token),
+                    current_seq,
+                    oldest_seq,
+                    has_controller,
+                    size: Some(size),
+                });
+            } else {
+                out.push(crate::daemon::control::PaneAttachTicket {
+                    pane_id,
+                    ticket: None,
+                    current_seq: 0,
+                    oldest_seq: 0,
+                    has_controller: false,
+                    size: None,
+                });
+            }
+        }
+        out
+    }
+
+    fn redeem_attach_ticket(&self, token: &str, pane_id: u64) -> bool {
+        let now = std::time::Instant::now();
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets
+            .retain(|_, entry| now.saturating_duration_since(entry.issued_at) < ATTACH_TICKET_TTL);
+        match tickets.get(token) {
+            Some(entry) if entry.pane_id == pane_id => {
+                tickets.remove(token);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -207,6 +283,13 @@ impl crate::host::server::PaneDirectory for Registry {
         let mut states: Vec<_> = panes.iter().filter_map(|p| p.agent_state()).collect();
         states.sort_by_key(|s| s.pane_id);
         states
+    }
+
+    fn issue_attach_tickets(
+        &self,
+        pane_ids: &[u64],
+    ) -> Vec<crate::daemon::control::PaneAttachTicket> {
+        Registry::issue_attach_tickets(self, pane_ids)
     }
 }
 
@@ -994,6 +1077,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
     let mut glyph_render = false;
     let mut program_status = false;
     let mut viewport_attach = false;
+    let mut multi_client = false;
     loop {
         match first {
             ClientMsg::GraphicsCapacity {
@@ -1062,6 +1146,17 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 viewport_attach = true;
                 first = ClientMsg::read(&mut read_stream)?;
             }
+            ClientMsg::SubscribeMultiClient => {
+                if !negotiated {
+                    DaemonMsg::Error(
+                        "pane protocol handshake required before multi-client subscription".into(),
+                    )
+                    .encode(&mut &write_stream)?;
+                    return Ok(());
+                }
+                multi_client = true;
+                first = ClientMsg::read(&mut read_stream)?;
+            }
             other => {
                 first = other;
                 break;
@@ -1076,6 +1171,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             | ClientMsg::SpawnNativeSsh { .. }
             | ClientMsg::Attach { .. }
             | ClientMsg::Observe { .. }
+            | ClientMsg::ObserveSince { .. }
     ) && negotiated
         && graphics_capacity.is_none()
     {
@@ -1090,6 +1186,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 | ClientMsg::SpawnNativeSsh { .. }
                 | ClientMsg::Attach { .. }
                 | ClientMsg::Observe { .. }
+                | ClientMsg::ObserveSince { .. }
                 | ClientMsg::ObserveWithReplayEnd { .. }
         )
     {
@@ -1162,6 +1259,8 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     glyph_render,
                     program_status,
                     viewport_attach,
+                    multi_client,
+                    since_seq: None,
                 },
             )
         }
@@ -1228,6 +1327,8 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     glyph_render,
                     program_status,
                     viewport_attach,
+                    multi_client,
+                    since_seq: None,
                 },
             )
         }
@@ -1260,6 +1361,8 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                         glyph_render,
                         program_status,
                         viewport_attach,
+                        multi_client,
+                        since_seq: None,
                     },
                 )
             }
@@ -1269,6 +1372,59 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 Ok(())
             }
         },
+
+        ClientMsg::ObserveSince {
+            pane_id,
+            size: _,
+            since_seq,
+            ticket,
+        } => {
+            if let Some(token) = ticket
+                && !registry.redeem_attach_ticket(&token, pane_id)
+            {
+                let mut w = write_stream;
+                DaemonMsg::Error(format!(
+                    "invalid or expired attach ticket for pane {pane_id}"
+                ))
+                .encode(&mut w)?;
+                return Ok(());
+            }
+            match registry.get(pane_id) {
+                Some(pane) => {
+                    let Some(lease) = GraphicsCapacityLease::reserve(
+                        &pane,
+                        graphics_capacity.unwrap(),
+                        &write_stream,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    stream_observer(
+                        pane,
+                        read_stream,
+                        write_stream,
+                        registry,
+                        PublishOptions {
+                            allow_remote_clipboard_write: false,
+                            graphics_endpoint: graphics_offers.then_some(lease.endpoint()),
+                            pane_colors,
+                            glyph_state,
+                            glyph_render,
+                            program_status,
+                            viewport_attach: true,
+                            multi_client: true,
+                            since_seq,
+                        },
+                        false,
+                    )
+                }
+                None => {
+                    let mut w = write_stream;
+                    DaemonMsg::Error(format!("no such pane {pane_id}")).encode(&mut w)?;
+                    Ok(())
+                }
+            }
+        }
 
         // The size is accepted but deliberately not applied: an observer is
         // read-only, and resizing the pty for it would reflow the grid under
@@ -1308,6 +1464,8 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                         glyph_render: false,
                         program_status,
                         viewport_attach,
+                        multi_client,
+                        since_seq: None,
                     },
                     replay_end,
                 )
@@ -1621,6 +1779,7 @@ impl Drop for UnclaimedSpawn {
 /// the remote-clipboard relay, the graphics offload endpoint lease, and the
 /// feature opt-ins the client negotiated in its hello. Bundled so the stream
 /// entry points stay within the argument lint.
+#[derive(Default)]
 struct PublishOptions {
     allow_remote_clipboard_write: bool,
     graphics_endpoint: Option<u64>,
@@ -1629,6 +1788,8 @@ struct PublishOptions {
     glyph_render: bool,
     program_status: bool,
     viewport_attach: bool,
+    multi_client: bool,
+    since_seq: Option<u64>,
 }
 
 fn publish_spawn_with_glyphs(
@@ -1648,6 +1809,8 @@ fn publish_spawn_with_glyphs(
         glyph_render,
         program_status,
         viewport_attach,
+        multi_client,
+        since_seq: _,
     } = options;
     let id = pane.id;
     let mut claim = provisional.then(|| UnclaimedSpawn {
@@ -1679,6 +1842,8 @@ fn publish_spawn_with_glyphs(
                 glyph_render,
                 program_status,
                 viewport_attach,
+                multi_client,
+                since_seq: None,
             },
         );
     }
@@ -1687,17 +1852,22 @@ fn publish_spawn_with_glyphs(
     // resurrected in the persistent registry. Unclaimed panes never enter
     // handoff snapshots while their ownership connection is still pending.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_features(
-        tx,
-        crate::daemon::pane::AttachFeatures {
-            allow_remote_clipboard_write,
-            pane_colors,
-            glyph_state,
-            glyph_render,
-            program_status,
-            viewport_attach,
-        },
-    );
+    let features = crate::daemon::pane::AttachFeatures {
+        allow_remote_clipboard_write,
+        pane_colors,
+        glyph_state,
+        glyph_render,
+        program_status,
+        viewport_attach,
+        multi_client,
+    };
+    let (epoch, conn_id, owned_gate) = if multi_client {
+        let gate = Arc::new(crate::daemon::pane::subscriptions::OutputGate::new());
+        let (epoch, conn_id) = pane.attach_with_conn(tx, Some(gate.clone()), features);
+        (epoch, Some(conn_id), Some(gate))
+    } else {
+        (pane.attach_with_features(tx, features), None, None)
+    };
     if pane.alive() {
         registry.insert(pane.clone());
     }
@@ -1708,6 +1878,18 @@ fn publish_spawn_with_glyphs(
     }
     if let Some(claim) = &mut claim {
         claim.claimed = true;
+    }
+    if let (Some(conn_id), Some(gate)) = (conn_id, owned_gate) {
+        return run_multi_client_stream(
+            pane,
+            id,
+            conn_id,
+            rx,
+            read_stream,
+            write_stream,
+            gate,
+            registry,
+        );
     }
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
@@ -1728,6 +1910,8 @@ fn stream_pane_with_attach(
         glyph_render,
         program_status,
         viewport_attach,
+        multi_client,
+        since_seq: _,
     } = options;
     if let Some(endpoint) = graphics_endpoint {
         return graphics_session::run(
@@ -1746,21 +1930,36 @@ fn stream_pane_with_attach(
                 glyph_render,
                 program_status,
                 viewport_attach,
+                multi_client,
+                since_seq: None,
             },
         );
     }
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_features(
-        tx,
-        crate::daemon::pane::AttachFeatures {
-            allow_remote_clipboard_write,
-            pane_colors,
-            glyph_state,
-            glyph_render,
-            program_status,
-            viewport_attach,
-        },
-    );
+    let features = crate::daemon::pane::AttachFeatures {
+        allow_remote_clipboard_write,
+        pane_colors,
+        glyph_state,
+        glyph_render,
+        program_status,
+        viewport_attach,
+        multi_client,
+    };
+    if multi_client {
+        let gate = Arc::new(crate::daemon::pane::subscriptions::OutputGate::new());
+        let (_epoch, conn_id) = pane.attach_with_conn(tx, Some(gate.clone()), features);
+        return run_multi_client_stream(
+            pane,
+            id,
+            conn_id,
+            rx,
+            read_stream,
+            write_stream,
+            gate,
+            registry,
+        );
+    }
+    let epoch = pane.attach_with_features(tx, features);
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
 
@@ -1780,6 +1979,8 @@ fn stream_pane(
         glyph_render,
         program_status,
         viewport_attach,
+        multi_client,
+        since_seq: _,
     } = options;
     if let Some(endpoint) = graphics_endpoint {
         return graphics_session::run(
@@ -1798,21 +1999,36 @@ fn stream_pane(
                 glyph_render,
                 program_status,
                 viewport_attach,
+                multi_client,
+                since_seq: None,
             },
         );
     }
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_features(
-        tx,
-        crate::daemon::pane::AttachFeatures {
-            allow_remote_clipboard_write,
-            pane_colors,
-            glyph_state,
-            glyph_render,
-            program_status,
-            viewport_attach,
-        },
-    );
+    let features = crate::daemon::pane::AttachFeatures {
+        allow_remote_clipboard_write,
+        pane_colors,
+        glyph_state,
+        glyph_render,
+        program_status,
+        viewport_attach,
+        multi_client,
+    };
+    if multi_client {
+        let gate = Arc::new(crate::daemon::pane::subscriptions::OutputGate::new());
+        let (_epoch, conn_id) = pane.attach_with_conn(tx, Some(gate.clone()), features);
+        return run_multi_client_stream(
+            pane,
+            id,
+            conn_id,
+            rx,
+            read_stream,
+            write_stream,
+            gate,
+            registry,
+        );
+    }
+    let epoch = pane.attach_with_features(tx, features);
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
 
@@ -1863,8 +2079,11 @@ fn stream_observer(
         graphics_endpoint,
         pane_colors,
         glyph_state,
+        glyph_render,
         program_status,
         viewport_attach,
+        multi_client,
+        since_seq,
         ..
     } = options;
     if let Some(endpoint) = graphics_endpoint {
@@ -1881,11 +2100,11 @@ fn stream_observer(
                 claim: None,
                 pane_colors,
                 glyph_state,
-                // A read-only observer never becomes the controller that
-                // answers `s`; it keeps no render credential at all.
-                glyph_render: false,
+                glyph_render: if multi_client { glyph_render } else { false },
                 program_status,
                 viewport_attach,
+                multi_client,
+                since_seq,
             },
         );
     }
@@ -1896,17 +2115,31 @@ fn stream_observer(
     // on a connection nothing will ever be sent down again.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let gate = Arc::new(crate::daemon::pane::subscriptions::OutputGate::new());
-    let observer_id = pane.observe_with_features(
-        tx,
-        gate.clone(),
-        crate::daemon::pane::ObserveFeatures {
-            pane_colors,
-            glyph_state,
-            program_status,
-            replay_end,
-            viewport_attach,
-        },
-    );
+    let features = crate::daemon::pane::ObserveFeatures {
+        pane_colors,
+        glyph_state,
+        glyph_render: if multi_client { glyph_render } else { false },
+        program_status,
+        replay_end,
+        viewport_attach,
+        multi_client,
+        since_seq,
+    };
+    if multi_client {
+        let pane_id = pane.id;
+        let (_observer_id, conn_id) = pane.observe_with_conn(tx, gate.clone(), features);
+        return run_multi_client_stream(
+            pane,
+            pane_id,
+            conn_id,
+            rx,
+            read_stream,
+            write_stream,
+            gate,
+            registry,
+        );
+    }
+    let observer_id = pane.observe_with_features(tx, gate.clone(), features);
     let writer = spawn_writer(rx, write_stream, gate);
 
     observe_loop(
@@ -1918,6 +2151,147 @@ fn stream_observer(
 
     pane.unobserve(observer_id);
     let _ = writer.join();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multi_client_stream(
+    pane: Arc<DaemonPane>,
+    id: u64,
+    conn_id: u64,
+    rx: Receiver<DaemonMsg>,
+    mut read_stream: Stream,
+    write_stream: Stream,
+    gate: Arc<crate::daemon::pane::subscriptions::OutputGate>,
+    registry: Arc<Registry>,
+) -> anyhow::Result<()> {
+    use crate::daemon::pane::SessionRole;
+
+    if let Err(error) = read_stream.set_read_timeout(Some(INPUT_RETIRE_WAIT)) {
+        pane.detach_conn(conn_id);
+        return Err(error.into());
+    }
+    let writer = spawn_writer(rx, write_stream, gate);
+
+    let mut killed = false;
+    let mut pending: Vec<u8> = Vec::new();
+    'conn: while let Ok(Some(msg)) = read_active_input(&mut read_stream, &mut pending, || {
+        !writer.is_finished() && pane.role_of_conn(conn_id).is_some()
+    }) {
+        match msg {
+            ClientMsg::TakeControl {
+                allow_remote_clipboard_write,
+            } => {
+                if pane
+                    .take_control_by_conn(conn_id, allow_remote_clipboard_write)
+                    .is_none()
+                {
+                    break 'conn;
+                }
+            }
+            ClientMsg::Input(bytes) => match pane.role_of_conn(conn_id) {
+                Some(SessionRole::Controller(_)) => pane.write_input(&bytes),
+                Some(SessionRole::Observer(obs_id)) => {
+                    if !pane.tell_observer(
+                        obs_id,
+                        DaemonMsg::Error(
+                            "this connection is a read-only observer; take control to write".into(),
+                        ),
+                    ) {
+                        break 'conn;
+                    }
+                }
+                None => break 'conn,
+            },
+            ClientMsg::Resize(size) => match pane.role_of_conn(conn_id) {
+                Some(SessionRole::Controller(_)) => pane.resize(size),
+                Some(SessionRole::Observer(obs_id)) => {
+                    if !pane.tell_observer(
+                        obs_id,
+                        DaemonMsg::Error(
+                            "this connection is a read-only observer; take control to resize"
+                                .into(),
+                        ),
+                    ) {
+                        break 'conn;
+                    }
+                }
+                None => break 'conn,
+            },
+            ClientMsg::ClearPresentation { history } => match pane.role_of_conn(conn_id) {
+                Some(SessionRole::Controller(_)) => pane.clear_presentation(history),
+                Some(SessionRole::Observer(obs_id)) => {
+                    if !pane.tell_observer(
+                        obs_id,
+                        DaemonMsg::Error(
+                            "this connection is a read-only observer; take control to write".into(),
+                        ),
+                    ) {
+                        break 'conn;
+                    }
+                }
+                None => break 'conn,
+            },
+            ClientMsg::HistoryPageRequest {
+                before_seq,
+                max_bytes,
+            } => match pane.role_of_conn(conn_id) {
+                Some(SessionRole::Controller(epoch)) => {
+                    pane.send_history_page(epoch, before_seq, max_bytes);
+                }
+                Some(SessionRole::Observer(obs_id)) => {
+                    if !pane.send_observer_history_page(obs_id, before_seq, max_bytes) {
+                        break 'conn;
+                    }
+                }
+                None => break 'conn,
+            },
+            ClientMsg::GlyphQueryResult { token, cp, system } => {
+                if let Some(SessionRole::Controller(epoch)) = pane.role_of_conn(conn_id) {
+                    pane.answer_glyph_query(epoch, token, cp, system);
+                }
+            }
+            ClientMsg::AuthResponse {
+                request_id,
+                response,
+            } => {
+                if matches!(pane.role_of_conn(conn_id), Some(SessionRole::Controller(_))) {
+                    pane.deliver_auth_response(request_id, response);
+                }
+            }
+            ClientMsg::Detach => break 'conn,
+            ClientMsg::Kill { pane_id } => match pane.role_of_conn(conn_id) {
+                Some(SessionRole::Controller(_)) => {
+                    if pane_id == id {
+                        killed = true;
+                        break 'conn;
+                    }
+                    kill_pane(&registry, pane_id);
+                }
+                Some(SessionRole::Observer(obs_id)) => {
+                    if !pane.tell_observer(
+                        obs_id,
+                        DaemonMsg::Error(
+                            "this connection is a read-only observer; take control to kill".into(),
+                        ),
+                    ) {
+                        break 'conn;
+                    }
+                }
+                None => break 'conn,
+            },
+            _ => {}
+        }
+    }
+
+    let reclaimable = pane.detach_conn(conn_id);
+    let _ = writer.join();
+
+    if killed {
+        kill_pane(&registry, id);
+    } else if reclaimable {
+        registry.remove(id);
+    }
     Ok(())
 }
 
@@ -2609,6 +2983,7 @@ mod spawn_claim_tests {
                             glyph_render: false,
                             program_status: false,
                             viewport_attach: false,
+                            ..Default::default()
                         },
                     )
                 })
@@ -2663,6 +3038,7 @@ mod spawn_claim_tests {
                         glyph_render: false,
                         program_status: false,
                         viewport_attach: false,
+                        ..Default::default()
                     },
                 )
             })
@@ -2708,6 +3084,7 @@ mod spawn_claim_tests {
                         glyph_render: false,
                         program_status: false,
                         viewport_attach: false,
+                        ..Default::default()
                     },
                 )
             })
@@ -2794,6 +3171,7 @@ mod spawn_claim_tests {
                     glyph_render: false,
                     program_status: false,
                     viewport_attach: false,
+                    ..Default::default()
                 },
             )
         });

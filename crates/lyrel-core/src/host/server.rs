@@ -129,6 +129,24 @@ pub trait PaneDirectory: Send + Sync {
     /// because nothing will ask to restore it again — a pane the tree never
     /// recorded, or one whose closed tab has aged off the recently-closed list.
     fn close_pane(&self, pane_id: u64);
+    /// Issue single-use attach tickets for a batch of visible panes in one
+    /// control round-trip (#569).
+    fn issue_attach_tickets(
+        &self,
+        pane_ids: &[u64],
+    ) -> Vec<crate::daemon::control::PaneAttachTicket> {
+        pane_ids
+            .iter()
+            .map(|&pane_id| crate::daemon::control::PaneAttachTicket {
+                pane_id,
+                ticket: None,
+                current_seq: 0,
+                oldest_seq: 0,
+                has_controller: false,
+                size: None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Default)]

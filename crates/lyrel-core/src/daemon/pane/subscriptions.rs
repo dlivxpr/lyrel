@@ -149,6 +149,21 @@ impl OutputGate {
 /// time would drop the observer.
 pub(crate) const OBSERVER_BUDGET: i64 = 2 * RING_CAP as i64;
 
+fn observer_budget() -> i64 {
+    std::env::var("LYREL_OBSERVER_BUDGET_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|v| v.clamp(4 * 1024, OBSERVER_BUDGET))
+        .unwrap_or(OBSERVER_BUDGET)
+}
+
+/// Active role of a pane connection tracked by [`Subscriptions`] (#569).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    Controller(u64),
+    Observer(u64),
+}
+
 /// What an observer dropped at its budget is told, last on its stream.
 pub(crate) const OBSERVER_BEHIND: &str =
     "fell behind this pane's output; open it again to catch up";
@@ -164,6 +179,7 @@ pub(crate) fn gated_len(msg: &DaemonMsg) -> usize {
         }
         DaemonMsg::ViewportCheckpoint(cp) => cp.byte_len(),
         DaemonMsg::HistoryPage(page) => page.byte_len(),
+        DaemonMsg::CatchUp(cu) => cu.byte_len(),
         // Lifted from the same PTY read as the output around them.
         DaemonMsg::Graphics(b) => b.len(),
         DaemonMsg::ClipboardWrite(b) => b.len(),
@@ -181,20 +197,29 @@ pub(crate) fn gated_len(msg: &DaemonMsg) -> usize {
 
 struct Observer {
     id: u64,
+    conn_id: u64,
     tx: Arc<Sender<DaemonMsg>>,
     gate: Arc<OutputGate>,
     /// This consumer negotiated authoritative colour frames.
     colors: bool,
+    /// This consumer negotiated the retained glyph projection.
+    glyphs: bool,
+    /// This consumer asserted full monochrome glyph rendering (used if it takes control).
+    glyph_render: bool,
     /// This consumer opted in to the daemon-owned program-status projection.
     program: bool,
     /// Whether this observer receives retained and live image frames.
     graphics: bool,
     /// This consumer opted in to viewport-first attach and sequenced output.
     viewport_attach: bool,
+    /// This consumer opted in to multi-client control-role notifications and live demotion.
+    multi_client: bool,
 }
 
 pub(super) struct Subscriptions {
     subscriber: Option<Arc<Sender<DaemonMsg>>>,
+    subscriber_conn: Option<u64>,
+    subscriber_gate: Option<Arc<OutputGate>>,
     subscriber_epoch: u64,
     /// The controller negotiated colour frames before it attached.
     subscriber_colors: bool,
@@ -207,8 +232,11 @@ pub(super) struct Subscriptions {
     subscriber_program: bool,
     /// The controller opted in to viewport-first attach and sequenced output.
     subscriber_viewport_attach: bool,
+    /// The controller opted in to multi-client control-role updates and live demotion.
+    subscriber_multi_client: bool,
     observers: Vec<Observer>,
     observer_seq: u64,
+    conn_seq: u64,
     allow_remote_clipboard_write: bool,
     // Native SSH keeps its profile permission across controller replacement.
     clipboard_write_from_spec: Option<bool>,
@@ -248,6 +276,10 @@ pub(super) struct SubscriberCaps {
     pub replay_end: bool,
     /// The consumer opted in to viewport-first attach, sequenced output, and history paging.
     pub viewport_attach: bool,
+    /// The consumer opted in to multi-client control-role notifications and live demotion.
+    pub multi_client: bool,
+    /// Optional sequence number for bounded incremental catch-up (`ObserveSince`).
+    pub since_seq: Option<u64>,
 }
 
 /// A controller attach: who subscribes, the gate its output is charged to,
@@ -255,6 +287,7 @@ pub(super) struct SubscriberCaps {
 pub(super) struct ControllerAttach<'a> {
     pub subscriber: Arc<Sender<DaemonMsg>>,
     pub gate: &'a OutputGate,
+    pub owned_gate: Option<Arc<OutputGate>>,
     pub allow_clipboard: bool,
 }
 
@@ -269,18 +302,40 @@ impl Subscriptions {
     pub(super) fn new(allow_clipboard: bool, spec_permission: Option<bool>) -> Self {
         Self {
             subscriber: None,
+            subscriber_conn: None,
+            subscriber_gate: None,
             subscriber_epoch: 0,
             subscriber_colors: false,
             subscriber_glyphs: false,
             subscriber_glyph_render: false,
             subscriber_program: false,
             subscriber_viewport_attach: false,
+            subscriber_multi_client: false,
             observers: Vec::new(),
             observer_seq: 0,
+            conn_seq: 0,
             allow_remote_clipboard_write: allow_clipboard,
             clipboard_write_from_spec: spec_permission,
             admission: Arc::new(GraphicsAdmissionBroker::default()),
         }
+    }
+
+    pub(super) fn active_controller_gate(&self) -> Option<Arc<OutputGate>> {
+        self.subscriber_gate.clone()
+    }
+
+    pub(super) fn last_conn_id(&self) -> u64 {
+        self.conn_seq
+    }
+
+    pub(super) fn role_of_conn(&self, conn_id: u64) -> Option<SessionRole> {
+        if self.subscriber.is_some() && self.subscriber_conn == Some(conn_id) {
+            return Some(SessionRole::Controller(self.subscriber_epoch));
+        }
+        self.observers
+            .iter()
+            .find(|observer| observer.conn_id == conn_id)
+            .map(|observer| SessionRole::Observer(observer.id))
     }
 
     pub(super) fn admission(&self) -> &Arc<GraphicsAdmissionBroker> {
@@ -441,7 +496,7 @@ impl Subscriptions {
             && let Some(sub) = &self.subscriber
             && sub.send(msg.clone()).is_ok()
         {
-            gate.add(len);
+            self.subscriber_gate.as_deref().unwrap_or(gate).add(len);
         }
         self.observers
             .retain(|observer| !observer.colors || send_to_observer(observer, &msg, len));
@@ -470,11 +525,14 @@ impl Subscriptions {
             !observer.graphics
         });
         self.subscriber = None;
+        self.subscriber_conn = None;
+        self.subscriber_gate = None;
         self.subscriber_colors = false;
         self.subscriber_glyphs = false;
         self.subscriber_glyph_render = false;
         self.subscriber_program = false;
         self.subscriber_viewport_attach = false;
+        self.subscriber_multi_client = false;
         self.subscriber_epoch += 1;
         self.prune_viewports(graphics);
     }
@@ -489,7 +547,7 @@ impl Subscriptions {
         if let Some(sub) = &self.subscriber
             && sub.send(msg.clone()).is_ok()
         {
-            gate.add(len);
+            self.subscriber_gate.as_deref().unwrap_or(gate).add(len);
         }
         let graphics_frame = matches!(msg, DaemonMsg::Graphics(_));
         self.observers.retain(|observer| {
@@ -537,7 +595,7 @@ impl Subscriptions {
                 DaemonMsg::Output(bytes.clone())
             };
             if sub.send(msg).is_ok() {
-                gate.add(len);
+                self.subscriber_gate.as_deref().unwrap_or(gate).add(len);
             }
         }
         self.observers.retain(|observer| {
@@ -566,7 +624,7 @@ impl Subscriptions {
         let msg = DaemonMsg::HistoryPage(page);
         let len = gated_len(&msg);
         if self.tell_controller(msg) {
-            gate.add(len);
+            self.subscriber_gate.as_deref().unwrap_or(gate).add(len);
             true
         } else {
             false
@@ -636,7 +694,7 @@ impl Subscriptions {
                 GraphicsFrame::ClipboardWrite(frame) => {
                     let len = frame.len();
                     if self.tell_controller(DaemonMsg::ClipboardWrite(frame)) {
-                        gate.add(len);
+                        self.subscriber_gate.as_deref().unwrap_or(gate).add(len);
                     }
                 }
             }
@@ -652,6 +710,8 @@ impl Subscriptions {
     ) -> u64 {
         let subscriber = attach.subscriber;
         self.subscriber_epoch += 1;
+        self.conn_seq += 1;
+        let conn_id = self.conn_seq;
         self.allow_remote_clipboard_write = self
             .clipboard_write_from_spec
             .unwrap_or(attach.allow_clipboard);
@@ -660,19 +720,32 @@ impl Subscriptions {
         self.subscriber_glyph_render = caps.glyph_render;
         self.subscriber_program = caps.program;
         self.subscriber_viewport_attach = caps.viewport_attach;
-        attach.gate.reset();
+        self.subscriber_multi_client = caps.multi_client;
+        let active_gate = attach.owned_gate.as_deref().unwrap_or(attach.gate);
+        active_gate.reset();
         let epoch = self.subscriber_epoch;
         let (queued, complete) = replay_state(&replay, graphics.as_ref(), &subscriber, caps);
-        attach.gate.add(queued);
+        active_gate.add(queued);
         if complete {
+            if caps.multi_client {
+                let _ = subscriber.send(DaemonMsg::ControlRole {
+                    controlling: true,
+                    epoch,
+                });
+            }
             self.subscriber = Some(subscriber);
+            self.subscriber_conn = Some(conn_id);
+            self.subscriber_gate = attach.owned_gate;
         } else {
             self.subscriber = None;
+            self.subscriber_conn = None;
+            self.subscriber_gate = None;
             self.subscriber_colors = false;
             self.subscriber_glyphs = false;
             self.subscriber_glyph_render = false;
             self.subscriber_program = false;
             self.subscriber_viewport_attach = false;
+            self.subscriber_multi_client = false;
             self.subscriber_epoch += 1;
         }
         self.prune_viewports(graphics);
@@ -689,21 +762,130 @@ impl Subscriptions {
     ) -> u64 {
         let observer = observer.into();
         self.observer_seq += 1;
+        self.conn_seq += 1;
+        let conn_id = self.conn_seq;
         // Charge the entire replay before exposing this observer to live output.
         let (queued, complete) = replay_state(&replay, graphics.as_ref(), &observer, caps);
         gate.add(queued);
         if complete {
+            if caps.multi_client {
+                let _ = observer.send(DaemonMsg::ControlRole {
+                    controlling: false,
+                    epoch: self.subscriber_epoch,
+                });
+            }
             self.observers.push(Observer {
                 id: self.observer_seq,
+                conn_id,
                 tx: observer,
                 gate,
                 colors: caps.colors,
+                glyphs: caps.glyphs,
+                glyph_render: caps.glyph_render,
                 program: caps.program,
                 graphics: !caps.replay_end,
                 viewport_attach: caps.viewport_attach,
+                multi_client: caps.multi_client,
             });
         }
         self.observer_seq
+    }
+
+    /// Explicitly promote the connection `conn_id` to be the pane's sole
+    /// controller (#569). Any existing `multi_client` controller is demoted
+    /// in-place to a read-only observer and notified via `ControlRole`; a
+    /// legacy controller is displaced by dropping its sender.
+    pub(super) fn take_control_by_conn(
+        &mut self,
+        conn_id: u64,
+        allow_clipboard: bool,
+        default_gate: &OutputGate,
+        graphics: &mut Option<GraphicsState>,
+    ) -> Option<u64> {
+        if self.subscriber.is_some() && self.subscriber_conn == Some(conn_id) {
+            self.allow_remote_clipboard_write =
+                self.clipboard_write_from_spec.unwrap_or(allow_clipboard);
+            if self.subscriber_multi_client
+                && let Some(sub) = &self.subscriber
+            {
+                let _ = sub.send(DaemonMsg::ControlRole {
+                    controlling: true,
+                    epoch: self.subscriber_epoch,
+                });
+            }
+            return Some(self.subscriber_epoch);
+        }
+        let pos = self.observers.iter().position(|o| o.conn_id == conn_id)?;
+        let promoted = self.observers.remove(pos);
+        self.subscriber_epoch += 1;
+        let new_epoch = self.subscriber_epoch;
+
+        if let Some(old_sub) = self.subscriber.take() {
+            let old_conn = self.subscriber_conn.take();
+            let old_gate = self.subscriber_gate.take();
+            if self.subscriber_multi_client
+                && let Some(old_conn_id) = old_conn
+            {
+                let _ = old_sub.send(DaemonMsg::ControlRole {
+                    controlling: false,
+                    epoch: new_epoch,
+                });
+                self.observer_seq += 1;
+                self.observers.push(Observer {
+                    id: self.observer_seq,
+                    conn_id: old_conn_id,
+                    tx: old_sub,
+                    gate: old_gate.unwrap_or_else(|| Arc::new(OutputGate::new())),
+                    colors: self.subscriber_colors,
+                    glyphs: self.subscriber_glyphs,
+                    glyph_render: self.subscriber_glyph_render,
+                    program: self.subscriber_program,
+                    graphics: true,
+                    viewport_attach: self.subscriber_viewport_attach,
+                    multi_client: true,
+                });
+            } else {
+                default_gate.reset();
+            }
+        }
+
+        self.allow_remote_clipboard_write =
+            self.clipboard_write_from_spec.unwrap_or(allow_clipboard);
+        self.subscriber = Some(promoted.tx);
+        self.subscriber_conn = Some(promoted.conn_id);
+        self.subscriber_gate = Some(promoted.gate);
+        self.subscriber_colors = promoted.colors;
+        self.subscriber_glyphs = promoted.glyphs;
+        self.subscriber_glyph_render = promoted.glyph_render;
+        self.subscriber_program = promoted.program;
+        self.subscriber_viewport_attach = promoted.viewport_attach;
+        self.subscriber_multi_client = promoted.multi_client;
+        if self.subscriber_multi_client
+            && let Some(sub) = &self.subscriber
+        {
+            let _ = sub.send(DaemonMsg::ControlRole {
+                controlling: true,
+                epoch: new_epoch,
+            });
+        }
+        self.prune_viewports(graphics);
+        Some(new_epoch)
+    }
+
+    pub(super) fn detach_conn(
+        &mut self,
+        conn_id: u64,
+        gate: &OutputGate,
+        graphics: &mut Option<GraphicsState>,
+    ) {
+        if self.subscriber.is_some() && self.subscriber_conn == Some(conn_id) {
+            let epoch = self.subscriber_epoch;
+            self.detach(epoch, gate, graphics);
+            return;
+        }
+        self.observers
+            .retain(|observer| observer.conn_id != conn_id);
+        self.prune_viewports(graphics);
     }
 
     pub(super) fn attach_admitted(
@@ -755,11 +937,16 @@ impl Subscriptions {
     ) {
         if self.controls(epoch) {
             self.subscriber = None;
+            self.subscriber_conn = None;
+            if let Some(owned) = self.subscriber_gate.take() {
+                owned.reset();
+            }
             self.subscriber_colors = false;
             self.subscriber_glyphs = false;
             self.subscriber_glyph_render = false;
             self.subscriber_program = false;
             self.subscriber_viewport_attach = false;
+            self.subscriber_multi_client = false;
             self.prune_viewports(graphics);
             self.allow_remote_clipboard_write = self.clipboard_write_from_spec.unwrap_or(false);
             gate.reset();
@@ -785,7 +972,7 @@ impl Subscriptions {
 }
 
 fn send_to_observer(observer: &Observer, msg: &DaemonMsg, len: usize) -> bool {
-    if observer.gate.queued_bytes() + len as i64 > OBSERVER_BUDGET {
+    if observer.gate.queued_bytes() + len as i64 > observer_budget() {
         let _ = observer
             .tx
             .send(DaemonMsg::Error(OBSERVER_BEHIND.to_string()));
@@ -825,10 +1012,16 @@ fn replay_state(
     // no history to keep it and is left behind when the program exits. What
     // the ring carries always wins on its own terms.
     if caps.viewport_attach {
-        send(DaemonMsg::ViewportCheckpoint(st.ring.viewport_checkpoint(
-            DEFAULT_VIEWPORT_CHECKPOINT_BYTES,
-            st.modes,
-        )));
+        if let Some(since_seq) = caps.since_seq
+            && let Some(catch_up) = st.ring.catch_up(since_seq)
+        {
+            send(DaemonMsg::CatchUp(catch_up));
+        } else {
+            send(DaemonMsg::ViewportCheckpoint(st.ring.viewport_checkpoint(
+                DEFAULT_VIEWPORT_CHECKPOINT_BYTES,
+                st.modes,
+            )));
+        }
     } else {
         if let Some(modes) = st.ring.replay_prelude(st.modes) {
             send(DaemonMsg::Snapshot(modes));

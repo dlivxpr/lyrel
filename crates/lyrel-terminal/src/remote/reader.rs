@@ -285,6 +285,8 @@ impl FrameReader {
             colors,
             program,
             program_updates,
+            controlling,
+            last_output_seq,
         } = signals;
         let mut awaiting_replay = awaiting_replay;
         proxy.parse_state.presentation.lock().unwrap().cursor = None;
@@ -528,6 +530,7 @@ impl FrameReader {
                         | DaemonMsg::Snapshot(_)
                         | DaemonMsg::ViewportCheckpoint(_)
                         | DaemonMsg::HistoryPage(_)
+                        | DaemonMsg::CatchUp(_)
                         | DaemonMsg::Output(_)
                         | DaemonMsg::OutputSeq { .. }
                 ) && std::mem::take(&mut report_scheme)
@@ -673,6 +676,7 @@ impl FrameReader {
                             facts.resize_hold_until = None;
                         }
                         last_seq = Some(cp.checkpoint_seq);
+                        last_output_seq.store(cp.checkpoint_seq, Ordering::Release);
                         let conpty = local_conpty.load(Ordering::Relaxed);
                         let apply_replay_size =
                             |ws: lyrel_core::daemon::protocol::WinSize| -> bool {
@@ -979,6 +983,85 @@ impl FrameReader {
                         out_batch.extend_from_slice(&bytes);
                         tr_frames += 1;
                     }
+                    DaemonMsg::CatchUp(cu) => {
+                        flush_batch!();
+                        let conpty = local_conpty.load(Ordering::Relaxed);
+                        for seg in &cu.segments {
+                            if seg.bytes.is_empty() {
+                                continue;
+                            }
+                            {
+                                image_decoder.store_metrics(seg.size.cell_w, seg.size.cell_h);
+                                let mut term = term.lock();
+                                if quit.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let new_size =
+                                    TermSize::new(seg.size.cols as usize, seg.size.rows as usize);
+                                if (term.columns(), term.screen_lines())
+                                    != (new_size.cols, new_size.rows)
+                                {
+                                    crate::prompt_reflow::resize(
+                                        &mut term, new_size, false, conpty,
+                                    );
+                                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                    facts.cursor = None;
+                                    facts.resize(term.columns());
+                                    facts.resize_hold_until = None;
+                                }
+                            }
+                            let mut cuts: Vec<(usize, ReaderCut)> = Vec::new();
+                            command_cuts(&mut command_tok, &seg.bytes, &mut cuts);
+                            title_cuts(&mut title_tok, &mut title_life, &seg.bytes, &mut cuts);
+                            pointer_cuts(&mut pointer_tok, &seg.bytes, &mut cuts);
+                            let fed = feed_grid(
+                                &mut FeedSession {
+                                    term: &term,
+                                    proxy: &proxy,
+                                    processor: &mut processor,
+                                    keyboard: &mut keyboard,
+                                    history_limit: Some(&proxy.parse_state.history_limit),
+                                    presentation: Some(&proxy.parse_state.presentation),
+                                    glyph: None,
+                                    colors: None,
+                                    quit: &quit,
+                                },
+                                &seg.bytes,
+                                cuts,
+                                |term, cut| match cut {
+                                    ReaderCut::Command(mark) => command_cursor.apply(term, mark),
+                                    ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                    ReaderCut::RetireTitle => term.set_title(None),
+                                    ReaderCut::Parked(_)
+                                    | ReaderCut::PointerReset
+                                    | ReaderCut::KeyboardBoundary => {}
+                                },
+                            );
+                            if fed.is_none() {
+                                return;
+                            }
+                            crate::color_scheme::fold(
+                                &mut modes,
+                                &seg.bytes,
+                                &color_scheme_updates,
+                            );
+                            modes.take_color_scheme_queries();
+                        }
+                        last_seq = Some(cu.to_seq);
+                        last_output_seq.store(cu.to_seq, Ordering::Release);
+                        history_fill = None;
+                        awaiting_replay = false;
+                        replaying_state = false;
+                        report_scheme = true;
+                        proxy.send(PaneEvent::Wakeup);
+                    }
+                    DaemonMsg::ControlRole {
+                        controlling: is_ctrl,
+                        epoch: _,
+                    } => {
+                        controlling.store(is_ctrl, Ordering::Release);
+                        proxy.send(PaneEvent::Wakeup);
+                    }
                     DaemonMsg::OutputSeq { seq, mut bytes } => {
                         if let Some(prev) = last_seq {
                             if seq <= prev {
@@ -989,12 +1072,14 @@ impl FrameReader {
                                 let drop_n = (prev - start_seq) as usize;
                                 if drop_n >= bytes.len() {
                                     last_seq = Some(seq);
+                                    last_output_seq.store(seq, Ordering::Release);
                                     continue;
                                 }
                                 bytes.drain(..drop_n);
                             }
                         }
                         last_seq = Some(seq);
+                        last_output_seq.store(seq, Ordering::Release);
                         if let Some(fill) = &mut history_fill
                             && !bytes.is_empty()
                         {

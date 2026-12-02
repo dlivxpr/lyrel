@@ -114,7 +114,9 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// v30 adds ETag-validated conditional reads (`OpenReadValidated`,
 /// `ReplyOk::ReadNotModified`, `ReplyOk::ReadValidatedOpened`) and isolated
 /// bulk vs control queue scheduling (`bulk-transfer-v1`, #550).
-pub const CONTROL_VERSION: u32 = 30;
+/// v31 adds batched visible-pane attach ticket requests (`RequestAttachTickets`,
+/// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569).
+pub const CONTROL_VERSION: u32 = 31;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -310,6 +312,10 @@ pub mod feature {
     /// transport scheduling (#550). A peer without it is never sent
     /// `OpenReadValidated`; callers see `Unsupported`.
     pub const BULK_TRANSFER: &str = "bulk-transfer-v1";
+    /// Batched visible-pane attach tickets (`RequestAttachTickets`, #569).
+    /// A peer without it is never sent `RequestAttachTickets`; callers see
+    /// `Unsupported`.
+    pub const MULTI_CLIENT: &str = "multi-client-v1";
 }
 
 pub use crate::host::{
@@ -791,8 +797,28 @@ pub enum ControlRequest {
         pane_id: u64,
         scope: Vec<crate::daemon::protocol::ProcIdentity>,
     },
+    /// Request single-use attach tickets for a batch of visible panes in one
+    /// control round-trip so a reconnecting client can open read-only data
+    /// connections without per-pane control queries (#569).
+    RequestAttachTickets {
+        pane_ids: Vec<u64>,
+    },
     Routes,
     Status,
+}
+
+/// One pane's batched attach ticket issued by the owning daemon (#569).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneAttachTicket {
+    pub pane_id: u64,
+    /// Single-use attach token; `None` if `pane_id` is not live on this daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    pub current_seq: u64,
+    pub oldest_seq: u64,
+    pub has_controller: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::daemon::protocol::WinSize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,7 +998,7 @@ impl ControlRequest {
             | PaneSetRatio { .. }
             | PaneMove { .. }
             | PaneReplace { .. } => Duration::from_secs(10),
-            AgentStates | Routes | Status => Duration::from_secs(5),
+            AgentStates | Routes | Status | RequestAttachTickets { .. } => Duration::from_secs(5),
         }
     }
 
@@ -1151,6 +1177,9 @@ pub enum ReplyOk {
     /// The answer to [`ControlRequest::PaneEndProcess`]: one outcome per
     /// confirmed identity, in the order given.
     EndProcessReport(Vec<crate::daemon::protocol::EndProcessOutcome>),
+    /// The answer to [`ControlRequest::RequestAttachTickets`]: one ticket
+    /// entry per requested visible pane in request order (#569).
+    AttachTickets(Vec<PaneAttachTicket>),
     Routes(Vec<RouteInfo>),
     Status(ServerStatus),
 }
@@ -2081,6 +2110,37 @@ impl ControlClient {
 
     pub fn ping(&self) -> io::Result<()> {
         self.call(ControlRequest::Ping).map(|_| ())
+    }
+
+    /// Request attach tickets for a batch of visible panes in one control RPC,
+    /// returning the tickets together with the measured control request time
+    /// so callers can record control request time and data connection time
+    /// separately (#569).
+    pub fn request_attach_tickets(
+        &self,
+        pane_ids: Vec<u64>,
+    ) -> io::Result<(Vec<PaneAttachTicket>, Duration)> {
+        crate::host::guard_off_ui();
+        if !self.is_connected() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "control link is disconnected",
+            ));
+        }
+        if !self.hello().has_feature(feature::MULTI_CLIENT) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support batched attach tickets",
+            ));
+        }
+        let started = Instant::now();
+        match self.call(ControlRequest::RequestAttachTickets { pane_ids })? {
+            ReplyOk::AttachTickets(tickets) => Ok((tickets, started.elapsed())),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attach tickets reply had an unexpected variant",
+            )),
+        }
     }
 
     /// Ask this daemon only. Missing capability, a dead link, or an invalid

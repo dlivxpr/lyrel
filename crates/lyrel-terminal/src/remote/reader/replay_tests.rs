@@ -910,3 +910,84 @@ fn viewport_checkpoint_is_interactive_before_history_pages_finish_and_stitches_l
     assert!(!final_text.contains("DUPLICATE-SHOULD-NOT-APPEAR"));
     drop(daemon);
 }
+
+#[test]
+fn catch_up_and_control_role_update_terminal_without_duplicates() {
+    use lyrel_core::daemon::protocol::{CatchUpPayload, HistorySegment};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (client, mut daemon) = socket_pair();
+    daemon
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let term = RemoteTerminal::from_stream_reattached(client, TermSize::new(80, 24)).unwrap();
+
+    // Daemon informs client it is a read-only observer and sends CatchUp + live OutputSeq.
+    DaemonMsg::ControlRole {
+        controlling: false,
+        epoch: 2,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let missed = b"CATCHUP-LINE-1\r\nCATCHUP-LINE-2\r\n".to_vec();
+    let from_seq = 100u64;
+    let to_seq = from_seq + missed.len() as u64;
+    DaemonMsg::CatchUp(CatchUpPayload {
+        from_seq,
+        to_seq,
+        size: ws(80, 24),
+        segments: vec![HistorySegment {
+            size: ws(80, 24),
+            bytes: missed,
+        }],
+    })
+    .encode(&mut daemon)
+    .unwrap();
+
+    // Duplicate OutputSeq at or below `to_seq` must be ignored; live OutputSeq > to_seq applied.
+    DaemonMsg::OutputSeq {
+        seq: to_seq,
+        bytes: b"DUP-IGNORED\r\n".to_vec(),
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let live = b"LIVE-AFTER-CATCHUP\r\n".to_vec();
+    let live_seq = to_seq + live.len() as u64;
+    DaemonMsg::OutputSeq {
+        seq: live_seq,
+        bytes: live,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+
+    let text = settled(&term, &["CATCHUP-LINE-1", "LIVE-AFTER-CATCHUP"]);
+    assert!(text.contains("CATCHUP-LINE-2"));
+    assert!(!text.contains("DUP-IGNORED"));
+    assert!(!term.is_controlling());
+    assert_eq!(term.last_output_seq(), Some(live_seq));
+
+    // Client explicitly requests takeover and daemon grants control.
+    term.take_control(true);
+    let msg = ClientMsg::read(&mut daemon).unwrap();
+    assert_eq!(
+        msg,
+        ClientMsg::TakeControl {
+            allow_remote_clipboard_write: true
+        }
+    );
+    DaemonMsg::ControlRole {
+        controlling: true,
+        epoch: 3,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !term.is_controlling() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "did not become controller"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(daemon);
+}

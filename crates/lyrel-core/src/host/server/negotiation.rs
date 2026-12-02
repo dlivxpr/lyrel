@@ -82,6 +82,7 @@ pub(super) fn handshake<R: Read>(
         features.push(feature::PANE_PROCS.to_string());
         features.push(feature::PANE_END_PROCESS.to_string());
         features.push(feature::AGENT_STATE_AGE.to_string());
+        features.push(feature::MULTI_CLIENT.to_string());
     }
     if services.machine.is_some() {
         features.push(feature::MACHINE_TREE.to_string());

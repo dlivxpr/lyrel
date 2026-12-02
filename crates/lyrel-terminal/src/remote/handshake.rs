@@ -34,6 +34,15 @@ pub struct SpawnRequest<'a> {
     pub cancellation: Option<&'a SpawnCancellation>,
 }
 
+/// Separate timing breakdown for a batched visible-pane reconnect (#569):
+/// control ticket batching time vs per-pane data connection times.
+#[derive(Debug, Clone)]
+pub struct BatchAttachTimings {
+    pub control_request_duration: std::time::Duration,
+    pub data_connect_durations: Vec<(u64, std::time::Duration)>,
+    pub total_data_connect_duration: std::time::Duration,
+}
+
 impl PaneHandshake {
     fn open(route: &PaneRoute, cell_w: u16, cell_h: u16) -> anyhow::Result<Self> {
         let mut stream = connect_routed(route)?;
@@ -315,6 +324,111 @@ impl PaneHandshake {
         }
         term.connection.finish_spawn(route.clone(), None);
         Ok(term)
+    }
+
+    /// Attach to an existing pane as a read-only observer, optionally
+    /// presenting a batched attach ticket and requesting bounded sequence
+    /// catch-up from `since_seq` (#569).
+    pub fn observe_on(
+        route: &PaneRoute,
+        size: TermSize,
+        cell_w: u16,
+        cell_h: u16,
+        pane_id: u64,
+        since_seq: Option<u64>,
+        ticket: Option<String>,
+    ) -> anyhow::Result<RemoteTerminal> {
+        let mut stream = connect_routed(route)?;
+        let version = Self::negotiate_pane_protocol(&mut stream, attach_reply_wait(route))?;
+        Self::require_pane_colors(&version)?;
+        let supports_viewport =
+            version.has_feature(lyrel_core::daemon::protocol::FEATURE_VIEWPORT_ATTACH);
+        let supports_multi =
+            version.has_feature(lyrel_core::daemon::protocol::FEATURE_MULTI_CLIENT);
+        if supports_viewport {
+            ClientMsg::SubscribeViewportAttach.encode(&mut stream)?;
+        }
+        if supports_multi {
+            ClientMsg::SubscribeMultiClient.encode(&mut stream)?;
+        }
+        let images = crate::images::ImageStore::new();
+        images.set_cell_metrics(cell_w, cell_h);
+        Self::send_graphics_capacity(&mut stream, &images)?;
+        let win = win_size(size, cell_w, cell_h);
+        if supports_multi {
+            ClientMsg::ObserveSince {
+                pane_id,
+                size: win,
+                since_seq,
+                ticket,
+            }
+            .encode(&mut stream)?;
+        } else {
+            ClientMsg::Observe { pane_id, size: win }.encode(&mut stream)?;
+        }
+        let buffered = attach_reply_prefix_with_images(
+            &mut stream,
+            pane_id,
+            attach_reply_wait(route),
+            &images,
+        )?;
+        let pty = PtySource::for_handshake(route, Some(&version));
+        let mut term = RemoteTerminal::from_stream_parts(
+            stream,
+            size,
+            buffered,
+            pty,
+            true,
+            images,
+            Some(version),
+        )?;
+        term.controlling
+            .store(false, std::sync::atomic::Ordering::Release);
+        term.connection.finish_spawn(route.clone(), None);
+        Ok(term)
+    }
+
+    /// Reconnect a batch of visible panes read-only: requests all attach
+    /// tickets in ONE control RPC, then opens each pane's data connection,
+    /// recording control request time and data connection time separately (#569).
+    pub fn observe_batch_with_tickets(
+        control: &lyrel_core::daemon::control::ControlClient,
+        route: &PaneRoute,
+        panes: &[(u64, TermSize, Option<u64>)],
+        cell_w: u16,
+        cell_h: u16,
+    ) -> anyhow::Result<(
+        Vec<(u64, anyhow::Result<RemoteTerminal>)>,
+        BatchAttachTimings,
+    )> {
+        let pane_ids: Vec<u64> = panes.iter().map(|(id, _, _)| *id).collect();
+        let (tickets, control_request_duration) = control.request_attach_tickets(pane_ids)?;
+        let data_started = std::time::Instant::now();
+        let mut results = Vec::with_capacity(panes.len());
+        let mut data_connect_durations = Vec::with_capacity(panes.len());
+        for ((pane_id, size, since_seq), ticket_info) in panes.iter().zip(tickets.into_iter()) {
+            let t0 = std::time::Instant::now();
+            let res = match ticket_info.ticket {
+                Some(token) => Self::observe_on(
+                    route,
+                    *size,
+                    cell_w,
+                    cell_h,
+                    *pane_id,
+                    *since_seq,
+                    Some(token),
+                ),
+                None => Err(anyhow::anyhow!("no such pane {pane_id}")),
+            };
+            data_connect_durations.push((*pane_id, t0.elapsed()));
+            results.push((*pane_id, res));
+        }
+        let timings = BatchAttachTimings {
+            control_request_duration,
+            data_connect_durations,
+            total_data_connect_duration: data_started.elapsed(),
+        };
+        Ok((results, timings))
     }
 
     /// Opens the daemon connection a relink will adopt, and waits for the

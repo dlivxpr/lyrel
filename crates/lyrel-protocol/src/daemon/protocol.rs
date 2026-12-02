@@ -280,6 +280,13 @@ pub const FEATURE_VIEWPORT_ATTACH: &str = "viewport-attach";
 /// and probes listening ports for native SSH panes (#549).
 pub const FEATURE_FORWARD_STATE: &str = "forward-state";
 
+/// The daemon supports multi-client read-only observation (`ObserveSince`),
+/// bounded sequence catch-up (`CatchUp` with full `ViewportCheckpoint` fallback),
+/// explicit control takeover (`TakeControl`), and live control-role notifications
+/// (`ControlRole`). All messages and frames are additive and gated on
+/// `ClientMsg::SubscribeMultiClient`.
+pub const FEATURE_MULTI_CLIENT: &str = "multi-client-observe";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonVersion {
     pub protocol: u32,
@@ -313,6 +320,7 @@ impl DaemonVersion {
             FEATURE_OBSERVER_REPLAY_END.to_string(),
             FEATURE_VIEWPORT_ATTACH.to_string(),
             FEATURE_FORWARD_STATE.to_string(),
+            FEATURE_MULTI_CLIENT.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -1439,6 +1447,28 @@ pub enum ClientMsg {
     /// (`HistoryPageRequest` / `DaemonMsg::HistoryPage`). Sent only after the
     /// peer advertised `FEATURE_VIEWPORT_ATTACH`, before Spawn/Attach/Observe.
     SubscribeViewportAttach,
+    /// Opt in to multi-client read-only observation, live control-role updates
+    /// (`DaemonMsg::ControlRole`), live demotion on explicit takeover, and
+    /// sequence catch-up (`DaemonMsg::CatchUp`). Sent only after the peer
+    /// advertised `FEATURE_MULTI_CLIENT`, before Spawn/Attach/Observe/ObserveSince.
+    SubscribeMultiClient,
+    /// Attach as a read-only observer, optionally presenting a batched attach
+    /// ticket and requesting bounded sequence catch-up from `since_seq`.
+    /// When `since_seq` is still inside the daemon's replay ring, the daemon
+    /// replies with `DaemonMsg::CatchUp`; otherwise it falls back to a full
+    /// `DaemonMsg::ViewportCheckpoint`. Requires `FEATURE_MULTI_CLIENT`.
+    ObserveSince {
+        pane_id: u64,
+        size: WinSize,
+        since_seq: Option<u64>,
+        ticket: Option<String>,
+    },
+    /// Explicit user takeover verb: promote this read-only observer connection
+    /// to the pane's sole controller, demoting any previous multi-client
+    /// controller to a read-only observer. Requires `FEATURE_MULTI_CLIENT`.
+    TakeControl {
+        allow_remote_clipboard_write: bool,
+    },
     /// Request one newest-first history page ending at `before_seq` (exclusive),
     /// bounded by `max_bytes`. Only valid after `SubscribeViewportAttach`.
     HistoryPageRequest {
@@ -1801,6 +1831,58 @@ impl HistoryPage {
     }
 }
 
+/// Incremental sequence catch-up frame delivered to an `ObserveSince` consumer
+/// when `since_seq` is still within the daemon's bounded replay ring. Covers
+/// `[from_seq, to_seq)` in exact stream order without duplicating or skipping
+/// bytes; live `OutputSeq` frames resume immediately at `seq > to_seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUpPayload {
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub size: WinSize,
+    pub segments: Vec<HistorySegment>,
+}
+
+impl CatchUpPayload {
+    pub fn byte_len(&self) -> usize {
+        self.segments.iter().map(|seg| seg.bytes.len()).sum()
+    }
+
+    fn encode_payload(&self) -> io::Result<Vec<u8>> {
+        let cap = 28
+            + self
+                .segments
+                .iter()
+                .map(|s| 12 + s.bytes.len())
+                .sum::<usize>();
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&self.from_seq.to_be_bytes());
+        out.extend_from_slice(&self.to_seq.to_be_bytes());
+        encode_win_size(&mut out, self.size);
+        encode_segments(&mut out, &self.segments)?;
+        Ok(out)
+    }
+
+    fn decode_payload(mut input: &[u8]) -> io::Result<Self> {
+        let from_seq = take_u64(&mut input)?;
+        let to_seq = take_u64(&mut input)?;
+        let size = take_win_size(&mut input)?;
+        let segments = take_segments(&mut input)?;
+        if !input.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in CatchUpPayload",
+            ));
+        }
+        Ok(Self {
+            from_seq,
+            to_seq,
+            size,
+            segments,
+        })
+    }
+}
+
 fn encode_win_size(out: &mut Vec<u8>, size: WinSize) {
     out.extend_from_slice(&size.cols.to_be_bytes());
     out.extend_from_slice(&size.rows.to_be_bytes());
@@ -1913,6 +1995,16 @@ pub enum DaemonMsg {
     OutputSeq {
         seq: u64,
         bytes: Vec<u8>,
+    },
+    /// Bounded sequence catch-up covering `[from_seq, to_seq)` when an
+    /// `ObserveSince` reconnect lands within the daemon's replay ring.
+    CatchUp(CatchUpPayload),
+    /// Control-role notification sent to `SubscribeMultiClient` consumers on
+    /// attach/observe, explicit takeover (`controlling: true`), or demotion
+    /// when another client explicitly takes control (`controlling: false`).
+    ControlRole {
+        controlling: bool,
+        epoch: u64,
     },
     /// Queued after initial text and session state, including prompt or exit state,
     /// before any live messages. Only sent to `ObserveWithReplayEnd` clients.
@@ -2046,6 +2138,9 @@ mod kind {
     pub const OBSERVE_WITH_REPLAY_END: u8 = 77;
     pub const SUBSCRIBE_VIEWPORT_ATTACH: u8 = 78;
     pub const HISTORY_PAGE_REQUEST: u8 = 79;
+    pub const SUBSCRIBE_MULTI_CLIENT: u8 = 81;
+    pub const OBSERVE_SINCE: u8 = 82;
+    pub const TAKE_CONTROL: u8 = 83;
     pub const DETACH: u8 = 5;
     pub const KILL: u8 = 6;
     pub const LIST: u8 = 7;
@@ -2116,6 +2211,8 @@ mod kind {
     pub const VIEWPORT_CHECKPOINT: u8 = 78;
     pub const HISTORY_PAGE: u8 = 79;
     pub const OUTPUT_SEQ: u8 = 80;
+    pub const CATCH_UP: u8 = 81;
+    pub const CONTROL_ROLE: u8 = 82;
 }
 
 pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -2281,6 +2378,24 @@ impl ClientMsg {
             ClientMsg::SubscribeViewportAttach => {
                 write_frame(w, kind::SUBSCRIBE_VIEWPORT_ATTACH, &[])
             }
+            ClientMsg::SubscribeMultiClient => write_frame(w, kind::SUBSCRIBE_MULTI_CLIENT, &[]),
+            ClientMsg::ObserveSince {
+                pane_id,
+                size,
+                since_seq,
+                ticket,
+            } => write_frame(
+                w,
+                kind::OBSERVE_SINCE,
+                &to_json(&(pane_id, size, since_seq, ticket))?,
+            ),
+            ClientMsg::TakeControl {
+                allow_remote_clipboard_write,
+            } => write_frame(
+                w,
+                kind::TAKE_CONTROL,
+                &[u8::from(*allow_remote_clipboard_write)],
+            ),
             ClientMsg::HistoryPageRequest {
                 before_seq,
                 max_bytes,
@@ -2537,6 +2652,27 @@ impl ClientMsg {
                 let (pane_id, size) = from_json(&payload)?;
                 ClientMsg::Observe { pane_id, size }
             }
+            kind::SUBSCRIBE_MULTI_CLIENT if payload.is_empty() => ClientMsg::SubscribeMultiClient,
+            kind::OBSERVE_SINCE => {
+                let (pane_id, size, since_seq, ticket) = from_json(&payload)?;
+                ClientMsg::ObserveSince {
+                    pane_id,
+                    size,
+                    since_seq,
+                    ticket,
+                }
+            }
+            kind::TAKE_CONTROL => {
+                if payload.len() != 1 || payload[0] > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid TakeControl payload",
+                    ));
+                }
+                ClientMsg::TakeControl {
+                    allow_remote_clipboard_write: payload[0] != 0,
+                }
+            }
             kind::OBSERVE_WITH_REPLAY_END => ClientMsg::ObserveWithReplayEnd {
                 pane_id: from_json(&payload)?,
             },
@@ -2684,6 +2820,13 @@ impl DaemonMsg {
                 payload.extend_from_slice(bytes);
                 write_frame(w, kind::OUTPUT_SEQ, &payload)
             }
+            DaemonMsg::CatchUp(cu) => write_frame(w, kind::CATCH_UP, &cu.encode_payload()?),
+            DaemonMsg::ControlRole { controlling, epoch } => {
+                let mut payload = [0u8; 9];
+                payload[0] = u8::from(*controlling);
+                payload[1..9].copy_from_slice(&epoch.to_be_bytes());
+                write_frame(w, kind::CONTROL_ROLE, &payload)
+            }
             DaemonMsg::ReplayEnd => write_frame(w, kind::REPLAY_END, &[]),
             DaemonMsg::Output(bytes) => write_frame(w, kind::OUTPUT, bytes),
             DaemonMsg::ProgramNote(note) => write_frame(w, kind::PROGRAM_NOTE, &to_json(note)?),
@@ -2781,6 +2924,21 @@ impl DaemonMsg {
                 DaemonMsg::OutputSeq {
                     seq,
                     bytes: input.to_vec(),
+                }
+            }
+            kind::CATCH_UP => DaemonMsg::CatchUp(CatchUpPayload::decode_payload(&payload)?),
+            kind::CONTROL_ROLE => {
+                if payload.len() != 9 || payload[0] > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid ControlRole payload",
+                    ));
+                }
+                let mut input = &payload[1..];
+                let epoch = take_u64(&mut input)?;
+                DaemonMsg::ControlRole {
+                    controlling: payload[0] != 0,
+                    epoch,
                 }
             }
             kind::REPLAY_END if payload.is_empty() => DaemonMsg::ReplayEnd,
@@ -4519,5 +4677,68 @@ mod tests {
         assert_eq!(wire.len(), HEADER + 8 + 5);
         assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), out);
         assert!(DaemonMsg::from_frame(kind::OUTPUT_SEQ, vec![0; 7]).is_err());
+    }
+
+    #[test]
+    fn multi_client_messages_round_trip_and_reject_malformed_payloads() {
+        assert!(DaemonVersion::current().has_feature(FEATURE_MULTI_CLIENT));
+
+        let sub = ClientMsg::SubscribeMultiClient;
+        let mut wire = Vec::new();
+        sub.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::SUBSCRIBE_MULTI_CLIENT);
+        assert_eq!(ClientMsg::read(&mut &wire[..]).unwrap(), sub);
+
+        let obs = ClientMsg::ObserveSince {
+            pane_id: 42,
+            size: SIZE,
+            since_seq: Some(1234),
+            ticket: Some("tkt-abc".into()),
+        };
+        let mut wire = Vec::new();
+        obs.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::OBSERVE_SINCE);
+        assert_eq!(ClientMsg::read(&mut &wire[..]).unwrap(), obs);
+
+        for allow_clip in [false, true] {
+            let take = ClientMsg::TakeControl {
+                allow_remote_clipboard_write: allow_clip,
+            };
+            let mut wire = Vec::new();
+            take.encode(&mut wire).unwrap();
+            assert_eq!(wire[4], kind::TAKE_CONTROL);
+            assert_eq!(wire.len(), HEADER + 1);
+            assert_eq!(ClientMsg::read(&mut &wire[..]).unwrap(), take);
+        }
+        assert!(ClientMsg::from_frame(kind::TAKE_CONTROL, vec![]).is_err());
+        assert!(ClientMsg::from_frame(kind::TAKE_CONTROL, vec![2]).is_err());
+
+        let cu = DaemonMsg::CatchUp(CatchUpPayload {
+            from_seq: 100,
+            to_seq: 112,
+            size: SIZE,
+            segments: vec![HistorySegment {
+                size: SIZE,
+                bytes: b"missed bytes".to_vec(),
+            }],
+        });
+        let mut wire = Vec::new();
+        cu.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::CATCH_UP);
+        assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), cu);
+        assert!(DaemonMsg::from_frame(kind::CATCH_UP, vec![0; 10]).is_err());
+
+        for (controlling, epoch) in [(false, 3), (true, 9)] {
+            let role = DaemonMsg::ControlRole { controlling, epoch };
+            let mut wire = Vec::new();
+            role.encode(&mut wire).unwrap();
+            assert_eq!(wire[4], kind::CONTROL_ROLE);
+            assert_eq!(wire.len(), HEADER + 9);
+            assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), role);
+        }
+        assert!(DaemonMsg::from_frame(kind::CONTROL_ROLE, vec![0; 8]).is_err());
+        assert!(
+            DaemonMsg::from_frame(kind::CONTROL_ROLE, vec![2, 0, 0, 0, 0, 0, 0, 0, 1]).is_err()
+        );
     }
 }
