@@ -20,6 +20,7 @@ use std::{
     },
 };
 mod install;
+mod lyrel_guide;
 mod maintenance;
 #[cfg(test)]
 pub(crate) mod test_host;
@@ -48,6 +49,7 @@ pub(crate) struct SkillsState {
     browser_generation: u64,
     install: install::InstallState,
     maintenance: maintenance::MaintenanceState,
+    guide: lyrel_guide::LyrelGuideState,
 }
 impl SkillsState {
     pub(crate) fn refresh_locale(&self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
@@ -134,6 +136,7 @@ impl SettingsWindow {
             browser_generation: 0,
             install: install::InstallState::new(subs, window, cx),
             maintenance: maintenance::MaintenanceState::default(),
+            guide: lyrel_guide::LyrelGuideState::default(),
         }
     }
     pub(crate) fn skills_section_changed(
@@ -148,17 +151,26 @@ impl SettingsWindow {
             {
                 self.refresh_skills(cx);
             }
+            if self
+                .active_settings()
+                .is_some_and(|s| s.skills.guide.status.is_none() && !s.skills.guide.loading)
+            {
+                self.refresh_lyrel_guide(cx);
+            }
         } else if let Some(s) = self.active_settings_mut() {
             s.skills.generation += 1;
             s.skills.browser_generation += 1;
             s.skills.loading = false;
             s.skills.install.invalidate();
             s.skills.maintenance.invalidate();
+            s.skills.guide.invalidate();
         }
     }
     fn select_skills_host(&mut self, host: HostId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_settings().is_some_and(|s| {
-            s.skills.install.target_locked() || s.skills.maintenance.target_locked()
+            s.skills.install.target_locked()
+                || s.skills.maintenance.target_locked()
+                || s.skills.guide.target_locked()
         }) {
             return;
         }
@@ -169,6 +181,7 @@ impl SettingsWindow {
             s.skills.host = host;
             s.skills.install.invalidate();
             s.skills.maintenance.invalidate();
+            s.skills.guide.invalidate();
             s.skills.project = None;
             s.skills.snapshot = None;
             s.skills.selected = None;
@@ -179,10 +192,13 @@ impl SettingsWindow {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.refresh_skills(cx);
+        self.refresh_lyrel_guide(cx);
     }
     fn apply_skills_project(&mut self, cx: &mut Context<Self>) {
         if self.active_settings().is_some_and(|s| {
-            s.skills.install.target_locked() || s.skills.maintenance.target_locked()
+            s.skills.install.target_locked()
+                || s.skills.maintenance.target_locked()
+                || s.skills.guide.target_locked()
         }) {
             return;
         }
@@ -197,6 +213,7 @@ impl SettingsWindow {
             if s.skills.project != project {
                 s.skills.install.invalidate();
                 s.skills.maintenance.invalidate();
+                s.skills.guide.invalidate();
                 s.skills.snapshot = None;
                 s.skills.selected = None;
                 s.skills.browser = None;
@@ -204,6 +221,7 @@ impl SettingsWindow {
             s.skills.project = project;
         }
         self.refresh_skills(cx);
+        self.refresh_lyrel_guide(cx);
     }
     pub(crate) fn refresh_skills(&mut self, cx: &mut Context<Self>) {
         let launches = cx.global::<Config>().agent_launch.clone();

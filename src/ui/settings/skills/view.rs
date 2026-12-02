@@ -11,8 +11,11 @@ impl SettingsWindow {
             return div().into_any_element();
         };
         let state = &s.skills;
-        let locked = state.install.target_locked() || state.maintenance.target_locked();
+        let locked = state.install.target_locked()
+            || state.maintenance.target_locked()
+            || state.guide.target_locked();
         let host_picker = self.render_skills_host_picker(locked, cx);
+        let guide_card = self.render_lyrel_guide_card(locked, cx);
         let scale = ui_scale(cx);
         let viewport = self.settings_viewport_w.get();
         // The data-page inset is px_5 on both sides, not the prose-page inset.
@@ -103,6 +106,7 @@ impl SettingsWindow {
                             ),
                     ),
             )
+            .child(guide_card)
             .child(
                 h_flex()
                     .items_stretch()

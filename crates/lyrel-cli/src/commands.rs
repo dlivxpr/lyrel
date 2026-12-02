@@ -16,6 +16,7 @@ mod pane;
 mod preview;
 mod send;
 mod server;
+mod skill;
 mod tab;
 mod target;
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Wait(args)) => wait::wait(args, &command_ctx, backend),
         Some(Command::Status) => server::status(backend),
         Some(Command::Server(cmd)) => server::execute(cmd, machine.as_deref(), backend),
+        Some(Command::Skill(cmd)) => skill::execute(cmd, backend),
         Some(Command::Machine(cmd)) => server::machine(cmd, backend),
         Some(Command::Doctor) => diagnostics::doctor(ctx, machine.as_deref(), backend),
     }

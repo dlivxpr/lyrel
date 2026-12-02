@@ -502,6 +502,57 @@ impl<'a> HookTarget<'a> {
         ))
     }
 
+    /// Dedicated user-level skills root for one of the six supported agents,
+    /// matching native skill discovery on the selected Host.
+    pub fn agent_skills_dir(&self, agent: HookAgent) -> io::Result<PathBuf> {
+        match agent {
+            HookAgent::OhMyPi => Ok(self.host.join(&omp::agent_dir(self)?, "skills")),
+            HookAgent::Pi => Ok(self.host.join(&self.pi_agent_dir_checked()?, "skills")),
+            HookAgent::Kimi => {
+                let config = self.kimi_config_path_checked()?;
+                let dir = config.parent().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Kimi configuration has no parent",
+                    )
+                })?;
+                Ok(self.host.join(dir, "skills"))
+            }
+            HookAgent::OpenCode => {
+                let environment = self.agent_environment(HookAgent::OpenCode)?;
+                let config = if let Some(value) = environment
+                    .get("OPENCODE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                {
+                    let home = self.agent_home(&environment)?;
+                    let path = if value == "~" {
+                        home
+                    } else if value.starts_with("~/") || value.starts_with("~\\") {
+                        self.host.join(&home, &value[2..])
+                    } else {
+                        PathBuf::from(value)
+                    };
+                    if !self.host.is_absolute(&path) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "OpenCode OPENCODE_CONFIG_DIR must be absolute on the selected Host",
+                        ));
+                    }
+                    path
+                } else {
+                    self.opencode_config_dir_checked()?
+                };
+                Ok(self.host.join(&config, "skills"))
+            }
+            HookAgent::Hermes => Ok(self.host.join(&self.hermes_home()?, "skills")),
+            HookAgent::Antigravity => {
+                let environment = self.agent_environment(HookAgent::Antigravity)?;
+                let home = self.agent_home(&environment)?;
+                Ok(self.under(&home, &[".gemini", "config", "skills"]))
+            }
+        }
+    }
+
     fn hook_command(&self, agent: HookAgent, event: &str) -> String {
         if let Some(exe) = self.hook_command_exe() {
             return format!("{exe} agent-hook {} {event}", agent.slug());

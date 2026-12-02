@@ -24,6 +24,8 @@ mod pane;
 mod send;
 #[path = "cli_e2e/server.rs"]
 mod server;
+#[path = "cli_e2e/skill.rs"]
+mod skill;
 #[path = "cli_e2e/tab.rs"]
 mod tab;
 #[path = "cli_e2e/theme.rs"]
@@ -223,6 +225,10 @@ fn main() {
         (
             "validated_titles_reach_daemon_facts_from_a_real_pty",
             titles::validated_titles_reach_daemon_facts_from_a_real_pty,
+        ),
+        (
+            "skill_cli_setup_status_show_remove_and_protections",
+            skill::skill_cli_setup_status_show_remove_and_protections,
         ),
     ];
 

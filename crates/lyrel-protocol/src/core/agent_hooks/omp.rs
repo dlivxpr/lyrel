@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::HookTarget;
 
-pub(super) fn extension_path(target: &HookTarget) -> std::io::Result<std::path::PathBuf> {
+pub(super) fn agent_dir(target: &HookTarget) -> std::io::Result<std::path::PathBuf> {
     let environment = target.agent_environment(super::HookAgent::OhMyPi)?;
     let profile = crate::core::agent_history::omp_profile(&environment)?;
     let home = target.agent_home(&environment)?;
@@ -32,6 +32,11 @@ pub(super) fn extension_path(target: &HookTarget) -> std::io::Result<std::path::
     } else {
         target.under(&base, &["agent"])
     };
+    Ok(agent)
+}
+
+pub(super) fn extension_path(target: &HookTarget) -> std::io::Result<std::path::PathBuf> {
+    let agent = agent_dir(target)?;
     Ok(target.under(&agent, &["extensions", "lyrel", "index.ts"]))
 }
 

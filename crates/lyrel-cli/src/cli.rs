@@ -167,6 +167,12 @@ pub enum Command {
 
     #[command(subcommand, about = "The lyrel-server process on this machine")]
     Server(ServerCmd),
+
+    #[command(
+        subcommand,
+        about = "Install, inspect, show, or remove the embedded Lyrel usage guide"
+    )]
+    Skill(SkillCmd),
 }
 
 #[derive(Debug, Args)]
@@ -768,6 +774,112 @@ pub enum ServerCmd {
 
     #[command(about = "Tail the server log")]
     Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SkillAgent {
+    Omp,
+    Kimi,
+    Pi,
+    Opencode,
+    Hermes,
+    Antigravity,
+}
+
+impl SkillAgent {
+    pub fn into_hook_agent(self) -> lyrel_protocol::core::agent_hooks::HookAgent {
+        use lyrel_protocol::core::agent_hooks::HookAgent;
+        match self {
+            SkillAgent::Omp => HookAgent::OhMyPi,
+            SkillAgent::Kimi => HookAgent::Kimi,
+            SkillAgent::Pi => HookAgent::Pi,
+            SkillAgent::Opencode => HookAgent::OpenCode,
+            SkillAgent::Hermes => HookAgent::Hermes,
+            SkillAgent::Antigravity => HookAgent::Antigravity,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    #[command(about = "Install or update the embedded Lyrel usage guide on the selected host")]
+    Setup(SkillSetupArgs),
+
+    #[command(about = "Show the installation path and status of the Lyrel usage guide")]
+    Status(SkillStatusArgs),
+
+    #[command(about = "Print the Lyrel usage guide embedded in this binary")]
+    Show(SkillShowArgs),
+
+    #[command(
+        about = "Remove the Lyrel-managed usage guide copy without touching foreign or user-modified files"
+    )]
+    Remove(SkillRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SkillTargetArgs {
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "project",
+        help = "Target a supported agent's dedicated skills directory instead of ~/.agents/skills/lyrel"
+    )]
+    pub agent: Option<SkillAgent>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        default_missing_value = ".",
+        conflicts_with = "agent",
+        help = "Explicitly target a project's .agents/skills/lyrel directory (defaults to current directory when no DIR is given)"
+    )]
+    pub project: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillSetupArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(long, help = "Preview planned changes without writing anything")]
+    pub dry_run: bool,
+
+    #[arg(long, help = "Overwrite user-modified Lyrel-managed files")]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillStatusArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(
+        long,
+        conflicts_with = "agent",
+        help = "Inspect the default shared location and all six supported agents' dedicated directories"
+    )]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillShowArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Show a specific embedded file (default: SKILL.md; e.g. references/commands.md, references/delegation.md)"
+    )]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillRemoveArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(long, help = "Preview planned removals without deleting anything")]
+    pub dry_run: bool,
 }
 
 #[cfg(test)]
