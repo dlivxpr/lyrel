@@ -383,7 +383,7 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
             ws.active_tab = Some(*tab);
             true
         }
-        LayoutDelta::TabCreated { at, tab } => {
+        LayoutDelta::TabCreated { at, tab, .. } => {
             ws.closed.retain(|c| c.tab.id != tab.id);
             ws.tabs.retain(|t| t.id != tab.id);
             let at = (*at).min(ws.tabs.len());
@@ -429,7 +429,7 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
             ws.tabs.insert((*to).min(ws.tabs.len()), moved);
             true
         }
-        LayoutDelta::TabRestructured { tab, pane } => {
+        LayoutDelta::TabRestructured { tab, pane, .. } => {
             let Some(t) = ws.tabs.iter_mut().find(|t| t.id == tab.id) else {
                 return false;
             };
@@ -783,6 +783,7 @@ mod tests {
                 LayoutDelta::TabCreated {
                     at: 1,
                     tab: closed.clone(),
+                    focus: true,
                 },
                 LayoutDelta::ActiveTabChanged { tab: closed.id },
             );
@@ -1424,7 +1425,11 @@ mod tests {
         assert!(apply(
             &mut machine,
             id,
-            &LayoutDelta::TabCreated { at: 0, tab },
+            &LayoutDelta::TabCreated {
+                at: 0,
+                tab,
+                focus: false,
+            },
         ));
         let restructured = Tab {
             id: tab_id,
@@ -1446,6 +1451,7 @@ mod tests {
             &LayoutDelta::TabRestructured {
                 tab: Box::new(restructured),
                 pane: Some(PaneRecord::new(2)),
+                focus: false,
             },
         ));
         let ws = &machine.workspaces[0];
@@ -1465,6 +1471,7 @@ mod tests {
         let delta = LayoutDelta::TabCreated {
             at: 0,
             tab: leaf_tab(1),
+            focus: false,
         };
         assert!(apply(&mut machine, id, &delta));
         assert!(apply(&mut machine, id, &delta));

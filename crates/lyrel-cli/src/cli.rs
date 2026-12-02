@@ -230,6 +230,27 @@ pub struct RunArgs {
     pub ws: Option<String>,
 
     #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        help = "Move keyboard focus to the new pane in an attached GUI (default: false)"
+    )]
+    pub focus: bool,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help = "Wait for the command to exit and pass through its exit code; pass --wait=false \
+                to return the pane ID immediately while the command keeps running"
+    )]
+    pub wait: bool,
+
+    #[arg(
         last = true,
         required = true,
         value_name = "CMD",
@@ -313,6 +334,16 @@ pub struct SplitArgs {
         help = "Share kept by the existing pane"
     )]
     pub ratio: f32,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        help = "Move keyboard focus to the new pane in an attached GUI (default: false)"
+    )]
+    pub focus: bool,
 }
 
 #[derive(Debug, Args)]
@@ -567,7 +598,7 @@ pub enum WsCmd {
         name: String,
     },
 
-    #[command(about = "End the shells, keep the layout (not implemented yet)")]
+    #[command(about = "End the shells in a workspace, keeping its layout")]
     Stop {
         #[arg(value_name = "WORKSPACE")]
         ws: String,
@@ -624,6 +655,16 @@ pub enum TabCmd {
                     the one the pane was spawned for"
         )]
         pane: Option<String>,
+
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            default_value_t = false,
+            action = clap::ArgAction::Set,
+            help = "Move keyboard focus to the new tab in an attached GUI (default: false)"
+        )]
+        focus: bool,
     },
 
     #[command(about = "Close a tab and every pane in it")]
@@ -780,13 +821,13 @@ pub enum MachineCmd {
     #[command(about = "This machine and every linked remote")]
     Ls,
 
-    #[command(about = "Open a link to a machine from an SSH profile (not implemented yet)")]
+    #[command(about = "Open a link to a machine from an SSH profile")]
     Connect {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
 
-    #[command(about = "Drop the link; the remote server keeps running (not implemented yet)")]
+    #[command(about = "Drop the link; the remote server keeps running")]
     Disconnect {
         #[arg(value_name = "MACHINE")]
         machine: String,
@@ -1143,12 +1184,12 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "new", "api", "--cwd", "C:\\proj"]).command,
-            Some(Command::Tab(TabCmd::New { ws: Some(w), cwd: Some(c), pane: None }))
+            Some(Command::Tab(TabCmd::New { ws: Some(w), cwd: Some(c), pane: None, focus: false }))
                 if w == "api" && c == "C:\\proj"
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "new", "--pane", "%37"]).command,
-            Some(Command::Tab(TabCmd::New { ws: None, cwd: None, pane: Some(p) })) if p == "%37"
+            Some(Command::Tab(TabCmd::New { ws: None, cwd: None, pane: Some(p), focus: false })) if p == "%37"
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "close", "@7"]).command,

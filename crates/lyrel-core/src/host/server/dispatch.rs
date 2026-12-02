@@ -561,6 +561,43 @@ fn run_request(
                 .remove_workspace(store, workspace, conn.machine_origin)?;
             (ReplyOk::Panes(panes), Vec::new())
         }
+        ControlRequest::WorkspaceStop { workspace } => {
+            let Some(directory) = conn.panes.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot stop a workspace",
+                ));
+            };
+            let machine = conn.machine()?;
+            let tabs = machine.workspace_active_tabs(workspace)?;
+            // Phase 1: save terminal history for every live pane in the
+            // workspace before marking tabs hibernated or stopping processes.
+            for (_tab, panes) in &tabs {
+                for pane in panes {
+                    directory.save_pane_scrollback(*pane).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("failed to save terminal history for pane {pane}: {err}"),
+                        )
+                    })?;
+                }
+            }
+            // Phase 2: mark each tab hibernated (keeping the workspace and tab
+            // layout intact) and stop its panes.
+            let mut stopped = Vec::new();
+            for (tab, saved_panes) in &tabs {
+                let committed =
+                    machine.tab_set_hibernated(workspace, *tab, true, conn.machine_origin)?;
+                for pane in &committed {
+                    if !saved_panes.contains(pane) {
+                        let _ = directory.save_pane_scrollback(*pane);
+                    }
+                    directory.stop_hibernated_pane(*pane);
+                    stopped.push(*pane);
+                }
+            }
+            (ReplyOk::Panes(stopped), Vec::new())
+        }
         ControlRequest::WorkspaceTouch { workspace } => {
             conn.machine()?
                 .workspace_touch(workspace, conn.machine_origin)?;
@@ -576,12 +613,14 @@ fn run_request(
             at,
             pane,
             tab,
+            focus,
         } => (
-            ReplyOk::TabTree(Box::new(conn.machine()?.tab_create(
+            ReplyOk::TabTree(Box::new(conn.machine()?.tab_create_with_focus(
                 workspace,
                 at.map(clamp_usize),
                 pane,
                 tab,
+                focus,
                 conn.machine_origin,
             )?)),
             Vec::new(),
@@ -738,6 +777,7 @@ fn run_request(
             ratio,
             new,
             first,
+            focus,
         } => {
             conn.machine()?.pane_split(
                 workspace,
@@ -747,6 +787,7 @@ fn run_request(
                     ratio,
                     new,
                     first,
+                    focus,
                 },
                 conn.machine_origin,
             )?;
@@ -899,6 +940,14 @@ fn run_request(
         }
         ControlRequest::Routes => (
             ReplyOk::Routes(crate::daemon::ssh::SshManager::global().routes()),
+            Vec::new(),
+        ),
+        ControlRequest::MachineConnect { profile } => (
+            ReplyOk::Route(crate::daemon::ssh::SshManager::global().connect_profile(&profile)?),
+            Vec::new(),
+        ),
+        ControlRequest::MachineDisconnect { machine } => (
+            ReplyOk::Route(crate::daemon::ssh::SshManager::global().disconnect_machine(&machine)?),
             Vec::new(),
         ),
         ControlRequest::Status => (

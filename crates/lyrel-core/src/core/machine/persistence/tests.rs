@@ -20,6 +20,7 @@ fn the_tree_round_trips_through_the_file() {
                 ratio: 0.3,
                 new: seed(2, "/work/api"),
                 first: false,
+                focus: false,
             },
             None,
         )

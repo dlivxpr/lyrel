@@ -25,7 +25,8 @@ fn a_refused_operation_changes_nothing_and_notifies_nobody() {
                     axis: Axis::Vertical,
                     ratio: 0.5,
                     new: seed(9, "/x"),
-                    first: false
+                    first: false,
+                    focus: false,
                 },
                 None
             )

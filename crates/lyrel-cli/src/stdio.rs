@@ -67,6 +67,15 @@ pub fn out(bytes: &[u8]) {
     }
 }
 
+/// Write to stderr, leaving quietly if the reader has hung up.
+///
+/// Used by `lyrel run --json` so child process output travels on a channel
+/// separate from stdout's structured JSON result (#558).
+pub fn err(bytes: &[u8]) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());
+}
+
 /// One line and its newline, in a single write.
 pub fn line(text: &str) {
     let mut buf = String::with_capacity(text.len() + 1);

@@ -16,7 +16,12 @@ use crate::{output, resolve};
 pub(super) fn execute(cmd: TabCmd, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     match cmd {
         TabCmd::Ls { ws } => tab_ls(ws.as_deref(), ctx, backend),
-        TabCmd::New { ws, cwd, pane } => tab_new(ws.as_deref(), cwd, pane.as_deref(), ctx, backend),
+        TabCmd::New {
+            ws,
+            cwd,
+            pane,
+            focus,
+        } => tab_new(ws.as_deref(), cwd, pane.as_deref(), focus, ctx, backend),
         TabCmd::Close { tab } => tab_close(&tab, backend),
         TabCmd::Rename { tab, name } => tab_rename(&tab, name, backend),
         TabCmd::Move { tab, index } => tab_move(&tab, index, backend),
@@ -92,6 +97,7 @@ fn tab_new(
     explicit: Option<&str>,
     cwd: Option<String>,
     adopt: Option<&str>,
+    focus: bool,
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
@@ -115,13 +121,19 @@ fn tab_new(
             shell: None,
         },
         tab: None,
+        focus,
     })? {
         ReplyOk::TabTree(tab) => *tab,
         other => bail!("the server answered TabCreate with {other:?}"),
     };
     report(
         format!("%{pane}"),
-        json!({ "tab": tab.id.to_string(), "pane": pane }),
+        json!({
+            "tab": tab.id.to_string(),
+            "pane": pane,
+            "pane_id": format!("%{pane}"),
+            "focus": focus,
+        }),
     )
 }
 

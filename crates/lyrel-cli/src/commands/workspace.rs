@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use lyrel_protocol::core::machine::{PaneSeed, Workspace};
-use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
+use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk, feature};
 use serde_json::{Value, json};
 
 use super::pane::hang_up_removed_panes;
@@ -17,10 +17,7 @@ pub(super) fn execute(cmd: WsCmd, ctx: &Context, backend: &mut dyn Backend) -> R
         WsCmd::Tree { ws } => ws_tree(ws.as_deref(), ctx, backend),
         WsCmd::New { name } => ws_new(name, backend),
         WsCmd::Rename { ws, name } => ws_rename(&ws, name, backend),
-        WsCmd::Stop { .. } => bail!(
-            "`lyrel ws stop` is not implemented yet — the control dialect has no \
-             workspace-stop request; it arrives with the multi-subscriber slice"
-        ),
+        WsCmd::Stop { ws } => ws_stop(&ws, backend),
         WsCmd::Rm { ws } => ws_rm(&ws, backend),
         WsCmd::Attach { ws } => ws_attach(address::parse_workspace(&ws), backend),
         WsCmd::Detach { ws } => ws_detach(&ws, backend),
@@ -81,6 +78,34 @@ fn ws_rename(ws: &str, name: String, backend: &mut dyn Backend) -> Result<Outcom
     report("", json!({ "id": id.to_string(), "name": name }))
 }
 
+fn ws_stop(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
+    let hello = backend.hello()?;
+    if !hello.has_feature(feature::WORKSPACE_STOP) {
+        bail!(
+            "the server does not support `ws stop` (missing capability `{}`)",
+            feature::WORKSPACE_STOP
+        );
+    }
+    let machine = fetch_machine(backend)?;
+    let id = resolve::workspace(&machine, &address::parse_workspace(ws))?.id;
+    let panes = match backend.control(ControlRequest::WorkspaceStop { workspace: id })? {
+        ReplyOk::Panes(panes) => panes,
+        other => bail!("the server answered WorkspaceStop with {other:?}"),
+    };
+    let human = match panes.len() {
+        0 => String::new(),
+        1 => format!("stopped 1 pane in {}\n", resolve::short_id(&id)),
+        n => format!("stopped {n} panes in {}\n", resolve::short_id(&id)),
+    };
+    report(
+        human,
+        json!({
+            "stopped": id.to_string(),
+            "panes": panes,
+        }),
+    )
+}
+
 fn ws_rm(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     let machine = fetch_machine(backend)?;
     let id = resolve::workspace(&machine, &address::parse_workspace(ws))?.id;
@@ -139,6 +164,7 @@ pub(super) fn new_workspace(
             shell: None,
         },
         tab: None,
+        focus: false,
     })?;
     // Only when asked: a workspace made from a script has no business
     // stealing the screen, and the switcher lists it either way.
@@ -148,7 +174,12 @@ pub(super) fn new_workspace(
     };
     report(
         ws.id.to_string(),
-        json!({ "id": ws.id.to_string(), "pane": pane, "opened": opened }),
+        json!({
+            "id": ws.id.to_string(),
+            "pane": pane,
+            "pane_id": format!("%{pane}"),
+            "opened": opened,
+        }),
     )
 }
 

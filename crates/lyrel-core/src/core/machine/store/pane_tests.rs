@@ -19,6 +19,7 @@ fn a_seed_for_an_already_dead_pane_registers_as_awaiting_revival() {
                 ratio: 0.5,
                 new: PaneSeed::bare(2),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -54,7 +55,7 @@ fn replacing_a_dead_pane_rebinds_the_leaf_and_spends_the_record() {
     let heard = heard.lock().unwrap();
     assert_eq!(heard.len(), 1);
     match &heard[0].1 {
-        LayoutDelta::TabRestructured { tab, pane } => {
+        LayoutDelta::TabRestructured { tab, pane, .. } => {
             assert_eq!(tab.root.pane_ids(), vec![42]);
             assert_eq!(pane.as_ref().map(|p| p.id), Some(42));
         }
@@ -74,6 +75,7 @@ fn splitting_and_closing_panes_reshapes_the_tree() {
                 ratio: 0.5,
                 new: seed(2, "/b"),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -87,6 +89,7 @@ fn splitting_and_closing_panes_reshapes_the_tree() {
                 ratio: 0.5,
                 new: seed(3, "/c"),
                 first: true,
+                focus: false,
             },
             None,
         )
@@ -131,6 +134,7 @@ fn a_ratio_change_lands_on_the_split_its_path_names() {
                 ratio: 0.5,
                 new: seed(2, "/b"),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -144,6 +148,7 @@ fn a_ratio_change_lands_on_the_split_its_path_names() {
                 ratio: 0.5,
                 new: seed(3, "/c"),
                 first: false,
+                focus: false,
             },
             None,
         )

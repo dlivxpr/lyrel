@@ -34,6 +34,7 @@ fn run_passes_the_command_and_its_exit_code_through() {
             cwd: None,
             command: vec!["cargo".into(), "test".into()],
             keep: true,
+            stream_to_stderr: false,
         }]
     );
     assert!(
@@ -69,6 +70,7 @@ fn run_keep_spawns_first_then_files_the_pane_into_the_workspace() {
                     shell: None,
                 },
                 tab: None,
+                focus: false,
             },
         ],
         "the daemon-assigned pane id (6) lands in the tree op, so the spawn came first"
@@ -80,6 +82,7 @@ fn run_keep_spawns_first_then_files_the_pane_into_the_workspace() {
             cwd: Some("C:\\proj".into()),
             command: vec!["cargo".into(), "watch".into()],
             keep: true,
+            stream_to_stderr: false,
         }]
     );
     assert!(matches!(out, Outcome::Exit(0, _)));
@@ -359,4 +362,80 @@ fn exec_reports_every_way_it_can_end_without_an_exit_code() {
             "what did arrive is still the answer: {end:?}"
         );
     }
+}
+
+#[test]
+fn run_json_streams_child_to_stderr_and_returns_stable_pane_id_with_exit_code() {
+    let mut backend = mock();
+    backend.run_exit = Some(7);
+    let out = execute(
+        cli(&[
+            "lyrel",
+            "run",
+            "--focus=false",
+            "--wait",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo hi; exit 7",
+        ]),
+        &Context::default(),
+        &mut backend,
+    )
+    .unwrap();
+    assert_eq!(backend.runs.len(), 1);
+    assert!(
+        backend.runs[0].stream_to_stderr,
+        "--json must keep child stdout off stdout so JSON stays parseable"
+    );
+    let Outcome::Exit(code, report) = out else {
+        panic!("expected Outcome::Exit");
+    };
+    assert_eq!(code, 7);
+    assert_eq!(report.json["pane"], 6);
+    assert_eq!(report.json["pane_id"], "%6");
+    assert_eq!(report.json["exit"], 7);
+    assert_eq!(report.json["focus"], false);
+    assert_eq!(report.json["waiting"], true);
+}
+
+#[test]
+fn run_wait_false_detaches_and_returns_pane_id_immediately_with_explicit_focus() {
+    let mut backend = mock();
+    let api = backend.machine.workspaces[0].id;
+    let out = execute(
+        cli(&[
+            "lyrel",
+            "run",
+            "--keep",
+            "--ws",
+            "api",
+            "--focus",
+            "--wait=false",
+            "--json",
+            "--",
+            "sleep",
+            "30",
+        ]),
+        &Context::default(),
+        &mut backend,
+    )
+    .unwrap();
+    assert_eq!(backend.run_detached, 1);
+    assert!(matches!(
+        backend.control_calls.last(),
+        Some(ControlRequest::TabCreate {
+            workspace,
+            focus: true,
+            ..
+        }) if *workspace == api
+    ));
+    let Outcome::Report(report) = out else {
+        panic!("expected Outcome::Report when --wait=false");
+    };
+    assert_eq!(report.json["pane"], 6);
+    assert_eq!(report.json["pane_id"], "%6");
+    assert_eq!(report.json["waiting"], false);
+    assert_eq!(report.json["focus"], true);
 }

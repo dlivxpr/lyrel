@@ -456,6 +456,7 @@ impl NativeSshFixture {
                 at: None,
                 pane: PaneSeed::bare(panes[0]),
                 tab: None,
+                focus: false,
             })
             .unwrap();
         host.client()
@@ -466,6 +467,7 @@ impl NativeSshFixture {
                 ratio: 0.5,
                 new: PaneSeed::bare(panes[1]),
                 first: false,
+                focus: false,
             })
             .unwrap();
         let mut profile = SshProfile::new("Kitty native SSH acceptance");

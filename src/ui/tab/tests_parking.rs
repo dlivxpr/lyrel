@@ -370,7 +370,8 @@ fn another_clients_parking_delta_preserves_view_and_removes_hidden_input_focus(
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(shared),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx
@@ -626,7 +627,8 @@ fn restore_after_an_intervening_split_and_sibling_close_keeps_the_new_terminal(
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(shared),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx
@@ -1485,7 +1487,8 @@ fn twenty_parked_panes_remain_reachable_by_keyboard_beyond_the_visible_deck(
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(shared),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx
@@ -1873,7 +1876,8 @@ fn overflow_reconciles_remote_parking_and_deleted_preview_without_retargeting_re
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(shared.clone()),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx
@@ -1894,7 +1898,8 @@ fn overflow_reconciles_remote_parking_and_deleted_preview_without_retargeting_re
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(shared),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx

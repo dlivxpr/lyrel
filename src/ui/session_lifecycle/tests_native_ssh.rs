@@ -326,6 +326,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
                 shell: None,
             },
             tab: None,
+            focus: false,
         })
         .unwrap()
     else {

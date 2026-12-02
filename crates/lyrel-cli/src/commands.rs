@@ -58,7 +58,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::New { path, open }) => {
             workspace::new_workspace(path, open, machine.as_deref(), backend)
         }
-        Some(Command::Run(args)) => execution::run(args, &command_ctx, backend),
+        Some(Command::Run(args)) => execution::run(args, json_mode, &command_ctx, backend),
         Some(Command::Split(args)) => pane::pane_split(args, &command_ctx, backend),
         Some(Command::Pane(cmd)) => pane::execute(cmd, &command_ctx, backend),
         Some(Command::Send(args)) => send::send(args, &command_ctx, backend),

@@ -200,3 +200,92 @@ pub(super) fn exec_refuses_a_pane_with_no_prompt_marks(daemon: &Daemon) {
     let seen = daemon.run_ok(&["capture", &format!("%{pane}"), "--scrollback"]);
     assert!(!seen.contains("never"), "{seen:?}");
 }
+
+pub(super) fn run_json_separates_structured_result_from_child_stdout_and_passes_exit_code(
+    daemon: &Daemon,
+) {
+    let cmd = one_shot("echo lyrel_e2e_child_stdout_noise && exit 7");
+    let mut args: Vec<&str> = vec!["run", "--focus=false", "--wait", "--json", "--"];
+    args.extend(cmd.iter().map(String::as_str));
+    let out = daemon.run(&args);
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "child exit code must pass through: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("stdout must be clean JSON separate from child stdout ({e}): stdout={stdout:?}")
+    });
+    let pane = parsed["pane"].as_u64().expect("stable numeric pane id");
+    assert!(pane >= 1, "{parsed}");
+    assert_eq!(
+        parsed["pane_id"].as_str(),
+        Some(format!("%{pane}").as_str()),
+        "{parsed}"
+    );
+    assert_eq!(parsed["exit"], 7, "{parsed}");
+    assert_eq!(parsed["exit_code_known"], true, "{parsed}");
+    assert_eq!(parsed["focus"], false, "{parsed}");
+    assert_eq!(parsed["waiting"], true, "{parsed}");
+    assert!(
+        !stdout.contains("lyrel_e2e_child_stdout_noise"),
+        "child stdout must not pollute JSON stdout: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("lyrel_e2e_child_stdout_noise"),
+        "child output should travel on stderr when --json is set: {stderr:?}"
+    );
+}
+
+pub(super) fn run_no_wait_returns_addressable_pane_id_while_child_writes_to_stdout(
+    daemon: &Daemon,
+) {
+    let ws = daemon.run_json(&["ws", "new", "asyncrun"]);
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+    let exe = std::env::current_exe().unwrap();
+    let exe_str = exe.to_string_lossy().into_owned();
+    let out = daemon.run(&[
+        "run",
+        "--keep",
+        "--ws",
+        &ws_id,
+        "--focus=false",
+        "--wait=false",
+        "--json",
+        "--",
+        &exe_str,
+        CAPTURE_TAIL_FIXTURE_ARG,
+    ]);
+    assert!(
+        out.status.success(),
+        "run --wait=false failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("run --wait=false --json must emit pure JSON ({e}): stdout={stdout:?}")
+    });
+    let pane = parsed["pane"].as_u64().expect("pane id");
+    let pane_id = parsed["pane_id"].as_str().expect("pane_id");
+    assert_eq!(pane_id, format!("%{pane}"));
+    assert_eq!(parsed["waiting"], false);
+    assert_eq!(parsed["focus"], false);
+
+    // Caller can immediately address the pane while the child is still alive and writing.
+    let deadline = Instant::now() + SETTLE_WITHIN;
+    loop {
+        let captured = daemon.run_ok(&["capture", pane_id, "--plain"]);
+        if captured.contains("lyrel_e2e_tail_line_6") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never observed child output from {pane_id}: {captured:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    daemon.run_ok(&["pane", "close", pane_id]);
+}
