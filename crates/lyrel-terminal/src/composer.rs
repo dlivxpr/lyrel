@@ -1240,12 +1240,23 @@ impl TerminalView {
         spelled: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Option<Vec<String>> {
+        self.composer_takes_paths_with_focus(spelled, true, cx)
+    }
+
+    pub fn composer_takes_paths_with_focus(
+        &mut self,
+        spelled: Vec<String>,
+        steal_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<String>> {
         if !self.composer_takes_files() {
             return Some(spelled);
         }
         let focused = self.composer_focused;
         let c = self.composer.as_mut()?;
-        c.grab |= !focused;
+        if steal_focus {
+            c.grab |= !focused;
+        }
         for path in spelled {
             if !c.attached.contains(&path) {
                 c.attached.push(path);
@@ -1254,6 +1265,17 @@ impl TerminalView {
         self.remember_composer(cx);
         cx.notify();
         None
+    }
+
+    pub(crate) fn composer_draft_snapshot(&self, cx: &gpui_kit::App) -> String {
+        let Some(c) = self.composer.as_ref() else {
+            return String::new();
+        };
+        let mut draft = c.input.read(cx).value().to_string();
+        if !c.typed.is_empty() {
+            draft.push_str(&c.typed);
+        }
+        draft
     }
 
     fn detach(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1678,6 +1700,8 @@ impl TerminalView {
         if !self.composer_can_send(cx) {
             return;
         }
+        self.composer_submit_epoch = self.composer_submit_epoch.wrapping_add(1);
+        self.pty_input_epoch = self.pty_input_epoch.wrapping_add(1);
         let shell = self.shell_program();
         let is_local = self.host_id().is_local();
         // Where OpenCode's mentions are looked up, to be picked from its list.

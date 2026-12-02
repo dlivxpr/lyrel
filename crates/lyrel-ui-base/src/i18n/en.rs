@@ -1832,6 +1832,23 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SftpTransferListFailed => "Could not check transfers: {error}",
         L10nKey::SftpPasteUploadFailed => "Could not upload {name} to {host}: {error}",
         L10nKey::SftpPasteRemoteHostFallback => "remote host",
+        L10nKey::RemoteUploadProgress => "Uploading {done}/{total} · {name}",
+        L10nKey::RemoteUploadProgressBytes => "Uploading {done}/{total} · {name} ({pct}%)",
+        L10nKey::RemoteUploadCancel => "Cancel",
+        L10nKey::RemoteUploadFilesUploadedTitle => "Files uploaded",
+        L10nKey::RemoteUploadFilesUploadedMessage => {
+            "Target changed before upload finished: {paths}"
+        }
+        L10nKey::RemoteUploadCopyPath => "Copy remote path",
+        L10nKey::RemoteUploadIncomplete => {
+            "Upload to {host} did not complete ({details}); terminal input was not modified"
+        }
+        L10nKey::RemoteUploadOutcomeFailed => "failed",
+        L10nKey::RemoteUploadOutcomeCancelled => "cancelled",
+        L10nKey::RemoteUploadOutcomeTaskVanished => "task vanished",
+        L10nKey::RemoteUploadOutcomeStalled => "stalled",
+        L10nKey::RemoteUploadOutcomeNotStarted => "not started",
+        L10nKey::RemoteUploadOutcomeResultUnknown => "result unknown",
         L10nKey::LinkFileOpenFailed => "Could not open {path}: {error}",
         L10nKey::ForwardDisconnected => "Disconnected",
         L10nKey::ForwardDisconnectedFrom => "Disconnected from {host}",

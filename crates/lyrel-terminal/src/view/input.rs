@@ -377,6 +377,7 @@ impl TerminalView {
         if self.terminal.exited || !self.accepts_input(cx) {
             return;
         }
+        self.pty_input_epoch = self.pty_input_epoch.wrapping_add(1);
         self.terminal.write(bytes.to_vec());
         self.lifecycle.show_cursor();
         self.jump_to_prompt();
@@ -510,6 +511,7 @@ impl TerminalView {
         pasted: bool,
         cx: &mut Context<Self>,
     ) {
+        self.pty_input_epoch = self.pty_input_epoch.wrapping_add(1);
         if let Some(epoch) = self
             .input
             .write_gap_text(&self.terminal, text, bytes, pasted)
@@ -570,6 +572,8 @@ impl TerminalView {
         if self.terminal.exited || !self.accepts_input(cx) {
             return;
         }
+        self.draft_submit_epoch = self.draft_submit_epoch.wrapping_add(1);
+        self.pty_input_epoch = self.pty_input_epoch.wrapping_add(1);
         self.input
             .submit(&self.terminal, &mut self.history, &mut self.completion);
         self.lifecycle.show_cursor();
