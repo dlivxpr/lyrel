@@ -1486,12 +1486,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsProgramActivity => "Program activity",
         L10nKey::SettingsProgramActivityDesc => {
-            "Tab, desktop and sound channels by the activity a program reports. One result ends or fails, never both."
+            "Tab, desktop, badge and sound channels by the activity a program reports. One result ends or fails, never both."
         }
         L10nKey::ActivityRowRunning => "Running",
-        L10nKey::ActivityRowRunningDesc => {
-            "A program or agent is still working. Only the tab indicator applies."
-        }
+        L10nKey::ActivityRowRunningDesc => "A program or agent is still working.",
         L10nKey::ActivityRowWaiting => "Waiting",
         L10nKey::ActivityRowWaitingDesc => "A program or agent is waiting for your input.",
         L10nKey::ActivityRowEnded => "Ended",
@@ -1502,6 +1500,24 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ActivityChannelDesktop => "Desktop",
         L10nKey::ActivityChannelSound => "Sound",
         L10nKey::ActivityChannelBadge => "Badge",
+        L10nKey::SettingsNotificationVolume => "Notification sound volume",
+        L10nKey::SettingsNotificationVolumeDesc => {
+            "Volume for activity alert sounds. Set to 0% to mute sounds without turning channels off."
+        }
+        L10nKey::SettingsNotificationPosition => "In-app notification position",
+        L10nKey::SettingsNotificationPositionDesc => {
+            "Where floating in-app notices appear inside the terminal area."
+        }
+        L10nKey::NotificationPositionTopLeft => "Top left",
+        L10nKey::NotificationPositionTopCenter => "Top center",
+        L10nKey::NotificationPositionTopRight => "Top right",
+        L10nKey::NotificationPositionBottomLeft => "Bottom left",
+        L10nKey::NotificationPositionBottomCenter => "Bottom center",
+        L10nKey::NotificationPositionBottomRight => "Bottom right",
+        L10nKey::SettingsAnimateBlockedTabs => "Animate blocked tabs",
+        L10nKey::SettingsAnimateBlockedTabsDesc => {
+            "Pulse the status indicator on tabs waiting for your input. Paused when Reduce motion is active."
+        }
         L10nKey::SystemBadgeTabsNeedAttention => "Tabs needing attention: {count}",
         L10nKey::SettingsWindow => "Startup & restore",
         L10nKey::NotifyModeNever => "Never",
@@ -1734,6 +1750,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchOscDesktopKeywords => {
             "osc notification desktop program escape sequence 9 99 777 explicit"
+        }
+        L10nKey::SettingsSearchNotificationVolumeKeywords => {
+            "notification sound volume audio mute alert level"
+        }
+        L10nKey::SettingsSearchNotificationPositionKeywords => {
+            "notification position placement corner toast banner grid"
+        }
+        L10nKey::SettingsSearchAnimateBlockedTabsKeywords => {
+            "animate blocked waiting tabs pulse sidebar indicator motion"
         }
         L10nKey::SettingsSearchOpacityKeywords => {
             "transparency translucent see through window alpha"

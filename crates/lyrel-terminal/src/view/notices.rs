@@ -179,13 +179,14 @@ impl TerminalView {
         );
         // A plain agent ending is an Ended activity event: its desktop and
         // sound channels govern, the shared timing rides in `deliver`.
-        let channels = cx
-            .global::<Config>()
+        let cfg = cx.global::<Config>();
+        let channels = cfg
             .program_activity
             .channels(lyrel_core::core::config::ActivityState::Ended);
+        let volume = cfg.notification_volume;
         if self.record_pane_event(&identity, Severity::Info, &body, window, cx) {
             if deliver && channels.sound {
-                crate::desktop_notification::play_activity_sound();
+                crate::desktop_notification::play_activity_sound_with_volume(volume);
             }
             if deliver && channels.desktop {
                 self.notify_pane(Some(agent.display_name()), &body, cx);
@@ -377,13 +378,12 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let identity = format!("{}|{}", self.event_source_prefix(), notice.identity);
-        let channels = cx
-            .global::<Config>()
-            .program_activity
-            .channels(notice.activity);
+        let cfg = cx.global::<Config>();
+        let channels = cfg.program_activity.channels(notice.activity);
+        let volume = cfg.notification_volume;
         if self.record_pane_event(&identity, notice.severity, &notice.body, window, cx) {
             if deliver && channels.sound {
-                crate::desktop_notification::play_activity_sound();
+                crate::desktop_notification::play_activity_sound_with_volume(volume);
             }
             if deliver && channels.desktop {
                 self.notify_pane(Some(notice.agent), &notice.body, cx);

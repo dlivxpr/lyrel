@@ -16,8 +16,10 @@
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnimationElement, AnimationExt as _, AnyElement, App, Div, Hsla, div, prelude::*, px,
+    AnimationElement, AnimationExt as _, AnyElement, App, Div, Hsla, TestSupportExt as _, div,
+    prelude::*, px,
 };
+use lyrel_core::core::config::NotificationPosition;
 
 /// Chrome for one floating notice. `accent` is the leading dot, and is the
 /// only thing that says how bad this one is; the rest of the pill is the same
@@ -66,23 +68,50 @@ const PILL_H: f32 = 32.;
 /// The severity dot, the rail's status-dot size.
 const DOT: f32 = 6.;
 
-/// Anchors whatever notices are up as one bottom-right column, above the
-/// global status bar, so two of them stack rather than collide. `None` when
+/// Anchors whatever notices are up as one column at the user's chosen
+/// 6-position grid slot, so two of them stack rather than collide. `None` when
 /// there is nothing to show, which is what lets the caller keep using
 /// `when_some`.
-pub(crate) fn anchor(items: Vec<AnyElement>) -> Option<AnyElement> {
+pub(crate) fn anchor(items: Vec<AnyElement>, position: NotificationPosition) -> Option<AnyElement> {
     if items.is_empty() {
         return None;
     }
-    Some(
-        div()
-            .id("notice-anchor")
+    let stack = match position {
+        NotificationPosition::TopLeft | NotificationPosition::BottomLeft => v_flex().items_start(),
+        NotificationPosition::TopCenter | NotificationPosition::BottomCenter => {
+            v_flex().items_center()
+        }
+        NotificationPosition::TopRight | NotificationPosition::BottomRight => v_flex().items_end(),
+    }
+    .id("notice-anchor")
+    .test_support()
+    .gap_2()
+    .children(items);
+
+    let positioned = match position {
+        NotificationPosition::TopLeft => div().absolute().top_4().left_4().child(stack),
+        NotificationPosition::TopCenter => div()
             .absolute()
-            .right_4()
+            .top_4()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(stack),
+        NotificationPosition::TopRight => div().absolute().top_4().right_4().child(stack),
+        NotificationPosition::BottomLeft => div().absolute().bottom_4().left_4().child(stack),
+        NotificationPosition::BottomCenter => div()
+            .absolute()
             .bottom_4()
-            .child(v_flex().items_end().gap_2().children(items))
-            .into_any_element(),
-    )
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(stack),
+        NotificationPosition::BottomRight => div().absolute().bottom_4().right_4().child(stack),
+    };
+
+    Some(positioned.into_any_element())
 }
 
 #[cfg(test)]
@@ -91,19 +120,31 @@ mod tests {
 
     #[test]
     fn nothing_up_means_no_anchor() {
-        assert!(anchor(Vec::new()).is_none());
+        assert!(anchor(Vec::new(), NotificationPosition::BottomRight).is_none());
     }
 
     #[test]
-    fn one_notice_still_gets_the_anchor() {
-        assert!(anchor(vec![div().into_any_element()]).is_some());
+    fn every_grid_position_produces_an_anchor() {
+        for pos in [
+            NotificationPosition::TopLeft,
+            NotificationPosition::TopCenter,
+            NotificationPosition::TopRight,
+            NotificationPosition::BottomLeft,
+            NotificationPosition::BottomCenter,
+            NotificationPosition::BottomRight,
+        ] {
+            assert!(anchor(vec![div().into_any_element()], pos).is_some());
+        }
     }
 
     #[test]
     fn two_notices_share_one_anchor() {
         // The bug this module exists for: two live notices must come back as a
         // single stacked element, not as two things each claiming `bottom_4`.
-        let stacked = anchor(vec![div().into_any_element(), div().into_any_element()]);
+        let stacked = anchor(
+            vec![div().into_any_element(), div().into_any_element()],
+            NotificationPosition::BottomRight,
+        );
         assert!(stacked.is_some());
     }
 }

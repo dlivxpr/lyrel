@@ -42,13 +42,12 @@ impl PaneObservation {
             .count()
     }
 
-    /// Whether this record's update is worth an interruption. The settled
-    /// states (waiting on the reader, errored, or ended) all report; a new
-    /// record reporting one counts the same as a transition into it. Which
-    /// row — and therefore which channels — one resolves to is `deliver`'s
-    /// business, not this boolean's.
-    fn update_record(&mut self, record: &ProgramRecord, cold: bool) -> bool {
-        let notice_worthy = |state: ProgramState| {
+    /// Whether this record's update is worth an interruption. Settled states
+    /// (waiting on the reader, errored, or ended) report when `result_version`
+    /// advances; `Working` reports on transition into `Working` when
+    /// `notify_working` is enabled (i.e. desktop or sound is open for Running).
+    fn update_record(&mut self, record: &ProgramRecord, cold: bool, notify_working: bool) -> bool {
+        let settled = |state: ProgramState| {
             matches!(
                 state,
                 ProgramState::Blocked | ProgramState::Error | ProgramState::Done
@@ -64,9 +63,13 @@ impl PaneObservation {
                     acknowledged: if cold { version } else { 0 },
                 },
             );
-            return version != 0 && notice_worthy(record.state());
+            return (version != 0 && settled(record.state()))
+                || (notify_working && record.state() == ProgramState::Working);
         };
-        let attention = version > cursor.observed && notice_worthy(record.state());
+        let entered_working = notify_working
+            && record.state() == ProgramState::Working
+            && cursor.state != ProgramState::Working;
+        let attention = (version > cursor.observed && settled(record.state())) || entered_working;
         cursor.state = record.state();
         cursor.observed = version;
         if cold {
@@ -87,10 +90,11 @@ pub(crate) struct AttentionChange {
 }
 
 /// Which matrix rows one pane's observed program records currently need
-/// attention for. A blocked record is a live wait even after its notice was
-/// acknowledged; an unread error or done result is an unacknowledged outcome.
-#[derive(Default, Clone, Copy)]
+/// attention for. A working or blocked record is a live state; an unread error
+/// or done result is an unacknowledged outcome.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BadgeAttention {
+    running: bool,
     waiting: bool,
     ended: bool,
     failed: bool,
@@ -100,7 +104,8 @@ impl BadgeAttention {
     /// Whether any row that qualifies here keeps its badge channel open.
     pub(crate) fn any(&self, activity: &lyrel_core::core::config::ProgramActivity) -> bool {
         use lyrel_core::core::config::ActivityState;
-        (self.waiting && activity.channels(ActivityState::Waiting).badge)
+        (self.running && activity.channels(ActivityState::Running).badge)
+            || (self.waiting && activity.channels(ActivityState::Waiting).badge)
             || (self.ended && activity.channels(ActivityState::Ended).badge)
             || (self.failed && activity.channels(ActivityState::Failed).badge)
     }
@@ -116,11 +121,22 @@ impl ProgramAttention {
         frame: &ProgramStatusFrame,
         deliver: bool,
     ) -> AttentionChange {
+        self.observe_with_working(source, frame, deliver, false)
+    }
+
+    pub(crate) fn observe_with_working(
+        &mut self,
+        source: ProgramSource,
+        frame: &ProgramStatusFrame,
+        deliver: bool,
+        notify_working: bool,
+    ) -> AttentionChange {
         let mut change = AttentionChange {
             reminder_changed: false,
             notices: Vec::new(),
         };
         let before = self.unread(source);
+        let badge_before = self.badge_attention(source);
         match frame {
             ProgramStatusFrame::Baseline(snapshot) => {
                 let cold = self
@@ -150,11 +166,12 @@ impl ProgramAttention {
                 pane.records
                     .retain(|id, _| snapshot.records().iter().any(|record| record.id() == id));
                 for record in snapshot.records() {
-                    pane.update_record(record, cold);
+                    pane.update_record(record, cold, notify_working);
                 }
                 pane.semantic = snapshot.semantic_version();
                 pane.results = snapshot.result_version();
-                change.reminder_changed = before != pane.unread();
+                change.reminder_changed =
+                    before != pane.unread() || badge_before != self.badge_attention(source);
                 // A baseline is observation, never a replayed desktop notice.
             }
             ProgramStatusFrame::Update(delta) => {
@@ -172,13 +189,14 @@ impl ProgramAttention {
                     pane.records.remove(id);
                 }
                 for record in delta.changed() {
-                    if pane.update_record(record, false) && deliver {
+                    if pane.update_record(record, false, notify_working) && deliver {
                         change.notices.push(record.id().to_owned());
                     }
                 }
                 pane.semantic = delta.semantic_version();
                 pane.results = delta.result_version();
-                change.reminder_changed = before != pane.unread();
+                change.reminder_changed =
+                    before != pane.unread() || badge_before != self.badge_attention(source);
             }
             _ => {}
         }
@@ -197,6 +215,7 @@ impl ProgramAttention {
         let mut attention = BadgeAttention::default();
         for cursor in pane.records.values() {
             match cursor.state {
+                ProgramState::Working => attention.running = true,
                 ProgramState::Blocked => attention.waiting = true,
                 ProgramState::Error if cursor.unread() => attention.failed = true,
                 ProgramState::Done if cursor.unread() => attention.ended = true,
@@ -248,6 +267,10 @@ struct NoticeSource {
     /// raised by one record would suppress an independent record that no
     /// window was ever notified about.
     delivered: HashMap<String, u64>,
+    /// Separate semantic-version floor for `ProgramState::Working` notices so
+    /// semantic counters never advance or suppress settled `result_version`
+    /// cursors.
+    working_delivered: HashMap<String, u64>,
     budget: NoteBudget,
     viewers: Vec<NoticeViewer>,
 }
@@ -257,6 +280,8 @@ struct NoticeViewer {
     /// Highest result version this viewer saw while watching, so it is never
     /// replayed to this window later.
     seen: u64,
+    /// Highest semantic version this viewer saw for `ProgramState::Working`.
+    working_seen: u64,
 }
 
 impl gpui_kit::Global for ProgramNotices {}
@@ -283,19 +308,23 @@ impl ProgramNotices {
         let entry = self.sources.entry(source).or_insert_with(|| NoticeSource {
             session: delta.session_id().to_owned(),
             delivered: HashMap::new(),
+            working_delivered: HashMap::new(),
             budget: NoteBudget::default(),
             viewers: Vec::new(),
         });
         if entry.session != delta.session_id() {
             entry.session = delta.session_id().to_owned();
             entry.delivered.clear();
+            entry.working_delivered.clear();
             entry.budget = NoteBudget::default();
             for viewer in &mut entry.viewers {
                 viewer.seen = 0;
+                viewer.working_seen = 0;
             }
         }
         for id in delta.removed() {
             entry.delivered.remove(id);
+            entry.working_delivered.remove(id);
         }
         let position = entry.viewers.iter().position(|viewer| {
             viewer
@@ -309,22 +338,38 @@ impl ProgramNotices {
                 entry.viewers.push(NoticeViewer {
                     view: view.downgrade(),
                     seen: 0,
+                    working_seen: 0,
                 });
                 entry.viewers.len() - 1
             }
         };
         let mut notices = Vec::new();
         for record in delta.changed() {
-            let version = record.result_version();
+            let is_working = record.state() == ProgramState::Working;
+            let version = if is_working {
+                record.semantic_version()
+            } else {
+                record.result_version()
+            };
+            let viewer_seen = if is_working {
+                &mut entry.viewers[position].working_seen
+            } else {
+                &mut entry.viewers[position].seen
+            };
+            let delivered_map = if is_working {
+                &mut entry.working_delivered
+            } else {
+                &mut entry.delivered
+            };
             if !wanted.iter().any(|id| id == record.id()) {
                 // This viewer observed the transition live, so mark it seen.
                 // The shared floor is untouched: a client that never got the
                 // notice still delivers it the first time it is not watching.
-                entry.viewers[position].seen = entry.viewers[position].seen.max(version);
+                *viewer_seen = (*viewer_seen).max(version);
                 continue;
             }
-            let floor = entry.delivered.get(record.id()).copied().unwrap_or(0);
-            if version <= floor || version <= entry.viewers[position].seen {
+            let floor = delivered_map.get(record.id()).copied().unwrap_or(0);
+            if version <= floor || version <= *viewer_seen {
                 continue;
             }
             // The record's own row decides what may interrupt: the banner
@@ -333,12 +378,12 @@ impl ProgramNotices {
             // closed skips delivery entirely, exactly as timing would have.
             let Some(state) = lyrel_core::core::config::ActivityState::of_program(record.state())
             else {
-                entry.viewers[position].seen = entry.viewers[position].seen.max(version);
+                *viewer_seen = (*viewer_seen).max(version);
                 continue;
             };
             let channels = activity.channels(state);
             if !channels.desktop && !channels.sound {
-                entry.viewers[position].seen = entry.viewers[position].seen.max(version);
+                *viewer_seen = (*viewer_seen).max(version);
                 continue;
             }
             let (allowed, dropped) = entry.budget.admit(now, 1);
@@ -356,10 +401,8 @@ impl ProgramNotices {
                     sound: channels.sound,
                 });
             }
-            entry.viewers[position].seen = version;
-            entry
-                .delivered
-                .insert(record.id().to_owned(), floor.max(version));
+            *viewer_seen = version;
+            delivered_map.insert(record.id().to_owned(), floor.max(version));
         }
         notices
     }
@@ -381,10 +424,14 @@ impl crate::ui::app::LyrelApp {
         let cfg = cx.global::<lyrel_ui_base::config::Config>();
         let deliver = cfg.notify_on_command_finish.allows(watched);
         let activity = cfg.program_activity;
+        let volume = cfg.notification_volume;
+        let notify_working = activity.running.desktop || activity.running.sound;
         let now = Instant::now();
         let mut changed = false;
         for frame in frames {
-            let update = self.program_attention.observe(source, frame, deliver);
+            let update =
+                self.program_attention
+                    .observe_with_working(source, frame, deliver, notify_working);
             changed |= update.reminder_changed;
             let notices = cx.default_global::<ProgramNotices>().deliver(
                 source,
@@ -408,7 +455,9 @@ impl crate::ui::app::LyrelApp {
                 };
                 for notice in notices {
                     if notice.sound {
-                        lyrel_terminal::desktop_notification::play_activity_sound();
+                        lyrel_terminal::desktop_notification::play_activity_sound_with_volume(
+                            volume,
+                        );
                     }
                     if notice.desktop {
                         lyrel_terminal::desktop_notification::notify_desktop_for_pane(

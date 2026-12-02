@@ -1307,10 +1307,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsOscDesktopDesc => "程序显式请求的桌面通知（OSC 9、99、777）。",
         L10nKey::SettingsProgramActivity => "程序活动",
         L10nKey::SettingsProgramActivityDesc => {
-            "按程序报告的活动状态分别配置标签页、桌面和声音渠道。同一次结果只会是结束或失败之一。"
+            "按程序报告的活动状态分别配置标签页、桌面、徽标和声音渠道。同一次结果只会是结束或失败之一。"
         }
         L10nKey::ActivityRowRunning => "运行中",
-        L10nKey::ActivityRowRunningDesc => "程序或 agent 正在工作；只有标签页标记适用。",
+        L10nKey::ActivityRowRunningDesc => "程序或 agent 正在工作。",
         L10nKey::ActivityRowWaiting => "等待中",
         L10nKey::ActivityRowWaitingDesc => "程序或 agent 在等待你的输入。",
         L10nKey::ActivityRowEnded => "已结束",
@@ -1321,6 +1321,22 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ActivityChannelDesktop => "桌面",
         L10nKey::ActivityChannelSound => "声音",
         L10nKey::ActivityChannelBadge => "徽标",
+        L10nKey::SettingsNotificationVolume => "通知声音音量",
+        L10nKey::SettingsNotificationVolumeDesc => {
+            "活动提示音的音量。设为 0% 可静音而不关闭渠道开关。"
+        }
+        L10nKey::SettingsNotificationPosition => "应用内通知位置",
+        L10nKey::SettingsNotificationPositionDesc => "终端区域内浮动提示条的显示位置。",
+        L10nKey::NotificationPositionTopLeft => "左上",
+        L10nKey::NotificationPositionTopCenter => "顶部居中",
+        L10nKey::NotificationPositionTopRight => "右上",
+        L10nKey::NotificationPositionBottomLeft => "左下",
+        L10nKey::NotificationPositionBottomCenter => "底部居中",
+        L10nKey::NotificationPositionBottomRight => "右下",
+        L10nKey::SettingsAnimateBlockedTabs => "等待中标签页动画",
+        L10nKey::SettingsAnimateBlockedTabsDesc => {
+            "等待输入时在侧栏标签页上闪烁状态点。启用减少动效时自动暂停。"
+        }
         L10nKey::SystemBadgeTabsNeedAttention => "需要处理的标签页：{count}",
         L10nKey::SettingsWindow => "启动与恢复",
         L10nKey::NotifyModeNever => "从不",
@@ -1563,6 +1579,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchOscDesktopKeywords => {
             "程序通知 osc 桌面 转义序列 显式 osc notification desktop escape explicit"
+        }
+        L10nKey::SettingsSearchNotificationVolumeKeywords => {
+            "通知 声音 音量 静音 提示音 notification sound volume audio mute alert"
+        }
+        L10nKey::SettingsSearchNotificationPositionKeywords => {
+            "通知 位置 摆放 角落 提示条 网格 notification position placement corner toast grid"
+        }
+        L10nKey::SettingsSearchAnimateBlockedTabsKeywords => {
+            "动画 等待 阻塞 标签页 闪烁 侧栏 动效 animate blocked waiting tabs pulse motion"
         }
         L10nKey::SettingsSearchOpacityKeywords => {
             "不透明度 透明度 窗口 半透明 alpha opacity transparency translucent window"

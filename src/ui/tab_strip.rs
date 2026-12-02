@@ -1274,8 +1274,15 @@ impl LyrelApp {
         )
     }
 
+    /// Whether blocked/waiting tab indicators are currently allowed to animate.
+    /// Requires both `Config::animate_blocked_tabs` and motion not being reduced.
+    pub(crate) fn should_animate_blocked_tabs(cx: &App) -> bool {
+        cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion()
+    }
+
     /// A row's trailing status mark: a 5px dot in the state's colour, hollow
-    /// while the agent waits on the user, blinking while it works — or the
+    /// while the agent waits on the user (pulsing when `animate_blocked_tabs`
+    /// is enabled and motion is not reduced), blinking while it works — or the
     /// unread count in a small pill once there is something to read. `None`
     /// for a row with nothing to report.
     pub(crate) fn row_status_dot(
@@ -1283,11 +1290,18 @@ impl LyrelApp {
         status: Option<crate::core::cli_agent::AgentStatus>,
         unread: usize,
         surface: gpui_kit::Hsla,
+        cx: &App,
     ) -> Option<gpui_kit::AnyElement> {
         let rgb = status.and_then(|s| s.dot_rgb())?;
         let hollow = status == Some(crate::core::cli_agent::AgentStatus::Waiting);
-        let faded =
-            status == Some(crate::core::cli_agent::AgentStatus::Working) && !self.working_dot_on;
+        let animate_blocked = Self::should_animate_blocked_tabs(cx);
+        let faded = match status {
+            Some(crate::core::cli_agent::AgentStatus::Working) => !self.working_dot_on,
+            Some(crate::core::cli_agent::AgentStatus::Waiting) => {
+                animate_blocked && !self.working_dot_on
+            }
+            _ => false,
+        };
         let ink: gpui_kit::Hsla = gpui_kit::rgb(rgb).into();
         let fill = match faded {
             true => surface.blend(ink.opacity(0.4)),

@@ -280,7 +280,34 @@ impl AgentActivity {
         let rich = session.is_some_and(|s| s.rich);
         let agent_name = agent.map(|a| a.display_name()).unwrap_or("Agent");
         match status {
-            Some(AgentStatus::Working) => self.turn_started = Some(Instant::now()),
+            Some(AgentStatus::Working) => {
+                self.turn_started = Some(Instant::now());
+                if rich {
+                    let channels = cx
+                        .try_global::<lyrel_ui_base::config::Config>()
+                        .map(|cfg| cfg.program_activity)
+                        .unwrap_or_default()
+                        .channels(lyrel_core::core::config::ActivityState::Running);
+                    if channels.desktop || channels.sound {
+                        let message = session.and_then(|s| s.message.clone());
+                        update.notice = Some(AgentNotice {
+                            agent: agent_name,
+                            body: message
+                                .clone()
+                                .unwrap_or_else(|| t(L10nKey::ProgramWorking).to_string()),
+                            delayed: false,
+                            severity: Severity::Info,
+                            activity: lyrel_core::core::config::ActivityState::Running,
+                            identity: format!(
+                                "agent-work|{}|{}|{}",
+                                session_identity(session),
+                                turns,
+                                session.map_or(0, |s| s.activity),
+                            ),
+                        });
+                    }
+                }
+            }
             Some(AgentStatus::Waiting) if rich => {
                 let message = session.and_then(|s| s.message.clone());
                 update.notice = Some(AgentNotice {

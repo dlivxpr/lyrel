@@ -4,6 +4,9 @@
 use super::kit::Tk;
 use super::shell::MenuEntry;
 use super::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::ActiveTheme as _;
+use std::rc::Rc;
 
 impl SettingsWindow {
     pub(crate) fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -256,10 +259,9 @@ impl SettingsWindow {
                         t(L10nKey::ActivityRowRunning),
                         t(L10nKey::ActivityRowRunningDesc),
                         lyrel_core::core::config::ActivityState::Running,
-                        lyrel_core::core::config::ActivityChannels {
-                            tab: cx.global::<Config>().program_activity.running.tab,
-                            ..Default::default()
-                        },
+                        cx.global::<Config>()
+                            .program_activity
+                            .channels(lyrel_core::core::config::ActivityState::Running),
                         cx,
                     ),
                     self.activity_row(
@@ -283,16 +285,43 @@ impl SettingsWindow {
                         cx.global::<Config>().program_activity.failed,
                         cx,
                     ),
-                ]
-                .map(IntoElement::into_any_element),
+                    self.settings_row(
+                        t(L10nKey::SettingsNotificationVolume),
+                        t(L10nKey::SettingsNotificationVolumeDesc),
+                        self.notification_volume_slider(cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.settings_row(
+                        t(L10nKey::SettingsNotificationPosition),
+                        t(L10nKey::SettingsNotificationPositionDesc),
+                        self.notification_position_grid(cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.settings_row(
+                        t(L10nKey::SettingsAnimateBlockedTabs),
+                        t(L10nKey::SettingsAnimateBlockedTabsDesc),
+                        {
+                            let on = cx.global::<Config>().animate_blocked_tabs;
+                            self.settings_switch(
+                                "settings-animate-blocked-tabs",
+                                on,
+                                cx,
+                                |this, on, _, cx| this.set_animate_blocked_tabs(on, cx),
+                            )
+                        },
+                        cx,
+                    )
+                    .into_any_element(),
+                ],
                 cx,
             ),
         ])
     }
 
     /// The column heads over the activity matrix. They mirror the row's
-    /// right-aligned control area, so each label sits over its switch
-    /// column. Running keeps a blank badge cell so the grid lines up.
+    /// right-aligned control area, so each label sits over its switch column.
     fn activity_matrix_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let head = |key: L10nKey| {
             div()
@@ -317,9 +346,9 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// One matrix row: the activity name as the row label, its channels as
-    /// fixed-width cells. `Running` only owns the tab column — the others
-    /// are placeholders so the grid still lines up.
+    /// One matrix row: the activity name as the row label, and all four
+    /// channels (`Tab`, `Desktop`, `Sound`, `Badge`) as fixed-width switch
+    /// cells with stable per-(row, channel) IDs.
     fn activity_row(
         &self,
         label: &str,
@@ -328,6 +357,33 @@ impl SettingsWindow {
         channels: lyrel_core::core::config::ActivityChannels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        use lyrel_core::core::config::ActivityState;
+        let (tab_id, desktop_id, sound_id, badge_id) = match activity {
+            ActivityState::Running => (
+                "settings-activity-tab-running",
+                "settings-activity-desktop-running",
+                "settings-activity-sound-running",
+                "settings-activity-badge-running",
+            ),
+            ActivityState::Waiting => (
+                "settings-activity-tab-waiting",
+                "settings-activity-desktop-waiting",
+                "settings-activity-sound-waiting",
+                "settings-activity-badge-waiting",
+            ),
+            ActivityState::Ended => (
+                "settings-activity-tab-ended",
+                "settings-activity-desktop-ended",
+                "settings-activity-sound-ended",
+                "settings-activity-badge-ended",
+            ),
+            ActivityState::Failed => (
+                "settings-activity-tab-failed",
+                "settings-activity-desktop-failed",
+                "settings-activity-sound-failed",
+                "settings-activity-badge-failed",
+            ),
+        };
         let mut cell = |channel: ActivityChannel, id: &'static str, on: bool| {
             div()
                 .w(px(56.))
@@ -337,56 +393,134 @@ impl SettingsWindow {
                     this.set_activity_channel(activity, channel, on, cx)
                 }))
         };
-        let badge = match activity {
-            lyrel_core::core::config::ActivityState::Running => div().w(px(56.)),
-            lyrel_core::core::config::ActivityState::Waiting => cell(
-                ActivityChannel::Badge,
-                "settings-activity-badge-waiting",
-                channels.badge,
-            ),
-            lyrel_core::core::config::ActivityState::Ended => cell(
-                ActivityChannel::Badge,
-                "settings-activity-badge-ended",
-                channels.badge,
-            ),
-            lyrel_core::core::config::ActivityState::Failed => cell(
-                ActivityChannel::Badge,
-                "settings-activity-badge-failed",
-                channels.badge,
-            ),
-        };
-        let controls = if activity == lyrel_core::core::config::ActivityState::Running {
-            h_flex()
-                .gap(px(4.))
-                .child(cell(
-                    ActivityChannel::Tab,
-                    "settings-activity-tab",
-                    channels.tab,
-                ))
-                .child(div().w(px(56.)))
-                .child(div().w(px(56.)))
-                .child(badge)
-        } else {
-            h_flex()
-                .gap(px(4.))
-                .child(cell(
-                    ActivityChannel::Tab,
-                    "settings-activity-tab",
-                    channels.tab,
-                ))
-                .child(cell(
-                    ActivityChannel::Desktop,
-                    "settings-activity-desktop",
-                    channels.desktop,
-                ))
-                .child(cell(
-                    ActivityChannel::Sound,
-                    "settings-activity-sound",
-                    channels.sound,
-                ))
-                .child(badge)
-        };
+        let controls = h_flex()
+            .gap(px(4.))
+            .child(cell(ActivityChannel::Tab, tab_id, channels.tab))
+            .child(cell(ActivityChannel::Desktop, desktop_id, channels.desktop))
+            .child(cell(ActivityChannel::Sound, sound_id, channels.sound))
+            .child(cell(ActivityChannel::Badge, badge_id, channels.badge));
         self.settings_row(label, desc, controls.into_any_element(), cx)
+            .into_any_element()
+    }
+
+    fn notification_volume_slider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tk = Tk::of(&*cx);
+        let volume = cx.global::<Config>().notification_volume.clamp(0.0, 1.0);
+        let app = cx.entity().downgrade();
+        let release_app = app.clone();
+        kit::slider(
+            "settings-notification-volume",
+            volume,
+            format!("{:.0}%", volume * 100.),
+            &tk,
+            Rc::new(move |f, _window, cx| {
+                let v = (f.clamp(0.0, 1.0) * 100.).round() / 100.;
+                cx.global_mut::<Config>().notification_volume = v;
+                let _ = app.update(cx, |_, cx| cx.notify());
+            }),
+            Rc::new(move |_window, cx| {
+                let _ = release_app.update(cx, |this, cx| this.persist_settings_config(cx));
+            }),
+        )
+    }
+
+    /// Compact 2x3 visual positioner for floating in-app notices.
+    fn notification_position_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::tooltip::Tooltip;
+        use lyrel_core::core::config::NotificationPosition;
+
+        let tk = Tk::of(&*cx);
+        let accent = cx.theme().accent;
+        let current = cx.global::<Config>().notification_position;
+
+        let cell = |pos: NotificationPosition,
+                    id: &'static str,
+                    label_key: L10nKey,
+                    cx: &mut Context<Self>| {
+            let selected = current == pos;
+            let tip: SharedString = t(label_key).into();
+            let align = match pos {
+                NotificationPosition::TopLeft => div().items_start().justify_start(),
+                NotificationPosition::TopCenter => div().items_start().justify_center(),
+                NotificationPosition::TopRight => div().items_start().justify_end(),
+                NotificationPosition::BottomLeft => div().items_end().justify_start(),
+                NotificationPosition::BottomCenter => div().items_end().justify_center(),
+                NotificationPosition::BottomRight => div().items_end().justify_end(),
+            };
+            align
+                .id(id)
+                .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_label(tip.clone())
+                .flex()
+                .w(px(36.))
+                .h(px(22.))
+                .p(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .bg(if selected { tk.k15 } else { tk.k08 })
+                .border_1()
+                .border_color(if selected { accent } else { tk.k15 })
+                .hover(|s| s.bg(tk.k15))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_notification_position(pos, cx);
+                }))
+                .child(div().w(px(12.)).h(px(4.)).rounded(px(2.)).bg(if selected {
+                    accent
+                } else {
+                    tk.k5
+                }))
+        };
+
+        v_flex()
+            .id("settings-notification-position-grid")
+            .test_support()
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(cell(
+                        NotificationPosition::TopLeft,
+                        "settings-notify-pos-top-left",
+                        L10nKey::NotificationPositionTopLeft,
+                        cx,
+                    ))
+                    .child(cell(
+                        NotificationPosition::TopCenter,
+                        "settings-notify-pos-top-center",
+                        L10nKey::NotificationPositionTopCenter,
+                        cx,
+                    ))
+                    .child(cell(
+                        NotificationPosition::TopRight,
+                        "settings-notify-pos-top-right",
+                        L10nKey::NotificationPositionTopRight,
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(cell(
+                        NotificationPosition::BottomLeft,
+                        "settings-notify-pos-bottom-left",
+                        L10nKey::NotificationPositionBottomLeft,
+                        cx,
+                    ))
+                    .child(cell(
+                        NotificationPosition::BottomCenter,
+                        "settings-notify-pos-bottom-center",
+                        L10nKey::NotificationPositionBottomCenter,
+                        cx,
+                    ))
+                    .child(cell(
+                        NotificationPosition::BottomRight,
+                        "settings-notify-pos-bottom-right",
+                        L10nKey::NotificationPositionBottomRight,
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
