@@ -26,6 +26,8 @@ actions!(
         CloseOtherTabs,
         CloseTabsToTheRight,
         CopyWorkingDirectory,
+        GoToDirectory,
+        InsertPathOrFile,
         OpenLinkUnderPointer,
         OpenLinkWithDefaultApp,
         RevealLinkUnderPointer,

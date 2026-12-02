@@ -729,6 +729,8 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("CloseOtherTabs", ""),
         ("CloseTabsToTheRight", ""),
         ("CopyWorkingDirectory", ""),
+        ("GoToDirectory", ""),
+        ("InsertPathOrFile", ""),
         ("MarkTabUnread", ""),
         ("HibernateTab", ""),
         ("ForkAgentSession", ""),
@@ -1140,6 +1142,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "CopyWorkingDirectory" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdCopyWorkingDirectory).to_string(),
+        ),
+        "GoToDirectory" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdGoToDirectory).to_string(),
+        ),
+        "InsertPathOrFile" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdInsertPathOrFile).to_string(),
         ),
         "MarkTabUnread" => (
             CommandGroup::TabsPanes,
@@ -2153,6 +2163,8 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "CloseOtherTabs" => load_binding(keystroke, CloseOtherTabs, None, cx),
         "CloseTabsToTheRight" => load_binding(keystroke, CloseTabsToTheRight, None, cx),
         "CopyWorkingDirectory" => load_binding(keystroke, CopyWorkingDirectory, None, cx),
+        "GoToDirectory" => load_binding(keystroke, GoToDirectory, None, cx),
+        "InsertPathOrFile" => load_binding(keystroke, InsertPathOrFile, None, cx),
         "MarkTabUnread" => load_binding(keystroke, MarkTabUnread, None, cx),
         "HibernateTab" => load_binding(keystroke, HibernateTab, None, cx),
         "ForkAgentSession" => load_binding(keystroke, ForkAgentSession, None, cx),

@@ -42,6 +42,8 @@ pub enum CommandKind {
     CloseOtherTabs,
     CloseTabsToTheRight,
     CopyWorkingDirectory,
+    GoToDirectory,
+    InsertPathOrFile,
     MarkTabUnread,
     HibernateTab,
     ForkAgentSession,
@@ -243,6 +245,8 @@ impl CommandKind {
             CloseOtherTabs => "close-other-tabs",
             CloseTabsToTheRight => "close-tabs-right",
             CopyWorkingDirectory => "copy-cwd",
+            GoToDirectory => "go-to-directory",
+            InsertPathOrFile => "insert-path-or-file",
             MarkTabUnread => "mark-tab-unread",
             HibernateTab => "hibernate-tab",
             ForkAgentSession => "fork-agent-session",
@@ -410,6 +414,8 @@ impl CommandKind {
             CloseOtherTabs => "CloseOtherTabs",
             CloseTabsToTheRight => "CloseTabsToTheRight",
             CopyWorkingDirectory => "CopyWorkingDirectory",
+            GoToDirectory => "GoToDirectory",
+            InsertPathOrFile => "InsertPathOrFile",
             MarkTabUnread => "MarkTabUnread",
             HibernateTab => "HibernateTab",
             ForkAgentSession => "ForkAgentSession",
@@ -719,6 +725,10 @@ impl Item {
             Item::localized(L10nKey::CmdMoveTabLeft, MoveTabLeft),
             Item::localized(L10nKey::CmdMoveTabRight, MoveTabRight),
             Item::localized(L10nKey::CmdCopyWorkingDirectory, CopyWorkingDirectory),
+            Item::localized(L10nKey::CmdGoToDirectory, GoToDirectory)
+                .with_subtitle(t(L10nKey::CmdGoToDirectorySubtitle)),
+            Item::localized(L10nKey::CmdInsertPathOrFile, InsertPathOrFile)
+                .with_subtitle(t(L10nKey::CmdInsertPathOrFileSubtitle)),
             Item::localized(L10nKey::CmdCopySessionId, CopyAgentSessionId)
                 .with_subtitle(t(L10nKey::CmdCopySessionIdSubtitle)),
             Item::localized(L10nKey::CmdForkSession, ForkAgentSession)

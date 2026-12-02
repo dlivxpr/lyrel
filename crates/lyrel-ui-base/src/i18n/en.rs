@@ -3828,6 +3828,14 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdNewGroupSubtitle => "an empty pinned group in the sidebar",
         L10nKey::CmdOpenFolderAsGroup => "Open Folder as Group",
         L10nKey::CmdOpenFolderAsGroupSubtitle => "pin a folder; tabs opened in it join",
+        L10nKey::CmdGoToDirectory => "Go to Directory…",
+        L10nKey::CmdGoToDirectorySubtitle => {
+            "change directory in an idle shell, or open a new pane to the right"
+        }
+        L10nKey::CmdInsertPathOrFile => "Insert Path / File / Photo…",
+        L10nKey::CmdInsertPathOrFileSubtitle => {
+            "pick files or photos and insert their path (uploading first for remote panes)"
+        }
         L10nKey::CmdRenameTab => "Rename Tab",
         L10nKey::CmdSplitRight => "Split Right",
         L10nKey::CmdSplitDown => "Split Down",

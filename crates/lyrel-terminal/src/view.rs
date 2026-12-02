@@ -1256,6 +1256,39 @@ impl TerminalView {
         self.terminal.at_prompt() && !self.has_pending_prompt_input()
     }
 
+    /// Whether `Go to Directory…` may `cd` in place in this pane (#574).
+    ///
+    /// True ONLY when:
+    /// - this pane belongs to `target_host` (and, for local targets, is not a
+    ///   nested SSH/WSL session);
+    /// - the pane accepts input and the shell is confirmed idle at a live
+    ///   prompt (no foreground program/agent, not on alternate screen);
+    /// - the input line is confirmed empty (inline prompt editor owns the
+    ///   prompt with no draft text, no pending typeahead, no IME preedit, and
+    ///   no open agent composer).
+    pub fn can_cd_in_place(&self, target_host: lyrel_ui_base::host_ops::HostId, cx: &App) -> bool {
+        if self.host_id != target_host {
+            return false;
+        }
+        if target_host.is_local() && (self.remote_context().is_some() || self.ssh_spec().is_some())
+        {
+            return false;
+        }
+        if !self.accepts_input(cx) {
+            return false;
+        }
+        if !self.idle_shell_ready_for_reuse() {
+            return false;
+        }
+        if self.input.shell_owns_prompt(&self.terminal) {
+            return false;
+        }
+        if !self.input.marked().is_empty() || self.composer_takes_files() {
+            return false;
+        }
+        true
+    }
+
     pub fn agent_result_unread(&self) -> bool {
         self.agent_activity.unread()
     }
@@ -1506,7 +1539,29 @@ impl TerminalView {
                 cmd, bracketed, false,
             ));
     }
+}
 
+/// Build a `cd` command line for `dir` using the target shell's quoting rules.
+///
+/// When `shell_program` is unknown (`None`), falls back to the target Host's
+/// path convention (`windows_paths`) rather than the local desktop OS, so a
+/// Windows desktop talking to a POSIX remote host still uses POSIX quoting.
+pub fn cd_command_for_directory(
+    dir: &std::path::Path,
+    shell_program: Option<&str>,
+    windows_paths: bool,
+) -> String {
+    let raw = dir.to_string_lossy();
+    let effective_shell = shell_program.or(Some(if windows_paths { "pwsh" } else { "sh" }));
+    let quoting = lyrel_core::core::shell_quote::quoting_for(effective_shell);
+    let quoted = lyrel_core::core::shell_quote::quote_for_shell(&raw, effective_shell);
+    match quoting {
+        lyrel_core::core::shell_quote::Quoting::Cmd => format!("cd /d {quoted}"),
+        _ => format!("cd {quoted}"),
+    }
+}
+
+impl TerminalView {
     pub fn shell_spec(&self) -> Option<ShellSpec> {
         self.shell_spec.clone()
     }
@@ -6657,3 +6712,40 @@ mod gpui_tests {
 #[cfg(test)]
 #[path = "prompt_input/handover_tests.rs"]
 mod prompt_handover_tests;
+
+#[cfg(test)]
+mod cd_command_tests {
+    use super::cd_command_for_directory;
+    use std::path::Path;
+
+    #[test]
+    fn cd_command_quotes_spaces_quotes_and_chinese_for_posix_remote_even_on_windows() {
+        let dir = Path::new("/home/dev/my projects/O'Brien/项目 \"资料\"");
+        assert_eq!(
+            cd_command_for_directory(dir, None, false),
+            r#"cd '/home/dev/my projects/O'\''Brien/项目 "资料"'"#
+        );
+        assert_eq!(
+            cd_command_for_directory(dir, Some("/bin/zsh"), false),
+            r#"cd '/home/dev/my projects/O'\''Brien/项目 "资料"'"#
+        );
+    }
+
+    #[test]
+    fn cd_command_quotes_spaces_quotes_and_chinese_for_powershell_and_cmd() {
+        let dir = Path::new(r"C:\Users\dev\my projects\O'Brien\项目 资料");
+        assert_eq!(
+            cd_command_for_directory(dir, None, true),
+            r"cd 'C:\Users\dev\my projects\O''Brien\项目 资料'"
+        );
+        assert_eq!(
+            cd_command_for_directory(dir, Some("pwsh.exe"), true),
+            r"cd 'C:\Users\dev\my projects\O''Brien\项目 资料'"
+        );
+        let cmd_dir = Path::new(r"D:\work\项目 资料");
+        assert_eq!(
+            cd_command_for_directory(cmd_dir, Some("cmd.exe"), true),
+            r#"cd /d "D:\work\项目 资料""#
+        );
+    }
+}

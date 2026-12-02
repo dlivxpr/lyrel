@@ -523,6 +523,12 @@ impl LyrelApp {
         .on_action(cx.listener(|this, _: &CopyWorkingDirectory, window, cx| {
             this.copy_active_cwd(window, cx)
         }))
+        .on_action(
+            cx.listener(|this, _: &GoToDirectory, window, cx| this.go_to_directory(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &InsertPathOrFile, window, cx| {
+            this.insert_path_or_file(window, cx)
+        }))
         .on_action(cx.listener(|this, _: &MarkTabUnread, _window, cx| {
             this.mark_tab_unread(this.tabs.active_index(), cx)
         }))
