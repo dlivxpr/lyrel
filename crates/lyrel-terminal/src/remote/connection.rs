@@ -337,26 +337,37 @@ impl PaneConnection {
                 // `DaemonMsg::Size` returns (#553). Prompt handback is
                 // deferred until the confirmed `Size` arrives so the prompt
                 // stays visible while dragging instead of blanking out.
-                let prompt_rows_up = (!rec.has_speculative()
-                    && shell_redraws
-                    && !term.mode().contains(Mode::ALT_SCREEN))
-                .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
-                let history_at_confirmed = term.grid.history_size();
-                if !grid_holds(&term, size) {
-                    let delta = crate::prompt_marks::resize_with_marks(
-                        &mut term,
-                        &proxy.parse_state.prompt_marks,
+                //
+                // Never mutate the grid while DEC Mode 2026 synchronized
+                // output (BSU..ESU) is active: doing so would tear an
+                // unfinished frame and discard the held committed picture.
+                if !term.synchronized_output() {
+                    let prompt_rows_up = (!rec.has_speculative()
+                        && shell_redraws
+                        && !term.mode().contains(Mode::ALT_SCREEN))
+                    .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
+                    let history_at_confirmed = term.grid.history_size();
+                    if !grid_holds(&term, size) {
+                        let delta = crate::prompt_marks::resize_with_marks(
+                            &mut term,
+                            &proxy.parse_state.prompt_marks,
+                            size,
+                            false,
+                            is_conpty,
+                        );
+                        let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                        facts.cursor = None;
+                        facts.record_reflow(delta);
+                    } else {
+                        proxy.parse_state.presentation.lock().unwrap().cursor = None;
+                    }
+                    rec.begin_local_reflow(
                         size,
-                        false,
-                        is_conpty,
+                        prompt_rows_up,
+                        history_at_confirmed,
+                        same_request,
                     );
-                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
-                    facts.cursor = None;
-                    facts.record_reflow(delta);
-                } else {
-                    proxy.parse_state.presentation.lock().unwrap().cursor = None;
                 }
-                rec.begin_local_reflow(size, prompt_rows_up, history_at_confirmed, same_request);
             } else {
                 let delta = crate::prompt_marks::resize_with_marks(
                     &mut term,

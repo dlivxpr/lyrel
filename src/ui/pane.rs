@@ -1,7 +1,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
 use gpui_kit::{
     App, Bounds, Focusable as _, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
     TestSupportExt as _, Window, canvas, div,
@@ -10,6 +13,7 @@ use gpui_kit::{Axis, Entity, InteractiveElement as _, prelude::*, px};
 
 use crate::ui::pending_pane::PendingPane;
 use lyrel_terminal::view::TerminalView;
+use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::pane_dim::{INACTIVE_DIM, LIFTED_DIM};
 
 const MIN_RATIO: f32 = 0.1;
@@ -131,6 +135,45 @@ pub(crate) struct PaneChrome {
     pub revealed_header: Option<gpui_kit::EntityId>,
     /// Pane whose temporarily revealed header should receive focus this frame.
     pub focus_revealed_header: Option<gpui_kit::EntityId>,
+}
+
+/// Floating indicator + explicit takeover action shown on a pane when this
+/// client is attached as a read-only observer (#569).
+fn render_observer_banner(
+    terminal: Entity<TerminalView>,
+    id: gpui_kit::EntityId,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    let take_target = terminal.clone();
+    div()
+        .id(("pane-observer-banner", id))
+        .test_support()
+        .absolute()
+        .top_2()
+        .right_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(t(L10nKey::PaneReadOnlyObserver))
+        .child(
+            Button::new(("pane-take-control", id))
+                .xsmall()
+                .primary()
+                .label(t(L10nKey::PaneTakeControl))
+                .on_click(move |_, _window, cx| {
+                    take_target.update(cx, |view, cx| view.take_control(cx));
+                }),
+        )
+        .into_any_element()
 }
 
 /// Resolves the focused-pane border color and opacity from config and the live
@@ -1215,6 +1258,12 @@ impl Pane<PaneSlot> {
                     .when(grip, |d| {
                         d.child(crate::ui::pane_drag::handle(v, chrome, window, cx))
                     })
+                    .when_some(
+                        v.terminal()
+                            .filter(|t| !t.read(cx).is_controlling())
+                            .cloned(),
+                        |d, terminal| d.child(render_observer_banner(terminal, id, cx)),
+                    )
                     .when(focused, |d| {
                         d.when_some(chrome.active_edge_highlight, |d, edge_color| {
                             d.child(

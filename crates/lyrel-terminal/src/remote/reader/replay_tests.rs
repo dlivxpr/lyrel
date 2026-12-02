@@ -228,30 +228,38 @@ fn a_resize_racing_the_replay_keeps_the_replayed_screen() {
     assert_eq!(columns(&term), 120, "the replay set the grid's geometry");
 
     // First paint: the pane is 100x30 on screen, not the 120x40 the ring
-    // was recorded at. The request goes down the link and the grid stays
-    // where the replay left it.
+    // was recorded at. Under #553 local reflow updates the grid immediately
+    // while confirmed_size() stays at 120x40 until the daemon echoes Size.
     term.resize(TermSize::new(100, 30), 8, 17);
     assert_eq!(
         columns(&term),
-        120,
-        "the grid reflowed at request time instead of waiting for the echo"
+        100,
+        "local reflow should apply the requested width immediately (#553)"
     );
+    assert_eq!(
+        term.confirmed_size(),
+        TermSize::new(120, 40),
+        "confirmed PTY size remains 120x40 until the daemon echoes Size"
+    );
+    assert!(term.is_resize_pending());
     let _ = daemon.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     match ClientMsg::read(&mut daemon) {
         Ok(ClientMsg::Resize(size)) => assert_eq!((size.cols, size.rows), (100, 30)),
         other => panic!("the resize never reached the daemon: {other:?}"),
     }
 
-    // The echo is the stream position the reflow belongs at.
+    // The echo reconciles confirmed_size() without losing the replayed screen.
     DaemonMsg::Size(ws(100, 30)).encode(&mut daemon).unwrap();
     for _ in 0..600 {
-        if columns(&term) == 100 {
+        if !term.is_resize_pending() && term.confirmed_size() == TermSize::new(100, 30) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let text = all_text(&term);
-    assert_eq!(columns(&term), 100, "the echo never reflowed the grid");
+    assert_eq!(columns(&term), 100, "the echo never settled the grid");
+    assert_eq!(term.confirmed_size(), TermSize::new(100, 30));
+    assert!(!term.is_resize_pending());
     assert!(
         text.contains("REPLAYED-SCREEN"),
         "the first paint's resize cost the replay; grid held:\n{text}"

@@ -74,12 +74,14 @@ pub(super) fn allows_remote_clipboard_write(
 /// Whether this pane may answer a clipboard read request (OSC 52 / OSC 5522)
 /// with the local system clipboard. Authorized independently from writes:
 /// remote panes default to `false` so remote programs cannot exfiltrate
-/// clipboard contents even when clipboard writes are permitted (#550).
+/// clipboard contents even when clipboard writes are permitted, unless
+/// `Config::allow_remote_clipboard_read` is explicitly enabled (#550).
 pub(super) fn allows_remote_clipboard_read(
     workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
     ssh_spec: Option<&lyrel_core::daemon::protocol::NativeSshSpec>,
+    allow_remote_read: bool,
 ) -> bool {
-    remote_paste_spec(workspace, ssh_spec).is_none()
+    remote_paste_spec(workspace, ssh_spec).is_none() || allow_remote_read
 }
 
 fn validate_remote_clipboard_image(
@@ -1093,6 +1095,28 @@ mod tests {
         spec.remote_clipboard_write = true;
         assert!(super::allows_remote_clipboard_write(None, Some(&spec)));
         assert!(super::allows_remote_clipboard_write(None, None));
+    }
+
+    #[test]
+    fn remote_clipboard_read_is_authorized_independently_from_write() {
+        let mut spec: lyrel_core::daemon::protocol::NativeSshSpec = serde_json::from_str(
+            r#"{"host":"build-box","port":22,"user":"me","auth_mode":"auto"}"#,
+        )
+        .unwrap();
+        // Write enabled does not imply read enabled.
+        spec.remote_clipboard_write = true;
+        assert!(super::allows_remote_clipboard_write(None, Some(&spec)));
+        assert!(!super::allows_remote_clipboard_read(
+            None,
+            Some(&spec),
+            false
+        ));
+        // Enabling remote read authorizes read even when write is disabled.
+        spec.remote_clipboard_write = false;
+        assert!(!super::allows_remote_clipboard_write(None, Some(&spec)));
+        assert!(super::allows_remote_clipboard_read(None, Some(&spec), true));
+        // Local panes always allow read regardless of the remote-read flag.
+        assert!(super::allows_remote_clipboard_read(None, None, false));
     }
 
     #[test]

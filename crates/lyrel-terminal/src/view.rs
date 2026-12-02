@@ -720,6 +720,21 @@ impl TerminalView {
         self.owner_workspace
     }
 
+    /// Whether this terminal view currently holds pane input control (#569).
+    pub fn is_controlling(&self) -> bool {
+        self.terminal.is_controlling()
+    }
+
+    /// Explicitly request control takeover on this pane's daemon link (#569).
+    pub fn take_control(&mut self, cx: &mut Context<Self>) {
+        let allow_write = clipboard::allows_remote_clipboard_write(
+            self.workspace.as_ref(),
+            self.ssh_spec.as_deref(),
+        );
+        self.terminal.take_control(allow_write);
+        cx.notify();
+    }
+
     pub fn from_native_ssh_parts(
         parts: NativeSshParts,
         window: &mut Window,
@@ -7239,5 +7254,73 @@ mod pane_presentation_tests {
         );
 
         let _ = TerminalView::program_padding_background;
+    }
+
+    #[gpui_kit::test]
+    fn read_only_observer_state_and_explicit_take_control(cx: &mut TestAppContext) {
+        use lyrel_core::daemon::protocol::ClientMsg;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        let any_window: gpui_kit::AnyWindowHandle = window.into();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(any_window, cx);
+
+        assert!(vcx.update(|_, cx| view.read(cx).is_controlling()));
+
+        // Daemon demotes this client to a read-only observer.
+        DaemonMsg::ControlRole {
+            controlling: false,
+            epoch: 1,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_controlling()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for read-only observer state"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!vcx.update(|_, cx| view.read(cx).is_controlling()));
+
+        // Explicit takeover sends ClientMsg::TakeControl to the daemon.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.take_control(cx));
+        });
+        let mut saw_take_control = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match ClientMsg::read(&mut daemon) {
+                Ok(ClientMsg::TakeControl { .. }) => {
+                    saw_take_control = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_take_control,
+            "TerminalView::take_control must send ClientMsg::TakeControl"
+        );
+
+        // Daemon grants control back.
+        DaemonMsg::ControlRole {
+            controlling: true,
+            epoch: 2,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !vcx.update(|_, cx| view.read(cx).is_controlling()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for controller role restoration"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).is_controlling()));
     }
 }

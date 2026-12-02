@@ -732,6 +732,25 @@ pub fn is_dark(bg: u32) -> bool {
     relative_luminance(bg) < 0.5
 }
 
+/// Contrasting `(border, ink)` chrome tokens for a floating pane control
+/// painted on top of a full-screen program's own background colour.
+pub fn program_chrome_on(bg: Hsla) -> (Hsla, Hsla) {
+    let rgba = gpui_kit::Rgba::from(bg);
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let packed = (r << 16) | (g << 8) | b;
+    let dark = is_dark(packed);
+    let seed = if dark { 0xd9d9d9 } else { 0x333333 };
+    let ink_rgb = legible_ink(packed, seed, TEXT_FLOOR);
+    let border_rgb = if dark { 0xffffff } else { 0x000000 };
+    let border_alpha = if dark { 0.16 } else { 0.14 };
+    (
+        Hsla::from(gpui_kit::rgb(border_rgb)).opacity(border_alpha),
+        Hsla::from(gpui_kit::rgb(ink_rgb)).opacity(0.85),
+    )
+}
+
 pub fn is_lighter(a: u32, b: u32) -> bool {
     relative_luminance(a) > relative_luminance(b)
 }

@@ -3287,6 +3287,8 @@ l10n_keys! {
     PaneMoveToTab,
     PaneMoveToNewTab,
     PaneMoveToTabTitle,
+    PaneReadOnlyObserver,
+    PaneTakeControl,
     CmdMoveTabToNewWindow,
     CmdMoveTabToPreviousWorkspace,
     CmdMoveTabToNextWorkspace,

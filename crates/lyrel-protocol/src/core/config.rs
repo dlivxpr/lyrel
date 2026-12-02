@@ -401,6 +401,12 @@ pub struct Config {
     pub link_file_open: Option<LinkFileOpen>,
     pub link_file_command: Option<String>,
     pub ssh_loopback_forward: bool,
+    /// Whether remote panes may read the local system clipboard via OSC 52 /
+    /// OSC 5522. Authorized independently from remote clipboard writes and
+    /// defaults to `false` so remote programs cannot exfiltrate clipboard
+    /// contents unless explicitly enabled (#550).
+    #[serde(default)]
+    pub allow_remote_clipboard_read: bool,
     pub cursor_blink: bool,
     pub scrollback_limit: usize,
     #[serde(default, deserialize_with = "de_lenient")]
@@ -1330,6 +1336,7 @@ impl Default for Config {
             link_file_open: Some(LinkFileOpen::Internal),
             link_file_command: None,
             ssh_loopback_forward: true,
+            allow_remote_clipboard_read: false,
             cursor_blink: true,
             scrollback_limit: 10_000,
             new_tab_position: NewTabPosition::AfterCurrent,

@@ -162,19 +162,7 @@ pub(crate) fn handle(
         })
         .flatten();
     let (bg, border, ink) = if let Some(program_bg) = program_bg {
-        let rgb = lyrel_terminal::palette::hsla_to_rgb(program_bg);
-        let packed = (u32::from(rgb.r) << 16) | (u32::from(rgb.g) << 8) | u32::from(rgb.b);
-        let dark = lyrel_ui_base::presets::is_dark(packed);
-        let ink = if dark {
-            gpui_kit::hsla(0., 0., 0.85, 0.85)
-        } else {
-            gpui_kit::hsla(0., 0., 0.2, 0.85)
-        };
-        let border = if dark {
-            gpui_kit::hsla(0., 0., 1., 0.16)
-        } else {
-            gpui_kit::hsla(0., 0., 0., 0.14)
-        };
+        let (border, ink) = lyrel_ui_base::presets::program_chrome_on(program_bg);
         (program_bg, border, ink)
     } else {
         (

@@ -76,9 +76,11 @@ impl TerminalView {
                 }
             }
             PaneEvent::ClipboardLoad(_, fmt) => {
+                let allow_remote_read = cx.global::<Config>().allow_remote_clipboard_read;
                 if super::clipboard::allows_remote_clipboard_read(
                     self.workspace.as_ref(),
                     self.ssh_spec.as_deref(),
+                    allow_remote_read,
                 ) && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
                     && text.len() <= lyrel_core::core::clipboard::MAX_CLIPBOARD_BYTES
                 {

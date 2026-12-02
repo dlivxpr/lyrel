@@ -3941,11 +3941,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdNewGroupSubtitle => "an empty pinned group in the sidebar",
         L10nKey::CmdOpenFolderAsGroup => "Open Folder as Group",
         L10nKey::CmdOpenFolderAsGroupSubtitle => "pin a folder; tabs opened in it join",
-        L10nKey::CmdGoToDirectory => "Go to Directory…",
+        L10nKey::CmdGoToDirectory => "Go to Directory",
         L10nKey::CmdGoToDirectorySubtitle => {
             "change directory in an idle shell, or open a new pane to the right"
         }
-        L10nKey::CmdInsertPathOrFile => "Insert Path / File / Photo…",
+        L10nKey::CmdInsertPathOrFile => "Insert Path / File / Photo",
         L10nKey::CmdInsertPathOrFileSubtitle => {
             "pick files or photos and insert their path (uploading first for remote panes)"
         }
@@ -4164,9 +4164,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppSplitPaneFailed => "Could not split the pane: {error}",
         L10nKey::PaneDragHandleTooltip => "Drag to move or park; click for pane commands",
         L10nKey::PaneMenuTitle => "Pane commands",
-        L10nKey::PaneMoveToTab => "Move Pane to Tab…",
+        L10nKey::PaneMoveToTab => "Move Pane to Tab",
         L10nKey::PaneMoveToNewTab => "New Tab",
         L10nKey::PaneMoveToTabTitle => "Move Pane to Tab",
+        L10nKey::PaneReadOnlyObserver => "Read-only observer",
+        L10nKey::PaneTakeControl => "Take control",
         L10nKey::CmdMoveTabToNewWindow => "Move Tab to New Window",
         L10nKey::CmdMoveTabToPreviousWorkspace => "Move Tab to Previous Workspace",
         L10nKey::CmdMoveTabToNextWorkspace => "Move Tab to Next Workspace",

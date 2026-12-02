@@ -1294,9 +1294,9 @@ fn reading_resize_orders_old_width_scroll_and_latest_geometry_without_more_outpu
         })
         .unwrap();
     assert_eq!(
-        reading_painted_rows(&view, cx),
-        before,
-        "Size alone cannot pair new text with old graphics geometry"
+        reading_painted_rows(&view, cx)[0],
+        "LINE-047",
+        "local reflow preserves the three rows of user scroll across pending resizes (#553)"
     );
     reading_ordered_screen(&mut sender, 97, 2);
     graphics_assert_production_paint_at(window, &view, cx, TermSize::new(40, 24));

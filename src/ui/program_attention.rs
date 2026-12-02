@@ -115,6 +115,7 @@ impl ProgramAttention {
     pub(crate) fn forget(&mut self, source: ProgramSource) {
         self.panes.remove(&source);
     }
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         source: ProgramSource,

@@ -25,6 +25,8 @@ mod daemon_stop;
 mod handoff;
 #[path = "suite/host_metrics.rs"]
 mod host_metrics;
+#[path = "suite/joint_handoffs.rs"]
+mod joint_handoffs;
 #[path = "suite/machine_tree.rs"]
 mod machine_tree;
 #[path = "suite/multi_client.rs"]

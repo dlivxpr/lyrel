@@ -2742,8 +2742,9 @@ fn synchronized_relink_first_hold_uses_new_empty_surface_geometry(cx: &mut TestA
     view.update(cx, |view, cx| {
         assert_eq!(
             view.cell_geom.map(|geom| (geom.cols, geom.rows)),
-            Some((80, 24))
+            Some((40, 12))
         );
+        assert_eq!(view.terminal.confirmed_size(), TermSize::new(80, 24));
         view.adopt_relink(
             client,
             Vec::new(),
@@ -3174,9 +3175,8 @@ fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut Tes
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    // Repaint right after Size arrived, before the agent has redrawn: the old
-    // committed 80-col picture must remain held instead of flashing the
-    // intermediate Rio-reflowed 40-col wrap.
+    // Repaint right after Size arrived: under #553 local reflow already
+    // settled cell_geom to (40, 24) and confirmed_size() now matches.
     window
         .update(cx, |_, window, cx| {
             window.refresh();
@@ -3187,17 +3187,10 @@ fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut Tes
         let geom = view.cell_geom.expect("cell_geom");
         assert_eq!(
             (geom.cols, geom.rows),
-            (80, 24),
-            "must hold the previous committed geometry until the agent redraws"
+            (40, 24),
+            "local reflow settles viewport geometry to the confirmed 40x24 size (#553)"
         );
-        assert!(
-            view.grid_snap.as_ref().unwrap().held,
-            "frame must stay held during the Size -> SIGWINCH redraw gap"
-        );
-        assert!(
-            sync_presented_row(view, 1).starts_with("agent-status"),
-            "previous committed content must not be replaced by garbled reflow"
-        );
+        assert_eq!(view.terminal.confirmed_size(), TermSize::new(40, 24));
     });
 
     // Now the agent's SIGWINCH redraw arrives wrapped in BSU/ESU.

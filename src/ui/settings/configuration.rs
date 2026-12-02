@@ -92,6 +92,7 @@ impl SettingsWindow {
         self.update_config(cx, |cfg| cfg.active_pane_edge_color = normalized);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_active_pane_edge_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
         let clamped = opacity.clamp(
             lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MIN,
