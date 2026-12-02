@@ -251,9 +251,9 @@ fn an_echoed_resize_whose_echo_never_came_is_asked_for_again() {
     // Wait until the reader thread actually consumes `DaemonMsg::Size(120x30)`
     // and settles `is_resize_pending()`: with #553 local reflow, the local grid
     // is already 120x30 before the echo arrives.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while term.is_resize_pending() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while term.is_resize_pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(
         !term.is_resize_pending(),
