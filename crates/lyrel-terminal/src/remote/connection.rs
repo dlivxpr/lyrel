@@ -196,6 +196,7 @@ impl PaneConnection {
                 Some(proxy.parse_state.history_limit.load(Ordering::Relaxed)),
             )
             .with_presentation(Some(&proxy.parse_state.presentation))
+            .with_prompt_marks(Some(&proxy.parse_state.prompt_marks))
             .reset_state();
             signals
                 .resize_reconciler
@@ -342,7 +343,13 @@ impl PaneConnection {
                 .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
                 let history_at_confirmed = term.grid.history_size();
                 if !grid_holds(&term, size) {
-                    let delta = crate::prompt_reflow::resize(&mut term, size, false, is_conpty);
+                    let delta = crate::prompt_marks::resize_with_marks(
+                        &mut term,
+                        &proxy.parse_state.prompt_marks,
+                        size,
+                        false,
+                        is_conpty,
+                    );
                     let mut facts = proxy.parse_state.presentation.lock().unwrap();
                     facts.cursor = None;
                     facts.record_reflow(delta);
@@ -351,7 +358,13 @@ impl PaneConnection {
                 }
                 rec.begin_local_reflow(size, prompt_rows_up, history_at_confirmed, same_request);
             } else {
-                let delta = crate::prompt_reflow::resize(&mut term, size, shell_redraws, is_conpty);
+                let delta = crate::prompt_marks::resize_with_marks(
+                    &mut term,
+                    &proxy.parse_state.prompt_marks,
+                    size,
+                    shell_redraws,
+                    is_conpty,
+                );
                 let mut facts = proxy.parse_state.presentation.lock().unwrap();
                 facts.cursor = None;
                 facts.record_reflow(delta);

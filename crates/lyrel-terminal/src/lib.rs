@@ -45,6 +45,7 @@ pub mod pointer;
 pub mod prefill;
 pub mod presentation;
 pub mod prompt_input;
+pub mod prompt_marks;
 pub mod prompt_reflow;
 pub mod reading;
 pub mod remote;

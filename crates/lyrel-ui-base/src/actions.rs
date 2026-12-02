@@ -60,6 +60,8 @@ actions!(
         OpenScrollbackInEditor,
         ClearPaneScreen,
         RestartPaneShell,
+        JumpToPreviousPrompt,
+        JumpToNextPrompt,
         FocusNextPane,
         FocusPrevPane,
         FocusPaneLeft,
