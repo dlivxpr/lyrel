@@ -92,8 +92,12 @@ impl LyrelApp {
             cx.listener(|this, _: &SplitDown, window, cx| this.split(Axis::Vertical, window, cx)),
         )
         .on_action(
+            cx.listener(|this, _: &SplitBestFit, window, cx| this.split_best_fit(window, cx)),
+        )
+        .on_action(
             cx.listener(|this, _: &MovePaneToTab, window, cx| this.move_pane_to_tab(window, cx)),
         )
+        .on_action(cx.listener(|this, _: &NewPipPane, window, cx| this.new_pip_pane(window, cx)))
         .on_action(
             cx.listener(|this, _: &TogglePanePip, window, cx| this.toggle_pane_pip(window, cx)),
         )

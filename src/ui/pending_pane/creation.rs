@@ -355,6 +355,26 @@ impl PendingPane {
         }));
     }
 
+    #[cfg(test)]
+    pub(crate) fn deliver_test_shell(
+        &mut self,
+        parts: ShellParts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.creation.generation;
+        let executor = cx.background_executor().clone();
+        self.receive(
+            generation,
+            Ok(OwnedTerminal {
+                parts: Some(CreatedTerminal::Shell(parts)),
+                executor,
+            }),
+            window,
+            cx,
+        );
+    }
+
     fn receive(
         &mut self,
         generation: u64,

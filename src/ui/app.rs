@@ -1962,14 +1962,24 @@ impl LyrelApp {
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
             .is_some_and(|w| w.is_remote());
+        let mut promote_pip = None;
         if let Some(tab) = self
             .tabs
             .iter_mut()
             .find(|tab| tab.pane.leaves().iter().any(|slot| slot.entity_id() == old))
         {
             tab.remap_slot(old, &new, remote, cx);
+            if tab.take_pending_pip(old) {
+                promote_pip = Some(tab.id());
+            }
         }
+        let new_id = new.entity_id();
         self.tabs.replace_leaf(old, new);
+        if let Some(tab_id) = promote_pip
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
+        {
+            tab.toggle_pip(new_id, Some(new_id), self.workspace, cx);
+        }
     }
 
     fn refresh_git_status_all(&mut self, cx: &mut Context<Self>) {
@@ -2257,7 +2267,7 @@ impl LyrelApp {
             .maximized
             .as_ref()
             .is_some_and(|view| view.entity_id() == pane);
-        let entries: [(L10nKey, Option<Box<dyn gpui_kit::Action>>, bool, bool); 17] = [
+        let entries: [(L10nKey, Option<Box<dyn gpui_kit::Action>>, bool, bool); 19] = [
             (
                 L10nKey::AppMenuPaste,
                 Some(Box::new(lyrel_terminal::view::PasteText)),
@@ -2285,6 +2295,18 @@ impl LyrelApp {
             (
                 L10nKey::AppMenuSplitDown,
                 Some(Box::new(SplitDown)),
+                !ready,
+                false,
+            ),
+            (
+                L10nKey::CmdSplitBestFit,
+                Some(Box::new(SplitBestFit)),
+                !ready,
+                false,
+            ),
+            (
+                L10nKey::PaneNewPip,
+                Some(Box::new(NewPipPane)),
                 !ready,
                 false,
             ),
@@ -2749,6 +2771,87 @@ impl LyrelApp {
 
     pub(crate) fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         self.split_into(axis, None, window, cx);
+    }
+
+    fn best_fit_axis_for_active_pane(&self, window: &Window, cx: &App) -> Option<Axis> {
+        let tab = self.tabs.get(self.tabs.active_index())?;
+        let target = tab
+            .command_target(window, cx)
+            .or_else(|| tab.pane.first_leaf())?;
+        let area = self
+            .pane_area
+            .get()
+            .map(|bounds| bounds.size)
+            .unwrap_or_else(|| window.viewport_size());
+        let area_w = f32::from(area.width);
+        let area_h = f32::from(area.height);
+        let (w, h) = if self
+            .maximized
+            .as_ref()
+            .is_some_and(|leaf| leaf.entity_id() == target.entity_id())
+        {
+            (area_w, area_h)
+        } else {
+            let pip_id = tab.pip_slot(cx).map(|slot| slot.entity_id());
+            let rects = tab.pane.leaf_rects_without(&|slot| {
+                tab.is_parked_slot(slot, cx) || pip_id == Some(slot.entity_id())
+            });
+            let rect = rects
+                .into_iter()
+                .find(|(slot, _)| slot.entity_id() == target.entity_id())
+                .or_else(|| {
+                    tab.pane
+                        .leaf_rects()
+                        .into_iter()
+                        .find(|(slot, _)| slot.entity_id() == target.entity_id())
+                })
+                .map(|(_, rect)| rect);
+            match rect {
+                Some(rect) => (rect.w * area_w, rect.h * area_h),
+                None => (area_w, area_h),
+            }
+        };
+        Some(if w >= h {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        })
+    }
+
+    pub(crate) fn split_best_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(axis) = self.best_fit_axis_for_active_pane(window, cx) else {
+            return;
+        };
+        self.split(axis, window, cx);
+    }
+
+    pub(crate) fn new_pip_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.tabs.get(self.tabs.active_index()).map(Tab::id) else {
+            return;
+        };
+        let Some(new) = self.split_slot(Axis::Horizontal, None, None, window, cx) else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == tab_id) else {
+            return;
+        };
+        // Reuse the single-PiP-per-tab model: restore any previous PiP pane to
+        // tiled layout before promoting the newly created pane.
+        tab.restore_pip(self.workspace, window, cx);
+        match &new {
+            PaneSlot::Ready(_) => {
+                tab.clear_pending_pip();
+                tab.toggle_pip(new.entity_id(), Some(new.entity_id()), self.workspace, cx);
+            }
+            PaneSlot::Connecting(_) => {
+                tab.set_pending_pip(new.entity_id());
+            }
+        }
+        self.maximized = None;
+        self.pane_drag.borrow_mut().take();
+        self.focus_leaf(&new, window, cx);
+        self.save_session(cx);
+        cx.notify();
     }
 
     /// `spawn` of `None` is what ⌘D has always done: copy the pane being split
@@ -4991,7 +5094,9 @@ impl LyrelApp {
             CloseWindow => self.close_window(window, cx),
             SplitRight => self.split(Axis::Horizontal, window, cx),
             SplitDown => self.split(Axis::Vertical, window, cx),
+            SplitBestFit => self.split_best_fit(window, cx),
             MovePaneToTab => self.move_pane_to_tab(window, cx),
+            NewPipPane => self.new_pip_pane(window, cx),
             TogglePanePip => self.toggle_pane_pip(window, cx),
             RestorePanePip => self.restore_pane_pip(window, cx),
             ParkPane => self.park_active_pane(window, cx),
@@ -6616,3 +6721,7 @@ mod parking_gpui_tests;
 #[cfg(test)]
 #[path = "tab/tests_drag.rs"]
 mod drag_gpui_tests;
+
+#[cfg(test)]
+#[path = "tab/tests_quick_pane.rs"]
+mod quick_pane_gpui_tests;
