@@ -1,6 +1,6 @@
 //! 平台传输资源的生命周期；DaemonPane 仍决定何时启动与关闭会话。
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,18 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use portable_pty::native_pty_system;
+use portable_pty::{Child, MasterPty, PtySize};
 
 use super::facts::ForegroundProbes;
 use super::facts::probes::{
     foreground_agent, foreground_command_running, foreground_cwd, foreground_remote_context,
     pty_foreground_pgid,
 };
+use super::idle_wake::PaneStream;
 use super::{PaneState, WinSize};
 
 mod exit;
 #[cfg(unix)]
 mod inherited;
+#[cfg(windows)]
+pub(super) mod win_conpty;
 pub(super) use exit::DeathReporter;
 #[cfg(unix)]
 use inherited::{AdoptedChild, AdoptedMaster};
@@ -52,7 +57,7 @@ pub(super) struct PtyParts {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     shell_pid: Option<u32>,
     integration_dir: Option<PathBuf>,
-    reader_handle: Box<dyn Read + Send>,
+    reader_handle: PaneStream,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
@@ -111,15 +116,24 @@ fn pty_size(size: WinSize) -> PtySize {
 }
 
 /// Opening precedes launch preparation, as it did before extraction.
+#[cfg(windows)]
+pub(super) struct PtyLaunch(win_conpty::WinConPtyLaunch);
+
+#[cfg(not(windows))]
 pub(super) struct PtyLaunch(portable_pty::PtyPair);
 
 impl PtyLaunch {
     pub(super) fn open(size: WinSize) -> anyhow::Result<Self> {
         #[cfg(windows)]
-        crate::daemon::conpty::ensure_prepared()?;
-        #[cfg(windows)]
-        crate::daemon::winproc::allow_ctrl_c_in_children();
-        Ok(Self(native_pty_system().openpty(pty_size(size))?))
+        {
+            crate::daemon::conpty::ensure_prepared()?;
+            crate::daemon::winproc::allow_ctrl_c_in_children();
+            Ok(Self(win_conpty::WinConPtyLaunch::open(pty_size(size))?))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self(native_pty_system().openpty(pty_size(size))?))
+        }
     }
 
     pub(super) fn spawn(
@@ -128,22 +142,45 @@ impl PtyLaunch {
         command: portable_pty::CommandBuilder,
         integration_dir: Option<PathBuf>,
     ) -> anyhow::Result<PtyParts> {
-        let pair = self.0;
-        let child = pair.slave.spawn_command(command)?;
-        let shell_pid = child.process_id();
-        log::info!("pane {id} child started; child_pid={shell_pid:?}");
-        let child = Arc::new(Mutex::new(child));
-        drop(pair.slave);
-        let reader_handle = pair.master.try_clone_reader()?;
-        let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
-        Ok(PtyParts {
-            master: pair.master,
-            child,
-            shell_pid,
-            integration_dir,
-            reader_handle,
-            writer,
-        })
+        #[cfg(windows)]
+        {
+            let (master, child, reader, writer) = self.0.spawn(command)?;
+            let shell_pid = child.process_id();
+            log::info!("pane {id} child started; child_pid={shell_pid:?}");
+            let child = Arc::new(Mutex::new(child));
+            let writer = Arc::new(Mutex::new(writer));
+            Ok(PtyParts {
+                master,
+                child,
+                shell_pid,
+                integration_dir,
+                reader_handle: PaneStream::WinConPty(reader),
+                writer,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let pair = self.0;
+            let child = pair.slave.spawn_command(command)?;
+            let shell_pid = child.process_id();
+            log::info!("pane {id} child started; child_pid={shell_pid:?}");
+            let child = Arc::new(Mutex::new(child));
+            drop(pair.slave);
+            let reader = pair.master.try_clone_reader()?;
+            let reader_handle = match pair.master.as_raw_fd() {
+                Some(fd) => PaneStream::UnixPty { reader, fd },
+                None => PaneStream::Generic(reader),
+            };
+            let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+            Ok(PtyParts {
+                master: pair.master,
+                child,
+                shell_pid,
+                integration_dir,
+                reader_handle,
+                writer,
+            })
+        }
     }
 }
 
@@ -151,7 +188,11 @@ impl PtyParts {
     #[cfg(unix)]
     pub(super) fn adopt(carried: &mut super::Carried) -> anyhow::Result<(Self, WinSize)> {
         let master = AdoptedMaster::from_fd(carried.master_fd)?;
-        let reader_handle = master.try_clone_reader()?;
+        let reader = master.try_clone_reader()?;
+        let reader_handle = match master.as_raw_fd() {
+            Some(fd) => PaneStream::UnixPty { reader, fd },
+            None => PaneStream::Generic(reader),
+        };
         let writer = Arc::new(Mutex::new(master.take_writer()?));
         // The kernel still owns the live geometry; the handoff records ring geometry.
         let size = master
@@ -176,13 +217,7 @@ impl PtyParts {
         ))
     }
 
-    pub(super) fn connect(
-        self,
-    ) -> (
-        PaneBackend,
-        Box<dyn Read + Send>,
-        Arc<Mutex<Box<dyn Write + Send>>>,
-    ) {
+    pub(super) fn connect(self) -> (PaneBackend, PaneStream, Arc<Mutex<Box<dyn Write + Send>>>) {
         let backend = PaneBackend(Transport::Pty(PtyBackend {
             master: Arc::new(Mutex::new(Some(self.master))),
             child: self.child,

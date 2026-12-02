@@ -775,6 +775,7 @@ impl TerminalView {
                     view.report_focus_change(focused);
                 },
                 foreground: |view, window, cx| view.poll_foreground(window, cx),
+                release_hidden: Self::release_hidden_render_resources,
                 deactivate: |view| {
                     view.input.forget_keys();
                     view.cancel_pending_link_click();
@@ -862,6 +863,23 @@ impl TerminalView {
 
     pub fn cursor_visible(&self) -> bool {
         self.lifecycle.cursor_visible()
+    }
+
+    /// Drop rebuildable per-frame render buffers (`grid_buf`, `grid_snap`, and
+    /// any pending `grid_retry`) while this pane is hidden. Rebuilt lazily on
+    /// the next visible paint. Never calls `cx.notify()`, preserving
+    /// hidden-pane output notification gating.
+    pub fn release_hidden_render_resources(&mut self) {
+        if self.grid_snap.is_some() {
+            self.grid_snap = None;
+        }
+        if !self.grid_buf.is_empty() || self.grid_buf.capacity() > 0 {
+            self.grid_buf.clear();
+            self.grid_buf.shrink_to_fit();
+        }
+        if self.grid_retry.is_some() {
+            self.grid_retry = None;
+        }
     }
 
     pub fn show_cursor(&mut self) {

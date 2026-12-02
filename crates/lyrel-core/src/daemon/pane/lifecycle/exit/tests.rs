@@ -3,6 +3,7 @@ use super::super::super::{
     DaemonPane, OutputGate, ReaderEnds, attach_subscriber, observe_subscriber,
 };
 use super::*;
+use std::io::Read;
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::mpsc::{self, Sender};
