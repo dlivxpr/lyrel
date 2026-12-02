@@ -1968,9 +1968,7 @@ fi
             let (head, body, tail) = split_powershell_bootstrap(&pwsh_script);
             assert!(head.contains("& '/usr/bin/pwsh' -NoLogo -NoExit "));
             assert_eq!(tail, " exit $LASTEXITCODE");
-            assert!(body.starts_with(
-                "try { Set-Location -LiteralPath '/srv/app' -ErrorAction Stop } catch { }\n"
-            ));
+            assert!(body.starts_with("Set-Location -LiteralPath '/srv/app'\n"));
 
             assert_eq!(
                 parse_nu_probe("__lyrel_nu\n/usr/bin/nu\n"),
