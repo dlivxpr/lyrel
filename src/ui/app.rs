@@ -765,6 +765,27 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.switch_workspace_inner(id, true, window, cx);
+    }
+
+    /// Switches this window's workspace without taking over remote control
+    /// ownership (used by client-local focus history navigation).
+    pub(crate) fn switch_workspace_without_takeover(
+        &mut self,
+        id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace_inner(Some(id), false, window, cx);
+    }
+
+    fn switch_workspace_inner(
+        &mut self,
+        id: Option<WorkspaceId>,
+        take_control: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.workspace;
         if id == Some(previous) {
             return;
@@ -787,9 +808,11 @@ impl LyrelApp {
         let claimed = WorkspaceStore::claim(cx, id);
         crate::ui::windows::WindowRegistry::rebind(cx, previous, claimed);
         crate::ui::remote_workspace::RemoteLinks::supervise(cx, claimed);
-        // Switching to a workspace is asking for it: if a remote client is
-        // driving it, this window takes it over (a no-op for a remote one).
-        crate::ui::local_link::LocalLink::open_explicitly(cx, claimed);
+        if take_control {
+            // Switching to a workspace is asking for it: if a remote client is
+            // driving it, this window takes it over (a no-op for a remote one).
+            crate::ui::local_link::LocalLink::open_explicitly(cx, claimed);
+        }
         // Forgotten on the way in as well as on the way out. `adopt_workspace`
         // puts the empty session up before the pull below orders the real one,
         // and it saves what it put up: a window showing nothing, syncing
@@ -1948,9 +1971,24 @@ impl LyrelApp {
     /// by the leaf rather than assumed to be the active one: a pane dragged
     /// into another tab is focused after the move, and it is the tab holding
     /// it now that has to remember it.
-    pub(crate) fn remember_focused_leaf(&mut self, leaf: gpui_kit::EntityId) {
+    pub(crate) fn remember_focused_leaf(&mut self, leaf: gpui_kit::EntityId, cx: &mut App) {
         if let Some(tab) = self.tabs.remember_leaf(leaf) {
             self.status_document_focus = Some((tab, false));
+            let pane_id = self
+                .tabs
+                .iter()
+                .find(|t| t.id() == tab)
+                .and_then(|t| t.pane.leaves().into_iter().find(|s| s.entity_id() == leaf))
+                .and_then(|s| s.terminal().map(|t| t.read(cx).pane_id));
+            crate::ui::focus_history::FocusHistory::record(
+                cx,
+                crate::ui::focus_history::FocusEntry {
+                    workspace: self.workspace,
+                    tab,
+                    leaf,
+                    pane_id,
+                },
+            );
         }
     }
 
@@ -2099,11 +2137,18 @@ impl LyrelApp {
         cx.notify();
     }
 
-    fn replace_pane_slot(&mut self, old: gpui_kit::EntityId, new: PaneSlot, cx: &App) {
+    pub(crate) fn replace_pane_slot(
+        &mut self,
+        old: gpui_kit::EntityId,
+        new: PaneSlot,
+        cx: &mut App,
+    ) {
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
             .is_some_and(|w| w.is_remote());
         let mut promote_pip = None;
+        let new_leaf = new.entity_id();
+        let new_pane_id = new.terminal().map(|t| t.read(cx).pane_id);
         if let Some(tab) = self
             .tabs
             .iter_mut()
@@ -2114,12 +2159,12 @@ impl LyrelApp {
                 promote_pip = Some(tab.id());
             }
         }
-        let new_id = new.entity_id();
+        crate::ui::focus_history::FocusHistory::remap_leaf(cx, old, new_leaf, new_pane_id);
         self.tabs.replace_leaf(old, new);
         if let Some(tab_id) = promote_pip
             && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == tab_id)
         {
-            tab.toggle_pip(new_id, Some(new_id), self.workspace, cx);
+            tab.toggle_pip(new_leaf, Some(new_leaf), self.workspace, cx);
         }
     }
 
@@ -3274,6 +3319,112 @@ impl LyrelApp {
         self.maximized = None;
         self.focus_leaf(&target, window, cx);
         cx.notify();
+    }
+
+    fn find_focus_target_in_tabs(
+        tabs: &TabSet,
+        entry: crate::ui::focus_history::FocusEntry,
+        cx: &App,
+    ) -> Option<(usize, PaneSlot)> {
+        let index = tabs.iter().position(|tab| tab.id() == entry.tab)?;
+        let tab = &tabs[index];
+        if tab.is_asleep() {
+            return None;
+        }
+        let slot = tab.pane.leaves().into_iter().find(|slot| {
+            !tab.is_parked_slot(slot, cx)
+                && (slot.entity_id() == entry.leaf
+                    || (entry.pane_id.is_some()
+                        && slot.terminal().map(|t| t.read(cx).pane_id) == entry.pane_id))
+        })?;
+        Some((index, slot))
+    }
+
+    fn is_focus_target_live(&self, entry: crate::ui::focus_history::FocusEntry, cx: &App) -> bool {
+        if entry.workspace == self.workspace {
+            return Self::find_focus_target_in_tabs(&self.tabs, entry, cx).is_some();
+        }
+        if let Some(other_app) = crate::ui::windows::WindowRegistry::app_for(cx, entry.workspace)
+            .and_then(|weak| weak.upgrade())
+        {
+            return Self::find_focus_target_in_tabs(&other_app.read(cx).tabs, entry, cx).is_some();
+        }
+        let Some(view) = WorkspaceStore::all(cx).get(entry.workspace) else {
+            return false;
+        };
+        if let Some((tabs, _)) = crate::ui::machine_mirror::tab_views_for(cx, entry.workspace)
+            && !tabs.iter().any(|tab| tab.id == entry.tab)
+        {
+            return false;
+        }
+        if let Some(pane_id) = entry.pane_id
+            && let Some(panes) = crate::ui::machine_mirror::pane_ids(cx, view)
+            && !panes.contains(&pane_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn focus_history_target(
+        &mut self,
+        target: crate::ui::focus_history::FocusEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((tab_index, slot)) = Self::find_focus_target_in_tabs(&self.tabs, target, cx)
+        else {
+            return false;
+        };
+        if tab_index != self.tabs.active_index() {
+            self.activate_tab(tab_index, false, window, cx);
+        }
+        if self
+            .maximized
+            .as_ref()
+            .is_some_and(|max| max.entity_id() != slot.entity_id())
+        {
+            self.maximized = None;
+        }
+        self.tabs.remember_leaf(slot.entity_id());
+        self.focus_leaf(&slot, window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn navigate_focus(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) =
+            crate::ui::focus_history::FocusHistory::step(cx, forward, |entry, cx| {
+                self.is_focus_target_live(entry, cx)
+            })
+        else {
+            return;
+        };
+        if target.workspace == self.workspace {
+            self.focus_history_target(target, window, cx);
+            return;
+        }
+        if let Some(other_handle) =
+            crate::ui::windows::WindowRegistry::window_for(cx, target.workspace)
+            && let Some(other_app) =
+                crate::ui::windows::WindowRegistry::app_for(cx, target.workspace)
+                    .and_then(|weak| weak.upgrade())
+        {
+            let _ = other_handle.update(cx, |_, other_window, cx| {
+                other_app.update(cx, |app, cx| {
+                    app.focus_history_target(target, other_window, cx);
+                });
+                other_window.activate_window();
+            });
+            return;
+        }
+        self.switch_workspace_without_takeover(target.workspace, window, cx);
+        self.activate_tree_tab(target.tab, window, cx);
     }
 
     fn resize_pane(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
@@ -5400,6 +5551,8 @@ impl LyrelApp {
             FocusPaneRight => self.focus_pane_dir(Dir::Right, window, cx),
             FocusPaneUp => self.focus_pane_dir(Dir::Up, window, cx),
             FocusPaneDown => self.focus_pane_dir(Dir::Down, window, cx),
+            NavigateFocusBack => self.navigate_focus(false, window, cx),
+            NavigateFocusForward => self.navigate_focus(true, window, cx),
             ResizePaneLeft => self.resize_pane(Dir::Left, window, cx),
             ResizePaneRight => self.resize_pane(Dir::Right, window, cx),
             ResizePaneUp => self.resize_pane(Dir::Up, window, cx),

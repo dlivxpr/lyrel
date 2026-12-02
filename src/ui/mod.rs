@@ -23,6 +23,9 @@ pub mod diff_rows;
 pub mod document_column;
 pub mod file_copy;
 pub mod file_tree;
+pub(crate) mod focus_history;
+#[cfg(test)]
+mod focus_history_consumer_tests;
 pub mod forwards;
 pub mod github;
 pub mod hints;
