@@ -4,7 +4,9 @@ use std::io;
 
 use crate::core::session::WorkspaceId;
 
-use super::{CLOSED_TAB_TTL, MAX_CLOSED_TABS, MAX_PANES, Machine, PaneSeed, Tab, TabId, Workspace};
+use super::{
+    CLOSED_TAB_TTL, ClosedTab, MAX_CLOSED_TABS, MAX_PANES, Machine, PaneSeed, Tab, TabId, Workspace,
+};
 
 pub fn refuse(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -42,10 +44,8 @@ pub fn heal_active_tab(ws: &mut Workspace, removed: usize) -> Option<TabId> {
     Some(active)
 }
 
-/// A pane registers once: a second tab, a second split, a second seed for the
-/// same id is refused. The exception is a record nothing names any more — left
-/// by a reopened tab (`lyrel_core::core::machine::MachineStore::tab_reopen`) — which the pane it was
-/// kept for claims back, taking over what the tree still knew about it.
+/// A pane registers once. The existing record, if unreferenced, still supplies
+/// any facts its new seed does not know.
 pub fn register_pane(m: &mut Machine, seed: PaneSeed, live: bool) -> io::Result<()> {
     if references(m, seed.pane) {
         return Err(refuse(format!(
@@ -95,9 +95,30 @@ pub fn collect_orphan_panes(m: &Machine) -> Vec<u64> {
         .collect()
 }
 
-/// Trim every workspace's recently-closed list to what it may keep at `now`:
-/// nothing older than [`CLOSED_TAB_TTL`], and the newest [`MAX_CLOSED_TABS`]
-/// of the rest. Answers the panes of the entries dropped.
+pub fn closed_tab_is_retained(entry: &ClosedTab, now: u64) -> bool {
+    now.saturating_sub(entry.reopening_since.unwrap_or(entry.closed_at)) < CLOSED_TAB_TTL.as_secs()
+}
+
+/// A pending reopen gets its own slot. Trim only the oldest ordinary closes.
+pub fn trim_closed_tab_capacity(closed: &mut Vec<ClosedTab>, mut dropped: impl FnMut(&ClosedTab)) {
+    let ordinary = closed
+        .iter()
+        .filter(|entry| entry.reopening_since.is_none())
+        .count();
+    let mut excess = ordinary.saturating_sub(MAX_CLOSED_TABS);
+    closed.retain(|entry| {
+        if excess == 0 || entry.reopening_since.is_some() {
+            return true;
+        }
+        excess -= 1;
+        dropped(entry);
+        false
+    });
+}
+
+/// Trim recently closed tabs to their TTL and newest [`MAX_CLOSED_TABS`]. A
+/// reserved reopen keeps its own TTL starting at selection and has a separate
+/// slot. Returns predecessor panes that lost this reference.
 ///
 /// An entry stamped in the future — a clock set back since it closed — counts
 /// as just closed rather than as expired: losing it to a clock change would be
@@ -106,17 +127,20 @@ pub fn prune_closed(m: &mut Machine, now: u64) -> Vec<u64> {
     let ttl = CLOSED_TAB_TTL.as_secs();
     let mut dropped = Vec::new();
     for ws in &mut m.workspaces {
+        ws.accepted_reopen = ws.accepted_reopen.filter(|receipt| {
+            now.saturating_sub(receipt.accepted_at) < ttl
+                && ws.tabs.iter().any(|tab| tab.id == receipt.tab)
+        });
         ws.closed.retain(|c| {
-            let keep = now.saturating_sub(c.closed_at) < ttl;
+            let keep = closed_tab_is_retained(c, now);
             if !keep {
                 dropped.extend(c.tab.root.pane_ids());
             }
             keep
         });
-        let excess = ws.closed.len().saturating_sub(MAX_CLOSED_TABS);
-        for c in ws.closed.drain(..excess) {
-            dropped.extend(c.tab.root.pane_ids());
-        }
+        trim_closed_tab_capacity(&mut ws.closed, |entry| {
+            dropped.extend(entry.tab.root.pane_ids())
+        });
     }
     dropped
 }

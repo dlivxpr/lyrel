@@ -1,4 +1,4 @@
-//! Activity Monitor — the context pane's process tree (#371).
+//! Activity Monitor — whole-host processes and the context pane's process tree.
 //!
 //! The tree moved out of Info, which keeps its Session and Ports sections.
 //! Both readers share the one `RightPanelState::procs` snapshot and its
@@ -14,8 +14,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, MouseButton, Render, Subscription, Window, div,
-    prelude::*, px, rems,
+    AnyElement, Context, Entity, EntityId, IntoElement, MouseButton, Subscription, Task, Window,
+    div, prelude::*, px, rems,
 };
 
 use crate::daemon::control::{ControlClient, ControlRequest, feature};
@@ -51,82 +51,81 @@ pub(crate) enum MonitorProcScope {
 #[derive(Clone, Debug, PartialEq)]
 enum HostProcsState {
     Waiting,
-    Ready(HostProcs),
-    Unsupported,
-    Unavailable(String),
+    Ready(Arc<HostProcs>),
+    Unavailable,
 }
 
-pub(crate) struct HostProcsView {
+struct HostProcsView {
     host: HostId,
+    source: Option<MetricsSource>,
     state: HostProcsState,
+    selected: Option<ProcKey>,
+    _poll: Option<Task<()>>,
 }
 
 impl HostProcsView {
-    fn new(host: HostId, cx: &mut Context<Self>) -> Self {
-        cx.spawn(async move |this, cx| {
-            loop {
-                if this.upgrade().is_none() {
-                    break;
-                }
-                let source = cx.update(|cx| MetricsSource::get(host, cx));
-                let next = match source {
-                    Some(source) if source.is_connected() => {
-                        if !source.supports_host_procs() {
-                            HostProcsState::Unsupported
-                        } else {
-                            let query = source.clone();
-                            let Some(result) =
-                                lyrel_ui_base::host_ops::off_thread(move || query.host_procs())
-                                    .await
-                            else {
-                                break;
-                            };
-                            match result {
-                                Ok(procs) => HostProcsState::Ready(procs),
-                                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                                    HostProcsState::Unsupported
-                                }
-                                Err(err) => HostProcsState::Unavailable(err.to_string()),
-                            }
+    fn new(host: HostId, source: Option<MetricsSource>, cx: &mut Context<Self>) -> Self {
+        let connection = source.clone().filter(MetricsSource::supports_host_procs);
+        let state = if connection.is_some() {
+            HostProcsState::Waiting
+        } else {
+            HostProcsState::Unavailable
+        };
+        let poll = connection.map(|connection| {
+            cx.spawn(async move |this, cx| {
+                while cx.update(|cx| Self::is_current_source(host, &connection, cx)) {
+                    let query = connection.clone();
+                    let Some(result) =
+                        lyrel_ui_base::host_ops::off_thread(move || query.host_procs()).await
+                    else {
+                        return;
+                    };
+                    let landed = this.update(cx, |view, cx| {
+                        if !Self::is_current_source(host, &connection, cx) {
+                            // Let the window pick up the replacement even when
+                            // this was its last outstanding request.
+                            cx.notify();
+                            return false;
                         }
-                    }
-                    _ => HostProcsState::Unavailable(t(L10nKey::HostMetricsDisconnected).into()),
-                };
-                if this
-                    .update(cx, |view, cx| {
+                        let next = match result {
+                            Ok(procs) => HostProcsState::Ready(Arc::new(procs)),
+                            Err(_) => HostProcsState::Unavailable,
+                        };
                         if view.state != next {
                             view.state = next;
                             cx.notify();
                         }
-                    })
-                    .is_err()
-                {
-                    break;
+                        true
+                    });
+                    if !matches!(landed, Ok(true)) {
+                        return;
+                    }
+                    cx.background_executor().timer(HOST_PROCS_INTERVAL).await;
                 }
-                cx.background_executor().timer(HOST_PROCS_INTERVAL).await;
-            }
-        })
-        .detach();
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
         Self {
             host,
-            state: HostProcsState::Waiting,
+            source,
+            state,
+            selected: None,
+            _poll: poll,
         }
     }
 
-    fn effective_state(&self, cx: &mut gpui_kit::App) -> HostProcsState {
-        match &self.state {
-            HostProcsState::Ready(_) => match MetricsSource::get(self.host, cx) {
-                Some(source) if source.is_connected() => self.state.clone(),
-                _ => HostProcsState::Unavailable(t(L10nKey::HostMetricsDisconnected).into()),
-            },
-            other => other.clone(),
-        }
+    fn matches_source(&self, host: HostId, source: Option<&MetricsSource>) -> bool {
+        self.host == host
+            && match (&self.source, source) {
+                (Some(previous), Some(current)) => previous.same_connection(current),
+                (None, None) => true,
+                _ => false,
+            }
     }
-}
 
-impl Render for HostProcsView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn is_current_source(host: HostId, source: &MetricsSource, cx: &mut gpui_kit::App) -> bool {
+        MetricsSource::get(host, cx)
+            .is_some_and(|current| current.is_connected() && source.same_connection(&current))
     }
 }
 
@@ -214,10 +213,8 @@ pub(crate) struct MonitorState {
     pub(crate) host_sort: MonitorSort,
     /// The shared resource-trend window the CPU/RAM tiles chart.
     pub(crate) range: crate::ui::host_metrics::MetricsRange,
-    /// Demand-driven whole-host process sampler held while Host scope is open.
-    pub(crate) host_procs_view: Option<Entity<HostProcsView>>,
-    /// Selected row in Host process view.
-    host_selected: Option<ProcKey>,
+    /// Demand-driven snapshot and selection for the connection on screen.
+    host_procs_view: Option<Entity<HostProcsView>>,
     /// Branches the user has opened. A node not in the set renders folded,
     /// with its descendant count — the Shell root included, so the first
     /// paint is one row.
@@ -247,7 +244,6 @@ impl MonitorState {
             host_sort: MonitorSort::Cpu,
             range: crate::ui::host_metrics::MetricsRange::default(),
             host_procs_view: None,
-            host_selected: None,
             expanded: HashSet::new(),
             selected: None,
             pane: None,
@@ -497,24 +493,64 @@ const CELL_GAP: f32 = 6.;
 const PID_W: f32 = 48.;
 
 impl LyrelApp {
-    /// Keep one whole-host process sampler alive while the Activity Monitor is
-    /// visible in Host scope, and drop it immediately when hidden or switched
-    /// to Pane scope.
-    pub(crate) fn sync_host_procs(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let host = self.metric_host(window, cx);
-        let want = self.right_panel_visible
+    fn host_procs_visible(&self) -> bool {
+        self.right_panel_visible
             && matches!(
                 self.right_panel_tab,
                 lyrel_core::core::config::RightPanelTab::Monitor
             )
             && self.right_panel.procs_pane.is_some()
-            && self.monitor.scope == MonitorProcScope::Host;
-        let current = self.monitor.host_procs_view.take();
-        self.monitor.host_procs_view = match (want, current) {
-            (true, Some(view)) if view.read(cx).host == host => Some(view),
-            (true, _) => Some(cx.new(|cx| HostProcsView::new(host, cx))),
-            (false, _) => None,
-        };
+            && self.monitor.scope == MonitorProcScope::Host
+    }
+
+    /// Keep one sampler alive for the current connection while Host scope is visible.
+    pub(crate) fn sync_host_procs(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.host_procs_visible() {
+            self.monitor.host_procs_view = None;
+            return;
+        }
+        let host = self.metric_host(window, cx);
+        let source = MetricsSource::get(host, cx).filter(MetricsSource::is_connected);
+        if self
+            .monitor
+            .host_procs_view
+            .as_ref()
+            .is_none_or(|view| !view.read(cx).matches_source(host, source.as_ref()))
+        {
+            self.monitor.host_procs_view = Some(cx.new(|cx| HostProcsView::new(host, source, cx)));
+        }
+    }
+
+    fn active_host_procs(
+        &self,
+        owner: EntityId,
+        window: &Window,
+        cx: &mut gpui_kit::App,
+    ) -> Option<&Entity<HostProcsView>> {
+        let view = self.monitor.host_procs_view.as_ref()?;
+        if view.entity_id() != owner || !self.host_procs_visible() {
+            return None;
+        }
+        let host = self.metric_host(window, cx);
+        let source = MetricsSource::get(host, cx).filter(MetricsSource::is_connected)?;
+        view.read(cx)
+            .matches_source(host, Some(&source))
+            .then_some(view)
+    }
+
+    fn select_host_process(
+        &mut self,
+        owner: EntityId,
+        key: ProcKey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.active_host_procs(owner, window, cx) {
+            view.update(cx, |view, cx| {
+                view.selected = Some(key);
+                cx.notify();
+            });
+        }
     }
 
     pub(crate) fn render_panel_monitor(
@@ -657,22 +693,24 @@ impl LyrelApp {
         let body = match scope {
             MonitorProcScope::Host => {
                 let host = self.metric_host(window, cx);
-                let host_state = self
+                let source = MetricsSource::get(host, cx).filter(MetricsSource::is_connected);
+                let snapshot = self
                     .monitor
                     .host_procs_view
                     .as_ref()
-                    .filter(|view| view.read(cx).host == host)
-                    .map(|view| view.update(cx, |v, cx| v.effective_state(cx)))
-                    .unwrap_or(HostProcsState::Waiting);
-                match host_state {
-                    HostProcsState::Waiting => v_flex().into_any_element(),
-                    HostProcsState::Unsupported | HostProcsState::Unavailable(_) => self
-                        .panel_empty(
-                            t(L10nKey::MonitorHostProcsUnavailable),
-                            Some(t(L10nKey::MonitorHostProcsUnavailableHint)),
-                            cx,
-                        ),
-                    HostProcsState::Ready(host_procs) => {
+                    .filter(|view| view.read(cx).matches_source(host, source.as_ref()))
+                    .map(|view| {
+                        let data = view.read(cx);
+                        (view.entity_id(), data.state.clone(), data.selected)
+                    });
+                match snapshot {
+                    None | Some((_, HostProcsState::Waiting, _)) => v_flex().into_any_element(),
+                    Some((_, HostProcsState::Unavailable, _)) => self.panel_empty(
+                        t(L10nKey::MonitorHostProcsUnavailable),
+                        Some(t(L10nKey::MonitorHostProcsUnavailableHint)),
+                        cx,
+                    ),
+                    Some((owner, HostProcsState::Ready(host_procs), selected)) => {
                         let filter_lower = filter.trim().to_lowercase();
                         let mut rows: Vec<&HostProcEntry> = host_procs
                             .procs
@@ -715,8 +753,9 @@ impl LyrelApp {
                         } else {
                             for entry in rows {
                                 list = list.child(self.monitor_host_row(
-                                    host,
+                                    owner,
                                     entry,
+                                    selected,
                                     mono.clone(),
                                     cx,
                                 ));
@@ -1297,17 +1336,15 @@ impl LyrelApp {
     fn monitor_host_row_menu(
         menu: gpui_kit::component::menu::PopupMenu,
         app: &gpui_kit::WeakEntity<Self>,
-        host: HostId,
-        pid: u32,
+        owner: EntityId,
+        key: ProcKey,
         name: String,
-        started: Option<u64>,
-        _cx: &mut gpui_kit::App,
     ) -> gpui_kit::component::menu::PopupMenu {
         use gpui_kit::component::menu::PopupMenuItem;
         let Some(app) = app.upgrade() else {
             return menu;
         };
-        let actionable = started.is_some();
+        let actionable = key.started.is_some();
         menu.item(
             PopupMenuItem::new(t(L10nKey::MonitorActionEndProcess))
                 .danger()
@@ -1315,38 +1352,27 @@ impl LyrelApp {
                 .on_click(move |_, window, cx| {
                     let name = name.clone();
                     app.update(cx, |this, cx| {
-                        this.monitor_request_host_end(host, pid, name, started, window, cx);
+                        this.monitor_request_host_end(owner, key, name, window, cx);
                     });
                 }),
         )
     }
 
-    pub(crate) fn monitor_request_host_end(
+    fn monitor_request_host_end(
         &mut self,
-        host: HostId,
-        pid: u32,
+        owner: EntityId,
+        key: ProcKey,
         name: String,
-        started: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if started.is_none() {
+        if key.started.is_none() {
             return;
         }
-        let Some(source) = MetricsSource::get(host, cx).filter(MetricsSource::is_connected) else {
+        if self.active_host_procs(owner, window, cx).is_none() {
             self.monitor_notify(
                 lyrel_ui_base::notification_history::Notification::warning(t(
                     L10nKey::MonitorEndOwnerChanged,
-                )),
-                window,
-                cx,
-            );
-            return;
-        };
-        if !source.supports_host_procs() {
-            self.monitor_notify(
-                lyrel_ui_base::notification_history::Notification::warning(t(
-                    L10nKey::MonitorEndUnsupported,
                 )),
                 window,
                 cx,
@@ -1356,7 +1382,10 @@ impl LyrelApp {
         let title = t_fmt(L10nKey::MonitorConfirmEndTitle, &[("name", name.as_str())]);
         let body = t_fmt(
             L10nKey::MonitorConfirmEndHostProcessBody,
-            &[("name", name.as_str()), ("pid", pid.to_string().as_str())],
+            &[
+                ("name", name.as_str()),
+                ("pid", key.pid.to_string().as_str()),
+            ],
         );
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
@@ -1368,15 +1397,35 @@ impl LyrelApp {
             ),
             cx,
         );
-        let identity = ProcIdentity { pid, started };
+        let identity = ProcIdentity {
+            pid: key.pid,
+            started: key.started,
+        };
         cx.spawn_in(window, async move |this, cx| {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { source.host_end_process(identity) })
-                .await;
+            let Ok(Some(source)) = this.update_in(cx, |this, window, cx| {
+                if let Some(view) = this.active_host_procs(owner, window, cx) {
+                    return view.read(cx).source.clone();
+                }
+                this.monitor_notify(
+                    lyrel_ui_base::notification_history::Notification::warning(t(
+                        L10nKey::MonitorEndOwnerChanged,
+                    )),
+                    window,
+                    cx,
+                );
+                None
+            }) else {
+                return;
+            };
+            let Some(outcome) =
+                lyrel_ui_base::host_ops::off_thread(move || source.host_end_process(identity))
+                    .await
+            else {
+                return;
+            };
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(outcome) => this.monitor_report_end(vec![outcome], window, cx),
                 Err(_) => this.monitor_notify(
@@ -1393,8 +1442,9 @@ impl LyrelApp {
 
     fn monitor_host_row(
         &self,
-        host: HostId,
+        owner: EntityId,
         entry: &HostProcEntry,
+        selected: Option<ProcKey>,
         mono: gpui_kit::SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1402,7 +1452,7 @@ impl LyrelApp {
             pid: entry.pid,
             started: entry.started,
         };
-        let selected = self.monitor.host_selected == Some(key);
+        let selected = selected == Some(key);
         let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().sidebar;
         let muted = cx.theme().muted_foreground;
         let id = gpui_kit::SharedString::from(format!(
@@ -1419,9 +1469,7 @@ impl LyrelApp {
             format!("{:.1}%", entry.cpu_percent)
         };
         let mem_text = crate::core::proc::compact_bytes(entry.rss);
-        let pid = entry.pid;
         let name_for_menu = entry.name.clone();
-        let started = entry.started;
 
         use gpui_kit::component::menu::ContextMenuExt as _;
         let app = cx.entity().downgrade();
@@ -1438,27 +1486,17 @@ impl LyrelApp {
             .aria_selected(selected)
             .when(selected, |r| r.bg(gpui_kit::rgb(sf.selected)))
             .when(!selected, |r| r.hover(|s| s.bg(gpui_kit::rgb(sf.hover))))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.monitor.host_selected = Some(key);
-                cx.notify();
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_host_process(owner, key, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    this.monitor.host_selected = Some(key);
-                    cx.notify();
+                cx.listener(move |this, _, window, cx| {
+                    this.select_host_process(owner, key, window, cx);
                 }),
             )
-            .context_menu(move |menu, _window, cx| {
-                Self::monitor_host_row_menu(
-                    menu,
-                    &app,
-                    host,
-                    pid,
-                    name_for_menu.clone(),
-                    started,
-                    cx,
-                )
+            .context_menu(move |menu, _, _| {
+                Self::monitor_host_row_menu(menu, &app, owner, key, name_for_menu.clone())
             })
             .child(
                 div()

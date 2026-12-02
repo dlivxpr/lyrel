@@ -400,6 +400,75 @@ pub(crate) fn resolve_persisted_ssh_spec(
     }
 }
 
+/// A recovery uses the recorded route. A saved profile may now point at a
+/// different host, so only credentials matching the recorded hop are read.
+pub(crate) fn resolve_native_ssh_credentials(spec: &mut NativeSshSpec) {
+    let mut hop = spec;
+    loop {
+        hop.password = ssh_password(
+            &OsCredentialStore,
+            hop.auth_mode,
+            &hop.user,
+            &hop.host,
+            hop.port,
+        )
+        .or_else(|| {
+            (hop.user == crate::core::ssh_profile::login_user(""))
+                .then(|| ssh_password(&OsCredentialStore, hop.auth_mode, "", &hop.host, hop.port))
+                .flatten()
+        });
+        hop.key_passphrases =
+            ssh_key_passphrases(&OsCredentialStore, hop.auth_mode, &hop.identity_files);
+        match hop.jump.as_deref_mut() {
+            Some(jump) => hop = jump,
+            None => break,
+        }
+    }
+}
+
+fn ssh_password(
+    store: &dyn CredentialStore,
+    auth: SshAuthMode,
+    user: &str,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    if matches!(auth, SshAuthMode::Auto | SshAuthMode::Password) {
+        store.password_for(user, host, port).ok().flatten()
+    } else {
+        None
+    }
+}
+
+fn ssh_key_passphrases(
+    store: &dyn CredentialStore,
+    auth: SshAuthMode,
+    identity_files: &[String],
+) -> Option<HashMap<String, String>> {
+    if !matches!(auth, SshAuthMode::Auto | SshAuthMode::PublicKey) {
+        return None;
+    }
+    // Match the daemon's candidate paths, including its defaults (#484, #513).
+    let defaults;
+    let candidates = if identity_files.is_empty() {
+        defaults = crate::core::ssh_profile::default_identity_candidates();
+        &defaults
+    } else {
+        identity_files
+    };
+    let passphrases: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let passphrase = store
+                .passphrase_for_key(&key_account_from_contents(&bytes))
+                .ok()??;
+            Some((path.clone(), passphrase))
+        })
+        .collect();
+    (!passphrases.is_empty()).then_some(passphrases)
+}
+
 pub(crate) fn build_native_ssh_spec(
     profile: &SshProfile,
     profiles: &[SshProfile],
@@ -426,38 +495,9 @@ fn build_spec_inner(
 ) -> NativeSshSpec {
     let identity_files = profile.expanded_identity_files();
 
-    let password = if matches!(profile.auth, AuthMode::Auto | AuthMode::Password) {
-        store
-            .password_for(&profile.user, &profile.host, profile.port)
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-
-    let mut key_passphrases: HashMap<String, String> = HashMap::new();
-    if matches!(profile.auth, AuthMode::Auto | AuthMode::PublicKey) {
-        // Whichever list the daemon will actually offer (#484, #513): the
-        // profile's own files, or — only when it names none — the same
-        // `~/.ssh` defaults, from the one shared candidate list. The daemon
-        // looks passphrases up by the candidate string, so both sides must
-        // spell them identically.
-        let owned = identity_files.clone();
-        let probed = if owned.is_empty() {
-            crate::core::ssh_profile::default_identity_candidates()
-        } else {
-            owned
-        };
-        for path in &probed {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            let account = key_account_from_contents(&bytes);
-            if let Ok(Some(passphrase)) = store.passphrase_for_key(&account) {
-                key_passphrases.insert(path.clone(), passphrase);
-            }
-        }
-    }
+    let auth_mode = map_auth_mode(profile.auth);
+    let password = ssh_password(store, auth_mode, &profile.user, &profile.host, profile.port);
+    let key_passphrases = ssh_key_passphrases(store, auth_mode, &identity_files);
 
     let jump = profile
         .jump_host
@@ -482,11 +522,11 @@ fn build_spec_inner(
         host: profile.host.clone(),
         port: profile.port,
         user: crate::core::ssh_profile::login_user(&profile.user),
-        auth_mode: map_auth_mode(profile.auth),
+        auth_mode,
         identity_files,
         agent_forward: profile.agent_forward,
         password,
-        key_passphrases: (!key_passphrases.is_empty()).then_some(key_passphrases),
+        key_passphrases,
         proxy: map_proxy(profile),
         jump,
         forwards: profile.forwards.iter().map(map_forward).collect(),

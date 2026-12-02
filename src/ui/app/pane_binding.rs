@@ -563,4 +563,27 @@ impl LyrelApp {
         Self::watch_pending(&pending, window, cx);
         PaneSlot::Connecting(pending)
     }
+
+    pub(crate) fn recover_terminal_native(
+        font_size: f32,
+        owner: WorkspaceId,
+        remote_start_dir: Option<std::path::PathBuf>,
+        predecessor: Option<u64>,
+        spec: Box<crate::daemon::protocol::NativeSshSpec>,
+        window: &mut Window,
+        cx: &mut Context<LyrelApp>,
+    ) -> PaneSlot {
+        let pending = cx.new(|cx| {
+            crate::ui::pending_pane::PendingPane::native_ssh(
+                owner,
+                font_size,
+                remote_start_dir,
+                spec,
+                cx,
+            )
+            .recover_native(predecessor)
+        });
+        Self::watch_pending(&pending, window, cx);
+        PaneSlot::Connecting(pending)
+    }
 }

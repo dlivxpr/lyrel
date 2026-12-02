@@ -192,6 +192,31 @@ pub(crate) fn closed_tabs_link(
     }
 }
 
+/// Adopt the accepting connection's own deltas before `save_session` can
+/// diff the connecting panes against an out-of-date layout.
+pub(crate) fn note_reopened(
+    cx: &mut App,
+    owner: WorkspaceId,
+    host: HostId,
+    machine_ws: WorkspaceId,
+    at: usize,
+    reopened: lyrel_core::core::machine::ReopenedTab,
+) {
+    let active = LayoutDelta::ActiveTabChanged {
+        tab: reopened.tab.id,
+    };
+    let created = LayoutDelta::TabCreated {
+        at,
+        tab: reopened.tab,
+    };
+    if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
+        state.apply_delta(&created);
+        state.apply_delta(&active);
+    }
+    crate::ui::machine_mirror::MachineMirrors::note_reopened(cx, host, machine_ws, created, active);
+    crate::ui::machine_mirror::MachineMirrors::note_seeded_panes(cx, host, reopened.panes);
+}
+
 /// The tab a reopen answered, as the restore reads a tab: the same layout,
 /// each leaf carrying its old pane id for the new pane to open on the screen
 /// of, and the cwd, shell, SSH target and agent facts the machine kept for it.
@@ -228,12 +253,15 @@ pub(crate) fn newest_remembered_close(cx: &App, client_ws: WorkspaceId) -> Optio
     let machine_ws = tree_workspace_id(cx, client_ws);
     let ws = machine.workspaces.iter().find(|w| w.id == machine_ws)?;
     let now = crate::ui::home::now_secs();
-    let ttl = lyrel_core::core::machine::CLOSED_TAB_TTL.as_secs();
+    let eligible = |c: &&lyrel_core::core::machine::ClosedTab| {
+        lyrel_core::core::machine::operations::closed_tab_is_retained(c, now)
+    };
     let entry = ws
         .closed
         .iter()
-        .rev()
-        .find(|c| now.saturating_sub(c.closed_at) < ttl)?;
+        .filter(eligible)
+        .find(|c| c.reopening_since.is_some())
+        .or_else(|| ws.closed.iter().rev().find(eligible))?;
     Some(closed_session_tab(&entry.tab, &machine.panes))
 }
 
@@ -2229,6 +2257,8 @@ mod tests {
         shell_pane.cwd = Some("/srv".into());
         let reopened = ReopenedTab {
             tab: tab.clone(),
+            attempt: uuid::Uuid::nil(),
+            position: Some(0),
             closed_at: 1,
             panes: vec![shell_pane, agent_pane],
         };

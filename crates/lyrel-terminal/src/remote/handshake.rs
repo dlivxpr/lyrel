@@ -248,6 +248,27 @@ impl PaneHandshake {
         cell_h: u16,
         pane_id: u64,
     ) -> anyhow::Result<RemoteTerminal> {
+        Self::attach(route, size, cell_w, cell_h, pane_id, None)
+    }
+
+    pub fn attach_native_ssh(
+        size: TermSize,
+        cell_w: u16,
+        cell_h: u16,
+        pane_id: u64,
+        spec: &NativeSshSpec,
+    ) -> anyhow::Result<RemoteTerminal> {
+        Self::attach(&PaneRoute::Local, size, cell_w, cell_h, pane_id, Some(spec))
+    }
+
+    fn attach(
+        route: &PaneRoute,
+        size: TermSize,
+        cell_w: u16,
+        cell_h: u16,
+        pane_id: u64,
+        native: Option<&NativeSshSpec>,
+    ) -> anyhow::Result<RemoteTerminal> {
         let Self {
             mut stream,
             images,
@@ -258,7 +279,10 @@ impl PaneHandshake {
         ClientMsg::Attach {
             pane_id,
             size: win,
-            allow_remote_clipboard_write: route.allow_remote_clipboard_write(),
+            allow_remote_clipboard_write: native.map_or_else(
+                || route.allow_remote_clipboard_write(),
+                |spec| spec.remote_clipboard_write,
+            ),
         }
         .encode(&mut stream)?;
         let buffered = attach_reply_prefix_with_images(
@@ -271,11 +295,19 @@ impl PaneHandshake {
             stream,
             size,
             buffered,
-            PtySource::for_route(route),
+            if native.is_some() {
+                PtySource::Raw
+            } else {
+                PtySource::for_route(route)
+            },
             true,
             images,
             Some(version),
         )?;
+        if let Some(spec) = native {
+            term.ssh_endpoint = Some((spec.host.clone(), spec.port));
+            term.ssh_user = Some(spec.user.clone());
+        }
         term.connection.finish_spawn(route.clone(), None);
         Ok(term)
     }
@@ -322,13 +354,27 @@ impl PaneHandshake {
         cell_h: u16,
         remote_start_dir: Option<PathBuf>,
         spec: Box<NativeSshSpec>,
+        restore: Option<RestoreFrom>,
     ) -> anyhow::Result<(RemoteTerminal, u64)> {
+        if restore.is_none() {
+            return Self::spawn_native_ssh_once(
+                size,
+                cell_w,
+                cell_h,
+                remote_start_dir,
+                spec,
+                None,
+                false,
+            );
+        }
         match Self::spawn_native_ssh_once(
             size,
             cell_w,
             cell_h,
             remote_start_dir.clone(),
             spec.clone(),
+            restore.clone(),
+            false,
         ) {
             Err(first_err) if daemon_disconnected_before_spawn_reply(&first_err) => {
                 log::warn!(
@@ -339,11 +385,8 @@ impl PaneHandshake {
                         "daemon disconnected before SpawnNativeSsh reply ({first_err}); recovery failed: {restart_err}"
                     ));
                 }
-                Self::spawn_native_ssh_once(size, cell_w, cell_h, remote_start_dir, spec).map_err(|second_err| {
-                    anyhow::anyhow!(
-                        "daemon disconnected before SpawnNativeSsh reply ({first_err}); recovery attempted but it still failed: {second_err}"
-                    )
-                })
+                Self::spawn_native_ssh_once(size, cell_w, cell_h, remote_start_dir, spec, restore, true)
+                    .map_err(|second_err| anyhow::anyhow!("daemon disconnected before SpawnNativeSsh reply ({first_err}); reopen retry failed: {second_err:#}"))
             }
             other => other,
         }
@@ -355,6 +398,8 @@ impl PaneHandshake {
         cell_h: u16,
         remote_start_dir: Option<PathBuf>,
         spec: Box<NativeSshSpec>,
+        restore: Option<RestoreFrom>,
+        reopen_retry: bool,
     ) -> anyhow::Result<(RemoteTerminal, u64)> {
         let Self {
             mut stream,
@@ -370,6 +415,8 @@ impl PaneHandshake {
             cwd: remote_start_dir,
             size: win,
             spec,
+            restore,
+            reopen_retry,
         }
         .encode(&mut stream)?;
         // Native SSH is always dialled through the local daemon, whatever the

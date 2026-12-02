@@ -42,7 +42,7 @@ fn replacing_a_dead_pane_rebinds_the_leaf_and_spends_the_record() {
     let restarted = MachineStore::open(dir.path().join(MACHINE_FILE));
     let (_sub, heard) = recorded(&restarted);
     restarted
-        .pane_replace(ws.id, 7, seed(42, "/work"), None)
+        .pane_replace(ws.id, 7, seed(42, "/work"), None, |_, _| Ok(()))
         .unwrap();
 
     assert_eq!(

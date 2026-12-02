@@ -35,6 +35,7 @@ pub fn two_workspace_machine() -> Machine {
         attachment: None,
         groups: Default::default(),
         closed: Vec::new(),
+        accepted_reopen: None,
         foreign_view: None,
     };
     let web = Workspace {
@@ -54,6 +55,7 @@ pub fn two_workspace_machine() -> Machine {
         attachment: None,
         groups: Default::default(),
         closed: Vec::new(),
+        accepted_reopen: None,
         foreign_view: None,
     };
     let record = |id: u64, cwd: &str| PaneRecord {
@@ -65,6 +67,7 @@ pub fn two_workspace_machine() -> Machine {
         agent: None,
         shell: None,
         live: true,
+        reopening: false,
     };
     Machine {
         workspaces: vec![api, web],

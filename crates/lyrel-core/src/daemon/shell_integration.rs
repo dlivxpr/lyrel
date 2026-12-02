@@ -1451,9 +1451,8 @@ pub mod remote {
     /// before the user's shell is exec'd, so a redialled pane comes back where
     /// it was instead of in the login directory. It rides in the bootstrap
     /// rather than being typed at the prompt so it never shows on screen or
-    /// lands in history, and a directory that has gone away since fails the
-    /// `cd` quietly and leaves the session in the login directory, exactly as
-    /// if nothing had been asked.
+    /// lands in history. If the directory is gone, the remote shell reports
+    /// the failed directory change before opening at its usual location.
     ///
     /// The `cd` is the script's first line, ahead of the rc staging: a
     /// relative `$TMPDIR` then resolves against one directory for every line
@@ -1489,16 +1488,14 @@ pub mod remote {
         (dir.starts_with('/') && !dir.contains('\0')).then_some(dir)
     }
 
-    /// `builtin`, so a `cd` wrapper defined in a file the `-c` shell already
-    /// read (`.zshenv`, fish's `config.fish`) cannot print, prompt or refuse;
-    /// `--`, so no directory name is ever taken for an option.
+    /// Bypass user-defined `cd` wrappers and treat the path as a literal.
     fn cd_line(shell: RemoteShell, dir: &str) -> String {
         let quoted = match shell {
             RemoteShell::Zsh | RemoteShell::Bash => shell_quote(dir),
             RemoteShell::Fish => fish_quote(dir),
             RemoteShell::PowerShell => unreachable!("PowerShell moves with Set-Location"),
         };
-        format!("builtin cd -- {quoted} 2>/dev/null\n")
+        format!("builtin cd -- {quoted}\n")
     }
 
     /// The command the host's default PowerShell runs: start a second,
@@ -1517,8 +1514,7 @@ pub mod remote {
     /// the Win32 command line untouched, where a literal would be at the
     /// mercy of sshd's quoting — which puts it after the profile: a profile
     /// that moves somewhere is overruled for a redialled pane, which is the
-    /// point of asking for a directory at all. One that has gone away fails
-    /// quietly into wherever the profile left the session.
+    /// point of asking for a directory at all. A failed move is reported.
     fn powershell_bootstrap(exe: &str, start_dir: Option<&str>) -> String {
         let build = |dir: Option<&str>| {
             let mut script = dir.map(set_location_line).unwrap_or_default();
@@ -1575,15 +1571,9 @@ pub mod remote {
         (named(server) && named(share)).then_some(unc)
     }
 
-    /// `-LiteralPath`, so brackets and `*` in a directory name are only
-    /// characters; a directory that is gone is caught rather than reported,
-    /// and `Stop` makes sure it is catchable — without it, a missing path is a
-    /// non-terminating error that prints straight past the `try`.
+    /// Treat brackets and glob characters literally and report failures.
     fn set_location_line(dir: &str) -> String {
-        format!(
-            "try {{ Set-Location -LiteralPath {} -ErrorAction Stop }} catch {{ }}\n",
-            ps_quote(dir)
-        )
+        format!("Set-Location -LiteralPath {}\n", ps_quote(dir))
     }
 
     /// PowerShell single-quoting. PowerShell takes the typographic single
@@ -1854,22 +1844,22 @@ fi
         const AWKWARD_DIR: &str = r"/srv/my service/it's \n $HOME";
 
         #[test]
-        fn a_start_dir_opens_every_bootstrap_with_one_quiet_cd() {
+        fn a_start_dir_opens_every_bootstrap_with_one_cd() {
             for (shell, path, expected) in [
                 (
                     RemoteShell::Zsh,
                     "/bin/zsh",
-                    r"builtin cd -- '/srv/my service/it'\''s \n $HOME' 2>/dev/null",
+                    r"builtin cd -- '/srv/my service/it'\''s \n $HOME'",
                 ),
                 (
                     RemoteShell::Bash,
                     "/bin/bash",
-                    r"builtin cd -- '/srv/my service/it'\''s \n $HOME' 2>/dev/null",
+                    r"builtin cd -- '/srv/my service/it'\''s \n $HOME'",
                 ),
                 (
                     RemoteShell::Fish,
                     "/usr/bin/fish",
-                    r"builtin cd -- '/srv/my service/it\'s \\n $HOME' 2>/dev/null",
+                    r"builtin cd -- '/srv/my service/it\'s \\n $HOME'",
                 ),
             ] {
                 let script = bootstrap_command(shell, path, Some(AWKWARD_DIR));
@@ -1933,7 +1923,7 @@ fi
 
         #[cfg(unix)]
         #[test]
-        fn a_real_shell_lands_in_the_start_dir_and_falls_back_home_without_a_word() {
+        fn a_real_shell_lands_in_the_start_dir_and_reports_a_missing_directory() {
             let root = tempfile::tempdir().expect("tempdir");
             // Canonical, so `pwd` has no symlinked `/var` to disagree about.
             let root = root.path().canonicalize().expect("canonical tempdir");
@@ -1967,11 +1957,7 @@ fi
                     home.to_str().unwrap(),
                     "{bin} left the login directory for a directory that is gone"
                 );
-                assert!(
-                    out.stderr.is_empty(),
-                    "{bin} complained about the missing directory: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                assert!(String::from_utf8_lossy(&out.stderr).contains("gone since"));
             }
         }
 
@@ -2197,8 +2183,7 @@ fi
             let (first, rest) = body.split_once('\n').unwrap();
             assert_eq!(
                 first,
-                "try { Set-Location -LiteralPath 'C:/Users/ann/it''s ‘‘quoted’’ $HOME' \
-                 -ErrorAction Stop } catch { }"
+                "Set-Location -LiteralPath 'C:/Users/ann/it''s ‘‘quoted’’ $HOME'"
             );
             assert_eq!(rest, compact_powershell(POWERSHELL_INTEGRATION));
 
@@ -2322,11 +2307,11 @@ fi
             assert_eq!(out.status.code(), Some(7), "{stdout}\n{stderr}");
         }
 
-        /// The start directory line in a real pwsh: it lands in a directory
-        /// that is there, and says nothing and stays put for one that is gone.
+        /// A real pwsh enters an existing directory and names a missing one
+        /// in its error while leaving the shell in the login directory.
         #[cfg(unix)]
         #[test]
-        fn a_real_pwsh_lands_in_the_start_dir_and_stays_quiet_without_it() {
+        fn a_real_pwsh_lands_in_the_start_dir_and_reports_a_missing_dir() {
             let root = tempfile::tempdir().expect("tempdir");
             let root = root.path().canonicalize().expect("canonical tempdir");
             let home = root.join("home");
@@ -2351,11 +2336,13 @@ fi
                     String::from_utf8_lossy(&out.stdout).trim_end(),
                     want.to_str().unwrap()
                 );
-                assert!(
-                    out.stderr.is_empty(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if dir == &missing {
+                    assert!(stderr.contains(missing.to_str().unwrap()), "{stderr}");
+                    assert!(stderr.contains("Set-Location"), "{stderr}");
+                } else {
+                    assert!(stderr.is_empty(), "{stderr}");
+                }
             }
         }
     }

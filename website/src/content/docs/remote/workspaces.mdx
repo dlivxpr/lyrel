@@ -6,6 +6,7 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { remoteServerName } from '../../../lib/documented-protocol.mjs';
 
 普通 SSH 窗格只运行远端 Shell；**远程工作区**让远端 `lyrel-server` 提供整个工作区。文件和仓库留在原机器，不会自动同步到桌面。
 
@@ -24,14 +25,14 @@ import { Aside } from '@astrojs/starlight/components';
 
 | 项目 | 说明 |
 |---|---|
-| Unix／WSL | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
-| Windows OpenSSH | 用户 `AppData\Local\lyrel\bin\` 下的 server 与配套 ConPTY |
+| Unix／WSL | <code>{'~/.local/share/lyrel/bin/' + remoteServerName}</code> |
+| Windows OpenSSH | 用户目录下的 <code>{'AppData\\Local\\lyrel\\bin\\' + remoteServerName + '.exe'}</code> 与配套 ConPTY |
 | 权限 | 安装到用户目录，无需 sudo |
 | 支持主机 | Linux x86-64／aarch64、Apple 芯片 macOS、x64 Windows OpenSSH |
 
 优先使用客户端随包资产；缺少时才从本项目对应 Release 下载。下载和上传必须校验 SHA-256 与实际 control／pane 协议，缺包或校验失败会停止，不选择其他平台资产。
 
-当前组合为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
+应用版本与 IPC 版本独立演进。本文档对应构建的版本组合见[协议参考](/developers/protocol/#current-versions)。
 
 <a id="reattaching"></a>
 ## 重连与接管

@@ -231,6 +231,7 @@ pub struct LyrelApp {
     /// `ui::theme::replay_window_backdrop_on_scale_change`.
     _bounds_watch: Subscription,
     _git_status_watch: Subscription,
+    _diff_scm_watch: Subscription,
     _pane_liveness_watch: Subscription,
     _caffeine_watch: Subscription,
     _appearance_watch: Subscription,
@@ -598,7 +599,13 @@ impl LyrelApp {
 
     pub(crate) fn detach_workspace(&self, cx: &mut App) {
         self.save_session(cx);
-        session_lifecycle::depart_window(self.workspace, &self.tabs, WindowDeparture::Close, cx);
+        session_lifecycle::depart_window(
+            self.workspace,
+            &self.tabs,
+            &self.session,
+            WindowDeparture::Close,
+            cx,
+        );
     }
 
     /// Opens a second window, on a workspace of its own.
@@ -739,7 +746,13 @@ impl LyrelApp {
         if !self.tabs.is_empty() {
             self.save_session(cx);
         }
-        session_lifecycle::depart_window(previous, &self.tabs, WindowDeparture::Switch, cx);
+        session_lifecycle::depart_window(
+            previous,
+            &self.tabs,
+            &self.session,
+            WindowDeparture::Switch,
+            cx,
+        );
 
         let claimed = WorkspaceStore::claim(cx, id);
         crate::ui::windows::WindowRegistry::rebind(cx, previous, claimed);
@@ -822,69 +835,128 @@ impl LyrelApp {
         cx.notify();
     }
 
-    /// ⌘⇧T. Asks the machine first, where it keeps closed tabs: that list
-    /// outlives this window and the app, and holds every close the machine
-    /// took. The window's own list is what is left when the machine keeps none
-    /// — an older daemon or remote server — or has nothing more to give; it
-    /// only ever fills while the machine could not take a close.
+    /// Ask the machine to accept the saved layout before any replacement pane
+    /// starts. Only a workspace with no daemon entry uses the window's list.
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session.begin_reopen() {
+            return;
+        }
         let Some((client, machine_ws)) = crate::ui::tree_sync::closed_tabs_link(cx, self.workspace)
         else {
+            self.session.finish_reopen();
             self.reopen_closed_here(window, cx);
             return;
         };
+        let owner = self.workspace;
+        let host = WorkspaceStore::host_of(cx, owner);
+        let insert_at = self.new_tab_insert_at(cx);
         cx.spawn_in(window, async move |this, cx| {
+            let finish_client = client.clone();
             // The close being undone may still be queued for the machine.
             // Asking before it lands would reopen the tab closed before it.
             for _ in 0..REOPEN_SETTLE_POLLS {
                 let settled = this
                     .update(cx, |app, cx| {
-                        crate::ui::tree_sync::tree_ops_settled(cx, app.workspace)
+                        (app.workspace == owner)
+                            .then(|| crate::ui::tree_sync::tree_ops_settled(cx, owner))
                     })
-                    .unwrap_or(true);
+                    .ok()
+                    .flatten();
+                let Some(settled) = settled else {
+                    let _ = this.update(cx, |app, _| app.session.finish_reopen());
+                    return;
+                };
                 if settled {
                     break;
                 }
                 cx.background_executor().timer(REOPEN_SETTLE_POLL).await;
             }
-            let answer = cx
-                .background_executor()
-                .spawn(async move {
-                    client.call(lyrel_core::daemon::control::ControlRequest::TabReopen {
-                        workspace: machine_ws,
-                        tab: None,
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                use lyrel_core::daemon::control::ReplyOk;
+            let Some(answer) = lyrel_ui_base::host_ops::off_thread(move || {
+                use lyrel_core::daemon::control::{ControlRequest, ReplyOk};
+                let selected = match client.call(ControlRequest::TabReopen {
+                    workspace: machine_ws,
+                    tab: None,
+                })? {
+                    ReplyOk::ReopenedTab(Some(reopened)) => reopened,
+                    ReplyOk::ReopenedTab(None) => return Ok(None),
+                    other => {
+                        return Err(std::io::Error::other(format!(
+                            "TabReopen answered {other:?}"
+                        )));
+                    }
+                };
+                match client.call(ControlRequest::TabAcceptReopen {
+                    workspace: machine_ws,
+                    tab: selected.tab.id,
+                    attempt: selected.attempt,
+                    at: insert_at as u64,
+                })? {
+                    ReplyOk::ReopenedTab(Some(reopened)) => Ok(Some(reopened)),
+                    other => Err(std::io::Error::other(format!(
+                        "TabAcceptReopen answered {other:?}"
+                    ))),
+                }
+            })
+            .await
+            else {
+                let _ = this.update(cx, |app, _| app.session.finish_reopen());
+                return;
+            };
+            let applied = this.update_in(cx, |app, window, cx| {
+                if app.workspace != owner || WorkspaceStore::host_of(cx, owner) != host {
+                    return None;
+                }
                 match answer {
-                    Ok(ReplyOk::ReopenedTab(Some(reopened))) => {
-                        let host = WorkspaceStore::host_of(cx, app.workspace);
-                        crate::ui::machine_mirror::MachineMirrors::note_reopened(
-                            cx,
-                            host,
-                            machine_ws,
-                            reopened.tab.id,
-                        );
-                        let st = crate::ui::tree_sync::session_tab_from_reopened(&reopened);
-                        if let Err(st) = app.put_back_closed_tab(st, window, cx) {
-                            // The entry is off the machine's list now; keep it
-                            // here so another ⌘⇧T can try it again.
-                            app.session.remember_close(*st);
+                    Ok(Some(reopened)) => {
+                        let attempt = reopened.attempt;
+                        let existing = app.tabs.iter().position(|tab| tab.id() == reopened.tab.id);
+                        if let Some(ix) = existing {
+                            app.remember_active_pane(window, cx);
+                            app.maximized = None;
+                            app.tabs.select(ix);
+                            app.focus_active(window, cx);
+                            cx.notify();
+                            return Some(attempt);
                         }
+                        let at = reopened.position.unwrap_or(insert_at as u64) as usize;
+                        let at = at.min(app.tabs.len());
+                        let st = crate::ui::tree_sync::session_tab_from_reopened(&reopened);
+                        crate::ui::tree_sync::note_reopened(
+                            cx, owner, host, machine_ws, at, *reopened,
+                        );
+                        return app
+                            .put_back_closed_tab(st, at, window, cx)
+                            .ok()
+                            .map(|()| attempt);
                     }
-                    Ok(ReplyOk::ReopenedTab(None)) => app.reopen_closed_here(window, cx),
-                    Ok(other) => {
-                        log::warn!("the machine answered TabReopen with {other:?}");
-                        app.reopen_closed_here(window, cx);
-                    }
-                    Err(e) => {
-                        log::warn!("could not ask the machine for a closed tab ({e})");
-                        app.reopen_closed_here(window, cx);
+                    Ok(None) => app.reopen_closed_here(window, cx),
+                    Err(error) => {
+                        log::warn!("could not reopen a closed tab: {error}");
+                        window.notify_app(
+                            crate::ui::notification_history::Notification::error(t(
+                                L10nKey::AppReopenTabFailed,
+                            )),
+                            cx,
+                        );
                     }
                 }
+                None
             });
+            if let Ok(Some(attempt)) = applied {
+                let finished = lyrel_ui_base::host_ops::off_thread(move || {
+                    finish_client.call(
+                        lyrel_core::daemon::control::ControlRequest::TabFinishReopen {
+                            workspace: machine_ws,
+                            attempt,
+                        },
+                    )
+                })
+                .await;
+                if let Some(Err(error)) = finished {
+                    log::warn!("could not confirm delivery of reopened tab: {error}");
+                }
+            }
+            let _ = this.update(cx, |app, _| app.session.finish_reopen());
         })
         .detach();
     }
@@ -893,7 +965,8 @@ impl LyrelApp {
         let Some(st) = self.session.take_closed() else {
             return;
         };
-        if let Err(st) = self.put_back_closed_tab(st, window, cx) {
+        let at = self.new_tab_insert_at(cx);
+        if let Err(st) = self.put_back_closed_tab(st, at, window, cx) {
             self.session.remember_close(*st);
         }
     }
@@ -905,6 +978,7 @@ impl LyrelApp {
     fn put_back_closed_tab(
         &mut self,
         st: SessionTab,
+        insert_at: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), Box<SessionTab>> {
@@ -924,7 +998,6 @@ impl LyrelApp {
             };
         self.remember_active_pane(window, cx);
         self.maximized = None;
-        let insert_at = self.new_tab_insert_at(cx);
         self.tabs.insert(insert_at, tab);
         self.tabs.select(insert_at);
         self.focus_active(window, cx);

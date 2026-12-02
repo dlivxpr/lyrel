@@ -39,6 +39,8 @@ fn native_pane(fixture: &native_fixture::NativeSshFixture) -> NativePane {
         cwd: None,
         size: native_fixture::win_size(),
         spec: Box::new(fixture.spec()),
+        restore: None,
+        reopen_retry: false,
     }
     .encode(&mut stream)
     .unwrap();

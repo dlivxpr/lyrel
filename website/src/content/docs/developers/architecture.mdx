@@ -5,6 +5,8 @@ sidebar:
   order: 2
 ---
 
+import { controlVersion, paneVersion, remoteServerName } from '../../../lib/documented-protocol.mjs';
+
 Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon 管理本机或远端会话；窗口关闭不结束 daemon 持有的进程。
 
 ## Workspace 分层
@@ -72,10 +74,10 @@ GUI 通过 `HostOps` 把阻塞 Host 操作放到工作线程；daemon 使用 std
 
 | 协议 | 当前版本 | 用途 |
 |---|---:|---|
-| control | 25 | Host 操作、机器树、文件／Git、会话操作与预览请求 |
-| pane | 20 | 创建／附着、输入输出、图形、进度与终端状态 |
+| control | {controlVersion} | Host 操作、机器树、文件／Git、会话操作与预览请求 |
+| pane | {paneVersion} | 创建／附着、输入输出、图形、进度与终端状态 |
 
-当前远端 server 名为 `lyrel-server-c25p20`。应用版本与 IPC 版本独立演进。
+当前远端 server 名为 <code>{remoteServerName}</code>。应用版本与 IPC 版本独立演进。版本协商与 Windows 文件名见[协议参考](/developers/protocol/#current-versions)。
 
 增删 control wire 变体须提升 `CONTROL_VERSION`；可忽略字段通过 feature 协商。pane 先协商版本与图形容量，再创建或附着会话。工作区接管与 pane 输入控制权是不同权限，observer 始终只读。
 

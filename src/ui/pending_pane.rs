@@ -53,7 +53,6 @@ pub struct PendingPane {
     /// [`PendingPane::next_auto_retry`].
     auto_retries: u32,
     attach_only: bool,
-    attach_spec: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
     launch_agent: Option<crate::core::cli_agent::CLIAgent>,
     /// `run_on_land` is already scoped by the session operation; type it as-is.
     prepared_launch: bool,
@@ -154,7 +153,6 @@ impl PendingPane {
             creation: creation::Creation::default(),
             auto_retries: 0,
             attach_only: false,
-            attach_spec: None,
             launch_agent: None,
             prepared_launch: false,
             history_prepared: None,
@@ -166,7 +164,14 @@ impl PendingPane {
         spec: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
     ) -> Self {
         self.attach_only = true;
-        self.attach_spec = spec;
+        if let Some(spec) = spec {
+            self.machine = spec
+                .display_name
+                .clone()
+                .unwrap_or_else(|| spec.host.clone())
+                .into();
+            self = self.native(Box::new(spec.without_secrets()));
+        }
         self
     }
 
@@ -285,10 +290,7 @@ impl PendingPane {
             cwd: self.spawn.working_directory.clone(),
             pane_id: self.spawn.restore_pane,
             shell: self.spawn.shell.clone(),
-            ssh_spec: self
-                .creation
-                .ssh_spec()
-                .or_else(|| self.attach_spec.clone()),
+            ssh_spec: self.creation.ssh_spec(),
             agent: self.spawn.agent,
             agent_session_id: self.spawn.agent_session_id.clone(),
             agent_launch_argv: self.spawn.agent_launch_argv.clone(),

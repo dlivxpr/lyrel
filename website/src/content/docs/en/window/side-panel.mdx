@@ -40,6 +40,7 @@ Browse supported agent histories by directory, search titles, and resume convers
 Inspect the current pane's process tree and its host's resource metrics. Filter by process name or PID, expand branches, and sort siblings by CPU or memory.
 
 Terminating a process lists the targets and requires confirmation. macOS and some native-SSH views are read-only. Unavailable metrics explain why rather than displaying a fabricated zero.
+When the host reconnects, Activity Monitor clears the whole-host process selection, waits for a fresh list, and invalidates any pending confirmation for that list.
 
 <a id="files"></a>
 ## Files

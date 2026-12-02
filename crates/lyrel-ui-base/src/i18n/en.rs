@@ -1950,6 +1950,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SshPromptTypeYesToOverride => "Type \"yes\" to enable Override.",
         L10nKey::EditorCantOpen => "Could not open {path}: {e}",
         L10nKey::EditorCantRead => "Could not read {path}: {e}",
+        L10nKey::EditorReloadFailed => "Could not reload {name}",
+        L10nKey::EditorReloadVersionChanged => {
+            "The file changed during reload. Try reloading again."
+        }
+        L10nKey::EditorReloadVersionUnavailable => {
+            "The host could not verify the file version. Use Save As to keep a copy of your edits."
+        }
         L10nKey::EditorNotUtf8 => "\"{path}\" is not valid UTF-8",
         L10nKey::EditorSaveFailed => "Could not save {name}",
         L10nKey::EditorUnsavedChanges => "\"{name}\" has unsaved changes",
@@ -3421,6 +3428,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffPictureReplaced => "Replaced",
         L10nKey::PendingConnecting => "Connecting to {machine}…",
         L10nKey::PendingUnreachable => "Could not reach {machine}",
+        L10nKey::PendingAttachFailed => {
+            "Could not reattach to pane {pane}. It may still be running. Use Try Again to reconnect."
+        }
         L10nKey::WorktreePromptNeedsName => "The worktree needs a name",
         L10nKey::WorktreePromptTitle => "New Worktree",
         L10nKey::WorktreePromptName => "Worktree Name",

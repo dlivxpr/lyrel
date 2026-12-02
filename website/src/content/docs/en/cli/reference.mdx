@@ -42,7 +42,7 @@ A control client uses `PaneSetPresentation { workspace, pane, pip, fallback, res
 `PanePark { workspace, pane, restore }` to park, and `PaneRestore { workspace, pane, fallback }` to restore.
 Normal operations pass `restore: None`; when a tree is rebuilt during sync, the saved original-relationship record is carried along so the pre-hide restore position is not overwritten.
 Restore targets only the selected pane: the original split relationship wins, then the current valid neighbor; with no tiled panes it fills the area.
-A pane parked from PiP restores as tiled and does not automatically re-enter PiP. Versions with the daemon must match (control 16, pane still 7).
+A pane parked from PiP restores as tiled and does not automatically re-enter PiP.
 
 Parking and restore relationships persist and broadcast with the owning machine's layout; card previews, hover, and keyboard focus exist only locally in the GUI
 and never change CLI targets. An exited process does not come back to life on Restore; a stale restore request for a closed pane fails —
@@ -320,6 +320,8 @@ Same as `server status`: pid, uptime, pane count, dialect versions,
 build info, and socket path. The JSON is the `ServerStatus` object itself
 (`pid`, `uptime_secs`, `panes`, `control_version`,
 `protocol_version`, `build`, `socket`).
+
+`control_version` and `protocol_version` report the running daemon's control and pane versions, respectively. Compare them with the [documented build's protocol versions](/en/developers/protocol/#current-versions).
 
 <a id="lyrel-doctor"></a>
 ### `lyrel doctor`

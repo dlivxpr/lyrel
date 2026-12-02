@@ -36,12 +36,20 @@ use super::status_cache::GitStatusCache;
 
 /// One process-wide scalar, not a tombstone per visited repository. Both a
 /// new subscription lifetime and a refresh receive a never-reused identity.
+static NEXT_REFRESH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A probe can capture this before Git resolves its repository root, then
+/// compare it to the resolved repository's epoch when the result arrives.
+pub(crate) fn refresh_epoch_watermark() -> u64 {
+    NEXT_REFRESH_EPOCH.load(Ordering::Relaxed) - 1
+}
+
 fn next_refresh_epoch() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-        next.checked_add(1)
-    })
-    .expect("SCM refresh identities exhausted")
+    NEXT_REFRESH_EPOCH
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .expect("SCM refresh identities exhausted")
 }
 
 /// How many network operations one (host, repository) pair may have in flight.
