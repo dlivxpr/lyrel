@@ -713,3 +713,92 @@ fn a_colour_snapshot_is_replayed_without_its_original_ring_bytes() {
         Some([0x10, 0x11, 0x12])
     );
 }
+
+#[test]
+fn viewport_attach_subscriber_receives_checkpoint_and_sequenced_output_while_legacy_observer_keeps_snapshot()
+ {
+    let mut st = test_state(true);
+    let mut initial = Vec::new();
+    for i in 0..2000 {
+        initial.extend_from_slice(format!("history-line-{i:04}\r\n").as_bytes());
+    }
+    record_output(&mut st, &initial);
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel();
+    let ctrl_gate = OutputGate::new();
+    let epoch = super::super::attach_subscriber_with_features(
+        &mut st,
+        ctrl_tx,
+        &ctrl_gate,
+        false,
+        super::super::AttachFeatures {
+            viewport_attach: true,
+            ..Default::default()
+        },
+    );
+
+    let (obs_tx, obs_rx) = mpsc::channel();
+    let obs_gate = Arc::new(OutputGate::new());
+    observe_subscriber(&mut st, obs_tx, obs_gate, false, false);
+
+    let ctrl_msgs = drain(&ctrl_rx);
+    let cp = ctrl_msgs
+        .iter()
+        .find_map(|m| match m {
+            DaemonMsg::ViewportCheckpoint(cp) => Some(cp.clone()),
+            _ => None,
+        })
+        .expect("viewport-attach controller receives ViewportCheckpoint");
+    assert!(cp.has_history);
+    assert_eq!(cp.checkpoint_seq, initial.len() as u64);
+    assert!(cp.byte_len() < initial.len());
+    assert!(
+        !ctrl_msgs
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::Snapshot(_))),
+        "viewport-attach controller does not receive legacy Snapshot"
+    );
+
+    let obs_msgs = drain(&obs_rx);
+    assert!(
+        obs_msgs.iter().any(|m| matches!(m, DaemonMsg::Snapshot(_))),
+        "legacy observer still receives full Snapshot"
+    );
+    assert!(
+        !obs_msgs
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::ViewportCheckpoint(_))),
+        "legacy observer never receives ViewportCheckpoint"
+    );
+
+    // Live output fans out as OutputSeq to controller and Output to legacy observer.
+    let live = b"live-after-checkpoint\r\n";
+    record_output(&mut st, live);
+    fan_out_output(&mut st, live, Vec::new(), &ctrl_gate);
+
+    let ctrl_live = drain(&ctrl_rx);
+    assert!(matches!(
+        ctrl_live.as_slice(),
+        [DaemonMsg::OutputSeq { seq, bytes }]
+            if *seq == (initial.len() + live.len()) as u64 && bytes == live
+    ));
+    let obs_live = drain(&obs_rx);
+    assert!(matches!(
+        obs_live.as_slice(),
+        [DaemonMsg::Output(bytes)] if bytes == live
+    ));
+
+    // History page request serves older pages newest-first and charges gate.
+    let before_gate = ctrl_gate.queued_bytes();
+    let page = st.ring.history_page(cp.viewport_start_seq, 8192, &st.modes);
+    assert!(
+        st.subscriptions
+            .send_controller_history_page(epoch, page.clone(), &ctrl_gate)
+    );
+    assert_eq!(
+        ctrl_gate.queued_bytes(),
+        before_gate + super::gated_len(&DaemonMsg::HistoryPage(page.clone())) as i64
+    );
+    let page_msgs = drain(&ctrl_rx);
+    assert_eq!(page_msgs, vec![DaemonMsg::HistoryPage(page)]);
+}

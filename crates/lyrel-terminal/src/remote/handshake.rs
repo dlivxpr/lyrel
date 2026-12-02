@@ -39,6 +39,9 @@ impl PaneHandshake {
         let mut stream = connect_routed(route)?;
         let version = Self::negotiate_pane_protocol(&mut stream, attach_reply_wait(route))?;
         Self::require_pane_colors(&version)?;
+        if version.has_feature(lyrel_core::daemon::protocol::FEATURE_VIEWPORT_ATTACH) {
+            ClientMsg::SubscribeViewportAttach.encode(&mut stream)?;
+        }
         let images = crate::images::ImageStore::new();
         images.set_cell_metrics(cell_w, cell_h);
         Self::send_graphics_capacity(&mut stream, &images)?;
@@ -331,6 +334,9 @@ impl PaneHandshake {
         let mut stream = connect_routed(route)?;
         let version = Self::negotiate_pane_protocol(&mut stream, attach_reply_wait(route))?;
         Self::require_pane_colors(&version)?;
+        if version.has_feature(lyrel_core::daemon::protocol::FEATURE_VIEWPORT_ATTACH) {
+            ClientMsg::SubscribeViewportAttach.encode(&mut stream)?;
+        }
 
         Self::send_graphics_capacity(&mut stream, &images)?;
         ClientMsg::Attach {
