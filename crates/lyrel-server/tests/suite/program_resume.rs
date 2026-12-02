@@ -821,15 +821,22 @@ if (idx !== -1 && args[idx + 1]) {{
     )
     .unwrap();
 
-    let canonical_project_dir =
-        std::fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
+    let mut allowed_dirs = vec![format!("\"{}\"", toml_escaped(&project_dir))];
+    if let Ok(canon) = std::fs::canonicalize(&project_dir) {
+        let canon_str = canon.to_string_lossy();
+        let stripped = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+        let entry = format!("\"{}\"", toml_escaped(std::path::Path::new(stripped)));
+        if !allowed_dirs.contains(&entry) {
+            allowed_dirs.push(entry);
+        }
+    }
     inst.write_rules(&format!(
         r#"
 version = 1
 
 [[rule]]
 program = "pi"
-allowed_dirs = ["{}"]
+allowed_dirs = [{}]
 excluded_subcommands = ["update", "config"]
 default_arg_action = "keep"
 
@@ -844,7 +851,7 @@ takes_value = true
 action = "drop"
 sensitive = true
 "#,
-        toml_escaped(&canonical_project_dir)
+        allowed_dirs.join(", ")
     ));
 
     let daemon1 = inst.start_with_extra_path(Some(&bin_dir));
