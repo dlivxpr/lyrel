@@ -22,6 +22,7 @@ pub(super) struct SessionParams {
     pub glyph_state: bool,
     pub glyph_render: bool,
     pub program_status: bool,
+    pub viewport_attach: bool,
 }
 
 struct Session {
@@ -146,6 +147,7 @@ pub(super) fn run(
                             pane_colors: params.pane_colors,
                             glyph_state: params.glyph_state,
                             program_status: params.program_status,
+                            viewport_attach: params.viewport_attach,
                             ..Default::default()
                         },
                     )?
@@ -160,6 +162,7 @@ pub(super) fn run(
                             glyph_state: params.glyph_state,
                             glyph_render: params.glyph_render,
                             program_status: params.program_status,
+                            viewport_attach: params.viewport_attach,
                         },
                     )?
                     .map(Attached::Controller)
@@ -199,6 +202,14 @@ pub(super) fn run(
         match session.attached.as_ref().unwrap() {
             Attached::Observer(id) => match message {
                 ClientMsg::Detach => break,
+                ClientMsg::HistoryPageRequest {
+                    before_seq,
+                    max_bytes,
+                } => {
+                    if !pane.send_observer_history_page(*id, before_seq, max_bytes) {
+                        break;
+                    }
+                }
                 ClientMsg::Input(_)
                 | ClientMsg::Resize(_)
                 | ClientMsg::ClearPresentation { .. }
@@ -223,6 +234,12 @@ pub(super) fn run(
                     ClientMsg::ClearPresentation { history } => pane.clear_presentation(history),
                     ClientMsg::GlyphQueryResult { token, cp, system } => {
                         pane.answer_glyph_query(*epoch, token, cp, system)
+                    }
+                    ClientMsg::HistoryPageRequest {
+                        before_seq,
+                        max_bytes,
+                    } => {
+                        pane.send_history_page(*epoch, before_seq, max_bytes);
                     }
                     ClientMsg::AuthResponse {
                         request_id,

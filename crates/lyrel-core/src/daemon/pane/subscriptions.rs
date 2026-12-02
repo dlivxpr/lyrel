@@ -8,11 +8,11 @@ use std::time::Duration;
 use super::GraphicsFrame;
 use super::facts::PaneFacts;
 use super::graphics_admission::{GraphicsAdmissionBroker, OfferSpec};
-use super::replay::{RING_CAP, ReplayRing};
+use super::replay::{DEFAULT_VIEWPORT_CHECKPOINT_BYTES, RING_CAP, ReplayRing};
 use crate::core::glyph_protocol::{GlyphFrame, GlyphSession};
 use crate::core::kitty_graphics::{GraphicsEffect, GraphicsState};
 use crate::core::term_modes::TerminalModes;
-use crate::daemon::protocol::{DaemonMsg, SshPhase, WinSize};
+use crate::daemon::protocol::{DaemonMsg, HistoryPage, SshPhase, WinSize};
 
 pub struct GraphicsReplayAdmission {
     endpoint: u64,
@@ -159,7 +159,11 @@ pub(crate) const OBSERVER_BEHIND: &str =
 /// stream or drops an observer that has nothing queued.
 pub(crate) fn gated_len(msg: &DaemonMsg) -> usize {
     match msg {
-        DaemonMsg::Output(b) | DaemonMsg::Snapshot(b) => b.len(),
+        DaemonMsg::Output(b) | DaemonMsg::Snapshot(b) | DaemonMsg::OutputSeq { bytes: b, .. } => {
+            b.len()
+        }
+        DaemonMsg::ViewportCheckpoint(cp) => cp.byte_len(),
+        DaemonMsg::HistoryPage(page) => page.byte_len(),
         // Lifted from the same PTY read as the output around them.
         DaemonMsg::Graphics(b) => b.len(),
         DaemonMsg::ClipboardWrite(b) => b.len(),
@@ -185,6 +189,8 @@ struct Observer {
     program: bool,
     /// Whether this observer receives retained and live image frames.
     graphics: bool,
+    /// This consumer opted in to viewport-first attach and sequenced output.
+    viewport_attach: bool,
 }
 
 pub(super) struct Subscriptions {
@@ -199,6 +205,8 @@ pub(super) struct Subscriptions {
     subscriber_glyph_render: bool,
     /// The controller opted in to the program-status projection.
     subscriber_program: bool,
+    /// The controller opted in to viewport-first attach and sequenced output.
+    subscriber_viewport_attach: bool,
     observers: Vec<Observer>,
     observer_seq: u64,
     allow_remote_clipboard_write: bool,
@@ -238,6 +246,8 @@ pub(super) struct SubscriberCaps {
     pub program: bool,
     /// This text observer explicitly requested `ReplayEnd` without image frames.
     pub replay_end: bool,
+    /// The consumer opted in to viewport-first attach, sequenced output, and history paging.
+    pub viewport_attach: bool,
 }
 
 /// A controller attach: who subscribes, the gate its output is charged to,
@@ -264,6 +274,7 @@ impl Subscriptions {
             subscriber_glyphs: false,
             subscriber_glyph_render: false,
             subscriber_program: false,
+            subscriber_viewport_attach: false,
             observers: Vec::new(),
             observer_seq: 0,
             allow_remote_clipboard_write: allow_clipboard,
@@ -463,6 +474,7 @@ impl Subscriptions {
         self.subscriber_glyphs = false;
         self.subscriber_glyph_render = false;
         self.subscriber_program = false;
+        self.subscriber_viewport_attach = false;
         self.subscriber_epoch += 1;
         self.prune_viewports(graphics);
     }
@@ -507,30 +519,111 @@ impl Subscriptions {
         }
     }
 
+    fn broadcast_output(
+        &mut self,
+        bytes: Vec<u8>,
+        end_seq: u64,
+        gate: &OutputGate,
+        graphics: &mut Option<GraphicsState>,
+    ) {
+        let len = bytes.len();
+        if let Some(sub) = &self.subscriber {
+            let msg = if self.subscriber_viewport_attach {
+                DaemonMsg::OutputSeq {
+                    seq: end_seq,
+                    bytes: bytes.clone(),
+                }
+            } else {
+                DaemonMsg::Output(bytes.clone())
+            };
+            if sub.send(msg).is_ok() {
+                gate.add(len);
+            }
+        }
+        self.observers.retain(|observer| {
+            let msg = if observer.viewport_attach {
+                DaemonMsg::OutputSeq {
+                    seq: end_seq,
+                    bytes: bytes.clone(),
+                }
+            } else {
+                DaemonMsg::Output(bytes.clone())
+            };
+            send_to_observer(observer, &msg, len)
+        });
+        self.prune_viewports(graphics);
+    }
+
+    pub(super) fn send_controller_history_page(
+        &self,
+        epoch: u64,
+        page: HistoryPage,
+        gate: &OutputGate,
+    ) -> bool {
+        if !self.controls(epoch) || !self.subscriber_viewport_attach {
+            return false;
+        }
+        let msg = DaemonMsg::HistoryPage(page);
+        let len = gated_len(&msg);
+        if self.tell_controller(msg) {
+            gate.add(len);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn send_observer_history_page(
+        &mut self,
+        id: u64,
+        page: HistoryPage,
+        graphics: &mut Option<GraphicsState>,
+    ) -> bool {
+        let msg = DaemonMsg::HistoryPage(page);
+        let len = gated_len(&msg);
+        let mut sent = false;
+        self.observers.retain(|observer| {
+            if observer.id != id {
+                return true;
+            }
+            if !observer.viewport_attach {
+                return true;
+            }
+            sent = send_to_observer(observer, &msg, len);
+            sent
+        });
+        self.prune_viewports(graphics);
+        sent
+    }
+
     pub(super) fn output(
         &mut self,
         bytes: &[u8],
         frames: Vec<GraphicsFrame>,
+        end_seq: u64,
         gate: &OutputGate,
         graphics: &mut Option<GraphicsState>,
     ) {
         if frames.is_empty() {
             if !bytes.is_empty() {
-                self.broadcast(
-                    DaemonMsg::Output(bytes.to_vec()),
-                    bytes.len(),
-                    gate,
-                    graphics,
-                );
+                self.broadcast_output(bytes.to_vec(), end_seq, gate, graphics);
             }
             return;
         }
+        let total_out: usize = frames
+            .iter()
+            .map(|frame| match frame {
+                GraphicsFrame::Output(chunk) => chunk.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut seq_cursor = end_seq.saturating_sub(total_out as u64);
         for frame in frames {
             match frame {
                 GraphicsFrame::Output(bytes) => {
                     if !bytes.is_empty() {
-                        let len = bytes.len();
-                        self.broadcast(DaemonMsg::Output(bytes), len, gate, graphics);
+                        seq_cursor = seq_cursor.saturating_add(bytes.len() as u64);
+                        self.broadcast_output(bytes, seq_cursor, gate, graphics);
                     }
                 }
                 GraphicsFrame::Graphics(packet) => {
@@ -566,6 +659,7 @@ impl Subscriptions {
         self.subscriber_glyphs = caps.glyphs;
         self.subscriber_glyph_render = caps.glyph_render;
         self.subscriber_program = caps.program;
+        self.subscriber_viewport_attach = caps.viewport_attach;
         attach.gate.reset();
         let epoch = self.subscriber_epoch;
         let (queued, complete) = replay_state(&replay, graphics.as_ref(), &subscriber, caps);
@@ -578,6 +672,7 @@ impl Subscriptions {
             self.subscriber_glyphs = false;
             self.subscriber_glyph_render = false;
             self.subscriber_program = false;
+            self.subscriber_viewport_attach = false;
             self.subscriber_epoch += 1;
         }
         self.prune_viewports(graphics);
@@ -605,6 +700,7 @@ impl Subscriptions {
                 colors: caps.colors,
                 program: caps.program,
                 graphics: !caps.replay_end,
+                viewport_attach: caps.viewport_attach,
             });
         }
         self.observer_seq
@@ -663,6 +759,7 @@ impl Subscriptions {
             self.subscriber_glyphs = false;
             self.subscriber_glyph_render = false;
             self.subscriber_program = false;
+            self.subscriber_viewport_attach = false;
             self.prune_viewports(graphics);
             self.allow_remote_clipboard_write = self.clipboard_write_from_spec.unwrap_or(false);
             gate.reset();
@@ -727,10 +824,17 @@ fn replay_state(
     // had behind the program) is painted into the alternate buffer, which has
     // no history to keep it and is left behind when the program exits. What
     // the ring carries always wins on its own terms.
-    if let Some(modes) = st.ring.replay_prelude(st.modes) {
-        send(DaemonMsg::Snapshot(modes));
+    if caps.viewport_attach {
+        send(DaemonMsg::ViewportCheckpoint(st.ring.viewport_checkpoint(
+            DEFAULT_VIEWPORT_CHECKPOINT_BYTES,
+            st.modes,
+        )));
+    } else {
+        if let Some(modes) = st.ring.replay_prelude(st.modes) {
+            send(DaemonMsg::Snapshot(modes));
+        }
+        st.ring.replay(&mut send);
     }
-    st.ring.replay(&mut send);
     if !caps.replay_end
         && let Some(graphics) = graphics
     {

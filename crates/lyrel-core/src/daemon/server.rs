@@ -939,6 +939,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
     let mut glyph_state = false;
     let mut glyph_render = false;
     let mut program_status = false;
+    let mut viewport_attach = false;
     loop {
         match first {
             ClientMsg::GraphicsCapacity {
@@ -994,6 +995,17 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 program_status = true;
+                first = ClientMsg::read(&mut read_stream)?;
+            }
+            ClientMsg::SubscribeViewportAttach => {
+                if !negotiated {
+                    DaemonMsg::Error(
+                        "pane protocol handshake required before viewport attach".into(),
+                    )
+                    .encode(&mut &write_stream)?;
+                    return Ok(());
+                }
+                viewport_attach = true;
                 first = ClientMsg::read(&mut read_stream)?;
             }
             other => {
@@ -1095,6 +1107,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     glyph_state,
                     glyph_render,
                     program_status,
+                    viewport_attach,
                 },
             )
         }
@@ -1160,6 +1173,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     glyph_state,
                     glyph_render,
                     program_status,
+                    viewport_attach,
                 },
             )
         }
@@ -1191,6 +1205,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                         glyph_state,
                         glyph_render,
                         program_status,
+                        viewport_attach,
                     },
                 )
             }
@@ -1238,6 +1253,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                         glyph_state,
                         glyph_render: false,
                         program_status,
+                        viewport_attach,
                     },
                     replay_end,
                 )
@@ -1558,6 +1574,7 @@ struct PublishOptions {
     glyph_state: bool,
     glyph_render: bool,
     program_status: bool,
+    viewport_attach: bool,
 }
 
 fn publish_spawn_with_glyphs(
@@ -1576,6 +1593,7 @@ fn publish_spawn_with_glyphs(
         glyph_state,
         glyph_render,
         program_status,
+        viewport_attach,
     } = options;
     let id = pane.id;
     let mut claim = provisional.then(|| UnclaimedSpawn {
@@ -1606,6 +1624,7 @@ fn publish_spawn_with_glyphs(
                 glyph_state,
                 glyph_render,
                 program_status,
+                viewport_attach,
             },
         );
     }
@@ -1614,13 +1633,16 @@ fn publish_spawn_with_glyphs(
     // resurrected in the persistent registry. Unclaimed panes never enter
     // handoff snapshots while their ownership connection is still pending.
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_permissions_colors_glyphs_and_program(
+    let epoch = pane.attach_with_features(
         tx,
-        allow_remote_clipboard_write,
-        pane_colors,
-        glyph_state,
-        glyph_render,
-        program_status,
+        crate::daemon::pane::AttachFeatures {
+            allow_remote_clipboard_write,
+            pane_colors,
+            glyph_state,
+            glyph_render,
+            program_status,
+            viewport_attach,
+        },
     );
     if pane.alive() {
         registry.insert(pane.clone());
@@ -1651,6 +1673,7 @@ fn stream_pane_with_attach(
         glyph_state,
         glyph_render,
         program_status,
+        viewport_attach,
     } = options;
     if let Some(endpoint) = graphics_endpoint {
         return graphics_session::run(
@@ -1668,17 +1691,21 @@ fn stream_pane_with_attach(
                 glyph_state,
                 glyph_render,
                 program_status,
+                viewport_attach,
             },
         );
     }
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_permissions_colors_glyphs_and_program(
+    let epoch = pane.attach_with_features(
         tx,
-        allow_remote_clipboard_write,
-        pane_colors,
-        glyph_state,
-        glyph_render,
-        program_status,
+        crate::daemon::pane::AttachFeatures {
+            allow_remote_clipboard_write,
+            pane_colors,
+            glyph_state,
+            glyph_render,
+            program_status,
+            viewport_attach,
+        },
     );
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
@@ -1698,6 +1725,7 @@ fn stream_pane(
         glyph_state,
         glyph_render,
         program_status,
+        viewport_attach,
     } = options;
     if let Some(endpoint) = graphics_endpoint {
         return graphics_session::run(
@@ -1715,17 +1743,21 @@ fn stream_pane(
                 glyph_state,
                 glyph_render,
                 program_status,
+                viewport_attach,
             },
         );
     }
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
-    let epoch = pane.attach_with_permissions_colors_glyphs_and_program(
+    let epoch = pane.attach_with_features(
         tx,
-        allow_remote_clipboard_write,
-        pane_colors,
-        glyph_state,
-        glyph_render,
-        program_status,
+        crate::daemon::pane::AttachFeatures {
+            allow_remote_clipboard_write,
+            pane_colors,
+            glyph_state,
+            glyph_render,
+            program_status,
+            viewport_attach,
+        },
     );
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
@@ -1778,6 +1810,7 @@ fn stream_observer(
         pane_colors,
         glyph_state,
         program_status,
+        viewport_attach,
         ..
     } = options;
     if let Some(endpoint) = graphics_endpoint {
@@ -1798,6 +1831,7 @@ fn stream_observer(
                 // answers `s`; it keeps no render credential at all.
                 glyph_render: false,
                 program_status,
+                viewport_attach,
             },
         );
     }
@@ -1816,6 +1850,7 @@ fn stream_observer(
             glyph_state,
             program_status,
             replay_end,
+            viewport_attach,
         },
     );
     let writer = spawn_writer(rx, write_stream, gate);
@@ -1824,6 +1859,7 @@ fn stream_observer(
         &mut read_stream,
         || !writer.is_finished(),
         |msg| pane.tell_observer(observer_id, msg),
+        |before_seq, max_bytes| pane.send_observer_history_page(observer_id, before_seq, max_bytes),
     );
 
     pane.unobserve(observer_id);
@@ -1835,6 +1871,7 @@ fn observe_loop<R: std::io::Read>(
     read_stream: &mut R,
     active: impl Fn() -> bool,
     mut refuse: impl FnMut(DaemonMsg) -> bool,
+    mut history_page: impl FnMut(u64, u32) -> bool,
 ) {
     let mut pending = Vec::new();
     while let Ok(Some(message)) = read_active_input(read_stream, &mut pending, &active) {
@@ -1843,6 +1880,14 @@ fn observe_loop<R: std::io::Read>(
                 if !refuse(DaemonMsg::Error(
                     "this connection is a read-only observer; attach to write".to_string(),
                 )) {
+                    break;
+                }
+            }
+            ClientMsg::HistoryPageRequest {
+                before_seq,
+                max_bytes,
+            } => {
+                if !history_page(before_seq, max_bytes) {
                     break;
                 }
             }
@@ -1898,6 +1943,15 @@ fn run_stream(
                     break 'conn;
                 }
                 pane.answer_glyph_query(epoch, token, cp, system);
+            }
+            ClientMsg::HistoryPageRequest {
+                before_seq,
+                max_bytes,
+            } => {
+                if !pane.controls(epoch) {
+                    break 'conn;
+                }
+                pane.send_history_page(epoch, before_seq, max_bytes);
             }
             ClientMsg::AuthResponse {
                 request_id,
@@ -2074,6 +2128,7 @@ mod tests {
             &mut std::io::Cursor::new(wire),
             || true,
             |m| tx.send(m).is_ok(),
+            |_, _| true,
         );
         drop(tx);
 
@@ -2102,6 +2157,7 @@ mod tests {
             &mut std::io::Cursor::new(Vec::<u8>::new()),
             || true,
             |m| tx.send(m).is_ok(),
+            |_, _| true,
         );
         drop(tx);
         assert!(rx.try_recv().is_err());
@@ -2498,6 +2554,7 @@ mod spawn_claim_tests {
                             glyph_state: false,
                             glyph_render: false,
                             program_status: false,
+                            viewport_attach: false,
                         },
                     )
                 })
@@ -2551,6 +2608,7 @@ mod spawn_claim_tests {
                         glyph_state: false,
                         glyph_render: false,
                         program_status: false,
+                        viewport_attach: false,
                     },
                 )
             })
@@ -2595,6 +2653,7 @@ mod spawn_claim_tests {
                         glyph_state: false,
                         glyph_render: false,
                         program_status: false,
+                        viewport_attach: false,
                     },
                 )
             })
@@ -2680,6 +2739,7 @@ mod spawn_claim_tests {
                     glyph_state: false,
                     glyph_render: false,
                     program_status: false,
+                    viewport_attach: false,
                 },
             )
         });

@@ -187,8 +187,9 @@ fn publish_graphics_effects(st: &mut PaneState, effects: Vec<GraphicsEffect>, ga
 }
 
 fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, gate: &OutputGate) {
+    let end_seq = st.ring.current_seq();
     st.subscriptions
-        .output(bytes, frames, gate, &mut st.graphics);
+        .output(bytes, frames, end_seq, gate, &mut st.graphics);
 }
 
 pub struct DaemonPane {
@@ -219,6 +220,7 @@ pub struct AttachFeatures {
     pub glyph_state: bool,
     pub glyph_render: bool,
     pub program_status: bool,
+    pub viewport_attach: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -227,6 +229,7 @@ pub struct ObserveFeatures {
     pub glyph_state: bool,
     pub program_status: bool,
     pub replay_end: bool,
+    pub viewport_attach: bool,
 }
 
 /// The launch half of [`DaemonPane::spawn`]: working directory, pty size and
@@ -585,6 +588,7 @@ impl DaemonPane {
                 glyph_state,
                 glyph_render,
                 program_status: false,
+                viewport_attach: false,
             },
         )
     }
@@ -617,6 +621,7 @@ impl DaemonPane {
                 glyph_render: features.glyph_render,
                 program: features.program_status,
                 replay_end: false,
+                viewport_attach: features.viewport_attach,
             },
         )
     }
@@ -667,6 +672,7 @@ impl DaemonPane {
                 glyph_render: false,
                 program: features.program_status,
                 replay_end: features.replay_end,
+                viewport_attach: features.viewport_attach,
             },
         )
     }
@@ -1292,6 +1298,24 @@ impl DaemonPane {
         glyph_render: bool,
         program_status: bool,
     ) -> u64 {
+        self.attach_with_features(
+            subscriber,
+            AttachFeatures {
+                allow_remote_clipboard_write,
+                pane_colors,
+                glyph_state,
+                glyph_render,
+                program_status,
+                viewport_attach: false,
+            },
+        )
+    }
+
+    pub fn attach_with_features(
+        &self,
+        subscriber: Sender<DaemonMsg>,
+        features: AttachFeatures,
+    ) -> u64 {
         // Asked before the state lock, not under it: the probe takes the pty
         // master's lock, and every other caller that holds both takes them in
         // this order.
@@ -1302,13 +1326,7 @@ impl DaemonPane {
             subscriber,
             &self.gate,
             foreground_command,
-            AttachFeatures {
-                allow_remote_clipboard_write,
-                pane_colors,
-                glyph_state,
-                glyph_render,
-                program_status,
-            },
+            features,
         );
         st.glyph_queries.clear();
         let nudge = redraw_nudge(
@@ -1321,6 +1339,40 @@ impl DaemonPane {
             self.nudge_redraw(transient);
         }
         epoch
+    }
+
+    /// Serve one newest-first history page to the active controller if it
+    /// controls `epoch` and opted into viewport-first attach.
+    pub fn send_history_page(&self, epoch: u64, before_seq: u64, max_bytes: u32) -> bool {
+        let st = self.state.lock().unwrap();
+        if !st.subscriptions.controls(epoch) {
+            return false;
+        }
+        let page = st
+            .ring
+            .history_page(before_seq, max_bytes as usize, &st.modes);
+        st.subscriptions
+            .send_controller_history_page(epoch, page, &self.gate)
+    }
+
+    /// Serve one newest-first history page to an observer that opted into
+    /// viewport-first attach.
+    pub fn send_observer_history_page(
+        &self,
+        observer_id: u64,
+        before_seq: u64,
+        max_bytes: u32,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let page = st
+            .ring
+            .history_page(before_seq, max_bytes as usize, &st.modes);
+        let PaneState {
+            subscriptions,
+            graphics,
+            ..
+        } = &mut *st;
+        subscriptions.send_observer_history_page(observer_id, page, graphics)
     }
 
     /// Whether a program other than the shell is in the foreground, for
@@ -1925,6 +1977,7 @@ fn attach_subscriber_with_permissions(
             glyph_state: false,
             glyph_render: false,
             program_status: false,
+            viewport_attach: false,
         },
     )
 }
@@ -1952,6 +2005,7 @@ fn attach_subscriber_with_features(
             glyph_render: features.glyph_render,
             program: features.program_status,
             replay_end: false,
+            viewport_attach: features.viewport_attach,
         },
     )
 }
@@ -1996,6 +2050,7 @@ fn observe_subscriber_with_features(
             glyph_render: false,
             program: features.program_status,
             replay_end: features.replay_end,
+            viewport_attach: features.viewport_attach,
         },
     )
 }

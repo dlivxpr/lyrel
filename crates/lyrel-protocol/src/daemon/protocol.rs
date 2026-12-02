@@ -266,6 +266,14 @@ pub const FEATURE_VALIDATED_TITLES: &str = "validated-titles";
 /// Older clients keep using `Observe`, which retains image delivery and has no boundary.
 pub const FEATURE_OBSERVER_REPLAY_END: &str = "observer-replay-end";
 
+/// The daemon can deliver an interactive viewport checkpoint first on attach or
+/// reconnect, stream live output with monotonic sequence numbers (`OutputSeq`),
+/// and serve bounded history pages newest-first on demand (`HistoryPageRequest`
+/// / `HistoryPage`). Both messages and frames are additive and gated on
+/// `ClientMsg::SubscribeViewportAttach`; older peers fall back to full-ring
+/// `Size`/`Snapshot`/`Output` replay.
+pub const FEATURE_VIEWPORT_ATTACH: &str = "viewport-attach";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonVersion {
     pub protocol: u32,
@@ -297,6 +305,7 @@ impl DaemonVersion {
             FEATURE_STATIC_SIXEL.to_string(),
             FEATURE_VALIDATED_TITLES.to_string(),
             FEATURE_OBSERVER_REPLAY_END.to_string(),
+            FEATURE_VIEWPORT_ATTACH.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -1358,6 +1367,17 @@ pub enum ClientMsg {
     /// every later live delta to this consumer; a peer that never sends it is
     /// never sent a frame kind its decoder cannot read.
     SubscribeProgramStatus,
+    /// Opt in to viewport-first attach checkpoints, sequenced live output
+    /// (`DaemonMsg::OutputSeq`), and on-demand newest-first history paging
+    /// (`HistoryPageRequest` / `DaemonMsg::HistoryPage`). Sent only after the
+    /// peer advertised `FEATURE_VIEWPORT_ATTACH`, before Spawn/Attach/Observe.
+    SubscribeViewportAttach,
+    /// Request one newest-first history page ending at `before_seq` (exclusive),
+    /// bounded by `max_bytes`. Only valid after `SubscribeViewportAttach`.
+    HistoryPageRequest {
+        before_seq: u64,
+        max_bytes: u32,
+    },
     /// Finite authority-side allowance, with optional per-resource grants from
     /// a rendering consumer's shared source and decoded-memory budgets.
     GraphicsCapacity {
@@ -1546,6 +1566,270 @@ pub struct ProgramNote {
     pub body: String,
 }
 
+/// One geometry-tagged byte slice inside a [`ViewportCheckpoint`] or [`HistoryPage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySegment {
+    pub size: WinSize,
+    pub bytes: Vec<u8>,
+}
+
+/// Initial interactive viewport checkpoint delivered to a consumer that opted
+/// into `FEATURE_VIEWPORT_ATTACH`. Covers `[viewport_start_seq, checkpoint_seq)`
+/// while older scrollback in `[oldest_seq, viewport_start_seq)` is filled
+/// newest-first in the background via [`ClientMsg::HistoryPageRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewportCheckpoint {
+    pub checkpoint_seq: u64,
+    pub viewport_start_seq: u64,
+    pub oldest_seq: u64,
+    pub size: WinSize,
+    pub prelude: Option<Vec<u8>>,
+    pub segments: Vec<HistorySegment>,
+    pub has_history: bool,
+}
+
+impl ViewportCheckpoint {
+    pub fn byte_len(&self) -> usize {
+        self.prelude.as_ref().map_or(0, Vec::len)
+            + self
+                .segments
+                .iter()
+                .map(|seg| seg.bytes.len())
+                .sum::<usize>()
+    }
+
+    fn encode_payload(&self) -> io::Result<Vec<u8>> {
+        let cap = 37
+            + self.prelude.as_ref().map_or(0, |p| 4 + p.len())
+            + self
+                .segments
+                .iter()
+                .map(|s| 12 + s.bytes.len())
+                .sum::<usize>();
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&self.checkpoint_seq.to_be_bytes());
+        out.extend_from_slice(&self.viewport_start_seq.to_be_bytes());
+        out.extend_from_slice(&self.oldest_seq.to_be_bytes());
+        encode_win_size(&mut out, self.size);
+        let flags = u8::from(self.has_history) | (u8::from(self.prelude.is_some()) << 1);
+        out.push(flags);
+        if let Some(prelude) = &self.prelude {
+            encode_bytes(&mut out, prelude)?;
+        }
+        encode_segments(&mut out, &self.segments)?;
+        Ok(out)
+    }
+
+    fn decode_payload(mut input: &[u8]) -> io::Result<Self> {
+        let checkpoint_seq = take_u64(&mut input)?;
+        let viewport_start_seq = take_u64(&mut input)?;
+        let oldest_seq = take_u64(&mut input)?;
+        let size = take_win_size(&mut input)?;
+        let flags = take_u8(&mut input)?;
+        if flags & !0b11 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown ViewportCheckpoint flags {flags:#x}"),
+            ));
+        }
+        let has_history = (flags & 0b01) != 0;
+        let prelude = if (flags & 0b10) != 0 {
+            Some(take_bytes(&mut input)?)
+        } else {
+            None
+        };
+        let segments = take_segments(&mut input)?;
+        if !input.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in ViewportCheckpoint payload",
+            ));
+        }
+        Ok(Self {
+            checkpoint_seq,
+            viewport_start_seq,
+            oldest_seq,
+            size,
+            prelude,
+            segments,
+            has_history,
+        })
+    }
+}
+
+/// One newest-first scrollback history page covering `[start_seq, end_seq)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub oldest_seq: u64,
+    pub segments: Vec<HistorySegment>,
+    pub prelude: Option<Vec<u8>>,
+    pub has_more: bool,
+}
+
+impl HistoryPage {
+    pub fn byte_len(&self) -> usize {
+        self.prelude.as_ref().map_or(0, Vec::len)
+            + self
+                .segments
+                .iter()
+                .map(|seg| seg.bytes.len())
+                .sum::<usize>()
+    }
+
+    fn encode_payload(&self) -> io::Result<Vec<u8>> {
+        let cap = 29
+            + self.prelude.as_ref().map_or(0, |p| 4 + p.len())
+            + self
+                .segments
+                .iter()
+                .map(|s| 12 + s.bytes.len())
+                .sum::<usize>();
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&self.start_seq.to_be_bytes());
+        out.extend_from_slice(&self.end_seq.to_be_bytes());
+        out.extend_from_slice(&self.oldest_seq.to_be_bytes());
+        let flags = u8::from(self.has_more) | (u8::from(self.prelude.is_some()) << 1);
+        out.push(flags);
+        if let Some(prelude) = &self.prelude {
+            encode_bytes(&mut out, prelude)?;
+        }
+        encode_segments(&mut out, &self.segments)?;
+        Ok(out)
+    }
+
+    fn decode_payload(mut input: &[u8]) -> io::Result<Self> {
+        let start_seq = take_u64(&mut input)?;
+        let end_seq = take_u64(&mut input)?;
+        let oldest_seq = take_u64(&mut input)?;
+        let flags = take_u8(&mut input)?;
+        if flags & !0b11 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown HistoryPage flags {flags:#x}"),
+            ));
+        }
+        let has_more = (flags & 0b01) != 0;
+        let prelude = if (flags & 0b10) != 0 {
+            Some(take_bytes(&mut input)?)
+        } else {
+            None
+        };
+        let segments = take_segments(&mut input)?;
+        if !input.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in HistoryPage payload",
+            ));
+        }
+        Ok(Self {
+            start_seq,
+            end_seq,
+            oldest_seq,
+            segments,
+            prelude,
+            has_more,
+        })
+    }
+}
+
+fn encode_win_size(out: &mut Vec<u8>, size: WinSize) {
+    out.extend_from_slice(&size.cols.to_be_bytes());
+    out.extend_from_slice(&size.rows.to_be_bytes());
+    out.extend_from_slice(&size.cell_w.to_be_bytes());
+    out.extend_from_slice(&size.cell_h.to_be_bytes());
+}
+
+fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "payload slice exceeds u32"))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn encode_segments(out: &mut Vec<u8>, segments: &[HistorySegment]) -> io::Result<()> {
+    let count = u32::try_from(segments.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment count exceeds u32"))?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for seg in segments {
+        encode_win_size(out, seg.size);
+        encode_bytes(out, &seg.bytes)?;
+    }
+    Ok(())
+}
+
+fn take_u8(input: &mut &[u8]) -> io::Result<u8> {
+    let (&first, rest) = input
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u8"))?;
+    *input = rest;
+    Ok(first)
+}
+
+fn take_u16(input: &mut &[u8]) -> io::Result<u16> {
+    let (head, rest) = input
+        .split_at_checked(2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u16"))?;
+    *input = rest;
+    Ok(u16::from_be_bytes([head[0], head[1]]))
+}
+
+fn take_u32(input: &mut &[u8]) -> io::Result<u32> {
+    let (head, rest) = input
+        .split_at_checked(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"))?;
+    *input = rest;
+    Ok(u32::from_be_bytes([head[0], head[1], head[2], head[3]]))
+}
+
+fn take_u64(input: &mut &[u8]) -> io::Result<u64> {
+    let (head, rest) = input
+        .split_at_checked(8)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u64"))?;
+    *input = rest;
+    Ok(u64::from_be_bytes([
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+    ]))
+}
+
+fn take_win_size(input: &mut &[u8]) -> io::Result<WinSize> {
+    Ok(WinSize {
+        cols: take_u16(input)?,
+        rows: take_u16(input)?,
+        cell_w: take_u16(input)?,
+        cell_h: take_u16(input)?,
+    })
+}
+
+fn take_bytes(input: &mut &[u8]) -> io::Result<Vec<u8>> {
+    let len = take_u32(input)? as usize;
+    let (head, rest) = input
+        .split_at_checked(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated byte slice"))?;
+    *input = rest;
+    Ok(head.to_vec())
+}
+
+fn take_segments(input: &mut &[u8]) -> io::Result<Vec<HistorySegment>> {
+    let count = take_u32(input)? as usize;
+    // Each segment needs at least 12 bytes (8 WinSize + 4 len).
+    if count > input.len() / 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "segment count exceeds payload length",
+        ));
+    }
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let size = take_win_size(input)?;
+        let bytes = take_bytes(input)?;
+        segments.push(HistorySegment { size, bytes });
+    }
+    Ok(segments)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonMsg {
     Spawned {
@@ -1553,6 +1837,16 @@ pub enum DaemonMsg {
     },
     Size(WinSize),
     Snapshot(Vec<u8>),
+    /// Interactive viewport checkpoint for `FEATURE_VIEWPORT_ATTACH` consumers.
+    ViewportCheckpoint(ViewportCheckpoint),
+    /// One background history page requested via `ClientMsg::HistoryPageRequest`.
+    HistoryPage(HistoryPage),
+    /// Sequenced live output chunk covering `[seq - bytes.len(), seq)`.
+    /// Sent to consumers that opted into `FEATURE_VIEWPORT_ATTACH`.
+    OutputSeq {
+        seq: u64,
+        bytes: Vec<u8>,
+    },
     /// Queued after initial text and session state, including prompt or exit state,
     /// before any live messages. Only sent to `ObserveWithReplayEnd` clients.
     ReplayEnd,
@@ -1683,6 +1977,8 @@ mod kind {
     /// The kind spaces are direction-scoped, so 75 is also the daemon frame.
     pub const SUBSCRIBE_PROGRAM_STATUS: u8 = 75;
     pub const OBSERVE_WITH_REPLAY_END: u8 = 77;
+    pub const SUBSCRIBE_VIEWPORT_ATTACH: u8 = 78;
+    pub const HISTORY_PAGE_REQUEST: u8 = 79;
     pub const DETACH: u8 = 5;
     pub const KILL: u8 = 6;
     pub const LIST: u8 = 7;
@@ -1750,6 +2046,9 @@ mod kind {
     pub const PROGRAM_STATUS: u8 = 75;
     pub const PROGRAM_NOTE: u8 = 76;
     pub const REPLAY_END: u8 = 77;
+    pub const VIEWPORT_CHECKPOINT: u8 = 78;
+    pub const HISTORY_PAGE: u8 = 79;
+    pub const OUTPUT_SEQ: u8 = 80;
 }
 
 pub fn write_frame<W: Write>(w: &mut W, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -1911,6 +2210,18 @@ impl ClientMsg {
             ClientMsg::SubscribeGlyphRender => write_frame(w, kind::SUBSCRIBE_GLYPH_RENDER, &[]),
             ClientMsg::SubscribeProgramStatus => {
                 write_frame(w, kind::SUBSCRIBE_PROGRAM_STATUS, &[])
+            }
+            ClientMsg::SubscribeViewportAttach => {
+                write_frame(w, kind::SUBSCRIBE_VIEWPORT_ATTACH, &[])
+            }
+            ClientMsg::HistoryPageRequest {
+                before_seq,
+                max_bytes,
+            } => {
+                let mut payload = [0u8; 12];
+                payload[..8].copy_from_slice(&before_seq.to_be_bytes());
+                payload[8..12].copy_from_slice(&max_bytes.to_be_bytes());
+                write_frame(w, kind::HISTORY_PAGE_REQUEST, &payload)
             }
             ClientMsg::Spawn {
                 cwd,
@@ -2083,6 +2394,22 @@ impl ClientMsg {
             kind::SUBSCRIBE_GLYPH_STATE => ClientMsg::SubscribeGlyphState,
             kind::SUBSCRIBE_GLYPH_RENDER => ClientMsg::SubscribeGlyphRender,
             kind::SUBSCRIBE_PROGRAM_STATUS => ClientMsg::SubscribeProgramStatus,
+            kind::SUBSCRIBE_VIEWPORT_ATTACH => ClientMsg::SubscribeViewportAttach,
+            kind::HISTORY_PAGE_REQUEST => {
+                let mut input = payload.as_slice();
+                let before_seq = take_u64(&mut input)?;
+                let max_bytes = take_u32(&mut input)?;
+                if !input.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing bytes in HistoryPageRequest payload",
+                    ));
+                }
+                ClientMsg::HistoryPageRequest {
+                    before_seq,
+                    max_bytes,
+                }
+            }
             kind::SPAWN => {
                 let (cwd, size) = from_json(&payload)?;
                 ClientMsg::Spawn {
@@ -2278,6 +2605,18 @@ impl DaemonMsg {
             DaemonMsg::Spawned { pane_id } => write_frame(w, kind::SPAWNED, &to_json(pane_id)?),
             DaemonMsg::Size(size) => write_frame(w, kind::SIZE, &to_json(size)?),
             DaemonMsg::Snapshot(bytes) => write_frame(w, kind::SNAPSHOT, bytes),
+            DaemonMsg::ViewportCheckpoint(cp) => {
+                write_frame(w, kind::VIEWPORT_CHECKPOINT, &cp.encode_payload()?)
+            }
+            DaemonMsg::HistoryPage(page) => {
+                write_frame(w, kind::HISTORY_PAGE, &page.encode_payload()?)
+            }
+            DaemonMsg::OutputSeq { seq, bytes } => {
+                let mut payload = Vec::with_capacity(8 + bytes.len());
+                payload.extend_from_slice(&seq.to_be_bytes());
+                payload.extend_from_slice(bytes);
+                write_frame(w, kind::OUTPUT_SEQ, &payload)
+            }
             DaemonMsg::ReplayEnd => write_frame(w, kind::REPLAY_END, &[]),
             DaemonMsg::Output(bytes) => write_frame(w, kind::OUTPUT, bytes),
             DaemonMsg::ProgramNote(note) => write_frame(w, kind::PROGRAM_NOTE, &to_json(note)?),
@@ -2365,6 +2704,18 @@ impl DaemonMsg {
             },
             kind::SIZE => DaemonMsg::Size(from_json(&payload)?),
             kind::SNAPSHOT => DaemonMsg::Snapshot(payload),
+            kind::VIEWPORT_CHECKPOINT => {
+                DaemonMsg::ViewportCheckpoint(ViewportCheckpoint::decode_payload(&payload)?)
+            }
+            kind::HISTORY_PAGE => DaemonMsg::HistoryPage(HistoryPage::decode_payload(&payload)?),
+            kind::OUTPUT_SEQ => {
+                let mut input = payload.as_slice();
+                let seq = take_u64(&mut input)?;
+                DaemonMsg::OutputSeq {
+                    seq,
+                    bytes: input.to_vec(),
+                }
+            }
             kind::REPLAY_END if payload.is_empty() => DaemonMsg::ReplayEnd,
             kind::OUTPUT => DaemonMsg::Output(payload),
             kind::PROGRAM_NOTE => DaemonMsg::ProgramNote(from_json(&payload)?),
@@ -3955,5 +4306,85 @@ mod tests {
             ClientMsg::SubscribePaneColors
         );
         assert!(DaemonVersion::current().has_feature(FEATURE_PANE_COLORS));
+    }
+
+    #[test]
+    fn viewport_attach_messages_round_trip_and_reject_malformed_payloads() {
+        assert!(DaemonVersion::current().has_feature(FEATURE_VIEWPORT_ATTACH));
+
+        let sub = ClientMsg::SubscribeViewportAttach;
+        let mut wire = Vec::new();
+        sub.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::SUBSCRIBE_VIEWPORT_ATTACH);
+        assert_eq!(ClientMsg::read(&mut &wire[..]).unwrap(), sub);
+
+        let req = ClientMsg::HistoryPageRequest {
+            before_seq: 968_000,
+            max_bytes: 65_536,
+        };
+        let mut wire = Vec::new();
+        req.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::HISTORY_PAGE_REQUEST);
+        assert_eq!(wire.len(), HEADER + 12);
+        assert_eq!(ClientMsg::read(&mut &wire[..]).unwrap(), req);
+        assert!(ClientMsg::from_frame(kind::HISTORY_PAGE_REQUEST, vec![0; 11]).is_err());
+        assert!(ClientMsg::from_frame(kind::HISTORY_PAGE_REQUEST, vec![0; 13]).is_err());
+
+        let cp = DaemonMsg::ViewportCheckpoint(ViewportCheckpoint {
+            checkpoint_seq: 1_000_000,
+            viewport_start_seq: 968_000,
+            oldest_seq: 12_345,
+            size: SIZE,
+            prelude: Some(b"\x1b[?2004h".to_vec()),
+            segments: vec![
+                HistorySegment {
+                    size: SIZE,
+                    bytes: b"viewport line 1\r\n".to_vec(),
+                },
+                HistorySegment {
+                    size: WinSize {
+                        cols: 120,
+                        rows: 40,
+                        cell_w: 8,
+                        cell_h: 16,
+                    },
+                    bytes: b"viewport line 2\r\n".to_vec(),
+                },
+            ],
+            has_history: true,
+        });
+        let mut wire = Vec::new();
+        cp.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::VIEWPORT_CHECKPOINT);
+        assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), cp);
+        assert!(DaemonMsg::from_frame(kind::VIEWPORT_CHECKPOINT, vec![0; 10]).is_err());
+
+        let page = DaemonMsg::HistoryPage(HistoryPage {
+            start_seq: 902_464,
+            end_seq: 968_000,
+            oldest_seq: 12_345,
+            segments: vec![HistorySegment {
+                size: SIZE,
+                bytes: b"older history\r\n".to_vec(),
+            }],
+            prelude: None,
+            has_more: true,
+        });
+        let mut wire = Vec::new();
+        page.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::HISTORY_PAGE);
+        assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), page);
+        assert!(DaemonMsg::from_frame(kind::HISTORY_PAGE, vec![0; 10]).is_err());
+
+        let out = DaemonMsg::OutputSeq {
+            seq: 1_000_005,
+            bytes: b"hello".to_vec(),
+        };
+        let mut wire = Vec::new();
+        out.encode(&mut wire).unwrap();
+        assert_eq!(wire[4], kind::OUTPUT_SEQ);
+        assert_eq!(wire.len(), HEADER + 8 + 5);
+        assert_eq!(DaemonMsg::read(&mut &wire[..]).unwrap(), out);
+        assert!(DaemonMsg::from_frame(kind::OUTPUT_SEQ, vec![0; 7]).is_err());
     }
 }
