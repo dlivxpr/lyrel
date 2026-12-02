@@ -118,7 +118,11 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569) and remote
 /// browser hand-off (`ControlRequest::BrowserOpen`, `ReplyOk::BrowserOpen`,
 /// `ControlEvent::BrowserOpen`, `browser-handoff-v1`, #573).
-pub const CONTROL_VERSION: u32 = 31;
+/// v32 adds daemon-owned pending-close retention and undo close
+/// (`TabClosePending`, `PaneClosePending`, `PendingCloseList`, `UndoClose`,
+/// `ReplyOk::{PendingClose, PendingCloses, UndoneClose}`, gated by
+/// `undo-close-v1`, #547).
+pub const CONTROL_VERSION: u32 = 32;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -323,6 +327,10 @@ pub mod feature {
     /// without it is never sent `BrowserOpen`; callers see an explicit
     /// unsupported error instead.
     pub const BROWSER_HANDOFF: &str = "browser-handoff-v1";
+    /// Daemon-owned 60-second pending-close retention and undo close for panes
+    /// and tabs (`TabClosePending`, `PaneClosePending`, `PendingCloseList`,
+    /// `UndoClose`, #547). Needs both a tree and panes.
+    pub const UNDO_CLOSE: &str = "undo-close-v1";
 }
 
 pub use crate::host::{
@@ -332,7 +340,8 @@ pub use crate::host::{
 pub use crate::core::shells::{DetectedShell, ShellInventory};
 
 pub use crate::core::machine::{
-    Axis, LayoutDelta, Machine, PaneSeed, ReopenedTab, Side, Tab, TabId,
+    Axis, LayoutDelta, Machine, PaneSeed, PendingClose, PendingCloseId, ReopenedTab, Side, Tab,
+    TabId, UndoneClose,
 };
 pub use crate::core::session::WorkspaceId;
 
@@ -677,6 +686,39 @@ pub enum ControlRequest {
         #[serde(default)]
         panes: Vec<u64>,
     },
+    /// Close a tab into the daemon's 60-second pending-close retention table
+    /// (#547): its processes stay alive so [`Self::UndoClose`] can restore the
+    /// same tab, layout, and PIDs. On expiry the daemon saves screens, stops
+    /// processes, and moves the tab into 24-hour closed-tab history.
+    /// Gated on [`feature::UNDO_CLOSE`].
+    TabClosePending {
+        workspace: WorkspaceId,
+        tab: TabId,
+        #[serde(default)]
+        panes: Vec<u64>,
+    },
+    /// Close a single pane into the daemon's 60-second pending-close retention
+    /// table (#547): its process stays alive so [`Self::UndoClose`] can restore
+    /// the same pane and PID in its original layout position.
+    /// Gated on [`feature::UNDO_CLOSE`].
+    PaneClosePending {
+        workspace: WorkspaceId,
+        pane: u64,
+    },
+    /// List active (non-expired) daemon-retained pending closes for a workspace
+    /// with freshly computed remaining milliseconds (#547).
+    /// Gated on [`feature::UNDO_CLOSE`].
+    PendingCloseList {
+        workspace: WorkspaceId,
+    },
+    /// Undo a daemon-retained pending close (by id, or newest in workspace)
+    /// while its retention window is still open (#547).
+    /// Gated on [`feature::UNDO_CLOSE`].
+    UndoClose {
+        workspace: WorkspaceId,
+        #[serde(default)]
+        id: Option<PendingCloseId>,
+    },
     /// Return the outstanding reopen, or reserve the named or most recent closed tab.
     /// Answers [`ReplyOk::ReopenedTab`] without releasing its layout or screens.
     /// Gated on [`feature::CLOSED_TABS`].
@@ -1000,6 +1042,10 @@ impl ControlRequest {
             | TabCreate { .. }
             | TabClose { .. }
             | TabCloseRemembered { .. }
+            | TabClosePending { .. }
+            | PaneClosePending { .. }
+            | PendingCloseList { .. }
+            | UndoClose { .. }
             | TabReopen { .. }
             | TabAcceptReopen { .. }
             | TabFinishReopen { .. }
@@ -1186,6 +1232,14 @@ pub enum ReplyOk {
     /// The answer to tab selection and acceptance. Selection returns `None`
     /// when the workspace has nothing left to reopen.
     ReopenedTab(Option<Box<ReopenedTab>>),
+    /// The answer to [`ControlRequest::TabClosePending`] and
+    /// [`ControlRequest::PaneClosePending`] (#547).
+    PendingClose(Box<PendingClose>),
+    /// The answer to [`ControlRequest::PendingCloseList`] (#547).
+    PendingCloses(Vec<PendingClose>),
+    /// The answer to [`ControlRequest::UndoClose`] (#547). `None` when no
+    /// unexpired pending close matches.
+    UndoneClose(Option<Box<UndoneClose>>),
     Panes(Vec<u64>),
     AgentStates(Vec<PaneAgentState>),
     PaneProcs(crate::daemon::protocol::PaneProcs),

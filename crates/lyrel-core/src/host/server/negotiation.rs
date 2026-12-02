@@ -96,6 +96,7 @@ pub(super) fn handshake<R: Read>(
         // The same pair for the same reason: a closed tab is an entry in the
         // tree *and* screens kept by whoever stops the panes.
         features.push(feature::CLOSED_TABS.to_string());
+        features.push(feature::UNDO_CLOSE.to_string());
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted

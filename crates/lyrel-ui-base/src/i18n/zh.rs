@@ -629,6 +629,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CloseTabsTitle => "关闭 {count} 个标签页？",
         L10nKey::CloseTabsBody => "里面的 shell 也会一并结束。",
         L10nKey::Keep => "保留",
+        L10nKey::TerminateNow => "立即终止",
         L10nKey::SettingsNavAppearance => "外观",
         L10nKey::SettingsNavToolbar => "工具栏",
         L10nKey::ToolbarTitleBar => "顶栏",

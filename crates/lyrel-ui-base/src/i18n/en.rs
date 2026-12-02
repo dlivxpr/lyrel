@@ -696,6 +696,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CloseTabsTitle => "Close {count} tabs?",
         L10nKey::CloseTabsBody => "The shells in them end too.",
         L10nKey::Keep => "Keep",
+        L10nKey::TerminateNow => "Terminate now",
         L10nKey::SettingsNavAppearance => "Appearance",
         L10nKey::SettingsNavToolbar => "Toolbar",
         L10nKey::ToolbarTitleBar => "Title bar",

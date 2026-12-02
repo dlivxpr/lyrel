@@ -14,7 +14,7 @@ fn next_epoch() -> u64 {
 
 use super::desired::DesiredTab;
 use super::reconcile::{SyncScope, WsMirror, diff, unaccounted};
-use super::{Adopt, Arrival, ChosenName, ParkedOpen, Retiring};
+use super::{Adopt, Arrival, ChosenName, ParkedOpen, Retiring, RetiringPane};
 use crate::core::group_key::WorkspaceGroups;
 use lyrel_core::core::machine::{LayoutDelta, PaneNode, Tab as TreeTab, TabId};
 use lyrel_core::daemon::control::ControlRequest;
@@ -44,8 +44,10 @@ pub(super) struct WindowSync {
     chosen_name: Option<ChosenName>,
     unsent_groups: Option<WorkspaceGroups>,
     retiring: Vec<Retiring>,
+    retiring_panes: Vec<RetiringPane>,
     closing: Vec<TabId>,
     retired: Vec<Retiring>,
+    retired_panes: Vec<RetiringPane>,
     said_why_empty: bool,
 }
 
@@ -69,8 +71,10 @@ impl Default for WindowSync {
             chosen_name: None,
             unsent_groups: None,
             retiring: Vec::new(),
+            retiring_panes: Vec::new(),
             closing: Vec::new(),
             retired: Vec::new(),
+            retired_panes: Vec::new(),
             said_why_empty: false,
         }
     }
@@ -91,6 +95,7 @@ pub(super) struct Batch {
     pub epoch: u64,
     pub ops: Vec<ControlRequest>,
     pub retired: Vec<Retiring>,
+    pub retired_panes: Vec<RetiringPane>,
 }
 
 pub(super) struct PrimeResult {
@@ -153,8 +158,10 @@ impl WindowSync {
         held.extend(missing);
         let mut ops = diff(machine_ws, mirror, desired, active, scope, &held);
         let sent = remember_closes(&mut ops, &mut self.retiring);
+        let sent_panes = remember_pane_closes(&mut ops, &mut self.retiring_panes);
         let remembered = sent.iter().map(|r| r.tab).collect();
         self.retired.extend(sent);
+        self.retired_panes.extend(sent_panes);
         if ops.is_empty() {
             return ProjectionResult::Waiting;
         }
@@ -172,6 +179,12 @@ impl WindowSync {
             && matches!(&self.sync, SyncPhase::Primed(mirror) if mirror.tabs.iter().any(|t| t.id == tab))
     }
 
+    pub(super) fn remembers_pane(&self, pane: u64) -> bool {
+        self.informed
+            && self.rehydrate.is_none()
+            && matches!(&self.sync, SyncPhase::Primed(mirror) if mirror.tabs.iter().any(|t| t.root.contains(pane)))
+    }
+
     pub(super) fn intend_close(&mut self, tab: TabId) {
         if !self.closing.contains(&tab) {
             self.closing.push(tab);
@@ -182,13 +195,25 @@ impl WindowSync {
         self.retiring.push(retiring);
     }
 
+    pub(super) fn retire_pane(&mut self, retiring: RetiringPane) {
+        self.retiring_panes.push(retiring);
+    }
+
     pub(super) fn withdraw_retirement(&mut self, tab: TabId) -> Option<Retiring> {
         let at = self.retiring.iter().position(|r| r.tab == tab)?;
         Some(self.retiring.remove(at))
     }
 
+    pub(super) fn withdraw_pane_retirement(&mut self, pane: u64) -> Option<RetiringPane> {
+        let at = self.retiring_panes.iter().position(|r| r.pane == pane)?;
+        Some(self.retiring_panes.remove(at))
+    }
+
     pub(super) fn is_settled(&self) -> bool {
-        !self.inflight && self.queue.is_empty() && self.retiring.is_empty()
+        !self.inflight
+            && self.queue.is_empty()
+            && self.retiring.is_empty()
+            && self.retiring_panes.is_empty()
     }
 
     pub(super) fn is_disposable(&self) -> bool {
@@ -216,10 +241,13 @@ impl WindowSync {
     }
 
     /// Withdraw queued closes, but never an issued batch's independently owned closes.
-    pub(super) fn discard_queue(&mut self) -> (Vec<ControlRequest>, Vec<Retiring>) {
+    pub(super) fn discard_queue(
+        &mut self,
+    ) -> (Vec<ControlRequest>, Vec<Retiring>, Vec<RetiringPane>) {
         (
             self.queue.drain(..).collect(),
             std::mem::take(&mut self.retired),
+            std::mem::take(&mut self.retired_panes),
         )
     }
 
@@ -232,6 +260,7 @@ impl WindowSync {
             epoch: self.epoch,
             ops: self.queue.drain(..).collect(),
             retired: std::mem::take(&mut self.retired),
+            retired_panes: std::mem::take(&mut self.retired_panes),
         })
     }
 
@@ -487,6 +516,16 @@ impl WindowSync {
     }
 
     #[cfg(test)]
+    pub(super) fn prime_ready_for_test(&mut self, tabs: Vec<TreeTab>) {
+        self.sync = SyncPhase::Primed(WsMirror {
+            tabs,
+            ..Default::default()
+        });
+        self.informed = true;
+        self.inflight = false;
+    }
+
+    #[cfg(test)]
     pub(super) fn queued_for_test(&self) -> Vec<ControlRequest> {
         self.queue.iter().cloned().collect()
     }
@@ -518,11 +557,38 @@ fn remember_closes(ops: &mut [ControlRequest], retiring: &mut Vec<Retiring>) -> 
             continue;
         };
         let retired = retiring.remove(at);
-        *op = ControlRequest::TabCloseRemembered {
-            workspace,
-            tab,
-            panes: retired.panes.clone(),
+        *op = if retired.pending {
+            ControlRequest::TabClosePending {
+                workspace,
+                tab,
+                panes: retired.panes.clone(),
+            }
+        } else {
+            ControlRequest::TabCloseRemembered {
+                workspace,
+                tab,
+                panes: retired.panes.clone(),
+            }
         };
+        sent.push(retired);
+    }
+    sent
+}
+
+fn remember_pane_closes(
+    ops: &mut [ControlRequest],
+    retiring: &mut Vec<RetiringPane>,
+) -> Vec<RetiringPane> {
+    let mut sent = Vec::new();
+    for op in ops.iter_mut() {
+        let ControlRequest::PaneClose { workspace, pane } = *op else {
+            continue;
+        };
+        let Some(at) = retiring.iter().position(|r| r.pane == pane) else {
+            continue;
+        };
+        let retired = retiring.remove(at);
+        *op = ControlRequest::PaneClosePending { workspace, pane };
         sent.push(retired);
     }
     sent

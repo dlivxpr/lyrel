@@ -449,6 +449,26 @@ pub struct LyrelApp {
 /// What a raised close question is about. Tabs are named by their id, not their
 /// index: a tab that exits on its own while the question is on screen shifts
 /// every index after it, and answering "Close" must not then end a bystander.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseConfirm {
+    /// Ask the user if `confirm_close` requires it; if accepted normally, retain in daemon.
+    Ask,
+    /// Already confirmed for normal close (retain in daemon pending-close when supported).
+    Retain,
+    /// Explicitly confirmed as "Terminate now" — bypass pending-close retention and kill immediately.
+    TerminateNow,
+}
+
+impl CloseConfirm {
+    fn is_confirmed(self) -> bool {
+        !matches!(self, Self::Ask)
+    }
+
+    fn terminate_now(self) -> bool {
+        matches!(self, Self::TerminateNow)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseTarget {
     Tab(lyrel_core::core::machine::TabId),
@@ -861,7 +881,14 @@ impl LyrelApp {
         let owner = self.workspace;
         let host = WorkspaceStore::host_of(cx, owner);
         let insert_at = self.new_tab_insert_at(cx);
+        let undo_supported = crate::ui::tree_sync::supports_undo_close_on(cx, owner);
         cx.spawn_in(window, async move |this, cx| {
+            enum ReopenAnswer {
+                Undone(Box<lyrel_core::core::machine::UndoneClose>),
+                History(Box<lyrel_core::core::machine::ReopenedTab>),
+                None,
+            }
+
             let finish_client = client.clone();
             // The close being undone may still be queued for the machine.
             // Asking before it lands would reopen the tab closed before it.
@@ -884,12 +911,28 @@ impl LyrelApp {
             }
             let Some(answer) = lyrel_ui_base::host_ops::off_thread(move || {
                 use lyrel_core::daemon::control::{ControlRequest, ReplyOk};
+                if undo_supported {
+                    match client.call(ControlRequest::UndoClose {
+                        workspace: machine_ws,
+                        id: None,
+                    })? {
+                        ReplyOk::UndoneClose(Some(undone)) => {
+                            return Ok(ReopenAnswer::Undone(undone));
+                        }
+                        ReplyOk::UndoneClose(None) => {}
+                        other => {
+                            return Err(std::io::Error::other(format!(
+                                "UndoClose answered {other:?}"
+                            )));
+                        }
+                    }
+                }
                 let selected = match client.call(ControlRequest::TabReopen {
                     workspace: machine_ws,
                     tab: None,
                 })? {
                     ReplyOk::ReopenedTab(Some(reopened)) => reopened,
-                    ReplyOk::ReopenedTab(None) => return Ok(None),
+                    ReplyOk::ReopenedTab(None) => return Ok(ReopenAnswer::None),
                     other => {
                         return Err(std::io::Error::other(format!(
                             "TabReopen answered {other:?}"
@@ -902,7 +945,7 @@ impl LyrelApp {
                     attempt: selected.attempt,
                     at: insert_at as u64,
                 })? {
-                    ReplyOk::ReopenedTab(Some(reopened)) => Ok(Some(reopened)),
+                    ReplyOk::ReopenedTab(Some(reopened)) => Ok(ReopenAnswer::History(reopened)),
                     other => Err(std::io::Error::other(format!(
                         "TabAcceptReopen answered {other:?}"
                     ))),
@@ -918,7 +961,11 @@ impl LyrelApp {
                     return None;
                 }
                 match answer {
-                    Ok(Some(reopened)) => {
+                    Ok(ReopenAnswer::Undone(undone)) => {
+                        app.apply_undone_close(*undone, owner, host, machine_ws, window, cx);
+                        return None;
+                    }
+                    Ok(ReopenAnswer::History(reopened)) => {
                         let attempt = reopened.attempt;
                         let existing = app.tabs.iter().position(|tab| tab.id() == reopened.tab.id);
                         if let Some(ix) = existing {
@@ -940,7 +987,7 @@ impl LyrelApp {
                             .ok()
                             .map(|()| attempt);
                     }
-                    Ok(None) => app.reopen_closed_here(window, cx),
+                    Ok(ReopenAnswer::None) => app.reopen_closed_here(window, cx),
                     Err(error) => {
                         log::warn!("could not reopen a closed tab: {error}");
                         window.notify_app(
@@ -980,6 +1027,100 @@ impl LyrelApp {
         if let Err(st) = self.put_back_closed_tab(st, at, window, cx) {
             self.session.remember_close(*st);
         }
+    }
+
+    fn apply_undone_close(
+        &mut self,
+        undone: lyrel_core::core::machine::UndoneClose,
+        owner: WorkspaceId,
+        host: HostId,
+        machine_ws: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use lyrel_core::core::machine::PendingCloseKind;
+
+        if let PendingCloseKind::Pane {
+            tab_id,
+            pane_id,
+            ref position,
+            ..
+        } = undone.entry.kind
+            && let Some(tab_idx) = self.tabs.iter().position(|t| t.id() == tab_id)
+        {
+            let snapshot = crate::ui::tree_sync::session_pane_from_record(pane_id, &undone.panes);
+            let pane_ws = self.window_workspace(cx);
+            if let Some(slot) = SessionRestore::reopen_pane(
+                pane_ws,
+                self.workspace,
+                self.font_size,
+                &snapshot,
+                window,
+                cx,
+            ) {
+                let target_entity = position
+                    .siblings()
+                    .iter()
+                    .find_map(|sib_id| {
+                        self.tabs[tab_idx]
+                            .pane
+                            .terminals()
+                            .into_iter()
+                            .find(|v| v.read(cx).pane_id == *sib_id)
+                            .map(|v| v.entity_id())
+                    })
+                    .or_else(|| self.tabs[tab_idx].pane.first_leaf().map(|l| l.entity_id()));
+                let axis = match position.axis() {
+                    lyrel_core::core::machine::Axis::Horizontal => gpui_kit::Axis::Horizontal,
+                    lyrel_core::core::machine::Axis::Vertical => gpui_kit::Axis::Vertical,
+                };
+                if let Some(anchor) = target_entity {
+                    let restored_leaf = slot.clone();
+                    if self.tabs[tab_idx]
+                        .pane
+                        .split_leaf(anchor, axis, position.first(), slot)
+                    {
+                        self.remember_active_pane(window, cx);
+                        self.maximized = None;
+                        self.tabs.select(tab_idx);
+                        crate::ui::tree_sync::note_undone_pane(
+                            cx,
+                            owner,
+                            host,
+                            machine_ws,
+                            undone.tab,
+                            undone.panes,
+                        );
+                        self.focus_leaf(&restored_leaf, window, cx);
+                        self.save_session(cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+
+        let existing = self.tabs.iter().position(|tab| tab.id() == undone.tab.id);
+        if let Some(ix) = existing {
+            self.remember_active_pane(window, cx);
+            self.maximized = None;
+            self.tabs.select(ix);
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let at = undone.tab_index.min(self.tabs.len());
+        let st = crate::ui::tree_sync::session_tab_from_undone(&undone);
+        crate::ui::tree_sync::note_undone_tab(
+            cx,
+            owner,
+            host,
+            machine_ws,
+            at,
+            undone.tab,
+            undone.panes,
+        );
+        let _ = self.put_back_closed_tab(st, at, window, cx);
     }
 
     /// Rebuild a closed tab and open it where a new tab would go. Every pane
@@ -2802,13 +2943,31 @@ impl LyrelApp {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_pane_inner(false, window, cx);
+        self.close_pane_with_mode(CloseConfirm::Ask, window, cx);
     }
 
     /// `confirmed` is set only by the answer to this pane's own close question,
     /// so it travels with the close rather than being read back off shared
     /// state a second, unrelated close could have overwritten.
     fn close_pane_inner(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_pane_with_mode(
+            if confirmed {
+                CloseConfirm::Retain
+            } else {
+                CloseConfirm::Ask
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn close_pane_with_mode(
+        &mut self,
+        mode: CloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let confirmed = mode.is_confirmed();
         let Some(slot) = self.tabs.get(self.tabs.active_index()).and_then(|tab| {
             tab.pane
                 .focused_leaf(window, cx)
@@ -2857,7 +3016,7 @@ impl LyrelApp {
             // asked about this very pane, so carry the answer across rather
             // than letting the tab re-derive the same reason and ask again.
             CloseOutcome::RemoveSelf => {
-                self.close_tab_inner(self.tabs.active_index(), confirmed, window, cx);
+                self.close_tab_with_mode(self.tabs.active_index(), mode, window, cx);
             }
             CloseOutcome::NotFound => {
                 let single = self
@@ -2865,24 +3024,52 @@ impl LyrelApp {
                     .get(self.tabs.active_index())
                     .is_some_and(|tab| tab.pane.leaves().len() <= 1);
                 if single {
-                    self.close_tab_inner(self.tabs.active_index(), confirmed, window, cx);
+                    self.close_tab_with_mode(self.tabs.active_index(), mode, window, cx);
                 }
             }
             CloseOutcome::Collapsed => {
+                let mut retained_pane: Option<u64> = None;
                 if let Some(leaf) = &focused {
-                    self.program_attention
-                        .forget(leaf.read(cx).program_source());
-                    Self::kill_pane_off_thread(
-                        leaf.read(cx).pane_route(),
-                        leaf.read(cx).pane_id,
-                        cx,
-                    );
+                    let view = leaf.read(cx);
+                    let pane_id = view.pane_id;
+                    let route = view.pane_route();
+                    let is_ssh = view.ssh_spec().is_some();
+                    self.program_attention.forget(view.program_source());
+                    let remote = WorkspaceStore::all(cx)
+                        .get(self.workspace)
+                        .is_some_and(|w| w.is_remote());
+                    let machine_held = !remote || !is_ssh;
+                    if !mode.terminate_now()
+                        && machine_held
+                        && crate::ui::tree_sync::retains_pending_pane(cx, self.workspace, pane_id)
+                    {
+                        crate::ui::tree_sync::retire_pane(
+                            cx,
+                            self.workspace,
+                            crate::ui::tree_sync::RetiringPane {
+                                pane: pane_id,
+                                route,
+                            },
+                        );
+                        retained_pane = Some(pane_id);
+                    } else {
+                        Self::kill_pane_off_thread(route, pane_id, cx);
+                    }
                 }
                 // A split pane went away with its agents; re-evaluate the hold.
                 crate::ui::caffeine::CaffeineState::agents_changed(cx);
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
                 self.focus_active(window, cx);
                 self.save_session(cx);
+                if let Some(pane_id) = retained_pane
+                    && let Some(unsent) = crate::ui::tree_sync::take_unsent_pane_retirement(
+                        cx,
+                        self.workspace,
+                        pane_id,
+                    )
+                {
+                    Self::kill_pane_off_thread(unsent.route, unsent.pane, cx);
+                }
                 cx.notify();
             }
         }
@@ -3838,7 +4025,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_inner(index, false, window, cx);
+        self.close_tab_with_mode(index, CloseConfirm::Ask, window, cx);
     }
 
     /// See [`Self::close_pane_inner`] for what `confirmed` carries.
@@ -3849,6 +4036,26 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_tab_with_mode(
+            index,
+            if confirmed {
+                CloseConfirm::Retain
+            } else {
+                CloseConfirm::Ask
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn close_tab_with_mode(
+        &mut self,
+        index: usize,
+        mode: CloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let confirmed = mode.is_confirmed();
         if index >= self.tabs.len() {
             return;
         }
@@ -3892,8 +4099,13 @@ impl LyrelApp {
         // and the machine stops the panes: a kill from here would drop the
         // screens a reopen restores from. That happens in the sync the
         // `save_session` below runs, once the tab is gone from the window.
+        // Selecting "Terminate now" bypasses pending-close retention and kills
+        // processes immediately (#547).
         crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
-        let remembered = crate::ui::tree_sync::remembers_closed_tab(cx, self.workspace, closing);
+        let pending = !mode.terminate_now()
+            && crate::ui::tree_sync::retains_pending_tab(cx, self.workspace, closing);
+        let remembered = !mode.terminate_now()
+            && (pending || crate::ui::tree_sync::remembers_closed_tab(cx, self.workspace, closing));
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
             .is_some_and(|w| w.is_remote());
@@ -3905,9 +4117,10 @@ impl LyrelApp {
                 route: lyrel_ui_base::route::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
                 ),
+                pending,
             };
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
-        } else {
+        } else if !mode.terminate_now() {
             self.session.remember_close(snapshot.clone());
         }
         for (pane, route) in match remembered {
@@ -4122,6 +4335,26 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_other_tabs_with_mode(
+            index,
+            if confirmed {
+                CloseConfirm::Retain
+            } else {
+                CloseConfirm::Ask
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn close_other_tabs_with_mode(
+        &mut self,
+        index: usize,
+        mode: CloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let confirmed = mode.is_confirmed();
         if index >= self.tabs.len() {
             return;
         }
@@ -4140,6 +4373,11 @@ impl LyrelApp {
         // deliberately does *not* skip merely busy tabs: on a working window
         // that is most of them, and a menu item that quietly closes nothing is
         // worse than one that closes what it says.
+        let tab_mode = if mode.terminate_now() {
+            CloseConfirm::TerminateNow
+        } else {
+            CloseConfirm::Retain
+        };
         for i in (0..self.tabs.len()).rev() {
             // Unsaved editor files are skipped the same way: a bulk close
             // cannot ask about them one tab at a time, and must not lose them.
@@ -4149,7 +4387,7 @@ impl LyrelApp {
             {
                 continue;
             }
-            self.close_tab_inner(i, true, window, cx);
+            self.close_tab_with_mode(i, tab_mode, window, cx);
         }
     }
 
@@ -4169,6 +4407,26 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_tabs_right_of_with_mode(
+            index,
+            if confirmed {
+                CloseConfirm::Retain
+            } else {
+                CloseConfirm::Ask
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn close_tabs_right_of_with_mode(
+        &mut self,
+        index: usize,
+        mode: CloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let confirmed = mode.is_confirmed();
         if !confirmed && let Some(tab) = self.tabs.get(index) {
             let count = self.bulk_closable((index + 1)..self.tabs.len(), cx).len();
             let from = CloseTarget::TabsRightOf(tab.id());
@@ -4177,11 +4435,16 @@ impl LyrelApp {
             }
         }
         // Same bargain as `close_other_tabs`.
+        let tab_mode = if mode.terminate_now() {
+            CloseConfirm::TerminateNow
+        } else {
+            CloseConfirm::Retain
+        };
         for i in ((index + 1)..self.tabs.len()).rev() {
             if self.tab_has_warn_ssh(i, cx) || !self.editor_unsaved_in_tab(i, cx).is_empty() {
                 continue;
             }
-            self.close_tab_inner(i, true, window, cx);
+            self.close_tab_with_mode(i, tab_mode, window, cx);
         }
     }
 
@@ -5616,43 +5879,48 @@ impl LyrelApp {
             PromptLevel::Warning,
             &title,
             Some(&body),
-            &crate::ui::confirm_answers(
-                t(lyrel_ui_base::i18n::L10nKey::Close),
-                t(lyrel_ui_base::i18n::L10nKey::Keep),
-            ),
+            &[
+                gpui_kit::PromptButton::ok(t(lyrel_ui_base::i18n::L10nKey::Close)),
+                gpui_kit::PromptButton::new(t(lyrel_ui_base::i18n::L10nKey::TerminateNow)),
+                gpui_kit::PromptButton::cancel(t(lyrel_ui_base::i18n::L10nKey::Keep)),
+            ],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            let close = matches!(answer.await, Ok(0));
+            let mode = match answer.await {
+                Ok(0) => Some(CloseConfirm::Retain),
+                Ok(1) => Some(CloseConfirm::TerminateNow),
+                _ => None,
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.close_prompt_open = false;
                 // Cancelled, or the window went away with the question open:
                 // either way the work carries on.
-                if !close {
+                let Some(mode) = mode else {
                     cx.notify();
                     return;
-                }
+                };
                 match target {
                     // The tab may have moved, or gone, while the question was
                     // up; find it by id and let it be if it is already closed.
                     CloseTarget::Tab(id) => {
                         if let Some(i) = this.tabs.iter().position(|t| t.id() == id) {
-                            this.close_tab_inner(i, true, window, cx);
+                            this.close_tab_with_mode(i, mode, window, cx);
                         }
                     }
                     CloseTarget::Pane(pane) => {
                         if this.focus_pane_command_target(pane, window, cx) {
-                            this.close_pane_inner(true, window, cx);
+                            this.close_pane_with_mode(mode, window, cx);
                         }
                     }
                     CloseTarget::OtherTabs(id) => {
                         if let Some(i) = this.tabs.iter().position(|t| t.id() == id) {
-                            this.close_other_tabs_inner(i, true, window, cx);
+                            this.close_other_tabs_with_mode(i, mode, window, cx);
                         }
                     }
                     CloseTarget::TabsRightOf(id) => {
                         if let Some(i) = this.tabs.iter().position(|t| t.id() == id) {
-                            this.close_tabs_right_of_inner(i, true, window, cx);
+                            this.close_tabs_right_of_with_mode(i, mode, window, cx);
                         }
                     }
                 }
@@ -6560,6 +6828,10 @@ mod tab_focus_memory_tests;
 #[cfg(test)]
 #[path = "session_lifecycle/tests_hibernate.rs"]
 mod hibernate_gpui_tests;
+
+#[cfg(test)]
+#[path = "session_lifecycle/tests_undo_close.rs"]
+mod undo_close_gpui_tests;
 
 #[cfg(test)]
 #[path = "tab/tests_menu.rs"]

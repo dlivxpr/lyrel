@@ -512,14 +512,14 @@ impl<K: Copy + Eq> PaneNode<K> {
         }
     }
 
-    fn first_other(&self, excluded: K) -> Option<K> {
+    pub fn first_other(&self, excluded: K) -> Option<K> {
         match self {
             Self::Leaf { pane } => (*pane != excluded).then_some(*pane),
             Self::Split { a, b, .. } => a.first_other(excluded).or_else(|| b.first_other(excluded)),
         }
     }
 
-    fn pip_relationship(&self, pane: K) -> PipPane<K> {
+    pub fn pip_relationship(&self, pane: K) -> PipPane<K> {
         match self {
             Self::Split { axis, ratio, a, b } => {
                 let (target, sibling, first) = if a.contains(pane) {

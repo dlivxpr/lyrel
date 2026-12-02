@@ -89,6 +89,39 @@ pub(crate) fn keeps_closed_tabs_on(cx: &App, client_ws: WorkspaceId) -> bool {
     }
 }
 
+/// Whether the machine holding `client_ws` supports daemon-owned 60-second
+/// pending-close retention and undo close (#547).
+pub(crate) fn supports_undo_close_on(cx: &App, client_ws: WorkspaceId) -> bool {
+    let feature = lyrel_core::daemon::control::feature::UNDO_CLOSE;
+    let host = WorkspaceStore::host_of(cx, client_ws);
+    match host.is_local() {
+        true => crate::ui::local_link::LocalLink::supports(cx, feature),
+        false => crate::ui::desktop_lookups::HostLinks::peer_supports(cx, host, feature),
+    }
+}
+
+/// Whether closing `tab` can go into the daemon's 60-second pending-close
+/// retention table (#547).
+pub(crate) fn retains_pending_tab(cx: &App, client_ws: WorkspaceId, tab: TabId) -> bool {
+    if !supports_undo_close_on(cx, client_ws) {
+        return false;
+    }
+    cx.try_global::<TreeSync>()
+        .and_then(|t| t.windows.get(&client_ws))
+        .is_some_and(|state| state.remembers_close(tab))
+}
+
+/// Whether closing split `pane` can go into the daemon's 60-second
+/// pending-close retention table (#547).
+pub(crate) fn retains_pending_pane(cx: &App, client_ws: WorkspaceId, pane: u64) -> bool {
+    if !supports_undo_close_on(cx, client_ws) {
+        return false;
+    }
+    cx.try_global::<TreeSync>()
+        .and_then(|t| t.windows.get(&client_ws))
+        .is_some_and(|state| state.remembers_pane(pane))
+}
+
 /// Whether closing `tab` can go to the machine's recently-closed list: the
 /// machine keeps one, and this window's next sync is certain to tell it about
 /// the close — it has pulled its layout, speaks for every tab in it, and the
@@ -118,6 +151,16 @@ pub(crate) struct Retiring {
     pub tab: TabId,
     /// The tab's panes on the window's machine.
     pub panes: Vec<u64>,
+    pub route: lyrel_ui_base::route::PaneRoute,
+    /// True when the close should enter the daemon's 60s pending-close table
+    /// (`TabClosePending`); false for legacy immediate-stop (`TabCloseRemembered`).
+    pub pending: bool,
+}
+
+/// A split pane closed into the daemon's 60-second pending-close retention table (#547).
+#[derive(Clone, Debug)]
+pub(crate) struct RetiringPane {
+    pub pane: u64,
     pub route: lyrel_ui_base::route::PaneRoute,
 }
 
@@ -163,6 +206,26 @@ pub(crate) fn take_unsent_retirement(
         .windows
         .get_mut(&client_ws)?;
     state.withdraw_retirement(tab)
+}
+
+pub(crate) fn retire_pane(cx: &mut App, client_ws: WorkspaceId, retiring: RetiringPane) {
+    cx.default_global::<TreeSync>()
+        .windows
+        .entry(client_ws)
+        .or_default()
+        .retire_pane(retiring);
+}
+
+pub(crate) fn take_unsent_pane_retirement(
+    cx: &mut App,
+    client_ws: WorkspaceId,
+    pane: u64,
+) -> Option<RetiringPane> {
+    let state = cx
+        .default_global::<TreeSync>()
+        .windows
+        .get_mut(&client_ws)?;
+    state.withdraw_pane_retirement(pane)
 }
 
 /// Whether everything this window has told its machine has been answered.
@@ -227,6 +290,65 @@ pub(crate) fn session_tab_from_reopened(
     closed_session_tab(&reopened.tab, &reopened.panes)
 }
 
+pub(crate) fn session_tab_from_undone(
+    undone: &lyrel_core::core::machine::UndoneClose,
+) -> SessionTab {
+    closed_session_tab(&undone.tab, &undone.panes)
+}
+
+pub(crate) fn session_pane_from_record(pane_id: u64, panes: &[PaneRecord]) -> SessionPane {
+    session_pane_from_node(
+        &lyrel_core::core::machine::PaneNode::Leaf { pane: pane_id },
+        panes,
+    )
+}
+
+pub(crate) fn note_undone_tab(
+    cx: &mut App,
+    owner: WorkspaceId,
+    host: HostId,
+    machine_ws: WorkspaceId,
+    at: usize,
+    tab: TreeTab,
+    panes: Vec<PaneRecord>,
+) {
+    let active = LayoutDelta::ActiveTabChanged { tab: tab.id };
+    let created = LayoutDelta::TabCreated { at, tab };
+    if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
+        state.apply_delta(&created);
+        state.apply_delta(&active);
+    }
+    crate::ui::machine_mirror::MachineMirrors::note_reopened(cx, host, machine_ws, created, active);
+    crate::ui::machine_mirror::MachineMirrors::note_seeded_panes(cx, host, panes);
+}
+
+pub(crate) fn note_undone_pane(
+    cx: &mut App,
+    owner: WorkspaceId,
+    host: HostId,
+    machine_ws: WorkspaceId,
+    tab: TreeTab,
+    panes: Vec<PaneRecord>,
+) {
+    let active = LayoutDelta::ActiveTabChanged { tab: tab.id };
+    let restructured = LayoutDelta::TabRestructured {
+        tab: Box::new(tab),
+        pane: panes.first().cloned(),
+    };
+    if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
+        state.apply_delta(&restructured);
+        state.apply_delta(&active);
+    }
+    crate::ui::machine_mirror::MachineMirrors::note_reopened(
+        cx,
+        host,
+        machine_ws,
+        restructured,
+        active,
+    );
+    crate::ui::machine_mirror::MachineMirrors::note_seeded_panes(cx, host, panes);
+}
+
 fn closed_session_tab(tab: &TreeTab, panes: &[PaneRecord]) -> SessionTab {
     SessionTab {
         name: tab.name.clone(),
@@ -269,23 +391,43 @@ pub(crate) fn newest_remembered_close(cx: &App, client_ws: WorkspaceId) -> Optio
 /// machine was sent and refused, or that were never sent at all. Nobody else
 /// is going to stop those panes now, and a close that leaves its shells
 /// running is worse than one that loses their screens.
-fn end_unsent_retirements(cx: &mut App, retired: &mut Vec<Retiring>, dropped: &[ControlRequest]) {
+fn end_unsent_retirements(
+    cx: &mut App,
+    retired: &mut Vec<Retiring>,
+    retired_panes: &mut Vec<RetiringPane>,
+    dropped: &[ControlRequest],
+) {
     for op in dropped {
-        let ControlRequest::TabCloseRemembered { tab, .. } = op else {
-            continue;
-        };
-        let Some(at) = retired.iter().position(|r| r.tab == *tab) else {
-            continue;
-        };
-        let Retiring { panes, route, .. } = retired.remove(at);
-        log::info!("the machine never took closed tab {tab}; ending its panes from here");
-        cx.background_executor()
-            .spawn(async move {
-                for pane in panes {
-                    lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane);
-                }
-            })
-            .detach();
+        match op {
+            ControlRequest::TabCloseRemembered { tab, .. }
+            | ControlRequest::TabClosePending { tab, .. } => {
+                let Some(at) = retired.iter().position(|r| r.tab == *tab) else {
+                    continue;
+                };
+                let Retiring { panes, route, .. } = retired.remove(at);
+                log::info!("the machine never took closed tab {tab}; ending its panes from here");
+                cx.background_executor()
+                    .spawn(async move {
+                        for pane in panes {
+                            lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane);
+                        }
+                    })
+                    .detach();
+            }
+            ControlRequest::PaneClosePending { pane, .. } => {
+                let Some(at) = retired_panes.iter().position(|r| r.pane == *pane) else {
+                    continue;
+                };
+                let RetiringPane { pane, route } = retired_panes.remove(at);
+                log::info!("the machine never took closed pane {pane}; ending it from here");
+                cx.background_executor()
+                    .spawn(async move {
+                        lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane);
+                    })
+                    .detach();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -505,8 +647,8 @@ fn clear_queue(cx: &mut App, client_ws: WorkspaceId) {
     let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&client_ws) else {
         return;
     };
-    let (dropped, mut retired) = state.discard_queue();
-    end_unsent_retirements(cx, &mut retired, &dropped);
+    let (dropped, mut retired, mut retired_panes) = state.discard_queue();
+    end_unsent_retirements(cx, &mut retired, &mut retired_panes, &dropped);
 }
 
 pub(crate) fn fire_workspace_op(
@@ -593,6 +735,16 @@ pub(crate) fn prime_for_test(cx: &mut App, client_ws: WorkspaceId, tabs: Vec<Tre
         .entry(client_ws)
         .or_default();
     state.prime_for_test(tabs);
+}
+
+#[cfg(test)]
+pub(crate) fn prime_ready_for_test(cx: &mut App, client_ws: WorkspaceId, tabs: Vec<TreeTab>) {
+    let state = cx
+        .default_global::<TreeSync>()
+        .windows
+        .entry(client_ws)
+        .or_default();
+    state.prime_ready_for_test(tabs);
 }
 
 #[cfg(test)]
@@ -927,6 +1079,7 @@ fn pump(cx: &mut App, client_ws: WorkspaceId) {
         epoch,
         ops: batch,
         retired,
+        retired_panes,
     } = state.begin_batch().expect("batch ready");
     cx.spawn(async move |cx| {
         let result = cx
@@ -943,7 +1096,7 @@ fn pump(cx: &mut App, client_ws: WorkspaceId) {
                 Ok(())
             })
             .await;
-        cx.update(|cx| apply_batch_result(cx, client_ws, epoch, retired, result));
+        cx.update(|cx| apply_batch_result(cx, client_ws, epoch, retired, retired_panes, result));
     })
     .detach();
 }
@@ -955,12 +1108,13 @@ fn apply_batch_result(
     client_ws: WorkspaceId,
     epoch: u64,
     mut retired: Vec<Retiring>,
+    mut retired_panes: Vec<RetiringPane>,
     result: BatchOutcome,
 ) {
     // The issued batch owns its closes, including when the window or daemon
     // generation changed while its calls were in flight.
     if let Err((_, _, unsent)) = &result {
-        end_unsent_retirements(cx, &mut retired, unsent);
+        end_unsent_retirements(cx, &mut retired, &mut retired_panes, unsent);
     }
     let current = cx
         .default_global::<TreeSync>()

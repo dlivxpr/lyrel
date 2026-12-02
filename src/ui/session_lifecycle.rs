@@ -156,6 +156,20 @@ impl SessionRestore {
             None => Err(Box::new(snapshot)),
         }
     }
+
+    pub(crate) fn reopen_pane(
+        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        owner: WorkspaceId,
+        font_size: f32,
+        pane_snapshot: &SessionPane,
+        window: &mut Window,
+        cx: &mut Context<LyrelApp>,
+    ) -> Option<PaneSlot> {
+        let restore = Self::new(workspace, owner, font_size);
+        let mut presentation = lyrel_core::core::machine::TabPresentation::default();
+        let pane = restore.pane(pane_snapshot, false, window, cx, &mut presentation)?;
+        pane.first_leaf()
+    }
 }
 
 pub(crate) fn record_window(owner: WorkspaceId, tabs: &TabSet, window: WindowState, cx: &mut App) {

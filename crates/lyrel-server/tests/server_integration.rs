@@ -52,5 +52,7 @@ mod routed_pane;
 mod scrollback_restore;
 #[path = "suite/stdio_conformance.rs"]
 mod stdio_conformance;
+#[path = "suite/undo_close.rs"]
+mod undo_close;
 #[path = "suite/viewport_attach.rs"]
 mod viewport_attach;

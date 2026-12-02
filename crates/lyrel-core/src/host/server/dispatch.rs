@@ -656,13 +656,75 @@ fn run_request(
             }
             (ReplyOk::Panes(closed.stopped), Vec::new())
         }
-        ControlRequest::TabReopen { workspace, tab } => {
-            let (reopened, dropped) = conn.machine()?.tab_reopen(
+        ControlRequest::TabClosePending {
+            workspace,
+            tab,
+            panes,
+        } => {
+            let Some(directory) = conn.panes.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot retain a pending-close tab",
+                ));
+            };
+            let (entry, strays) = conn.machine()?.tab_close_pending(
                 workspace,
                 tab,
+                &panes,
                 crate::core::machine::unix_now(),
+                std::time::Instant::now(),
                 conn.machine_origin,
             )?;
+            for pane in strays {
+                directory.close_pane(pane);
+            }
+            (ReplyOk::PendingClose(Box::new(entry)), Vec::new())
+        }
+        ControlRequest::PaneClosePending { workspace, pane } => {
+            if conn.panes.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot retain a pending-close pane",
+                ));
+            }
+            let entry = conn.machine()?.pane_close_pending(
+                workspace,
+                pane,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+                conn.machine_origin,
+            )?;
+            (ReplyOk::PendingClose(Box::new(entry)), Vec::new())
+        }
+        ControlRequest::PendingCloseList { workspace } => {
+            let (entries, expired) = conn.machine()?.pending_close_list(
+                workspace,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+            )?;
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            (ReplyOk::PendingCloses(entries), Vec::new())
+        }
+        ControlRequest::UndoClose { workspace, id } => {
+            let (undone, expired) = conn.machine()?.undo_close(
+                workspace,
+                id,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+                conn.machine_origin,
+            )?;
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            (ReplyOk::UndoneClose(undone.map(Box::new)), Vec::new())
+        }
+        ControlRequest::TabReopen { workspace, tab } => {
+            let now_unix = crate::core::machine::unix_now();
+            let expired = conn
+                .machine()?
+                .expire_pending_closes(now_unix, std::time::Instant::now());
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            let (reopened, dropped) =
+                conn.machine()?
+                    .tab_reopen(workspace, tab, now_unix, conn.machine_origin)?;
             if let Some(directory) = conn.panes.as_ref() {
                 for pane in &dropped {
                     directory.close_pane(*pane);
@@ -1136,6 +1198,21 @@ fn preview_scratch_dir() -> String {
 
 fn paths(v: &[String]) -> Vec<PathBuf> {
     v.iter().map(PathBuf::from).collect()
+}
+
+fn finalize_expired_pending_closes(
+    directory: Option<&dyn super::PaneDirectory>,
+    expired: &machine::PendingCloseExpired,
+) {
+    let Some(directory) = directory else {
+        return;
+    };
+    for pane in &expired.hibernated {
+        directory.hibernate_pane(*pane);
+    }
+    for pane in &expired.killed {
+        directory.close_pane(*pane);
+    }
 }
 
 fn clamp_usize(v: u64) -> usize {

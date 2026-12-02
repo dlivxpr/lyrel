@@ -137,7 +137,8 @@ fn queued_closes(
         .into_iter()
         .filter_map(|op| match op {
             ControlRequest::TabClose { tab, .. }
-            | ControlRequest::TabCloseRemembered { tab, .. } => Some(tab),
+            | ControlRequest::TabCloseRemembered { tab, .. }
+            | ControlRequest::TabClosePending { tab, .. } => Some(tab),
             _ => None,
         })
         .collect()

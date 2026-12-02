@@ -16,8 +16,8 @@ mod test_support;
 pub use appearance::{Appearance, appearance, note_appearance};
 pub use lyrel_protocol::core::machine::*;
 pub use store::{
-    FACT_FLUSH_INTERVAL, LivenessProbe, MachineStore, Notify, SubscriberId, Subscription,
-    observe_pane, observed_store, publish_observations,
+    FACT_FLUSH_INTERVAL, LivenessProbe, MachineStore, Notify, PENDING_CLOSE_TTL_ENV, SubscriberId,
+    Subscription, observe_pane, observed_store, publish_observations,
 };
 
 #[cfg(test)]
