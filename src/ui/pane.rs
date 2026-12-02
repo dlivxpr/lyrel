@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    App, Bounds, Focusable as _, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window, canvas,
-    div,
+    App, Bounds, Focusable as _, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
+    TestSupportExt as _, Window, canvas, div,
 };
 use gpui_kit::{Axis, Entity, InteractiveElement as _, prelude::*, px};
 
@@ -118,10 +118,41 @@ impl Dir {
 pub(crate) struct PaneChrome {
     /// Fade every pane but the focused one.
     pub dim_inactive: bool,
+    /// Optional focused-pane border highlight color (with configured opacity).
+    pub active_edge_highlight: Option<Hsla>,
     pub app: gpui_kit::WeakEntity<crate::ui::app::LyrelApp>,
     /// The pane being dragged, drawn faded where it came from.
     pub lifted: Option<gpui_kit::EntityId>,
     pub drag: crate::ui::pane_drag::PaneDragState,
+}
+
+/// Resolves the focused-pane border color and opacity from config and the live
+/// theme, or `None` when Active Pane Edge Highlight is off.
+pub(crate) fn resolve_active_pane_edge_highlight(
+    cfg: &lyrel_ui_base::config::Config,
+    theme: &gpui_kit::component::Theme,
+) -> Option<Hsla> {
+    if !cfg.active_pane_edge_highlight {
+        return None;
+    }
+    let mut color = cfg
+        .active_pane_edge_color
+        .as_deref()
+        .and_then(lyrel_core::core::config::parse_hex_rgb)
+        .map(|(r, g, b)| {
+            Hsla::from(Rgba {
+                r: f32::from(r) / 255.,
+                g: f32::from(g) / 255.,
+                b: f32::from(b) / 255.,
+                a: 1.,
+            })
+        })
+        .unwrap_or(theme.drag_border);
+    color.a = cfg.active_pane_edge_opacity.clamp(
+        lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MIN,
+        lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MAX,
+    );
+    Some(color)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1182,6 +1213,19 @@ impl Pane<PaneSlot> {
                             window,
                             cx,
                         ))
+                    })
+                    .when(focused, |d| {
+                        d.when_some(chrome.active_edge_highlight, |d, edge_color| {
+                            d.child(
+                                div()
+                                    .id(("active-pane-edge-highlight", id))
+                                    .test_support()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(edge_color),
+                            )
+                        })
                     })
                     .into_any_element()
             }

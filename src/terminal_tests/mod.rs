@@ -47,6 +47,7 @@ mod whole_window {
     include!("whole_window/keyboard_boundary_consumer_tests.rs");
     include!("whole_window/remote_drag_drop_consumer_tests.rs");
     include!("whole_window/go_to_directory_and_insert_consumer_tests.rs");
+    include!("whole_window/terminal_presentation_options_consumer_tests.rs");
     include!("keystroke_tests.rs");
     include!("snapshot_harness_tests.rs");
 }

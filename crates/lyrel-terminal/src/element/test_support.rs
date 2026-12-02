@@ -28,6 +28,7 @@ pub fn caret_colors() -> PaintColors {
         match_bg: Hsla::default(),
         current_match_bg: Hsla::default(),
         legible_dim: true,
+        force_theme_palette: false,
         fg_rgb: ColorRgb {
             r: 17,
             g: 17,
@@ -80,6 +81,7 @@ pub fn test_colors() -> PaintColors {
         bg_rgb: bg,
         overrides: lyrel_core::core::pane_colors::PaneColors::default(),
         legible_dim: true,
+        force_theme_palette: false,
     }
 }
 

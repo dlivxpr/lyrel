@@ -384,6 +384,8 @@ pub(crate) struct SettingsState {
     pub(crate) wd_path_input: Entity<InputState>,
     pub(crate) link_file_command_input: Entity<InputState>,
     pub(crate) http_proxy_input: Entity<InputState>,
+    pub(crate) active_pane_edge_color_picker:
+        Entity<gpui_kit::component::color_picker::ColorPickerState>,
     pub(crate) theme: sections::theme_edit::ThemeEditing,
     pub(crate) editor: sections::editor::EditorSettingsState,
     /// Lease for a transient preset preview, separate from the persisted configuration.
