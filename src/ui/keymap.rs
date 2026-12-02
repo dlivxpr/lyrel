@@ -846,6 +846,9 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         // swap pair above. No chord ships free enough to spend on both.
         ("MoveTabLeft", ""),
         ("MoveTabRight", ""),
+        ("MoveTabToNewWindow", ""),
+        ("MoveTabToPreviousWorkspace", ""),
+        ("MoveTabToNextWorkspace", ""),
         ("ActivateTab1", per_platform("secondary-1", "alt-1")),
         ("ActivateTab2", per_platform("secondary-2", "alt-2")),
         ("ActivateTab3", per_platform("secondary-3", "alt-3")),
@@ -1329,6 +1332,18 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "MoveTabRight" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdMoveTabRight).to_string(),
+        ),
+        "MoveTabToNewWindow" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToNewWindow).to_string(),
+        ),
+        "MoveTabToPreviousWorkspace" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToPreviousWorkspace).to_string(),
+        ),
+        "MoveTabToNextWorkspace" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToNextWorkspace).to_string(),
         ),
         "NewWorkspace" => (
             CommandGroup::Workspaces,
@@ -2503,6 +2518,11 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "SelectPrevTab" => load_binding(keystroke, SelectPrevTab, None, cx),
         "MoveTabLeft" => load_binding(keystroke, MoveTabLeft, None, cx),
         "MoveTabRight" => load_binding(keystroke, MoveTabRight, None, cx),
+        "MoveTabToNewWindow" => load_binding(keystroke, MoveTabToNewWindow, None, cx),
+        "MoveTabToPreviousWorkspace" => {
+            load_binding(keystroke, MoveTabToPreviousWorkspace, None, cx)
+        }
+        "MoveTabToNextWorkspace" => load_binding(keystroke, MoveTabToNextWorkspace, None, cx),
         "ActivateTab1" => load_binding(keystroke, ActivateTab1, None, cx),
         "ActivateTab2" => load_binding(keystroke, ActivateTab2, None, cx),
         "ActivateTab3" => load_binding(keystroke, ActivateTab3, None, cx),

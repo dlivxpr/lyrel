@@ -169,6 +169,15 @@ impl WindowRegistry {
             .filter_map(|entry| entry.app.upgrade())
     }
 
+    pub(crate) fn registered_workspaces(cx: &App) -> Vec<WorkspaceId> {
+        cx.try_global::<Self>()
+            .into_iter()
+            .flat_map(|registry| &registry.windows)
+            .filter(|entry| entry.app.upgrade().is_some())
+            .map(|entry| entry.workspace)
+            .collect()
+    }
+
     pub(crate) fn refresh_session_history(host: lyrel_ui_base::host_ops::HostId, cx: &mut App) {
         Self::sweep(cx);
         let apps: Vec<_> = cx
@@ -309,6 +318,42 @@ pub fn open_at(
     let id = app.read(cx).workspace;
     WindowRegistry::register(cx, id, handle.into(), app.downgrade());
     refresh_menu(cx);
+}
+
+/// Opens a brand-new window onto `workspace` seeded directly with an existing
+/// live `tab` (for `Move Tab to New Window`, #554), keeping every running
+/// process, scrollback buffer, and interactive state intact.
+pub(crate) fn open_with_tab(
+    cx: &mut App,
+    workspace: WorkspaceId,
+    tab: crate::ui::tab::Tab,
+) -> Option<gpui_kit::Entity<LyrelApp>> {
+    let options = window_options(cx, Some(workspace));
+    let mut created: Option<gpui_kit::Entity<LyrelApp>> = None;
+    let mut tab = Some(tab);
+    let opened = cx.open_window(options, |window, cx| {
+        let moved = tab.take().expect("open_window closure runs once");
+        let app = cx.new(|cx| LyrelApp::for_workspace_with_tab(workspace, moved, window, cx));
+        created = Some(app.clone());
+        cx.new(|cx| Root::new(app, window, cx).bg(gpui_kit::transparent_black()))
+    });
+
+    let handle = match opened {
+        Ok(handle) => handle,
+        Err(e) => {
+            log::error!("failed to open window for moved tab: {e}");
+            return None;
+        }
+    };
+    let Some(app) = created else {
+        log::error!("opened a window for moved tab but its LyrelApp was never built");
+        return None;
+    };
+
+    let id = app.read(cx).workspace;
+    WindowRegistry::register(cx, id, handle.into(), app.downgrade());
+    refresh_menu(cx);
+    Some(app)
 }
 
 /// A named workspace is the one that gets the window: the CLI made it, knows

@@ -245,7 +245,7 @@ impl WorkspaceStore {
         Self::all(cx).get(id).and_then(|w| w.host.clone())
     }
 
-    pub fn machine_is_connected(cx: &mut gpui_kit::App, id: WorkspaceId) -> bool {
+    pub fn machine_is_connected(cx: &gpui_kit::App, id: WorkspaceId) -> bool {
         let Some(host) = Self::remote_ref(cx, id) else {
             return true;
         };

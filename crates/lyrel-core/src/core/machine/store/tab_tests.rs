@@ -644,3 +644,157 @@ fn expired_pending_close_tab_transitions_to_closed_tab_history_and_cannot_be_und
     assert_eq!(reopened.tab.id, tab.id);
     assert_eq!(reopened.tab.root.pane_ids(), vec![1]);
 }
+
+#[test]
+fn tab_move_to_workspace_transfers_tab_and_preserves_pane_records_and_deltas() {
+    use crate::core::machine::PaneSplitSpec;
+    use std::sync::{Arc, Mutex};
+
+    let (store, dir, ws1, tab1) = store_with_tab();
+    store
+        .pane_split(
+            ws1,
+            1,
+            PaneSplitSpec {
+                axis: Axis::Horizontal,
+                ratio: 0.5,
+                new: seed(2, "/work/sub"),
+                first: false,
+                focus: true,
+            },
+            None,
+        )
+        .unwrap();
+    let tab2 = store
+        .tab_create(ws1, None, seed(3, "/stay"), None, None)
+        .unwrap();
+    store.workspace_set_active_tab(ws1, tab1.id, None).unwrap();
+    let group_id = crate::core::group_key::GroupId::new();
+    store
+        .tab_set_group(ws1, tab1.id, Some(group_id), None, None)
+        .unwrap();
+
+    let ws2 = store
+        .workspace_create(None, Some("target".into()), None)
+        .unwrap()
+        .id;
+    let tab3 = store
+        .tab_create(ws2, None, seed(4, "/target"), None, None)
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<(String, LayoutDelta)>::new()));
+    let captured = Arc::clone(&events);
+    let _sub = store.subscribe(Arc::new(move |ws, delta| {
+        captured
+            .lock()
+            .unwrap()
+            .push((ws.to_string(), delta.clone()));
+    }));
+    let moved = store
+        .tab_move_to_workspace(ws1, ws2, tab1.id, Some(0), None)
+        .unwrap();
+
+    assert_eq!(moved.id, tab1.id);
+    assert_eq!(moved.root.pane_ids(), vec![1, 2]);
+    assert_eq!(
+        moved.group, None,
+        "workspace-scoped sidebar group must be cleared on cross-workspace move"
+    );
+
+    let after1 = store.workspace(ws1).unwrap();
+    assert_eq!(
+        after1.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab2.id]
+    );
+    assert_eq!(after1.active_tab, Some(tab2.id));
+
+    let after2 = store.workspace(ws2).unwrap();
+    assert_eq!(
+        after2.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab1.id, tab3.id]
+    );
+    assert_eq!(after2.active_tab, Some(tab1.id));
+
+    // Pane records stay intact and live across the transfer.
+    assert!(store.pane(1).unwrap().live);
+    assert_eq!(store.pane(1).unwrap().cwd.as_deref(), Some("/work"));
+    assert!(store.pane(2).unwrap().live);
+    assert_eq!(store.pane(2).unwrap().cwd.as_deref(), Some("/work/sub"));
+
+    let events = events.lock().unwrap();
+    let ws1_key = ws1.to_string();
+    let ws2_key = ws2.to_string();
+    assert!(events.iter().any(|(w, d)| *w == ws1_key
+        && matches!(
+            d,
+            LayoutDelta::TabClosed { tab, reason: TabCloseReason::Explicit } if *tab == tab1.id
+        )));
+    assert!(events.iter().any(|(w, d)| *w == ws1_key
+        && matches!(d, LayoutDelta::ActiveTabChanged { tab } if *tab == tab2.id)));
+    assert!(events.iter().any(|(w, d)| *w == ws2_key
+        && matches!(
+            d,
+            LayoutDelta::TabCreated { at: 0, tab, focus: true } if tab.id == tab1.id
+        )));
+    assert!(events.iter().any(|(w, d)| *w == ws2_key
+        && matches!(d, LayoutDelta::ActiveTabChanged { tab } if *tab == tab1.id)));
+    drop(events);
+
+    // Durable across reopen.
+    drop(store);
+    let reopened = MachineStore::open(dir.path().join(MACHINE_FILE));
+    assert_eq!(
+        reopened
+            .workspace(ws2)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tab1.id, tab3.id]
+    );
+    assert!(reopened.pane(1).is_some());
+    assert!(reopened.pane(2).is_some());
+}
+
+#[test]
+fn tab_move_to_workspace_refuses_invalid_targets_atomically() {
+    let (store, _dir, ws1, tab1) = store_with_tab();
+    let ws2 = store
+        .workspace_create(None, Some("other".into()), None)
+        .unwrap()
+        .id;
+
+    // Same workspace refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, ws1, tab1.id, None, None)
+            .is_err()
+    );
+    // Missing target workspace refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, WorkspaceId::new(), tab1.id, None, None)
+            .is_err()
+    );
+    // Missing tab refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, ws2, TabId::new(), None, None)
+            .is_err()
+    );
+
+    // Source workspace and pane remain untouched.
+    assert_eq!(
+        store
+            .workspace(ws1)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tab1.id]
+    );
+    assert!(store.workspace(ws2).unwrap().tabs.is_empty());
+    assert!(store.pane(1).is_some());
+}

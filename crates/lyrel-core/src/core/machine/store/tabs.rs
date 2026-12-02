@@ -384,6 +384,90 @@ impl MachineStore {
         })
     }
 
+    /// Atomically transfer `tab` from workspace `from` to workspace `to` on the
+    /// same machine, keeping every pane record and running process intact.
+    ///
+    /// Workspace-scoped sidebar group membership is cleared because `GroupId`s
+    /// belong to the source workspace. Emits `TabClosed` (plus `ActiveTabChanged`
+    /// if healed) on `from` and `TabCreated` + `ActiveTabChanged` on `to`.
+    pub fn tab_move_to_workspace(
+        &self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        tab: TabId,
+        at: Option<usize>,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<Tab> {
+        if from == to {
+            return Err(refuse("cannot move a tab to the same workspace"));
+        }
+        self.mutate(origin, |m| {
+            let from_idx = m
+                .workspaces
+                .iter()
+                .position(|w| w.id == from)
+                .ok_or_else(|| not_found(format!("no workspace {from} on this machine")))?;
+            let to_idx = m
+                .workspaces
+                .iter()
+                .position(|w| w.id == to)
+                .ok_or_else(|| not_found(format!("no workspace {to} on this machine")))?;
+            if m.workspaces[from_idx].foreign_view.is_some()
+                || m.workspaces[to_idx].foreign_view.is_some()
+            {
+                return Err(refuse(
+                    "cannot transfer tabs across foreign-view sidecar workspaces",
+                ));
+            }
+            if m.workspaces[to_idx].tabs.iter().any(|t| t.id == tab) {
+                return Err(refuse(format!(
+                    "target workspace {to} already contains tab {tab}"
+                )));
+            }
+            let tab_idx = m.workspaces[from_idx]
+                .tabs
+                .iter()
+                .position(|t| t.id == tab)
+                .ok_or_else(|| not_found(format!("workspace {from} has no tab {tab}")))?;
+
+            let mut moved = m.workspaces[from_idx].tabs.remove(tab_idx);
+            m.workspaces[from_idx].accepted_reopen = m.workspaces[from_idx]
+                .accepted_reopen
+                .filter(|receipt| receipt.tab != tab);
+            let healed_active = heal_active_tab(&mut m.workspaces[from_idx], tab_idx);
+
+            // Sidebar groups are workspace-scoped; clear pinned group ID.
+            moved.group = None;
+
+            let insert_at = at
+                .unwrap_or(m.workspaces[to_idx].tabs.len())
+                .min(m.workspaces[to_idx].tabs.len());
+            m.workspaces[to_idx].tabs.insert(insert_at, moved.clone());
+            m.workspaces[to_idx].active_tab = Some(moved.id);
+
+            let mut deltas = vec![(
+                from,
+                LayoutDelta::TabClosed {
+                    tab,
+                    reason: TabCloseReason::Explicit,
+                },
+            )];
+            if let Some(active) = healed_active {
+                deltas.push((from, LayoutDelta::ActiveTabChanged { tab: active }));
+            }
+            deltas.push((
+                to,
+                LayoutDelta::TabCreated {
+                    at: insert_at,
+                    tab: moved.clone(),
+                    focus: true,
+                },
+            ));
+            deltas.push((to, LayoutDelta::ActiveTabChanged { tab: moved.id }));
+            Ok((moved, deltas))
+        })
+    }
+
     /// Put a tab to sleep, or mark it awake again. Answers the panes the tab
     /// holds, which for a tab going to sleep are the ones whoever asked is now
     /// expected to stop — see [`ControlRequest::TabSetHibernated`].

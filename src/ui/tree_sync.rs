@@ -100,6 +100,80 @@ pub(crate) fn supports_undo_close_on(cx: &App, client_ws: WorkspaceId) -> bool {
     }
 }
 
+/// Whether the machine hosting `host` advertises `tab-transfer-v1` (#554).
+/// Returns `None` if no control link is connected (e.g., offline or unit test).
+pub(crate) fn host_supports_tab_transfer(cx: &App, host: HostId) -> Option<bool> {
+    let tree = lyrel_core::daemon::control::feature::MACHINE_TREE;
+    let feature = lyrel_core::daemon::control::feature::TAB_TRANSFER;
+    if host.is_local() {
+        crate::ui::local_link::LocalLink::supports(cx, tree)
+            .then(|| crate::ui::local_link::LocalLink::supports(cx, feature))
+    } else {
+        crate::ui::desktop_lookups::HostLinks::peer_supports(cx, host, tree)
+            .then(|| crate::ui::desktop_lookups::HostLinks::peer_supports(cx, host, feature))
+    }
+}
+
+/// Synchronize a cross-workspace tab transfer across `MachineMirrors` and the
+/// owning daemon's control link (#554).
+pub(crate) fn transfer_tab(
+    cx: &mut App,
+    from_client_ws: WorkspaceId,
+    to_client_ws: WorkspaceId,
+    tab_id: TabId,
+    fallback_tab: Option<TreeTab>,
+    create_target_workspace: bool,
+) {
+    let host = WorkspaceStore::host_of(cx, to_client_ws);
+    let from_machine_ws = tree_workspace_id(cx, from_client_ws);
+    let to_machine_ws = tree_workspace_id(cx, to_client_ws);
+
+    crate::ui::machine_mirror::MachineMirrors::note_tab_transferred(
+        cx,
+        host,
+        from_machine_ws,
+        to_machine_ws,
+        tab_id,
+        fallback_tab,
+        create_target_workspace,
+    );
+
+    let Some(client) = control_for(cx, host) else {
+        return;
+    };
+    if !client
+        .hello()
+        .has_feature(lyrel_core::daemon::control::feature::TAB_TRANSFER)
+    {
+        return;
+    }
+
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                if create_target_workspace {
+                    let _ = client.call(ControlRequest::WorkspaceCreate {
+                        name: None,
+                        workspace: Some(to_machine_ws),
+                    });
+                }
+                client.call(ControlRequest::TabMoveToWorkspace {
+                    from: from_machine_ws,
+                    to: to_machine_ws,
+                    tab: tab_id,
+                    at: None,
+                })
+            })
+            .await;
+        if let Err(err) = result {
+            log::warn!("cross-workspace tab transfer failed on daemon: {err}");
+            cx.update(|cx| crate::ui::machine_mirror::MachineMirrors::refresh(cx, host));
+        }
+    })
+    .detach();
+}
+
 /// Whether closing `tab` can go into the daemon's 60-second pending-close
 /// retention table (#547).
 pub(crate) fn retains_pending_tab(cx: &App, client_ws: WorkspaceId, tab: TabId) -> bool {

@@ -1781,6 +1781,131 @@ impl LyrelApp {
         // Read again: the submenu above needed `cx` mutably.
         let this = entity.read(cx);
 
+        // Move Tab to New Window & Move Tab to Previous/Next/Specific Workspace (#554).
+        let new_window_eligibility =
+            crate::ui::tab_transfer::tab_new_window_eligibility(this, index, cx);
+        let prev_ws = crate::ui::tab_transfer::adjacent_workspace(this.workspace, false, cx);
+        let next_ws = crate::ui::tab_transfer::adjacent_workspace(this.workspace, true, cx);
+        let prev_eligibility = match (this.tabs.get(index), prev_ws) {
+            (Some(tab), Some(target)) => {
+                crate::ui::tab_transfer::tab_workspace_eligibility(tab, this.workspace, target, cx)
+            }
+            _ => Err(crate::ui::tab_transfer::TabTransferIneligible::NoOtherWorkspace),
+        };
+        let next_eligibility = match (this.tabs.get(index), next_ws) {
+            (Some(tab), Some(target)) => {
+                crate::ui::tab_transfer::tab_workspace_eligibility(tab, this.workspace, target, cx)
+            }
+            _ => Err(crate::ui::tab_transfer::TabTransferIneligible::NoOtherWorkspace),
+        };
+        let workspace_options = this
+            .tabs
+            .get(index)
+            .map(|tab| crate::ui::tab_transfer::workspace_move_options(tab, this.workspace, cx))
+            .unwrap_or_default();
+
+        let new_window_label = match new_window_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToNewWindow).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToNewWindow),
+                reason.reason()
+            ),
+        };
+        menu = menu.separator().item(
+            PopupMenuItem::new(new_window_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToNewWindow))
+                .disabled(new_window_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.move_tab_to_new_window(index, window, cx);
+                        });
+                    }
+                }),
+        );
+
+        let prev_label = match prev_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToPreviousWorkspace).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToPreviousWorkspace),
+                reason.reason()
+            ),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(prev_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToPreviousWorkspace))
+                .disabled(prev_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        if let Some(target) = prev_ws {
+                            let _ = app.update(cx, |this, cx| {
+                                this.move_tab_to_workspace(index, target, window, cx);
+                            });
+                        }
+                    }
+                }),
+        );
+
+        let next_label = match next_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToNextWorkspace).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToNextWorkspace),
+                reason.reason()
+            ),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(next_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToNextWorkspace))
+                .disabled(next_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        if let Some(target) = next_ws {
+                            let _ = app.update(cx, |this, cx| {
+                                this.move_tab_to_workspace(index, target, window, cx);
+                            });
+                        }
+                    }
+                }),
+        );
+
+        if !workspace_options.is_empty() {
+            let app = app.clone();
+            menu = menu.submenu(
+                t(L10nKey::TabContextMoveToWorkspace),
+                window,
+                cx,
+                move |mut sub, _window, _cx| {
+                    for opt in &workspace_options {
+                        let label = match opt.eligibility {
+                            Ok(()) => opt.label.clone(),
+                            Err(reason) => format!("{} — {}", opt.label, reason.reason()),
+                        };
+                        let target = opt.workspace;
+                        let app = app.clone();
+                        sub = sub.item(
+                            PopupMenuItem::new(label)
+                                .disabled(opt.eligibility.is_err())
+                                .on_click(move |_, window, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.move_tab_to_workspace(index, target, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    sub
+                },
+            );
+        }
+
+        // Read again: the submenu above needed `cx` mutably.
+        let this = entity.read(cx);
+
         let in_repo = this.tab_is_in_repo(index, window, cx);
         if in_repo {
             menu = menu.separator().item(

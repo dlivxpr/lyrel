@@ -2453,6 +2453,9 @@ impl LyrelApp {
             return menu;
         };
         let (ready, live, multiple, pip) = tab.pane_command_state(pane, cx);
+        let has_other_awake_tabs = self.tabs.iter().any(|other| {
+            other.id() != tab.id() && !other.is_asleep() && other.pane.first_leaf().is_some()
+        });
         let zoomed = self
             .maximized
             .as_ref()
@@ -2520,7 +2523,7 @@ impl LyrelApp {
             (
                 L10nKey::PaneMoveToTab,
                 Some(Box::new(MovePaneToTab)),
-                !multiple,
+                !multiple && !has_other_awake_tabs,
                 false,
             ),
             (L10nKey::PaneMenuTitle, None, false, false),
@@ -2849,17 +2852,6 @@ impl LyrelApp {
             self.maximized = None;
             self.focus_active(window, cx);
         }
-    }
-
-    fn move_pane_to_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slot) = self.tabs.get(self.tabs.active_index()).and_then(|tab| {
-            tab.pane
-                .focused_leaf(window, cx)
-                .or_else(|| tab.focus_target(cx))
-        }) else {
-            return;
-        };
-        self.detach_pane(slot.entity_id(), self.tabs.active_index() + 1, window, cx);
     }
 
     fn open_scrollback_in_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3880,7 +3872,7 @@ impl LyrelApp {
     ///
     /// Nothing is spawned and nothing is killed: the pane that leaves is the
     /// same pane, still running whatever it was running.
-    fn detach_pane(
+    pub(crate) fn detach_pane(
         &mut self,
         pane: gpui_kit::EntityId,
         at: usize,
@@ -5635,6 +5627,11 @@ impl LyrelApp {
             FocusTerminalTabNavigation => self.focus_terminal_tab_navigation(window, cx),
             MoveTabLeft => self.move_tab(false, cx),
             MoveTabRight => self.move_tab(true, cx),
+            MoveTabToNewWindow => self.move_active_tab_to_new_window(window, cx),
+            MoveTabToPreviousWorkspace => {
+                self.move_active_tab_to_adjacent_workspace(false, window, cx)
+            }
+            MoveTabToNextWorkspace => self.move_active_tab_to_adjacent_workspace(true, window, cx),
             ToggleMaximizePane => self.toggle_maximize(window, cx),
             ToggleFullscreen => self.toggle_fullscreen(window, cx),
             ToggleLeftPanel => self.toggle_left_panel(cx),
