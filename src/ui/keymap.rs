@@ -759,6 +759,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             per_platform("secondary-shift-d", "secondary-alt-shift-d"),
         ),
         ("SplitBestFit", ""),
+        ("RevealPaneHeader", ""),
         (
             "FocusNextPane",
             per_platform("secondary-]", "secondary-shift-]"),
@@ -1180,6 +1181,10 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "SplitBestFit" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdSplitBestFit).to_string(),
+        ),
+        "RevealPaneHeader" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdRevealPaneHeader).to_string(),
         ),
         "ToggleMaximizePane" => (CommandGroup::TabsPanes, t(L10nKey::CmdZoomPane).to_string()),
         "MovePaneToTab" => (
@@ -2200,6 +2205,7 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "SplitRight" => load_binding(keystroke, SplitRight, None, cx),
         "SplitDown" => load_binding(keystroke, SplitDown, None, cx),
         "SplitBestFit" => load_binding(keystroke, SplitBestFit, None, cx),
+        "RevealPaneHeader" => load_binding(keystroke, RevealPaneHeader, None, cx),
         "MovePaneToTab" => load_binding(keystroke, MovePaneToTab, None, cx),
         "NewPipPane" => load_binding(keystroke, NewPipPane, None, cx),
         "TogglePanePip" => load_binding(keystroke, TogglePanePip, None, cx),

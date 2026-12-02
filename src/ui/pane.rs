@@ -122,6 +122,13 @@ pub(crate) struct PaneChrome {
     /// The pane being dragged, drawn faded where it came from.
     pub lifted: Option<gpui_kit::EntityId>,
     pub drag: crate::ui::pane_drag::PaneDragState,
+    pub header_visibility: lyrel_core::core::config::PaneHeaderVisibility,
+    pub density: lyrel_core::core::config::PaneDensity,
+    pub fill_padding_with_program_colors: bool,
+    /// Pane whose header was temporarily revealed via `RevealPaneHeader`.
+    pub revealed_header: Option<gpui_kit::EntityId>,
+    /// Pane whose temporarily revealed header should receive focus this frame.
+    pub focus_revealed_header: Option<gpui_kit::EntityId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1175,13 +1182,7 @@ impl Pane<PaneSlot> {
                         }
                     })
                     .when(grip, |d| {
-                        d.child(crate::ui::pane_drag::handle(
-                            v,
-                            &chrome.drag,
-                            &chrome.app,
-                            window,
-                            cx,
-                        ))
+                        d.child(crate::ui::pane_drag::handle(v, chrome, window, cx))
                     })
                     .into_any_element()
             }

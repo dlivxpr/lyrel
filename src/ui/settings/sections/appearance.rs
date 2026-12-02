@@ -402,6 +402,9 @@ impl SettingsWindow {
         let config = cx.global::<Config>();
         let overridden = window_overrides_active(config, cfg!(target_os = "windows"));
         let dim_inactive_panes = config.dim_inactive_panes;
+        let pane_density = config.pane_density;
+        let pane_header_visibility = config.pane_header_visibility;
+        let fill_padding = config.fill_padding_with_program_colors;
         let opacity = SettingsWindow::effective_window_opacity(cx);
 
         const MIN: f32 = 0.2;
@@ -491,6 +494,53 @@ impl SettingsWindow {
             cx,
             |this, on, _, cx| this.set_dim_inactive_panes(on, cx),
         );
+        let density_control = self.settings_choice(
+            "pane-density",
+            &[
+                t(L10nKey::SettingsPaneDensityComfortable),
+                t(L10nKey::SettingsPaneDensityCompact),
+            ],
+            match pane_density {
+                lyrel_core::core::config::PaneDensity::Comfortable => 0,
+                lyrel_core::core::config::PaneDensity::Compact => 1,
+            },
+            cx,
+            |this, ix, _w, cx| {
+                let density = match ix {
+                    0 => lyrel_core::core::config::PaneDensity::Comfortable,
+                    _ => lyrel_core::core::config::PaneDensity::Compact,
+                };
+                this.set_pane_density(density, cx);
+            },
+        );
+        let header_visibility_control = self.settings_choice(
+            "pane-header-visibility",
+            &[
+                t(L10nKey::SettingsPaneHeaderAlways),
+                t(L10nKey::SettingsPaneHeaderShowOnHover),
+                t(L10nKey::SettingsPaneHeaderHidden),
+            ],
+            match pane_header_visibility {
+                lyrel_core::core::config::PaneHeaderVisibility::Always => 0,
+                lyrel_core::core::config::PaneHeaderVisibility::ShowOnHover => 1,
+                lyrel_core::core::config::PaneHeaderVisibility::Hidden => 2,
+            },
+            cx,
+            |this, ix, _w, cx| {
+                let visibility = match ix {
+                    0 => lyrel_core::core::config::PaneHeaderVisibility::Always,
+                    1 => lyrel_core::core::config::PaneHeaderVisibility::ShowOnHover,
+                    _ => lyrel_core::core::config::PaneHeaderVisibility::Hidden,
+                };
+                this.set_pane_header_visibility(visibility, cx);
+            },
+        );
+        let fill_padding_control = self.settings_switch(
+            "fill-padding-with-program-colors",
+            fill_padding,
+            cx,
+            |this, on, _, cx| this.set_fill_padding_with_program_colors(on, cx),
+        );
         let follow_theme = overridden.then(|| {
             h_flex()
                 .pt(px(4.))
@@ -539,6 +589,33 @@ impl SettingsWindow {
                 t(L10nKey::SettingsDimInactivePanes),
                 t(L10nKey::SettingsDimInactivePanesDesc),
                 dim,
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows.push(
+            self.settings_row(
+                t(L10nKey::SettingsPaneDensity),
+                t(L10nKey::SettingsPaneDensityDesc),
+                density_control,
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows.push(
+            self.settings_row(
+                t(L10nKey::SettingsPaneHeaderVisibility),
+                t(L10nKey::SettingsPaneHeaderVisibilityDesc),
+                header_visibility_control,
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows.push(
+            self.settings_row(
+                t(L10nKey::SettingsFillPaddingWithProgramColors),
+                t(L10nKey::SettingsFillPaddingWithProgramColorsDesc),
+                fill_padding_control,
                 cx,
             )
             .into_any_element(),

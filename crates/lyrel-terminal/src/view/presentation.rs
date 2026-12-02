@@ -97,6 +97,8 @@ impl Render for TerminalView {
         });
         let has_selection = self.any_selection();
         let menu_view = cx.entity();
+        let (pad_x, pad_y) = active_grid_padding(cx);
+        let padding_bg = self.program_padding_background(cx);
 
         div()
             .when(reading, |surface| {
@@ -134,8 +136,9 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .px(px(GRID_PAD_X))
-            .py(px(GRID_PAD_Y))
+            .px(px(pad_x))
+            .py(px(pad_y))
+            .when_some(padding_bg, |surface, bg| surface.bg(bg))
             .text_color(cx.theme().foreground)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -290,7 +293,7 @@ impl Render for TerminalView {
                     .children(return_live),
             )
             .children(composer_docked)
-            .child(self.render_scrollbar())
+            .child(self.render_scrollbar(pad_y))
             .children(search_bar)
             .children(input_bar)
             .children(completion_menu)

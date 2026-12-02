@@ -112,40 +112,123 @@ impl Render for DragPane {
 /// threshold owns movement. A completed drag never becomes a button click.
 pub(crate) fn handle(
     slot: &crate::ui::pane::PaneSlot,
-    state: &PaneDragState,
-    app: &gpui_kit::WeakEntity<crate::ui::app::LyrelApp>,
+    chrome: &crate::ui::pane::PaneChrome,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
+    use lyrel_core::core::config::{PaneDensity, PaneHeaderVisibility};
+
     let pane = slot.entity_id();
-    let state = state.clone();
-    let app = app.clone();
+    let state = chrome.drag.clone();
+    let app = chrome.app.clone();
     let focus = slot.focus_handle(cx);
     let menu_open =
         window.use_keyed_state(("pane-menu-open", pane.as_u64() as usize), cx, |_, _| false);
     let open = *menu_open.read(cx);
-    let ink = cx.theme().muted_foreground;
+    let revealed = chrome.revealed_header == Some(pane);
+    let should_focus = chrome.focus_revealed_header == Some(pane);
+
+    // In Hidden mode, omit the header completely unless temporarily revealed
+    // via `RevealPaneHeader` or while its menu is open. Because the handle is
+    // an absolute overlay, omitting/revealing it causes zero layout jitter.
+    if chrome.header_visibility == PaneHeaderVisibility::Hidden && !revealed && !open {
+        return div().into_any_element();
+    }
+
+    let handle_focus = window.use_keyed_state(
+        ("pane-handle-focus", pane.as_u64() as usize),
+        cx,
+        |_, cx| cx.focus_handle(),
+    );
+    let handle_focus_handle = handle_focus.read(cx).clone();
+    if should_focus {
+        window.focus(&handle_focus_handle, cx);
+        if let Some(app_entity) = app.upgrade() {
+            window.defer(cx, move |_, cx| {
+                app_entity.update(cx, |app, _| {
+                    if app.pending_focus_pane_header == Some(pane) {
+                        app.pending_focus_pane_header = None;
+                    }
+                });
+            });
+        }
+    }
+
+    let program_bg = chrome
+        .fill_padding_with_program_colors
+        .then(|| {
+            slot.terminal()
+                .and_then(|t| t.read(cx).program_padding_background(cx))
+        })
+        .flatten();
+    let (bg, border, ink) = if let Some(program_bg) = program_bg {
+        let rgb = lyrel_terminal::palette::hsla_to_rgb(program_bg);
+        let packed = (u32::from(rgb.r) << 16) | (u32::from(rgb.g) << 8) | u32::from(rgb.b);
+        let dark = lyrel_ui_base::presets::is_dark(packed);
+        let ink = if dark {
+            gpui_kit::hsla(0., 0., 0.85, 0.85)
+        } else {
+            gpui_kit::hsla(0., 0., 0.2, 0.85)
+        };
+        let border = if dark {
+            gpui_kit::hsla(0., 0., 1., 0.16)
+        } else {
+            gpui_kit::hsla(0., 0., 0., 0.14)
+        };
+        (program_bg, border, ink)
+    } else {
+        (
+            cx.theme().popover,
+            cx.theme().border,
+            cx.theme().muted_foreground,
+        )
+    };
+
+    let (strip_h, strip_pt, btn_w, btn_h) = match chrome.density {
+        PaneDensity::Comfortable => (rems(2.25), rems(0.5), rems(2.5), rems(1.5)),
+        PaneDensity::Compact => (rems(1.75), rems(0.25), rems(2.25), rems(1.25)),
+    };
+    let always_visible =
+        open || revealed || chrome.header_visibility == PaneHeaderVisibility::Always;
+    let dismiss_app = app.clone();
+    let dismiss_focus = focus.clone();
+    let close_app = app.clone();
+
     div()
         .absolute()
         .top_0()
-        .h(rems(2.25))
-        .pt(rems(0.5))
+        .h(strip_h)
+        .pt(strip_pt)
         .group("pane-handle-reveal")
         .left_0()
         .right_0()
         .flex()
         .justify_center()
+        .when(revealed && !open, |strip| {
+            strip.on_key_down(move |ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if let Some(app_entity) = dismiss_app.upgrade() {
+                        app_entity.update(cx, |app, cx| {
+                            app.clear_revealed_pane_header(Some(pane), cx);
+                        });
+                    }
+                    window.focus(&dismiss_focus, cx);
+                }
+            })
+        })
         .child(
             Button::new(("pane-drag-handle", pane.as_u64() as usize))
                 .ghost()
                 .rounded_lg()
-                .w(rems(2.5))
-                .h(rems(1.5))
+                .w(btn_w)
+                .h(btn_h)
                 .p_0()
                 .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().popover)
-                .when(!open, |button| {
+                .border_color(border)
+                .bg(bg)
+                .track_focus(&handle_focus_handle)
+                .when(!always_visible, |button| {
                     button
                         .opacity(0.)
                         .group_hover("pane-handle-reveal", |style| style.opacity(1.))
@@ -189,6 +272,11 @@ pub(crate) fn handle(
                         *state = *open;
                         cx.notify();
                     });
+                    if !*open && let Some(app_entity) = close_app.upgrade() {
+                        app_entity.update(cx, |app, cx| {
+                            app.clear_revealed_pane_header(Some(pane), cx);
+                        });
+                    }
                 }),
         )
         .into_any_element()

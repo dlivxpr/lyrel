@@ -147,6 +147,30 @@ impl SettingsWindow {
         self.update_config(cx, |cfg| cfg.dim_inactive_panes = on);
     }
 
+    pub(crate) fn set_pane_density(
+        &mut self,
+        density: lyrel_core::core::config::PaneDensity,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.pane_density = density);
+    }
+
+    pub(crate) fn set_pane_header_visibility(
+        &mut self,
+        visibility: lyrel_core::core::config::PaneHeaderVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.pane_header_visibility = visibility);
+    }
+
+    pub(crate) fn set_fill_padding_with_program_colors(
+        &mut self,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.fill_padding_with_program_colors = on);
+    }
+
     /// Applies immediately, before the debounced config watcher sees the save:
     /// every open window shares one application-wide motion flag.
     pub(crate) fn set_motion_preference(
@@ -373,6 +397,15 @@ impl SettingsWindow {
             L10nKey::SettingsDimInactivePanes => {
                 self.set_dim_inactive_panes(defaults.dim_inactive_panes, cx)
             }
+            L10nKey::SettingsPaneDensity => self.set_pane_density(defaults.pane_density, cx),
+            L10nKey::SettingsPaneHeaderVisibility => {
+                self.set_pane_header_visibility(defaults.pane_header_visibility, cx)
+            }
+            L10nKey::SettingsFillPaddingWithProgramColors => self
+                .set_fill_padding_with_program_colors(
+                    defaults.fill_padding_with_program_colors,
+                    cx,
+                ),
             L10nKey::SettingsMotionPreference => {
                 self.set_motion_preference(defaults.motion_preference, cx)
             }

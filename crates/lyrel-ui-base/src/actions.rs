@@ -97,6 +97,7 @@ actions!(
         QuickOpenFile,
         ReopenClosedTab,
         ToggleMaximizePane,
+        RevealPaneHeader,
         ToggleFullscreen,
         ToggleLeftPanel,
         ToggleRightPanel,
