@@ -34,10 +34,19 @@ function fixture(t) {
     const fs = require('node:fs');
     fs.appendFileSync(process.env.CARGO_FIXTURE_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');
     if (process.env.CARGO_FIXTURE_NEXTEST_METADATA) {
-      if (process.argv[2] !== 'nextest' || process.argv[3] !== 'list') process.exit(72);
-      process.stdout.write(fs.readFileSync(process.env.CARGO_FIXTURE_NEXTEST_METADATA, 'utf8'));
-      process.exitCode = 0;
-      return;
+      if (process.argv[2] === 'nextest' && process.argv[3] === 'list') {
+        process.stdout.write(fs.readFileSync(process.env.CARGO_FIXTURE_NEXTEST_METADATA, 'utf8'));
+        process.exitCode = 0;
+        return;
+      }
+      if (process.argv[2] === 'nextest' && process.argv[3] === 'run' && process.env.CARGO_FIXTURE_CAPTURED_METADATA) {
+        const index = process.argv.indexOf('--binaries-metadata');
+        if (index < 0 || !process.argv[index + 1]) process.exit(73);
+        fs.copyFileSync(process.argv[index + 1], process.env.CARGO_FIXTURE_CAPTURED_METADATA);
+        process.exitCode = 0;
+        return;
+      }
+      process.exit(72);
     }
     if (process.env.CARGO_FIXTURE_ARTIFACT) {
       console.log(JSON.stringify({ reason: 'compiler-artifact', executable: process.env.CARGO_FIXTURE_ARTIFACT }));
@@ -140,6 +149,39 @@ test('Windows nextest stages the private runtime for test and non-test binaries'
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assertPrivateConpty(deps);
   assertPrivateConpty(profile);
+});
+
+test('Windows nextest prunes static-only linked-paths while keeping DLL directories', { skip: !windows }, (t) => {
+  const f = fixture(t);
+  const target = path.join(f.dir, 'target');
+  const deps = path.join(target, 'debug', 'deps');
+  const staticOnly = path.join(target, 'debug', 'build', 'tree-sitter-demo', 'out');
+  const withDll = path.join(target, 'debug', 'build', 'webview2-com-sys', 'out', 'x64');
+  mkdirSync(deps, { recursive: true });
+  mkdirSync(staticOnly, { recursive: true });
+  mkdirSync(withDll, { recursive: true });
+  writeFileSync(path.join(staticOnly, 'grammar.lib'), 'static');
+  writeFileSync(path.join(withDll, 'WebView2Loader.dll'), 'dll');
+  f.env.CARGO_FIXTURE_NEXTEST_METADATA = path.join(f.dir, 'binaries.json');
+  f.env.CARGO_FIXTURE_CAPTURED_METADATA = path.join(f.dir, 'captured.json');
+  writeFileSync(f.env.CARGO_FIXTURE_NEXTEST_METADATA, JSON.stringify({
+    'rust-binaries': { 'test-bin': { 'binary-path': path.join(deps, 'test-bin.exe') } },
+    'rust-build-meta': {
+      'target-directory': target,
+      'non-test-binaries': {},
+      'linked-paths': [
+        'debug/build/tree-sitter-demo/out',
+        'debug/build/webview2-com-sys/out/x64',
+        'debug/build/missing/out',
+      ],
+    },
+  }));
+  const result = spawnSync('pwsh', ['-NoProfile', '-File', wrapper, 'nextest', 'run'], {
+    cwd: root, env: f.env, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const captured = JSON.parse(readFileSync(f.env.CARGO_FIXTURE_CAPTURED_METADATA, 'utf8'));
+  assert.deepEqual(captured['rust-build-meta']['linked-paths'], ['debug/build/webview2-com-sys/out/x64']);
 });
 
 test('Windows Cargo wrapper rejects equal-length corruption before invoking Cargo', { skip: !windows }, (t) => {

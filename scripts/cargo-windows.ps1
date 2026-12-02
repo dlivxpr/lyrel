@@ -61,9 +61,26 @@ if ($Command -eq 'nextest') {
     }
     foreach ($Directory in $Directories) { Copy-PinnedConptyFiles -Directory $Directory -Files $Files }
     if ($NextestArgs -contains '--no-run') { exit 0 }
+    # cargo-nextest prepends every rust-build-meta.linked-paths entry to PATH
+    # when launching test binaries. On Windows, dozens of static-only build.rs
+    # directories (e.g. tree-sitter grammars) bloat PATH past cmd.exe's 8191-char
+    # GetEnvironmentVariable limit, making cmd.exe treat PATH as empty. Keep only
+    # directories that actually contain runtime DLLs (e.g. WebView2Loader.dll).
+    $BuildRoot = if ($Metadata.'rust-build-meta'.'build-directory') {
+        $Metadata.'rust-build-meta'.'build-directory'
+    } else {
+        $Metadata.'rust-build-meta'.'target-directory'
+    }
+    if ($Metadata.'rust-build-meta'.PSObject.Properties['linked-paths']) {
+        $Metadata.'rust-build-meta'.'linked-paths' = @($Metadata.'rust-build-meta'.'linked-paths' | Where-Object {
+            $Resolved = if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $BuildRoot $_ }
+            (Test-Path -LiteralPath $Resolved -PathType Container) -and
+            @(Get-ChildItem -LiteralPath $Resolved -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -gt 0
+        })
+    }
     $MetadataFile = [IO.Path]::GetTempFileName()
     try {
-        [IO.File]::WriteAllText($MetadataFile, ($Json -join "`n"), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($MetadataFile, ($Metadata | ConvertTo-Json -Depth 32 -Compress), [Text.UTF8Encoding]::new($false))
         & cargo nextest run @RunArgs --binaries-metadata $MetadataFile
         exit $LASTEXITCODE
     } finally {
