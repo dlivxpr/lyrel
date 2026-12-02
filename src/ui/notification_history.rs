@@ -335,6 +335,7 @@ impl LyrelApp {
         };
         if let Some((index, pane)) = self.notification_target(&source, cx) {
             self.tabs.select(index);
+            self.tabs[index].clear_manual_unread();
             if let Some(pane) = pane {
                 if self.tabs[index].is_parked_slot(&pane, cx) {
                     self.preview_parked_target(pane.entity_id(), window, cx);

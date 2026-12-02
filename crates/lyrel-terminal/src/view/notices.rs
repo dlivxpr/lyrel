@@ -227,15 +227,21 @@ impl TerminalView {
     /// At most a few per pane every few seconds reach the history and the
     /// desktop (pane output is untrusted), with one note saying the rest
     /// were not shown.
+    pub fn is_tab_muted(&self, window: &Window, cx: &Context<Self>) -> bool {
+        lyrel_ui_base::desktop_lookups::pane_muted(window, cx, cx.entity_id())
+    }
+
     pub fn show_program_notes(&self, window: &mut Window, cx: &mut Context<Self>) {
         let notes = self.terminal.take_osc_notes();
         let watched = window.is_window_active() && self.focus_handle.is_focused(window);
         let hooked = self.terminal.agent_session().is_some_and(|s| s.rich);
+        let tab_muted = self.is_tab_muted(window, cx);
         let cfg = cx.global::<Config>();
         // Explicit OSC delivery is its own toggle beside the ordinary
         // command one; both still sit under the shared delivery timing.
-        let show =
-            cfg.notify_on_command_finish.allows(watched) && cfg.terminal_notifications.osc_desktop;
+        let show = !tab_muted
+            && cfg.notify_on_command_finish.allows(watched)
+            && cfg.terminal_notifications.osc_desktop;
         if hooked {
             if !notes.is_empty() {
                 log::debug!(
@@ -381,6 +387,7 @@ impl TerminalView {
             .global::<Config>()
             .program_activity
             .channels(notice.activity);
+        let deliver = deliver && !self.is_tab_muted(window, cx);
         if self.record_pane_event(&identity, notice.severity, &notice.body, window, cx) {
             if deliver && channels.sound {
                 crate::desktop_notification::play_activity_sound();

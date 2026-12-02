@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, AppContext as _, BorrowAppContext as _, Global};
+use gpui_kit::{App, AppContext as _, BorrowAppContext as _, EntityId, Global, Window};
 
 use crate::config::Config;
 use crate::i18n::{L10nKey, t};
@@ -486,6 +486,28 @@ pub fn accepts_input(cx: &App, workspace: WorkspaceId) -> bool {
                 .get(workspace)
                 .is_none_or(|view| view.host.is_none())
         })
+}
+
+// ---------------------------------------------------------------------------
+// Narrow callback: whether a pane's owning tab is muted.
+// ---------------------------------------------------------------------------
+
+static PANE_MUTED: Mutex<Option<fn(&Window, &App, EntityId) -> bool>> = Mutex::new(None);
+
+/// Install the pane-muted rule. Called once, at startup, by the workbench.
+pub fn install_pane_muted(rule: fn(&Window, &App, EntityId) -> bool) {
+    if let Ok(mut slot) = PANE_MUTED.lock() {
+        *slot = Some(rule);
+    }
+}
+
+/// Whether the tab owning `leaf` has notifications muted for this session.
+pub fn pane_muted(window: &Window, cx: &App, leaf: EntityId) -> bool {
+    PANE_MUTED
+        .lock()
+        .ok()
+        .and_then(|rule| rule.map(|rule| rule(window, cx, leaf)))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

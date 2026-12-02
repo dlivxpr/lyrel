@@ -65,8 +65,21 @@ pub fn notify_desktop_for_pane(title: Option<&str>, body: &str, pane: Option<Ent
 /// lives in the activity matrix, so this never re-asks. Returns immediately;
 /// the sound plays asynchronously.
 pub fn play_activity_sound() {
-    #[cfg(test)]
-    TEST_SOUNDS.with(|count| count.set(count.get() + 1));
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let captured = TEST_SOUNDS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(count) = slot.as_mut() {
+                *count += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+    }
     #[cfg(not(test))]
     {
         #[cfg(target_os = "macos")]
@@ -81,15 +94,39 @@ pub fn play_activity_sound() {
 }
 
 // Each test thread tracks its own requested sounds.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_SOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SOUNDS: std::cell::RefCell<Option<usize>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped to one test thread; dropping it restores any previous sound capture.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestSoundCapture(Option<usize>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TestSoundCapture {
+    fn drop(&mut self) {
+        TEST_SOUNDS.with(|slot| {
+            slot.replace(self.0.take());
+        });
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_test_sounds() -> TestSoundCapture {
+    TestSoundCapture(TEST_SOUNDS.with(|slot| slot.replace(Some(0))))
 }
 
 /// The count this test has caused since it last asked.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn take_test_sounds() -> usize {
-    TEST_SOUNDS.with(|count| count.replace(0))
+    TEST_SOUNDS.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(|count| std::mem::replace(count, 0))
+            .unwrap_or(0)
+    })
 }
 
 #[cfg(all(not(target_os = "macos"), not(test)))]

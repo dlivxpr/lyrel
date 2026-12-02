@@ -250,6 +250,7 @@ impl LyrelApp {
         crate::ui::desktop_lookups::install_accepts_input(
             crate::ui::remote_workspace::workspace_accepts_input,
         );
+        crate::ui::desktop_lookups::install_pane_muted(Self::pane_tab_is_muted);
         let this = cx.weak_entity();
         let keystroke_watch = cx.intercept_keystrokes(move |_ev, _window, cx| {
             let _ = this.update(cx, |this, cx| this.dismiss_mod_hint(cx));
@@ -284,6 +285,11 @@ impl LyrelApp {
                     lyrel_core::daemon::control::ControlRequest::WorkspaceTouch { workspace: ws }
                 });
                 this.refresh_git_status_all(cx);
+                if let Some(tab) = this.tabs.get_mut(this.tabs.active_index())
+                    && tab.clear_manual_unread()
+                {
+                    cx.notify();
+                }
             }
         });
         // A DPI change — including a move onto a display with a different one,
