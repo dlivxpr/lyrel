@@ -48,6 +48,8 @@ mod toolbar;
 pub(crate) mod usage;
 
 #[cfg(test)]
+mod diagnostics_tests;
+#[cfg(test)]
 mod notification_matrix_tests;
 #[cfg(test)]
 pub(crate) mod test_window;
@@ -419,6 +421,7 @@ pub(crate) struct SettingsState {
     pub(crate) agent_busy: std::collections::HashSet<crate::core::agent_hooks::HookAgent>,
     pub(crate) statistics: statistics::StatisticsState,
     pub(crate) sessions: sessions::SessionsState,
+    pub(crate) diagnostic_preview: Option<(sections::about::DiagnosticCopyKind, String)>,
     pub(crate) _subs: Vec<Subscription>,
 }
 

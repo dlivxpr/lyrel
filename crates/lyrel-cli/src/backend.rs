@@ -174,6 +174,7 @@ pub mod mock {
         pub machine_link_supported: bool,
         pub hello_separator: char,
         pub hello_home: String,
+        pub hello_override: Option<ControlHelloOk>,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
         pub remote_restarts: usize,
@@ -220,6 +221,7 @@ pub mod mock {
                 machine_link_supported: true,
                 hello_separator: '\\',
                 hello_home: "C:\\Users\\mock".into(),
+                hello_override: None,
                 execs: Vec::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
@@ -272,6 +274,9 @@ pub mod mock {
             if self.unreachable {
                 anyhow::bail!("connect: no server is listening");
             }
+            if let Some(hello) = &self.hello_override {
+                return Ok(hello.clone());
+            }
             let mut features = vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()];
             if self.preview_html_supported {
                 features.push(feature::PREVIEW_HTML.into());
@@ -295,6 +300,7 @@ pub mod mock {
                 agent_environment: None,
                 features,
                 instance: "mock-instance".into(),
+                started_at: None,
             })
         }
 

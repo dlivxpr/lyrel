@@ -653,6 +653,7 @@ mod tests {
             agent_environment,
             features,
             instance: "remote-instance".into(),
+            started_at: None,
         }
     }
 

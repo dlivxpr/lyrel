@@ -22,7 +22,10 @@ mod native_install_tests;
 
 pub use connect::ProcessStream;
 
-pub use auth::{AUTH_DECLINED, is_auth_declined};
+pub use auth::{
+    AUTH_DECLINED, SshAgentKeyInfo, SshAgentStatus, is_auth_declined, probe_ssh_agent_status,
+    probe_ssh_agent_status_blocking,
+};
 pub use broker::PromptBroker;
 pub use forward::SshForwardRegistry;
 pub use session::{ChannelCmd, SharedConnection, SshConnection, SshSessionHandle};

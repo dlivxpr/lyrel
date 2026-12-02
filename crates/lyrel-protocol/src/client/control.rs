@@ -164,6 +164,7 @@ mod tests {
             agent_environment: None,
             features: vec![feature::CONTROL.into()],
             instance: "unit-instance".into(),
+            started_at: None,
         }
     }
 

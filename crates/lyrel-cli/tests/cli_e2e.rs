@@ -191,6 +191,10 @@ fn main() {
             server::config_dir_alone_resolves_both_endpoints,
         ),
         (
+            "doctor_reports_build_uptime_protocol_and_capabilities",
+            server::doctor_reports_build_uptime_protocol_and_capabilities,
+        ),
+        (
             "legacy_environment_does_not_discover_or_stop_server",
             server::legacy_environment_does_not_discover_or_stop_server,
         ),

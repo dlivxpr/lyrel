@@ -193,6 +193,7 @@ impl SettingsWindow {
                 cx,
             ),
             sessions,
+            diagnostic_preview: None,
             _subs: subs,
         });
         let search_focus = self
@@ -242,6 +243,14 @@ impl SettingsWindow {
         self.skills_section_changed(target, cx);
         if target == SettingsSection::Statistics {
             self.load_statistics(cx);
+        }
+        if target == SettingsSection::Ssh
+            && cx.global::<Config>().ssh_agent_status_authorized
+            && self
+                .active_settings()
+                .is_some_and(|s| matches!(s.ssh.agent_status, ssh::SshAgentViewState::Idle))
+        {
+            self.refresh_ssh_agent_status(cx);
         }
         cx.notify();
     }

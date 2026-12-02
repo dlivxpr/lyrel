@@ -122,6 +122,7 @@ pub(super) fn handshake<R: Read>(
         agent_environment: host.agent_environment().ok(),
         features,
         instance: crate::daemon::control::server_instance().to_string(),
+        started_at: Some(crate::daemon::control::server_started_epoch_secs()),
     }))?;
 
     if hello.control_version != CONTROL_VERSION {

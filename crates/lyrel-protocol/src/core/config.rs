@@ -672,6 +672,12 @@ pub struct Config {
     pub verify_host_keys: bool,
     #[serde(default)]
     pub ssh_warn_on_close: bool,
+    /// Explicit local authorization to query the system SSH Agent for loaded
+    /// public key metadata in SSH settings (#567). Independent from per-host
+    /// `SshProfile::agent_forward`: authorizing local status inspection never
+    /// forwards SSH agent credentials to remote hosts.
+    #[serde(default)]
+    pub ssh_agent_status_authorized: bool,
     /// How often each saved host is used, keyed by its id — which means
     /// nothing without the hosts it counts, so it lives in [`SERVERS_FILE`]
     /// beside them.
@@ -1391,6 +1397,7 @@ impl Default for Config {
             ssh_profiles: Vec::new(),
             verify_host_keys: true,
             ssh_warn_on_close: false,
+            ssh_agent_status_authorized: false,
             ssh_profile_frecency: HashMap::new(),
             shell_frecency: HashMap::new(),
             command_frecency: HashMap::new(),

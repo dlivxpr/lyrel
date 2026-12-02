@@ -125,6 +125,11 @@ pub fn local_daemon_supports(feature: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Snapshot of the last probed local daemon's [`DaemonVersion`], if any (#567).
+pub fn local_daemon_version() -> Option<DaemonVersion> {
+    LOCAL_DAEMON.lock().ok().and_then(|guard| guard.clone())
+}
+
 fn note_local_daemon(version: Option<DaemonVersion>) {
     if let Ok(mut slot) = LOCAL_DAEMON.lock() {
         *slot = version;
@@ -2077,6 +2082,7 @@ mod tests {
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test".into(),
+                started_at: None,
             })
             .encode(&mut server);
         });

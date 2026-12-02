@@ -4113,6 +4113,47 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsActivePaneEdgeOpacity => "边框高亮不透明度",
         L10nKey::SettingsActivePaneEdgeOpacityDesc => "聚焦窗格边框的不透明度。",
         L10nKey::SettingsActivePaneEdgePreview => "聚焦窗格",
+        L10nKey::SettingsDiagnosticsTitle => "服务器诊断",
+        L10nKey::SettingsDiagnosticsIntro => {
+            "本地与已连接远端 daemon 的构建版本、运行时间、协议版本和已协商能力。"
+        }
+        L10nKey::SettingsDiagnosticsLocalServer => "本地服务器",
+        L10nKey::SettingsDiagnosticsRemoteServer => "远端服务器 · {label}",
+        L10nKey::SettingsDiagnosticsNoRemoteServers => "当前未连接远端服务器",
+        L10nKey::SettingsDiagnosticsCopyRow => "诊断信息",
+        L10nKey::SettingsDiagnosticsCopyRowDesc => {
+            "在复制前预览已脱敏的版本信息或调试信息，便于反馈问题。"
+        }
+        L10nKey::SettingsCopyVersionInfo => "复制版本信息",
+        L10nKey::SettingsCopyDebugInfo => "复制调试信息",
+        L10nKey::SettingsCopyVersionInfoTitle => "预览版本信息",
+        L10nKey::SettingsCopyDebugInfoTitle => "预览调试信息",
+        L10nKey::SettingsDiagnosticsRedactionNotice => {
+            "令牌、凭据、代理密码和敏感参数已在复制前自动脱敏。"
+        }
+        L10nKey::SettingsDiagnosticsCopyAction => "复制到剪贴板",
+        L10nKey::SettingsDiagnosticsCopiedNotice => "已将脱敏后的诊断信息复制到剪贴板。",
+        L10nKey::SettingsDiagnosticsCapabilities => "{count} 项能力",
+        L10nKey::SettingsDiagnosticsMissingCapabilities => "缺失能力：{detail}",
+        L10nKey::SettingsDiagnosticsIncompatibilities => "不兼容：{detail}",
+        L10nKey::SettingsDiagnosticsUnreachable => "未连接",
+        L10nKey::SettingsSshAgentTitle => "SSH Agent",
+        L10nKey::SettingsSshAgentIntro => {
+            "查看本地 SSH Agent 中已加载的密钥状态。与向远端主机转发 SSH Agent 凭据（ForwardAgent）独立授权。"
+        }
+        L10nKey::SettingsSshAgentAuthorize => "允许查看本地 SSH Agent 密钥",
+        L10nKey::SettingsSshAgentAuthorizeDesc => {
+            "仅在本地读取公钥元数据，不会自动开启任何远端主机的 ForwardAgent 凭据转发。"
+        }
+        L10nKey::SettingsSshAgentStatusLabel => "Agent 状态",
+        L10nKey::SettingsSshAgentNotAuthorized => {
+            "未授权 —— 开启上方开关后才会查询本地 SSH Agent 密钥状态。"
+        }
+        L10nKey::SettingsSshAgentLoading => "正在检查本地 SSH Agent…",
+        L10nKey::SettingsSshAgentUnavailable => "不可用（{reason}）",
+        L10nKey::SettingsSshAgentConnectedEmpty => "已连接（{endpoint}）—— 未加载密钥",
+        L10nKey::SettingsSshAgentConnectedCount => "已连接（{endpoint}）—— 已加载 {count} 个密钥",
+        L10nKey::SettingsSshAgentRefresh => "刷新",
     })
 }
 

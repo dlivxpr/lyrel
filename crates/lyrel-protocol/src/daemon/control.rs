@@ -180,6 +180,20 @@ pub fn server_started() -> Instant {
     *STARTED.get_or_init(Instant::now)
 }
 
+/// Wall-clock Unix epoch seconds when the server process started.
+///
+/// Advertised in [`ControlHelloOk::started_at`] so clients can display server
+/// uptime from the cached handshake without an extra `Status` round-trip.
+pub fn server_started_epoch_secs() -> u64 {
+    static STARTED_EPOCH: OnceLock<u64> = OnceLock::new();
+    *STARTED_EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
+}
+
 pub const WATCH_BURST_CAP: usize = 1024;
 
 pub const WATCH_COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -1630,11 +1644,30 @@ pub struct ControlHelloOk {
     pub features: Vec<String>,
     #[serde(default)]
     pub instance: String,
+    /// Unix epoch seconds when the server process started (#567).
+    /// Additive optional field so older servers decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
 }
 
 impl ControlHelloOk {
     pub fn has_feature(&self, name: &str) -> bool {
         self.features.iter().any(|f| f == name)
+    }
+
+    /// Elapsed uptime in seconds derived from [`Self::started_at`], if present.
+    pub fn uptime_secs(&self) -> Option<u64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        self.uptime_secs_at(now)
+    }
+
+    /// Elapsed uptime in seconds relative to `now_epoch_secs`.
+    pub fn uptime_secs_at(&self, now_epoch_secs: u64) -> Option<u64> {
+        self.started_at
+            .map(|started| now_epoch_secs.saturating_sub(started))
     }
 }
 
@@ -2635,6 +2668,7 @@ mod tests {
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test-instance".into(),
+                started_at: None,
             },
             shutdown: None,
             reader_done: Mutex::new(false),
@@ -3188,6 +3222,7 @@ mod tests {
             agent_environment: None,
             features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
             instance: "test-instance".into(),
+            started_at: None,
         }
     }
 

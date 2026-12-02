@@ -2018,6 +2018,7 @@ mod tests {
                 crate::daemon::control::feature::HOST_RPC.into(),
             ],
             instance: "test-instance".into(),
+            started_at: None,
         }
     }
 
