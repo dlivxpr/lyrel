@@ -6847,6 +6847,132 @@ mod gpui_tests {
         wait_for(cx, &|view| !view.terminal.at_prompt());
         assert_eq!(shape(cx), None, "a running command gets cursor_style back");
     }
+
+    /// #553: Whole-window GPUI test verifying that `TerminalView::set_grid_size`
+    /// on an echoing remote route reflows wrapped text locally right away
+    /// before `DaemonMsg::Size` returns, ignores superseded intermediate echoes
+    /// during continuous drags, and settles cleanly when confirmed.
+    #[gpui_kit::test]
+    fn local_resize_reflow_updates_view_before_remote_size_echo(cx: &mut TestAppContext) {
+        use lyrel_core::daemon::protocol::{ClientMsg, WinSize};
+        use lyrel_ui_base::route::PaneRoute;
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+        use std::io::Write as _;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        cx.update(|cx| cx.global_mut::<Config>().cursor_blink = false);
+
+        // Configure an echoing remote route (simulating a high-latency remote
+        // host advertising FEATURE_RESIZE_ECHO).
+        view.update(cx, |view, _| {
+            view.terminal.set_test_route(PaneRoute::Remote {
+                header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl("Ubuntu-22.04")),
+                resize_echo: true,
+            });
+        });
+
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let (cell, line, scale) = vcx.update(|window, cx| {
+            let view = view.read(cx);
+            (view.cell_width, view.line_height, window.scale_factor())
+        });
+
+        // Establish initial confirmed 80x24 geometry with a 100-char wrapped line.
+        daemon
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let wait_resize =
+            |daemon: &mut lyrel_core::daemon::transport::Stream, cols: u16, rows: u16| {
+                loop {
+                    match ClientMsg::read(daemon).expect("client resize frame") {
+                        ClientMsg::Resize(ws) if ws.cols == cols && ws.rows == rows => break,
+                        _ => continue,
+                    }
+                }
+            };
+        view.update(cx, |view, cx| {
+            view.set_grid_size(80, 24, cell, line, scale, cx);
+        });
+        wait_resize(&mut daemon, 80, 24);
+        let make_ws = |cols: u16, rows: u16| WinSize {
+            cols,
+            rows,
+            cell_w: (cell.as_f32() * scale).round().max(1.) as u16,
+            cell_h: (line.as_f32() * scale).round().max(1.) as u16,
+        };
+        DaemonMsg::Size(make_ws(80, 24))
+            .encode(&mut daemon)
+            .unwrap();
+        let long_line = "q".repeat(100);
+        DaemonMsg::Output(format!("{long_line}\r\n").into_bytes())
+            .encode(&mut daemon)
+            .unwrap();
+        daemon.flush().unwrap();
+
+        for _ in 0..400 {
+            let ready = view.read_with(cx, |view, _| {
+                !view.terminal.is_resize_pending()
+                    && view.terminal.term.lock().bounds_to_string(
+                        Pos::new(Line(1), Column(0)),
+                        Pos::new(Line(1), Column(19)),
+                    ) == "q".repeat(20)
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Continuous drag: 80x24 -> 95x26 -> 120x30 without any daemon echo yet.
+        view.update(cx, |view, cx| {
+            view.set_grid_size(95, 26, cell, line, scale, cx);
+            view.set_grid_size(120, 30, cell, line, scale, cx);
+        });
+        wait_resize(&mut daemon, 95, 26);
+        wait_resize(&mut daemon, 120, 30);
+
+        // Immediately visible before any DaemonMsg::Size returns!
+        view.read_with(cx, |view, _| {
+            let t = view.terminal.term.lock();
+            assert_eq!((t.columns(), t.screen_lines()), (120, 30));
+            assert_eq!(
+                t.bounds_to_string(Pos::new(Line(0), Column(0)), Pos::new(Line(0), Column(99))),
+                long_line
+            );
+            assert!(view.terminal.is_resize_pending());
+            assert_eq!(view.terminal.confirmed_size(), TermSize::new(80, 24));
+        });
+
+        // Superseded echo (95x26) then final confirmed echo (120x30).
+        DaemonMsg::Size(make_ws(95, 26))
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Size(make_ws(120, 30))
+            .encode(&mut daemon)
+            .unwrap();
+        daemon.flush().unwrap();
+
+        for _ in 0..400 {
+            let settled = view.read_with(cx, |view, _| {
+                !view.terminal.is_resize_pending()
+                    && view.terminal.confirmed_size() == TermSize::new(120, 30)
+            });
+            if settled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        view.read_with(cx, |view, _| {
+            assert!(!view.terminal.is_resize_pending());
+            assert_eq!(view.terminal.confirmed_size(), TermSize::new(120, 30));
+            let t = view.terminal.term.lock();
+            assert_eq!((t.columns(), t.screen_lines()), (120, 30));
+            assert_eq!(
+                t.bounds_to_string(Pos::new(Line(0), Column(0)), Pos::new(Line(0), Column(99))),
+                long_line
+            );
+        });
+    }
 }
 
 /// The window between the shell reporting a prompt and its line editor

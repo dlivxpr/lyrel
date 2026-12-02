@@ -28,15 +28,86 @@
 //! they are also the rows the shell redraws without being told where they are.
 
 use rio_vt::ansi::ClearMode;
-use rio_vt::crosswords::Crosswords;
-use rio_vt::crosswords::Mode;
+use rio_vt::crosswords::grid::Dimensions as _;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::EventListener;
 use rio_vt::performer::handler::Handler as _;
 
 use lyrel_core::core::terminal_resize::{self, ResizeMode};
 
-use super::size::{MIN_COLUMNS, TermSize};
+use super::size::{MIN_COLUMNS, MIN_SCREEN_LINES, TermSize};
+
+/// Observable row-mapping change produced by a single resize or reflow step.
+///
+/// Downstream consumers (such as a reflow-safe prompt mark index) can use
+/// `columns_changed` and the `live_start` / `lines_evicted` deltas to update
+/// stored row anchors without reaching into internal emulator structures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflowDelta {
+    pub old_size: TermSize,
+    pub new_size: TermSize,
+    pub old_live_start: i64,
+    pub new_live_start: i64,
+    pub old_lines_evicted: u64,
+    pub new_lines_evicted: u64,
+    pub columns_changed: bool,
+}
+
+fn live_start<T: EventListener>(term: &Crosswords<T>) -> i64 {
+    term.grid.lines_evicted() as i64 + term.grid.history_size() as i64
+}
+
+fn capture_before<T: EventListener>(term: &Crosswords<T>) -> (TermSize, i64, u64) {
+    (
+        TermSize::new(term.columns(), term.screen_lines()),
+        live_start(term),
+        term.grid.lines_evicted(),
+    )
+}
+
+fn finish_delta<T: EventListener>(
+    term: &Crosswords<T>,
+    before: (TermSize, i64, u64),
+) -> ReflowDelta {
+    let (old_size, old_live_start, old_lines_evicted) = before;
+    let new_size = TermSize::new(term.columns(), term.screen_lines());
+    ReflowDelta {
+        old_size,
+        new_size,
+        old_live_start,
+        new_live_start: live_start(term),
+        old_lines_evicted,
+        new_lines_evicted: term.grid.lines_evicted(),
+        columns_changed: old_size.cols != new_size.cols,
+    }
+}
+
+/// How many rows below the start of its wrapped line the cursor currently sits,
+/// stopping at the top of the screen just as the shell's cursor-up does.
+pub fn wrapped_rows_up<T: EventListener>(term: &Crosswords<T>) -> usize {
+    let cursor = term.grid.cursor.pos;
+    let start = wrapped_line_start(term, cursor.row);
+    (cursor.row.0 - start.0) as usize
+}
+
+/// Hands the cursor's wrapped line back to a shell about to redraw its prompt
+/// on `SIGWINCH`, clearing from the line's start down and placing the cursor
+/// `rows_up` rows below that start (the count the shell will move up by).
+pub fn handback_prompt<T: EventListener>(term: &mut Crosswords<T>, rows_up: usize) {
+    let cursor = term.grid.cursor.pos;
+    let start = wrapped_line_start(term, cursor.row);
+    term.grid.cursor.pos = Pos::new(start, Column(0));
+    term.grid.cursor.should_wrap = false;
+    term.clear_screen(ClearMode::Below);
+    // Linefeeds rather than a jump: a line that sat low on the screen has to
+    // scroll the output above it up, as the shell's own layout would have.
+    for _ in 0..rows_up {
+        term.linefeed();
+    }
+    let last = Column(term.columns() - 1);
+    term.grid.cursor.pos.col = cursor.col.min(last);
+}
 
 /// Resizes `term` to `size`. `shell_redraws` says the pane is at a shell
 /// prompt that will repaint itself for the new width — the caller's shell
@@ -48,7 +119,8 @@ pub fn resize<T: EventListener>(
     size: TermSize,
     shell_redraws: bool,
     conpty: bool,
-) {
+) -> ReflowDelta {
+    let before = capture_before(term);
     // Rows alone reflow nothing, and the alternate screen is a full-screen
     // program's, which repaints the whole of it.
     let reflows = size.cols.max(MIN_COLUMNS) != term.columns();
@@ -56,11 +128,11 @@ pub fn resize<T: EventListener>(
         // A conhost repaint re-addresses the prompt itself, so the prompt
         // handback would only move the cursor off the row conhost named.
         terminal_resize::resize(term, size, ResizeMode::LocalConpty);
-        return;
+        return finish_delta(term, before);
     }
     if !shell_redraws || !reflows || term.mode().contains(Mode::ALT_SCREEN) {
         term.resize(size);
-        return;
+        return finish_delta(term, before);
     }
 
     let cursor = term.grid.cursor.pos;
@@ -81,6 +153,55 @@ pub fn resize<T: EventListener>(
     }
     let last = Column(term.columns() - 1);
     term.grid.cursor.pos.col = cursor.col.min(last);
+    finish_delta(term, before)
+}
+
+/// Reverts a speculative ConPTY resize back to `target` (the daemon-confirmed
+/// geometry) before parsing pre-confirmation output. When `target` is taller
+/// than the current grid, only the `scrolled_into_history` rows pushed during
+/// the speculative shrink are pulled back out of history; any excess rows
+/// remain blank at the bottom just as conhost models them.
+pub fn revert_conpty<T: EventListener>(
+    term: &mut Crosswords<T>,
+    target: TermSize,
+    scrolled_into_history: usize,
+) -> ReflowDelta {
+    let before = capture_before(term);
+    let old_rows = term.grid.screen_lines();
+    let new_rows = target.rows.max(MIN_SCREEN_LINES);
+    if new_rows <= old_rows || term.mode().contains(Mode::ALT_SCREEN) {
+        terminal_resize::resize(term, target, ResizeMode::LocalConpty);
+        return finish_delta(term, before);
+    }
+
+    let old_cols = term.columns();
+    let history_before = term.grid.history_size();
+    let display_offset = term.grid.display_offset();
+    let cursor_row = term.grid.cursor.pos.row.0 as usize;
+    let saved_row = term.grid.saved_cursor.pos.row;
+
+    term.resize(CrosswordsSize::new(old_cols, new_rows));
+
+    let pulled = history_before.min(new_rows - old_rows);
+    let restore = scrolled_into_history.min(pulled);
+    let excess = pulled - restore;
+    if excess > 0 {
+        term.grid
+            .scroll_up(&(Line(0)..Line(new_rows as i32)), excess);
+    }
+    term.grid.cursor.pos.row = Line((cursor_row + restore).min(new_rows - 1) as i32);
+    term.grid.saved_cursor.pos.row =
+        Line((saved_row.0 as usize + restore).min(new_rows - 1) as i32);
+    term.grid
+        .scroll_display(rio_vt::crosswords::grid::Scroll::Bottom);
+    term.grid
+        .scroll_display(rio_vt::crosswords::grid::Scroll::Delta(
+            display_offset.saturating_sub(new_rows - old_rows) as i32,
+        ));
+    if target.cols.max(MIN_COLUMNS) != old_cols {
+        term.resize(target);
+    }
+    finish_delta(term, before)
 }
 
 /// The two prompt marks the shell brackets its prompt with.
@@ -191,7 +312,6 @@ fn wrapped_line_start<T: EventListener>(term: &Crosswords<T>, line: Line) -> Lin
 mod tests {
     use super::*;
     use rio_vt::ansi::CursorShape;
-    use rio_vt::crosswords::grid::Dimensions as _;
     use rio_vt::event::{VoidListener, WindowId};
     use rio_vt::performer::handler::Processor;
 

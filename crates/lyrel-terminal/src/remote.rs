@@ -36,12 +36,14 @@ use super::size::TermSize;
 mod connection;
 pub mod handshake;
 mod reader;
+mod resize_reconcile;
 #[cfg(test)]
 mod test_support;
 mod writer;
 
 use connection::PaneConnection;
 use handshake::{connect, connect_routed};
+use resize_reconcile::ResizeReconciler;
 use writer::LinkSender;
 
 /// What a pane can ask its window to do, whether the request came from the
@@ -320,6 +322,8 @@ struct ReaderSignals {
     controlling: Arc<AtomicBool>,
     /// Last monotonic output sequence applied by this reader (`u64::MAX` = none).
     last_output_seq: Arc<AtomicU64>,
+    /// Shared local speculative resize reflow and PTY size reconciliation state.
+    resize_reconciler: Arc<Mutex<ResizeReconciler>>,
 }
 
 /// What kind of pty is at the far end of a pane's link, which is what decides
@@ -561,6 +565,8 @@ pub struct RemoteTerminal {
     local_conpty: Arc<AtomicBool>,
     /// Whether the program in the pane switched on DEC mode 2031.
     color_scheme_updates: Arc<AtomicBool>,
+    /// Shared local speculative resize reflow and PTY size reconciliation state.
+    resize_reconciler: Arc<Mutex<ResizeReconciler>>,
 }
 
 /// The pane layout a relink must preserve: the ordered grid size plus the
@@ -785,6 +791,7 @@ impl RemoteTerminal {
             program_updates: self.program_updates.clone(),
             controlling: self.controlling.clone(),
             last_output_seq: self.last_output_seq.clone(),
+            resize_reconciler: self.resize_reconciler.clone(),
         }
     }
 
@@ -939,6 +946,7 @@ impl RemoteTerminal {
         ));
         let controlling = Arc::new(AtomicBool::new(true));
         let last_output_seq = Arc::new(AtomicU64::new(u64::MAX));
+        let resize_reconciler = Arc::new(Mutex::new(ResizeReconciler::new(size)));
         let connection = PaneConnection::start(
             stream,
             buffered,
@@ -971,6 +979,7 @@ impl RemoteTerminal {
                 program_updates: program_updates.clone(),
                 controlling: controlling.clone(),
                 last_output_seq: last_output_seq.clone(),
+                resize_reconciler: resize_reconciler.clone(),
             },
         )?;
 
@@ -1012,6 +1021,7 @@ impl RemoteTerminal {
             local_conpty,
             color_scheme_updates,
             restore_unsupported: None,
+            resize_reconciler,
         })
     }
 
@@ -1145,7 +1155,32 @@ impl RemoteTerminal {
             &self.local_conpty,
             &self.shell_state,
             &self.images,
+            &self.resize_reconciler,
         )
+    }
+
+    /// The most recent PTY geometry confirmed by the daemon (spawn/attach size
+    /// or last `DaemonMsg::Size`). May differ from `self.size()` while a local
+    /// speculative resize reflow is awaiting remote confirmation.
+    pub fn confirmed_size(&self) -> TermSize {
+        self.resize_reconciler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .confirmed_size()
+    }
+
+    /// Whether a local speculative resize is currently awaiting PTY size
+    /// confirmation from the daemon.
+    pub fn is_resize_pending(&self) -> bool {
+        self.resize_reconciler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_route(&mut self, route: PaneRoute) {
+        self.connection.finish_spawn(route, None);
     }
 
     pub fn foreground_cwd(&self) -> Option<PathBuf> {
