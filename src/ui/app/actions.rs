@@ -137,6 +137,12 @@ impl LyrelApp {
         .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
             this.focus_pane_dir(Dir::Down, window, cx)
         }))
+        .on_action(cx.listener(|this, _: &NavigateFocusBack, window, cx| {
+            this.navigate_focus(false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &NavigateFocusForward, window, cx| {
+            this.navigate_focus(true, window, cx)
+        }))
         .on_action(cx.listener(|this, _: &ResizePaneLeft, window, cx| {
             this.resize_pane(Dir::Left, window, cx)
         }))

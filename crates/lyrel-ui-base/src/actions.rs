@@ -63,6 +63,8 @@ actions!(
         FocusPaneRight,
         FocusPaneUp,
         FocusPaneDown,
+        NavigateFocusBack,
+        NavigateFocusForward,
         ResizePaneLeft,
         ResizePaneRight,
         ResizePaneUp,

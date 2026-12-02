@@ -778,6 +778,8 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             "FocusPaneDown",
             per_platform("secondary-alt-down", "alt-down"),
         ),
+        ("NavigateFocusBack", ""),
+        ("NavigateFocusForward", ""),
         ("ResizePaneLeft", ""),
         ("ResizePaneRight", ""),
         ("ResizePaneUp", ""),
@@ -1221,6 +1223,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "FocusPaneDown" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdFocusPaneDown).to_string(),
+        ),
+        "NavigateFocusBack" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdNavigateFocusBack).to_string(),
+        ),
+        "NavigateFocusForward" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdNavigateFocusForward).to_string(),
         ),
         "ResizePaneLeft" => (
             CommandGroup::TabsPanes,
@@ -2193,6 +2203,8 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "FocusPaneRight" => load_binding(keystroke, FocusPaneRight, None, cx),
         "FocusPaneUp" => load_binding(keystroke, FocusPaneUp, None, cx),
         "FocusPaneDown" => load_binding(keystroke, FocusPaneDown, None, cx),
+        "NavigateFocusBack" => load_binding(keystroke, NavigateFocusBack, None, cx),
+        "NavigateFocusForward" => load_binding(keystroke, NavigateFocusForward, None, cx),
         "ResizePaneLeft" => load_binding(keystroke, ResizePaneLeft, None, cx),
         "ResizePaneRight" => load_binding(keystroke, ResizePaneRight, None, cx),
         "ResizePaneUp" => load_binding(keystroke, ResizePaneUp, None, cx),

@@ -3849,6 +3849,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdFocusPaneRight => "Focus Pane Right",
         L10nKey::CmdFocusPaneUp => "Focus Pane Up",
         L10nKey::CmdFocusPaneDown => "Focus Pane Down",
+        L10nKey::CmdNavigateFocusBack => "Navigate Back",
+        L10nKey::CmdNavigateFocusForward => "Navigate Forward",
         L10nKey::CmdResizePaneLeft => "Resize Pane Left",
         L10nKey::CmdResizePaneRight => "Resize Pane Right",
         L10nKey::CmdResizePaneUp => "Resize Pane Up",

@@ -543,7 +543,7 @@ impl LyrelApp {
             .on_focus_in(handle, cx, move |_window, cx| {
                 if let Some(app) = app.upgrade() {
                     app.update(cx, |app, cx| {
-                        app.remember_focused_leaf(leaf);
+                        app.remember_focused_leaf(leaf, cx);
                         cx.notify();
                     });
                 }

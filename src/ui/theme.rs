@@ -102,6 +102,8 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(t(L10nKey::AppMenuFocusNextPane), FocusNextPane),
             MenuItem::action(t(L10nKey::AppMenuFocusPreviousPane), FocusPrevPane),
+            MenuItem::action(t(L10nKey::CmdNavigateFocusBack), NavigateFocusBack),
+            MenuItem::action(t(L10nKey::CmdNavigateFocusForward), NavigateFocusForward),
             // No "Zoom Pane" here. It is bound to ⇧⌘↵, and gpui's macOS menu
             // builder has no key equivalent for `enter`: it hands AppKit the
             // literal string "enter", which takes the "e" — so the item drew
