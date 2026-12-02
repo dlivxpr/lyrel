@@ -49,7 +49,7 @@ if (endpoint === 'repos/owner/repo/git/ref/tags/v0.1.2') {
         console.error('gh: Validation Failed (HTTP 422)');
         process.exit(1);
     }
-    state.release = { id: 17, name: fields.name, tag_name: fields.tag_name,
+    state.release = { id: 17, name: fields.name, tag_name: fields.tag_name, body: fields.body,
         target_commitish: fields.target_commitish, draft: fields.draft === 'true', prerelease: fields.prerelease === 'true' };
     respond(state.release);
 } else if (endpoint === 'repos/owner/repo/releases/17') {
@@ -92,6 +92,7 @@ test('a new draft for an annotated tag assembles verified assets at its commit, 
     assert.equal(state.release.target_commitish, commit);
     assert.equal(state.release.name, 'v0.1.2');
     assert.equal(state.release.draft, true);
+    assert.deepEqual(state.release.body.match(/^## .+$/gm), ['## English', '## 简体中文']);
     assert.deepEqual(state.assets.map(asset => asset.name).sort(), [...names, 'checksums.txt'].sort());
 });
 

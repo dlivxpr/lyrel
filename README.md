@@ -4,87 +4,82 @@
 
 # lyrel
 
-**关掉窗口，工作照常继续。**
+English · [简体中文](README.zh-CN.md)
 
-基于 Rust 与 GPUI Kit 构建的桌面终端工作台：会话常驻、远程开发、原生支持编程 agent。
+**Close the window. Keep your work running.**
+
+A desktop terminal workbench built with Rust and GPUI Kit, with persistent sessions, remote workspaces, and support for coding agents in their native terminal interfaces.
 
 <p>
-  <a href="https://dlivxpr.github.io/lyrel/"><strong>中文文档</strong></a> ·
-  <a href="https://dlivxpr.github.io/lyrel/en/"><strong>English Docs</strong></a> ·
-  <a href="https://github.com/dlivxpr/lyrel/releases"><strong>下载 Releases</strong></a> ·
-  <a href="https://github.com/dlivxpr/lyrel/issues"><strong>问题反馈</strong></a>
+  <a href="https://dlivxpr.github.io/lyrel/en/"><strong>Documentation</strong></a> ·
+  <a href="https://github.com/dlivxpr/lyrel/releases"><strong>Download Lyrel</strong></a> ·
+  <a href="https://github.com/dlivxpr/lyrel/issues"><strong>Report an issue</strong></a>
 </p>
 
-[![Latest Release](https://img.shields.io/github/v/release/dlivxpr/lyrel?label=version&color=1F6BF0)](https://github.com/dlivxpr/lyrel/releases/latest)
-[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-1F6BF0)](https://dlivxpr.github.io/lyrel/)
-[![Desktop](https://img.shields.io/badge/desktop-macOS%20%C2%B7%20Windows-56565C)](https://dlivxpr.github.io/lyrel/getting-started/installation/)
+[![Latest release](https://img.shields.io/github/v/release/dlivxpr/lyrel?label=version&color=1F6BF0)](https://github.com/dlivxpr/lyrel/releases/latest)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-1F6BF0)](https://dlivxpr.github.io/lyrel/en/)
+[![Desktop](https://img.shields.io/badge/desktop-macOS%20%C2%B7%20Windows-56565C)](https://dlivxpr.github.io/lyrel/en/getting-started/installation/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-56565C)](LICENSE)
 
 </div>
 
 ---
 
-## 核心特性
+## What you can do
 
-Shell 与窗格由后台 **Session Daemon** 持有，而不是窗口本身。GUI 与 `lyrel` CLI 共享同一个后台服务，以下能力都建立在这一架构之上：
+The desktop app and the `lyrel` CLI connect to the same **Session Daemon**. The daemon owns the shells and panes, so closing the window doesn't stop your work.
 
-- **会话常驻**：关闭窗口后构建、SSH 与编程 agent 照常运行；重新打开即可附着原会话。详情见[核心概念](https://dlivxpr.github.io/lyrel/getting-started/concepts/)。
-- **原生感知编程 agent**：从外部识别窗格内的编程 agent（不包裹原生 TUI），按仓库分组展示状态圆点、在需要确认时提醒，并支持受集成会话的恢复与多窗格编排。详情见[编程 agent](https://dlivxpr.github.io/lyrel/agents/overview/)。
-- **如同本地的远程开发**：内置原生 Rust SSH 协议栈，支持主机配置、SFTP 浏览、端口转发与远程工作区——文件、Git 与窗格均留在远端机器上。详情见[远程工作区](https://dlivxpr.github.io/lyrel/remote/workspaces/)。
-- **编辑器级输入与窗口工作流**：命令提示符历史建议、带说明的 Tab 补全、多行编辑、标签页与分屏、`⌘P` / `Ctrl+P` 随处搜索，以及自带文件树、Git 更改、内容感知 Diff、工作树与原生 Markdown 编辑的右侧面板。
-- **可脚本化的 CLI 与 Agent 技能**：内置 `lyrel` 命令用于打开窗格、发送输入、读取屏幕与等待状态变化，方便脚本或智能体驱动工作台。详情见 [CLI 文档](https://dlivxpr.github.io/lyrel/cli/)。
+- **Pick up where you left off.** Builds, SSH connections, and coding agents keep running. Reopen Lyrel to reattach to the same panes. See [Core concepts](https://dlivxpr.github.io/lyrel/en/getting-started/concepts/).
+- **See which agent needs you.** Lyrel groups panes by repository, shows their status, and notifies you when an agent needs input. It can resume supported sessions without wrapping the agent's own TUI. See [Coding agents](https://dlivxpr.github.io/lyrel/en/agents/overview/).
+- **Work on a remote machine.** Use the built-in Rust SSH stack to configure hosts, browse files over SFTP, and forward ports. In a [remote workspace](https://dlivxpr.github.io/lyrel/en/remote/workspaces/), files, Git operations, and panes stay on the remote host.
+- **Edit alongside the terminal.** Use history suggestions, annotated Tab completions, multiline input, tabs, splits, and Search Everywhere (`⌘P` / `Ctrl+P`). The side panel gives you a file tree, Git changes, content-aware diffs, worktrees, and a native Markdown editor.
+- **Drive panes from scripts.** Open a pane, send input, capture its screen, or wait for a state change with the [`lyrel` CLI](https://dlivxpr.github.io/lyrel/en/cli/).
 
-## 安装
+## Installation
 
-从 [**GitHub Releases**](https://github.com/dlivxpr/lyrel/releases) 获取稳定版安装包与 `checksums.txt`：
+Download a stable build and its `checksums.txt` from [GitHub Releases](https://github.com/dlivxpr/lyrel/releases).
 
-| 平台 | 构建产物 | 说明 |
+| Platform | What to use | Notes |
 | --- | --- | --- |
-| **macOS**（Apple Silicon） | `…-macos-arm64.dmg` | 需 macOS 15+；当前为 ad-hoc 签名、未经 Apple 公证，不提供 Intel 构建 |
-| **Windows**（x86_64） | `…-setup.exe` / 便携 `….zip` | 当前未签名；侧面板浏览器与 draw.io 需系统 WebView2 Runtime |
-| **Linux** | `lyrel-server` / `lyrel` CLI | 不提供桌面 GUI；支持作为 headless 后台服务与 SSH 远程工作区目标 |
+| **macOS** (Apple Silicon) | `…-macos-arm64.dmg` | Requires macOS 15+. No Intel build. Check the release notes for signing and notarization status. |
+| **Windows** (x86_64) | `…-setup.exe` or portable ZIP | Unsigned. The side-panel browser and draw.io require the system WebView2 Runtime. |
+| **Linux** | `lyrel-server` / `lyrel` CLI | Headless only. Linux can host remote workspaces over SSH; there is no desktop GUI. |
 
-完整安装步骤、权限说明与源码构建指南见[**安装文档**](https://dlivxpr.github.io/lyrel/getting-started/installation/)和[**构建与开发**](https://dlivxpr.github.io/lyrel/developers/building/)。
+See the [installation guide](https://dlivxpr.github.io/lyrel/en/getting-started/installation/) for setup and permissions, or [build Lyrel from source](https://dlivxpr.github.io/lyrel/en/developers/building/).
 
-## 支持的编程 Agent
+## Supported coding agents
 
-Lyrel 不包裹或代理你的智能体，它们直接在普通 PTY 中运行并保留各自原生界面：
+Agents run directly in a regular PTY and keep their own interface:
 
-| 智能体 | 命令 |
+| Agent | Command |
 | --- | --- |
-| **omp**（Oh My Pi） | `omp` |
+| **omp** (Oh My Pi) | `omp` |
 | **Kimi Code** | `kimi` |
 | **pi** | `pi` |
-| **OpenCode 2.x** | `opencode`、`opencode2` |
+| **OpenCode 2.x** | `opencode`, `opencode2` |
 | **Hermes** | `hermes` |
 | **Antigravity CLI** | `agy` |
 
-各智能体的状态追踪、通知、历史与恢复边界见[编程 agent 概览](https://dlivxpr.github.io/lyrel/agents/overview/)与[会话操作](https://dlivxpr.github.io/lyrel/agents/sessions/)。
+See the [agent overview](https://dlivxpr.github.io/lyrel/en/agents/overview/) and [session guide](https://dlivxpr.github.io/lyrel/en/agents/sessions/) for status tracking, notifications, history, and which sessions can be resumed.
 
-## 文档与 Agent 技能
+## Documentation and agent skill
 
-完整双语文档发布在 [**dlivxpr.github.io/lyrel**](https://dlivxpr.github.io/lyrel/)（[English](https://dlivxpr.github.io/lyrel/en/)），站点源码位于 [`website/`](website/)：
+The documentation is available in [English](https://dlivxpr.github.io/lyrel/en/) and [简体中文](https://dlivxpr.github.io/lyrel/). Its source lives in [`website/`](website/).
 
-- [使用指南](https://dlivxpr.github.io/lyrel/guide/) — 安装、核心概念、窗口、终端、编程 agent、远程开发与 Git
-- [CLI](https://dlivxpr.github.io/lyrel/cli/) — 命令总览、完整参考与智能体技能
-- [参考](https://dlivxpr.github.io/lyrel/reference/) — `config.json`、键盘快捷键、Shell 集成、更新与故障排查
-- [开发者](https://dlivxpr.github.io/lyrel/developers/) — 项目架构、构建、测试、协议与贡献指南
+- [Guide](https://dlivxpr.github.io/lyrel/en/guide/) — installation, concepts, windows, the terminal, agents, remote development, and Git
+- [CLI](https://dlivxpr.github.io/lyrel/en/cli/) — commands, reference, and the agent skill
+- [Reference](https://dlivxpr.github.io/lyrel/en/reference/) — `config.json`, keyboard shortcuts, shell integration, updates, and troubleshooting
+- [Developers](https://dlivxpr.github.io/lyrel/en/developers/) — architecture, builds, tests, protocols, and contributing
 
-将面向智能体的 CLI 技能（[`skills/lyrel/SKILL.md`](skills/lyrel/SKILL.md)）安装到支持技能的编程 agent：
+To install or update the [Lyrel CLI skill](skills/lyrel/SKILL.md) for a coding agent that supports skills:
 
 ```sh
-npx skills add dlivxpr/lyrel    # 安装
-npx skills update lyrel         # 更新
+npx skills add dlivxpr/lyrel    # install
+npx skills update lyrel         # update
 ```
 
 ---
 
-<div align="center">
-<sub>
+Built with [GPUI Kit](https://gpui-kit.com/) and [`rio-vt`](https://crates.io/crates/rio-vt) · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md) · [Privacy](PRIVACY.md)
 
-基于 [GPUI Kit](https://gpui-kit.com/) 与 [`rio-vt`](https://crates.io/crates/rio-vt) 构建 · [Apache-2.0](LICENSE) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md)
-
-基于 <a href="https://github.com/l0ng-ai/tty7">l0ng-ai/tty7</a> 的 Apache-2.0 终端源码独立开发，保留 Copyright 2026 l0ng-ai 及上游与第三方许可证声明。
-
-</sub>
-</div>
+Lyrel is developed independently from the Apache-2.0 terminal source of [l0ng-ai/tty7](https://github.com/l0ng-ai/tty7). Copyright 2026 l0ng-ai and upstream and third-party license notices are retained.

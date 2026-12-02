@@ -66,7 +66,7 @@ else
       # 使用创建响应中的对象和 ID；不依赖列表端点立即看到新草稿。
       RELEASE="$(gh api --method POST "repos/$REPOSITORY/releases" \
         -f tag_name="$TAG" -f target_commitish="$SOURCE_SHA" -f name="$TAG" \
-        -f body='' -F draft=true -F prerelease=false)"
+        -f body=$'## English\n\n<!-- Add the release notes before publishing. -->\n\n## 简体中文\n\n<!-- 发布前补全对应说明。 -->' -F draft=true -F prerelease=false)"
       ;;
     1) RELEASE="$(jq -c '.[0]' <<<"$MATCHES")" ;;
     *) echo "::error::multiple releases have the requested tag"; exit 1 ;;
@@ -123,4 +123,4 @@ for NAME in "${EXPECTED[@]}" checksums.txt; do
     'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
     <<<"$ASSETS" >/dev/null
 done
-echo "Draft assembled; CI, asset review and Chinese release notes are required before publication."
+echo "Draft assembled; review CI, assets and both release-note sections (English first, then Simplified Chinese) before publication."
