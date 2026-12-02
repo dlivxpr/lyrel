@@ -324,6 +324,11 @@ pub struct Config {
     pub theme_preset_dark: String,
     #[serde(default = "default_true")]
     pub theme_legible_palette: bool,
+    /// Opt-in: map hardcoded truecolor and 256-color terminal text to the
+    /// active theme's ANSI palette during cell presentation only. Off by
+    /// default so existing color fidelity is unchanged.
+    #[serde(default)]
+    pub terminal_force_theme_palette: bool,
     /// How much motion the application itself uses. Standard animation
     /// wrappers read the framework flag this drives; terminal content, shell
     /// programs and cursor protocols are untouched.
@@ -349,6 +354,18 @@ pub struct Config {
     /// OSC 11 program background color so TUIs blend cleanly into pane edges.
     #[serde(default)]
     pub fill_padding_with_program_colors: bool,
+    /// Opt-in: draw a configurable border around the focused pane. Off by
+    /// default so default pane framing is unchanged.
+    #[serde(default)]
+    pub active_pane_edge_highlight: bool,
+    /// Optional `#rrggbb` border color for [`Self::active_pane_edge_highlight`].
+    /// `None` follows the active theme's accent border color.
+    #[serde(default)]
+    pub active_pane_edge_color: Option<String>,
+    /// Opacity for [`Self::active_pane_edge_highlight`], clamped to
+    /// [`ACTIVE_PANE_EDGE_OPACITY_MIN`]..=[`ACTIVE_PANE_EDGE_OPACITY_MAX`].
+    #[serde(default = "default_active_pane_edge_opacity")]
+    pub active_pane_edge_opacity: f32,
     /// Lenient one entry at a time, for the same reason the nested keys below
     /// are: this is hand-edited, and it used to be all-or-nothing. A single
     /// value serde could not read — `"ActivateTab1": null`, a number, an object
@@ -585,6 +602,14 @@ pub struct Config {
     /// the prompt and a block inside a TUI that never sets a shape itself.
     #[serde(default, deserialize_with = "de_lenient")]
     pub prompt_cursor_style: PromptCursorStyle,
+    /// Opt-in: ignore application DECSCUSR cursor-style escape sequences and
+    /// always present the user's configured cursor style. Off by default.
+    #[serde(default)]
+    pub terminal_force_cursor_style: bool,
+    /// Where short terminal output anchors vertically within the viewport.
+    /// Defaults to [`TerminalAnchor::Top`] so existing layout is unchanged.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub terminal_anchor: TerminalAnchor,
 
     pub macos_option_as_alt: bool,
     /// Optional Ctrl+J / Ctrl+K down/up navigation in Search Everywhere and
@@ -825,6 +850,44 @@ impl PromptCursorStyle {
             Self::Underline => Some(CursorStyle::Underline),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalAnchor {
+    #[default]
+    Top,
+    Bottom,
+}
+
+pub const ACTIVE_PANE_EDGE_OPACITY_MIN: f32 = 0.1;
+pub const ACTIVE_PANE_EDGE_OPACITY_MAX: f32 = 1.0;
+pub const ACTIVE_PANE_EDGE_OPACITY_DEFAULT: f32 = 0.75;
+
+fn default_active_pane_edge_opacity() -> f32 {
+    ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+}
+
+/// Parses a `#rrggbb` or `rrggbb` hex color into RGB bytes.
+pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some((
+        ((value >> 16) & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        (value & 0xff) as u8,
+    ))
+}
+
+/// Normalizes a hex color string to canonical lowercase `#rrggbb`, returning
+/// `None` if blank or invalid.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(raw)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -1235,6 +1298,7 @@ impl Default for Config {
             theme_preset_light: "light".to_string(),
             theme_preset_dark: "dark".to_string(),
             theme_legible_palette: true,
+            terminal_force_theme_palette: false,
             motion_preference: MotionPreference::System,
             window_opacity: None,
             window_blur: None,
@@ -1243,6 +1307,9 @@ impl Default for Config {
             pane_density: PaneDensity::default(),
             pane_header_visibility: PaneHeaderVisibility::default(),
             fill_padding_with_program_colors: false,
+            active_pane_edge_highlight: false,
+            active_pane_edge_color: None,
+            active_pane_edge_opacity: ACTIVE_PANE_EDGE_OPACITY_DEFAULT,
             keybindings: HashMap::new(),
             keybinding_preset: default_preset(),
             prefix: default_prefix(),
@@ -1302,6 +1369,8 @@ impl Default for Config {
             history_search: true,
             cursor_style: CursorStyle::Block,
             prompt_cursor_style: PromptCursorStyle::Follow,
+            terminal_force_cursor_style: false,
+            terminal_anchor: TerminalAnchor::Top,
             macos_option_as_alt: false,
             picker_ctrl_jk_navigation: false,
             mouse_hide_while_typing: true,
@@ -1631,6 +1700,16 @@ impl Config {
             .window_opacity
             .filter(|o| o.is_finite())
             .map(|o| o.clamp(0.2, 1.0));
+        self.active_pane_edge_color = self
+            .active_pane_edge_color
+            .as_deref()
+            .and_then(normalize_hex_color);
+        if !self.active_pane_edge_opacity.is_finite() {
+            self.active_pane_edge_opacity = ACTIVE_PANE_EDGE_OPACITY_DEFAULT;
+        }
+        self.active_pane_edge_opacity = self
+            .active_pane_edge_opacity
+            .clamp(ACTIVE_PANE_EDGE_OPACITY_MIN, ACTIVE_PANE_EDGE_OPACITY_MAX);
         if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
             self.sidebar_width = default_sidebar_width();
         }
@@ -4778,5 +4857,67 @@ mod tests {
         let serialized = serde_json::to_string(&enabled).unwrap();
         let reparsed: Config = serde_json::from_str(&serialized).unwrap();
         assert!(reparsed.picker_ctrl_jk_navigation);
+    }
+
+    #[test]
+    fn terminal_presentation_options_default_off_and_sanitize() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.terminal_force_theme_palette);
+        assert!(!default_cfg.terminal_force_cursor_style);
+        assert_eq!(default_cfg.terminal_anchor, TerminalAnchor::Top);
+        assert!(!default_cfg.active_pane_edge_highlight);
+        assert_eq!(default_cfg.active_pane_edge_color, None);
+        assert_eq!(
+            default_cfg.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.terminal_force_theme_palette);
+        assert!(!missing.terminal_force_cursor_style);
+        assert_eq!(missing.terminal_anchor, TerminalAnchor::Top);
+        assert!(!missing.active_pane_edge_highlight);
+        assert_eq!(missing.active_pane_edge_color, None);
+        assert_eq!(
+            missing.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
+
+        // Lenient enum fallback on unknown anchor value.
+        let bad_anchor: Config = serde_json::from_str(r#"{"terminal_anchor": "middle"}"#).unwrap();
+        assert_eq!(bad_anchor.terminal_anchor, TerminalAnchor::Top);
+
+        // Valid values roundtrip and sanitize cleanly.
+        let mut custom: Config = serde_json::from_str(
+            r#"{
+                "terminal_force_theme_palette": true,
+                "terminal_force_cursor_style": true,
+                "terminal_anchor": "bottom",
+                "active_pane_edge_highlight": true,
+                "active_pane_edge_color": "  #AABBCC ",
+                "active_pane_edge_opacity": 2.5
+            }"#,
+        )
+        .unwrap();
+        custom.sanitize();
+        assert!(custom.terminal_force_theme_palette);
+        assert!(custom.terminal_force_cursor_style);
+        assert_eq!(custom.terminal_anchor, TerminalAnchor::Bottom);
+        assert!(custom.active_pane_edge_highlight);
+        assert_eq!(custom.active_pane_edge_color.as_deref(), Some("#aabbcc"));
+        assert_eq!(
+            custom.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_MAX
+        );
+
+        // Invalid hex color and NaN opacity fall back safely.
+        custom.active_pane_edge_color = Some("not-a-color".to_string());
+        custom.active_pane_edge_opacity = f32::NAN;
+        custom.sanitize();
+        assert_eq!(custom.active_pane_edge_color, None);
+        assert_eq!(
+            custom.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
     }
 }

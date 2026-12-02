@@ -58,6 +58,48 @@ impl SettingsWindow {
         });
     }
 
+    pub(crate) fn set_terminal_force_theme_palette(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.terminal_force_theme_palette = on);
+    }
+
+    pub(crate) fn set_terminal_force_cursor_style(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.terminal_force_cursor_style = on);
+        cx.emit(SettingsEvent::TerminalCursorChanged {
+            force_visible: false,
+        });
+    }
+
+    pub(crate) fn set_terminal_anchor(
+        &mut self,
+        anchor: lyrel_core::core::config::TerminalAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.terminal_anchor = anchor);
+    }
+
+    pub(crate) fn set_active_pane_edge_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.active_pane_edge_highlight = on);
+    }
+
+    pub(crate) fn set_active_pane_edge_color(
+        &mut self,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = color
+            .as_deref()
+            .and_then(lyrel_core::core::config::normalize_hex_color);
+        self.update_config(cx, |cfg| cfg.active_pane_edge_color = normalized);
+    }
+
+    pub(crate) fn set_active_pane_edge_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(
+            lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MIN,
+            lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MAX,
+        );
+        self.update_config(cx, |cfg| cfg.active_pane_edge_opacity = clamped);
+    }
+
     pub(crate) fn persist_settings_config(&mut self, cx: &mut Context<Self>) {
         let config = cx.global::<Config>().clone();
         let error = config.try_save().err().map(|error| error.to_string());
@@ -444,6 +486,22 @@ impl SettingsWindow {
             L10nKey::SettingsCursorShape => self.set_cursor_style(defaults.cursor_style, cx),
             L10nKey::SettingsPromptCursorShape => {
                 self.set_prompt_cursor_style(defaults.prompt_cursor_style, cx)
+            }
+            L10nKey::SettingsForceThemePalette => {
+                self.set_terminal_force_theme_palette(defaults.terminal_force_theme_palette, cx)
+            }
+            L10nKey::SettingsForceCursorStyle => {
+                self.set_terminal_force_cursor_style(defaults.terminal_force_cursor_style, cx)
+            }
+            L10nKey::SettingsTerminalAnchor => {
+                self.set_terminal_anchor(defaults.terminal_anchor, cx)
+            }
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                self.update_config(cx, |cfg| {
+                    cfg.active_pane_edge_highlight = defaults.active_pane_edge_highlight;
+                    cfg.active_pane_edge_color = defaults.active_pane_edge_color.clone();
+                    cfg.active_pane_edge_opacity = defaults.active_pane_edge_opacity;
+                });
             }
             L10nKey::SettingsScrollback => self.set_scrollback_limit(defaults.scrollback_limit, cx),
             L10nKey::SettingsNewTabPosition => {

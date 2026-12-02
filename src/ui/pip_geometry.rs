@@ -157,6 +157,7 @@ pub(crate) fn render(
         state,
         chrome: PaneChrome {
             dim_inactive: false,
+            active_edge_highlight: None,
             app: chrome.app.clone(),
             lifted: None,
             drag: chrome.drag.clone(),
@@ -362,6 +363,7 @@ fn render_in_viewport(
     .size_full();
     let terminal_chrome = PaneChrome {
         dim_inactive: false,
+        active_edge_highlight: None,
         app: app.clone(),
         lifted: None,
         drag: chrome.drag.clone(),

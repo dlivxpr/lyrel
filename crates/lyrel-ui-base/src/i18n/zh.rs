@@ -4072,6 +4072,41 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "展开全文",
         L10nKey::GitHubShowHiddenComments => "显示另外 {count} 条评论",
         L10nKey::GitHubShowAllReviewers => "显示全部 {count} 位审查人",
+        L10nKey::SettingsTerminalPresentation => "终端呈现",
+        L10nKey::SettingsForceThemePalette => "强制文本使用主题调色板",
+        L10nKey::SettingsForceThemePaletteDesc => {
+            "将程序硬编码的真彩色和 256 色终端文本映射到当前主题调色板。仅影响终端显示，关闭时保留原始颜色。"
+        }
+        L10nKey::SettingsSearchForceThemePaletteKeywords => {
+            "强制 主题 调色板 文本 真彩色 256色 颜色 呈现"
+        }
+        L10nKey::SettingsForceThemePalettePreview => "文本调色板预览",
+        L10nKey::SettingsForceThemePalettePreviewOriginal => "原色",
+        L10nKey::SettingsForceThemePalettePreviewMapped => "主题",
+        L10nKey::SettingsForceCursorStyle => "强制光标样式",
+        L10nKey::SettingsForceCursorStyleDesc => {
+            "忽略应用程序发送的光标样式转义序列（DECSCUSR），始终使用已配置的光标形状。"
+        }
+        L10nKey::SettingsSearchForceCursorStyleKeywords => {
+            "强制 光标 样式 形状 decscusr 覆盖 转义序列"
+        }
+        L10nKey::SettingsTerminalAnchor => "终端输出锚定",
+        L10nKey::SettingsTerminalAnchorDesc => "将较短的终端输出锚定在视口顶部或底部边缘。",
+        L10nKey::SettingsSearchTerminalAnchorKeywords => "终端 锚定 顶部 底部 对齐 视口 输出",
+        L10nKey::SettingsTerminalAnchorTop => "顶部",
+        L10nKey::SettingsTerminalAnchorBottom => "底部",
+        L10nKey::SettingsActivePaneEdgeHighlight => "当前窗格边框高亮",
+        L10nKey::SettingsActivePaneEdgeHighlightDesc => "为当前聚焦的窗格绘制可配置的边框高亮。",
+        L10nKey::SettingsSearchActivePaneEdgeHighlightKeywords => {
+            "当前 聚焦 窗格 边框 高亮 颜色 不透明度"
+        }
+        L10nKey::SettingsActivePaneEdgeColor => "边框高亮颜色",
+        L10nKey::SettingsActivePaneEdgeColorDesc => {
+            "聚焦窗格的边框颜色，可重置为跟随当前主题强调色。"
+        }
+        L10nKey::SettingsActivePaneEdgeOpacity => "边框高亮不透明度",
+        L10nKey::SettingsActivePaneEdgeOpacityDesc => "聚焦窗格边框的不透明度。",
+        L10nKey::SettingsActivePaneEdgePreview => "聚焦窗格",
     })
 }
 

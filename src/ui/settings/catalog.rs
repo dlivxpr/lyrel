@@ -94,6 +94,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Appearance,
+            title: SettingsForceThemePalette,
+            keywords: SettingsSearchForceThemePaletteKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
             title: SettingsCustomThemes,
             keywords: SettingsSearchCustomThemesKeywords,
         },
@@ -198,6 +203,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             section: Appearance,
             title: SettingsCursorBlink,
             keywords: SettingsSearchCursorBlinkKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsForceCursorStyle,
+            keywords: SettingsSearchForceCursorStyleKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsTerminalAnchor,
+            keywords: SettingsSearchTerminalAnchorKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsActivePaneEdgeHighlight,
+            keywords: SettingsSearchActivePaneEdgeHighlightKeywords,
         },
         SearchEntry {
             section: Appearance,
@@ -554,6 +574,10 @@ impl SearchEntry {
             L10nKey::SettingsCursorBlink => "cursor_blink",
             L10nKey::SettingsCursorShape => "cursor_style",
             L10nKey::SettingsPromptCursorShape => "prompt_cursor_style",
+            L10nKey::SettingsForceThemePalette => "terminal_force_theme_palette",
+            L10nKey::SettingsForceCursorStyle => "terminal_force_cursor_style",
+            L10nKey::SettingsTerminalAnchor => "terminal_anchor",
+            L10nKey::SettingsActivePaneEdgeHighlight => "active_pane_edge_highlight",
             L10nKey::SettingsScrollback => "scrollback_limit",
             L10nKey::SettingsNewTabPosition => "new_tab_position",
             L10nKey::SettingsConfirmClose => "confirm_close",
@@ -670,6 +694,12 @@ impl SearchEntry {
             L10nKey::SettingsCursorShape => t(L10nKey::SettingsCursorShapeDesc),
             L10nKey::SettingsPromptCursorShape => t(L10nKey::SettingsPromptCursorShapeDesc),
             L10nKey::SettingsCursorBlink => t(L10nKey::SettingsCursorBlinkDesc),
+            L10nKey::SettingsForceThemePalette => t(L10nKey::SettingsForceThemePaletteDesc),
+            L10nKey::SettingsForceCursorStyle => t(L10nKey::SettingsForceCursorStyleDesc),
+            L10nKey::SettingsTerminalAnchor => t(L10nKey::SettingsTerminalAnchorDesc),
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                t(L10nKey::SettingsActivePaneEdgeHighlightDesc)
+            }
             L10nKey::SettingsBackgroundImage => t(L10nKey::SettingsBackgroundImageDesc),
             L10nKey::SettingsImageOpacity => t(L10nKey::SettingsImageOpacityDesc),
             L10nKey::SettingsProgram => t(L10nKey::SettingsProgramDesc),
@@ -772,6 +802,19 @@ impl SearchEntry {
             L10nKey::SettingsCursorShape => cfg.cursor_style != defaults.cursor_style,
             L10nKey::SettingsPromptCursorShape => {
                 cfg.prompt_cursor_style != defaults.prompt_cursor_style
+            }
+            L10nKey::SettingsForceThemePalette => {
+                cfg.terminal_force_theme_palette != defaults.terminal_force_theme_palette
+            }
+            L10nKey::SettingsForceCursorStyle => {
+                cfg.terminal_force_cursor_style != defaults.terminal_force_cursor_style
+            }
+            L10nKey::SettingsTerminalAnchor => cfg.terminal_anchor != defaults.terminal_anchor,
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                cfg.active_pane_edge_highlight != defaults.active_pane_edge_highlight
+                    || cfg.active_pane_edge_color != defaults.active_pane_edge_color
+                    || (cfg.active_pane_edge_opacity - defaults.active_pane_edge_opacity).abs()
+                        > 1e-4
             }
             L10nKey::SettingsScrollback => cfg.scrollback_limit != defaults.scrollback_limit,
             L10nKey::SettingsNewTabPosition => cfg.new_tab_position != defaults.new_tab_position,

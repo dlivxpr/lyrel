@@ -157,6 +157,11 @@ impl LyrelApp {
                         .child(Pane::leaf(PaneSlot::Ready(leaf.clone())).render(
                             &crate::ui::pane::PaneChrome {
                                 dim_inactive: false,
+                                active_edge_highlight:
+                                    crate::ui::pane::resolve_active_pane_edge_highlight(
+                                        cx.global::<Config>(),
+                                        cx.theme(),
+                                    ),
                                 app: cx.entity().downgrade(),
                                 lifted: None,
                                 drag: self.pane_drag.clone(),
@@ -174,6 +179,11 @@ impl LyrelApp {
                         let several = active_tab.pane.leaves().len() > 1;
                         let chrome = crate::ui::pane::PaneChrome {
                             dim_inactive: several && dim_inactive_panes,
+                            active_edge_highlight:
+                                crate::ui::pane::resolve_active_pane_edge_highlight(
+                                    cx.global::<Config>(),
+                                    cx.theme(),
+                                ),
                             app: cx.entity().downgrade(),
                             lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
                             drag: self.pane_drag.clone(),

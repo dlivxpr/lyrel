@@ -4555,6 +4555,47 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::GitHubShowFullText => "Show full text",
         L10nKey::GitHubShowHiddenComments => "Show {count} more comments",
         L10nKey::GitHubShowAllReviewers => "Show all {count} reviewers",
+        L10nKey::SettingsTerminalPresentation => "Terminal presentation",
+        L10nKey::SettingsForceThemePalette => "Force theme palette for text",
+        L10nKey::SettingsForceThemePaletteDesc => {
+            "Map hardcoded truecolor and 256-color terminal text to the active theme palette. Terminal display only; off preserves exact program colors."
+        }
+        L10nKey::SettingsSearchForceThemePaletteKeywords => {
+            "force theme palette text truecolor 256 color ansi presentation"
+        }
+        L10nKey::SettingsForceThemePalettePreview => "Text palette preview",
+        L10nKey::SettingsForceThemePalettePreviewOriginal => "Program",
+        L10nKey::SettingsForceThemePalettePreviewMapped => "Theme",
+        L10nKey::SettingsForceCursorStyle => "Force cursor style",
+        L10nKey::SettingsForceCursorStyleDesc => {
+            "Ignore application cursor-style escape sequences (DECSCUSR) and always use your configured cursor shape."
+        }
+        L10nKey::SettingsSearchForceCursorStyleKeywords => {
+            "force cursor style shape decscusr override escape sequence"
+        }
+        L10nKey::SettingsTerminalAnchor => "Terminal anchoring",
+        L10nKey::SettingsTerminalAnchorDesc => {
+            "Anchor short terminal output to the top or bottom edge of the viewport."
+        }
+        L10nKey::SettingsSearchTerminalAnchorKeywords => {
+            "terminal anchor bottom top align viewport output"
+        }
+        L10nKey::SettingsTerminalAnchorTop => "Top",
+        L10nKey::SettingsTerminalAnchorBottom => "Bottom",
+        L10nKey::SettingsActivePaneEdgeHighlight => "Active pane edge highlight",
+        L10nKey::SettingsActivePaneEdgeHighlightDesc => {
+            "Draw a configurable border around the focused pane."
+        }
+        L10nKey::SettingsSearchActivePaneEdgeHighlightKeywords => {
+            "active pane edge highlight focus border color opacity"
+        }
+        L10nKey::SettingsActivePaneEdgeColor => "Edge highlight color",
+        L10nKey::SettingsActivePaneEdgeColorDesc => {
+            "Border color for the focused pane. Reset to follow the active theme accent."
+        }
+        L10nKey::SettingsActivePaneEdgeOpacity => "Edge highlight opacity",
+        L10nKey::SettingsActivePaneEdgeOpacityDesc => "Opacity of the focused pane border.",
+        L10nKey::SettingsActivePaneEdgePreview => "Focused pane",
     }
 }
 

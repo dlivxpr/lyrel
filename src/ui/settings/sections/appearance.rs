@@ -9,6 +9,9 @@ use super::kit::{self, BtnKind, Stepper, Tk, fs};
 use super::shell::MenuEntry;
 use super::shell::SearchOption;
 use super::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::color_picker::ColorPicker;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TerminalPreviewSnapshot {
@@ -339,6 +342,7 @@ impl SettingsWindow {
         let cursor_style = cfg.cursor_style;
         let prompt_cursor_style = cfg.prompt_cursor_style;
         let cursor_blink = cfg.cursor_blink;
+        let force_cursor_style = cfg.terminal_force_cursor_style;
         let motion_preference = cfg.motion_preference;
         let font_thicken = cfg.font_thicken;
         let font_family = cfg.font_family.clone();
@@ -482,6 +486,12 @@ impl SettingsWindow {
         let blink = self.settings_switch("cursor-blink", cursor_blink, cx, |this, on, _, cx| {
             this.set_cursor_blink(on, cx)
         });
+        let force_cursor = self.settings_switch(
+            "force-cursor-style",
+            force_cursor_style,
+            cx,
+            |this, on, _, cx| this.set_terminal_force_cursor_style(on, cx),
+        );
         let motion_index = match motion_preference {
             MotionPreference::System => 0,
             MotionPreference::Reduce => 1,
@@ -628,11 +638,18 @@ impl SettingsWindow {
                         blink,
                         cx,
                     ),
+                    self.settings_row(
+                        t(L10nKey::SettingsForceCursorStyle),
+                        t(L10nKey::SettingsForceCursorStyleDesc),
+                        force_cursor,
+                        cx,
+                    ),
                 ]
                 .map(IntoElement::into_any_element),
                 cx,
             ),
         );
+        groups.push(self.render_terminal_presentation_group(cx));
         groups.push(self.render_window_section(cx));
         Self::settings_page(groups)
     }
@@ -861,5 +878,303 @@ impl SettingsWindow {
             .into_any_element(),
         );
         self.settings_group(Some(t(L10nKey::SettingsTransparency)), None, rows, cx)
+    }
+
+    fn render_terminal_presentation_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        use lyrel_core::core::config::{
+            ACTIVE_PANE_EDGE_OPACITY_MAX, ACTIVE_PANE_EDGE_OPACITY_MIN, TerminalAnchor,
+        };
+        let tk = Tk::of(cx);
+        let cfg = cx.global::<Config>();
+        let force_palette = cfg.terminal_force_theme_palette;
+        let anchor = cfg.terminal_anchor;
+        let edge_enabled = cfg.active_pane_edge_highlight;
+        let edge_custom_color = cfg.active_pane_edge_color.is_some();
+        let edge_opacity = cfg
+            .active_pane_edge_opacity
+            .clamp(ACTIVE_PANE_EDGE_OPACITY_MIN, ACTIVE_PANE_EDGE_OPACITY_MAX);
+        let edge_resolved = crate::ui::pane::resolve_active_pane_edge_highlight(cfg, cx.theme());
+        let font_family = cfg.font_family.clone();
+
+        let preset = presets::by_id(cx, &crate::ui::theme::effective_preset_id(cx));
+        let preview_bg = rgb(preset.background_color());
+        let default_fg = rio_vt::config::colors::ColorRgb {
+            r: ((preset.foreground >> 16) & 0xff) as u8,
+            g: ((preset.foreground >> 8) & 0xff) as u8,
+            b: (preset.foreground & 0xff) as u8,
+        };
+        let palette = lyrel_terminal::palette::effective(
+            &lyrel_terminal::palette::build(),
+            Some(&preset.active_palette(cfg.theme_legible_palette)),
+            &Default::default(),
+        );
+        let samples: [(&str, rio_vt::config::colors::ColorRgb); 5] = [
+            (
+                "ERR",
+                rio_vt::config::colors::ColorRgb {
+                    r: 255,
+                    g: 59,
+                    b: 48,
+                },
+            ),
+            (
+                "OK",
+                rio_vt::config::colors::ColorRgb {
+                    r: 52,
+                    g: 199,
+                    b: 89,
+                },
+            ),
+            (
+                "INFO",
+                rio_vt::config::colors::ColorRgb {
+                    r: 10,
+                    g: 132,
+                    b: 255,
+                },
+            ),
+            (
+                "WARN",
+                rio_vt::config::colors::ColorRgb {
+                    r: 255,
+                    g: 159,
+                    b: 10,
+                },
+            ),
+            (
+                "NOTE",
+                rio_vt::config::colors::ColorRgb {
+                    r: 142,
+                    g: 142,
+                    b: 147,
+                },
+            ),
+        ];
+        let to_rgba = |c: rio_vt::config::colors::ColorRgb| {
+            rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))
+        };
+
+        let force_palette_switch = self.settings_switch(
+            "force-theme-palette",
+            force_palette,
+            cx,
+            |this, on, _, cx| this.set_terminal_force_theme_palette(on, cx),
+        );
+        let palette_preview = h_flex()
+            .id("force-theme-palette-preview")
+            .test_support()
+            .mt(px(4.))
+            .mb(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(preview_bg)
+            .border_1()
+            .border_color(tk.k15)
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(fs(11.5))
+                    .text_color(tk.k6)
+                    .child(t(if force_palette {
+                        L10nKey::SettingsForceThemePalettePreviewMapped
+                    } else {
+                        L10nKey::SettingsForceThemePalettePreviewOriginal
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .font_family(font_family.clone())
+                    .text_size(fs(12.))
+                    .children(samples.into_iter().map(|(label, raw)| {
+                        let shown = if force_palette {
+                            lyrel_terminal::element::map_text_color_to_palette(
+                                raw, &palette, default_fg,
+                            )
+                        } else {
+                            raw
+                        };
+                        div().text_color(to_rgba(shown)).child(label)
+                    })),
+            )
+            .into_any_element();
+
+        let anchor_idx = match anchor {
+            TerminalAnchor::Top => 0,
+            TerminalAnchor::Bottom => 1,
+        };
+        let anchor_control = self.settings_choice(
+            "terminal-anchor",
+            &[
+                t(L10nKey::SettingsTerminalAnchorTop),
+                t(L10nKey::SettingsTerminalAnchorBottom),
+            ],
+            anchor_idx,
+            cx,
+            |this, ix, _w, cx| {
+                let mode = match ix {
+                    0 => TerminalAnchor::Top,
+                    _ => TerminalAnchor::Bottom,
+                };
+                this.set_terminal_anchor(mode, cx);
+            },
+        );
+        let anchor_preview = v_flex()
+            .id("terminal-anchor-preview")
+            .test_support()
+            .mt(px(4.))
+            .mb(px(8.))
+            .h(px(44.))
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(preview_bg)
+            .border_1()
+            .border_color(tk.k15)
+            .when(anchor == TerminalAnchor::Top, |d| d.justify_start())
+            .when(anchor == TerminalAnchor::Bottom, |d| d.justify_end())
+            .child(
+                div()
+                    .font_family(font_family.clone())
+                    .text_size(fs(12.))
+                    .text_color(to_rgba(default_fg))
+                    .child("$ ls -la"),
+            )
+            .into_any_element();
+
+        let edge_switch = self.settings_switch(
+            "active-pane-edge-highlight",
+            edge_enabled,
+            cx,
+            |this, on, _, cx| this.set_active_pane_edge_highlight(on, cx),
+        );
+
+        let mut rows = vec![
+            self.settings_row(
+                t(L10nKey::SettingsForceThemePalette),
+                t(L10nKey::SettingsForceThemePaletteDesc),
+                force_palette_switch,
+                cx,
+            )
+            .into_any_element(),
+            palette_preview,
+            self.settings_row(
+                t(L10nKey::SettingsTerminalAnchor),
+                t(L10nKey::SettingsTerminalAnchorDesc),
+                anchor_control,
+                cx,
+            )
+            .into_any_element(),
+            anchor_preview,
+            self.settings_row(
+                t(L10nKey::SettingsActivePaneEdgeHighlight),
+                t(L10nKey::SettingsActivePaneEdgeHighlightDesc),
+                edge_switch,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        if edge_enabled {
+            if let Some(picker) = self
+                .active_settings()
+                .map(|s| s.active_pane_edge_color_picker.clone())
+            {
+                let color_control = h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(edge_custom_color, |d| {
+                        d.child(
+                            kit::button(
+                                "active-pane-edge-follow-theme",
+                                t(L10nKey::FollowTheme),
+                                BtnKind::Link,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_active_pane_edge_color(None, cx);
+                            })),
+                        )
+                    })
+                    .child(ColorPicker::new(&picker).small())
+                    .into_any_element();
+                rows.push(
+                    self.settings_row(
+                        t(L10nKey::SettingsActivePaneEdgeColor),
+                        t(L10nKey::SettingsActivePaneEdgeColorDesc),
+                        color_control,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            let app = cx.entity().downgrade();
+            let release_app = app.clone();
+            let opacity_control = kit::slider(
+                "active-pane-edge-opacity",
+                (edge_opacity - ACTIVE_PANE_EDGE_OPACITY_MIN)
+                    / (ACTIVE_PANE_EDGE_OPACITY_MAX - ACTIVE_PANE_EDGE_OPACITY_MIN),
+                format!("{:.0}%", edge_opacity * 100.),
+                &tk,
+                Rc::new(move |f, _window, cx| {
+                    let v = ((ACTIVE_PANE_EDGE_OPACITY_MIN
+                        + f * (ACTIVE_PANE_EDGE_OPACITY_MAX - ACTIVE_PANE_EDGE_OPACITY_MIN))
+                        * 100.)
+                        .round()
+                        / 100.;
+                    cx.global_mut::<Config>().active_pane_edge_opacity =
+                        v.clamp(ACTIVE_PANE_EDGE_OPACITY_MIN, ACTIVE_PANE_EDGE_OPACITY_MAX);
+                    let _ = app.update(cx, |_, cx| cx.notify());
+                }),
+                Rc::new(move |_window, cx| {
+                    let _ = release_app.update(cx, |this, cx| this.persist_settings_config(cx));
+                }),
+            );
+            rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsActivePaneEdgeOpacity),
+                    t(L10nKey::SettingsActivePaneEdgeOpacityDesc),
+                    opacity_control,
+                    cx,
+                )
+                .into_any_element(),
+            );
+
+            if let Some(border_color) = edge_resolved {
+                rows.push(
+                    h_flex()
+                        .id("active-pane-edge-preview")
+                        .test_support()
+                        .mt(px(4.))
+                        .mb(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(preview_bg)
+                        .border_2()
+                        .border_color(border_color)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(font_family)
+                                .text_size(fs(12.))
+                                .text_color(to_rgba(default_fg))
+                                .child(t(L10nKey::SettingsActivePaneEdgePreview)),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        self.settings_group(
+            Some(t(L10nKey::SettingsTerminalPresentation)),
+            None,
+            rows,
+            cx,
+        )
     }
 }
