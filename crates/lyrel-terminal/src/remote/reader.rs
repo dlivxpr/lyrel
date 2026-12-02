@@ -1,6 +1,7 @@
 //! 单一有序 pane 消费者：流位置、解析器与 decoder 代次属于同一个 reader。
 //! 连接编排只启动或退休它，不能单独推进 replay、文字或图形状态。
 
+use super::resize_reconcile::SizeAction;
 use super::{
     EventProxy, GraphicsViewportReporter, LinkSender, PROGRAM_STATUS_PENDING_LIMIT, PaneEvent,
     ReaderSignals, ShellState, TermSize,
@@ -259,6 +260,7 @@ impl FrameReader {
             colors,
             program,
             program_updates,
+            resize_reconciler,
         } = signals;
         let mut awaiting_replay = awaiting_replay;
         proxy.parse_state.presentation.lock().unwrap().cursor = None;
@@ -335,6 +337,38 @@ impl FrameReader {
                         let mut cuts_left = cuts.len();
                         if local_conpty.load(Ordering::Relaxed) {
                             proxy.parse_state.presentation.lock().unwrap().cursor = None;
+                        }
+                        // Pre-confirmation bytes were produced by the PTY at
+                        // the last confirmed geometry. If a local speculative
+                        // reflow is active, temporarily revert `term` to the
+                        // confirmed geometry before parsing this batch so
+                        // old-width addressing (e.g. CUP) clamps accurately.
+                        if resize_reconciler
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .has_speculative()
+                        {
+                            let mut term = term.lock();
+                            if quit.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let revert = resize_reconciler
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .take_revert_for_output();
+                            if let Some((confirmed, history_at_confirmed)) = revert {
+                                if local_conpty.load(Ordering::Relaxed) {
+                                    let scrolled = term
+                                        .grid
+                                        .history_size()
+                                        .saturating_sub(history_at_confirmed);
+                                    crate::prompt_reflow::revert_conpty(
+                                        &mut term, confirmed, scrolled,
+                                    );
+                                } else {
+                                    term.resize(confirmed);
+                                }
+                            }
                         }
                         {
                             let t0 = trace.then(std::time::Instant::now);
@@ -524,31 +558,95 @@ impl FrameReader {
                         let has_agent = agent.lock().is_ok_and(|g| g.is_some())
                             || agent_session.lock().is_ok_and(|g| g.state.is_some());
                         let conpty = local_conpty.load(Ordering::Relaxed);
-                        let hold_redraw = {
+                        let (hold_redraw, send_wakeup) = {
                             let mut term = term.lock();
                             if quit.load(Ordering::SeqCst) {
                                 return;
                             }
                             let new_size = TermSize::new(ws.cols as usize, ws.rows as usize);
-                            let geometry_changed = (term.columns(), term.screen_lines())
-                                != (new_size.cols, new_size.rows);
+                            let action = resize_reconciler
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .on_daemon_size(new_size, replaying_state);
                             let alt_screen = term.mode().contains(Mode::ALT_SCREEN);
-                            let hold_redraw =
-                                !replaying_state && geometry_changed && (has_agent || alt_screen);
-                            crate::prompt_reflow::resize(
-                                &mut term,
-                                new_size,
-                                shell_redraws,
-                                conpty,
-                            );
-                            let mut facts = proxy.parse_state.presentation.lock().unwrap();
-                            facts.cursor = None;
-                            facts.resize(term.columns());
-                            facts.resize_hold_until =
-                                hold_redraw.then(|| std::time::Instant::now() + RESIZE_REDRAW_HOLD);
-                            hold_redraw
+                            match action {
+                                SizeAction::Replay(sz) | SizeAction::ApplyAuthoritative(sz) => {
+                                    let geometry_changed =
+                                        (term.columns(), term.screen_lines()) != (sz.cols, sz.rows);
+                                    let hold_redraw = !replaying_state
+                                        && geometry_changed
+                                        && (has_agent || alt_screen);
+                                    let delta = crate::prompt_reflow::resize(
+                                        &mut term,
+                                        sz,
+                                        shell_redraws,
+                                        conpty,
+                                    );
+                                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                    facts.cursor = None;
+                                    facts.record_reflow(delta);
+                                    facts.resize_hold_until = hold_redraw
+                                        .then(|| std::time::Instant::now() + RESIZE_REDRAW_HOLD);
+                                    (hold_redraw, true)
+                                }
+                                SizeAction::Superseded {
+                                    new_size: sz,
+                                    grid_is_reverted,
+                                } => {
+                                    if grid_is_reverted {
+                                        crate::prompt_reflow::resize(&mut term, sz, false, conpty);
+                                    }
+                                    (false, false)
+                                }
+                                SizeAction::Confirm {
+                                    old_confirmed,
+                                    new_size: sz,
+                                    was_reverted,
+                                    prompt_rows_up,
+                                } => {
+                                    let confirmed_changed = old_confirmed != sz;
+                                    let hold_redraw = !replaying_state
+                                        && confirmed_changed
+                                        && (has_agent || alt_screen);
+                                    let grid_matches =
+                                        (term.columns(), term.screen_lines()) == (sz.cols, sz.rows);
+                                    if was_reverted || !grid_matches {
+                                        let delta = crate::prompt_reflow::resize(
+                                            &mut term,
+                                            sz,
+                                            shell_redraws,
+                                            conpty,
+                                        );
+                                        let mut facts =
+                                            proxy.parse_state.presentation.lock().unwrap();
+                                        facts.cursor = None;
+                                        facts.record_reflow(delta);
+                                        facts.resize_hold_until = hold_redraw.then(|| {
+                                            std::time::Instant::now() + RESIZE_REDRAW_HOLD
+                                        });
+                                    } else {
+                                        if shell_redraws
+                                            && old_confirmed.cols != sz.cols
+                                            && !conpty
+                                            && !alt_screen
+                                            && let Some(rows_up) = prompt_rows_up
+                                        {
+                                            crate::prompt_reflow::handback_prompt(
+                                                &mut term, rows_up,
+                                            );
+                                        }
+                                        let mut facts =
+                                            proxy.parse_state.presentation.lock().unwrap();
+                                        facts.cursor = None;
+                                        facts.resize_hold_until = hold_redraw.then(|| {
+                                            std::time::Instant::now() + RESIZE_REDRAW_HOLD
+                                        });
+                                    }
+                                    (hold_redraw, true)
+                                }
+                            }
                         };
-                        if !hold_redraw {
+                        if send_wakeup && !hold_redraw {
                             proxy.send(PaneEvent::Wakeup);
                         }
                     }
@@ -1008,6 +1106,48 @@ impl FrameReader {
                 }
             }
             flush_batch!();
+
+            // If pre-confirmation output temporarily reverted the grid to the
+            // confirmed PTY size and confirmation has not arrived in this read,
+            // re-apply the local speculative reflow before parking so the user
+            // keeps seeing the dragged geometry.
+            if resize_reconciler
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pending_restore_size()
+                .is_some()
+            {
+                let conpty = local_conpty.load(Ordering::Relaxed);
+                let shell_at_prompt =
+                    !conpty && shell.lock().is_ok_and(|s| s.active && s.at_prompt);
+                let restored = {
+                    let mut term = term.lock();
+                    if quit.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut rec = resize_reconciler
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(spec_size) = rec.pending_restore_size() {
+                        let prompt_rows_up = (shell_at_prompt
+                            && !term.mode().contains(Mode::ALT_SCREEN))
+                        .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
+                        let history_at_confirmed = term.grid.history_size();
+                        let delta =
+                            crate::prompt_reflow::resize(&mut term, spec_size, false, conpty);
+                        rec.finish_restore_after_output(prompt_rows_up, history_at_confirmed);
+                        let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                        facts.cursor = None;
+                        facts.record_reflow(delta);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    proxy.send(PaneEvent::Wakeup);
+                }
+            }
 
             // The read always times out within QUIT_POLL so a reader
             // parked on a silent link still notices `quit` promptly —

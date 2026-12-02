@@ -15,6 +15,13 @@ pub struct ParsePresentation {
     pub keyboard_generation: u64,
     pub resize_revision: u64,
     pub resize_images_revision: u64,
+    /// Monotonic counter incremented whenever a resize or reflow mutates row
+    /// mapping (columns changed, `live_start` shifted, or lines evicted).
+    /// Downstream consumers such as a prompt mark index can watch this counter
+    /// alongside [`Self::last_reflow`] to re-anchor stored row positions.
+    pub reflow_revision: u64,
+    /// Most recent reflow delta recorded on this pane, if any.
+    pub last_reflow: Option<super::prompt_reflow::ReflowDelta>,
     /// This pane's application-claimed pointer shape (OSC 22), kept at the
     /// paint-seam facts the frame already reads. `None` is "no application
     /// owns the pointer": the terminal's own policy applies.
@@ -39,6 +46,8 @@ impl ParsePresentation {
             keyboard_generation: 0,
             resize_revision: 0,
             resize_images_revision: 0,
+            reflow_revision: 0,
+            last_reflow: None,
             pointer: None,
             endpoint_sixel: false,
             resize_hold_until: None,
@@ -76,6 +85,19 @@ impl ParsePresentation {
     pub fn resize(&mut self, cols: usize) {
         self.resize_revision = self.resize_revision.wrapping_add(1);
         self.ensure_tab_stops(cols);
+    }
+
+    /// Records a resize/reflow step, updating tab stops, `resize_revision`,
+    /// and — whenever row mapping changed — `reflow_revision` and `last_reflow`.
+    pub fn record_reflow(&mut self, delta: super::prompt_reflow::ReflowDelta) {
+        self.resize(delta.new_size.cols);
+        if delta.columns_changed
+            || delta.old_live_start != delta.new_live_start
+            || delta.old_lines_evicted != delta.new_lines_evicted
+        {
+            self.reflow_revision = self.reflow_revision.wrapping_add(1);
+        }
+        self.last_reflow = Some(delta);
     }
 
     /// Keep the tab map the same width as the grid without claiming a resize.

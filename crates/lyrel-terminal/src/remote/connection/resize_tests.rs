@@ -103,8 +103,13 @@ fn echoed_resize_defers_the_grid_reflow_to_the_daemons_size_frame() {
     ));
     assert_eq!(
         term.term.lock().columns(),
-        80,
-        "the grid keeps the old geometry until the daemon's echo arrives"
+        120,
+        "local resize reflow updates the grid immediately before the echo arrives (#553)"
+    );
+    assert_eq!(
+        term.confirmed_size(),
+        TermSize::new(80, 24),
+        "confirmed PTY size remains 80x24 until the daemon's echo arrives"
     );
 
     // Old-width bytes still in flight ahead of the echo: a CUP to column
@@ -225,8 +230,12 @@ fn an_echoed_resize_whose_echo_never_came_is_asked_for_again() {
     );
     assert_eq!(
         term.term.lock().columns(),
-        80,
-        "the retry still waits for the echo rather than reflowing early"
+        120,
+        "the local grid keeps the locally reflowed geometry while retrying confirmation"
+    );
+    assert!(
+        term.is_resize_pending(),
+        "the retry still tracks that PTY size confirmation has not arrived"
     );
 
     // Once the echo lands the size is settled, however old the request.

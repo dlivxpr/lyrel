@@ -1,6 +1,7 @@
 //! 单个 pane 链接的安装、替换、resize 同步与退休。
 //! successor 安装前先退休 reader；任何关闭路径均不 join socket 线程。
 use super::reader::{ReaderGrid, ReaderReporting, ReaderTask};
+use super::resize_reconcile::ResizeReconciler;
 use super::writer::{InputLoss, LinkWriter};
 use super::{
     EventProxy, GraphicsViewportReporter, PaneEvent, PaneRoute, ReaderSignals, RelinkLayout,
@@ -20,7 +21,8 @@ use lyrel_core::core::term_modes::KeyboardStacks;
 use lyrel_core::daemon::protocol::{ClientMsg, WinSize};
 use lyrel_core::daemon::transport::Stream;
 use parking_lot::FairMutex;
-use rio_vt::crosswords::Crosswords;
+use rio_vt::crosswords::grid::Dimensions as _;
+use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::performer::handler::Handler as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -195,6 +197,11 @@ impl PaneConnection {
             )
             .with_presentation(Some(&proxy.parse_state.presentation))
             .reset_state();
+            signals
+                .resize_reconciler
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .reset(TermSize::new(term.columns(), term.screen_lines()));
         }
         // The grid was just reset, so every image anchor now points nowhere.
         // Drop them; the daemon does not replay out-of-band image frames, so a
@@ -257,6 +264,7 @@ impl PaneConnection {
     }
 
     /// Whether steady-state reconciliation needs another frame after this call.
+    #[allow(clippy::too_many_arguments)]
     pub fn resize(
         &mut self,
         term: &Arc<FairMutex<Crosswords<EventProxy>>>,
@@ -265,6 +273,7 @@ impl PaneConnection {
         local_conpty: &AtomicBool,
         shell: &Mutex<ShellState>,
         images: &crate::images::ImageStore,
+        reconciler: &Mutex<ResizeReconciler>,
     ) -> bool {
         let RelinkLayout {
             size,
@@ -281,14 +290,8 @@ impl PaneConnection {
         let cell = (cell_w, cell_h);
         let same_request = self.synced_size && size == self.size && cell == self.synced_cell;
         if same_request {
-            // Already asked for, so the only question is whether the grid got
-            // there. It is not enough to trust the request (#893): on an
-            // echoing route the grid moves only when the daemon's `Size` comes
-            // back, and a request or an echo that went missing left a pane
-            // painting a grid shorter than its bounds — the bottom rows blank,
-            // the child still drawing for the old size — with every later
-            // frame asking for the same size and being skipped here, until a
-            // divider drag asked for a different one.
+            // Already asked for, so check whether both the local grid and (on
+            // an echoing route) the daemon's confirmed geometry reached `size`.
             // An echo may still be on its way; this check needs no grid lock.
             if echoed
                 && self
@@ -299,30 +302,61 @@ impl PaneConnection {
             }
             // Both routes retry a busy reader on a later frame.
             match term.try_lock() {
-                Some(term) if !grid_holds(&term, size) => {}
-                Some(_) => return false,
+                Some(term) => {
+                    let needs_resync = !grid_holds(&term, size)
+                        || (echoed
+                            && reconciler
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .needs_confirmation(size));
+                    if !needs_resync {
+                        return false;
+                    }
+                }
                 None => return true,
             }
         }
         self.synced_size = true;
         self.size = size;
         self.synced_cell = cell;
-        proxy.parse_state.presentation.lock().unwrap().cursor = None;
-        if !echoed {
-            let local_conpty = local_conpty.load(Ordering::Relaxed);
-            let shell_redraws = !local_conpty
-                && shell
-                    .lock()
-                    .map(|s| s.active && s.at_prompt)
-                    .unwrap_or(false);
-            let mut term = term.lock();
-            crate::prompt_reflow::resize(&mut term, size, shell_redraws, local_conpty);
-            proxy
-                .parse_state
-                .presentation
+        let is_conpty = local_conpty.load(Ordering::Relaxed);
+        let shell_redraws = !is_conpty
+            && shell
                 .lock()
-                .unwrap()
-                .resize(term.columns());
+                .map(|s| s.active && s.at_prompt)
+                .unwrap_or(false);
+        {
+            let mut term = term.lock();
+            let mut rec = reconciler
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if echoed {
+                // Reflow locally right away so dragging a window over a
+                // high-latency remote session shows reflowed content before
+                // `DaemonMsg::Size` returns (#553). Prompt handback is
+                // deferred until the confirmed `Size` arrives so the prompt
+                // stays visible while dragging instead of blanking out.
+                let prompt_rows_up = (!rec.has_speculative()
+                    && shell_redraws
+                    && !term.mode().contains(Mode::ALT_SCREEN))
+                .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
+                let history_at_confirmed = term.grid.history_size();
+                if !grid_holds(&term, size) {
+                    let delta = crate::prompt_reflow::resize(&mut term, size, false, is_conpty);
+                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                    facts.cursor = None;
+                    facts.record_reflow(delta);
+                } else {
+                    proxy.parse_state.presentation.lock().unwrap().cursor = None;
+                }
+                rec.begin_local_reflow(size, prompt_rows_up, history_at_confirmed, same_request);
+            } else {
+                let delta = crate::prompt_reflow::resize(&mut term, size, shell_redraws, is_conpty);
+                let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                facts.cursor = None;
+                facts.record_reflow(delta);
+                rec.mark_immediate(size);
+            }
         }
 
         let win = win_size(size, cell_w, cell_h);
@@ -332,6 +366,8 @@ impl PaneConnection {
     }
 }
 
+#[cfg(test)]
+mod local_reflow_tests;
 #[cfg(all(test, unix))]
 mod resize_tests;
 #[cfg(all(test, windows))]
