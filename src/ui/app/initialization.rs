@@ -221,10 +221,13 @@ impl LyrelApp {
         crate::ui::surface_coordinator::install_native_surface_cover_hooks(cx);
         let git_status_watch =
             cx.observe_global::<crate::ui::scm::status_cache::GitStatusCache>(|this, cx| {
-                this.on_diff_status_changed(cx);
+                this.maybe_refresh_diff_overlay(cx);
                 this.right_panel_refresh_changes(cx);
                 cx.notify();
             });
+        let diff_scm_watch = cx.observe_global::<crate::ui::scm::data::ScmData>(|this, cx| {
+            this.maybe_refresh_diff_overlay(cx);
+        });
         cx.default_global::<crate::ui::pane_liveness::PaneLivenessCache>();
         let pane_liveness_watch =
             cx.observe_global::<crate::ui::pane_liveness::PaneLivenessCache>(|_this, cx| {
@@ -414,6 +417,7 @@ impl LyrelApp {
             _activation_watch: activation_watch,
             _bounds_watch: bounds_watch,
             _git_status_watch: git_status_watch,
+            _diff_scm_watch: diff_scm_watch,
             _pane_liveness_watch: pane_liveness_watch,
             _caffeine_watch: caffeine_watch,
             _appearance_watch: appearance_watch,

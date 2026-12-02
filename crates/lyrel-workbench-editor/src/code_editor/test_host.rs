@@ -54,6 +54,8 @@ pub struct FileHost {
     inner: SharedHost,
     id: HostId,
     gate: Mutex<Option<mpsc::Receiver<()>>>,
+    read_result_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    versioned_reads: bool,
     pub entered: Arc<AtomicBool>,
     pub writes: std::sync::atomic::AtomicUsize,
     write_gate: Mutex<Option<mpsc::Receiver<()>>>,
@@ -88,6 +90,8 @@ impl FileHost {
             inner: lyrel_core::host::local::new(),
             id,
             gate: Mutex::new(None),
+            read_result_gate: Arc::new(Mutex::new(None)),
+            versioned_reads: true,
             entered: Arc::new(AtomicBool::new(false)),
             writes: std::sync::atomic::AtomicUsize::new(0),
             write_gate: Mutex::new(None),
@@ -158,6 +162,22 @@ impl FileHost {
         tx
     }
 
+    /// Holds completed bytes before either Host read API returns them to its caller.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_read_after_bytes(&self) -> mpsc::Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        self.entered.store(false, Ordering::SeqCst);
+        *self.read_result_gate.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn without_versioned_reads(id: HostId) -> Arc<Self> {
+        let mut host = Self::new(id);
+        Arc::get_mut(&mut host).unwrap().versioned_reads = false;
+        host
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "native-markdown-tests"))]
     pub fn pause_next_write(&self) -> mpsc::Sender<()> {
         let (tx, rx) = mpsc::channel();
@@ -203,13 +223,10 @@ impl Host for FileHost {
         self.inner.stat(&self.path(p))
     }
     fn read_file(&self, p: &Path, max: u64) -> io::Result<Vec<u8>> {
-        let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            self.entered.store(true, Ordering::SeqCst);
-            gate.recv_timeout(Duration::from_secs(10))
-                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
-        }
-        self.inner.read_file(&self.path(p), max)
+        pause_read(&self.gate, &self.entered)?;
+        let bytes = self.inner.read_file(&self.path(p), max)?;
+        pause_read(&self.read_result_gate, &self.entered)?;
+        Ok(bytes)
     }
     fn is_machine_host(&self) -> bool {
         self.machine_host.load(Ordering::SeqCst)
@@ -222,17 +239,19 @@ impl Host for FileHost {
                 "segmented reads are not supported by this host",
             ));
         }
-        let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            self.entered.store(true, Ordering::SeqCst);
-            gate.recv_timeout(Duration::from_secs(10))
-                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        if !self.versioned_reads {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "host does not support versioned segmented reads",
+            ));
         }
+        pause_read(&self.gate, &self.entered)?;
         let inner = self.inner.open_read(&self.path(p))?;
         self.open_reads.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(GatedRead {
             inner,
             gate: Arc::clone(&self.segment_gate),
+            result_gate: Arc::clone(&self.read_result_gate),
             entered: Arc::clone(&self.entered),
             segments: Arc::clone(&self.segments),
         }))
@@ -396,10 +415,21 @@ impl Host for FileHost {
     }
 }
 
-/// A real local session with one controllable pause before the next segment.
+fn pause_read(gate: &Mutex<Option<mpsc::Receiver<()>>>, entered: &AtomicBool) -> io::Result<()> {
+    let gate = gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        entered.store(true, Ordering::SeqCst);
+        gate.recv_timeout(Duration::from_secs(10))
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+    }
+    Ok(())
+}
+
+/// A real local session with controllable pauses around the next segment.
 struct GatedRead {
     inner: Box<dyn HostRead>,
     gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    result_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     entered: Arc<AtomicBool>,
     segments: Arc<AtomicUsize>,
 }
@@ -411,12 +441,9 @@ impl HostRead for GatedRead {
 
     fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>> {
         self.segments.fetch_add(1, Ordering::SeqCst);
-        let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            self.entered.store(true, Ordering::SeqCst);
-            gate.recv_timeout(Duration::from_secs(10))
-                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
-        }
-        self.inner.read_segment(max_bytes)
+        pause_read(&self.gate, &self.entered)?;
+        let bytes = self.inner.read_segment(max_bytes)?;
+        pause_read(&self.result_gate, &self.entered)?;
+        Ok(bytes)
     }
 }

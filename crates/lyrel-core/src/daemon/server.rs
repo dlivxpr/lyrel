@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
+use crate::core::machine::MachineStore;
 use crate::daemon::pane::DaemonPane;
 use crate::daemon::pane::subscriptions::capacity::GraphicsCapacityLease;
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, DaemonVersion, RemoteKind};
@@ -15,6 +16,7 @@ mod graphics_session;
 
 struct Registry {
     panes: Mutex<HashMap<u64, Arc<DaemonPane>>>,
+    reopen_successors: Mutex<HashMap<u64, u64>>,
     next_id: AtomicU64,
 }
 
@@ -22,6 +24,7 @@ impl Registry {
     fn new() -> Self {
         Self {
             panes: Mutex::new(HashMap::new()),
+            reopen_successors: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -69,8 +72,53 @@ impl Registry {
         self.panes.lock().unwrap().get(&id).cloned()
     }
 
+    fn spawn_successor(
+        &self,
+        predecessor: Option<u64>,
+        reopen_retry_only: bool,
+        spawn: impl FnOnce() -> anyhow::Result<Arc<DaemonPane>>,
+    ) -> anyhow::Result<(Arc<DaemonPane>, bool)> {
+        if let Some(predecessor) = predecessor {
+            // Serialize creation and publication so dropping Spawned cannot
+            // separate a live pane from its predecessor. Never hold this lock
+            // across a client round trip.
+            let mut successors = self.reopen_successors.lock().unwrap();
+            if pending_reopen_predecessor(predecessor) {
+                if let Some(pane) = successors.get(&predecessor).and_then(|id| self.get(*id))
+                    && pane.alive()
+                {
+                    return Ok((pane, true));
+                }
+                let pane = spawn()?;
+                if pane.alive() {
+                    self.insert(pane.clone());
+                    successors.insert(predecessor, pane.id);
+                }
+                return Ok((pane, true));
+            }
+        }
+        anyhow::ensure!(
+            !reopen_retry_only,
+            "no accepted tab reopen for the SSH pane; close the failed pane and reconnect to the recorded host"
+        );
+        spawn().map(|pane| (pane, false))
+    }
+
     fn remove(&self, id: u64) -> Option<Arc<DaemonPane>> {
-        self.panes.lock().unwrap().remove(&id)
+        let mut successors = self.reopen_successors.lock().unwrap();
+        let pane = self.panes.lock().unwrap().remove(&id);
+        successors.retain(|_, successor| *successor != id);
+        pane
+    }
+
+    fn remove_pending_reopen(&self, predecessor: u64) -> Option<Arc<DaemonPane>> {
+        let mut successors = self.reopen_successors.lock().unwrap();
+        let next = successors.remove(&predecessor)?;
+        // A replaced pane already belongs to the layout in its own right.
+        if crate::core::machine::observed_store().is_some_and(|store| store.pane(next).is_some()) {
+            return None;
+        }
+        self.panes.lock().unwrap().remove(&next)
     }
 
     fn drain_and_kill(&self) {
@@ -227,12 +275,9 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
                 .flat_map(|w| w.tabs.iter())
                 .flat_map(|t| t.root.pane_ids()),
         );
-        // And the pane list, not only the panes some tab currently stands on.
-        // The two disagree while a window is between layouts — a pane whose
-        // tab has been taken down and not yet put back is still a pane the
-        // tree knows about — and the cost of being wrong is asymmetric: an
-        // extra file is swept a tick later, a missing one is somebody's
-        // terminal.
+        // A live, recently closed, or reserved reopen layout owns these
+        // pane records. Accepted layouts still name the predecessors until
+        // their successor panes are registered by PaneReplace.
         ids.extend(machine.panes.iter().map(|p| p.id));
     }
     ids
@@ -299,20 +344,16 @@ fn store_scrollback_now(registry: &Registry) {
 
 /// Turn a client's restore request into the screen its new pane opens with.
 ///
-/// The snapshot is dropped as it is handed out. It has been folded into a live
-/// pane's ring, which is where it will be persisted from now on — under that
-/// pane's own id — and a copy left behind could only ever be used to restore
-/// the same screen into a second pane.
+/// Ordinary restores consume the stored copy. A reopened tab's predecessor
+/// remains the durable fallback until PaneReplace transfers its layout slot
+/// to the successor, after which the normal sweep can reclaim the old copy.
 fn restored_screen(
     request: crate::daemon::protocol::RestoreFrom,
 ) -> Option<crate::daemon::pane::Restore> {
     let (segments, title) = crate::daemon::scrollback::load(request.pane_id)?;
-    // Dropped either way — this is the one request that will ever be made about
-    // this pane, so nothing is served by keeping the file past it. What the
-    // emptiness check decides is whether a *restore* happened, not whether the
-    // file stays: a snapshot holding nothing is not a screen to hand over, but
-    // it is still a file nobody will read again.
-    crate::daemon::scrollback::forget(request.pane_id);
+    if !pending_reopen_predecessor(request.pane_id) {
+        crate::daemon::scrollback::forget(request.pane_id);
+    }
     if !crate::daemon::pane::has_restorable_output(&segments) {
         return None;
     }
@@ -327,6 +368,12 @@ fn restored_screen(
     })
 }
 
+fn pending_reopen_predecessor(pane: u64) -> bool {
+    crate::core::machine::observed_store()
+        .and_then(|store| store.pane(pane))
+        .is_some_and(|pane| pane.reopening)
+}
+
 /// Close a pane for good: stop it, drop it from the registry, and drop the copy
 /// of its screen.
 ///
@@ -334,6 +381,10 @@ fn restored_screen(
 /// the user closed is not that; keeping its output on disk afterwards would
 /// only be a way for it to turn up in some later restore.
 fn kill_pane(registry: &Registry, pane_id: u64) {
+    if let Some(pane) = registry.remove_pending_reopen(pane_id) {
+        pane.kill();
+        crate::daemon::scrollback::forget(pane.id);
+    }
     if let Some(pane) = registry.remove(pane_id) {
         pane.kill();
     }
@@ -348,6 +399,10 @@ fn kill_pane(registry: &Registry, pane_id: u64) {
 /// died unannounced gets, asked for the same way. The tree still names this
 /// pane, which is what keeps the sweeps off the file until then.
 fn hibernate_pane(registry: &Registry, pane_id: u64) {
+    if let Some(pane) = registry.remove_pending_reopen(pane_id) {
+        pane.kill();
+        crate::daemon::scrollback::forget(pane.id);
+    }
     let Some(pane) = registry.remove(pane_id) else {
         return;
     };
@@ -488,10 +543,16 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    let machine = MachineStore::shared()?;
+
     let registry = Arc::new(Registry::new());
 
     #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
+        let mut services = machine_services(machine.clone());
+        #[cfg(windows)]
         let mut services = control_services();
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
@@ -549,6 +610,12 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
         startup_note!("lyrel-server: handed over without a seat descriptor; serving unprotected");
     }
 
+    let machine = match inheritance.machine_writer_fd {
+        // SAFETY: Handoff transfers the still-locked store descriptor to this image.
+        Some(fd) => unsafe { MachineStore::adopt_writer(fd) }?,
+        None => MachineStore::shared()?,
+    };
+
     let registry = Arc::new(Registry::new());
 
     match crate::daemon::handoff::adopt(inheritance.blob_fd) {
@@ -570,6 +637,13 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
                     Err(e) => log::error!("pane {id} could not be adopted: {e}"),
                 }
             }
+            let mut successors = registry.reopen_successors.lock().unwrap();
+            successors.extend(
+                adopted
+                    .reopen_successors
+                    .into_iter()
+                    .filter(|&(_, id)| registry.get(id).is_some_and(|pane| pane.alive())),
+            );
             startup_note!("lyrel-server: adopted {kept} pane(s) from the previous build");
         }
         // The blob is a file this process wrote and unlinked moments ago, so
@@ -586,7 +660,7 @@ fn run_adopting(inheritance: crate::daemon::handoff::Inheritance) -> anyhow::Res
     }
 
     {
-        let mut services = control_services();
+        let mut services = machine_services(machine.clone());
         services.panes = Some(registry.clone());
         match crate::host::server::spawn_control_listener_with(
             crate::host::local::shared(),
@@ -622,6 +696,9 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         }
     }
 
+    // Keep an accepted successor and the registry snapshot consistent, up to
+    // the exec itself. A native SSH channel cannot be carried across it.
+    let mut successors = registry.reopen_successors.lock().unwrap();
     let mut carried = Vec::new();
     for pane in registry.all() {
         match pane.carry() {
@@ -632,14 +709,18 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
                 // it would. Hanging it up here means the far end sees a close
                 // rather than a connection that has stopped answering.
                 log::info!("pane {} cannot cross a handoff; closing it", pane.id);
-                kill_pane(registry, pane.id);
+                registry.panes.lock().unwrap().remove(&pane.id);
+                successors.retain(|_, successor| *successor != pane.id);
+                pane.kill();
+                crate::daemon::scrollback::forget(pane.id);
             }
         }
     }
 
     // The tree is what the window rebuilds itself from when it reconnects, and
     // the reconnect happens milliseconds from now.
-    if let Some(store) = crate::core::machine::observed_store() {
+    let machine = crate::core::machine::observed_store();
+    if let Some(store) = &machine {
         store.flush();
     }
 
@@ -647,7 +728,9 @@ fn hand_over(registry: &Registry, exe: &std::path::Path) -> anyhow::Error {
         exe,
         carried,
         registry.alloc_id(),
+        &successors,
         crate::daemon::singleton::held_fd(),
+        machine.as_deref().and_then(MachineStore::writer_fd),
     )
 }
 
@@ -660,7 +743,6 @@ fn hand_over(_registry: &Registry, _exe: &std::path::Path) -> anyhow::Error {
 }
 
 /// What a pane does to the registry when its shell dies.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn reaper(registry: Arc<Registry>, id: u64) -> impl FnOnce() + Send + 'static {
     move || {
         std::thread::Builder::new()
@@ -673,19 +755,19 @@ fn reaper(registry: Arc<Registry>, id: u64) -> impl FnOnce() + Send + 'static {
 }
 
 pub fn control_services() -> crate::host::server::Services {
-    use crate::core::machine::MachineStore;
-    crate::core::machine::adopt_legacy_data_dir();
     match MachineStore::shared() {
-        Ok(machine) => {
-            startup_note!("machine tree at {}", machine.path().display());
-            crate::core::machine::publish_observations(&machine);
-            crate::host::server::Services::with_machine(machine)
-        }
+        Ok(machine) => machine_services(machine),
         Err(e) => {
-            startup_note!("no machine tree ({e}); serving files and panes only");
+            startup_note!("no machine tree ({e}); serving Host operations only");
             crate::host::server::Services::none()
         }
     }
+}
+
+fn machine_services(machine: Arc<MachineStore>) -> crate::host::server::Services {
+    startup_note!("machine tree at {}", machine.path().display());
+    crate::core::machine::publish_observations(&machine);
+    crate::host::server::Services::with_machine(machine)
 }
 
 /// `alone` says this process holds the single-server seat. It decides how the
@@ -964,55 +1046,38 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             allow_remote_clipboard_write,
             await_claim,
         } => {
-            let id = registry.alloc_id();
-            if let Some(dead) = restore.as_ref().map(|r| r.pane_id) {
-                // Before the spawn, because the spawn is what hands the shell
-                // the name of its history file — and this is what puts the
-                // predecessor's commands behind that name.
-                crate::daemon::history::carry(dead, id);
-            }
             let predecessor = restore.as_ref().map(|r| r.pane_id);
-            let restore = restore.and_then(restored_screen);
-            log::info!(
-                "pane {id} spawn requested; restore_from={predecessor:?} screen_restored={}",
-                restore.is_some()
-            );
-            let on_dead = {
-                let registry = registry.clone();
-                move || {
-                    std::thread::Builder::new()
-                        .name("lyrel-daemon-pane-reap".to_string())
-                        .spawn(move || {
-                            log::info!("pane {id} ended; removing from registry");
-                            registry.remove(id);
-                        })
-                        .ok();
+            let (pane, tree_owned) = registry.spawn_successor(predecessor, false, || {
+                let id = registry.alloc_id();
+                if let Some(dead) = predecessor {
+                    // Set up the new shell's history file before launching it.
+                    crate::daemon::history::carry(dead, id);
                 }
-            };
-            let pane = match DaemonPane::spawn(
-                id,
-                crate::daemon::pane::PaneSpawnSpec { cwd, size, shell },
-                owner,
-                workspace,
-                restore,
-                allow_remote_clipboard_write,
-                on_dead,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    let mut w = write_stream;
-                    log::error!("pane {id} spawn failed: {e}");
-                    // The daemon's own error is already a sentence; a second
-                    // "spawn failed:" in front of it only pads the one the
-                    // window ends up showing.
-                    let _ = DaemonMsg::Error(format!("{e}")).encode(&mut w);
-                    return Err(e);
-                }
-            };
+                let restore = restore.and_then(restored_screen);
+                log::info!(
+                    "pane {id} spawn requested; restore_from={predecessor:?} screen_restored={}",
+                    restore.is_some()
+                );
+                DaemonPane::spawn(
+                    id,
+                    crate::daemon::pane::PaneSpawnSpec { cwd, size, shell },
+                    owner,
+                    workspace,
+                    restore,
+                    allow_remote_clipboard_write,
+                    reaper(registry.clone(), id),
+                )
+            }).inspect_err(|error| {
+                log::error!("pane spawn failed: {error}");
+                let _ = DaemonMsg::Error(error.to_string()).encode(&mut &write_stream);
+            })?;
+            let id = pane.id;
             let Some(_graphics_lease) =
                 GraphicsCapacityLease::reserve(&pane, graphics_capacity.unwrap(), &write_stream)?
             else {
-                pane.kill();
+                if !tree_owned {
+                    pane.kill();
+                }
                 return Ok(());
             };
             log::info!("pane {id} spawned");
@@ -1022,6 +1087,7 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                 write_stream,
                 registry,
                 await_claim,
+                !tree_owned,
                 PublishOptions {
                     allow_remote_clipboard_write,
                     graphics_endpoint: graphics_offers.then_some(_graphics_lease.endpoint()),
@@ -1033,45 +1099,50 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
             )
         }
 
-        ClientMsg::SpawnNativeSsh { cwd, size, spec } => {
+        ClientMsg::SpawnNativeSsh {
+            cwd,
+            size,
+            spec,
+            restore,
+            reopen_retry,
+        } => {
             let allow_remote_clipboard_write = spec.remote_clipboard_write;
             // A far-host path that only travels as a `PathBuf`: taken as the
             // text it was sent as, never resolved against this machine. One
             // that is not UTF-8 could only reach the far shell mangled, so it
             // is dropped and the shell starts where it would have anyway.
             let remote_start_dir = cwd.and_then(|p| p.into_os_string().into_string().ok());
-            let id = registry.alloc_id();
-            let on_dead = {
-                let registry = registry.clone();
-                move || {
-                    std::thread::Builder::new()
-                        .name("lyrel-daemon-pane-reap".to_string())
-                        .spawn(move || {
-                            log::info!("pane {id} ended; removing from registry");
-                            registry.remove(id);
-                        })
-                        .ok();
-                }
-            };
-            let pane = match DaemonPane::spawn_native_ssh(id, size, spec, remote_start_dir, on_dead)
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    let mut w = write_stream;
-                    log::error!("pane {id} native SSH spawn failed: {e}");
-                    let _ =
-                        DaemonMsg::Error(format!("native ssh spawn failed: {e}")).encode(&mut w);
-                    return Err(e);
-                }
-            };
+            let predecessor = restore.as_ref().map(|request| request.pane_id);
+            let (pane, tree_owned) = registry
+                .spawn_successor(predecessor, reopen_retry, || {
+                    let id = registry.alloc_id();
+                    DaemonPane::spawn_native_ssh(
+                        id,
+                        size,
+                        spec,
+                        remote_start_dir,
+                        restore.and_then(restored_screen),
+                        reaper(registry.clone(), id),
+                    )
+                })
+                .inspect_err(|error| {
+                    log::error!("native SSH pane spawn failed: {error}");
+                    let _ = DaemonMsg::Error(format!("native ssh spawn failed: {error}"))
+                        .encode(&mut &write_stream);
+                })?;
             let Some(_graphics_lease) =
                 GraphicsCapacityLease::reserve(&pane, graphics_capacity.unwrap(), &write_stream)?
             else {
-                pane.kill();
+                if !tree_owned {
+                    pane.kill();
+                }
                 return Ok(());
             };
-            log::info!("pane {id} spawned");
-            registry.insert(pane.clone());
+            let id = pane.id;
+            log::info!("native SSH pane {id} available");
+            if !tree_owned {
+                registry.insert(pane.clone());
+            }
             {
                 let mut w = &write_stream;
                 DaemonMsg::Spawned { pane_id: id }.encode(&mut w)?;
@@ -1495,6 +1566,7 @@ fn publish_spawn_with_glyphs(
     mut write_stream: Stream,
     registry: Arc<Registry>,
     await_claim: bool,
+    provisional: bool,
     options: PublishOptions,
 ) -> anyhow::Result<()> {
     let PublishOptions {
@@ -1506,11 +1578,11 @@ fn publish_spawn_with_glyphs(
         program_status,
     } = options;
     let id = pane.id;
-    let mut claim = UnclaimedSpawn {
+    let mut claim = provisional.then(|| UnclaimedSpawn {
         pane: pane.clone(),
         registry: registry.clone(),
         claimed: false,
-    };
+    });
     if await_claim {
         DaemonMsg::Spawned { pane_id: id }.encode(&mut write_stream)?;
         match ClientMsg::read(&mut read_stream)? {
@@ -1529,7 +1601,7 @@ fn publish_spawn_with_glyphs(
                 observer: false,
                 allow_clipboard: allow_remote_clipboard_write,
                 ready: (!await_claim).then_some(DaemonMsg::Spawned { pane_id: id }),
-                claim: Some(claim),
+                claim,
                 pane_colors,
                 glyph_state,
                 glyph_render,
@@ -1558,7 +1630,9 @@ fn publish_spawn_with_glyphs(
     if !await_claim {
         DaemonMsg::Spawned { pane_id: id }.encode(&mut write_stream)?;
     }
-    claim.claimed = true;
+    if let Some(claim) = &mut claim {
+        claim.claimed = true;
+    }
     run_stream(pane, id, epoch, rx, read_stream, write_stream, registry)
 }
 
@@ -2393,6 +2467,7 @@ mod spawn_claim_tests {
                         server,
                         registry,
                         true,
+                        true,
                         PublishOptions {
                             allow_remote_clipboard_write: false,
                             graphics_endpoint: None,
@@ -2445,6 +2520,7 @@ mod spawn_claim_tests {
                     server,
                     registry,
                     true,
+                    true,
                     PublishOptions {
                         allow_remote_clipboard_write: false,
                         graphics_endpoint: None,
@@ -2487,6 +2563,7 @@ mod spawn_claim_tests {
                     server.try_clone().unwrap(),
                     server,
                     registry,
+                    true,
                     true,
                     PublishOptions {
                         allow_remote_clipboard_write: false,
@@ -2571,6 +2648,7 @@ mod spawn_claim_tests {
                 server.try_clone().unwrap(),
                 server,
                 registry_task,
+                true,
                 true,
                 PublishOptions {
                     allow_remote_clipboard_write: false,

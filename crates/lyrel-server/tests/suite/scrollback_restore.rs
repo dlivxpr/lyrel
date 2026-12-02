@@ -339,6 +339,466 @@ fn a_restarted_daemon_still_has_the_screen_when_the_window_asks() {
     );
 }
 
+#[test]
+fn a_reopening_split_keeps_each_screen_while_other_tabs_close() {
+    use lyrel_core::core::machine::Axis;
+
+    let instance = Instance::new();
+    let _running = instance.start();
+    let connect = |name| {
+        ControlClient::connect_at(
+            &instance.control_endpoint(),
+            &ControlHello::host_rpc(name, name),
+        )
+        .expect("control handshake")
+    };
+    let first = connect("reopen");
+    let second = connect("close");
+    let ReplyOk::WorkspaceTree(ws) = first
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a workspace");
+    };
+    let make_tab = |pane| {
+        let ReplyOk::TabTree(tab) = first
+            .request(ControlRequest::TabCreate {
+                workspace: ws.id,
+                at: None,
+                pane: PaneSeed::bare(pane),
+                tab: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected a tab");
+        };
+        tab
+    };
+    let (a, b, c) = (make_tab(100), make_tab(102), make_tab(103));
+    first
+        .request(ControlRequest::PaneSplit {
+            workspace: ws.id,
+            pane: 100,
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            new: PaneSeed::bare(101),
+            first: false,
+        })
+        .unwrap();
+    let snap_dir = instance.path().join("scrollback");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    let markers: [(u64, &[u8]); 2] = [(100, b"left saved screen"), (101, b"right saved screen")];
+    for (pane, text) in markers
+        .into_iter()
+        .chain([(102, b"explicitly closed screen".as_slice())])
+    {
+        let snapshot = lyrel_core::daemon::scrollback::encode(
+            &[lyrel_core::daemon::scrollback::Segment {
+                size: size(),
+                bytes: text.to_vec(),
+            }],
+            None,
+        );
+        std::fs::write(snap_dir.join(format!("{pane}.bin")), snapshot).unwrap();
+    }
+    first
+        .request(ControlRequest::TabCloseRemembered {
+            workspace: ws.id,
+            tab: a.id,
+            panes: vec![100, 101],
+        })
+        .unwrap();
+    let ReplyOk::ReopenedTab(Some(reserved)) = first
+        .request(ControlRequest::TabReopen {
+            workspace: ws.id,
+            tab: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a reserved tab");
+    };
+    let close = |tab, expected| {
+        assert_eq!(
+            second
+                .request(ControlRequest::TabClose {
+                    workspace: ws.id,
+                    tab
+                })
+                .unwrap(),
+            ReplyOk::Panes(vec![expected]),
+        );
+        let mut stream = transport::connect_endpoint_at(&instance.endpoint()).unwrap();
+        stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+        ClientMsg::Kill { pane_id: expected }
+            .encode(&mut stream)
+            .unwrap();
+        let mut response = Vec::new();
+        std::io::Read::read_to_end(&mut stream, &mut response).unwrap();
+        assert!(instance.snapshot_of(expected).is_none());
+    };
+    close(b.id, 102);
+
+    let ReplyOk::ReopenedTab(Some(accepted)) = first
+        .request(ControlRequest::TabAcceptReopen {
+            workspace: ws.id,
+            tab: a.id,
+            attempt: reserved.attempt,
+            at: 0,
+        })
+        .unwrap()
+    else {
+        panic!("expected an acknowledged reopen");
+    };
+    assert_eq!(accepted.tab, reserved.tab);
+    assert_eq!(accepted.tab.root.pane_ids(), vec![100, 101]);
+
+    let mut successors = Vec::new();
+    for (pane, marker) in markers {
+        let (next, replayed) = instance.spawn_restoring(pane);
+        assert_ne!(pane, next, "the process started in a fresh pane");
+        assert!(windows_contain(&replayed, marker));
+        assert!(windows_contain(&replayed, b"the shell below is new"));
+        assert!(
+            instance.snapshot_of(pane).is_some(),
+            "reading the source is not layout consumption"
+        );
+        first
+            .request(ControlRequest::PaneReplace {
+                workspace: ws.id,
+                old: pane,
+                new: PaneSeed::bare(next),
+            })
+            .unwrap();
+        successors.push(next);
+        if pane == 100 {
+            close(c.id, 103);
+            assert!(instance.snapshot_of(101).is_some());
+        }
+    }
+    let ReplyOk::WorkspaceTree(tree) = second
+        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("expected a fresh workspace tree");
+    };
+    let [reopened] = tree.tabs.as_slice() else {
+        panic!("only A should be open");
+    };
+    assert_eq!(reopened.id, a.id);
+    assert_eq!(reopened.root.pane_ids(), successors);
+    assert!(matches!(
+        reopened.root,
+        lyrel_core::core::machine::PaneNode::Split {
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
+    use lyrel_core::core::machine::{Axis, PaneNode};
+    use lyrel_core::daemon::control::{ControlClientMsg, ControlServerMsg};
+
+    let instance = Instance::new();
+    let running = instance.start();
+    let dead = pane_showing_the_marker(&instance);
+    let connect = || {
+        ControlClient::connect_at(
+            &instance.control_endpoint(),
+            &ControlHello::host_rpc("reopen", "reopen"),
+        )
+        .unwrap()
+    };
+    let first = connect();
+    let ReplyOk::WorkspaceTree(ws) = first
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a workspace");
+    };
+    let workspace = ws.id;
+    let make_tab = |pane| {
+        let ReplyOk::TabTree(tab) = first
+            .request(ControlRequest::TabCreate {
+                workspace,
+                at: None,
+                pane: PaneSeed::bare(pane),
+                tab: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected a tab");
+        };
+        tab.id
+    };
+    let older = make_tab(100);
+    let wanted = make_tab(dead);
+    first
+        .request(ControlRequest::PaneSplit {
+            workspace,
+            pane: dead,
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            new: PaneSeed::bare(101),
+            first: false,
+        })
+        .unwrap();
+    for (tab, panes) in [(older, vec![100]), (wanted, vec![dead, 101])] {
+        first
+            .request(ControlRequest::TabCloseRemembered {
+                workspace,
+                tab,
+                panes,
+            })
+            .unwrap();
+    }
+    let reopen = |client: &ControlClient| {
+        let ReplyOk::ReopenedTab(Some(tab)) = client
+            .request(ControlRequest::TabReopen {
+                workspace,
+                tab: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected a recoverable tab");
+        };
+        tab
+    };
+    assert_eq!(reopen(&first).tab.id, wanted);
+    drop(first);
+    instance.stop(running);
+
+    let running = instance.start();
+    let fresh = connect();
+    let reserved = reopen(&fresh);
+    assert_eq!(reserved.tab.id, wanted);
+    assert_eq!(reserved.tab.root.pane_ids(), vec![dead, 101]);
+
+    let send_unread = |req| {
+        let mut stream = transport::connect_endpoint_at(&instance.control_endpoint()).unwrap();
+        stream.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+        ControlClientMsg::Hello(ControlHello::host_rpc("unread", "unread"))
+            .encode(&mut stream)
+            .unwrap();
+        assert!(matches!(
+            ControlServerMsg::read(&mut stream).unwrap(),
+            ControlServerMsg::HelloOk(_)
+        ));
+        ControlClientMsg::Request { req_id: 1, req }
+            .encode(&mut stream)
+            .unwrap();
+        stream
+    };
+    let accept = ControlRequest::TabAcceptReopen {
+        workspace,
+        tab: wanted,
+        attempt: reserved.attempt,
+        at: 0,
+    };
+    // Let a fresh client observe the commit before discarding the unread reply.
+    let unread = send_unread(accept.clone());
+    let tree = |client: &ControlClient| {
+        let ReplyOk::WorkspaceTree(tree) = client
+            .request(ControlRequest::WorkspaceTree { workspace })
+            .unwrap()
+        else {
+            panic!("expected the current workspace tree");
+        };
+        tree
+    };
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while tree(&fresh).tabs.is_empty() {
+        assert!(Instant::now() < deadline, "acceptance was not committed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(unread);
+    drop(fresh);
+    instance.stop(running);
+
+    let running = instance.start();
+    let retry = connect();
+    let recovered = reopen(&retry);
+    assert_eq!(recovered.tab.id, wanted);
+    assert_eq!(recovered.tab, reserved.tab);
+    assert_eq!(recovered.attempt, reserved.attempt);
+    retry.request(accept).unwrap();
+
+    // Drop the first pane connection after it receives an ID, before it can
+    // claim or display the successor. A new requester must get that same ID.
+    let mut unclaimed = transport::connect_endpoint_at(&instance.endpoint()).unwrap();
+    unclaimed.set_read_timeout(Some(STREAM_WITHIN)).unwrap();
+    lyrel_core::daemon::protocol::negotiate_pane(&mut unclaimed).unwrap();
+    ClientMsg::Spawn {
+        cwd: None,
+        size: size(),
+        shell: Some(interactive_shell()),
+        owner: None,
+        workspace: None,
+        restore: Some(RestoreFrom {
+            pane_id: dead,
+            banner: Some("the shell below is new".into()),
+        }),
+        allow_remote_clipboard_write: false,
+        await_claim: true,
+    }
+    .encode(&mut unclaimed)
+    .unwrap();
+    let DaemonMsg::Spawned { pane_id: offered } = DaemonMsg::read(&mut unclaimed).unwrap() else {
+        panic!("expected a successor offer");
+    };
+    drop(unclaimed);
+    #[cfg(unix)]
+    {
+        // The layout still names the predecessor. Put a value in the live
+        // successor's shell, then replace the daemon image before PaneReplace.
+        let panes = instance.panes();
+        let mut original = panes.attach(offered, size()).unwrap();
+        original.set_recv_timeout(Some(STREAM_WITHIN)).unwrap();
+        original
+            .input(b"lyrel_reopen=survived; echo lyrel_before_$lyrel_reopen\r")
+            .unwrap();
+        let mut output = Vec::new();
+        while !windows_contain(&output, b"lyrel_before_survived") {
+            match original.recv().unwrap() {
+                DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+                DaemonMsg::Exited { code } => panic!("successor exited: {code:?}"),
+                _ => {}
+            }
+        }
+        drop(original);
+        let before = panes.version().unwrap().instance;
+        panes
+            .hand_off(std::path::Path::new(env!("CARGO_BIN_EXE_lyrel-server")))
+            .unwrap();
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if panes
+                .version()
+                .is_ok_and(|version| version.instance != before)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the new daemon image did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(unix)]
+    let retry = {
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if let Ok(client) = ControlClient::connect_at(
+                &instance.control_endpoint(),
+                &ControlHello::host_rpc("reopen-after-handoff", "reopen"),
+            ) {
+                break client;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "control did not resume after handoff"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (successor, screen) = instance.spawn_restoring(dead);
+    assert_ne!(successor, dead, "the process started in a fresh pane");
+    assert!(windows_contain(&screen, MARKER));
+    assert!(windows_contain(&screen, b"the shell below is new"));
+    assert_eq!(
+        successor, offered,
+        "a lost pane connection cannot start a second shell"
+    );
+    #[cfg(unix)]
+    {
+        assert!(windows_contain(&screen, b"lyrel_before_survived"));
+        let live = instance.panes().list().unwrap();
+        assert_eq!(
+            live.iter()
+                .filter(|pane| pane.alive)
+                .map(|pane| pane.pane_id)
+                .collect::<Vec<_>>(),
+            vec![offered],
+            "a retry after a handoff keeps exactly one live successor"
+        );
+    }
+    retry
+        .request(ControlRequest::PaneReplace {
+            workspace,
+            old: dead,
+            new: PaneSeed::bare(successor),
+        })
+        .unwrap();
+    let current_reopen = reopen(&retry);
+    assert_eq!(current_reopen.attempt, recovered.attempt);
+    assert_eq!(current_reopen.tab.root.pane_ids(), vec![successor, 101]);
+
+    let current = tree(&retry);
+    let [accepted] = current.tabs.as_slice() else {
+        panic!("the retry opened a duplicate tab or reopened the wrong one");
+    };
+    assert_eq!(accepted.id, wanted);
+    assert_eq!(accepted.root.pane_ids(), vec![successor, 101]);
+    assert!(matches!(
+        accepted.root,
+        PaneNode::Split {
+            axis: Axis::Vertical,
+            ratio: 0.3,
+            ..
+        }
+    ));
+    assert_eq!(current.closed[0].tab.id, older);
+
+    // No shutdown snapshot is available if the daemon dies immediately after
+    // the tree commits PaneReplace. The accepted layout must still restore.
+    drop(retry);
+    drop(running);
+    let _running = instance.start();
+    let retry = connect();
+    let resumed = reopen(&retry);
+    assert_eq!(resumed.tab.root.pane_ids(), vec![successor, 101]);
+    let (fresh_shell, screen) = instance.spawn_restoring(successor);
+    assert_ne!(fresh_shell, successor);
+    assert!(windows_contain(&screen, MARKER));
+
+    let finish = ControlRequest::TabFinishReopen {
+        workspace,
+        attempt: recovered.attempt,
+    };
+    let unread = send_unread(finish.clone());
+    let deadline = Instant::now() + STREAM_WITHIN;
+    while tree(&retry).accepted_reopen.is_some() {
+        assert!(Instant::now() < deadline, "finish was not committed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(unread);
+    let next = reopen(&retry);
+    assert_eq!(next.tab.id, older);
+    let ReplyOk::ReopenedTab(Some(next)) = retry
+        .request(ControlRequest::TabAcceptReopen {
+            workspace,
+            tab: older,
+            attempt: next.attempt,
+            at: 1,
+        })
+        .unwrap()
+    else {
+        panic!("expected the next tab to reopen explicitly");
+    };
+    assert_eq!(next.tab.id, older);
+    retry.request(finish).unwrap();
+    assert_eq!(reopen(&retry).attempt, next.attempt);
+}
+
 #[cfg(windows)]
 #[test]
 fn an_empty_native_cmd_pane_does_not_accumulate_restored_screens() {

@@ -14,7 +14,8 @@ USAGE:
 OPTIONS:
     --daemon              Serve panes and control connections until killed
     --stdio               Carry one control connection on stdin/stdout
-      --serve               Answer requests in this process (no socket)
+      --serve               Serve Host requests directly (Unix only)
+                            Serve the machine tree only when this process can own it
       --bridge              Forward to the machine's control socket
       --pane                Forward to the machine's *pane* socket instead
       --control-sock <p>    Use <p> as the control socket instead of the default

@@ -225,12 +225,26 @@ fn graphics_fixture_run_cargo(profile_dir: &Path) -> PathBuf {
     );
 }
 
-fn graphics_fixture_build() -> PathBuf {
-    let profile_dir = graphics_fixture_default_path()
-        .parent()
-        .expect("fixture executable directory")
-        .to_path_buf();
-    std::fs::create_dir_all(&profile_dir)
+fn graphics_fixture_locator(default: &Path) -> PathBuf {
+    default.with_file_name(".lyrel-graphics-fixture-path")
+}
+
+fn graphics_fixture_matches(path: &Path) -> bool {
+    graphics_fixture_reported_identity(path).as_deref()
+        == Some(GRAPHICS_FIXTURE_EXPECTED_IDENTITY.as_str())
+}
+
+fn graphics_fixture_discover(default: &Path) -> Option<PathBuf> {
+    if default.is_file() && graphics_fixture_matches(default) {
+        return Some(default.to_path_buf());
+    }
+    let located = PathBuf::from(std::fs::read_to_string(graphics_fixture_locator(default)).ok()?);
+    (located != default && graphics_fixture_matches(&located)).then_some(located)
+}
+
+fn graphics_fixture_build(default: &Path) -> PathBuf {
+    let profile_dir = default.parent().expect("fixture executable directory");
+    std::fs::create_dir_all(profile_dir)
         .unwrap_or_else(|error| panic!("cannot create {}: {error}", profile_dir.display()));
     let lock_path = profile_dir.join(".lyrel-graphics-fixture-build.lock");
     let lock = std::fs::OpenOptions::new()
@@ -245,14 +259,23 @@ fn graphics_fixture_build() -> PathBuf {
         .unwrap_or_else(|error| panic!("cannot lock {}: {error}", lock_path.display()));
     // Parallel test processes may all have missed the binary; whoever wins
     // the lock builds it, the rest reuse that result.
-    let default = graphics_fixture_default_path();
-    if default.is_file()
-        && graphics_fixture_reported_identity(&default).as_deref()
-            == Some(GRAPHICS_FIXTURE_EXPECTED_IDENTITY.as_str())
-    {
-        return default;
+    if let Some(discovered) = graphics_fixture_discover(default) {
+        return discovered;
     }
-    graphics_fixture_run_cargo(&profile_dir)
+    let built = graphics_fixture_run_cargo(profile_dir);
+    graphics_fixture_verify(&built);
+    // Cargo layouts that put the executable under build/.../out still need
+    // to be reusable by a new process without invoking Cargo again. The
+    // locator is only a hint: the executable must prove its current identity.
+    if built != default {
+        let locator = graphics_fixture_locator(default);
+        std::fs::write(
+            &locator,
+            built.to_str().expect("Cargo reports Unicode paths"),
+        )
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", locator.display()));
+    }
+    built
 }
 
 /// The verified lightweight fixture binary. Never falls back to the GUI test
@@ -263,29 +286,12 @@ fn graphics_fixture_build() -> PathBuf {
 /// a missing one instead of failing every consumer.
 pub fn bin() -> &'static Path {
     static BIN: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        let path = if let Some(configured) = std::env::var_os(GRAPHICS_FIXTURE_BIN_ENV) {
-            let path = PathBuf::from(configured);
-            if graphics_fixture_reported_identity(&path).as_deref()
-                == Some(GRAPHICS_FIXTURE_EXPECTED_IDENTITY.as_str())
-            {
-                path
-            } else {
-                let built = graphics_fixture_build();
-                graphics_fixture_verify(&built);
-                built
-            }
+        let configured = std::env::var_os(GRAPHICS_FIXTURE_BIN_ENV).map(PathBuf::from);
+        let path = if let Some(path) = configured.filter(|path| graphics_fixture_matches(path)) {
+            path
         } else {
             let default = graphics_fixture_default_path();
-            if default.is_file()
-                && graphics_fixture_reported_identity(&default).as_deref()
-                    == Some(GRAPHICS_FIXTURE_EXPECTED_IDENTITY.as_str())
-            {
-                default
-            } else {
-                let built = graphics_fixture_build();
-                graphics_fixture_verify(&built);
-                built
-            }
+            graphics_fixture_discover(&default).unwrap_or_else(|| graphics_fixture_build(&default))
         };
         graphics_fixture_stage_conpty(&path);
         path

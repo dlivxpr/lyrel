@@ -115,14 +115,17 @@ pub(crate) struct DiffOverlayState {
     pub(crate) highlight_cache:
         Rc<std::cell::RefCell<crate::ui::diff_highlight::DiffHighlightCache>>,
     measurement: Option<DiffMeasurement>,
-    /// The [`ScmData`](crate::ui::scm::data::ScmData) epoch this patch was
-    /// read at, for the two sources that can go stale.
-    ///
-    /// Recorded when a probe *starts*, so a `git add` that lands while one is
-    /// running is not mistaken for a change the result already reflects.
-    /// `None` until the first snapshot arrives: the epoch is keyed by the
-    /// repository root, and only a snapshot knows where that is.
+    /// The repository epoch covered by the installed working-tree snapshot.
+    /// Keep it while a refresh is in flight so content reads can still tell
+    /// whether that snapshot is current.
     pub(crate) epoch: Option<u64>,
+}
+
+impl DiffOverlayState {
+    fn is_scm_stale(&self, cx: &gpui_kit::App, snap: &DiffSnapshot) -> bool {
+        self.epoch
+            .is_some_and(|seen| scm_epoch(cx, self.host_id, &snap.root) != seen)
+    }
 }
 
 struct DiffMeasurement {
@@ -462,37 +465,11 @@ impl LyrelApp {
         if overlay.source.is_supplied() {
             return;
         }
-        let loading = overlay.loading;
-        let cwd = overlay.cwd.clone();
-        let source = overlay.source.clone();
-        let id = overlay.host_id;
-        // Read before the probe is dispatched, not after it lands: anything
-        // bumped in between belongs to the next read, not this one. A probe
-        // already in flight read its own epoch when it left, and the tracker
-        // — not this flag — is what decides whether another probe spawns.
-        let epoch = match &overlay.load {
-            DiffLoad::Ready(snap) if !loading => Some(scm_epoch(cx, id, &snap.root)),
-            _ => None,
-        };
-        let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, id) else {
+        let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, overlay.host_id)
+        else {
             return;
         };
-        if !loading {
-            let Some(overlay) = self
-                .tabs
-                .get_mut(active)
-                .and_then(|t| t.diff_overlay.as_mut())
-            else {
-                return;
-            };
-            overlay.loading = true;
-            overlay.epoch = epoch;
-        }
-        // While a probe is in flight this request reaches the tracker and is
-        // folded into the one pending follow-up refresh; on a reconnect it
-        // supersedes the retired host's probe. Only the first probe of a
-        // fresh overlay, or a coalesced follow-up, actually spawns git work.
-        self.spawn_diff_probe_for(host, cwd, source, cx);
+        self.spawn_diff_probe_for(host, overlay.cwd.clone(), overlay.source.clone(), cx);
     }
 
     pub(crate) fn spawn_diff_probe_for(
@@ -510,28 +487,34 @@ impl LyrelApp {
         {
             return;
         }
+        let key = DiffProbeKey::new(host.id(), &cwd, &source);
+        for tab in self.tabs.iter_mut() {
+            if let Some(overlay) = tab.diff_overlay.as_mut().filter(|o| key.matches(o)) {
+                overlay.loading = true;
+            }
+        }
         if !matches!(
             self.diff_probes.request(&host, &cwd, &source),
             ProbeRequest::Spawn
         ) {
             return;
         }
-        let key = DiffProbeKey::new(host.id(), &cwd, &source);
+        let epoch =
+            has_live_repository(&source).then(crate::ui::scm::data::refresh_epoch_watermark);
         let probe_host = host.clone();
-        let probe_cwd = cwd.clone();
-        let probe_source = source.clone();
+        cx.notify();
         lyrel_ui_base::host_ops::HostOps::run(
             host,
             cx,
             move |h| {
                 let req = git_diff::DiffRequest {
-                    source: probe_source,
+                    source,
                     ..Default::default()
                 };
-                git_diff::probe_diff(h, &probe_cwd, &req)
+                git_diff::probe_diff(h, &cwd, &req)
             },
             move |app, result, cx| {
-                app.land_diff_probe(key, probe_host, cwd, source, result, cx);
+                app.land_diff_probe(key, probe_host, epoch, result, cx);
             },
         );
     }
@@ -540,15 +523,13 @@ impl LyrelApp {
     /// decides whether the landing may install: a retired `SharedHost`, or a
     /// probe superseded by a reconnect, is dropped here — no snapshot, no
     /// in-flight state touched, no retry on a host the registry no longer
-    /// holds. A live landing installs and then spawns exactly one follow-up
-    /// for the invalidations that coalesced while it was out, on the host the
-    /// registry currently holds.
+    /// holds. A probe that crossed a change to its repository cannot publish
+    /// an older patch alongside content reads of the newer working tree.
     fn land_diff_probe(
         &mut self,
         key: DiffProbeKey,
         probe: lyrel_ui_base::host_ops::SharedHost,
-        cwd: PathBuf,
-        source: DiffSource,
+        dispatched_at: Option<u64>,
         result: Option<DiffSnapshot>,
         cx: &mut Context<Self>,
     ) {
@@ -565,50 +546,46 @@ impl LyrelApp {
                 // this answer is gone. Whatever is still waiting on the key
                 // must be pointed at the live host or stopped from claiming
                 // to load forever.
-                self.retry_diff_probe_after_retirement(&key, &cwd, &source, cx);
+                self.retry_diff_probe(&key, live, cx);
             }
             ProbeCompletion::Deliver { follow_up } => {
-                let root = result.as_ref().map(|snap| snap.root.clone());
-                self.install_diff_snapshot(key.host_id, &cwd, &source, result.map(Arc::new), cx);
+                let epoch = dispatched_at.and_then(|_| {
+                    result
+                        .as_ref()
+                        .map(|snap| scm_epoch(cx, key.host_id, &snap.root))
+                });
+                if matches!((epoch, dispatched_at), (Some(epoch), Some(start)) if epoch > start) {
+                    self.retry_diff_probe(&key, live, cx);
+                    return;
+                }
+                self.install_diff_snapshot(&key, result.map(Arc::new), epoch, cx);
                 if let Some(next) = follow_up {
-                    self.note_diff_follow_up(&key, &cwd, &source, root.as_deref(), cx);
-                    self.spawn_diff_probe_for(next, cwd, source, cx);
+                    self.spawn_diff_probe_for(next, key.cwd, key.source, cx);
                 }
             }
         }
     }
 
-    /// A retired probe's key owns no in-flight entry anymore. If an overlay is
-    /// still waiting on it — its first probe is the usual case — hand the
-    /// question to the host the registry now holds; when the registry holds
-    /// nobody, at least put `loading` down so a later invalidation can ask
-    /// again after a reconnect.
-    fn retry_diff_probe_after_retirement(
+    /// Re-arm a read if an open overlay is still waiting for this key.
+    fn retry_diff_probe(
         &mut self,
         key: &DiffProbeKey,
-        cwd: &Path,
-        source: &DiffSource,
+        live: Option<lyrel_ui_base::host_ops::SharedHost>,
         cx: &mut Context<Self>,
     ) {
-        if source.is_supplied() {
-            return;
-        }
-        let matches_key = |overlay: &DiffOverlayState| {
-            overlay.host_id == key.host_id && overlay.cwd == *cwd && overlay.source == *source
-        };
         let waiting = self.tabs.iter().any(|tab| {
             tab.diff_overlay
                 .as_ref()
-                .is_some_and(|overlay| matches_key(overlay) && overlay.loading)
+                .is_some_and(|overlay| key.matches(overlay) && overlay.loading)
         });
         if !waiting {
             return;
         }
-        match lyrel_ui_base::host_registry::HostRegistry::lookup(cx, key.host_id) {
-            Some(live) => self.spawn_diff_probe_for(live, cwd.to_path_buf(), source.clone(), cx),
+        match live {
+            Some(live) => self.spawn_diff_probe_for(live, key.cwd.clone(), key.source.clone(), cx),
             None => {
                 for tab in self.tabs.iter_mut() {
-                    if let Some(overlay) = tab.diff_overlay.as_mut().filter(|o| matches_key(o)) {
+                    if let Some(overlay) = tab.diff_overlay.as_mut().filter(|o| key.matches(o)) {
                         overlay.loading = false;
                     }
                 }
@@ -617,39 +594,11 @@ impl LyrelApp {
         }
     }
 
-    /// A follow-up probe re-reads the tree as it stands at dispatch, not at
-    /// the landing that spawned it. Record that epoch (and the loading flag)
-    /// on the overlays it serves: `install_diff_snapshot` keeps the older
-    /// epoch a landed probe recorded, and without this the stale check would
-    /// re-flag the very change the follow-up covers and probe a third time.
-    fn note_diff_follow_up(
-        &mut self,
-        key: &DiffProbeKey,
-        cwd: &Path,
-        source: &DiffSource,
-        root: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) {
-        let epoch = root.map(|root| scm_epoch(cx, key.host_id, root));
-        for tab in self.tabs.iter_mut() {
-            let Some(overlay) = tab
-                .diff_overlay
-                .as_mut()
-                .filter(|o| o.host_id == key.host_id && o.cwd == *cwd && o.source == *source)
-            else {
-                continue;
-            };
-            overlay.loading = true;
-            overlay.epoch = epoch;
-        }
-    }
-
     fn install_diff_snapshot(
         &mut self,
-        host: lyrel_ui_base::host_ops::HostId,
-        cwd: &Path,
-        source: &DiffSource,
+        key: &DiffProbeKey,
         snap: Option<Arc<DiffSnapshot>>,
+        epoch: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         // A diff read is a fresher answer to the question the sidebar's branch
@@ -671,24 +620,17 @@ impl LyrelApp {
             let branch = snap.branch.clone();
             cx.default_global::<crate::ui::scm::status_cache::GitStatusCache>();
             cx.update_global::<crate::ui::scm::status_cache::GitStatusCache, _>(|cache, _| {
-                cache.note_diff_read(host, &root, &branch, counts)
+                cache.note_diff_read(key.host_id, &root, &branch, counts)
             })
         } else {
             false
         };
-        // Only wanted by an overlay whose first probe could not know the root,
-        // and so could not read its own epoch before dispatching.
-        let landing_epoch = snap.as_ref().map(|s| scm_epoch(cx, host, &s.root));
         for tab in self.tabs.iter_mut() {
-            let Some(overlay) = tab
-                .diff_overlay
-                .as_mut()
-                .filter(|o| o.cwd == cwd && o.host_id == host && o.source == *source)
-            else {
+            let Some(overlay) = tab.diff_overlay.as_mut().filter(|o| key.matches(o)) else {
                 continue;
             };
             overlay.loading = false;
-            overlay.epoch = overlay.epoch.or(landing_epoch);
+            overlay.epoch = epoch;
             overlay.load = match &snap {
                 Some(snap) => DiffLoad::Ready(Arc::clone(snap)),
                 None => DiffLoad::NotARepo,
@@ -715,14 +657,6 @@ impl LyrelApp {
     }
 
     pub(crate) fn maybe_refresh_diff_overlay(&mut self, cx: &mut Context<Self>) {
-        self.refresh_diff_overlay(false, cx);
-    }
-
-    pub(crate) fn on_diff_status_changed(&mut self, cx: &mut Context<Self>) {
-        self.refresh_diff_overlay(true, cx);
-    }
-
-    fn refresh_diff_overlay(&mut self, status_changed: bool, cx: &mut Context<Self>) {
         let Some(overlay) = self
             .tabs
             .get(self.tabs.active_index())
@@ -730,49 +664,25 @@ impl LyrelApp {
         else {
             return;
         };
-        if matches!(overlay.load, DiffLoad::Loading) {
-            // Allow a disconnected probe to restart on either wake. Only an
-            // actual status notification can queue a follow-up mid-flight.
-            if !overlay.loading
-                || (status_changed
-                    && matches!(
-                        overlay.source,
-                        DiffSource::Head | DiffSource::Worktree | DiffSource::Staged
-                    ))
-            {
-                self.spawn_diff_probe(cx);
-            }
+        // A live probe checks the generation at landing, including changes
+        // that arrive before its first snapshot resolves the repository root.
+        if overlay.loading {
             return;
         }
-        let DiffLoad::Ready(snap) = &overlay.load else {
-            return;
-        };
-        let stale = match overlay.source {
-            // The cached counts come from `git diff --numstat HEAD`, so only a
-            // HEAD snapshot is comparable to them.
-            DiffSource::Head => {
-                let Some(status) = cx
-                    .try_global::<crate::ui::scm::status_cache::GitStatusCache>()
-                    .and_then(|cache| cache.status_for(overlay.host_id, &overlay.cwd))
-                else {
-                    return;
-                };
-                status.branch != snap.branch || (status.added, status.removed) != snap.totals()
+        let stale = match &overlay.load {
+            DiffLoad::Loading => true,
+            DiffLoad::Ready(snap) => {
+                overlay.is_scm_stale(cx, snap)
+                    || (matches!(overlay.source, DiffSource::Head)
+                        && cx
+                            .try_global::<crate::ui::scm::status_cache::GitStatusCache>()
+                            .and_then(|cache| cache.status_for(overlay.host_id, &overlay.cwd))
+                            .is_some_and(|status| {
+                                status.branch != snap.branch
+                                    || (status.added, status.removed) != snap.totals()
+                            }))
             }
-            // Those same counts would differ from a staged or unstaged patch
-            // the moment anything is staged, and the overlay would reprobe
-            // forever. The epoch answers the question that was actually being
-            // asked — "did anything happen to this repository" — without
-            // knowing what either side is counting.
-            DiffSource::Worktree | DiffSource::Staged => {
-                let Some(seen) = overlay.epoch else {
-                    return;
-                };
-                scm_epoch(cx, overlay.host_id, &snap.root) != seen
-            }
-            DiffSource::Commit { .. } | DiffSource::Range { .. } | DiffSource::Patch { .. } => {
-                false
-            }
+            DiffLoad::NotARepo => false,
         };
         if stale {
             self.spawn_diff_probe(cx);
@@ -1447,6 +1357,9 @@ impl LyrelApp {
         let DiffLoad::Ready(snap) = &overlay.load else {
             return;
         };
+        if overlay.loading || overlay.is_scm_stale(cx, snap) {
+            return;
+        }
         let supplied = overlay.source.is_supplied();
         let focused = focused_file(snap, overlay);
         let oversized = focused.is_none() && snap.stats().oversized;
@@ -1660,6 +1573,12 @@ impl LyrelApp {
                         continue;
                     };
                     if overlay.content_epoch != key.epoch {
+                        continue;
+                    }
+                    if overlay.loading
+                        || matches!(&overlay.load, DiffLoad::Ready(snap) if overlay.is_scm_stale(cx, snap))
+                    {
+                        overlay.content.remove(&key.path);
                         continue;
                     }
                     // Each overlay gets its own inspection entities over the
@@ -3356,6 +3275,19 @@ fn scm_epoch(cx: &gpui_kit::App, host: lyrel_ui_base::host_ops::HostId, root: &P
     cx.try_global::<crate::ui::scm::data::ScmData>()
         .map(|data| data.epoch(host, root))
         .unwrap_or(0)
+}
+
+fn has_live_repository(source: &DiffSource) -> bool {
+    matches!(
+        source,
+        DiffSource::Head | DiffSource::Worktree | DiffSource::Staged
+    )
+}
+
+impl DiffProbeKey {
+    fn matches(&self, overlay: &DiffOverlayState) -> bool {
+        overlay.host_id == self.host_id && overlay.cwd == self.cwd && overlay.source == self.source
+    }
 }
 
 /// What the header calls the patch it is showing.
@@ -5256,13 +5188,16 @@ mod selection_gpui_tests {
 
         app.update_in(&mut vcx, |this, _, cx| {
             this.install_diff_snapshot(
-                lyrel_ui_base::host_ops::HostId::LOCAL,
-                &PathBuf::from("/repo"),
-                &DiffSource::Head,
+                &DiffProbeKey::new(
+                    lyrel_ui_base::host_ops::HostId::LOCAL,
+                    Path::new("/repo"),
+                    &DiffSource::Head,
+                ),
                 Some(Arc::new(DiffSnapshot {
                     files: vec![patched_file()],
                     ..Default::default()
                 })),
+                Some(0),
                 cx,
             );
             let overlay = this.tabs[0].diff_overlay.as_ref().unwrap();
@@ -7166,6 +7101,68 @@ mod content_view_tests {
             (added, removed),
             "the header keeps the Git patch's counts"
         );
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_head_diff_refreshes_both_views_after_a_same_total_edit(cx: &mut TestAppContext) {
+        use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
+
+        let (_temp, root) = empty_repo();
+        write_file(&root, "a.rs", V1);
+        commit_all(&root, "base");
+        write_file(&root, "a.rs", V2);
+        let numstat = git_ok(&root, &["diff", "--numstat", "HEAD"]);
+
+        let (app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        app.update_in(&mut vcx, |app, window, cx| {
+            cx.default_global::<GitStatusCache>().finish_probe(
+                HostId::LOCAL,
+                &root,
+                Some(RepoSnapshot {
+                    root: root.clone(),
+                    home: root.clone(),
+                    branch: "main".into(),
+                    counts: Some((1, 1)),
+                }),
+            );
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.diff_view = DiffViewMode::Content;
+            cx.set_global(cfg);
+            app.toggle_diff_overlay(HostId::LOCAL, root.clone(), window, cx);
+        });
+        pump_until(&app, &mut vcx, |app| content_has(app, "a.rs", "\"v2\""));
+
+        write_file(&root, "a.rs", V3);
+        assert_eq!(git_ok(&root, &["diff", "--numstat", "HEAD"]), numstat);
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.scm_invalidate(HostId::LOCAL, &root, cx);
+        });
+        pump_until(&app, &mut vcx, |app| content_has(app, "a.rs", "\"v3\""));
+
+        app.update_in(&mut vcx, |app, _, _| {
+            let overlay = app.tabs[app.tabs.active_index()]
+                .diff_overlay
+                .as_ref()
+                .unwrap();
+            let DiffLoad::Ready(snap) = &overlay.load else {
+                panic!("the refreshed patch is ready");
+            };
+            assert_eq!(snap.branch, "main");
+            assert_eq!(snap.totals(), (1, 1));
+            let added: Vec<_> = snap.files[0]
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.kind == LineKind::Added)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(added, ["    println!(\"v3\");"]);
+        });
+        let rows = rows(&app, &mut vcx);
+        let (old, new) = content_texts(&app, &mut vcx, &rows);
+        assert!(has(&old, "\"v1\""));
+        assert!(has(&new, "\"v3\""));
+        assert!(!has(&new, "\"v2\""));
     }
 
     #[gpui_kit::test]

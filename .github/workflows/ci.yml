@@ -151,10 +151,6 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Select and verify macOS SDK 26 or newer
-        if: runner.os == 'macOS'
-        run: bash .github/scripts/select-macos-sdk.sh
-
       # GUI 使用 registry 的 gpui-kit；Windows SDK 由 runner 提供。
       # Linux headless 保留 GSSAPI 的 MIT Kerberos 构建依赖，不安装 GUI 库。
       - name: Install Linux system dependencies
@@ -179,6 +175,20 @@ jobs:
           shared-key: ci-v3-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
+
+      # PR 的服务器验证复用桌面 runner。先构建独立服务器，再设置桌面的 SDK 和部署版本。
+      - name: Verify the standalone macOS server
+        if: >-
+          github.event_name == 'pull_request' && runner.os == 'macOS' &&
+          needs.preflight.outputs.server == 'true' && needs.preflight.outputs.tier == 'full'
+        timeout-minutes: 45
+        env:
+          RUSTFLAGS: -C strip=symbols
+        run: bash .github/scripts/build-macos-server.sh
+
+      - name: Select and verify macOS SDK 26 or newer
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/select-macos-sdk.sh
 
       # nextest 提供每个用例的超时与更快的调度；只跑 libtest 目标，见下方 -E。
       - uses: taiki-e/install-action@v2
@@ -482,7 +492,7 @@ jobs:
   # 与 musl 一样只允许可信 main push 上传已签名、已验证的 CI 产物。
   server-macos:
     needs: preflight
-    if: needs.preflight.outputs.server == 'true' && needs.preflight.outputs.tier == 'full'
+    if: github.event_name != 'pull_request' && needs.preflight.outputs.server == 'true' && needs.preflight.outputs.tier == 'full'
     concurrency:
       group: ${{ github.workflow }}-head-${{ needs.preflight.outputs.heavy_key || github.run_id }}-server-macos-${{ matrix.target }}
       queue: max
@@ -494,7 +504,6 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            arch: arm64
     env:
       RUSTFLAGS: -C strip=symbols
     steps:
@@ -510,20 +519,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
-      # 独立 server 不统一 GUI 的 GSSAPI feature；assert-macho.sh 会拒绝
-      # 需要目标 Mac 额外安装 Homebrew/Kerberos 库的二进制。
-      - name: Build lyrel-server
-        run: cargo build --release --locked -p lyrel-server --target ${{ matrix.target }}
-
-      # Apple Silicon 内核要求可执行文件带签名；ad-hoc 不需要凭据，
-      # 也不等于 Developer ID 签名或 Gatekeeper 公证。
-      - name: Ad-hoc sign the binary
-        run: codesign --force --sign - "target/${{ matrix.target }}/release/lyrel-server"
-
-      - name: Assert the binary is self-contained
-        run: |
-          bash .github/scripts/assert-macho.sh \
-            "target/${{ matrix.target }}/release/lyrel-server" "${{ matrix.arch }}"
+      - name: Verify the standalone macOS server
+        run: bash .github/scripts/build-macos-server.sh
 
       - name: Record verified server provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

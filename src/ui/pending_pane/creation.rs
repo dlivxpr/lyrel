@@ -17,6 +17,7 @@ pub(super) type SlotLease = Rc<dyn Fn(EntityId, Option<WorkspaceId>, &App) -> bo
 #[derive(Default)]
 pub(super) struct Creation {
     native: Option<Box<NativeSshSpec>>,
+    recover_native: bool,
     route: Option<PaneRoute>,
     lease: Option<SlotLease>,
     generation: u64,
@@ -89,7 +90,10 @@ impl PaneInstallation {
 
 enum CreatedTerminal {
     Shell(ShellParts),
-    Native(NativeSshParts),
+    Native {
+        parts: NativeSshParts,
+        restored: bool,
+    },
 }
 
 struct OwnedTerminal {
@@ -109,7 +113,10 @@ impl Drop for OwnedTerminal {
                 let route = PaneRoute::for_workspace(parts.workspace.as_ref());
                 (!route.is_local()).then_some((route, parts.pane_id))
             }
-            CreatedTerminal::Native(parts) => Some((PaneRoute::Local, parts.pane_id())),
+            CreatedTerminal::Native {
+                parts,
+                restored: false,
+            } => Some((PaneRoute::Local, parts.pane_id())),
             _ => None,
         };
         self.executor
@@ -129,34 +136,78 @@ impl PendingSpawn {
         route: &PaneRoute,
         attach_only: bool,
         native: Option<Box<NativeSshSpec>>,
+        recover_native: bool,
         cancellation: &SpawnCancellation,
     ) -> anyhow::Result<CreatedTerminal> {
         if cancellation.cancelled() {
             anyhow::bail!("pane creation cancelled");
         }
-        if let Some(spec) = native {
+        // Launch preparation and replay remain daemon-owned for both kinds of
+        // pane. A successor request carries the same predecessor on retry.
+        let restore = self
+            .restore_pane
+            .map(|pane_id| crate::daemon::protocol::RestoreFrom {
+                pane_id,
+                banner: Some(
+                    lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::PaneRestoredScreenBanner)
+                        .to_string(),
+                ),
+            });
+        if let Some(mut spec) = native {
             let persist = Box::new(spec.without_secrets());
+            if let Some(pane_id) = self.restore_pane {
+                match PaneHandshake::attach_native_ssh(
+                    TermSize::new(80, 24),
+                    8,
+                    17,
+                    pane_id,
+                    &persist,
+                ) {
+                    Ok(terminal) => {
+                        // Replay may already have supplied a newer directory.
+                        terminal.seed_cwd(self.working_directory);
+                        return Ok(CreatedTerminal::Native {
+                            parts: NativeSshParts::new(
+                                terminal,
+                                pane_id,
+                                persist,
+                                self.owner.filter(|_| attach_only),
+                            ),
+                            restored: true,
+                        });
+                    }
+                    Err(error) if !attach_only && attach_refused(&error) => {}
+                    Err(error) => return Err(attach_error(pane_id, error)),
+                }
+            }
+            if attach_only {
+                anyhow::bail!("an attach-only sidecar has no owning pane");
+            }
+            if cancellation.cancelled() {
+                anyhow::bail!("pane creation cancelled");
+            }
+            if recover_native {
+                crate::ui::ssh_connect::resolve_native_ssh_credentials(&mut spec);
+            }
             let (terminal, pane_id) = PaneHandshake::spawn_native_ssh(
                 TermSize::new(80, 24),
                 8,
                 17,
                 self.working_directory,
                 spec,
+                restore,
             )?;
-            return Ok(CreatedTerminal::Native(NativeSshParts::new(
-                terminal, pane_id, persist,
-            )));
+            return Ok(CreatedTerminal::Native {
+                parts: NativeSshParts::new(terminal, pane_id, persist, None),
+                restored: false,
+            });
         }
         let attached = match self.restore_pane {
             Some(pane) => match PaneHandshake::attach_on(route, TermSize::new(80, 24), 8, 17, pane)
             {
                 Ok(terminal) => Some((terminal, pane, None)),
                 Err(error) if !attach_only && attach_refused(&error) => None,
-                Err(error) => {
-                    return Err(error.context(format!(
-                        "could not reach pane {pane}, which may still be running"
-                    )));
-                }
+                Err(error) => return Err(attach_error(pane, error)),
             },
             None if attach_only => anyhow::bail!("an attach-only sidecar has no owning pane"),
             None => None,
@@ -168,19 +219,6 @@ impl PendingSpawn {
                 if cancellation.cancelled() {
                     anyhow::bail!("pane creation cancelled");
                 }
-                // Launch preparation and replay remain daemon-owned. This is
-                // only the existing restore request, not another replay path.
-                let restore =
-                    self.restore_pane
-                        .map(|pane_id| crate::daemon::protocol::RestoreFrom {
-                            pane_id,
-                            banner: Some(
-                                lyrel_ui_base::i18n::t(
-                                    lyrel_ui_base::i18n::L10nKey::PaneRestoredScreenBanner,
-                                )
-                                .to_string(),
-                            ),
-                        });
                 let (terminal, pane) =
                     PaneHandshake::spawn_on(&lyrel_terminal::remote::handshake::SpawnRequest {
                         route,
@@ -207,9 +245,22 @@ impl PendingSpawn {
     }
 }
 
+fn attach_error(pane_id: u64, error: anyhow::Error) -> anyhow::Error {
+    error.context(lyrel_ui_base::i18n::t_fmt(
+        lyrel_ui_base::i18n::L10nKey::PendingAttachFailed,
+        &[("pane", &pane_id.to_string())],
+    ))
+}
+
 impl PendingPane {
     pub(super) fn native(mut self, spec: Box<NativeSshSpec>) -> Self {
         self.creation.native = Some(spec);
+        self
+    }
+
+    pub(crate) fn recover_native(mut self, predecessor: Option<u64>) -> Self {
+        self.spawn.restore_pane = predecessor;
+        self.creation.recover_native = true;
         self
     }
 
@@ -232,6 +283,7 @@ impl PendingPane {
             .get_or_insert_with(|| PaneRoute::for_workspace(spawn.workspace.as_ref()))
             .clone();
         let native = self.creation.native.clone();
+        let recover_native = self.creation.recover_native;
         let attach_only = self.attach_only;
         let cancellation = SpawnCancellation::default();
         self.creation.cancellation = Some(cancellation.clone());
@@ -245,7 +297,7 @@ impl PendingPane {
                 // in both native execution and isolated nextest processes.
                 let Some(result) = lyrel_ui_base::host_ops::off_thread(move || {
                     spawn
-                        .create(&route, attach_only, native, &cancellation)
+                        .create(&route, attach_only, native, recover_native, &cancellation)
                         .map(|parts| OwnedTerminal {
                             parts: Some(parts),
                             executor,
@@ -343,20 +395,19 @@ impl PendingPane {
         let focused = self.focus_handle.contains_focused(window, cx);
         let previous_focus = if focused { None } else { window.focused(cx) };
         let parts = ready.parts.take()?;
-        let restored = matches!(&parts, CreatedTerminal::Shell(parts) if parts.restored);
-        let attach_spec = self.attach_spec.clone();
+        let restored = match &parts {
+            CreatedTerminal::Shell(parts) => parts.restored,
+            CreatedTerminal::Native { restored, .. } => *restored,
+        };
         let font_size = self.spawn.font_size;
         let view = cx.new(|cx| {
             let mut view = match parts {
                 CreatedTerminal::Shell(parts) => TerminalView::from_shell_parts(parts, window, cx),
-                CreatedTerminal::Native(parts) => {
+                CreatedTerminal::Native { parts, .. } => {
                     TerminalView::from_native_ssh_parts(parts, window, cx)
                 }
             };
             view.font_size = px(font_size);
-            if self.attach_only {
-                view.set_restored_ssh_spec(attach_spec);
-            }
             view
         });
         if let Some(title) = self.spawn.agent_title.as_deref() {

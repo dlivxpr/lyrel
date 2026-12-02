@@ -610,6 +610,27 @@ fn run_request(
             }
             (ReplyOk::ReopenedTab(reopened.map(Box::new)), Vec::new())
         }
+        ControlRequest::TabAcceptReopen {
+            workspace,
+            tab,
+            attempt,
+            at,
+        } => (
+            ReplyOk::ReopenedTab(Some(Box::new(conn.machine()?.tab_accept_reopen(
+                workspace,
+                tab,
+                attempt,
+                clamp_usize(at),
+                crate::core::machine::unix_now(),
+                conn.machine_origin,
+            )?))),
+            Vec::new(),
+        ),
+        ControlRequest::TabFinishReopen { workspace, attempt } => {
+            conn.machine()?
+                .tab_finish_reopen(workspace, attempt, conn.machine_origin)?;
+            (ReplyOk::Unit, Vec::new())
+        }
         ControlRequest::TabRename {
             workspace,
             tab,
@@ -769,8 +790,18 @@ fn run_request(
             old,
             new,
         } => {
-            conn.machine()?
-                .pane_replace(workspace, old, new, conn.machine_origin)?;
+            conn.machine()?.pane_replace(
+                workspace,
+                old,
+                new,
+                conn.machine_origin,
+                |old, new| {
+                    if conn.panes.is_some() {
+                        crate::daemon::scrollback::retain_for_successor(old, new)?;
+                    }
+                    Ok(())
+                },
+            )?;
             (ReplyOk::Unit, Vec::new())
         }
 

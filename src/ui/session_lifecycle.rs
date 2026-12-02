@@ -15,6 +15,7 @@ use lyrel_ui_base::session::{
 #[derive(Default)]
 pub(crate) struct SessionLifecycle {
     closed: Vec<SessionTab>,
+    reopening: bool,
 }
 
 impl SessionLifecycle {
@@ -32,6 +33,14 @@ impl SessionLifecycle {
 
     pub(crate) fn newest_closed(&self) -> Option<&SessionTab> {
         self.closed.last()
+    }
+
+    pub(crate) fn begin_reopen(&mut self) -> bool {
+        !std::mem::replace(&mut self.reopening, true)
+    }
+
+    pub(crate) fn finish_reopen(&mut self) {
+        self.reopening = false;
     }
 
     pub(crate) fn host_changed(&mut self, previous: HostId, next: HostId) {
@@ -84,16 +93,16 @@ impl SessionLifecycle {
         let Some(layout) = tab.asleep_layout() else {
             return true;
         };
-        let layout = redial_native_ssh(layout);
         let mut presentation = tab.presentation().clone();
-        // Deliberately no listing: stopped panes try attach then fresh spawn.
+        // Sleep requested retirement. Wake must not attach to an SSH shell
+        // the daemon is still about to stop.
         let restore = SessionRestore {
             workspace,
             owner,
             font_size,
             alive: None,
         };
-        let Some(pane) = restore.pane(&layout, window, cx, &mut presentation) else {
+        let Some(pane) = restore.pane(layout, true, window, cx, &mut presentation) else {
             return false;
         };
         tab.finish_wake(pane, presentation);
@@ -136,7 +145,13 @@ impl SessionRestore {
         cx: &mut Context<LyrelApp>,
     ) -> Result<Tab, Box<SessionTab>> {
         let restore = Self::new(workspace, owner, font_size);
-        match restore.pane(&snapshot.pane, window, cx, &mut snapshot.presentation) {
+        match restore.pane(
+            &snapshot.pane,
+            false,
+            window,
+            cx,
+            &mut snapshot.presentation,
+        ) {
             Some(pane) => Ok(Tab::reopened(snapshot, pane)),
             None => Err(Box::new(snapshot)),
         }
@@ -168,12 +183,17 @@ pub(crate) enum WindowDeparture {
 pub(crate) fn depart_window(
     owner: WorkspaceId,
     tabs: &TabSet,
+    session: &SessionLifecycle,
     departure: WindowDeparture,
     cx: &mut App,
 ) {
     let closing = matches!(departure, WindowDeparture::Close);
     let answered = !closing || WorkspaceStore::machine_is_connected(cx, owner);
-    if tabs.is_empty() && answered && crate::ui::tree_sync::workspace_is_disposable(cx, owner) {
+    if tabs.is_empty()
+        && !session.reopening
+        && answered
+        && crate::ui::tree_sync::workspace_is_disposable(cx, owner)
+    {
         crate::ui::tree_sync::fire_workspace_op(cx, owner, |workspace| {
             lyrel_core::daemon::control::ControlRequest::WorkspaceRemove { workspace }
         });
@@ -334,10 +354,7 @@ fn pane_free_for(
     owner: lyrel_ui_base::session::WorkspaceId,
 ) -> bool {
     let Some(alive) = alive else {
-        // No listing to consult. Attaching is the safe guess in both
-        // directions: if the daemon is really unreachable the attach fails and
-        // the pane falls to the fresh-spawn path anyway, while spawning fresh
-        // on a hunch destroys a session that was merely hard to reach.
+        // An unavailable listing is not evidence that the pane has exited.
         return true;
     };
     match alive.get(&id) {
@@ -393,7 +410,8 @@ impl SessionRestore {
                 continue;
             }
             let mut presentation = st.presentation.clone();
-            let Some(pane) = restore.pane(&st.pane, window, cx, &mut presentation) else {
+            let Some(pane) = restore.pane(&st.pane, st.hibernated, window, cx, &mut presentation)
+            else {
                 // The layout coming back is the product's headline claim, so a tab
                 // that quietly does not is worth a sentence rather than a log line.
                 log::error!("dropping a restored tab: no pane in it could be started");
@@ -407,44 +425,6 @@ impl SessionRestore {
     }
 }
 
-/// A sleeping layout as a wake should read it: a native SSH pane dials its
-/// host again rather than standing on its old id. That id belongs to a pane
-/// whose connection is gone, and the restore reading it would put a local
-/// shell in its place.
-fn redial_native_ssh(layout: &SessionPane) -> SessionPane {
-    match layout {
-        SessionPane::Leaf {
-            ssh_spec: Some(_), ..
-        } => {
-            let mut leaf = layout.clone();
-            if let SessionPane::Leaf { pane_id, .. } = &mut leaf {
-                *pane_id = None;
-            }
-            leaf
-        }
-        SessionPane::Leaf { .. } => layout.clone(),
-        SessionPane::Split { axis, ratio, a, b } => SessionPane::Split {
-            axis: *axis,
-            ratio: *ratio,
-            a: Box::new(redial_native_ssh(a)),
-            b: Box::new(redial_native_ssh(b)),
-        },
-    }
-}
-
-/// Whether a native SSH pane can be attached to by its old id: only when the
-/// server lists it. A failed attach falls through to a fresh *local* shell,
-/// and after a server restart that put the user's own machine behind a tab
-/// that had been — and still looked like — a session on another one. Without
-/// a listing the host is dialled again: a second connection is recoverable,
-/// typing into the wrong machine is not.
-fn native_ssh_pane_alive(
-    alive: Option<&std::collections::HashMap<u64, Option<String>>>,
-    id: u64,
-) -> bool {
-    alive.is_some_and(|alive| alive.contains_key(&id))
-}
-
 fn leaf_shares_the_window_daemon(window_is_remote: bool, leaf_is_native_ssh: bool) -> bool {
     !(window_is_remote && leaf_is_native_ssh)
 }
@@ -453,6 +433,7 @@ impl SessionRestore {
     fn pane(
         &self,
         sp: &SessionPane,
+        waking: bool,
         window: &mut Window,
         cx: &mut Context<LyrelApp>,
         presentation: &mut lyrel_core::core::machine::TabPresentation,
@@ -474,28 +455,17 @@ impl SessionRestore {
             } => {
                 let same_daemon =
                     leaf_shares_the_window_daemon(workspace.is_some(), ssh_spec.is_some());
-                let restore = match workspace.is_some() {
-                    true => (*pane_id).filter(|_| same_daemon),
-                    // Not `pane_attachable`: a dead pane's id is what the restore
-                    // is keyed on, so it has to survive being dead. The attach is
-                    // still attempted first and still gives way to a fresh spawn.
-                    false => (*pane_id).filter(|id| {
-                        same_daemon
-                            && pane_free_for(alive, *id, owner)
-                            && (ssh_spec.is_none() || native_ssh_pane_alive(alive, *id))
-                    }),
-                };
-                if restore.is_none()
-                    && let Some(spec) = ssh_spec.clone()
-                {
-                    let resolved = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx);
-                    // A native SSH leaf's recorded cwd is the far shell's own
-                    // report, so it is where the redialled shell starts.
-                    let view = LyrelApp::new_terminal_native(
+                if let Some(spec) = ssh_spec {
+                    // This id belongs to the desktop daemon even when the
+                    // window's workbench is on another machine.
+                    let predecessor =
+                        pane_id.filter(|id| !waking && pane_free_for(alive, *id, owner));
+                    let view = LyrelApp::recover_terminal_native(
                         font_size,
                         owner,
                         cwd.clone(),
-                        resolved,
+                        predecessor,
+                        Box::new(spec.without_secrets()),
                         window,
                         cx,
                     );
@@ -504,20 +474,15 @@ impl SessionRestore {
                     }
                     return Some(Pane::leaf(view));
                 }
-                // Past here the leaf comes back as a shell on the window's own
-                // machine: reattached, or spawned fresh in place of one that is
-                // gone. A native SSH leaf's cwd is a path on the far host, so a
-                // fresh shell standing in for one must not start in it here.
-                let local_cwd = match ssh_spec {
-                    Some(_) => None,
-                    None => cwd.clone(),
-                };
+                // Even a dead predecessor's id can still name a stored screen.
+                let restore =
+                    pane_id.filter(|id| workspace.is_some() || pane_free_for(alive, *id, owner));
                 let view = LyrelApp::new_terminal(
                     crate::ui::app::PendingTerminalRequest::shell(
                         workspace.cloned(),
                         Some(owner),
                         font_size,
-                        local_cwd,
+                        cwd.clone(),
                         restore,
                         shell.clone(),
                     ),
@@ -535,9 +500,7 @@ impl SessionRestore {
                         );
                     });
                 }
-                if same_daemon {
-                    remap_presentation_slot(presentation, *pane_id, &view, cx);
-                }
+                remap_presentation_slot(presentation, *pane_id, &view, cx);
                 Some(Pane::leaf(view))
             }
             SessionPane::Split { axis, ratio, a, b } => {
@@ -546,8 +509,8 @@ impl SessionRestore {
                     SessionAxis::Vertical => Axis::Vertical,
                 };
                 match (
-                    self.pane(a, window, cx, presentation),
-                    self.pane(b, window, cx, presentation),
+                    self.pane(a, waking, window, cx, presentation),
+                    self.pane(b, waking, window, cx, presentation),
                 ) {
                     (Some(a), Some(b)) => Some(Pane::split_node(axis, *ratio, a, b)),
                     (Some(only), None) | (None, Some(only)) => Some(only),
@@ -601,3 +564,7 @@ pub(crate) fn split_machine_held(
 #[cfg(test)]
 #[path = "session_lifecycle/tests_restore.rs"]
 mod tests_restore;
+
+#[cfg(test)]
+#[path = "session_lifecycle/tests_native_ssh.rs"]
+mod tests_native_ssh;

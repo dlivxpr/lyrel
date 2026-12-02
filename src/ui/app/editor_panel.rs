@@ -90,7 +90,7 @@ impl LyrelApp {
                     .read(cx)
                     .buffers()
                     .get(*id)
-                    .is_some_and(|file| file.dirty)
+                    .is_some_and(|file| file.has_unsaved_changes())
             })
             .collect()
     }
@@ -321,7 +321,7 @@ impl LyrelApp {
         code.show(id);
         code.visible = true;
         if tab_ix == self.tabs.active_index() {
-            self.editor.update(cx, |editor, _| editor.dismiss_bar());
+            self.editor.update(cx, |editor, cx| editor.dismiss_bar(cx));
             self.focus_editor(window, cx);
         }
         cx.notify();
@@ -450,9 +450,9 @@ impl LyrelApp {
         let code = tab.code.get_or_insert_with(|| Box::new(TabCode::new()));
         if code.visible {
             code.visible = false;
-            self.editor.update(cx, |editor, _| {
+            self.editor.update(cx, |editor, cx| {
                 editor.set_had_focus(None);
-                editor.dismiss_bar();
+                editor.dismiss_bar(cx);
             });
             self.file_tree.update(cx, |tree, _| tree.cancel_edit());
             self.focus_active(window, cx);
@@ -976,7 +976,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn editor_close_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, _| editor.dismiss_bar());
+        self.editor.update(cx, |editor, cx| editor.dismiss_bar(cx));
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -1068,13 +1068,13 @@ impl LyrelApp {
         self.editor.update(cx, |editor, cx| {
             editor.finish_close_composition(id, shared, tab, group, window, cx);
         });
-        let dirty = self
+        let unsaved = self
             .editor
             .read(cx)
             .buffers()
             .get(id)
-            .is_some_and(|file| file.dirty);
-        if !dirty || shared {
+            .is_some_and(|file| file.has_unsaved_changes());
+        if !unsaved || shared {
             self.editor_remove_from_tab(tab_ix, id, cx);
             self.focus_editor(window, cx);
             return;
@@ -1128,7 +1128,7 @@ impl LyrelApp {
                     .read(cx)
                     .buffers()
                     .get(*id)
-                    .is_some_and(|f| f.dirty)
+                    .is_some_and(|file| file.has_unsaved_changes())
                     && self.buffer_refs(*id) == 1
             })
             .collect();
@@ -1174,9 +1174,9 @@ impl LyrelApp {
         };
         if code.files.is_empty() {
             code.visible = false;
-            self.editor.update(cx, |editor, _| {
+            self.editor.update(cx, |editor, cx| {
                 editor.set_had_focus(None);
-                editor.dismiss_bar();
+                editor.dismiss_bar(cx);
             });
             self.file_tree.update(cx, |tree, _| tree.cancel_edit());
             self.focus_active(window, cx);

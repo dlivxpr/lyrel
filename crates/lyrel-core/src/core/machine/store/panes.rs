@@ -359,12 +359,13 @@ impl MachineStore {
         })
     }
 
-    pub fn pane_replace(
+    pub(crate) fn pane_replace(
         &self,
         workspace: WorkspaceId,
         old: u64,
         new: PaneSeed,
         origin: Option<SubscriberId>,
+        preserve_screen: impl FnOnce(u64, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let live = self.seed_is_live(new.pane);
         self.mutate(origin, |m| {
@@ -375,6 +376,7 @@ impl MachineStore {
                 .find(|p| p.id == new.pane)
                 .cloned()
                 .expect("registered above");
+            let reopens = m.panes.iter().any(|pane| pane.id == old && pane.reopening);
             let ws = find_workspace(m, workspace)?;
             let tab = ws
                 .tabs
@@ -382,6 +384,9 @@ impl MachineStore {
                 .find(|t| t.root.contains(old))
                 .ok_or_else(|| not_found(format!("workspace {workspace} has no pane {old}")))?;
             tab.replace_pane(old, new.pane);
+            if reopens {
+                preserve_screen(old, new.pane)?;
+            }
             let delta = LayoutDelta::TabRestructured {
                 tab: Box::new(tab.clone()),
                 pane: Some(record),

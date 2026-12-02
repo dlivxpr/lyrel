@@ -6,21 +6,23 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { controlVersion, paneVersion, remoteServerName } from '../../../../lib/documented-protocol.mjs';
 
 The GUI, the CLI, and the Session Daemon talk through `lyrel-protocol`. Before changing IPC, read [`crates/lyrel-protocol/src/daemon/control.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/control.rs) and [`crates/lyrel-protocol/src/daemon/protocol.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/protocol.rs) — the top-of-file comments in those two files are the authoritative version histories of the two protocols. For process topology and state ownership, see [Architecture](/en/developers/architecture/).
 
+<a id="current-versions"></a>
 ## Two protocols, three version identifiers
 
 The application version, the control version, and the pane version are three independent identifiers; rebranding or releasing does not reset protocol versions.
 
 | Protocol | Source constant | Current | When negotiated |
 | --- | --- | ---: | --- |
-| control | `CONTROL_VERSION` in `control.rs` | 27 | The HELLO checks the version and features before the request loop |
-| pane | `PROTOCOL_VERSION` in `protocol.rs` | 20 | The actual endpoint negotiates the version and graphics capacity before creating or attaching a session |
+| control | `CONTROL_VERSION` in `control.rs` | {controlVersion} | The HELLO checks the version and features before the request loop |
+| pane | `PROTOCOL_VERSION` in `protocol.rs` | {paneVersion} | The actual endpoint negotiates the version and graphics capacity before creating or attaching a session |
 
 Transports: local Unix uses a private Unix socket, Windows uses an authenticated loopback TCP connection, and remotes bridge the same byte streams over SSH/stdio. A frame is a little-endian `u32` length, a one-byte kind, then the payload; `MAX_FRAME` is 64 MiB.
 
-The remote server filename carries both versions — currently `lyrel-server-c27p20` (plus `.exe` on Windows). The number is also the only thing that makes a client replace the remote binary: a same-dialect install trusts whatever already sits at that path, so daemon-side fixes need a new filename to reach a remote host (the control v10 comment records this lesson).
+The remote server filename follows `lyrel-server-c{control}p{pane}`. For the documented build, it is <code>{remoteServerName}</code>, or <code>{remoteServerName + '.exe'}</code> on Windows. The client trusts an installed binary with the same filename, so daemon-side fixes need a new filename to reach a remote host (see the control v10 comment).
 
 ## Versioning rules
 
@@ -36,7 +38,7 @@ Key points:
 - An incompatible pane connection must not start a shell first and report the error afterwards.
 
 <Aside type="note">
-Pane capabilities come from the actual negotiation: never substitute the local build's feature list for the remote endpoint's guarantee, and never auto-replace the server or kill panes. The GUI shows the version refusal before creating a shell (e.g. `pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`).
+Pane capabilities come from the actual negotiation. The GUI shows the version refusal before creating a shell and leaves the server and existing panes running. Historical example from an earlier build: `pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`.
 </Aside>
 
 ## Control features at a glance
@@ -62,8 +64,8 @@ Capability names currently defined in `control.rs`'s `feature` module (selected,
 | `lsp-process-v1` | Controlled Host stdio child processes and executable resolution (v25, ADR-0003) |
 | `host-procs-v1` | Whole-host process listing and verified single-process termination (v26) |
 | `gui-open-remote-v1` | Local desktop GUI handoff for `lyrel -m <machine> new --open` when no remote GUI is running (v26) |
-| `host-copy-v1` | Server-side same-host file/directory copy preserving permission bits (v27, `CopyPath`) |
-| `host-file-write-v1` | Chunked streaming file writes beyond the single-frame cap (v27, `OpenWrite`/`WriteChunk`/`CommitWrite`/`CancelWrite`) |
+| `host-copy-v1` | Server-side same-host file/directory copy preserving permission bits (v29, `CopyPath`) |
+| `host-file-write-v1` | Chunked streaming file writes beyond the single-frame cap (v29, `OpenWrite`/`WriteChunk`/`CommitWrite`/`CancelWrite`) |
 
 The pane-side capability names (the `FEATURE_*` constants in `protocol.rs`) are: `pane-owner`, `spawn-claim`, `agent-results`, `agent-requests`, `agent-state-age`, `resize-echo`, `xtgettcap-owner`, `static-sixel`, `restore-scrollback`, `conpty`, `handoff`, `update-server`, `glyph-registry`, `glyph-state`, `glyph-support`, `pane-colors`, `program-status`, `validated-titles`, `observer-replay-end`. Each constant's comment states how a client must degrade when the feature is absent — for example, a client that does not see `static-sixel` must not advertise Sixel in its DA1 answer, and without `glyph-support` the `q`/`s` probes stay silent.
 

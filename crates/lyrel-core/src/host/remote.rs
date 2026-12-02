@@ -4016,13 +4016,12 @@ mod tests {
     }
 
     #[test]
-    fn loopback_server_negotiates_v26_and_passes_stdio_conformance() {
+    fn loopback_server_negotiates_current_control_and_passes_stdio_conformance() {
         let (host, server) = loopback_server_host();
         assert_eq!(
             host.peer().control_version,
             crate::daemon::control::CONTROL_VERSION
         );
-        assert_eq!(host.peer().control_version, 27);
         assert!(
             host.peer()
                 .has_feature(crate::daemon::control::feature::HOST_COPY)

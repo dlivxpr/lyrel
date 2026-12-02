@@ -279,7 +279,7 @@ impl EditorPanelState {
         };
         code.active = pos;
         code.remember_strip_focus(id);
-        self.dismiss_bar();
+        self.dismiss_bar(cx);
         cx.notify();
     }
 

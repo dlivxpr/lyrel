@@ -84,6 +84,8 @@ GSSAPI is available only in Unix builds with the `gssapi` feature and uses syste
 
 Use <kbd>⌘ ⇧ R</kbd> or **SSH: Reconnect** in Search Everywhere. This restarts the current pane's SSH session after sleep or network changes.
 
+When you reopen the workbench, Lyrel reattaches to native SSH panes that are still running. When you wake a tab or its original pane is confirmed gone, Lyrel connects to the recorded SSH host and tries to open the last reported remote directory. If the connection drops during reattachment, the pane offers a retry.
+
 <a id="what-is-not-supported"></a>
 ## Limitations
 

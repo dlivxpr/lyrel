@@ -6,6 +6,7 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { remoteServerName } from '../../../../lib/documented-protocol.mjs';
 
 A plain SSH pane runs a remote shell. A **remote workspace** lets a remote `lyrel-server` provide the entire workspace. Files and repositories stay on that machine; nothing is automatically synchronized to the desktop.
 
@@ -24,14 +25,14 @@ Connections reuse existing SSH profiles, system credentials, and jump hosts. Sta
 
 | Item | Details |
 |---|---|
-| Unix / WSL | `~/.local/share/lyrel/bin/lyrel-server-c<control>p<protocol>` |
-| Windows OpenSSH | Server and matching ConPTY under the user's `AppData\Local\lyrel\bin\` |
+| Unix / WSL | <code>{'~/.local/share/lyrel/bin/' + remoteServerName}</code> |
+| Windows OpenSSH | <code>{'AppData\\Local\\lyrel\\bin\\' + remoteServerName + '.exe'}</code> under the user's home directory, with matching ConPTY |
 | Permissions | User-directory installation; no sudo |
 | Supported hosts | Linux x86-64/aarch64, Apple-Silicon macOS, x64 Windows OpenSSH |
 
 Bundled client assets are preferred. Only missing assets are downloaded from the corresponding project Release. Downloads and uploads must pass SHA-256 and actual control/pane protocol checks. Missing or invalid packages stop installation rather than selecting a different platform.
 
-The current combination is `lyrel-server-c27p20`. App and IPC versions evolve independently.
+App and IPC versions evolve independently. See the [protocol reference](/en/developers/protocol/#current-versions) for the documented build's version pair.
 
 <a id="reattaching"></a>
 ## Reconnecting and takeover

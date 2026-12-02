@@ -94,6 +94,14 @@ fn document_identity(file: &OpenFile, cx: &gpui_kit::App) -> gpui_kit::EntityId 
     }
 }
 
+impl OpenFile {
+    /// An in-flight write can still change the saved baseline after an Undo
+    /// has made the buffer look clean. Closing then needs an unsaved decision.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty || self.saving_changes
+    }
+}
+
 impl EditorPanelState {
     fn save_identity(&self, id: BufferId, cx: &gpui_kit::App) -> Option<SaveIdentity> {
         let file = self.buffers.get(id)?;
@@ -127,29 +135,43 @@ impl EditorPanelState {
         self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
         self.unsaved_prompt_open = false;
         self.waiters.clear();
-        self.dismiss_bar();
+        self.save_as_prompts.clear();
+        self.bar = None;
+    }
+
+    fn auto_save_eligible(file: &OpenFile, cx: &gpui_kit::App) -> bool {
+        cx.try_global::<lyrel_ui_base::config::Config>()
+            .is_some_and(|c| c.editor_auto_save)
+            && file.dirty
+            && file.input.is_savable()
+            && file.untitled.is_none()
+            && file.conflict.is_none()
+            && !file.saving
+            && file.drawio_flush.is_none()
+    }
+
+    fn defer_auto_save_for_save_as(&mut self, id: BufferId) -> bool {
+        if let Some(deferred) = self.save_as_prompts.get_mut(&id) {
+            *deferred = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Schedules a debounced Auto save for `id` when `cfg.editor_auto_save` is
     /// enabled. Never touches untitled buffers, buffers with unresolved disk
     /// conflicts, or read-only views, and never triggers Format on save.
     pub fn schedule_auto_save(&mut self, id: BufferId, cx: &mut Context<Self>) {
-        let enabled = cx
-            .try_global::<lyrel_ui_base::config::Config>()
-            .is_some_and(|c| c.editor_auto_save);
-        if !enabled {
-            return;
-        }
-        let Some(file) = self.buffers.get_mut(id) else {
-            return;
-        };
-        if !file.dirty
-            || !file.input.is_savable()
-            || file.untitled.is_some()
-            || file.conflict.is_some()
+        if !self
+            .buffers
+            .get(id)
+            .is_some_and(|file| Self::auto_save_eligible(file, cx))
+            || self.defer_auto_save_for_save_as(id)
         {
             return;
         }
+        let file = self.buffers.get_mut(id).unwrap();
         file.auto_save_seq = file.auto_save_seq.wrapping_add(1);
         let seq = file.auto_save_seq;
         let delay = self.auto_save_delay;
@@ -172,21 +194,12 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let enabled = cx
-            .try_global::<lyrel_ui_base::config::Config>()
-            .is_some_and(|c| c.editor_auto_save);
-        if !enabled {
-            return;
-        }
-        let eligible = self.buffers.get(id).is_some_and(|file| {
-            file.auto_save_seq == seq
-                && file.dirty
-                && file.input.is_savable()
-                && file.untitled.is_none()
-                && file.conflict.is_none()
-                && !file.saving
-        });
-        if !eligible {
+        if !self
+            .buffers
+            .get(id)
+            .is_some_and(|file| file.auto_save_seq == seq && Self::auto_save_eligible(file, cx))
+            || self.defer_auto_save_for_save_as(id)
+        {
             return;
         }
         self.save_internal(
@@ -235,6 +248,39 @@ impl EditorPanelState {
         );
     }
 
+    pub(super) fn save_flushed_drawio(
+        &mut self,
+        id: BufferId,
+        (force, save_as, explicit): (bool, Option<PathBuf>, bool),
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !explicit
+            && (!self
+                .buffers
+                .get(id)
+                .is_some_and(|file| Self::auto_save_eligible(file, cx))
+                || self.defer_auto_save_for_save_as(id))
+        {
+            if let Some(file) = self.buffers.get_mut(id) {
+                file.drawio_flush_done = false;
+            }
+            return;
+        }
+        self.save_internal(
+            id,
+            SaveOptions {
+                force,
+                save_as,
+                explicit,
+            },
+            root,
+            window,
+            cx,
+        );
+    }
+
     fn save_internal(
         &mut self,
         id: BufferId,
@@ -266,6 +312,9 @@ impl EditorPanelState {
             }
             return;
         }
+        // A write owns the next attempt. Any already-armed debounce is stale;
+        // only a successful completion may schedule newer work from this write.
+        file.auto_save_seq = file.auto_save_seq.wrapping_add(1);
         if file.untitled.is_some() && opts.save_as.is_none() {
             if opts.explicit {
                 self.save_as(id, root, window, cx);
@@ -428,14 +477,15 @@ impl EditorPanelState {
                     deadline: std::time::Instant::now() + super::DRAWIO_FLUSH_TIMEOUT,
                     force,
                     target: save_as,
+                    explicit,
                 });
                 cx.notify();
                 return;
             }
         }
-        // Markdown hard breaks and unknown syntax are source: ordinary saves do
-        // not apply code cleanup. Explicit workbench cleanup remains undoable.
-        if file.input.code().is_some() {
+        // EditorConfig cleanup is part of explicit code saves. Keep background
+        // saves and Markdown source (including hard breaks) as edited.
+        if explicit && file.input.code().is_some() {
             let text = file.input.text().unwrap().read(cx).text().to_string();
             if let Some(fixed) = lyrel_document::text::apply_save_rules(&text, &file.config) {
                 let input = file.input.clone();
@@ -452,7 +502,8 @@ impl EditorPanelState {
         let identity = self.save_identity(id, cx).unwrap();
         let file = self.buffers.get_mut(id).unwrap();
         file.saving = true;
-        let expect = match (save_as.is_some(), force, file.conflict) {
+        let conflict = file.conflict;
+        let expect = match (save_as.is_some(), force, conflict) {
             (true, _, _) | (_, true, _) | (_, _, Some(DiskConflict::Deleted)) => None,
             _ => Some(file.disk_mtime),
         };
@@ -463,6 +514,9 @@ impl EditorPanelState {
             representation,
             revision,
         } = captured;
+        file.saving_changes = written != file.saved
+            || format != file.saved_format
+            || representation != file.saved_representation;
         let host = file.host.clone();
         let target = save_as.clone().unwrap_or_else(|| file.path.clone());
         let directory = target.parent().map(Path::to_path_buf);
@@ -476,6 +530,7 @@ impl EditorPanelState {
                     return;
                 };
                 file.saving = false;
+                file.saving_changes = false;
                 let pending = std::mem::take(&mut file.save_pending);
                 let next_target = file.save_as_pending.take();
                 // A rename or another Save As can change a buffer's identity
@@ -519,12 +574,16 @@ impl EditorPanelState {
                                 .set_source_only(source_only, &file.input, cx);
                         }
                         let file = editor.buffers.get_mut(id).unwrap();
+                        // Retire any disk observation that started before this write completed.
+                        file.reload_seq = file.reload_seq.wrapping_add(1);
                         file.disk_mtime = mtime;
                         file.saved = written;
                         file.saved_format = format;
                         file.saved_representation = representation;
-                        file.conflict = None;
-                        editor.buffers.note_edit(id, cx);
+                        if save_as.is_some() || file.conflict == conflict {
+                            file.conflict = None;
+                        }
+                        buffers::EditorBuffers::refresh_dirty(file, cx);
                         if editor.buffers.get(id).is_some_and(|file| {
                             file.dirty
                                 || revision.is_some_and(|saved_revision| {
@@ -548,12 +607,18 @@ impl EditorPanelState {
                             for intent in ready {
                                 cx.emit(EditorPanelEvent::Continue(intent));
                             }
+                            // Edits during the write were compared with the old
+                            // baseline (including undo back to it). Use the new
+                            // dirty state and start one fresh debounce.
+                            editor.schedule_auto_save(id, cx);
                         }
                     }
                     SaveOutcome::Conflict(observed) => {
                         file.conflict = Some(DiskConflict::Changed(observed));
                         editor.saves_failed(id);
-                        if explicit {
+                        if let Some(target) = next_target {
+                            editor.save_to(id, target, window, cx);
+                        } else if explicit || pending {
                             editor.ask_overwrite(id, window, cx);
                         }
                     }
@@ -561,6 +626,9 @@ impl EditorPanelState {
                         let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &file.label())]);
                         HostOps::notify_err(window, cx, &context, &error);
                         editor.saves_failed(id);
+                        if let Some(target) = next_target {
+                            editor.save_to(id, target, window, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -690,6 +758,9 @@ impl EditorPanelState {
         {
             return;
         }
+        if self.save_as_prompts.contains_key(&id) {
+            return;
+        }
         let Some(identity) = self.save_identity(id, cx) else {
             return;
         };
@@ -735,22 +806,34 @@ impl EditorPanelState {
         } else {
             dir
         };
+        self.save_as_prompts.insert(id, false);
         let answer = cx.prompt_for_new_path(&dir, suggested.to_str());
         cx.spawn_in(window, async move |view, cx| {
             let result = answer.await;
             let _ = view.update_in(cx, |editor, window, cx| {
-                if !editor.accepts_prompt(&identity, cx) {
+                let Some(deferred) = editor.take_save_as_prompt(&identity, cx) else {
                     return;
-                }
+                };
                 if let Ok(Ok(Some(path))) = result {
                     editor.save_to(id, path, window, cx);
                 } else {
                     editor.saves_failed(id);
+                    if deferred {
+                        editor.schedule_auto_save(id, cx);
+                    }
                     cx.emit(EditorPanelEvent::FocusDocument);
                 }
             });
         })
         .detach();
+    }
+
+    fn take_save_as_prompt(&mut self, identity: &SaveIdentity, cx: &gpui_kit::App) -> Option<bool> {
+        if self.prompt_epoch != identity.epoch {
+            return None;
+        }
+        let deferred = self.save_as_prompts.remove(&identity.id)?;
+        self.accepts_prompt(identity, cx).then_some(deferred)
     }
 
     fn save_to(
@@ -794,7 +877,10 @@ impl EditorPanelState {
         let Some(identity) = self.save_identity(id, cx) else {
             return;
         };
-        self.dismiss_bar();
+        self.dismiss_bar(cx);
+        if matches!(kind, BarKind::SaveAs { .. }) {
+            self.save_as_prompts.insert(id, false);
+        }
         let placeholder = match kind {
             BarKind::GoToLine { id } => {
                 let total = self
@@ -837,7 +923,7 @@ impl EditorPanelState {
                         .as_ref()
                         .is_some_and(|bar| !matches!(bar.kind, BarKind::SaveAs { .. })) =>
                 {
-                    editor.dismiss_bar();
+                    editor.dismiss_bar(cx);
                     cx.notify();
                 }
                 _ => {}
@@ -854,8 +940,16 @@ impl EditorPanelState {
         cx.notify();
     }
 
-    pub fn dismiss_bar(&mut self) {
-        self.bar = None;
+    pub fn dismiss_bar(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.bar.take()
+            && let BarKind::SaveAs { id } = bar.kind
+            && let Some(deferred) = self.take_save_as_prompt(&bar.identity, cx)
+        {
+            self.saves_failed(id);
+            if deferred {
+                self.schedule_auto_save(id, cx);
+            }
+        }
     }
 
     pub fn has_bar(&self) -> bool {
@@ -955,7 +1049,7 @@ impl EditorPanelState {
         let kind = bar.kind;
         let input = bar.input.clone();
         if !self.accepts_prompt(&identity, cx) {
-            self.dismiss_bar();
+            self.dismiss_bar(cx);
             cx.emit(EditorPanelEvent::FocusDocument);
             return;
         }
@@ -1006,9 +1100,11 @@ impl EditorPanelState {
                     move |host| host.exists(&check),
                     move |editor, exists, window, cx| {
                         if !editor.accepts_prompt(&identity, cx) {
+                            let _ = editor.take_save_as_prompt(&identity, cx);
                             return;
                         }
                         if !exists {
+                            let _ = editor.take_save_as_prompt(&identity, cx);
                             editor.save_to(id, path, window, cx);
                             return;
                         }
@@ -1028,13 +1124,17 @@ impl EditorPanelState {
                         cx.spawn_in(window, async move |view, cx| {
                             let choice = answer.await;
                             let _ = view.update_in(cx, |editor, window, cx| {
-                                if !editor.accepts_prompt(&identity, cx) {
+                                let Some(deferred) = editor.take_save_as_prompt(&identity, cx)
+                                else {
                                     return;
-                                }
+                                };
                                 if matches!(choice, Ok(0)) {
                                     editor.save_to(id, path, window, cx);
                                 } else {
                                     editor.saves_failed(id);
+                                    if deferred {
+                                        editor.schedule_auto_save(id, cx);
+                                    }
                                     cx.emit(EditorPanelEvent::FocusDocument);
                                 }
                             });
@@ -1070,7 +1170,10 @@ impl EditorPanelState {
         let epoch = self.prompt_epoch;
         let identities: Vec<_> = ids
             .iter()
-            .filter_map(|id| self.save_identity(*id, cx))
+            .filter_map(|id| {
+                let identity = self.save_identity(*id, cx)?;
+                Some((identity, self.buffers.get(*id)?.edit_seq))
+            })
             .collect();
         let names: Vec<_> = ids
             .iter()
@@ -1111,12 +1214,15 @@ impl EditorPanelState {
                     return;
                 }
                 editor.unsaved_prompt_open = false;
-                // A missing/replaced/renamed target is not consent to save or discard.
+                // A missing, moved or edited buffer is no longer the one
+                // displayed by the prompt. In particular do not discard it.
                 if identities.len() != ids.len()
-                    || identities
-                        .iter()
-                        .any(|identity| !editor.accepts_prompt(identity, cx))
+                    || identities.iter().any(|(identity, edit_seq)| {
+                        !editor.accepts_prompt(identity, cx)
+                            || editor.buffers.get(identity.id).unwrap().edit_seq != *edit_seq
+                    })
                 {
+                    cx.emit(EditorPanelEvent::FocusDocument);
                     return;
                 }
                 match choice {
@@ -1149,9 +1255,13 @@ impl EditorPanelState {
             .into_iter()
             .partition(|waiter| {
                 waiter.ids.iter().all(|id| {
-                    self.buffers
-                        .get(*id)
-                        .is_some_and(|file| !file.dirty && !file.saving && file.untitled.is_none())
+                    self.buffers.get(*id).is_some_and(|file| {
+                        !file.dirty
+                            && !file.saving
+                            && file.untitled.is_none()
+                            && file.conflict.is_none()
+                            && !self.save_as_prompts.contains_key(id)
+                    })
                 })
             });
         self.waiters = waiting;
@@ -1164,12 +1274,13 @@ impl EditorPanelState {
 
     pub fn forget_saved_buffer(&mut self, id: BufferId) {
         self.saves_failed(id);
+        self.save_as_prompts.remove(&id);
         if self.bar.as_ref().is_some_and(|bar| match bar.kind {
             BarKind::GoToLine { id: target }
             | BarKind::SaveAs { id: target }
             | BarKind::Rename { id: target, .. } => target == id,
         }) {
-            self.dismiss_bar();
+            self.bar = None;
         }
     }
 

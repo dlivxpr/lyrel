@@ -105,11 +105,13 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// A peer without `lsp-process-v1` is never sent stdio process requests.
 /// v26 adds whole-host process snapshots (`HostProcs`) and verified
 /// whole-host process termination (`HostEndProcess`) gated by `host-procs-v1`.
-/// v27 adds server-side same-host copy (`CopyPath`, gated by `host-copy-v1`)
+/// v27 separates closed-tab selection from durable layout acceptance (#516).
+/// v28 identifies reopen attempts and acknowledges delivery separately from durable acceptance.
+/// v29 adds server-side same-host copy (`CopyPath`, gated by `host-copy-v1`)
 /// and chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
 /// `CancelWrite` + `ReplyOk::WriteOpened`, gated by `host-file-write-v1`),
 /// removing the 63 MiB single-frame ceiling for remote file operations (#530).
-pub const CONTROL_VERSION: u32 = 27;
+pub const CONTROL_VERSION: u32 = 29;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -257,9 +259,9 @@ pub mod feature {
     /// the name first and tells the user the server needs updating instead.
     pub const CONTENT_SEARCH: &str = "content-search";
     /// The peer keeps each workspace's recently closed tabs in its tree and
-    /// answers [`ControlRequest::TabCloseRemembered`] and
-    /// [`ControlRequest::TabReopen`] (#1021). Like [`TAB_HIBERNATE`] it needs
-    /// a tree and panes both — the entry and the screens it restores from.
+    /// answers the recently closed tab selection, acceptance, and finish requests.
+    /// Like [`TAB_HIBERNATE`], this needs
+    /// a tree and panes — the entries and the screens they restore from.
     /// Without it a client closes and reopens tabs the way it always did, from
     /// a list of its own that ends with the window.
     pub const CLOSED_TABS: &str = "closed-tabs";
@@ -634,14 +636,28 @@ pub enum ControlRequest {
         #[serde(default)]
         panes: Vec<u64>,
     },
-    /// Take the named closed tab, or the most recently closed one, off the
-    /// workspace's list and answer it with its panes' records, for the client
-    /// to rebuild. Answers [`ReplyOk::ReopenedTab`]. Gated on
-    /// [`feature::CLOSED_TABS`].
+    /// Return the outstanding reopen, or reserve the named or most recent closed tab.
+    /// Answers [`ReplyOk::ReopenedTab`] without releasing its layout or screens.
+    /// Gated on [`feature::CLOSED_TABS`].
     TabReopen {
         workspace: WorkspaceId,
         #[serde(default)]
         tab: Option<TabId>,
+    },
+    /// Accept a reserved layout before starting any successor panes. Returns
+    /// [`ReplyOk::ReopenedTab`] after the original tab identity and all its
+    /// pane references are durable, using the current layout on a retry.
+    TabAcceptReopen {
+        workspace: WorkspaceId,
+        tab: TabId,
+        attempt: uuid::Uuid,
+        at: u64,
+    },
+    /// Confirm the client applied an accepted reopen. This releases the
+    /// receipt, leaving the open layout and any pending screens untouched.
+    TabFinishReopen {
+        workspace: WorkspaceId,
+        attempt: uuid::Uuid,
     },
     TabRename {
         workspace: WorkspaceId,
@@ -922,6 +938,8 @@ impl ControlRequest {
             | TabClose { .. }
             | TabCloseRemembered { .. }
             | TabReopen { .. }
+            | TabAcceptReopen { .. }
+            | TabFinishReopen { .. }
             | TabRename { .. }
             | TabMove { .. }
             | TabSetGroup { .. }
@@ -1073,8 +1091,8 @@ pub enum ReplyOk {
     TabTree(Box<Tab>),
     /// The answer to [`ControlRequest::Sqlite`].
     Sqlite(Box<crate::host::sqlite::SqliteReply>),
-    /// The answer to [`ControlRequest::TabReopen`]; `None` when the workspace
-    /// has nothing left to reopen.
+    /// The answer to tab selection and acceptance. Selection returns `None`
+    /// when the workspace has nothing left to reopen.
     ReopenedTab(Option<Box<ReopenedTab>>),
     Panes(Vec<u64>),
     AgentStates(Vec<PaneAgentState>),
@@ -4229,7 +4247,6 @@ mod tests {
             EndProcessOutcome, EndProcessState, HostProcEntry, HostProcs, ProcIdentity,
         };
 
-        assert!(CONTROL_VERSION >= 26);
         assert_eq!(feature::HOST_PROCS, "host-procs-v1");
 
         let reqs = vec![

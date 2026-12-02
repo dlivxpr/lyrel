@@ -1,6 +1,8 @@
 //! The sole transaction owner: lock order, acceptance, flush lifecycle, and publication.
 
 use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +60,8 @@ pub type LivenessProbe = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 /// Child modules implement semantic transactions without owning separate state.
 pub struct MachineStore {
     path: PathBuf,
+    #[cfg(unix)]
+    writer: Option<std::fs::File>,
     state: Mutex<Machine>,
     liveness: Mutex<Option<LivenessProbe>>,
     notify_order: Mutex<()>,
@@ -74,11 +78,20 @@ enum Persist {
 }
 
 impl MachineStore {
-    pub fn open(path: impl Into<PathBuf>) -> Arc<MachineStore> {
-        let path = path.into();
+    pub fn open(path: impl Into<PathBuf>) -> Arc<Self> {
+        Self::load(
+            path.into(),
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    fn load(path: PathBuf, #[cfg(unix)] writer: Option<std::fs::File>) -> Arc<Self> {
         let machine = load_machine(&path);
         Arc::new(MachineStore {
             path,
+            #[cfg(unix)]
+            writer,
             state: Mutex::new(machine),
             liveness: Mutex::new(None),
             notify_order: Mutex::new(()),
@@ -105,8 +118,41 @@ impl MachineStore {
         }
     }
 
-    pub fn shared() -> io::Result<Arc<MachineStore>> {
-        Ok(MachineStore::open(default_machine_path()?))
+    /// Open the instance tree. On Unix the lock is held from before migration
+    /// and loading until the last worker that can write this store retires.
+    pub fn shared() -> io::Result<Arc<Self>> {
+        let path = default_machine_path()?;
+        #[cfg(unix)]
+        let writer = claim_writer(&path)?;
+        Ok(Self::load_shared(
+            path,
+            #[cfg(unix)]
+            writer,
+        ))
+    }
+
+    fn load_shared(path: PathBuf, #[cfg(unix)] writer: std::fs::File) -> Arc<Self> {
+        super::adopt_legacy_data_dir();
+        Self::load(
+            path,
+            #[cfg(unix)]
+            Some(writer),
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn writer_fd(&self) -> Option<RawFd> {
+        self.writer.as_ref().map(|file| file.as_raw_fd())
+    }
+
+    /// # Safety
+    /// `fd` must be the owned machine writer lock descriptor passed by handoff.
+    #[cfg(unix)]
+    pub(crate) unsafe fn adopt_writer(fd: RawFd) -> io::Result<Arc<Self>> {
+        // SAFETY: The previous process image transferred ownership of the fd.
+        let writer = unsafe { std::fs::File::from_raw_fd(fd) };
+        crate::daemon::singleton::close_on_exec_again(fd)?;
+        Ok(Self::load_shared(default_machine_path()?, writer))
     }
 
     pub fn path(&self) -> &Path {
@@ -275,6 +321,43 @@ impl MachineStore {
                 }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn claim_writer(machine_path: &Path) -> io::Result<std::fs::File> {
+    use std::fs::{File, TryLockError};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Machine persistence replaces machine.json with a rename. Lock its
+    // stable sibling inode so different config dirs or symlinked data dirs
+    // still contend when they point at the same machine data directory.
+    let path = machine_path.with_file_name("machine.lock");
+    let lock_error = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not lock {}: {error}", path.display()),
+        )
+    };
+    std::fs::create_dir_all(path.parent().expect("machine.lock has a parent"))
+        .map_err(lock_error)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(lock_error)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "another process owns the machine tree at {}",
+                machine_path.display()
+            ),
+        )),
+        Err(TryLockError::Error(error)) => Err(lock_error(error)),
     }
 }
 

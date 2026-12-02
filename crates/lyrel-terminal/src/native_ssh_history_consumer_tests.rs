@@ -240,6 +240,8 @@ fn native_ssh_connected_shell_seeds_remote_history(cx: &mut TestAppContext) {
         cwd: Some(fixture.remote_home().into()),
         size: lyrel_test_support::native_ssh::win_size(),
         spec: Box::new(spec),
+        restore: None,
+        reopen_retry: false,
     }
     .encode(&mut stream)
     .unwrap();

@@ -260,6 +260,8 @@ fn native_pane(fixture: &NativeSshFixture) -> Pane {
             cwd: Some(fixture.remote_home().into()),
             size: win_size(),
             spec: Box::new(spec),
+            restore: None,
+            reopen_retry: false,
         },
     )
 }

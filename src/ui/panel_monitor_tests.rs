@@ -3,22 +3,30 @@
 //! exactly the way a managed remote's daemon is (#371), with no network.
 
 use std::collections::HashMap;
+use std::io;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{TestAppContext, VisualTestContext};
 
+use crate::daemon::control::{ControlClient, ControlHello};
 use crate::daemon::protocol::{
-    DaemonMsg, EndProcessOutcome, EndProcessPlan, PaneContext, PaneProcs, ProcEntry, ProcIdentity,
-    RemoteContext, RemoteKind,
+    DaemonMsg, EndProcessOutcome, EndProcessPlan, HostProcEntry, HostProcs, PaneContext, PaneProcs,
+    ProcEntry, ProcIdentity, RemoteContext, RemoteKind,
 };
 use crate::ui::app::test_window;
 use lyrel_core::core::config::RightPanelTab;
+use lyrel_core::host::remote::RemoteHost;
 use lyrel_ui_base::host_ops::{Entry, Host, HostId, Meta, Output, SearchHit, WatchSub};
 use lyrel_ui_base::host_registry::HostRegistry;
+use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::route::PaneWorkspace;
 use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+
+type HostSampleReply = mpsc::SyncSender<io::Result<HostProcs>>;
 
 /// Per-pane canned answers; `None` is the host-could-not-answer state.
 #[derive(Default, Clone)]
@@ -29,6 +37,9 @@ struct Fixture {
     plan_answer: Arc<Mutex<Option<Option<Result<EndProcessPlan, String>>>>>,
     executed: Arc<Mutex<Vec<(u64, Vec<ProcIdentity>)>>>,
     outcomes: Arc<Mutex<Option<Vec<EndProcessOutcome>>>>,
+    host_samples: Option<mpsc::Sender<HostSampleReply>>,
+    host_ends: Arc<Mutex<Vec<ProcIdentity>>>,
+    verified_host_pid: Option<u32>,
 }
 
 /// A Host on the managed-remote path: the same `Host::pane_procs` seam the
@@ -137,6 +148,34 @@ impl Host for MonitorHost {
             .push((pane_id, scope.to_vec()));
         self.fixture.outcomes.lock().unwrap().clone()
     }
+
+    fn has_host_procs(&self) -> bool {
+        self.fixture.host_samples.is_some()
+    }
+
+    fn host_procs(&self) -> io::Result<HostProcs> {
+        let (reply, result) = mpsc::sync_channel(0);
+        self.fixture
+            .host_samples
+            .as_ref()
+            .expect("host process fixture")
+            .send(reply)
+            .map_err(io::Error::other)?;
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)?
+    }
+
+    fn host_end_process(&self, target: ProcIdentity) -> io::Result<EndProcessOutcome> {
+        self.fixture.host_ends.lock().unwrap().push(target);
+        if self.fixture.verified_host_pid == Some(target.pid) {
+            self.inner.host_end_process(target)
+        } else {
+            Err(io::Error::other(
+                "an unexpected endpoint received End Process",
+            ))
+        }
+    }
 }
 
 fn entry(pid: u32, name: &str, depth: u8, started: u64, rss: u64, cpu_ns: u64) -> ProcEntry {
@@ -212,6 +251,14 @@ fn install_monitor_host(
     vcx.update(|_, cx| {
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, host);
     });
+    point_monitor_panes(app, vcx, &target);
+}
+
+fn point_monitor_panes(
+    app: &gpui_kit::Entity<crate::ui::app::LyrelApp>,
+    vcx: &mut VisualTestContext,
+    target: &RemoteTarget,
+) {
     app.update_in(vcx, |app, window, cx| {
         for i in 0..app.tabs.len() {
             let Some(leaf) = app.tabs[i].detail_pane(window, cx) else {
@@ -1132,4 +1179,277 @@ fn native_ssh_pane_displays_ssh_host_label_in_monitor_header(cx: &mut TestAppCon
             lyrel_ui_base::i18n::t(lyrel_ui_base::i18n::L10nKey::MonitorScopeCurrentPane)
         );
     });
+}
+
+/// A real control client and Host server with an explicit release for each
+/// whole-host sample. The local and remote fixtures use the same daemon identity.
+struct HostProcessServer {
+    client: Arc<ControlClient>,
+    remote: Option<Arc<RemoteHost>>,
+    samples: mpsc::Receiver<HostSampleReply>,
+    ends: Arc<Mutex<Vec<ProcIdentity>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostProcessServer {
+    fn new(remote: Option<&RemoteTarget>, verified_host_pid: Option<u32>) -> Self {
+        let (notify, samples) = mpsc::channel();
+        let fixture = Fixture {
+            host_samples: Some(notify),
+            verified_host_pid,
+            ..Fixture::default()
+        };
+        let ends = fixture.host_ends.clone();
+        let host = Arc::new(MonitorHost {
+            id: remote.map_or(HostId::LOCAL, RemoteTarget::host_id),
+            inner: lyrel_core::host::local::shared(),
+            fixture,
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let thread = std::thread::spawn(move || {
+            lyrel_core::host::server::serve(server, host).unwrap();
+        });
+        let hello = ControlHello::host_rpc("monitor-test", "test-window");
+        let (client, remote) = match remote {
+            Some(target) => {
+                let host = RemoteHost::over_tcp(stream, &target.connection_key(), &hello).unwrap();
+                (host.client().clone(), Some(host))
+            }
+            None => (
+                Arc::new(ControlClient::over_tcp(stream, &hello, Box::new(|_| {})).unwrap()),
+                None,
+            ),
+        };
+        Self {
+            client,
+            remote,
+            samples,
+            ends,
+            thread: Some(thread),
+        }
+    }
+
+    fn install(&self, vcx: &mut VisualTestContext) {
+        vcx.update(|_, cx| match &self.remote {
+            Some(host) => {
+                crate::ui::desktop_lookups::HostLinks::insert(cx, host.clone(), host.home());
+            }
+            None => {
+                crate::ui::local_link::LocalLink::install_client_for_test(cx, self.client.clone());
+            }
+        });
+        settle(vcx);
+    }
+
+    fn next_sample(&self) -> HostSampleReply {
+        self.samples
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected a host process poll")
+    }
+}
+
+impl Drop for HostProcessServer {
+    fn drop(&mut self) {
+        self.client.close();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn host_process_sample(pid: u32, name: &str) -> HostProcs {
+    // Both connections can report the same process key. Its selection must
+    // still be retired, even when a connection to the same daemon is replaced.
+    HostProcs {
+        procs: vec![HostProcEntry {
+            pid,
+            name: name.into(),
+            cpu_percent: 5.,
+            rss: 4000,
+            started: Some(12),
+        }],
+    }
+}
+
+fn wait_for_monitor(
+    vcx: &mut VisualTestContext,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        settle(vcx);
+        if ready(vcx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Activity Monitor did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_host_row(vcx: &mut VisualTestContext, label: &str) {
+    wait_for_monitor(vcx, |vcx| {
+        vcx.update(|window, _| {
+            window
+                .try_find_by_label(label)
+                .is_some_and(|row| row.visible())
+        })
+    });
+}
+
+fn wait_for_monitor_notification(vcx: &mut VisualTestContext, message: &str) {
+    wait_for_monitor(vcx, |vcx| {
+        vcx.update(|_, cx| {
+            crate::ui::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .any(|record| record.message().contains(message))
+        })
+    });
+}
+
+fn open_host_end_prompt(vcx: &mut VisualTestContext, label: &str) {
+    vcx.update(|window, cx| {
+        let pos = window.find_by_label(label).bounds().center();
+        window.pointer_down(pos, gpui_kit::MouseButton::Right, cx);
+        window.pointer_up(pos, gpui_kit::MouseButton::Right, cx);
+    });
+    settle(vcx);
+    vcx.update(|window, cx| {
+        let pos = window
+            .find_by_label(t(L10nKey::MonitorActionEndProcess))
+            .bounds()
+            .center();
+        window.pointer_down(pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(pos, gpui_kit::MouseButton::Left, cx);
+    });
+    settle(vcx);
+    let (title, body) = vcx.pending_prompt().expect("End Process prompt");
+    let (name, pid) = label.rsplit_once(' ').unwrap();
+    assert!(title.contains(name));
+    assert!(body.contains(pid));
+}
+
+fn host_process_connection_replaced(
+    cx: &mut TestAppContext,
+    remote: Option<RemoteTarget>,
+    late: io::Result<HostProcs>,
+) {
+    let a = HostProcessServer::new(remote.as_ref(), None);
+    let b = HostProcessServer::new(remote.as_ref(), None);
+    assert_eq!(a.client.hello().instance, b.client.hello().instance);
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(900.)));
+    if let Some(target) = &remote {
+        point_monitor_panes(&app, &mut vcx, target);
+    }
+    a.install(&mut vcx);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.set_right_panel_tab(RightPanelTab::Monitor, window, cx);
+    });
+    settle(&mut vcx);
+    a.next_sample()
+        .send(Ok(host_process_sample(321, "original")))
+        .unwrap();
+    wait_for_host_row(&mut vcx, "original 321");
+    open_host_end_prompt(&mut vcx, "original 321");
+    vcx.update(|window, _| assert_eq!(window.find_by_label("original 321").selected(), Some(true)));
+
+    repoll(&mut vcx);
+    let from_a = a.next_sample();
+    b.install(&mut vcx);
+    vcx.update(|window, _| assert!(window.try_find_by_label("original 321").is_none()));
+    b.next_sample()
+        .send(Ok(host_process_sample(321, "replacement")))
+        .unwrap();
+    wait_for_host_row(&mut vcx, "replacement 321");
+    from_a.send(late).unwrap();
+    vcx.simulate_prompt_answer(t(L10nKey::MonitorActionEndProcess));
+    wait_for_monitor_notification(&mut vcx, t(L10nKey::MonitorEndOwnerChanged));
+
+    vcx.update(|window, _| {
+        let row = window.find_by_label("replacement 321");
+        assert!(row.visible());
+        assert_ne!(row.selected(), Some(true));
+        assert!(window.try_find_by_label("retired 321").is_none());
+    });
+    assert!(a.ends.lock().unwrap().is_empty());
+    assert!(b.ends.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn host_process_rows_and_confirmation_retire_with_the_local_connection(cx: &mut TestAppContext) {
+    host_process_connection_replaced(cx, None, Ok(host_process_sample(321, "retired")));
+}
+
+#[gpui_kit::test]
+fn host_process_rows_and_confirmation_retire_with_the_remote_connection(cx: &mut TestAppContext) {
+    host_process_connection_replaced(
+        cx,
+        Some(RemoteTarget::Alias {
+            alias: "monitor-process-replacement".into(),
+        }),
+        Err(io::Error::other("retired host process query failed")),
+    );
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn host_process_confirmation_rejects_a_stale_birth_stamp(cx: &mut TestAppContext) {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = ChildGuard(
+        Command::new("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let server = HostProcessServer::new(None, Some(pid));
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(900.)));
+    server.install(&mut vcx);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.set_right_panel_tab(RightPanelTab::Monitor, window, cx);
+    });
+    settle(&mut vcx);
+    server
+        .next_sample()
+        .send(Ok(host_process_sample(pid, "stale-sample")))
+        .unwrap();
+    let label = format!("stale-sample {pid}");
+    wait_for_host_row(&mut vcx, &label);
+    open_host_end_prompt(&mut vcx, &label);
+    vcx.simulate_prompt_answer(t(L10nKey::MonitorActionEndProcess));
+    wait_for_monitor_notification(&mut vcx, t(L10nKey::MonitorEndStale));
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        *server.ends.lock().unwrap(),
+        [ProcIdentity {
+            pid,
+            started: Some(12),
+        }]
+    );
+
+    // Hide the Host view through the actual scope control and advance past
+    // the next scheduled whole-host poll.
+    vcx.update(|window, cx| window.click("monitor-scope-pane", cx));
+    settle(&mut vcx);
+    repoll(&mut vcx);
+    assert!(matches!(
+        server.samples.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }

@@ -812,7 +812,7 @@ impl LyrelApp {
             return false;
         }
         code.swap_focus();
-        self.editor.update(cx, |editor, _cx| editor.dismiss_bar());
+        self.editor.update(cx, |editor, cx| editor.dismiss_bar(cx));
         if !strip_has_keys {
             self.focus_editor(window, cx);
         }
@@ -875,7 +875,7 @@ impl LyrelApp {
         let group = code.group();
         self.editor.update(cx, |editor, cx| {
             editor.open_split_presentations(id, tab, other_group, group, window, cx);
-            editor.dismiss_bar();
+            editor.dismiss_bar(cx);
         });
         self.focus_editor(window, cx);
         cx.notify();
