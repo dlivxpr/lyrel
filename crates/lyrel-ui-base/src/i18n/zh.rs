@@ -160,6 +160,25 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SkillsMaintenanceUnknownOutcome => {
             "结果未知：{error}。请先检查列出的路径，不要盲目重复移除。"
         }
+        L10nKey::SkillsLyrelGuideTitle => "Lyrel 使用指南",
+        L10nKey::SkillsLyrelGuideDescription => {
+            "在所选机器上安装或卸载内置 Lyrel CLI 技能。默认安装至 ~/.agents/skills/lyrel/。"
+        }
+        L10nKey::SkillsLyrelGuideTarget => "目标位置",
+        L10nKey::SkillsLyrelGuideTargetShared => "共享目录（~/.agents/skills/lyrel）",
+        L10nKey::SkillsLyrelGuideTargetProject => "项目目录（.agents/skills/lyrel）",
+        L10nKey::SkillsLyrelGuideStatusInstalled => "已安装",
+        L10nKey::SkillsLyrelGuideStatusOutdated => "有可用更新",
+        L10nKey::SkillsLyrelGuideStatusModified => "本地已修改",
+        L10nKey::SkillsLyrelGuideStatusForeign => "存在外部文件（已保护）",
+        L10nKey::SkillsLyrelGuideStatusNotInstalled => "未安装",
+        L10nKey::SkillsLyrelGuideInstall => "安装",
+        L10nKey::SkillsLyrelGuideUpdate => "更新",
+        L10nKey::SkillsLyrelGuideUninstall => "卸载",
+        L10nKey::SkillsLyrelGuidePreserved => "已卸载 Lyrel 托管文件；已保留用户文件：{files}",
+        L10nKey::SkillsLyrelGuideProjectRequired => {
+            "请先在上方填写并应用项目路径，再管理项目级安装。"
+        }
         L10nKey::StatisticsTitle => "统计",
         L10nKey::StatisticsKeywords => {
             "统计 omp pi kimi Kimi Code OpenCode Hermes 原生历史 Token 费用 会话 机器 profile 日期 范围 总览 来源 关联 添加 检查 移除 单价 自定义 models.dev 公共 价表 币种 缓存"

@@ -20,6 +20,7 @@ pub mod gitignore;
 pub mod group_key;
 pub mod keychain;
 pub mod lsp;
+pub mod lyrel_skill;
 pub mod machine;
 pub mod osc;
 pub mod pane_colors;

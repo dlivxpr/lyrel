@@ -25,6 +25,7 @@ pub use lyrel_protocol::core::group_key;
 mod iterm2_graphics;
 pub use lyrel_protocol::core::keychain;
 pub use lyrel_protocol::core::lsp;
+pub use lyrel_protocol::core::lyrel_skill;
 pub mod kitty_graphics;
 pub mod logfile;
 pub mod machine;

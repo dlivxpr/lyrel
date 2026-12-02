@@ -184,6 +184,27 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SkillsMaintenanceUnknownOutcome => {
             "Outcome unknown: {error}. Inspect the listed paths before retrying; do not repeat the removal blindly."
         }
+        L10nKey::SkillsLyrelGuideTitle => "Lyrel usage guide",
+        L10nKey::SkillsLyrelGuideDescription => {
+            "Install or remove the built-in Lyrel CLI skill on the selected machine. Defaults to ~/.agents/skills/lyrel/."
+        }
+        L10nKey::SkillsLyrelGuideTarget => "Target",
+        L10nKey::SkillsLyrelGuideTargetShared => "Shared (~/.agents/skills/lyrel)",
+        L10nKey::SkillsLyrelGuideTargetProject => "Project (.agents/skills/lyrel)",
+        L10nKey::SkillsLyrelGuideStatusInstalled => "Installed",
+        L10nKey::SkillsLyrelGuideStatusOutdated => "Update available",
+        L10nKey::SkillsLyrelGuideStatusModified => "Modified locally",
+        L10nKey::SkillsLyrelGuideStatusForeign => "Foreign files (protected)",
+        L10nKey::SkillsLyrelGuideStatusNotInstalled => "Not installed",
+        L10nKey::SkillsLyrelGuideInstall => "Install",
+        L10nKey::SkillsLyrelGuideUpdate => "Update",
+        L10nKey::SkillsLyrelGuideUninstall => "Uninstall",
+        L10nKey::SkillsLyrelGuidePreserved => {
+            "Uninstalled Lyrel-managed files; preserved user files: {files}"
+        }
+        L10nKey::SkillsLyrelGuideProjectRequired => {
+            "Enter and apply a project path above to manage project-level installation."
+        }
         L10nKey::StatisticsTitle => "Statistics",
         L10nKey::StatisticsKeywords => {
             "statistics omp pi kimi Kimi Code OpenCode Hermes native history tokens cost sessions machine profile date range overview source association add check remove price custom models.dev catalog currency cache"
