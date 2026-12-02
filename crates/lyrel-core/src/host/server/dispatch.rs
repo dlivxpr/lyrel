@@ -507,6 +507,39 @@ fn run_request(
             );
             (ReplyOk::Bool(delivered), Vec::new())
         }
+        ControlRequest::BrowserOpen { pane, url, client } => {
+            let tree = conn.machine()?.machine();
+            let workspace = tree
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.tabs.iter().any(|tab| tab.root.contains(pane)))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("no pane %{pane} on this machine"),
+                    )
+                })?;
+            let live_panes = conn.panes.as_ref().map(|directory| directory.panes());
+            if let Some(panes) = &live_panes
+                && !panes.iter().any(|info| info.pane_id == pane && info.alive)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("pane %{pane} is not running on this machine"),
+                ));
+            }
+            let url = url.trim();
+            if !lyrel_protocol::core::web::is_preview_address(url) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "browser hand-off requires an absolute http(s) URL",
+                ));
+            }
+            let outcome =
+                conn.identity
+                    .browser_open(&workspace.id.to_string(), pane, url, client.as_deref());
+            (ReplyOk::BrowserOpen(outcome), Vec::new())
+        }
 
         ControlRequest::MachineGet => (
             ReplyOk::MachineTree(Box::new(machine_with_live_panes(conn)?)),

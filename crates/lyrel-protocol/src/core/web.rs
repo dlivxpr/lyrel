@@ -415,4 +415,303 @@ mod tests {
         // `classify` itself must still strictly deny `file://`.
         assert_eq!(classify("file:///tmp/index.html"), WebRoute::Deny);
     }
+
+    #[test]
+    fn parses_loopback_urls_and_extracts_oauth_callbacks() {
+        let url = parse_loopback_url("https://localhost:3000/a?b=1#c").unwrap();
+        assert_eq!(url.host, LoopbackHost::Localhost);
+        assert_eq!(url.port, 3000);
+        assert_eq!(url.normalized(), "https://localhost:3000/a?b=1#c");
+        assert_eq!(url.origin(), "https://localhost:3000");
+        assert_eq!(url.forwarded_origin(49152), "https://127.0.0.1:49152");
+        assert_eq!(url.forwarded_url(49152), "https://127.0.0.1:49152/a?b=1#c");
+        assert_eq!(url.forward_host(), "localhost");
+
+        let auth_url = "https://auth.example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcallback%3Fmode%3Dcli&state=xyz";
+        let callbacks = extract_loopback_callbacks(auth_url);
+        assert_eq!(callbacks.len(), 1);
+        assert_eq!(callbacks[0].param, "redirect_uri");
+        assert_eq!(callbacks[0].loopback.port, 8400);
+        assert_eq!(callbacks[0].loopback.host, LoopbackHost::Localhost);
+        assert_eq!(
+            callbacks[0].loopback.normalized(),
+            "http://localhost:8400/callback?mode=cli"
+        );
+
+        // Same port leaves the URL completely untouched for strict OAuth matching.
+        assert_eq!(
+            rewrite_loopback_callback_port(auth_url, 8400, 8400),
+            auth_url
+        );
+
+        // Port conflict rewrites only the callback param to the bound local port.
+        let rewritten = rewrite_loopback_callback_port(auth_url, 8400, 49152);
+        let rewritten_callbacks = extract_loopback_callbacks(&rewritten);
+        assert_eq!(rewritten_callbacks.len(), 1);
+        assert_eq!(rewritten_callbacks[0].loopback.port, 49152);
+        assert_eq!(
+            rewritten_callbacks[0].loopback.normalized(),
+            "http://127.0.0.1:49152/callback?mode=cli"
+        );
+        assert!(rewritten.contains("client_id=abc"));
+        assert!(rewritten.contains("state=xyz"));
+
+        // Non-loopback query params and non-HTTP schemes are ignored.
+        assert!(
+            extract_loopback_callbacks(
+                "https://auth.example.com/oauth?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"
+            )
+            .is_empty()
+        );
+        assert!(
+            extract_loopback_callbacks(
+                "https://auth.example.com/oauth?redirect_uri=ftp%3A%2F%2Flocalhost%3A21%2Fcb"
+            )
+            .is_empty()
+        );
+    }
+}
+
+/// A parsed `http(s)://(localhost|127.0.0.1|[::1]):<port>...` loopback URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopbackUrl {
+    pub scheme: String,
+    pub host: LoopbackHost,
+    pub port: u16,
+    suffix: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopbackHost {
+    Localhost,
+    Ipv4,
+    Ipv6,
+}
+
+impl LoopbackUrl {
+    pub fn normalized(&self) -> String {
+        format!(
+            "{}://{}:{}{}",
+            self.scheme,
+            self.host.url_host(),
+            self.port,
+            self.suffix
+        )
+    }
+
+    /// The page's origin as the Host itself spells loopback.
+    pub fn origin(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host.url_host(), self.port)
+    }
+
+    /// The origin a verified forward serves the page on.
+    pub fn forwarded_origin(&self, local_port: u16) -> String {
+        format!("{}://127.0.0.1:{}", self.scheme, local_port)
+    }
+
+    pub fn forwarded_url(&self, local_port: u16) -> String {
+        format!("{}{}", self.forwarded_origin(local_port), self.suffix)
+    }
+
+    pub fn forward_host(&self) -> &'static str {
+        self.host.forward_host()
+    }
+}
+
+impl LoopbackHost {
+    fn url_host(self) -> &'static str {
+        match self {
+            LoopbackHost::Localhost => "localhost",
+            LoopbackHost::Ipv4 => "127.0.0.1",
+            LoopbackHost::Ipv6 => "[::1]",
+        }
+    }
+
+    fn forward_host(self) -> &'static str {
+        match self {
+            LoopbackHost::Localhost => "localhost",
+            LoopbackHost::Ipv4 => "127.0.0.1",
+            LoopbackHost::Ipv6 => "::1",
+        }
+    }
+}
+
+/// Parses an HTTP(S) loopback URL (or bare `localhost:PORT` / `127.0.0.1:PORT` / `[::1]:PORT`).
+pub fn parse_loopback_url(input: &str) -> Option<LoopbackUrl> {
+    if input.is_empty() || input.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = if let Some((scheme, rest)) = input.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        (scheme.to_ascii_lowercase(), rest)
+    } else {
+        ("http".to_string(), input)
+    };
+
+    let (host, after_host) = if let Some(rest) = rest.strip_prefix("[::1]") {
+        (LoopbackHost::Ipv6, rest)
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(rest, "localhost") {
+        (LoopbackHost::Localhost, rest)
+    } else {
+        let rest = rest.strip_prefix("127.0.0.1")?;
+        (LoopbackHost::Ipv4, rest)
+    };
+
+    let after_colon = after_host.strip_prefix(':')?;
+    let digits = after_colon
+        .as_bytes()
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let port = after_colon[..digits].parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let suffix = &after_colon[digits..];
+    if !suffix.is_empty() && !matches!(suffix.as_bytes()[0], b'/' | b'?' | b'#') {
+        return None;
+    }
+
+    Some(LoopbackUrl {
+        scheme,
+        host,
+        port,
+        suffix: suffix.to_string(),
+    })
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| &s[prefix.len()..])
+}
+
+/// One loopback callback URL discovered inside an outer URL's query string
+/// (for example OAuth `redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcallback`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopbackCallback {
+    pub param: String,
+    pub loopback: LoopbackUrl,
+}
+
+/// Extracts all HTTP(S) loopback URLs carried in `url`'s query parameters.
+///
+/// Requires an explicit `http://` or `https://` scheme in the decoded value so
+/// ordinary non-URL parameters are never mistaken for callbacks.
+pub fn extract_loopback_callbacks(url: &str) -> Vec<LoopbackCallback> {
+    let before_fragment = url.split_once('#').map_or(url, |(head, _)| head);
+    let Some((_, query)) = before_fragment.split_once('?') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        let Some((key, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        let decoded = percent_decode_query(raw_value);
+        if !has_http_scheme(&decoded) {
+            continue;
+        }
+        if let Some(loopback) = parse_loopback_url(&decoded) {
+            out.push(LoopbackCallback {
+                param: key.to_string(),
+                loopback,
+            });
+        }
+    }
+    out
+}
+
+/// Rewrites any loopback callback query parameter targeting `remote_port` to
+/// `local_port`. Returns `url` unchanged when `remote_port == local_port`.
+pub fn rewrite_loopback_callback_port(url: &str, remote_port: u16, local_port: u16) -> String {
+    if remote_port == local_port {
+        return url.to_string();
+    }
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (url, None),
+    };
+    let Some((base, query)) = before_fragment.split_once('?') else {
+        return url.to_string();
+    };
+    let mut changed = false;
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let Some((key, raw_value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            let decoded = percent_decode_query(raw_value);
+            if has_http_scheme(&decoded)
+                && let Some(loopback) = parse_loopback_url(&decoded)
+                && loopback.port == remote_port
+            {
+                changed = true;
+                let forwarded = loopback.forwarded_url(local_port);
+                return format!("{key}={}", percent_encode_query(&forwarded));
+            }
+            pair.to_string()
+        })
+        .collect();
+    if !changed {
+        return url.to_string();
+    }
+    let mut rebuilt = format!("{base}?{}", pairs.join("&"));
+    if let Some(frag) = fragment {
+        rebuilt.push('#');
+        rebuilt.push_str(frag);
+    }
+    rebuilt
+}
+
+fn has_http_scheme(s: &str) -> bool {
+    strip_prefix_ignore_ascii_case(s, "http://").is_some()
+        || strip_prefix_ignore_ascii_case(s, "https://").is_some()
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

@@ -20,6 +20,8 @@ mod capture_exec_workload;
 mod cp;
 #[path = "cli_e2e/execution.rs"]
 mod execution;
+#[path = "cli_e2e/forward.rs"]
+mod forward;
 #[path = "cli_e2e/pane.rs"]
 mod pane;
 #[path = "cli_e2e/send.rs"]
@@ -239,6 +241,10 @@ fn main() {
         (
             "cp_protocol_transfer_over_real_daemon_control_host",
             cp::cp_protocol_transfer_over_real_daemon_control_host,
+        ),
+        (
+            "forward_open_share_browser_handoff_and_oauth_callback_e2e",
+            forward::forward_open_share_browser_handoff_and_oauth_callback_e2e,
         ),
     ];
 

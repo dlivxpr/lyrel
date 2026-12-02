@@ -187,6 +187,12 @@ pub enum Command {
                       before deciding whether to retransmit."
     )]
     Cp(CpArgs),
+
+    #[command(
+        subcommand,
+        about = "Open or share forwarded and listening ports, or hand off HTTP(S) URLs to the desktop browser"
+    )]
+    Forward(ForwardCmd),
 }
 
 #[derive(Debug, Args)]
@@ -918,6 +924,70 @@ pub struct SkillRemoveArgs {
 
     #[arg(long, help = "Preview planned removals without deleting anything")]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ForwardCmd {
+    #[command(
+        about = "Open a listening port or HTTP(S) URL in the desktop system browser (or print its URL with --url-only)"
+    )]
+    Open(ForwardOpenArgs),
+
+    #[command(
+        about = "Ensure a port forward is reachable and print its URL without opening a browser"
+    )]
+    Share(ForwardShareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ForwardOpenArgs {
+    #[arg(
+        value_name = "PORT_OR_URL",
+        help = "Port number (e.g. 3000) or http(s) URL. When omitted, inspects listening ports in the target pane."
+    )]
+    pub target: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "%PANE",
+        help = "Pane whose Host and listening ports are used; defaults to $LYREL_PANE inside a lyrel shell"
+    )]
+    pub pane: Option<String>,
+
+    #[arg(
+        long,
+        help = "Print the resolved URL without opening a browser (headless / script mode)"
+    )]
+    pub url_only: bool,
+
+    #[arg(
+        long,
+        value_name = "CLIENT",
+        help = "Desktop client hostname or token to open the browser on when multiple clients are attached"
+    )]
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ForwardShareArgs {
+    #[arg(
+        value_name = "PORT_OR_URL",
+        help = "Port number (e.g. 3000) or localhost URL. When omitted, inspects listening ports in the target pane."
+    )]
+    pub target: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "%PANE",
+        help = "Pane whose Host and listening ports are used; defaults to $LYREL_PANE inside a lyrel shell"
+    )]
+    pub pane: Option<String>,
+
+    #[arg(
+        long,
+        help = "Print only the bare URL (headless / script mode; share never opens a browser)"
+    )]
+    pub url_only: bool,
 }
 
 #[cfg(test)]

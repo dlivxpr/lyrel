@@ -115,7 +115,9 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// `ReplyOk::ReadNotModified`, `ReplyOk::ReadValidatedOpened`) and isolated
 /// bulk vs control queue scheduling (`bulk-transfer-v1`, #550).
 /// v31 adds batched visible-pane attach ticket requests (`RequestAttachTickets`,
-/// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569).
+/// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569) and remote
+/// browser hand-off (`ControlRequest::BrowserOpen`, `ReplyOk::BrowserOpen`,
+/// `ControlEvent::BrowserOpen`, `browser-handoff-v1`, #573).
 pub const CONTROL_VERSION: u32 = 31;
 
 const DIALECT_MARKER: &str = "speaks control v";
@@ -316,6 +318,11 @@ pub mod feature {
     /// A peer without it is never sent `RequestAttachTickets`; callers see
     /// `Unsupported`.
     pub const MULTI_CLIENT: &str = "multi-client-v1";
+    /// Remote browser hand-off (`ControlRequest::BrowserOpen`,
+    /// `ReplyOk::BrowserOpen`, `ControlEvent::BrowserOpen`, #573). A peer
+    /// without it is never sent `BrowserOpen`; callers see an explicit
+    /// unsupported error instead.
+    pub const BROWSER_HANDOFF: &str = "browser-handoff-v1";
 }
 
 pub use crate::host::{
@@ -601,6 +608,18 @@ pub enum ControlRequest {
         /// canonicalized by the owning daemon (#424). Additive on v24.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<String>,
+    },
+    /// Open an `http(s)://` URL in the OS system browser of the desktop client
+    /// attached to `pane`'s workspace (#573). Gated on [`feature::BROWSER_HANDOFF`].
+    ///
+    /// When `client` is `None` and multiple desktop clients make the target
+    /// ambiguous, the daemon answers [`BrowserOpenOutcome::Ambiguous`] without
+    /// opening anything so the caller can prompt the user to select a client.
+    BrowserOpen {
+        pane: u64,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
     },
 
     MachineGet,
@@ -968,7 +987,7 @@ impl ControlRequest {
             SessionBatch { .. } => Duration::from_secs(180),
             WorkspaceAttach { .. } | WorkspaceDetach { .. } => Duration::from_secs(10),
             GuiOpen { .. } => Duration::from_secs(5),
-            PreviewOpen { .. } => Duration::from_secs(5),
+            PreviewOpen { .. } | BrowserOpen { .. } => Duration::from_secs(5),
             MachineGet
             | WorkspaceTree { .. }
             | WorkspaceSidecarGet { .. }
@@ -1182,6 +1201,28 @@ pub enum ReplyOk {
     AttachTickets(Vec<PaneAttachTicket>),
     Routes(Vec<RouteInfo>),
     Status(ServerStatus),
+    /// The answer to [`ControlRequest::BrowserOpen`] (#573).
+    BrowserOpen(BrowserOpenOutcome),
+}
+
+/// Identifying summary of one desktop client registered for browser hand-off (#573).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserClientInfo {
+    pub token: String,
+    pub hostname: String,
+}
+
+/// Result of routing a [`ControlRequest::BrowserOpen`] to attached desktop clients (#573).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserOpenOutcome {
+    /// Delivered to the resolved desktop client.
+    Delivered { client: BrowserClientInfo },
+    /// Multiple attached desktops could receive the URL; the caller must
+    /// prompt or let the user select one and retry with `--client`.
+    Ambiguous { clients: Vec<BrowserClientInfo> },
+    /// No desktop client capable of opening a browser is attached.
+    NoClient,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1367,6 +1408,13 @@ pub enum ControlEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<String>,
     },
+    /// Open an `http(s)://` URL in the receiving desktop's system browser (#573).
+    /// Delivered only to the selected desktop control link.
+    BrowserOpen {
+        workspace: String,
+        pane: u64,
+        url: String,
+    },
     Layout {
         workspace: String,
         /// Boxed: a `LayoutDelta` is hundreds of bytes and this event rides
@@ -1417,6 +1465,11 @@ pub struct ControlHello {
     /// daemon ignores it.
     #[serde(default)]
     pub preview_html: bool,
+    /// This connection can open URLs in its desktop's OS system browser
+    /// (`ControlEvent::BrowserOpen`, #573). Additive on the wire — an older
+    /// daemon ignores it.
+    #[serde(default)]
+    pub browser_handoff: bool,
 }
 
 impl ControlHello {
@@ -1429,6 +1482,7 @@ impl ControlHello {
             gui: false,
             preview: false,
             preview_html: false,
+            browser_handoff: false,
         }
     }
 
@@ -1437,15 +1491,24 @@ impl ControlHello {
             gui: true,
             preview: true,
             preview_html: true,
+            browser_handoff: true,
             ..Self::host_rpc(client_token, client_hostname)
         }
     }
 
-    /// Marks a desktop connection that consumes preview requests but is not
-    /// this machine's GUI launcher. Used by the remote workspace link.
+    /// Marks a desktop connection that consumes preview requests and remote
+    /// browser hand-offs, without marking this machine as a local GUI launcher.
+    /// Used by the remote workspace link.
     pub fn with_preview(mut self) -> Self {
         self.preview = true;
         self.preview_html = true;
+        self.browser_handoff = true;
+        self
+    }
+
+    /// Marks a desktop connection that consumes remote browser hand-offs (#573).
+    pub fn with_browser_handoff(mut self) -> Self {
+        self.browser_handoff = true;
         self
     }
 }
@@ -2945,6 +3008,7 @@ mod tests {
             gui: false,
             preview: false,
             preview_html: false,
+            browser_handoff: false,
         }
     }
 
@@ -4478,5 +4542,76 @@ mod tests {
             let decoded = ControlServerMsg::read(&mut &wire[..]).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn browser_open_request_reply_and_event_round_trip() {
+        assert_eq!(feature::BROWSER_HANDOFF, "browser-handoff-v1");
+        assert!(ControlHello::gui("t", "h").browser_handoff);
+        assert!(
+            ControlHello::host_rpc("t", "h")
+                .with_preview()
+                .browser_handoff
+        );
+        assert!(
+            ControlHello::host_rpc("t", "h")
+                .with_browser_handoff()
+                .browser_handoff
+        );
+        assert!(!ControlHello::host_rpc("t", "h").browser_handoff);
+
+        let req = ControlClientMsg::Request {
+            req_id: 7,
+            req: ControlRequest::BrowserOpen {
+                pane: 5,
+                url:
+                    "https://auth.example.com/oauth?redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcb"
+                        .into(),
+                client: Some("macbook".into()),
+            },
+        };
+        let mut wire = Vec::new();
+        req.encode(&mut wire).unwrap();
+        assert_eq!(ControlClientMsg::read(&mut &wire[..]).unwrap(), req);
+
+        let outcomes = [
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: "tok-1".into(),
+                    hostname: "macbook".into(),
+                },
+            },
+            BrowserOpenOutcome::Ambiguous {
+                clients: vec![
+                    BrowserClientInfo {
+                        token: "tok-1".into(),
+                        hostname: "macbook".into(),
+                    },
+                    BrowserClientInfo {
+                        token: "tok-2".into(),
+                        hostname: "thinkpad".into(),
+                    },
+                ],
+            },
+            BrowserOpenOutcome::NoClient,
+        ];
+        for (i, outcome) in outcomes.into_iter().enumerate() {
+            let msg = ControlServerMsg::Response {
+                req_id: i as u64 + 1,
+                reply: ControlReply::Ok(ReplyOk::BrowserOpen(outcome)),
+            };
+            let mut buf = Vec::new();
+            msg.encode(&mut buf).unwrap();
+            assert_eq!(ControlServerMsg::read(&mut &buf[..]).unwrap(), msg);
+        }
+
+        let ev = ControlServerMsg::Event(ControlEvent::BrowserOpen {
+            workspace: WorkspaceId::new().to_string(),
+            pane: 5,
+            url: "http://localhost:3000/app".into(),
+        });
+        let mut buf = Vec::new();
+        ev.encode(&mut buf).unwrap();
+        assert_eq!(ControlServerMsg::read(&mut &buf[..]).unwrap(), ev);
     }
 }

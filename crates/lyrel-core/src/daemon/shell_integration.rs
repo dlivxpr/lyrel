@@ -8,6 +8,9 @@ const ZSH_INTEGRATION: &str = concat!(
 # --- lyrel shell integration (zsh) ---
 if [[ -o interactive ]] && [[ -z "$LYREL_SHELL_INTEGRATION" ]]; then
   export LYREL_SHELL_INTEGRATION=1
+  if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then
+    export BROWSER="$LYREL_BROWSER_HELPER"
+  fi
   __lyrel_scope_version='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -174,6 +177,9 @@ const FISH_INTEGRATION: &str = concat!(
 # it installs once for a fresh top-level shell while an inherited `1` still blocks it.
 if status is-interactive; and test -z "$LYREL_SHELL_INTEGRATION"
   set -gx LYREL_SHELL_INTEGRATION 1
+  if test -z "$BROWSER"; and test -n "$LYREL_BROWSER_HELPER"
+    set -gx BROWSER "$LYREL_BROWSER_HELPER"
+  end
   set -g __lyrel_scope_version '"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -247,6 +253,9 @@ const BASH_INTEGRATION: &str = concat!(
 # --- lyrel shell integration (bash) ---
 if [[ $- == *i* ]] && [[ -z "$LYREL_SHELL_INTEGRATION" ]]; then
   export LYREL_SHELL_INTEGRATION=1
+  if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then
+    export BROWSER="$LYREL_BROWSER_HELPER"
+  fi
   __lyrel_scope_version='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -525,6 +534,9 @@ const POWERSHELL_INTEGRATION_PREFIX: &str = concat!(
 # --- lyrel shell integration (PowerShell) ---
 if (-not $env:LYREL_SHELL_INTEGRATION) {
   $env:LYREL_SHELL_INTEGRATION = '1'
+  if (-not $env:BROWSER -and $env:LYREL_BROWSER_HELPER) {
+    $env:BROWSER = $env:LYREL_BROWSER_HELPER
+  }
   $global:__LyrelScopeVersion='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -679,6 +691,9 @@ const NUSHELL_INTEGRATION: &str = concat!(
 __LYREL_SOURCE_USER_CONFIG__
 if (($env.LYREL_SHELL_INTEGRATION? | default "") == "") {
   $env.LYREL_SHELL_INTEGRATION = "1"
+  if (($env.BROWSER? | default "") == "") and (($env.LYREL_BROWSER_HELPER? | default "") != "") {
+    $env.BROWSER = $env.LYREL_BROWSER_HELPER
+  }
 
   # lyrel restores the user's own config.nu at this placeholder — `source` is
   # evaluated at parse time, so the wrapper can only name a file that provably
@@ -4357,5 +4372,35 @@ builtin printf '\e]777;version;%s.%s\a' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1
             "`cd` must move the pane's reported cwd; got:\n{text}"
         );
     }
+    #[test]
+    fn shell_integrations_set_browser_fallback_only_when_unset() {
+        for (shell, body) in [("zsh", ZSH_INTEGRATION), ("bash", BASH_INTEGRATION)] {
+            assert!(
+                body.contains(
+                    r#"if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then"#
+                ),
+                "{shell} must guard BROWSER fallback on unset/empty BROWSER"
+            );
+            assert!(
+                body.contains(r#"export BROWSER="$LYREL_BROWSER_HELPER""#),
+                "{shell} must export BROWSER from LYREL_BROWSER_HELPER"
+            );
+        }
+        assert!(
+            FISH_INTEGRATION
+                .contains(r#"if test -z "$BROWSER"; and test -n "$LYREL_BROWSER_HELPER""#),
+            "fish must guard BROWSER fallback on unset/empty BROWSER"
+        );
+        assert!(
+            POWERSHELL_INTEGRATION
+                .contains("if (-not $env:BROWSER -and $env:LYREL_BROWSER_HELPER)"),
+            "PowerShell must guard BROWSER fallback on unset/empty BROWSER"
+        );
+        assert!(
+            NUSHELL_INTEGRATION.contains(r#"if (($env.BROWSER? | default "") == "") and (($env.LYREL_BROWSER_HELPER? | default "") != "")"#),
+            "Nushell must guard BROWSER fallback on unset/empty BROWSER"
+        );
+    }
+
     include!("shell_integration/agent_scope_tests.rs");
 }

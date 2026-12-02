@@ -10,6 +10,7 @@ USAGE:
     lyrel-server --stdio --pane [--config-dir <dir>]
     lyrel-server --stop [--config-dir <dir>]
     lyrel-server agent-hook <agent> <event>
+    lyrel-server browser-open <url> [--pane %N] [--client <name>] [--json]
 
 OPTIONS:
     --daemon              Serve panes and control connections until killed
@@ -35,6 +36,11 @@ fn main() -> ExitCode {
             lyrel_core::core::agent_hooks::run_agent_hook(agent, event);
         }
         return ExitCode::SUCCESS;
+    }
+
+    if args.first().map(String::as_str) == Some("browser-open") {
+        let code = lyrel_core::daemon::browser_handoff::run_browser_open(&args[1..]);
+        return ExitCode::from(code as u8);
     }
 
     if args.iter().any(|a| a == "--license") {

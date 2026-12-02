@@ -1,3 +1,4 @@
+pub mod browser_handoff;
 #[cfg(windows)]
 pub(crate) mod conpty;
 pub mod duplex;

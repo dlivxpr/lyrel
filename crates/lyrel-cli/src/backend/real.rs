@@ -224,6 +224,30 @@ impl Backend for RealBackend {
         Ok(procs)
     }
 
+    fn ensure_loopback_forward(
+        &mut self,
+        pane: u64,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<Option<u16>> {
+        match self
+            .pane_client()?
+            .ensure_loopback_forward(pane, remote_host, remote_port)
+        {
+            Ok(forward) => Ok(Some(forward.local_port)),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("pane has no ssh remote context")
+                    || msg.contains("pane is not a native ssh session")
+                {
+                    Ok(None)
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
     fn agent_hooks_state(&mut self, agent: HookAgent) -> Option<HooksState> {
         let launch_commands = lyrel_protocol::core::config::Config::load().agent_launch;
         if self.machine.is_some() {
