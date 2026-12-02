@@ -167,10 +167,11 @@ impl TerminalView {
                 cx.notify();
             }
         }
-        let notify_allowed = cx
-            .global::<Config>()
-            .notify_on_command_finish
-            .allows(window.is_window_active());
+        let notify_allowed = !self.is_tab_muted(window, cx)
+            && cx
+                .global::<Config>()
+                .notify_on_command_finish
+                .allows(window.is_window_active());
         // Ahead of the exit check: what a program said just before its shell
         // exited is still shown. The hook-duplicate suppression inside is a
         // property of the rich session itself, not of this timing gate.

@@ -45,6 +45,7 @@ pub enum CommandKind {
     GoToDirectory,
     InsertPathOrFile,
     MarkTabUnread,
+    MuteTab,
     HibernateTab,
     ForkAgentSession,
     CopyAgentSessionId,
@@ -248,6 +249,7 @@ impl CommandKind {
             GoToDirectory => "go-to-directory",
             InsertPathOrFile => "insert-path-or-file",
             MarkTabUnread => "mark-tab-unread",
+            MuteTab => "mute-tab",
             HibernateTab => "hibernate-tab",
             ForkAgentSession => "fork-agent-session",
             CopyAgentSessionId => "copy-agent-session-id",
@@ -417,6 +419,7 @@ impl CommandKind {
             GoToDirectory => "GoToDirectory",
             InsertPathOrFile => "InsertPathOrFile",
             MarkTabUnread => "MarkTabUnread",
+            MuteTab => "MuteTab",
             HibernateTab => "HibernateTab",
             ForkAgentSession => "ForkAgentSession",
             CopyAgentSessionId => "CopyAgentSessionId",
@@ -734,6 +737,7 @@ impl Item {
             Item::localized(L10nKey::CmdForkSession, ForkAgentSession)
                 .with_subtitle(t(L10nKey::CmdForkSessionSubtitle)),
             Item::localized(L10nKey::CmdMarkTabAsUnread, MarkTabUnread),
+            Item::localized(L10nKey::CmdMuteTab, MuteTab),
             Item::localized(L10nKey::CmdHibernateTab, HibernateTab)
                 .with_subtitle(t(L10nKey::CmdHibernateTabSubtitle)),
             Item::localized(L10nKey::CmdClosePaneTab, ClosePane),

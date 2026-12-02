@@ -378,8 +378,9 @@ impl crate::ui::app::LyrelApp {
         }
         let source = view.read(cx).program_source();
         let watched = self.program_pane_is_viewed(view, window, cx);
+        let tab_muted = self.is_leaf_tab_muted(view.entity_id());
         let cfg = cx.global::<lyrel_ui_base::config::Config>();
-        let deliver = cfg.notify_on_command_finish.allows(watched);
+        let deliver = !tab_muted && cfg.notify_on_command_finish.allows(watched);
         let activity = cfg.program_activity;
         let now = Instant::now();
         let mut changed = false;

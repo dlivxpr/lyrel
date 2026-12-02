@@ -83,6 +83,12 @@ pub(crate) struct Tab {
     pub(crate) program_summary_cache:
         std::cell::RefCell<crate::ui::program_summary::ProgramSummaryCache>,
     pub(crate) pip_interaction: Rc<crate::ui::pip_geometry::PipInteraction>,
+    /// Session-scoped mute: suppresses OS desktop notifications and alert sounds
+    /// for panes in this tab while keeping notification history intact.
+    muted: bool,
+    /// Session-scoped manual unread mark, kept strictly separate from program
+    /// attention state so neither clears or overwrites the other.
+    manual_unread: bool,
 }
 
 /// A sleeping tab: nothing of it runs, and everything a wake needs is here.
@@ -139,6 +145,8 @@ impl Tab {
             asleep: None,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
+            muted: false,
+            manual_unread: false,
         }
     }
 
@@ -169,6 +177,8 @@ impl Tab {
             asleep: None,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
+            muted: false,
+            manual_unread: false,
         }
     }
 
@@ -193,6 +203,27 @@ impl Tab {
     }
     pub(crate) fn name(&self) -> &Option<String> {
         &self.name
+    }
+
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub(crate) fn toggle_muted(&mut self) -> bool {
+        self.muted = !self.muted;
+        self.muted
+    }
+
+    pub(crate) fn is_manual_unread(&self) -> bool {
+        self.manual_unread
+    }
+
+    pub(crate) fn set_manual_unread(&mut self, unread: bool) {
+        self.manual_unread = unread;
+    }
+
+    pub(crate) fn clear_manual_unread(&mut self) -> bool {
+        std::mem::replace(&mut self.manual_unread, false)
     }
 
     /// Whether this tab's logical pane tree holds `leaf`, drawn or not.

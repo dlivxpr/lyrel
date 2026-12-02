@@ -1,3 +1,4 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
@@ -20,9 +21,9 @@ use crate::ui::window_chrome::{
 };
 use lyrel_ui_base::actions::{
     CloseActiveTab, CloseOtherTabs, CloseTabsToTheRight, CopyAgentSessionId, CopyWorkingDirectory,
-    ForkAgentSession, HibernateTab, MarkTabUnread, NewWorktreeTab, RenameTab, SelectWorkspace1,
-    SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5, SelectWorkspace6,
-    SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitDown, SplitRight,
+    ForkAgentSession, HibernateTab, MarkTabUnread, MuteTab, NewWorktreeTab, RenameTab,
+    SelectWorkspace1, SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5,
+    SelectWorkspace6, SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitDown, SplitRight,
 };
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
@@ -1368,6 +1369,45 @@ impl LyrelApp {
             .into_any_element()
     }
 
+    pub(crate) fn mute_mark(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &App,
+    ) -> gpui_kit::AnyElement {
+        let tip = chord_tooltip(t(L10nKey::TabTooltipMuted), "MuteTab", cx);
+        div()
+            .id(id)
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .child(gpui_kit::svg().path("icons/bell-off.svg").size(px(11.)))
+            .tooltip(move |window, cx| tip(window, cx).into())
+            .into_any_element()
+    }
+
+    pub(crate) fn manual_unread_mark(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &App,
+    ) -> gpui_kit::AnyElement {
+        let tip = chord_tooltip(t(L10nKey::TabTooltipManualUnread), "MarkTabUnread", cx);
+        div()
+            .id(id)
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(ROW_STATUS_SLOT))
+            .child(div().size(px(6.)).rounded_full().bg(cx.theme().primary))
+            .tooltip(move |window, cx| tip(window, cx).into())
+            .into_any_element()
+    }
+
     pub(crate) fn zoom_mark(
         &self,
         id: impl Into<gpui_kit::ElementId>,
@@ -1599,13 +1639,27 @@ impl LyrelApp {
         );
 
         let tab = this.tabs.get(index);
-        if tab.is_some_and(|t| t.agent(cx).is_some()) {
-            let done = tab.and_then(|t| t.agent_status(cx))
-                == Some(crate::core::cli_agent::AgentStatus::Done);
+        if let Some(tab) = tab {
+            let mute_label = if tab.is_muted() {
+                t(L10nKey::TabContextUnmuteTab)
+            } else {
+                t(L10nKey::TabContextMuteTab)
+            };
+            menu = menu.item(
+                PopupMenuItem::new(mute_label)
+                    .action(Box::new(MuteTab))
+                    .on_click({
+                        let app = app.clone();
+                        move |_, _window, cx| {
+                            let _ = app.update(cx, |this, cx| this.toggle_mute_tab(index, cx));
+                        }
+                    }),
+            );
+        }
+        if tab.is_some() {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::TabContextMarkUnread))
                     .action(Box::new(MarkTabUnread))
-                    .disabled(!done)
                     .on_click({
                         let app = app.clone();
                         move |_, _window, cx| {

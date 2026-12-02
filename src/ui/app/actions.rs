@@ -532,6 +532,9 @@ impl LyrelApp {
         .on_action(cx.listener(|this, _: &MarkTabUnread, _window, cx| {
             this.mark_tab_unread(this.tabs.active_index(), cx)
         }))
+        .on_action(cx.listener(|this, _: &MuteTab, _window, cx| {
+            this.toggle_mute_tab(this.tabs.active_index(), cx)
+        }))
         .on_action(cx.listener(|this, _: &HibernateTab, window, cx| {
             this.hibernate_tab(this.tabs.active_index(), window, cx)
         }))

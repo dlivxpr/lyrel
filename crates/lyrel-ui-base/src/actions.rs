@@ -37,6 +37,7 @@ actions!(
         OpenLinkInEditor,
         CopyLinkUrlUnderPointer,
         MarkTabUnread,
+        MuteTab,
         HibernateTab,
         ForkAgentSession,
         ForkAgentSessionRight,

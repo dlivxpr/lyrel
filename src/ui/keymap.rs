@@ -732,6 +732,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("GoToDirectory", ""),
         ("InsertPathOrFile", ""),
         ("MarkTabUnread", ""),
+        ("MuteTab", ""),
         ("HibernateTab", ""),
         ("ForkAgentSession", ""),
         ("ForkAgentSessionRight", ""),
@@ -1155,6 +1156,7 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             CommandGroup::TabsPanes,
             t(L10nKey::CmdMarkTabAsUnread).to_string(),
         ),
+        "MuteTab" => (CommandGroup::TabsPanes, t(L10nKey::CmdMuteTab).to_string()),
         "HibernateTab" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdHibernateTab).to_string(),
@@ -2166,6 +2168,7 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "GoToDirectory" => load_binding(keystroke, GoToDirectory, None, cx),
         "InsertPathOrFile" => load_binding(keystroke, InsertPathOrFile, None, cx),
         "MarkTabUnread" => load_binding(keystroke, MarkTabUnread, None, cx),
+        "MuteTab" => load_binding(keystroke, MuteTab, None, cx),
         "HibernateTab" => load_binding(keystroke, HibernateTab, None, cx),
         "ForkAgentSession" => load_binding(keystroke, ForkAgentSession, None, cx),
         "ForkAgentSessionRight" => load_binding(keystroke, ForkAgentSessionRight, None, cx),

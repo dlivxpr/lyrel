@@ -3877,6 +3877,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdForkSession => "Fork Session",
         L10nKey::CmdForkSessionSubtitle => "branch this agent session into a new tab",
         L10nKey::CmdMarkTabAsUnread => "Mark Tab as Unread",
+        L10nKey::CmdMuteTab => "Mute Tab",
         L10nKey::CmdHibernateTab => "Hibernate Tab",
         L10nKey::CmdHibernateTabSubtitle => {
             "stop its processes to free memory; selecting it wakes it"
@@ -4387,6 +4388,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsNoneLower => "none",
         L10nKey::SettingsSearchCommandLineToolTitle => "Command line tool",
         L10nKey::TabContextMarkUnread => "Mark as Unread",
+        L10nKey::TabContextMuteTab => "Mute Tab",
+        L10nKey::TabContextUnmuteTab => "Unmute Tab",
+        L10nKey::TabTooltipMuted => "Notifications muted for this tab",
+        L10nKey::TabTooltipManualUnread => "Marked as unread",
         L10nKey::TabContextHibernate => "Hibernate",
         L10nKey::TabContextWake => "Wake",
         L10nKey::TabTooltipAsleep => "Hibernated — select to wake",

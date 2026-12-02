@@ -3576,6 +3576,7 @@ impl LyrelApp {
         if index < self.tabs.len() && index != self.tabs.active_index() {
             self.cancel_pane_drag(window, cx);
             self.tabs.activate(index, &mut self.maximized, window, cx);
+            self.tabs[index].clear_manual_unread();
             self.seed_file_tree_tab_view(cx);
             self.maybe_refresh_diff_overlay(cx);
             *self.sidebar_reveal.borrow_mut() = Some(
@@ -4185,24 +4186,45 @@ impl LyrelApp {
         }
     }
 
-    pub(crate) fn mark_tab_unread(&mut self, index: usize, cx: &mut Context<Self>) {
-        use crate::core::cli_agent::AgentStatus;
-        let Some(tab) = self.tabs.get(index) else {
+    pub(crate) fn toggle_mute_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        let refocus = (index == self.tabs.active_index())
-            .then(|| tab.focus_target(cx))
-            .flatten();
-        for leaf in tab.pane.terminals() {
-            let refocus_incoming =
-                refocus.as_ref().map(|s| s.entity_id()) == Some(leaf.entity_id());
-            leaf.update(cx, |view, cx| {
-                if view.agent_session().map(|s| s.status) == Some(AgentStatus::Done) {
-                    view.mark_agent_result_unread(refocus_incoming, cx);
-                    cx.notify();
-                }
-            });
+        tab.toggle_muted();
+        cx.notify();
+    }
+
+    pub(crate) fn is_leaf_tab_muted(&self, leaf: gpui_kit::EntityId) -> bool {
+        self.tabs
+            .iter()
+            .find(|tab| tab.contains_leaf(leaf))
+            .is_some_and(Tab::is_muted)
+    }
+
+    pub(crate) fn pane_tab_is_muted(window: &Window, cx: &App, leaf: gpui_kit::EntityId) -> bool {
+        if let Some(app) = window
+            .root::<gpui_kit::component::Root>()
+            .flatten()
+            .and_then(|root| root.read(cx).view().clone().downcast::<Self>().ok())
+        {
+            let app = app.read(cx);
+            if app.tabs.contains_slot(leaf) {
+                return app.is_leaf_tab_muted(leaf);
+            }
         }
+        if cx.has_global::<crate::ui::windows::WindowRegistry>() {
+            return crate::ui::windows::WindowRegistry::live_apps(cx)
+                .into_iter()
+                .any(|app| app.read(cx).is_leaf_tab_muted(leaf));
+        }
+        false
+    }
+
+    pub(crate) fn mark_tab_unread(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.set_manual_unread(true);
         cx.notify();
     }
 
@@ -5080,6 +5102,7 @@ impl LyrelApp {
             GoToDirectory => self.go_to_directory(window, cx),
             InsertPathOrFile => self.insert_path_or_file(window, cx),
             MarkTabUnread => self.mark_tab_unread(self.tabs.active_index(), cx),
+            MuteTab => self.toggle_mute_tab(self.tabs.active_index(), cx),
             HibernateTab => self.hibernate_tab(self.tabs.active_index(), window, cx),
             ForkAgentSession => self.fork_active_pane_session(ForkPlacement::NewTab, window, cx),
             NewAgentTab => self.new_agent_tab(window, cx),
