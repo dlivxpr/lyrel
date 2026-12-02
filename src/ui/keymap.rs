@@ -758,6 +758,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             "SplitDown",
             per_platform("secondary-shift-d", "secondary-alt-shift-d"),
         ),
+        ("SplitBestFit", ""),
         (
             "FocusNextPane",
             per_platform("secondary-]", "secondary-shift-]"),
@@ -786,6 +787,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("SwapPaneNext", ""),
         ("SwapPanePrev", ""),
         ("MovePaneToTab", ""),
+        ("NewPipPane", ""),
         ("TogglePanePip", ""),
         ("RestorePanePip", ""),
         ("ParkPane", ""),
@@ -1173,11 +1175,16 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             CommandGroup::TabsPanes,
             t(L10nKey::CmdSplitDown).to_string(),
         ),
+        "SplitBestFit" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdSplitBestFit).to_string(),
+        ),
         "ToggleMaximizePane" => (CommandGroup::TabsPanes, t(L10nKey::CmdZoomPane).to_string()),
         "MovePaneToTab" => (
             CommandGroup::TabsPanes,
             t(L10nKey::PaneMoveToTab).to_string(),
         ),
+        "NewPipPane" => (CommandGroup::TabsPanes, t(L10nKey::PaneNewPip).to_string()),
         "TogglePanePip" => (
             CommandGroup::TabsPanes,
             t(L10nKey::PaneTogglePip).to_string(),
@@ -2182,7 +2189,9 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         }
         "SplitRight" => load_binding(keystroke, SplitRight, None, cx),
         "SplitDown" => load_binding(keystroke, SplitDown, None, cx),
+        "SplitBestFit" => load_binding(keystroke, SplitBestFit, None, cx),
         "MovePaneToTab" => load_binding(keystroke, MovePaneToTab, None, cx),
+        "NewPipPane" => load_binding(keystroke, NewPipPane, None, cx),
         "TogglePanePip" => load_binding(keystroke, TogglePanePip, None, cx),
         "RestorePanePip" => load_binding(keystroke, RestorePanePip, None, cx),
         "ParkPane" => load_binding(keystroke, ParkPane, None, cx),

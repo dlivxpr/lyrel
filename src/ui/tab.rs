@@ -89,6 +89,9 @@ pub(crate) struct Tab {
     /// Session-scoped manual unread mark, kept strictly separate from program
     /// attention state so neither clears or overwrites the other.
     manual_unread: bool,
+    /// A newly spawned `Connecting` pane destined to become this tab's single
+    /// PiP pane as soon as its daemon `pane_id` lands.
+    pending_pip: Option<gpui_kit::EntityId>,
 }
 
 /// A sleeping tab: nothing of it runs, and everything a wake needs is here.
@@ -147,6 +150,7 @@ impl Tab {
             pip_interaction: Default::default(),
             muted: false,
             manual_unread: false,
+            pending_pip: None,
         }
     }
 
@@ -179,6 +183,7 @@ impl Tab {
             pip_interaction: Default::default(),
             muted: false,
             manual_unread: false,
+            pending_pip: None,
         }
     }
 
@@ -479,7 +484,33 @@ impl Tab {
         }).cloned().or_else(|| leaves.iter().find(matches).cloned())
     }
 
+    pub(crate) fn set_pending_pip(&mut self, pane: gpui_kit::EntityId) {
+        self.pending_pip = Some(pane);
+    }
+
+    pub(crate) fn take_pending_pip(&mut self, pane: gpui_kit::EntityId) -> bool {
+        if self.pending_pip == Some(pane) {
+            self.pending_pip = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_pending_pip(&mut self) {
+        self.pending_pip = None;
+    }
+
     pub(crate) fn pip_slot(&self, cx: &App) -> Option<PaneSlot> {
+        if let Some(pending) = self.pending_pip
+            && let Some(slot) = self
+                .pane
+                .leaves()
+                .into_iter()
+                .find(|slot| slot.entity_id() == pending)
+        {
+            return Some(slot);
+        }
         if let Some(presentation) = &self.foreign_presentation {
             let pane = presentation.pip()?.pane();
             return self

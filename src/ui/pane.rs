@@ -760,6 +760,81 @@ impl<L: Clone> Pane<L> {
         out
     }
 
+    /// Like [`Self::leaf_rects`], collapsing subtrees whose leaves are all hidden
+    /// (matching `render_without`).
+    pub fn leaf_rects_without(&self, hidden: &impl Fn(&L) -> bool) -> Vec<(L, Rect)> {
+        let mut out = Vec::new();
+        self.collect_rects_without(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            hidden,
+            &mut out,
+        );
+        out
+    }
+
+    fn has_visible_leaf(&self, hidden: &impl Fn(&L) -> bool) -> bool {
+        match self {
+            Pane::Leaf(v) => !hidden(v),
+            Pane::Split { a, b, .. } => a.has_visible_leaf(hidden) || b.has_visible_leaf(hidden),
+            Pane::Empty => false,
+        }
+    }
+
+    fn collect_rects_without(
+        &self,
+        area: Rect,
+        hidden: &impl Fn(&L) -> bool,
+        out: &mut Vec<(L, Rect)>,
+    ) {
+        match self {
+            Pane::Leaf(v) if !hidden(v) => out.push((v.clone(), area)),
+            Pane::Split {
+                axis, a, b, ratio, ..
+            } => match (a.has_visible_leaf(hidden), b.has_visible_leaf(hidden)) {
+                (true, false) => a.collect_rects_without(area, hidden, out),
+                (false, true) => b.collect_rects_without(area, hidden, out),
+                (true, true) => {
+                    let r = ratio.get().clamp(MIN_RATIO, MAX_RATIO);
+                    match axis {
+                        Axis::Horizontal => {
+                            let aw = area.w * r;
+                            a.collect_rects_without(Rect { w: aw, ..area }, hidden, out);
+                            b.collect_rects_without(
+                                Rect {
+                                    x: area.x + aw,
+                                    w: area.w - aw,
+                                    ..area
+                                },
+                                hidden,
+                                out,
+                            );
+                        }
+                        Axis::Vertical => {
+                            let ah = area.h * r;
+                            a.collect_rects_without(Rect { h: ah, ..area }, hidden, out);
+                            b.collect_rects_without(
+                                Rect {
+                                    y: area.y + ah,
+                                    h: area.h - ah,
+                                    ..area
+                                },
+                                hidden,
+                                out,
+                            );
+                        }
+                    }
+                }
+                (false, false) => {}
+            },
+            _ => {}
+        }
+    }
+
     fn collect_rects(&self, area: Rect, out: &mut Vec<(L, Rect)>) {
         match self {
             Pane::Leaf(v) => out.push((v.clone(), area)),
