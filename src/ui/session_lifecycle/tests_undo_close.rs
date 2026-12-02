@@ -319,6 +319,7 @@ fn normal_split_pane_close_retains_pane_in_daemon_pending_close(cx: &mut TestApp
                 ratio: 0.5,
                 new: PaneSeed::bare(pane_b),
                 first: false,
+                focus: true,
             },
             None,
         )

@@ -314,7 +314,11 @@ pub(crate) fn note_undone_tab(
     panes: Vec<PaneRecord>,
 ) {
     let active = LayoutDelta::ActiveTabChanged { tab: tab.id };
-    let created = LayoutDelta::TabCreated { at, tab };
+    let created = LayoutDelta::TabCreated {
+        at,
+        tab,
+        focus: true,
+    };
     if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
         state.apply_delta(&created);
         state.apply_delta(&active);
@@ -335,6 +339,7 @@ pub(crate) fn note_undone_pane(
     let restructured = LayoutDelta::TabRestructured {
         tab: Box::new(tab),
         pane: panes.first().cloned(),
+        focus: true,
     };
     if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
         state.apply_delta(&restructured);
