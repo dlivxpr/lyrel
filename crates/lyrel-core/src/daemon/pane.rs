@@ -3792,6 +3792,7 @@ mod tests {
         state.lock().unwrap().id = 99;
         let gate = OutputGate::new();
         let writer = null_writer();
+        let mut resume = crate::daemon::resume::ResumeSniffer::new();
         let mut clipboard = ClipboardSniffer::default();
         let mut glyph = GlyphSniffer::new();
         let mut graphics = GraphicsSniffer::new_local(true);
@@ -3800,10 +3801,11 @@ mod tests {
         let chunk = b"\x1b_Ga=T,i=9,p=1,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\text beside image\r\n";
         let extracted = graphics_reader::extract(
             chunk,
+            &mut resume,
             &mut clipboard,
             &mut glyph,
             &mut graphics,
-            &mut || Some(true),
+            &mut || crate::core::kitty_graphics::MediaLocality::Verified,
             &mut discovery,
         );
         graphics_reader::consume(extracted, &state, &gate, &writer, None, &mut graphics);

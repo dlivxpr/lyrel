@@ -167,6 +167,7 @@ impl MachineStore {
                         LayoutDelta::TabRestructured {
                             tab: Box::new(ws.tabs[tab_index].clone()),
                             pane: None,
+                            focus: false,
                         },
                     ));
                     PendingClose {
@@ -267,6 +268,7 @@ impl MachineStore {
                         LayoutDelta::TabCreated {
                             at,
                             tab: tab.clone(),
+                            focus: true,
                         },
                     ));
                     deltas.push((workspace, LayoutDelta::ActiveTabChanged { tab: tab.id }));
@@ -307,6 +309,7 @@ impl MachineStore {
                             LayoutDelta::TabRestructured {
                                 tab: Box::new(restored.clone()),
                                 pane: record,
+                                focus: true,
                             },
                         ));
                         deltas.push((
@@ -329,6 +332,7 @@ impl MachineStore {
                             LayoutDelta::TabCreated {
                                 at,
                                 tab: tab.clone(),
+                                focus: true,
                             },
                         ));
                         deltas.push((workspace, LayoutDelta::ActiveTabChanged { tab: tab.id }));

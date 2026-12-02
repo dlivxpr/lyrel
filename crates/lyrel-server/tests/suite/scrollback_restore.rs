@@ -370,6 +370,7 @@ fn a_reopening_split_keeps_each_screen_while_other_tabs_close() {
                 at: None,
                 pane: PaneSeed::bare(pane),
                 tab: None,
+                focus: true,
             })
             .unwrap()
         else {
@@ -386,6 +387,7 @@ fn a_reopening_split_keeps_each_screen_while_other_tabs_close() {
             ratio: 0.3,
             new: PaneSeed::bare(101),
             first: false,
+            focus: true,
         })
         .unwrap();
     let snap_dir = instance.path().join("scrollback");
@@ -532,6 +534,7 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
                 at: None,
                 pane: PaneSeed::bare(pane),
                 tab: None,
+                focus: true,
             })
             .unwrap()
         else {
@@ -549,6 +552,7 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
             ratio: 0.3,
             new: PaneSeed::bare(101),
             first: false,
+            focus: true,
         })
         .unwrap();
     for (tab, panes) in [(older, vec![100]), (wanted, vec![dead, 101])] {
@@ -889,6 +893,7 @@ fn the_tree_records_the_shell_a_pane_is_running() {
                 ..PaneSeed::bare(pane)
             },
             tab: None,
+            focus: true,
         })
         .expect("put the pane in a tab");
 
@@ -1535,6 +1540,7 @@ fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on
             at: None,
             pane: PaneSeed::bare(pane_a),
             tab: None,
+            focus: true,
         })
         .expect("create tab")
     else {
@@ -1548,6 +1554,7 @@ fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on
             ratio: 0.5,
             new: PaneSeed::bare(pane_b),
             first: false,
+            focus: true,
         })
         .expect("split second pane into tab");
 
@@ -1681,6 +1688,7 @@ fn hibernated_pane_wake_restores_screen_with_visual_separator() {
             at: None,
             pane: PaneSeed::bare(pane_id),
             tab: None,
+            focus: true,
         })
         .expect("create tab")
     else {

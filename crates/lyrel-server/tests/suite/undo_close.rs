@@ -294,6 +294,7 @@ fn undo_close_tab_restores_same_pid_accepting_input_and_producing_output() {
             at: None,
             pane: PaneSeed::bare(pane_a),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -305,6 +306,7 @@ fn undo_close_tab_restores_same_pid_accepting_input_and_producing_output() {
             at: None,
             pane: PaneSeed::bare(pane_b),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -381,6 +383,7 @@ fn undo_close_split_pane_restores_same_pid_in_original_split_position() {
             at: None,
             pane: PaneSeed::bare(pane_left),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -395,6 +398,7 @@ fn undo_close_split_pane_restores_same_pid_in_original_split_position() {
             ratio: 0.4,
             new: PaneSeed::bare(pane_right),
             first: false,
+            focus: true,
         })
         .unwrap();
 
@@ -467,6 +471,7 @@ fn pending_close_deadline_counts_across_disconnect_and_expiry_kills_and_keeps_hi
             at: None,
             pane: PaneSeed::bare(pane_id),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -598,6 +603,7 @@ fn explicit_immediate_termination_bypasses_pending_window() {
             at: None,
             pane: PaneSeed::bare(pane_id),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {

@@ -563,6 +563,7 @@ fn pending_close_split_pane_restores_original_split_position_and_expires_to_kill
                 ratio: 0.35,
                 new: seed(2, "/right"),
                 first: false,
+                focus: true,
             },
             None,
         )

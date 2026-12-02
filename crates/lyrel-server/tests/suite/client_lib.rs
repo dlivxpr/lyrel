@@ -643,6 +643,7 @@ fn control_requests_build_the_tree_and_events_reach_the_other_client() {
             at: None,
             pane: seed(1),
             tab: None,
+            focus: true,
         })
         .expect("create a tab")
     {
@@ -832,6 +833,7 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             at: None,
             pane: seed(original),
             tab: None,
+            focus: true,
         })
         .unwrap();
     let get = |client: &ControlClient| -> Machine {
@@ -875,7 +877,9 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             .next_event(deadline.saturating_duration_since(Instant::now()))
             .expect("PiP delta");
         if let ControlEvent::Layout { delta, .. } = event
-            && let LayoutDelta::TabRestructured { tab, pane: None } = *delta
+            && let LayoutDelta::TabRestructured {
+                tab, pane: None, ..
+            } = *delta
             && tab
                 .presentation
                 .pip()
@@ -939,6 +943,7 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             ratio: 0.3,
             new: seed(sibling),
             first: false,
+            focus: true,
         })
         .unwrap();
     present(sibling, true, Some(original));
@@ -987,6 +992,7 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             ratio: 0.6,
             new: seed(fallback),
             first: false,
+            focus: true,
         })
         .unwrap();
     let other_session = panes
@@ -1001,6 +1007,7 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             ratio: 0.6,
             new: seed(other),
             first: false,
+            focus: true,
         })
         .unwrap();
     writer
@@ -1038,7 +1045,9 @@ fn pip_keeps_the_live_shell_across_replacement_fallback_and_reconnect() {
             .next_event(deadline.saturating_duration_since(Instant::now()))
             .expect("metadata-only delta");
         if let ControlEvent::Layout { delta, .. } = event
-            && let LayoutDelta::TabRestructured { tab, pane: None } = *delta
+            && let LayoutDelta::TabRestructured {
+                tab, pane: None, ..
+            } = *delta
             && tab.root.pane_ids() == vec![fallback, other, replacement]
             && tab.presentation.pip() == original_relationship.as_ref()
         {
@@ -1246,6 +1255,7 @@ fn pip_restore_keeps_intervening_splits_without_adopting_a_later_move() {
             at: None,
             pane: seed(a),
             tab: None,
+            focus: true,
         })
         .unwrap();
     control
@@ -1256,6 +1266,7 @@ fn pip_restore_keeps_intervening_splits_without_adopting_a_later_move() {
             ratio: 0.4,
             new: seed(b),
             first: false,
+            focus: true,
         })
         .unwrap();
     control
@@ -1275,6 +1286,7 @@ fn pip_restore_keeps_intervening_splits_without_adopting_a_later_move() {
             ratio: 0.6,
             new: seed(c),
             first: false,
+            focus: true,
         })
         .unwrap();
     control
@@ -2154,7 +2166,9 @@ fn parking_wait_for_deck(
             workspace: changed,
             delta,
         }) = watcher.next_event(remaining)
-            && let LayoutDelta::TabRestructured { tab, pane: None } = *delta
+            && let LayoutDelta::TabRestructured {
+                tab, pane: None, ..
+            } = *delta
         {
             let mut parked = tab
                 .presentation
@@ -2189,6 +2203,7 @@ fn parking_and_chosen_restore_keep_the_same_live_shells_for_every_client() {
             at: None,
             pane: seed(a),
             tab: None,
+            focus: true,
         })
         .unwrap();
     writer
@@ -2199,6 +2214,7 @@ fn parking_and_chosen_restore_keep_the_same_live_shells_for_every_client() {
             ratio: 0.4,
             new: seed(b),
             first: false,
+            focus: true,
         })
         .unwrap();
     first
@@ -2355,6 +2371,7 @@ fn parked_restore_preserves_intervening_splits_then_uses_a_live_fallback() {
             at: None,
             pane: seed(a),
             tab: None,
+            focus: true,
         })
         .unwrap();
     client
@@ -2365,6 +2382,7 @@ fn parked_restore_preserves_intervening_splits_then_uses_a_live_fallback() {
             ratio: 0.4,
             new: seed(b),
             first: false,
+            focus: true,
         })
         .unwrap();
     client
@@ -2382,6 +2400,7 @@ fn parked_restore_preserves_intervening_splits_then_uses_a_live_fallback() {
             ratio: 0.6,
             new: seed(c),
             first: false,
+            focus: true,
         })
         .unwrap();
     client
@@ -2392,6 +2411,7 @@ fn parked_restore_preserves_intervening_splits_then_uses_a_live_fallback() {
             ratio: 0.7,
             new: seed(d),
             first: false,
+            focus: true,
         })
         .unwrap();
     client
@@ -2484,6 +2504,7 @@ fn parked_exit_and_explicit_close_never_revive_or_close_another_session() {
             at: None,
             pane: seed(a),
             tab: None,
+            focus: true,
         })
         .unwrap();
     client
@@ -2494,6 +2515,7 @@ fn parked_exit_and_explicit_close_never_revive_or_close_another_session() {
             ratio: 0.5,
             new: seed(b),
             first: false,
+            focus: true,
         })
         .unwrap();
     for pane in [a, b] {
@@ -2603,6 +2625,7 @@ fn a_rebuilt_tree_preserves_the_original_parked_relationship_on_the_wire() {
             at: None,
             pane: seed(a),
             tab: None,
+            focus: true,
         })
         .unwrap();
     writer
@@ -2613,6 +2636,7 @@ fn a_rebuilt_tree_preserves_the_original_parked_relationship_on_the_wire() {
             ratio: 0.4,
             new: seed(b),
             first: false,
+            focus: true,
         })
         .unwrap();
     writer
@@ -2646,6 +2670,7 @@ fn a_rebuilt_tree_preserves_the_original_parked_relationship_on_the_wire() {
             ratio: 0.6,
             new: seed(c),
             first: false,
+            focus: true,
         })
         .unwrap();
     writer
@@ -2683,7 +2708,9 @@ fn a_rebuilt_tree_preserves_the_original_parked_relationship_on_the_wire() {
             "metadata-only parking change was not broadcast"
         );
         if let Some(ControlEvent::Layout { workspace, delta }) = watcher.next_event(remaining)
-            && let LayoutDelta::TabRestructured { tab, pane: None } = *delta
+            && let LayoutDelta::TabRestructured {
+                tab, pane: None, ..
+            } = *delta
             && workspace == ws.to_string()
             && tab.presentation.parked() == [original.clone()]
         {
@@ -2775,6 +2802,7 @@ fn pip_geometry_follows_clients_without_replacing_the_live_terminal() {
             at: None,
             pane: seed(pane),
             tab: None,
+            focus: true,
         })
         .unwrap();
     writer
