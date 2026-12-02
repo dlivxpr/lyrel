@@ -44,6 +44,7 @@ impl Render for TerminalView {
         };
         let integration_notice = self.render_integration_notice(cx);
         let remote_completion_notice = self.render_remote_completion_notice(cx);
+        let remote_upload_notice = self.render_remote_upload_notice(cx);
         // Measure actual bottom overlays instead of guessing composer/menu heights.
         let first_bottom =
             2 + usize::from(composer_docked.is_some()) + usize::from(search_bar.is_some());
@@ -52,7 +53,8 @@ impl Render for TerminalView {
         let composer_ix = reverse_ix
             + usize::from(reverse_search_menu.is_some())
             + usize::from(integration_notice.is_some())
-            + usize::from(remote_completion_notice.is_some());
+            + usize::from(remote_completion_notice.is_some())
+            + usize::from(remote_upload_notice.is_some());
         let obstructions = [
             input_bar.is_some().then_some(first_bottom),
             completion_menu.is_some().then_some(completion_ix),
@@ -295,6 +297,7 @@ impl Render for TerminalView {
             .children(reverse_search_menu)
             .children(integration_notice)
             .children(remote_completion_notice)
+            .children(remote_upload_notice)
             .children(composer_over)
             .context_menu(move |menu, window, cx| {
                 menus::append_terminal_menu(&menu_view, menu, has_selection, window, cx)

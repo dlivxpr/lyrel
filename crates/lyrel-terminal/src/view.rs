@@ -53,6 +53,7 @@ use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 mod clipboard;
+pub use clipboard::RemoteDeliveryOutcome;
 
 pub const GRID_PAD_X: f32 = 8.;
 pub const GRID_PAD_Y: f32 = 4.;
@@ -287,6 +288,12 @@ pub struct TerminalView {
     owner_workspace: Option<lyrel_ui_base::session::WorkspaceId>,
     ssh_spec: Option<Box<lyrel_core::daemon::protocol::NativeSshSpec>>,
     remote_paste: super::paste::RemotePaste,
+    remote_upload_next_id: u64,
+    remote_uploads: Vec<clipboard::ActiveRemoteUpload>,
+    remote_upload_fallback: Option<clipboard::RemoteUploadFallback>,
+    draft_submit_epoch: u64,
+    pub(crate) composer_submit_epoch: u64,
+    pub(crate) pty_input_epoch: u64,
     remote_clipboard_write_in_flight: Option<u64>,
     remote_clipboard_write_generation: u64,
     pub focus_handle: FocusHandle,
@@ -802,6 +809,12 @@ impl TerminalView {
             owner_workspace: None,
             ssh_spec: None,
             remote_paste: super::paste::RemotePaste::default(),
+            remote_upload_next_id: 0,
+            remote_uploads: Vec::new(),
+            remote_upload_fallback: None,
+            draft_submit_epoch: 0,
+            composer_submit_epoch: 0,
+            pty_input_epoch: 0,
             remote_clipboard_write_in_flight: None,
             remote_clipboard_write_generation: 0,
             focus_handle,

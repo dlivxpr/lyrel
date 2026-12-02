@@ -6,7 +6,13 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem, Task};
 
 use crate::sftp_client::SftpClient;
+use lyrel_core::core::cli_agent::CLIAgent;
 use lyrel_core::core::shell_quote::quote_for_shell;
+use lyrel_core::host::transfer::{
+    BatchTransferSummary, CancelToken, FileTransferResult, TransferOutcome,
+};
+use lyrel_ui_base::host_ops::HostId;
+use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::route::SftpRoute;
 
 /// Paths as one line of shell words, trailing space included so whatever is
@@ -50,7 +56,143 @@ impl RemotePaste {
     }
 }
 
-/// 已尝试启动的一次粘贴；路径可立即投递，不等待传输完成。
+/// Live progress snapshot for an in-flight remote upload-then-deliver batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteUploadProgress {
+    pub batch_id: u64,
+    pub host_label: String,
+    pub files_total: usize,
+    pub files_done: usize,
+    pub current_file: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub cancelled: bool,
+}
+
+/// Snapshot of the receiving program and draft state at the moment a remote
+/// upload-then-deliver batch begins (#571).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryTargetKind {
+    /// The agent composer owns the draft and receives attached paths.
+    Composer {
+        agent: Option<CLIAgent>,
+        submit_epoch: u64,
+        draft_text: String,
+    },
+    /// Shell integration is active at a prompt and inline `PromptInput` owns
+    /// the draft line.
+    PromptInput {
+        prompt_cycle: u64,
+        prompt_seq: u64,
+        submit_epoch: u64,
+        draft_text: String,
+    },
+    /// A known foreground coding agent (without composer) is receiving input.
+    ForegroundAgent {
+        agent: CLIAgent,
+        session_id: Option<String>,
+        alt_screen: bool,
+        pty_input_epoch: u64,
+    },
+    /// Receiving program or draft state cannot be confirmed (for example, raw
+    /// PTY without shell integration and without a known foreground agent, or
+    /// an unknown foreground command is running).
+    Unverifiable,
+}
+
+/// Full target identity captured when a remote upload-then-deliver batch starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryTargetSnapshot {
+    pub pane_id: u64,
+    pub host_id: HostId,
+    pub kind: DeliveryTargetKind,
+}
+
+/// Whether completed remote paths may be inserted directly into the pane or
+/// must fall back to a "Files uploaded" notice with "Copy remote path".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryVerdict {
+    Deliver,
+    FallbackCopyRemotePath,
+}
+
+impl DeliveryTargetSnapshot {
+    /// Verify that the pane, receiving program, and draft state still match
+    /// initiation state. Focus changes alone do NOT invalidate delivery.
+    pub fn verify(
+        &self,
+        current: &Self,
+        accepts_input: bool,
+        child_exited: bool,
+    ) -> DeliveryVerdict {
+        if !accepts_input
+            || child_exited
+            || self.pane_id != current.pane_id
+            || self.host_id != current.host_id
+        {
+            return DeliveryVerdict::FallbackCopyRemotePath;
+        }
+        match (&self.kind, &current.kind) {
+            (DeliveryTargetKind::Unverifiable, _) | (_, DeliveryTargetKind::Unverifiable) => {
+                DeliveryVerdict::FallbackCopyRemotePath
+            }
+            (a, b) if a == b => DeliveryVerdict::Deliver,
+            _ => DeliveryVerdict::FallbackCopyRemotePath,
+        }
+    }
+}
+
+/// Extract remote paths in drop order ONLY when the entire batch finished with
+/// [`TransferOutcome::Completed`]. Never falls back to local paths.
+pub fn completed_remote_paths(summary: &BatchTransferSummary) -> Option<Vec<String>> {
+    if !summary.all_completed() {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(summary.files.len());
+    for file in &summary.files {
+        let remote = file.destination.as_deref()?;
+        paths.push(remote_path_for_shell(remote));
+    }
+    Some(paths)
+}
+
+/// Localized short label for a non-completed [`TransferOutcome`].
+pub fn outcome_label(outcome: TransferOutcome) -> &'static str {
+    match outcome {
+        TransferOutcome::Completed => t(L10nKey::SftpTransferDone),
+        TransferOutcome::Failed => t(L10nKey::RemoteUploadOutcomeFailed),
+        TransferOutcome::Cancelled => t(L10nKey::RemoteUploadOutcomeCancelled),
+        TransferOutcome::TaskVanished => t(L10nKey::RemoteUploadOutcomeTaskVanished),
+        TransferOutcome::Stalled => t(L10nKey::RemoteUploadOutcomeStalled),
+        TransferOutcome::NotStarted => t(L10nKey::RemoteUploadOutcomeNotStarted),
+        TransferOutcome::ResultUnknown => t(L10nKey::RemoteUploadOutcomeResultUnknown),
+    }
+}
+
+/// Human-readable summary naming every affected (non-completed) file and its
+/// outcome/reason.
+pub fn format_incomplete_batch_details(summary: &BatchTransferSummary) -> String {
+    summary
+        .files
+        .iter()
+        .filter(|file| !file.is_completed())
+        .map(|file| {
+            let name = Path::new(&file.source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.source.clone());
+            let label = outcome_label(file.outcome);
+            match file.error.as_deref().filter(|e| !e.is_empty()) {
+                Some(err) => format!("{name} ({label}: {err})"),
+                None => format!("{name} ({label})"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One remote upload batch; paths are delivered only after every file in the
+/// batch finishes with [`TransferOutcome::Completed`].
 pub struct PasteUploads {
     uploads: Vec<PasteUpload>,
 }
@@ -69,85 +211,135 @@ impl PasteUploads {
         .await
     }
 
-    /// 未能启动的文件保留本地路径，避免部分失败吞掉用户的输入。
-    pub fn paths(&self) -> Vec<String> {
+    pub fn job_ids(&self) -> Vec<u64> {
         self.uploads
             .iter()
-            .map(|upload| match &upload.started {
-                Ok(started) => remote_path_for_shell(&started.remote),
-                Err(_) => upload.local.to_string_lossy().into_owned(),
-            })
+            .filter_map(|u| u.started.as_ref().ok().map(|s| s.job))
             .collect()
     }
 
-    pub fn failures(&self) -> impl Iterator<Item = (&Path, &str)> {
-        self.uploads.iter().filter_map(|upload| {
-            upload
-                .started
-                .as_ref()
-                .err()
-                .map(|reason| (upload.local.as_path(), reason.as_str()))
-        })
-    }
+    /// Wait for every file in the batch to finish uploading, preserving drop
+    /// order and reporting live progress. Never collapses cancelled, vanished,
+    /// stalled, or unknown outcomes into [`TransferOutcome::Completed`].
+    pub async fn wait_all_with_progress(
+        self,
+        route: SftpRoute,
+        cancel: CancelToken,
+        mut on_progress: impl FnMut(usize, &str, u64, u64),
+        cx: &mut AsyncApp,
+    ) -> BatchTransferSummary {
+        let mut results = Vec::with_capacity(self.uploads.len());
+        let mut files_done = 0usize;
 
-    pub fn into_started(self) -> impl Iterator<Item = (PathBuf, StartedUpload)> {
-        self.uploads
-            .into_iter()
-            .filter_map(|upload| upload.started.ok().map(|started| (upload.local, started)))
-    }
+        for upload in self.uploads {
+            let source_str = upload.local.to_string_lossy().into_owned();
+            let file_name = upload
+                .local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source_str.clone());
 
-    /// Wait for every started upload to finish (rename into place and `chmod 0600`)
-    /// before the caller pastes the remote paths. Any upload that fails in flight
-    /// is downgraded to an `Err` so `paths()` falls back to the local path instead
-    /// of handing the agent a dangling remote path, and `failures()` reports it.
-    pub async fn wait_all(mut self, route: SftpRoute, cx: &mut AsyncApp) -> Self {
-        for index in 0..self.uploads.len() {
-            let outcome = match &self.uploads[index].started {
-                Ok(started) => Some(started.watch(route.clone(), cx).await),
-                Err(_) => None,
-            };
-            if let Some(outcome) = outcome {
-                self.record_watch_outcome(index, outcome);
+            match upload.started {
+                Err(reason) => {
+                    results.push(FileTransferResult::with_outcome(
+                        source_str,
+                        None,
+                        TransferOutcome::Failed,
+                        0,
+                        Some(reason),
+                    ));
+                }
+                Ok(started) => {
+                    if cancel.is_cancelled() {
+                        let job_id = started.job;
+                        cx.background_spawn(async move {
+                            let _ = crate::RemoteTerminal::sftp_transfer_cancel(job_id);
+                        })
+                        .await;
+                        results.push(FileTransferResult::with_outcome(
+                            source_str,
+                            Some(started.remote),
+                            TransferOutcome::Cancelled,
+                            0,
+                            None,
+                        ));
+                        continue;
+                    }
+                    on_progress(files_done, &file_name, 0, 0);
+                    let result = started
+                        .watch(
+                            route.clone(),
+                            &source_str,
+                            &cancel,
+                            |bytes_done, bytes_total| {
+                                on_progress(files_done, &file_name, bytes_done, bytes_total);
+                            },
+                            cx,
+                        )
+                        .await;
+                    if result.is_completed() {
+                        files_done += 1;
+                    }
+                    results.push(result);
+                }
             }
         }
-        self
-    }
-
-    fn record_watch_outcome(&mut self, index: usize, outcome: Result<(), String>) {
-        if let Err(reason) = outcome {
-            self.uploads[index].started = Err(reason);
-        }
+        BatchTransferSummary::new(results)
     }
 }
 
-/// Upper bound for awaiting regular-file uploads before pasting their remote
-/// paths. Clipboard screenshots are always awaited regardless of size so coding
-/// agents (which `stat()` pasted image paths immediately on bracketed paste)
-/// never race the SFTP temp-file rename; small dropped/copied files follow the
-/// same rule, while directories and large transfers keep pasting immediately.
-const AWAIT_PASTE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WatchPollVerdict {
+    Continue {
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    Done {
+        bytes_done: u64,
+    },
+    Outcome {
+        outcome: TransferOutcome,
+        bytes_done: u64,
+        error: Option<String>,
+    },
+}
 
-pub fn should_await_remote_paste(sources: &[PathBuf], is_clipboard_image: bool) -> bool {
-    if is_clipboard_image {
-        return true;
-    }
-    if sources.is_empty() {
-        return false;
-    }
-    let mut total: u64 = 0;
-    for path in sources {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
+fn classify_sftp_poll(
+    job: Option<&lyrel_core::daemon::protocol::SftpJobProgress>,
+    last_done: u64,
+) -> WatchPollVerdict {
+    use lyrel_core::daemon::protocol::SftpJobState;
+    let Some(progress) = job else {
+        return WatchPollVerdict::Outcome {
+            outcome: TransferOutcome::TaskVanished,
+            bytes_done: last_done,
+            error: None,
         };
-        if !meta.is_file() {
-            return false;
-        }
-        total = total.saturating_add(meta.len());
-        if total > AWAIT_PASTE_MAX_BYTES {
-            return false;
-        }
+    };
+    match progress.state {
+        SftpJobState::Running => WatchPollVerdict::Continue {
+            bytes_done: progress.bytes_done,
+            bytes_total: progress.bytes_total,
+        },
+        SftpJobState::Done => WatchPollVerdict::Done {
+            bytes_done: progress.bytes_done.max(progress.bytes_total),
+        },
+        SftpJobState::Cancelled => WatchPollVerdict::Outcome {
+            outcome: TransferOutcome::Cancelled,
+            bytes_done: progress.bytes_done,
+            error: None,
+        },
+        SftpJobState::Error => WatchPollVerdict::Outcome {
+            outcome: TransferOutcome::Failed,
+            bytes_done: progress.bytes_done,
+            error: Some(
+                progress
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "upload failed".into()),
+            ),
+        },
     }
-    true
 }
 
 impl StartedUpload {
@@ -164,41 +356,81 @@ impl StartedUpload {
     }
 
     /// 即使 SFTP 面板关闭也观察完成；只限制无进展时长，不限制文件总传输时间。
-    pub async fn watch(&self, route: SftpRoute, cx: &mut AsyncApp) -> Result<(), String> {
-        use lyrel_core::daemon::protocol::{SftpJobState, SftpOp};
+    /// 绝不把取消、任务消失、停滞或状态未知折叠为完成。
+    pub async fn watch(
+        &self,
+        route: SftpRoute,
+        source: &str,
+        cancel: &CancelToken,
+        mut on_progress: impl FnMut(u64, u64),
+        cx: &mut AsyncApp,
+    ) -> FileTransferResult {
+        use lyrel_core::daemon::protocol::SftpOp;
         const STALLED_POLLS: usize = 600;
-        let mut last_done = 0;
-        let mut still = 0;
-        let mut poll_ix = 0;
+        let mut last_done = 0u64;
+        let mut still = 0usize;
+        let mut query_errors = 0usize;
+        let mut poll_ix = 0usize;
         while still < STALLED_POLLS {
+            if cancel.is_cancelled() {
+                let job_id = self.job;
+                cx.background_spawn(async move {
+                    let _ = crate::RemoteTerminal::sftp_transfer_cancel(job_id);
+                })
+                .await;
+                return FileTransferResult::with_outcome(
+                    source,
+                    Some(self.remote.clone()),
+                    TransferOutcome::Cancelled,
+                    last_done,
+                    None,
+                );
+            }
             cx.background_executor()
                 .timer(Self::poll_delay(poll_ix))
                 .await;
+            if cancel.is_cancelled() {
+                let job_id = self.job;
+                cx.background_spawn(async move {
+                    let _ = crate::RemoteTerminal::sftp_transfer_cancel(job_id);
+                })
+                .await;
+                return FileTransferResult::with_outcome(
+                    source,
+                    Some(self.remote.clone()),
+                    TransferOutcome::Cancelled,
+                    last_done,
+                    None,
+                );
+            }
             poll_ix = poll_ix.saturating_add(1);
             let listed = {
                 let route = route.clone();
                 cx.background_spawn(async move { SftpClient::transfer_list(&route) })
                     .await
             };
-            // 查询失败不代表传输失败，仍按无进展时长继续观察。
             let Ok(listed) = listed else {
                 still += 1;
+                query_errors += 1;
                 continue;
             };
-            let Some(progress) = listed.into_iter().find(|job| job.job_id == self.job) else {
-                // daemon 重启或已超出完成记录保留时间时，不再有可报告的结果。
-                return Ok(());
-            };
-            match progress.state {
-                SftpJobState::Running => {
-                    still = if progress.bytes_done == last_done {
+            query_errors = 0;
+            let job = listed.iter().find(|job| job.job_id == self.job);
+            match classify_sftp_poll(job, last_done) {
+                WatchPollVerdict::Continue {
+                    bytes_done,
+                    bytes_total,
+                } => {
+                    on_progress(bytes_done, bytes_total);
+                    still = if bytes_done == last_done {
                         still + 1
                     } else {
                         0
                     };
-                    last_done = progress.bytes_done;
+                    last_done = bytes_done;
                 }
-                SftpJobState::Done => {
+                WatchPollVerdict::Done { bytes_done } => {
+                    on_progress(bytes_done, bytes_done);
                     // 文件再收紧为 0600；目录内容仍由已验证的 0700 暂存目录保护。
                     // Windows SFTP 远端不支持 POSIX chmod，跳过以免多余往返。
                     if !self.is_dir && !is_windows_remote_path(&self.remote) {
@@ -208,15 +440,41 @@ impl StartedUpload {
                         })
                         .await;
                     }
-                    return Ok(());
+                    return FileTransferResult::completed(
+                        source,
+                        Some(self.remote.clone()),
+                        bytes_done,
+                        None,
+                        None,
+                    );
                 }
-                SftpJobState::Cancelled => return Ok(()),
-                SftpJobState::Error => {
-                    return Err(progress.error.unwrap_or_else(|| "upload failed".into()));
+                WatchPollVerdict::Outcome {
+                    outcome,
+                    bytes_done,
+                    error,
+                } => {
+                    return FileTransferResult::with_outcome(
+                        source,
+                        Some(self.remote.clone()),
+                        outcome,
+                        bytes_done,
+                        error,
+                    );
                 }
             }
         }
-        Ok(())
+        let outcome = if query_errors > 0 {
+            TransferOutcome::ResultUnknown
+        } else {
+            TransferOutcome::Stalled
+        };
+        FileTransferResult::with_outcome(
+            source,
+            Some(self.remote.clone()),
+            outcome,
+            last_done,
+            None,
+        )
     }
 }
 /// The local files the clipboard carries — a Finder or Explorer Copy on a file
@@ -621,52 +879,201 @@ fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Resu
     }
 }
 
-/// Stage local clipboard files or images onto a remote host via the [`Host`]
-/// RPC seam (`RemoteHost`) when SFTP is unavailable or refused (#537).
+fn is_ambiguous_commit_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
+enum StageEntryError {
+    Failed(String),
+    Cancelled,
+    ResultUnknown(String),
+}
+
+/// Stage local clipboard/dropped files onto a remote host via the [`Host`]
+/// RPC seam (`RemoteHost`) when SFTP is unavailable or refused (#537, #571).
 ///
 /// Uses `host.join` and `host.create_dir` so Windows remote `lyrel-server`
 /// hosts receive native `\` paths without POSIX `/` or `chmod 0700` checks.
-pub fn stage_via_host(
+/// Reports live progress via `on_progress`, honors `cancel` between files and
+/// segments, and returns a [`BatchTransferSummary`] preserving drop order.
+pub fn stage_via_host_with_progress(
     host: &dyn lyrel_core::host::Host,
     home: &Path,
     sources: &[PathBuf],
-) -> Result<Vec<(PathBuf, Result<String, String>)>, String> {
+    cancel: &CancelToken,
+    mut on_progress: impl FnMut(usize, &str, u64, u64),
+) -> BatchTransferSummary {
+    let fail_all = |reason: String| -> BatchTransferSummary {
+        BatchTransferSummary::new(
+            sources
+                .iter()
+                .map(|local| {
+                    FileTransferResult::with_outcome(
+                        local.to_string_lossy().into_owned(),
+                        None,
+                        TransferOutcome::Failed,
+                        0,
+                        Some(reason.clone()),
+                    )
+                })
+                .collect(),
+        )
+    };
+    if cancel.is_cancelled() {
+        return BatchTransferSummary::new(
+            sources
+                .iter()
+                .map(|local| {
+                    FileTransferResult::with_outcome(
+                        local.to_string_lossy().into_owned(),
+                        None,
+                        TransferOutcome::Cancelled,
+                        0,
+                        None,
+                    )
+                })
+                .collect(),
+        );
+    }
+
     let mut staging_dir = home.to_path_buf();
     for component in REMOTE_CLIPBOARD_PATH {
         staging_dir = host.join(&staging_dir, component);
     }
-    host.create_dir(&staging_dir, true)
-        .map_err(|e| format!("could not create {}: {e}", staging_dir.display()))?;
-    let meta = host
-        .stat(&staging_dir)
-        .map_err(|e| format!("could not stat {}: {e}", staging_dir.display()))?;
+    if let Err(e) = host.create_dir(&staging_dir, true) {
+        return fail_all(format!("could not create {}: {e}", staging_dir.display()));
+    }
+    let meta = match host.stat(&staging_dir) {
+        Ok(meta) => meta,
+        Err(e) => return fail_all(format!("could not stat {}: {e}", staging_dir.display())),
+    };
     if meta.is_symlink || !meta.is_dir {
-        return Err(format!(
+        return fail_all(format!(
             "{} is not a safe staging directory",
             staging_dir.display()
         ));
     }
 
     let paste_dir = host.join(&staging_dir, &paste_dir_name());
-    host.create_dir(&paste_dir, true)
-        .map_err(|e| format!("could not create {}: {e}", paste_dir.display()))?;
+    if let Err(e) = host.create_dir(&paste_dir, true) {
+        return fail_all(format!("could not create {}: {e}", paste_dir.display()));
+    }
 
     let local_host = lyrel_core::host::local::LocalHost::new();
     let mut results = Vec::with_capacity(sources.len());
+    let mut files_done = 0usize;
+    let mut stopped_by_cancel = false;
+
     for local in sources {
-        let outcome = (|| -> Result<String, String> {
-            let name = local
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| lyrel_core::daemon::ssh::sftp::safe_local_name(n))
-                .ok_or_else(|| format!("{} has no file name", local.display()))?;
-            let target = host.join(&paste_dir, &name);
-            stage_local_entry_to_host(&*local_host, host, local, &target, 0)?;
-            Ok(target.to_string_lossy().into_owned())
-        })();
-        results.push((local.clone(), outcome));
+        let source_str = local.to_string_lossy().into_owned();
+        if stopped_by_cancel || cancel.is_cancelled() {
+            let outcome = if stopped_by_cancel {
+                TransferOutcome::NotStarted
+            } else {
+                stopped_by_cancel = true;
+                TransferOutcome::Cancelled
+            };
+            results.push(FileTransferResult::with_outcome(
+                source_str, None, outcome, 0, None,
+            ));
+            continue;
+        }
+        let Some(name) = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| lyrel_core::daemon::ssh::sftp::safe_local_name(n))
+        else {
+            results.push(FileTransferResult::with_outcome(
+                source_str,
+                None,
+                TransferOutcome::Failed,
+                0,
+                Some(format!("{} has no file name", local.display())),
+            ));
+            continue;
+        };
+        let target = host.join(&paste_dir, &name);
+        let target_str = target.to_string_lossy().into_owned();
+        let file_total = local_host
+            .stat(local)
+            .ok()
+            .filter(|m| !m.is_dir)
+            .map(|m| m.len)
+            .unwrap_or(0);
+        let mut transferred = 0u64;
+        on_progress(files_done, &name, 0, file_total);
+        match stage_local_entry_to_host(
+            &*local_host,
+            host,
+            local,
+            &target,
+            0,
+            cancel,
+            &mut |delta| {
+                transferred = transferred.saturating_add(delta);
+                on_progress(files_done, &name, transferred, file_total);
+            },
+        ) {
+            Ok(()) => {
+                files_done += 1;
+                on_progress(files_done, &name, transferred.max(file_total), file_total);
+                results.push(FileTransferResult::completed(
+                    source_str,
+                    Some(target_str),
+                    transferred,
+                    None,
+                    None,
+                ));
+            }
+            Err(StageEntryError::Cancelled) => {
+                stopped_by_cancel = true;
+                results.push(FileTransferResult::with_outcome(
+                    source_str,
+                    Some(target_str),
+                    TransferOutcome::Cancelled,
+                    transferred,
+                    None,
+                ));
+            }
+            Err(StageEntryError::ResultUnknown(reason)) => {
+                results.push(FileTransferResult::with_outcome(
+                    source_str,
+                    Some(target_str),
+                    TransferOutcome::ResultUnknown,
+                    transferred,
+                    Some(reason),
+                ));
+            }
+            Err(StageEntryError::Failed(reason)) => {
+                results.push(FileTransferResult::with_outcome(
+                    source_str,
+                    Some(target_str),
+                    TransferOutcome::Failed,
+                    transferred,
+                    Some(reason),
+                ));
+            }
+        }
     }
-    Ok(results)
+    BatchTransferSummary::new(results)
+}
+
+/// Convenience wrapper for tests and callers that do not need cancellation or
+/// incremental progress callbacks.
+pub fn stage_via_host(
+    host: &dyn lyrel_core::host::Host,
+    home: &Path,
+    sources: &[PathBuf],
+) -> BatchTransferSummary {
+    let cancel = CancelToken::default();
+    stage_via_host_with_progress(host, home, sources, &cancel, |_, _, _, _| {})
 }
 
 fn stage_local_entry_to_host(
@@ -675,30 +1082,46 @@ fn stage_local_entry_to_host(
     local: &Path,
     remote: &Path,
     depth: usize,
-) -> Result<(), String> {
+    cancel: &CancelToken,
+    on_bytes: &mut impl FnMut(u64),
+) -> Result<(), StageEntryError> {
     const MAX_DEPTH: usize = 64;
+    if cancel.is_cancelled() {
+        return Err(StageEntryError::Cancelled);
+    }
     let meta = local_host
         .stat(local)
-        .map_err(|e| format!("{}: {e}", local.display()))?;
+        .map_err(|e| StageEntryError::Failed(format!("{}: {e}", local.display())))?;
     if meta.is_dir {
         if depth >= MAX_DEPTH {
-            return Err(format!(
+            return Err(StageEntryError::Failed(format!(
                 "directory nesting exceeds limit: {}",
                 local.display()
-            ));
+            )));
         }
         host.create_dir(remote, true)
-            .map_err(|e| format!("{}: {e}", remote.display()))?;
+            .map_err(|e| StageEntryError::Failed(format!("{}: {e}", remote.display())))?;
         let entries = local_host
             .read_dir(local, None)
-            .map_err(|e| format!("{}: {e}", local.display()))?;
+            .map_err(|e| StageEntryError::Failed(format!("{}: {e}", local.display())))?;
         for entry in entries {
+            if cancel.is_cancelled() {
+                return Err(StageEntryError::Cancelled);
+            }
             if !lyrel_core::daemon::ssh::sftp::safe_local_name(&entry.name) {
                 continue;
             }
             let child_local = local_host.join(local, &entry.name);
             let child_remote = host.join(remote, &entry.name);
-            stage_local_entry_to_host(local_host, host, &child_local, &child_remote, depth + 1)?;
+            stage_local_entry_to_host(
+                local_host,
+                host,
+                &child_local,
+                &child_remote,
+                depth + 1,
+                cancel,
+                on_bytes,
+            )?;
         }
         return Ok(());
     }
@@ -710,17 +1133,32 @@ fn stage_local_entry_to_host(
             let segment_bytes = lyrel_core::host::transfer::SEGMENT_BYTES;
             match local_host.open_read(local) {
                 Ok(mut reader) => loop {
+                    if cancel.is_cancelled() {
+                        writer.cancel();
+                        return Err(StageEntryError::Cancelled);
+                    }
                     match reader.read_segment(segment_bytes) {
                         Ok(segment) if segment.is_empty() => break,
                         Ok(segment) => {
+                            if cancel.is_cancelled() {
+                                writer.cancel();
+                                return Err(StageEntryError::Cancelled);
+                            }
                             if let Err(e) = writer.write_segment(&segment) {
                                 writer.cancel();
-                                return Err(format!("{}: {e}", remote.display()));
+                                return Err(StageEntryError::Failed(format!(
+                                    "{}: {e}",
+                                    remote.display()
+                                )));
                             }
+                            on_bytes(segment.len() as u64);
                         }
                         Err(e) => {
                             writer.cancel();
-                            return Err(format!("{}: {e}", local.display()));
+                            return Err(StageEntryError::Failed(format!(
+                                "{}: {e}",
+                                local.display()
+                            )));
                         }
                     }
                 },
@@ -729,35 +1167,69 @@ fn stage_local_entry_to_host(
                         Ok(bytes) => bytes,
                         Err(e) => {
                             writer.cancel();
-                            return Err(format!("{}: {e}", local.display()));
+                            return Err(StageEntryError::Failed(format!(
+                                "{}: {e}",
+                                local.display()
+                            )));
                         }
                     };
                     for chunk in bytes.chunks(segment_bytes as usize) {
+                        if cancel.is_cancelled() {
+                            writer.cancel();
+                            return Err(StageEntryError::Cancelled);
+                        }
                         if let Err(e) = writer.write_segment(chunk) {
                             writer.cancel();
-                            return Err(format!("{}: {e}", remote.display()));
+                            return Err(StageEntryError::Failed(format!(
+                                "{}: {e}",
+                                remote.display()
+                            )));
                         }
+                        on_bytes(chunk.len() as u64);
                     }
                 }
                 Err(e) => {
                     writer.cancel();
-                    return Err(format!("{}: {e}", local.display()));
+                    return Err(StageEntryError::Failed(format!("{}: {e}", local.display())));
                 }
             }
-            writer
-                .commit()
-                .map_err(|e| format!("{}: {e}", remote.display()))?;
+            if cancel.is_cancelled() {
+                writer.cancel();
+                return Err(StageEntryError::Cancelled);
+            }
+            if let Err(e) = writer.commit() {
+                let msg = format!("{}: {e}", remote.display());
+                if is_ambiguous_commit_error(&e) {
+                    return Err(StageEntryError::ResultUnknown(msg));
+                }
+                return Err(StageEntryError::Failed(msg));
+            }
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if cancel.is_cancelled() {
+                return Err(StageEntryError::Cancelled);
+            }
             let bytes = local_host
                 .read_file(local, u64::MAX)
-                .map_err(|e| format!("{}: {e}", local.display()))?;
-            host.write_file(remote, &bytes)
-                .map_err(|e| format!("{}: {e}", remote.display()))?;
+                .map_err(|e| StageEntryError::Failed(format!("{}: {e}", local.display())))?;
+            if cancel.is_cancelled() {
+                return Err(StageEntryError::Cancelled);
+            }
+            if let Err(e) = host.write_file(remote, &bytes) {
+                let msg = format!("{}: {e}", remote.display());
+                if is_ambiguous_commit_error(&e) {
+                    return Err(StageEntryError::ResultUnknown(msg));
+                }
+                return Err(StageEntryError::Failed(msg));
+            }
+            on_bytes(bytes.len() as u64);
             Ok(())
         }
-        Err(err) => Err(format!("{}: {err}", remote.display())),
+        Err(err) => Err(StageEntryError::Failed(format!(
+            "{}: {err}",
+            remote.display()
+        ))),
     }
 }
 
@@ -1062,14 +1534,20 @@ mod tests {
             dirs: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
         };
-        let results = stage_via_host(
+        let summary = stage_via_host(
             &host,
             Path::new(r"C:\Users\dev"),
             std::slice::from_ref(&src),
-        )
-        .expect("stage via host");
-        assert_eq!(results.len(), 1);
-        let staged_path = results[0].1.as_ref().expect("staged file path");
+        );
+        assert!(
+            summary.all_completed(),
+            "expected all completed: {summary:?}"
+        );
+        assert_eq!(summary.files.len(), 1);
+        let staged_path = summary.files[0]
+            .destination
+            .as_deref()
+            .expect("staged file path");
         assert!(
             staged_path.starts_with(r"C:\Users\dev\.cache\lyrel\clipboard\paste-"),
             "expected Windows backslash staging path, got {staged_path}"
@@ -1234,113 +1712,197 @@ mod tests {
     }
 
     #[test]
-    fn partially_started_uploads_paste_remote_and_local_paths_in_source_order() {
-        let uploads = PasteUploads {
-            uploads: vec![
-                PasteUpload {
-                    local: PathBuf::from("/local/report.xlsx"),
-                    started: Ok(StartedUpload {
-                        remote: "/home/me/.cache/lyrel/clipboard/paste-a/report.xlsx".into(),
-                        job: 42,
-                        is_dir: false,
-                    }),
-                },
-                PasteUpload {
-                    local: PathBuf::from("/local/missing.txt"),
-                    started: Err("file vanished".into()),
-                },
-            ],
-        };
+    fn completed_remote_paths_returns_drop_order_only_when_whole_batch_completed() {
+        let all_ok = BatchTransferSummary::new(vec![
+            FileTransferResult::completed(
+                "/local/first.txt",
+                Some("/home/me/.cache/lyrel/clipboard/paste-a/first.txt".into()),
+                12,
+                None,
+                None,
+            ),
+            FileTransferResult::completed(
+                "/local/second.txt",
+                Some("/C:/Users/me/.cache/lyrel/clipboard/paste-a/second.txt".into()),
+                34,
+                None,
+                None,
+            ),
+        ]);
         assert_eq!(
-            uploads.paths(),
-            [
-                "/home/me/.cache/lyrel/clipboard/paste-a/report.xlsx",
-                "/local/missing.txt",
-            ]
+            completed_remote_paths(&all_ok),
+            Some(vec![
+                "/home/me/.cache/lyrel/clipboard/paste-a/first.txt".to_string(),
+                r"C:\Users\me\.cache\lyrel\clipboard\paste-a\second.txt".to_string(),
+            ])
         );
-        assert_eq!(
-            uploads.failures().collect::<Vec<_>>(),
-            [(Path::new("/local/missing.txt"), "file vanished")]
-        );
-        let started = uploads.into_started().collect::<Vec<_>>();
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].0, Path::new("/local/report.xlsx"));
-        assert_eq!(started[0].1.job, 42);
+
+        for non_ok in [
+            TransferOutcome::Failed,
+            TransferOutcome::Cancelled,
+            TransferOutcome::TaskVanished,
+            TransferOutcome::Stalled,
+            TransferOutcome::NotStarted,
+            TransferOutcome::ResultUnknown,
+        ] {
+            let partial = BatchTransferSummary::new(vec![
+                FileTransferResult::completed(
+                    "/local/first.txt",
+                    Some("/home/me/.cache/lyrel/clipboard/paste-a/first.txt".into()),
+                    12,
+                    None,
+                    None,
+                ),
+                FileTransferResult::with_outcome(
+                    "/local/broken.txt",
+                    Some("/home/me/.cache/lyrel/clipboard/paste-a/broken.txt".into()),
+                    non_ok,
+                    0,
+                    Some("interrupted".into()),
+                ),
+            ]);
+            assert_eq!(
+                completed_remote_paths(&partial),
+                None,
+                "batch containing {non_ok:?} must never produce deliverable paths"
+            );
+            let details = format_incomplete_batch_details(&partial);
+            assert!(
+                details.contains("broken.txt"),
+                "incomplete details must name affected file, got: {details}"
+            );
+            assert!(
+                !details.contains("first.txt"),
+                "completed files should not be listed as failed: {details}"
+            );
+        }
     }
 
     #[test]
-    fn a_batch_with_no_started_upload_still_pastes_each_local_path() {
-        let uploads = PasteUploads {
-            uploads: vec![PasteUpload {
-                local: PathBuf::from("/local/missing.txt"),
-                started: Err("permission denied".into()),
-            }],
+    fn classify_sftp_poll_never_collapses_cancelled_or_vanished_into_done() {
+        use lyrel_core::daemon::protocol::{SftpJobProgress, SftpJobState, SftpTransferKind};
+
+        let make_job = |state: SftpJobState, error: Option<String>| SftpJobProgress {
+            job_id: 7,
+            pane_id: 1,
+            kind: SftpTransferKind::Upload,
+            local: "/local/a.bin".into(),
+            remote: "/remote/a.bin".into(),
+            bytes_done: 50,
+            bytes_total: 100,
+            current: "a.bin".into(),
+            state,
+            error,
         };
-        assert_eq!(uploads.paths(), ["/local/missing.txt"]);
-        assert_eq!(uploads.failures().count(), 1);
-        assert_eq!(uploads.into_started().count(), 0);
+
+        assert_eq!(
+            classify_sftp_poll(None, 50),
+            WatchPollVerdict::Outcome {
+                outcome: TransferOutcome::TaskVanished,
+                bytes_done: 50,
+                error: None,
+            }
+        );
+        assert_eq!(
+            classify_sftp_poll(Some(&make_job(SftpJobState::Cancelled, None)), 50),
+            WatchPollVerdict::Outcome {
+                outcome: TransferOutcome::Cancelled,
+                bytes_done: 50,
+                error: None,
+            }
+        );
+        assert_eq!(
+            classify_sftp_poll(
+                Some(&make_job(SftpJobState::Error, Some("disk full".into()))),
+                50
+            ),
+            WatchPollVerdict::Outcome {
+                outcome: TransferOutcome::Failed,
+                bytes_done: 50,
+                error: Some("disk full".into()),
+            }
+        );
+        assert_eq!(
+            classify_sftp_poll(Some(&make_job(SftpJobState::Done, None)), 50),
+            WatchPollVerdict::Done { bytes_done: 100 }
+        );
     }
 
     #[test]
-    fn clipboard_images_and_small_files_await_upload_before_paste_while_dirs_do_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("shot.png");
-        std::fs::write(&small, b"png-bytes").unwrap();
-        let subdir = dir.path().join("folder");
-        std::fs::create_dir(&subdir).unwrap();
-
-        assert!(
-            should_await_remote_paste(std::slice::from_ref(&small), true),
-            "clipboard images must always await upload completion before pasting"
-        );
-        assert!(
-            should_await_remote_paste(std::slice::from_ref(&small), false),
-            "small regular files should await upload completion before pasting"
-        );
-        assert!(
-            !should_await_remote_paste(std::slice::from_ref(&subdir), false),
-            "directories must keep pasting immediately without blocking"
-        );
-        assert!(
-            !should_await_remote_paste(&[], false),
-            "empty source list has nothing to await"
-        );
-    }
-
-    #[test]
-    fn failed_awaited_upload_falls_back_to_local_path_and_reports_failure() {
-        let mut uploads = PasteUploads {
-            uploads: vec![
-                PasteUpload {
-                    local: PathBuf::from("/local/ok.png"),
-                    started: Ok(StartedUpload {
-                        remote: "/home/me/.cache/lyrel/clipboard/paste-a/ok.png".into(),
-                        job: 1,
-                        is_dir: false,
-                    }),
-                },
-                PasteUpload {
-                    local: PathBuf::from("/local/broken.png"),
-                    started: Ok(StartedUpload {
-                        remote: "/home/me/.cache/lyrel/clipboard/paste-a/broken.png".into(),
-                        job: 2,
-                        is_dir: false,
-                    }),
-                },
-            ],
+    fn delivery_target_snapshot_verifies_pane_program_and_draft_state() {
+        let host = HostId::from_connection_key("ssh-direct:me@dev.box:22");
+        let start = DeliveryTargetSnapshot {
+            pane_id: 10,
+            host_id: host,
+            kind: DeliveryTargetKind::PromptInput {
+                prompt_cycle: 3,
+                prompt_seq: 5,
+                submit_epoch: 1,
+                draft_text: "cat ".into(),
+            },
         };
-        uploads.record_watch_outcome(0, Ok(()));
-        uploads.record_watch_outcome(1, Err("sftp connection reset".into()));
+
+        // Identical target state delivers.
+        assert_eq!(start.verify(&start, true, false), DeliveryVerdict::Deliver);
+
+        // Child exited or input locked falls back.
         assert_eq!(
-            uploads.paths(),
-            [
-                "/home/me/.cache/lyrel/clipboard/paste-a/ok.png",
-                "/local/broken.png",
-            ]
+            start.verify(&start, false, false),
+            DeliveryVerdict::FallbackCopyRemotePath
         );
         assert_eq!(
-            uploads.failures().collect::<Vec<_>>(),
-            [(Path::new("/local/broken.png"), "sftp connection reset")]
+            start.verify(&start, true, true),
+            DeliveryVerdict::FallbackCopyRemotePath
+        );
+
+        // Original draft submitted (submit_epoch / prompt_cycle bumped) falls back.
+        let mut submitted = start.clone();
+        submitted.kind = DeliveryTargetKind::PromptInput {
+            prompt_cycle: 4,
+            prompt_seq: 6,
+            submit_epoch: 2,
+            draft_text: String::new(),
+        };
+        assert_eq!(
+            start.verify(&submitted, true, false),
+            DeliveryVerdict::FallbackCopyRemotePath
+        );
+
+        // New draft started in same prompt falls back.
+        let mut new_draft = start.clone();
+        new_draft.kind = DeliveryTargetKind::PromptInput {
+            prompt_cycle: 3,
+            prompt_seq: 5,
+            submit_epoch: 1,
+            draft_text: "vim ".into(),
+        };
+        assert_eq!(
+            start.verify(&new_draft, true, false),
+            DeliveryVerdict::FallbackCopyRemotePath
+        );
+
+        // Program changed (e.g. switched to foreground agent) falls back.
+        let mut program_changed = start.clone();
+        program_changed.kind = DeliveryTargetKind::ForegroundAgent {
+            agent: CLIAgent::Pi,
+            session_id: None,
+            alt_screen: true,
+            pty_input_epoch: 0,
+        };
+        assert_eq!(
+            start.verify(&program_changed, true, false),
+            DeliveryVerdict::FallbackCopyRemotePath
+        );
+
+        // Unverifiable target never auto-pastes.
+        let unverifiable = DeliveryTargetSnapshot {
+            pane_id: 10,
+            host_id: host,
+            kind: DeliveryTargetKind::Unverifiable,
+        };
+        assert_eq!(
+            unverifiable.verify(&unverifiable, true, false),
+            DeliveryVerdict::FallbackCopyRemotePath
         );
     }
 
@@ -1351,5 +1913,194 @@ mod tests {
         assert_eq!(StartedUpload::poll_delay(1), Duration::from_millis(40));
         assert_eq!(StartedUpload::poll_delay(5), Duration::from_millis(500));
         assert_eq!(StartedUpload::poll_delay(99), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn stage_via_host_with_progress_handles_cancel_and_ambiguous_commit_ack() {
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostWrite, Meta,
+            Output, SearchHit, ShellInventory, WatchSub,
+        };
+        use std::io;
+        use std::sync::Mutex;
+
+        enum CommitBehavior {
+            Ok,
+            LostAck,
+        }
+
+        struct FixtureHost {
+            dirs: Mutex<Vec<PathBuf>>,
+            commit: CommitBehavior,
+            cancel_after_first_segment: Option<CancelToken>,
+        }
+
+        struct FixtureWriter {
+            commit_lost: bool,
+            cancel_on_write: Option<CancelToken>,
+            cancelled: bool,
+        }
+
+        impl HostWrite for FixtureWriter {
+            fn write_segment(&mut self, _bytes: &[u8]) -> io::Result<()> {
+                if let Some(token) = &self.cancel_on_write {
+                    token.cancel();
+                }
+                Ok(())
+            }
+            fn commit(self: Box<Self>) -> io::Result<Meta> {
+                if self.commit_lost {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "link dropped waiting for commit ack",
+                    ));
+                }
+                Ok(Meta {
+                    is_dir: false,
+                    is_symlink: false,
+                    len: 0,
+                    mtime: None,
+                    readonly: false,
+                })
+            }
+            fn cancel(mut self: Box<Self>) {
+                self.cancelled = true;
+            }
+        }
+
+        impl Host for FixtureHost {
+            fn id(&self) -> HostId {
+                HostId::from_connection_key("ssh-direct:me@fixture:22")
+            }
+            fn os(&self) -> Option<&str> {
+                Some("linux")
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                lyrel_core::host::path::is_absolute(p, '/')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                unimplemented!()
+            }
+            fn stat(&self, p: &Path) -> io::Result<Meta> {
+                let is_dir = self.dirs.lock().unwrap().iter().any(|d| d == p);
+                Ok(Meta {
+                    is_dir,
+                    is_symlink: false,
+                    len: 0,
+                    mtime: None,
+                    readonly: false,
+                })
+            }
+            fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+                unimplemented!()
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                unimplemented!()
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                unimplemented!()
+            }
+            fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+                unimplemented!()
+            }
+            fn open_write(&self, _: &Path) -> io::Result<Box<dyn HostWrite>> {
+                Ok(Box::new(FixtureWriter {
+                    commit_lost: matches!(self.commit, CommitBehavior::LostAck),
+                    cancel_on_write: self.cancel_after_first_segment.clone(),
+                    cancelled: false,
+                }))
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn create_dir(&self, p: &Path, _: bool) -> io::Result<()> {
+                self.dirs.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+                unimplemented!()
+            }
+            fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+                unimplemented!()
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                unimplemented!()
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                unimplemented!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let f1 = tmp.path().join("alpha.txt");
+        let f2 = tmp.path().join("beta.txt");
+        std::fs::write(&f1, b"hello alpha").unwrap();
+        std::fs::write(&f2, b"hello beta").unwrap();
+
+        // 1. Cancel mid-first-file -> first Cancelled, second NotStarted.
+        let cancel = CancelToken::default();
+        let host = FixtureHost {
+            dirs: Mutex::new(Vec::new()),
+            commit: CommitBehavior::Ok,
+            cancel_after_first_segment: Some(cancel.clone()),
+        };
+        let mut progress_events = 0usize;
+        let cancelled = stage_via_host_with_progress(
+            &host,
+            Path::new("/home/me"),
+            &[f1.clone(), f2.clone()],
+            &cancel,
+            |_, _, _, _| {
+                progress_events += 1;
+            },
+        );
+        assert!(progress_events > 0, "progress callback must fire");
+        assert!(!cancelled.all_completed());
+        assert_eq!(cancelled.files.len(), 2);
+        assert_eq!(cancelled.files[0].outcome, TransferOutcome::Cancelled);
+        assert_eq!(cancelled.files[1].outcome, TransferOutcome::NotStarted);
+        assert_eq!(completed_remote_paths(&cancelled), None);
+
+        // 2. Lost commit acknowledgement -> ResultUnknown, never Completed.
+        let host_lost = FixtureHost {
+            dirs: Mutex::new(Vec::new()),
+            commit: CommitBehavior::LostAck,
+            cancel_after_first_segment: None,
+        };
+        let lost = stage_via_host_with_progress(
+            &host_lost,
+            Path::new("/home/me"),
+            std::slice::from_ref(&f1),
+            &CancelToken::default(),
+            |_, _, _, _| {},
+        );
+        assert!(!lost.all_completed());
+        assert!(lost.has_unknown());
+        assert_eq!(lost.files[0].outcome, TransferOutcome::ResultUnknown);
+        assert_eq!(completed_remote_paths(&lost), None);
     }
 }

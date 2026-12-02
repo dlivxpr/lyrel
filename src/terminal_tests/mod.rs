@@ -44,6 +44,7 @@ mod whole_window {
     include!("whole_window/history_search_consumer_tests.rs");
     include!("whole_window/history_search_pty_consumer_tests.rs");
     include!("whole_window/keyboard_boundary_consumer_tests.rs");
+    include!("whole_window/remote_drag_drop_consumer_tests.rs");
     include!("keystroke_tests.rs");
     include!("snapshot_harness_tests.rs");
 }

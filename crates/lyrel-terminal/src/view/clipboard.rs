@@ -6,11 +6,46 @@
 
 use super::*;
 use crate::paste::{
-    PasteUploads, clipboard_paths, local_path_for_pane, pasted_paths_text, remote_paste_spec,
-    should_await_remote_paste, stages_clipboard_image, write_clipboard_image,
+    DeliveryTargetKind, DeliveryTargetSnapshot, DeliveryVerdict, PasteUploads,
+    RemoteUploadProgress, clipboard_paths, completed_remote_paths, format_incomplete_batch_details,
+    local_path_for_pane, pasted_paths_text, remote_paste_spec, stages_clipboard_image,
+    write_clipboard_image,
 };
 use crate::prompt_input::bytes::paste_bytes;
 use gpui_kit::ClipboardEntry;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use lyrel_core::host::transfer::{BatchTransferSummary, CancelToken, TransferOutcome};
+use std::sync::{Arc, Mutex};
+
+/// In-flight remote upload batch tracked on `TerminalView` so progress and
+/// cancellation controls stay visible throughout the transfer (#571).
+pub(super) struct ActiveRemoteUpload {
+    pub(super) progress: RemoteUploadProgress,
+    pub(super) cancel: CancelToken,
+    pub(super) sftp_jobs: Arc<Mutex<Vec<u64>>>,
+}
+
+/// Fallback state shown in-pane when a remote upload batch finished after the
+/// pane's target program or draft changed (or could not be confirmed).
+pub(super) struct RemoteUploadFallback {
+    pub(super) copy_text: String,
+}
+
+/// Outcome of finalizing a remote upload-then-deliver batch on a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteDeliveryOutcome {
+    /// Entire batch completed and target matched: remote paths inserted once
+    /// in drop order without stealing focus.
+    Delivered,
+    /// Entire batch completed but target changed or could not be confirmed:
+    /// "Files uploaded" notice with "Copy remote path" action shown instead.
+    FallbackCopyRemotePath,
+    /// At least one file failed, was cancelled, vanished, stalled, or had an
+    /// unknown result: terminal input remained untouched and affected files
+    /// were reported.
+    Incomplete,
+}
 
 fn trim_trailing_spaces(text: &str) -> String {
     text.split('\n')
@@ -300,11 +335,393 @@ impl TerminalView {
     /// something to paste — a drop, a copied file, a screenshot, an upload to
     /// a remote pane — ends here.
     fn paste_paths(&mut self, spelled: Vec<String>, cx: &mut Context<Self>) {
-        let Some(spelled) = self.composer_takes_paths(spelled, cx) else {
+        self.paste_paths_with_focus(spelled, true, cx);
+    }
+
+    fn paste_paths_with_focus(
+        &mut self,
+        spelled: Vec<String>,
+        steal_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spelled) = self.composer_takes_paths_with_focus(spelled, steal_focus, cx) else {
             return;
         };
         let text = pasted_paths_text(&spelled, self.shell_program().as_deref());
         self.paste(text, cx);
+    }
+
+    /// Capture the pane, receiving program, and draft identity at the start of
+    /// an asynchronous remote upload-then-deliver batch (#571).
+    pub fn capture_delivery_target(&self, cx: &App) -> DeliveryTargetSnapshot {
+        let kind = if self.composer_takes_files() {
+            DeliveryTargetKind::Composer {
+                agent: self.terminal.foreground_agent(),
+                submit_epoch: self.composer_submit_epoch,
+                draft_text: self.composer_draft_snapshot(cx),
+            }
+        } else if self.input_active() {
+            DeliveryTargetKind::PromptInput {
+                prompt_cycle: self.terminal.prompt_cycle(),
+                prompt_seq: self.terminal.prompt_seq(),
+                submit_epoch: self.draft_submit_epoch,
+                draft_text: self.input.editor().text().to_string(),
+            }
+        } else if let Some(agent) = self.terminal.foreground_agent() {
+            DeliveryTargetKind::ForegroundAgent {
+                agent,
+                session_id: self.terminal.agent_session().and_then(|s| s.session_id),
+                alt_screen: self.on_alt_screen(),
+                pty_input_epoch: self.pty_input_epoch,
+            }
+        } else {
+            DeliveryTargetKind::Unverifiable
+        };
+        DeliveryTargetSnapshot {
+            pane_id: self.pane_id,
+            host_id: self.host_id,
+            kind,
+        }
+    }
+
+    /// Snapshot of currently in-flight remote upload batches for this pane.
+    pub fn remote_upload_progress(&self) -> Vec<RemoteUploadProgress> {
+        self.remote_uploads
+            .iter()
+            .map(|u| u.progress.clone())
+            .collect()
+    }
+
+    /// Cancel an in-flight remote upload batch by id. Trips the shared
+    /// [`CancelToken`] and cancels any started SFTP transfer jobs off-thread.
+    pub fn cancel_remote_upload(&mut self, batch_id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(upload) = self
+            .remote_uploads
+            .iter_mut()
+            .find(|u| u.progress.batch_id == batch_id)
+        else {
+            return false;
+        };
+        upload.progress.cancelled = true;
+        upload.cancel.cancel();
+        let jobs: Vec<u64> = upload
+            .sftp_jobs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !jobs.is_empty() {
+            cx.background_spawn(async move {
+                for job_id in jobs {
+                    let _ = crate::RemoteTerminal::sftp_transfer_cancel(job_id);
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+        true
+    }
+
+    /// Cancel every in-flight remote upload batch on this pane.
+    pub fn cancel_all_remote_uploads(&mut self, cx: &mut Context<Self>) -> usize {
+        let ids: Vec<u64> = self
+            .remote_uploads
+            .iter()
+            .map(|u| u.progress.batch_id)
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            if self.cancel_remote_upload(id, cx) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Remote path text held for the in-pane "Copy remote path" fallback pill,
+    /// if one is currently displayed.
+    pub fn remote_upload_fallback_text(&self) -> Option<&str> {
+        self.remote_upload_fallback
+            .as_ref()
+            .map(|f| f.copy_text.as_str())
+    }
+
+    /// Copy the held fallback remote paths to the system clipboard and clear
+    /// the in-pane fallback pill.
+    pub fn copy_remote_upload_fallback(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(fallback) = self.remote_upload_fallback.take() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(fallback.copy_text));
+        cx.notify();
+        true
+    }
+
+    fn begin_remote_upload_batch(
+        &mut self,
+        host_label: String,
+        sources: &[std::path::PathBuf],
+        cx: &mut Context<Self>,
+    ) -> (u64, CancelToken, Arc<Mutex<Vec<u64>>>) {
+        self.remote_upload_next_id = self.remote_upload_next_id.wrapping_add(1).max(1);
+        let batch_id = self.remote_upload_next_id;
+        let cancel = CancelToken::default();
+        let sftp_jobs = Arc::new(Mutex::new(Vec::new()));
+        let first_name = sources
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.remote_uploads.push(ActiveRemoteUpload {
+            progress: RemoteUploadProgress {
+                batch_id,
+                host_label,
+                files_total: sources.len(),
+                files_done: 0,
+                current_file: first_name,
+                bytes_done: 0,
+                bytes_total: 0,
+                cancelled: false,
+            },
+            cancel: cancel.clone(),
+            sftp_jobs: sftp_jobs.clone(),
+        });
+        cx.notify();
+        (batch_id, cancel, sftp_jobs)
+    }
+
+    fn update_remote_upload_progress(
+        &mut self,
+        batch_id: u64,
+        files_done: usize,
+        current_file: String,
+        bytes_done: u64,
+        bytes_total: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self
+            .remote_uploads
+            .iter_mut()
+            .find(|u| u.progress.batch_id == batch_id)
+        {
+            active.progress.files_done = files_done;
+            if !current_file.is_empty() {
+                active.progress.current_file = current_file;
+            }
+            active.progress.bytes_done = bytes_done;
+            active.progress.bytes_total = bytes_total;
+            cx.notify();
+        }
+    }
+
+    /// Finalize a completed or interrupted remote upload batch against the
+    /// initiation target snapshot (#571).
+    ///
+    /// Shared by drag-and-drop and downstream file/photo insertion (#574):
+    /// - Never touches terminal input if any file did not finish with
+    ///   [`TransferOutcome::Completed`]; never pastes invalid local paths.
+    /// - Delivers remote paths once in drop order without stealing focus when
+    ///   pane, receiving program, and draft match initiation state.
+    /// - Shows "Files uploaded" with a "Copy remote path" action when target
+    ///   state changed or cannot be confirmed.
+    pub fn finish_remote_upload_batch(
+        &mut self,
+        batch_id: u64,
+        host_label: &str,
+        snapshot: &DeliveryTargetSnapshot,
+        summary: &BatchTransferSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RemoteDeliveryOutcome {
+        self.remote_uploads
+            .retain(|u| u.progress.batch_id != batch_id);
+
+        let Some(paths) = completed_remote_paths(summary) else {
+            let details = format_incomplete_batch_details(summary);
+            let message = t_fmt(
+                L10nKey::RemoteUploadIncomplete,
+                &[("host", host_label), ("details", &details)],
+            );
+            let has_failure = summary
+                .files
+                .iter()
+                .any(|f| matches!(f.outcome, TransferOutcome::Failed));
+            let note = if has_failure {
+                lyrel_ui_base::notification_history::Notification::error(message)
+            } else {
+                lyrel_ui_base::notification_history::Notification::warning(message)
+            }
+            .pane(self.owner_workspace(), self.pane_id, &self.pane_route());
+            window.notify_app(note, cx);
+            cx.notify();
+            return RemoteDeliveryOutcome::Incomplete;
+        };
+
+        let current = self.capture_delivery_target(cx);
+        match snapshot.verify(
+            &current,
+            self.accepts_input(cx),
+            self.terminal.child_exited(),
+        ) {
+            DeliveryVerdict::Deliver => {
+                // Deliver to the original pane without stealing keyboard focus.
+                self.paste_paths_with_focus(paths, false, cx);
+                cx.notify();
+                RemoteDeliveryOutcome::Delivered
+            }
+            DeliveryVerdict::FallbackCopyRemotePath => {
+                let copy_text = pasted_paths_text(&paths, self.shell_program().as_deref())
+                    .trim_end()
+                    .to_string();
+                self.remote_upload_fallback = Some(RemoteUploadFallback {
+                    copy_text: copy_text.clone(),
+                });
+                let message = t_fmt(
+                    L10nKey::RemoteUploadFilesUploadedMessage,
+                    &[("paths", &copy_text)],
+                );
+                let click_text = copy_text.clone();
+                let action_text = copy_text.clone();
+                let pane_entity = cx.entity().downgrade();
+                let note = lyrel_ui_base::notification_history::Notification::info(message)
+                    .title(t(L10nKey::RemoteUploadFilesUploadedTitle))
+                    .autohide(false)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(click_text.clone()));
+                    })
+                    .action(move |_, _, cx| {
+                        let text = action_text.clone();
+                        let pane = pane_entity.clone();
+                        Button::new("remote-upload-toast-copy-path")
+                            .label(t(L10nKey::RemoteUploadCopyPath))
+                            .xsmall()
+                            .primary()
+                            .on_click(cx.listener(move |toast, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                let _ = pane.update(cx, |view, cx| {
+                                    view.remote_upload_fallback = None;
+                                    cx.notify();
+                                });
+                                toast.dismiss(window, cx);
+                            }))
+                    })
+                    .pane(self.owner_workspace(), self.pane_id, &self.pane_route());
+                window.notify_app(note, cx);
+                cx.notify();
+                RemoteDeliveryOutcome::FallbackCopyRemotePath
+            }
+        }
+    }
+
+    /// Floating in-pane progress/cancel pill while a remote upload batch is
+    /// running, or the "Files uploaded / Copy remote path" pill after a
+    /// target-change fallback.
+    pub fn render_remote_upload_notice(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme();
+        if let Some(active) = self.remote_uploads.last() {
+            let batch_id = active.progress.batch_id;
+            let done = active
+                .progress
+                .files_done
+                .saturating_add(1)
+                .min(active.progress.files_total.max(1));
+            let total = active.progress.files_total.max(1);
+            let label = if active.progress.bytes_total > 0 {
+                let pct = ((active.progress.bytes_done.saturating_mul(100))
+                    / active.progress.bytes_total)
+                    .min(100);
+                t_fmt(
+                    L10nKey::RemoteUploadProgressBytes,
+                    &[
+                        ("done", &done.to_string()),
+                        ("total", &total.to_string()),
+                        ("name", &active.progress.current_file),
+                        ("pct", &pct.to_string()),
+                    ],
+                )
+            } else {
+                t_fmt(
+                    L10nKey::RemoteUploadProgress,
+                    &[
+                        ("done", &done.to_string()),
+                        ("total", &total.to_string()),
+                        ("name", &active.progress.current_file),
+                    ],
+                )
+            };
+            return Some(
+                h_flex()
+                    .id("remote-upload-progress-pill")
+                    .occlude()
+                    .absolute()
+                    .bottom(px(GRID_PAD_Y))
+                    .right(px(GRID_PAD_X))
+                    .max_w(px(560.))
+                    .gap_2()
+                    .items_center()
+                    .px_3()
+                    .py_1()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(label)
+                    .child(
+                        Button::new("remote-upload-cancel")
+                            .label(t(L10nKey::RemoteUploadCancel))
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_remote_upload(batch_id, cx);
+                            })),
+                    ),
+            );
+        }
+
+        let _fallback = self.remote_upload_fallback.as_ref()?;
+        Some(
+            h_flex()
+                .id("remote-upload-fallback-pill")
+                .occlude()
+                .absolute()
+                .bottom(px(GRID_PAD_Y))
+                .right(px(GRID_PAD_X))
+                .max_w(px(560.))
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_1()
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground)
+                .child(t(L10nKey::RemoteUploadFilesUploadedTitle))
+                .child(
+                    Button::new("remote-upload-copy-path")
+                        .label(t(L10nKey::RemoteUploadCopyPath))
+                        .xsmall()
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_remote_upload_fallback(cx);
+                        })),
+                )
+                .child(
+                    Button::new("remote-upload-fallback-dismiss")
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.remote_upload_fallback = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// Paste files that live on this machine so the pane's program can open
@@ -317,7 +734,7 @@ impl TerminalView {
     fn paste_local_paths_with(
         &mut self,
         paths: Vec<std::path::PathBuf>,
-        is_clipboard_image: bool,
+        _is_clipboard_image: bool,
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
@@ -326,7 +743,7 @@ impl TerminalView {
         // Every step of an upload is a blocking daemon round trip, which a
         // keystroke handler must not make, so a remote pane pastes from a
         // background task and this returns without touching the line.
-        if self.upload_for_remote(paths.clone(), is_clipboard_image, cx) {
+        if self.upload_for_remote(paths.clone(), cx) {
             return;
         }
         // The upload declined: a local pane, a WSL pane (either a WSL workspace
@@ -394,22 +811,21 @@ impl TerminalView {
         true
     }
 
-    /// Upload local files to the pane's remote host and paste their remote
-    /// paths, all off the UI thread. Answers whether this pane took the paste
-    /// over; `false` means a local, WSL, or unreachable pane the caller should
-    /// paste the local paths for.
+    /// Upload local files to the pane's remote host and deliver their remote
+    /// paths ONLY after the entire batch finishes uploading (#571). Answers
+    /// whether this pane took the paste over; `false` means a local, WSL, or
+    /// unreachable pane the caller should paste the local paths for.
     ///
-    /// Clipboard images and small regular files wait for the upload to finish
-    /// (and rename into place + `chmod 0600` on POSIX) before pasting, because
-    /// coding agents `stat()` pasted image paths immediately on bracketed
-    /// paste. Large files and directories paste as soon as the transfer starts
-    /// so Ctrl+V does not stall on the wire, and watch for failures in the
-    /// background. When SFTP is unavailable or fails on a Managed Remote pane,
-    /// falls back to staging through the pane's `RemoteHost` (`Host` RPCs).
+    /// Progress and cancellation stay available throughout the batch. On
+    /// completion, paths are inserted once in drop order without stealing focus
+    /// when the original pane, receiving program, and draft match initiation
+    /// state; otherwise Lyrel shows "Files uploaded" with a "Copy remote path"
+    /// action. Failures, cancellations, vanished tasks, stalls, or unknown
+    /// results leave terminal input untouched and never paste invalid local
+    /// paths.
     fn upload_for_remote(
         &mut self,
         sources: Vec<std::path::PathBuf>,
-        is_clipboard_image: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let shares_localhost = self
@@ -426,6 +842,8 @@ impl TerminalView {
             })
             .flatten();
 
+        let snapshot = self.capture_delivery_target(cx);
+
         let Some(spec) = spec else {
             let Some((remote_host, remote_home)) = host_fallback else {
                 return false;
@@ -440,10 +858,15 @@ impl TerminalView {
                     )
                     .to_string()
                 });
+            let (batch_id, cancel, _) =
+                self.begin_remote_upload_batch(host_label.clone(), &sources, cx);
             cx.spawn(async move |this, cx| {
                 Self::stage_via_host_fallback(
                     &this,
                     cx,
+                    batch_id,
+                    cancel,
+                    snapshot,
                     remote_host,
                     remote_home,
                     &sources,
@@ -454,13 +877,54 @@ impl TerminalView {
             .detach();
             return true;
         };
-        let wait_before_paste = should_await_remote_paste(&sources, is_clipboard_image);
+
         let host = format!("{}@{}", spec.user, spec.host);
+        let (batch_id, cancel, sftp_jobs) =
+            self.begin_remote_upload_batch(host.clone(), &sources, cx);
         let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
         let prepared = self.remote_paste.prepare(&route, &mut cx.to_async());
         let pane_id = self.pane_id;
         cx.spawn(async move |this, cx| {
+            let fail_batch = |sources: &[std::path::PathBuf], reason: &str| {
+                BatchTransferSummary::new(
+                    sources
+                        .iter()
+                        .map(|local| {
+                            lyrel_core::host::transfer::FileTransferResult::with_outcome(
+                                local.to_string_lossy().into_owned(),
+                                None,
+                                TransferOutcome::Failed,
+                                0,
+                                Some(reason.to_string()),
+                            )
+                        })
+                        .collect(),
+                )
+            };
+
             let prepared = prepared.await;
+            if cancel.is_cancelled() {
+                let summary = BatchTransferSummary::new(
+                    sources
+                        .iter()
+                        .map(|local| {
+                            lyrel_core::host::transfer::FileTransferResult::with_outcome(
+                                local.to_string_lossy().into_owned(),
+                                None,
+                                TransferOutcome::Cancelled,
+                                0,
+                                None,
+                            )
+                        })
+                        .collect(),
+                );
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.finish_remote_upload_batch(
+                        batch_id, &host, &snapshot, &summary, window, cx,
+                    );
+                });
+                return;
+            }
             let dir = match this.update(cx, |view, _| view.remote_paste.prepared(prepared)) {
                 Ok(Ok(dir)) => dir,
                 Ok(Err(reason)) => {
@@ -468,6 +932,9 @@ impl TerminalView {
                         Self::stage_via_host_fallback(
                             &this,
                             cx,
+                            batch_id,
+                            cancel,
+                            snapshot,
                             remote_host,
                             remote_home,
                             &sources,
@@ -475,7 +942,12 @@ impl TerminalView {
                         )
                         .await;
                     } else {
-                        Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                        let summary = fail_batch(&sources, &reason);
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.finish_remote_upload_batch(
+                                batch_id, &host, &snapshot, &summary, window, cx,
+                            );
+                        });
                     }
                     return;
                 }
@@ -490,6 +962,9 @@ impl TerminalView {
                         Self::stage_via_host_fallback(
                             &this,
                             cx,
+                            batch_id,
+                            cancel,
+                            snapshot,
                             remote_host,
                             remote_home,
                             &sources,
@@ -497,132 +972,107 @@ impl TerminalView {
                         )
                         .await;
                     } else {
-                        Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                        let summary = fail_batch(&sources, &reason);
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.finish_remote_upload_batch(
+                                batch_id, &host, &snapshot, &summary, window, cx,
+                            );
+                        });
                     }
                     return;
                 }
             };
-            if wait_before_paste {
-                let uploads = uploads.wait_all(route.clone(), cx).await;
-                let spelled = uploads.paths();
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.paste_paths(spelled, cx);
-                    for (local, reason) in uploads.failures() {
-                        view.warn_paste_upload_failed(local, &host, reason, window, cx);
-                    }
-                });
-                return;
+            if let Ok(mut jobs) = sftp_jobs.lock() {
+                *jobs = uploads.job_ids();
             }
-            let spelled = uploads.paths();
-            let pasted = this.update_in(cx, |view, window, cx| {
-                view.paste_paths(spelled, cx);
-                for (local, reason) in uploads.failures() {
-                    view.warn_paste_upload_failed(local, &host, reason, window, cx);
-                }
-            });
-            if pasted.is_err() {
-                return;
-            }
-            for (local, started) in uploads.into_started() {
-                if let Err(reason) = started.watch(route.clone(), cx).await {
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        view.warn_paste_upload_failed(&local, &host, &reason, window, cx);
+            let (tx, rx) = smol::channel::unbounded::<(usize, String, u64, u64)>();
+            let progress_view = this.clone();
+            let progress_task = cx.spawn(async move |cx| {
+                while let Ok((files_done, current_file, bytes_done, bytes_total)) = rx.recv().await
+                {
+                    let _ = progress_view.update(cx, |view, cx| {
+                        view.update_remote_upload_progress(
+                            batch_id,
+                            files_done,
+                            current_file,
+                            bytes_done,
+                            bytes_total,
+                            cx,
+                        );
                     });
                 }
-            }
+            });
+            let summary = uploads
+                .wait_all_with_progress(
+                    route.clone(),
+                    cancel,
+                    |files_done, name, bytes_done, bytes_total| {
+                        let _ =
+                            tx.try_send((files_done, name.to_string(), bytes_done, bytes_total));
+                    },
+                    cx,
+                )
+                .await;
+            drop(tx);
+            progress_task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.finish_remote_upload_batch(batch_id, &host, &snapshot, &summary, window, cx);
+            });
         })
         .detach();
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stage_via_host_fallback(
         this: &gpui_kit::WeakEntity<Self>,
         cx: &mut gpui_kit::AsyncApp,
+        batch_id: u64,
+        cancel: CancelToken,
+        snapshot: DeliveryTargetSnapshot,
         remote_host: lyrel_ui_base::host_ops::SharedHost,
         remote_home: std::path::PathBuf,
         sources: &[std::path::PathBuf],
         host_label: &str,
     ) {
-        let sources_owned = sources.to_vec();
-        let Some(staged) = lyrel_ui_base::host_ops::off_thread(move || {
-            crate::paste::stage_via_host(&*remote_host, &remote_home, &sources_owned)
-        })
-        .await
-        else {
-            return;
-        };
-        match staged {
-            Ok(results) => {
-                let mut spelled = Vec::with_capacity(results.len());
-                let mut failures = Vec::new();
-                for (local, outcome) in results {
-                    match outcome {
-                        Ok(remote) => spelled.push(remote),
-                        Err(reason) => {
-                            spelled.push(local.to_string_lossy().into_owned());
-                            failures.push((local, reason));
-                        }
-                    }
-                }
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.paste_paths(spelled, cx);
-                    for (local, reason) in failures {
-                        view.warn_paste_upload_failed(&local, host_label, &reason, window, cx);
-                    }
+        let (tx, rx) = smol::channel::unbounded::<(usize, String, u64, u64)>();
+        let progress_view = this.clone();
+        let progress_task = cx.spawn(async move |cx| {
+            while let Ok((files_done, current_file, bytes_done, bytes_total)) = rx.recv().await {
+                let _ = progress_view.update(cx, |view, cx| {
+                    view.update_remote_upload_progress(
+                        batch_id,
+                        files_done,
+                        current_file,
+                        bytes_done,
+                        bytes_total,
+                        cx,
+                    );
                 });
             }
-            Err(reason) => {
-                Self::paste_local_fallback(this, cx, sources, host_label, &reason);
-            }
-        }
-    }
-
-    /// Fall back to the local paths when nothing could be staged on the remote
-    /// — the paste is never dropped — and say why they are local.
-    fn paste_local_fallback(
-        this: &gpui_kit::WeakEntity<Self>,
-        cx: &mut gpui_kit::AsyncApp,
-        sources: &[std::path::PathBuf],
-        host: &str,
-        reason: &str,
-    ) {
-        let spelled: Vec<String> = sources
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let _ = this.update_in(cx, |view, window, cx| {
-            view.paste_paths(spelled, cx);
-            if let Some(first) = sources.first() {
-                view.warn_paste_upload_failed(first, host, reason, window, cx);
-            }
         });
-    }
-
-    /// One notification per failed file — the pane's line already has a path
-    /// in it, and the user is the only one who can tell whether it matters.
-    fn warn_paste_upload_failed(
-        &self,
-        local: &std::path::Path,
-        host: &str,
-        reason: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        log::warn!(
-            "pasted upload of {} to {host} failed: {reason}",
-            local.display()
-        );
-        let name = local
-            .file_name()
-            .map_or_else(|| local.to_string_lossy(), |n| n.to_string_lossy());
-        window.notify_app(
-            lyrel_ui_base::notification_history::Notification::info(lyrel_ui_base::i18n::t_fmt(
-                lyrel_ui_base::i18n::L10nKey::SftpPasteUploadFailed,
-                &[("name", &name), ("host", host), ("error", reason)],
-            ))
-            .pane(self.owner_workspace(), self.pane_id, &self.pane_route()),
-            cx,
-        );
+        let sources_owned = sources.to_vec();
+        let summary = lyrel_ui_base::host_ops::off_thread(move || {
+            let summary = crate::paste::stage_via_host_with_progress(
+                &*remote_host,
+                &remote_home,
+                &sources_owned,
+                &cancel,
+                |files_done, name, bytes_done, bytes_total| {
+                    let _ = tx.try_send((files_done, name.to_string(), bytes_done, bytes_total));
+                },
+            );
+            drop(tx);
+            summary
+        })
+        .await;
+        progress_task.await;
+        let Some(summary) = summary else {
+            return;
+        };
+        let _ = this.update_in(cx, |view, window, cx| {
+            view.finish_remote_upload_batch(batch_id, host_label, &snapshot, &summary, window, cx);
+        });
     }
 }
 
