@@ -58,6 +58,32 @@ impl LyrelApp {
         app
     }
 
+    /// Initialize a new window onto `workspace` seeded directly with a live
+    /// `tab` transferred from another window (#554). No shell is spawned or
+    /// restarted.
+    pub(crate) fn for_workspace_with_tab(
+        workspace: WorkspaceId,
+        tab: crate::ui::tab::Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let workspace = WorkspaceStore::claim(cx, Some(workspace));
+        let is_remote = WorkspaceStore::all(cx)
+            .get(workspace)
+            .is_some_and(|w| w.is_remote());
+        let mut app =
+            Self::with_session_at(Some(workspace), Some(Session::default()), None, window, cx);
+        tab.group.set(None);
+        app.tabs.push(tab);
+        app.tabs.select(0);
+        if !is_remote {
+            crate::ui::tree_sync::mark_window_informed(cx, workspace);
+        }
+        app.focus_active(window, cx);
+        app.save_session(cx);
+        app
+    }
+
     /// Put a version-mismatched local server to the user, with no third way out.
     ///
     /// Both handshakes compare their version for equality and hang up on

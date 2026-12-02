@@ -126,7 +126,8 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// and daemon-owned pending-close retention and undo close
 /// (`TabClosePending`, `PaneClosePending`, `PendingCloseList`, `UndoClose`,
 /// `ReplyOk::{PendingClose, PendingCloses, UndoneClose}`, gated by
-/// `undo-close-v1`, #547).
+/// `undo-close-v1`, #547), and atomic cross-workspace tab transfer
+/// (`TabMoveToWorkspace`, gated by `tab-transfer-v1`, #554).
 pub const CONTROL_VERSION: u32 = 32;
 
 const DIALECT_MARKER: &str = "speaks control v";
@@ -342,6 +343,10 @@ pub mod feature {
     /// and tabs (`TabClosePending`, `PaneClosePending`, `PendingCloseList`,
     /// `UndoClose`, #547). Needs both a tree and panes.
     pub const UNDO_CLOSE: &str = "undo-close-v1";
+    /// Atomic cross-workspace tab transfer within a single daemon
+    /// (`ControlRequest::TabMoveToWorkspace`, #554). Keeps every pane process
+    /// and record intact across the move.
+    pub const TAB_TRANSFER: &str = "tab-transfer-v1";
 }
 
 pub use crate::host::{
@@ -774,6 +779,16 @@ pub enum ControlRequest {
         tab: TabId,
         to: u64,
     },
+    /// Atomically move `tab` from workspace `from` to workspace `to` on this
+    /// daemon, preserving every pane record and running process (#554).
+    /// Gated on [`feature::TAB_TRANSFER`].
+    TabMoveToWorkspace {
+        from: WorkspaceId,
+        to: WorkspaceId,
+        tab: TabId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     TabSetGroup {
         workspace: WorkspaceId,
         tab: TabId,
@@ -1093,6 +1108,7 @@ impl ControlRequest {
             | TabFinishReopen { .. }
             | TabRename { .. }
             | TabMove { .. }
+            | TabMoveToWorkspace { .. }
             | TabSetGroup { .. }
             | WorkspaceSetGroups { .. }
             | TabSetHibernated { .. }

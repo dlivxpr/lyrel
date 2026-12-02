@@ -185,6 +185,17 @@ impl LyrelApp {
         )
         .on_action(cx.listener(|this, _: &MoveTabLeft, _window, cx| this.move_tab(false, cx)))
         .on_action(cx.listener(|this, _: &MoveTabRight, _window, cx| this.move_tab(true, cx)))
+        .on_action(cx.listener(|this, _: &MoveTabToNewWindow, window, cx| {
+            this.move_active_tab_to_new_window(window, cx);
+        }))
+        .on_action(
+            cx.listener(|this, _: &MoveTabToPreviousWorkspace, window, cx| {
+                this.move_active_tab_to_adjacent_workspace(false, window, cx);
+            }),
+        )
+        .on_action(cx.listener(|this, _: &MoveTabToNextWorkspace, window, cx| {
+            this.move_active_tab_to_adjacent_workspace(true, window, cx);
+        }))
         .on_action(
             cx.listener(|this, _: &ActivateTab1, window, cx| this.activate_visual(0, window, cx)),
         )

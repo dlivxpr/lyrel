@@ -4132,7 +4132,29 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppSplitPaneFailed => "Could not split the pane: {error}",
         L10nKey::PaneDragHandleTooltip => "Drag to move or park; click for pane commands",
         L10nKey::PaneMenuTitle => "Pane commands",
-        L10nKey::PaneMoveToTab => "Move pane to new tab",
+        L10nKey::PaneMoveToTab => "Move Pane to Tab…",
+        L10nKey::PaneMoveToNewTab => "New Tab",
+        L10nKey::PaneMoveToTabTitle => "Move Pane to Tab",
+        L10nKey::CmdMoveTabToNewWindow => "Move Tab to New Window",
+        L10nKey::CmdMoveTabToPreviousWorkspace => "Move Tab to Previous Workspace",
+        L10nKey::CmdMoveTabToNextWorkspace => "Move Tab to Next Workspace",
+        L10nKey::TabContextMoveToWorkspace => "Move Tab to Workspace",
+        L10nKey::TabTransferReasonSingleTab => "This is the only tab in the window",
+        L10nKey::TabTransferReasonNoOtherWorkspace => "No other workspace available",
+        L10nKey::TabTransferReasonPaneConnecting => "Wait for connecting panes to finish",
+        L10nKey::TabTransferReasonMixedHosts => {
+            "Tab mixes panes from different hosts (including local SSH panes)"
+        }
+        L10nKey::TabTransferReasonHostMismatch => {
+            "Panes run on a different host than the target workspace"
+        }
+        L10nKey::TabTransferReasonLocalSshInRemote => {
+            "Local native SSH panes cannot move into a remote workspace"
+        }
+        L10nKey::TabTransferReasonTargetDisconnected => "Target workspace host is disconnected",
+        L10nKey::TabTransferReasonServerUnsupported => {
+            "Target server does not support moving tabs across workspaces"
+        }
         L10nKey::PaneNewPip => "New PiP terminal pane",
         L10nKey::PaneEnterPip => "Move pane to picture-in-picture",
         L10nKey::PaneRestorePip => "Restore picture-in-picture to tiled layout",

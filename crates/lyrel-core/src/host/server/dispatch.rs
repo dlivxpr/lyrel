@@ -806,6 +806,16 @@ fn run_request(
                 .tab_move(workspace, tab, clamp_usize(to), conn.machine_origin)?;
             (ReplyOk::Unit, Vec::new())
         }
+        ControlRequest::TabMoveToWorkspace { from, to, tab, at } => {
+            conn.machine()?.tab_move_to_workspace(
+                from,
+                to,
+                tab,
+                at.map(clamp_usize),
+                conn.machine_origin,
+            )?;
+            (ReplyOk::Unit, Vec::new())
+        }
         ControlRequest::TabSetGroup {
             workspace,
             tab,

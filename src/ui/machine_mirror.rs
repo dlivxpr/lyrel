@@ -299,6 +299,62 @@ impl MachineMirrors {
         cx.refresh_windows();
     }
 
+    /// Optimistically record a cross-workspace tab transfer on `host` (with
+    /// local-write replay preserved across any in-flight `MachineGet` pull).
+    pub fn note_tab_transferred(
+        cx: &mut App,
+        host: HostId,
+        from_machine_ws: WorkspaceId,
+        to_machine_ws: WorkspaceId,
+        tab_id: TabId,
+        fallback_tab: Option<Tab>,
+        create_target_workspace: bool,
+    ) {
+        Self::write(cx, host, move |machine| {
+            let mut moved = None;
+            if let Some(from_ws) = machine
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == from_machine_ws)
+            {
+                if let Some(at) = from_ws.tabs.iter().position(|t| t.id == tab_id) {
+                    let mut tab = from_ws.tabs.remove(at);
+                    tab.group = None;
+                    if from_ws.active_tab == Some(tab_id) {
+                        from_ws.active_tab = from_ws
+                            .tabs
+                            .get(at.min(from_ws.tabs.len().saturating_sub(1)))
+                            .map(|t| t.id);
+                    }
+                    moved = Some(tab);
+                }
+            }
+            let Some(mut moved) = moved.or_else(|| fallback_tab.clone()) else {
+                return;
+            };
+            moved.group = None;
+            let to_ws = match machine
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == to_machine_ws)
+            {
+                Some(ws) => ws,
+                None if create_target_workspace => {
+                    machine.workspaces.push(Workspace {
+                        id: to_machine_ws,
+                        ..Workspace::default()
+                    });
+                    machine.workspaces.last_mut().expect("just pushed")
+                }
+                None => return,
+            };
+            to_ws.tabs.retain(|t| t.id != moved.id);
+            to_ws.tabs.push(moved.clone());
+            to_ws.active_tab = Some(moved.id);
+        });
+        cx.refresh_windows();
+    }
+
     pub fn note_workspace_op(cx: &mut App, host: HostId, request: &ControlRequest) {
         let request = request.clone();
         // Read now rather than inside the write: a replay of the touch is the
