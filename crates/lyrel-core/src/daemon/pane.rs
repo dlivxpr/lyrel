@@ -1362,7 +1362,7 @@ impl DaemonPane {
                             // Resolve locality before parsing: the first APC can name host media.
                             let locality = state.lock().unwrap().facts.locality();
                             let before = facts_reader.before_read(locality);
-                            graphics.set_local(before.media_local());
+                            graphics.set_locality(before.media_locality_hint());
                             let controller = {
                                 let st = state.lock().unwrap();
                                 let controller = st.subscriptions.controller_epoch();

@@ -171,8 +171,19 @@ pub(in super::super) struct ReadProbe {
 }
 
 impl ReadProbe {
-    pub(in super::super) fn media_local(&self) -> bool {
-        self.media_local
+    pub(in super::super) fn media_locality_hint(
+        &self,
+    ) -> crate::core::kitty_graphics::MediaLocality {
+        use crate::core::kitty_graphics::MediaLocality;
+        if self.managed {
+            MediaLocality::PlainSsh
+        } else if self.remote.as_ref().is_some_and(Option::is_some) {
+            MediaLocality::NestedSsh
+        } else if self.media_local {
+            MediaLocality::Verified
+        } else {
+            MediaLocality::Unverifiable
+        }
     }
 }
 
@@ -206,15 +217,24 @@ impl FactReader {
 
     /// Cached process roots are facts, not permission: exec ssh can retain its group.
     /// Called afresh only when an indirect medium is accepted by the parser.
-    pub(in super::super) fn indirect_media_locality(&self, before: &ReadProbe) -> Option<bool> {
+    pub(in super::super) fn indirect_media_locality(
+        &self,
+        before: &ReadProbe,
+    ) -> crate::core::kitty_graphics::MediaLocality {
+        use crate::core::kitty_graphics::MediaLocality;
         if before.managed {
-            return Some(false);
+            return MediaLocality::PlainSsh;
         }
-        let process_root = (self.probes.group)()?;
+        let Some(process_root) = (self.probes.group)() else {
+            return MediaLocality::Unverifiable;
+        };
         if (self.probes.remote)().is_some() {
-            Some(false)
-        } else {
-            (self.probes.local_group)(process_root)
+            return MediaLocality::NestedSsh;
+        }
+        match (self.probes.local_group)(process_root) {
+            Some(true) => MediaLocality::Verified,
+            Some(false) => MediaLocality::NamespaceBridge,
+            None => MediaLocality::Unverifiable,
         }
     }
 

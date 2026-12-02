@@ -5465,4 +5465,97 @@ mod kitty_graphics {
             b"input_after_quiet_continuation"
         ));
     }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let bits = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            out.push(DIGITS[((bits >> 18) & 63) as usize] as char);
+            out.push(DIGITS[((bits >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                DIGITS[((bits >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                DIGITS[(bits & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn fnv1a_128(bytes: &[u8]) -> u128 {
+        let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        for &byte in bytes {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        }
+        hash
+    }
+
+    #[test]
+    fn daemon_graphics_indirect_file_temp_and_shm_transport_matches_content_digest() {
+        use lyrel_test_support::kitty_media::{SharedMedia, region_file};
+
+        let daemon = Daemon::start();
+        let _control = daemon.control("graphics-indirect-digest");
+        let mut pane = Consumer::spawn(&daemon);
+        let dir = tempfile::tempdir().unwrap();
+        // 4x2 RGBA8 payload (32 bytes) with distinct per-pixel values so
+        // truncation, channel swaps, or stale buffers cannot match its digest.
+        let rgba: [u8; 32] = [
+            0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff, 0x77, 0x88, 0x99, 0xff, 0xaa, 0xbb,
+            0xcc, 0xff, 0x10, 0x20, 0x30, 0xfe, 0x40, 0x50, 0x60, 0xfd, 0x70, 0x80, 0x90, 0xfc,
+            0xa0, 0xb0, 0xc0, 0xfb,
+        ];
+        let expected_digest = fnv1a_128(&rgba);
+
+        for (id, medium) in [(801_u32, 'f'), (802_u32, 't'), (803_u32, 's')] {
+            let file = dir.path().join(format!("tty-graphics-protocol-{id}.rgba"));
+            let shared = (medium == 's').then(|| SharedMedia::new(4096, 17, &rgba));
+            let (name, offset) = if let Some(shared) = &shared {
+                (shared.name.clone(), 17_u64)
+            } else {
+                region_file(&file, 64, 17, &rgba);
+                (file.to_str().unwrap().to_owned(), 17_u64)
+            };
+            let encoded = base64_encode(name.as_bytes());
+            let cmd = format!(
+                "\x1b[4;3H\x1b_Ga=T,i={id},p={id},t={medium},f=32,s=4,v=2,O={offset},S={},c=4,r=2,C=1;{encoded}\x1b\\",
+                rgba.len()
+            );
+            assert_eq!(
+                pane.send(cmd.as_bytes(), 1),
+                [format!("\x1b_Gi={id},p={id};OK\x1b\\").into_bytes()],
+                "daemon must verify and resolve t={medium} in its own namespace"
+            );
+            let placement = pane
+                .placements
+                .values()
+                .find(|p| p.image_id == id && p.placement_id == id)
+                .expect("retained placement for indirect image");
+            let actual = pane.resources[&placement.resource]
+                .to_rgba8()
+                .expect("decoded RGBA8 pixels");
+            assert_eq!(
+                fnv1a_128(&actual),
+                expected_digest,
+                "transmitted t={medium} image digest mismatch"
+            );
+            assert_eq!(actual, rgba);
+            if medium != 's' {
+                assert_eq!(
+                    file.exists(),
+                    medium == 'f',
+                    "t=f must preserve sender file; t=t must unlink marked temp file"
+                );
+            }
+        }
+    }
 }
