@@ -783,3 +783,298 @@ fn html_preview_resolves_relative_to_pane_cwd_and_blocks_unsafe_targets() {
     drop(preview);
     preview_served.join().unwrap().unwrap();
 }
+
+#[test]
+fn bidirectional_chunked_chinese_binary_and_image_transfers_match_digests() {
+    use crate::host::read::{
+        ValidatedDownload, download_file_validated, upload_bytes_segmented, upload_utf8_segmented,
+    };
+    use crate::host::remote::RemoteHost;
+    use crate::host::transfer::{TransferOutcome, content_digest, strong_etag};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        serve_with(server, LocalHost::new(), Services::none())
+    });
+    let sock = TcpStream::connect(address).unwrap();
+    let remote =
+        RemoteHost::over_tcp(sock, "bulk-digest", &ControlHello::host_rpc("t", "laptop")).unwrap();
+    assert!(
+        remote
+            .peer()
+            .has_feature(crate::daemon::control::feature::BULK_TRANSFER)
+    );
+
+    // 1. Multi-chunk Chinese UTF-8 text (split on UTF-8 char boundaries).
+    let chinese_text =
+        "你好世界！这是多块中文文本传输测试，包含表情🚀和符号——验证端到端摘要一致。\n".repeat(400);
+    let chinese_path = dir.path().join("chinese.txt");
+    let up = upload_utf8_segmented(
+        &*remote,
+        "chinese.txt",
+        &chinese_path,
+        &chinese_text,
+        1021, // intentionally odd to force char-boundary alignment
+        &CancelToken::default(),
+        |_| {},
+    );
+    assert_eq!(up.outcome, TransferOutcome::Completed);
+    assert_eq!(
+        up.digest.as_deref(),
+        Some(content_digest(chinese_text.as_bytes()).as_str())
+    );
+    let down = download_file_validated(
+        &*remote,
+        &chinese_path,
+        None,
+        8 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let ValidatedDownload::Downloaded { bytes, etag, .. } = down else {
+        panic!("expected initial download");
+    };
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), chinese_text);
+    assert_eq!(etag, strong_etag(chinese_text.as_bytes()));
+
+    // 2. Arbitrary binary file (> 1 MiB, multiple chunks).
+    let binary = body(1024 * 1024 + 333);
+    let bin_path = dir.path().join("payload.bin");
+    let up_bin = upload_bytes_segmented(
+        &*remote,
+        "payload.bin",
+        &bin_path,
+        &binary,
+        SEGMENT_BYTES as usize,
+        &CancelToken::default(),
+        |_| {},
+    );
+    assert_eq!(up_bin.outcome, TransferOutcome::Completed);
+    assert_eq!(
+        up_bin.digest.as_deref(),
+        Some(content_digest(&binary).as_str())
+    );
+    let down_bin = download_file_validated(
+        &*remote,
+        &bin_path,
+        None,
+        8 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let ValidatedDownload::Downloaded { bytes: got_bin, .. } = down_bin else {
+        panic!("expected binary download");
+    };
+    assert_eq!(content_digest(&got_bin), content_digest(&binary));
+    assert_eq!(got_bin, binary);
+
+    // 3. PNG image payload.
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend(body(600 * 1024 + 19));
+    let img_path = dir.path().join("sample.png");
+    let up_img = upload_bytes_segmented(
+        &*remote,
+        "sample.png",
+        &img_path,
+        &png,
+        128 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    );
+    assert_eq!(up_img.outcome, TransferOutcome::Completed);
+    let down_img = download_file_validated(
+        &*remote,
+        &img_path,
+        None,
+        8 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let ValidatedDownload::Downloaded { bytes: got_img, .. } = down_img else {
+        panic!("expected image download");
+    };
+    assert_eq!(content_digest(&got_img), content_digest(&png));
+    assert_eq!(got_img, png);
+
+    drop(remote);
+    served.join().unwrap().unwrap();
+}
+
+#[test]
+fn etag_validated_download_reuses_cache_when_unchanged_and_refetches_on_change() {
+    use crate::host::read::{ValidatedDownload, download_file_validated};
+    use crate::host::remote::RemoteHost;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("cached.bin");
+    let v1 = body(512 * 1024 + 7);
+    std::fs::write(&path, &v1).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        serve_with(server, LocalHost::new(), Services::none())
+    });
+    let sock = TcpStream::connect(address).unwrap();
+    let remote =
+        RemoteHost::over_tcp(sock, "etag-test", &ControlHello::host_rpc("t", "laptop")).unwrap();
+
+    // First fetch: no cached ETag -> downloads full payload.
+    let first = download_file_validated(
+        &*remote,
+        &path,
+        None,
+        4 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let ValidatedDownload::Downloaded {
+        etag: etag_v1,
+        bytes: got_v1,
+        ..
+    } = first
+    else {
+        panic!("expected initial download");
+    };
+    assert_eq!(got_v1, v1);
+
+    // Second fetch with matching ETag -> NotModified (reuses verified cache).
+    let mut progress_calls = 0usize;
+    let second = download_file_validated(
+        &*remote,
+        &path,
+        Some(&etag_v1),
+        4 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| progress_calls += 1,
+    )
+    .unwrap();
+    assert!(matches!(
+        second,
+        ValidatedDownload::NotModified { ref etag, .. } if etag == &etag_v1
+    ));
+    assert_eq!(progress_calls, 0, "cache hit must not pull any chunks");
+
+    // Same-size mutation on source -> ETag changes -> re-fetches full content.
+    let mut v2 = v1.clone();
+    v2[12345] ^= 0xFF;
+    std::fs::write(&path, &v2).unwrap();
+    let third = download_file_validated(
+        &*remote,
+        &path,
+        Some(&etag_v1),
+        4 * 1024 * 1024,
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let ValidatedDownload::Downloaded {
+        etag: etag_v2,
+        bytes: got_v2,
+        ..
+    } = third
+    else {
+        panic!("expected re-fetch after source mutation");
+    };
+    assert_ne!(etag_v2, etag_v1);
+    assert_eq!(got_v2, v2);
+
+    drop(remote);
+    served.join().unwrap().unwrap();
+}
+
+#[test]
+fn control_queries_stay_within_latency_limits_during_sustained_bulk_transfer() {
+    use crate::host::Host;
+    use crate::host::read::upload_bytes_segmented;
+    use crate::host::remote::RemoteHost;
+    use crate::host::transfer::TransferOutcome;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let bulk_src = dir.path().join("large.bin");
+    let payload = body(4 * 1024 * 1024);
+    std::fs::write(&bulk_src, &payload).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        serve_with(server, LocalHost::new(), Services::none())
+    });
+    let sock = TcpStream::connect(address).unwrap();
+    let remote =
+        RemoteHost::over_tcp(sock, "qos-test", &ControlHello::host_rpc("t", "laptop")).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bulk_remote_r = Arc::clone(&remote);
+    let bulk_path_r = bulk_src.clone();
+    let stop_r = Arc::clone(&stop);
+    let reader_worker = std::thread::spawn(move || {
+        let mut completed = 0usize;
+        while !stop_r.load(Ordering::Acquire) {
+            let outcome = read_file_segmented(
+                &*bulk_remote_r,
+                &bulk_path_r,
+                8 * 1024 * 1024,
+                &CancelToken::default(),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(outcome.bytes.len(), 4 * 1024 * 1024);
+            completed += 1;
+            if completed >= 3 {
+                break;
+            }
+        }
+        completed
+    });
+
+    let bulk_remote_w = Arc::clone(&remote);
+    let bulk_dest = dir.path().join("uploaded.bin");
+    let payload_w = payload.clone();
+    let writer_worker = std::thread::spawn(move || {
+        let res = upload_bytes_segmented(
+            &*bulk_remote_w,
+            "large.bin",
+            &bulk_dest,
+            &payload_w,
+            SEGMENT_BYTES as usize,
+            &CancelToken::default(),
+            |_| {},
+        );
+        assert_eq!(res.outcome, TransferOutcome::Completed);
+    });
+
+    // Issue 20 interactive control queries while bulk read + write are saturating the link.
+    let mut latencies_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        remote.client().ping().unwrap();
+        let stat = remote.stat(&bulk_src).unwrap();
+        assert_eq!(stat.len, payload.len() as u64);
+        latencies_ms.push(t0.elapsed().as_millis());
+    }
+    stop.store(true, Ordering::Release);
+    let reads_done = reader_worker.join().unwrap();
+    writer_worker.join().unwrap();
+    assert!(reads_done >= 1);
+
+    let max_ms = *latencies_ms.iter().max().unwrap();
+    assert!(
+        max_ms < 2000,
+        "control query exceeded 2s budget under sustained bulk load: max={max_ms}ms, samples={latencies_ms:?}"
+    );
+
+    drop(remote);
+    served.join().unwrap().unwrap();
+}

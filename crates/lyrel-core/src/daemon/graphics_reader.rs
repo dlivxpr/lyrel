@@ -684,6 +684,24 @@ pub(super) fn consume(
                     }) => {
                         glyph_reader::consume(state, gate, writer, &body, aborted, exhausted);
                     }
+                    Part::Clipboard(ClipboardEvent::Read(read)) => {
+                        if read.protocol == crate::core::clipboard::ClipboardProtocol::Osc5522 {
+                            write_graphics_reply(
+                                writer,
+                                &crate::core::clipboard::response_for(
+                                    "read",
+                                    read.id.as_deref(),
+                                    "ENOSYS",
+                                ),
+                            );
+                        }
+                    }
+                    Part::Clipboard(
+                        ClipboardEvent::ReadDenied { .. } | ClipboardEvent::WriteDenied { .. },
+                    ) => {
+                        // Already stripped from terminal output so unauthorized
+                        // OSC 52 reads/writes never reach the client.
+                    }
                     Part::Clipboard(ClipboardEvent::Write(write)) => {
                         let mut state = state.lock().unwrap();
                         if controller.is_some()

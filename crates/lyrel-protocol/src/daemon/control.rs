@@ -111,7 +111,10 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// and chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
 /// `CancelWrite` + `ReplyOk::WriteOpened`, gated by `host-file-write-v1`),
 /// removing the 63 MiB single-frame ceiling for remote file operations (#530).
-pub const CONTROL_VERSION: u32 = 29;
+/// v30 adds ETag-validated conditional reads (`OpenReadValidated`,
+/// `ReplyOk::ReadNotModified`, `ReplyOk::ReadValidatedOpened`) and isolated
+/// bulk vs control queue scheduling (`bulk-transfer-v1`, #550).
+pub const CONTROL_VERSION: u32 = 30;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -303,6 +306,10 @@ pub mod feature {
     /// `CancelWrite`), removing the single-frame ceiling (#530). A peer without
     /// it is never asked; callers see `Unsupported`.
     pub const FILE_WRITE: &str = "host-file-write-v1";
+    /// ETag-validated conditional reads (`OpenReadValidated`) and isolated bulk
+    /// transport scheduling (#550). A peer without it is never sent
+    /// `OpenReadValidated`; callers see `Unsupported`.
+    pub const BULK_TRANSFER: &str = "bulk-transfer-v1";
 }
 
 pub use crate::host::{
@@ -354,6 +361,15 @@ pub enum ControlRequest {
     /// [`feature::FILE_RANGE`]; the reply carries the far-side session id.
     OpenRead {
         path: String,
+    },
+    /// Open one file version on the peer validated with a strong content ETag.
+    /// Gated on [`feature::BULK_TRANSFER`]. Answers [`ReplyOk::ReadNotModified`]
+    /// when `if_none_match` matches the source's current ETag, or
+    /// [`ReplyOk::ReadValidatedOpened`] otherwise.
+    OpenReadValidated {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
     },
     /// The next bytes of an open read session, at most `max_bytes`.
     ReadChunk {
@@ -885,9 +901,11 @@ impl ControlRequest {
             // instead of a dead link.
             PaneEndProcessPlan { .. } => Duration::from_secs(10),
             PaneEndProcess { .. } => Duration::from_secs(15),
-            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } | WriteChunk { .. } => {
-                Duration::from_secs(30)
-            }
+            ReadFile { .. }
+            | WriteFile { .. }
+            | ReadChunk { .. }
+            | WriteChunk { .. }
+            | OpenReadValidated { .. } => Duration::from_secs(30),
             OpenRead { .. } | CloseRead { .. } | OpenWrite { .. } | CancelWrite { .. } => {
                 Duration::from_secs(5)
             }
@@ -975,6 +993,23 @@ impl ControlRequest {
                 | ControlRequest::GitBlob { .. }
         )
     }
+
+    /// Whether this request belongs to the bounded bulk data queue rather than
+    /// the low-latency interactive control queue (#550).
+    pub fn is_bulk(&self) -> bool {
+        matches!(
+            self,
+            ControlRequest::ReadFile { .. }
+                | ControlRequest::ReadChunk { .. }
+                | ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteChunk { .. }
+                | ControlRequest::CopyPath { .. }
+                | ControlRequest::GitBlob { .. }
+                | ControlRequest::DirectoryScan { .. }
+                | ControlRequest::Search { .. }
+                | ControlRequest::SearchContent { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1016,6 +1051,18 @@ pub enum ReplyOk {
     ReadOpened {
         session: u64,
         meta: Meta,
+    },
+    /// Cached ETag matched the source file; no bytes need to be transferred.
+    ReadNotModified {
+        meta: Meta,
+        etag: String,
+    },
+    /// One bound read session whose strong ETag differed from `if_none_match`
+    /// (or no ETag was supplied).
+    ReadValidatedOpened {
+        session: u64,
+        meta: Meta,
+        etag: String,
     },
     /// One open streaming write session.
     WriteOpened {

@@ -32,6 +32,7 @@ pub(super) fn handshake<R: Read>(
         feature::READ_LINK.to_string(),
         feature::FILE_RANGE.to_string(),
         feature::FILE_WRITE.to_string(),
+        feature::BULK_TRANSFER.to_string(),
         feature::HOST_COPY.to_string(),
         // The request is part of this server's control surface; a Host that
         // cannot answer refuses per request with `Unsupported`. Advertising
@@ -104,7 +105,7 @@ pub(super) fn handshake<R: Read>(
     // a name, never for the exact list.
     features.extend(crate::daemon::protocol::DaemonVersion::current().features);
 
-    sink.send(&ControlServerMsg::HelloOk(ControlHelloOk {
+    sink.send_sync(&ControlServerMsg::HelloOk(ControlHelloOk {
         control_version: CONTROL_VERSION,
         protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
         build: env!("CARGO_PKG_VERSION").to_string(),

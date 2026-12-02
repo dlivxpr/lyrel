@@ -32,20 +32,23 @@ pub(super) fn read_loop<R: Read>(r: &mut R, conn: &Arc<Conn>) -> io::Result<()> 
 fn submit(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
     conn.requests.register(req_id);
 
+    let is_bulk = req.is_bulk();
     let job_conn = Arc::clone(conn);
-    let queued = conn
-        .pool
-        .submit(move || run_job(&job_conn, req_id, req, blob));
+    let pool = if is_bulk { &conn.bulk_pool } else { &conn.pool };
+    let queued = pool.submit(move || run_job(&job_conn, req_id, req, blob));
     if !queued {
+        let message = if is_bulk {
+            "the bulk transfer queue is full; retry after in-flight transfers drain"
+        } else {
+            "the control server has more requests queued than it will hold"
+        };
         conn.requests.finish(
             &conn.sink,
             &conn.watches,
             req_id,
-            ControlReply::Err(WireError::new(
-                WireErrorKind::Other,
-                "the control server has more requests queued than it will hold",
-            )),
+            ControlReply::Err(WireError::new(WireErrorKind::Other, message)),
             Vec::new(),
+            false,
             false,
         );
     }
@@ -58,6 +61,7 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
     }
 
     let wants_blob = req.returns_blob();
+    let is_bulk = req.is_bulk();
     let (reply, out_blob) = match run_request(conn, req_id, req, blob) {
         Ok((ok, bytes)) => (ControlReply::Ok(ok), bytes),
         Err(e) => (ControlReply::Err(WireError::from_io(&e)), Vec::new()),
@@ -69,6 +73,7 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
         reply,
         out_blob,
         wants_blob,
+        is_bulk,
     );
 }
 
@@ -181,6 +186,28 @@ fn run_request(
             let reader = h.open_read(&path)?;
             let (session, meta) = conn.read_sessions.open(reader)?;
             (ReplyOk::ReadOpened { session, meta }, Vec::new())
+        }
+        ControlRequest::OpenReadValidated {
+            path,
+            if_none_match,
+        } => {
+            let path = p(&path);
+            match h.open_read_validated(&path, if_none_match.as_deref())? {
+                crate::host::ValidatedRead::NotModified { meta, etag } => {
+                    (ReplyOk::ReadNotModified { meta, etag }, Vec::new())
+                }
+                crate::host::ValidatedRead::Modified { reader, etag } => {
+                    let (session, meta) = conn.read_sessions.open(reader)?;
+                    (
+                        ReplyOk::ReadValidatedOpened {
+                            session,
+                            meta,
+                            etag,
+                        },
+                        Vec::new(),
+                    )
+                }
+            }
         }
         ControlRequest::ReadChunk { session, max_bytes } => {
             let (meta, bytes) = conn.read_sessions.read(session, max_bytes)?;

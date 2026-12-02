@@ -43,15 +43,64 @@ fn a_worker_is_spawned_when_the_backlog_outruns_the_parked_workers() {
         workers,
         idle,
         closed: false,
+        peak_queued: jobs,
     };
 
-    assert!(!state(1, 1, 1).wants_another_worker());
+    assert!(!state(1, 1, 1).wants_another_worker(MAX_WORKERS));
 
-    assert!(state(2, 1, 1).wants_another_worker());
+    assert!(state(2, 1, 1).wants_another_worker(MAX_WORKERS));
 
-    assert!(state(1, 1, 0).wants_another_worker());
+    assert!(state(1, 1, 0).wants_another_worker(MAX_WORKERS));
 
-    assert!(!state(64, MAX_WORKERS, 0).wants_another_worker());
+    assert!(!state(64, MAX_WORKERS, 0).wants_another_worker(MAX_WORKERS));
+}
+
+#[test]
+fn bulk_pool_tracks_peak_queued_and_enforces_isolated_capacity() {
+    let pool = Pool::with_limits(1, 2, "test-bulk");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // First job occupies the single worker and waits on gate.
+    {
+        let gate = Arc::clone(&gate);
+        let done_tx = done_tx.clone();
+        assert!(pool.submit(move || {
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            let _ = done_tx.send(());
+        }));
+    }
+    // Give the worker a moment to pick up the first job.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // Fill the bounded queue (capacity 2); the 3rd queued job is rejected.
+    let mut accepted = 0;
+    let mut rejected = 0;
+    for _ in 0..3 {
+        let done_tx = done_tx.clone();
+        if pool.submit(move || {
+            let _ = done_tx.send(());
+        }) {
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    assert_eq!(accepted, 2);
+    assert_eq!(rejected, 1);
+    assert_eq!(pool.peak_queued(), 2);
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    for _ in 0..3 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+    }
 }
 
 #[test]

@@ -54,6 +54,15 @@ pub const WORKER_LINGER: Duration = Duration::from_secs(10);
 
 pub const MAX_QUEUED: usize = 1024;
 
+/// Bounded worker concurrency for bulk data requests (`ReadChunk`, `WriteChunk`,
+/// `ReadFile`, `WriteFile`, `CopyPath`, `GitBlob`, search/scan), isolated from
+/// the interactive control pool (#550).
+pub const MAX_BULK_WORKERS: usize = 8;
+
+/// Bounded queue depth for bulk data requests; filling this queue rejects
+/// further bulk work with explicit backpressure without affecting control RPCs.
+pub const MAX_BULK_QUEUED: usize = 64;
+
 /// Read views one control connection may hold. A client opens one per open
 /// database document; the bound keeps a peer from pinning transactions on the
 /// server indefinitely.
@@ -154,6 +163,7 @@ struct Conn {
     /// every one of these is closed when the link ends.
     sqlite_views: Mutex<HashSet<u64>>,
     pool: Pool,
+    bulk_pool: Pool,
     machine: Option<Arc<MachineStore>>,
     machine_origin: Option<machine::SubscriberId>,
     identity: ConnectionIdentity,

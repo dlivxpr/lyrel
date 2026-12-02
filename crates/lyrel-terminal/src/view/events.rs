@@ -67,10 +67,21 @@ impl TerminalView {
                 cx.notify();
             }
             PaneEvent::ClipboardStore(_, text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if super::clipboard::allows_remote_clipboard_write(
+                    self.workspace.as_ref(),
+                    self.ssh_spec.as_deref(),
+                ) && text.len() <= lyrel_core::core::clipboard::MAX_CLIPBOARD_BYTES
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             }
             PaneEvent::ClipboardLoad(_, fmt) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                if super::clipboard::allows_remote_clipboard_read(
+                    self.workspace.as_ref(),
+                    self.ssh_spec.as_deref(),
+                ) && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && text.len() <= lyrel_core::core::clipboard::MAX_CLIPBOARD_BYTES
+                {
                     self.terminal.write(fmt(&text).into_bytes());
                 }
             }

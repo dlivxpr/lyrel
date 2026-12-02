@@ -136,7 +136,7 @@ impl AttachRegistry {
             scratch: scratch.to_string(),
             file: file.map(str::to_string),
         });
-        if sink.send(&event).is_ok() {
+        if sink.send_sync(&event).is_ok() {
             true
         } else {
             self.unregister_preview(conn);
@@ -168,7 +168,7 @@ impl AttachRegistry {
                 workspace,
                 machine: machine.clone(),
             });
-            if sink.send(&event).is_ok() {
+            if sink.send_sync(&event).is_ok() {
                 return true;
             }
             self.unregister_gui(conn);
@@ -353,7 +353,7 @@ impl ConnectionIdentity {
                 workspace: workspace.to_string(),
                 by: self.holder.hostname.clone(),
             };
-            if let Err(e) = evicted.sink.send(&ControlServerMsg::Event(notice)) {
+            if let Err(e) = evicted.sink.send_sync(&ControlServerMsg::Event(notice)) {
                 log::debug!("could not tell the displaced session about {workspace}: {e}");
             }
             if evicted.dedicated {

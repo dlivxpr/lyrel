@@ -29,11 +29,22 @@ fn trim_trailing_spaces(text: &str) -> String {
 /// id did not keep one — reading that absence as "forbidden" is what put the
 /// permission to sleep on the first restart after the user granted it. So:
 /// refuse what this side can see is forbidden, and defer otherwise.
-fn allows_remote_clipboard_write(
+pub(super) fn allows_remote_clipboard_write(
     workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
     ssh_spec: Option<&lyrel_core::daemon::protocol::NativeSshSpec>,
 ) -> bool {
     remote_paste_spec(workspace, ssh_spec).is_none_or(|spec| spec.remote_clipboard_write)
+}
+
+/// Whether this pane may answer a clipboard read request (OSC 52 / OSC 5522)
+/// with the local system clipboard. Authorized independently from writes:
+/// remote panes default to `false` so remote programs cannot exfiltrate
+/// clipboard contents even when clipboard writes are permitted (#550).
+pub(super) fn allows_remote_clipboard_read(
+    workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+    ssh_spec: Option<&lyrel_core::daemon::protocol::NativeSshSpec>,
+) -> bool {
+    remote_paste_spec(workspace, ssh_spec).is_none()
 }
 
 fn validate_remote_clipboard_image(
@@ -89,6 +100,31 @@ impl TerminalView {
         let generation = self.remote_clipboard_write_generation;
         self.remote_clipboard_write_in_flight = Some(generation);
         let request_id = write.id.clone();
+        if lyrel_core::core::clipboard::is_text_mime(&write.mime) {
+            self.remote_clipboard_write_in_flight = None;
+            self.terminal.finish_clipboard_write();
+            match String::from_utf8(write.data) {
+                Ok(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if request_id.is_some() {
+                        self.terminal.write(lyrel_core::core::clipboard::response(
+                            request_id.as_deref(),
+                            "DONE",
+                        ));
+                    }
+                }
+                Err(_) => {
+                    if request_id.is_some() {
+                        self.terminal.write(lyrel_core::core::clipboard::response(
+                            request_id.as_deref(),
+                            "EINVAL",
+                        ));
+                    }
+                }
+            }
+            self.poll_remote_clipboard_write(cx);
+            return;
+        }
         cx.spawn(async move |view, cx| {
             let validated = cx
                 .background_spawn(async move { validate_remote_clipboard_image(write) })

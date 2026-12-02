@@ -89,6 +89,7 @@ where
         stdio_processes: StdioProcesses::default(),
         sqlite_views: Mutex::new(HashSet::new()),
         pool: Pool::new(),
+        bulk_pool: Pool::new_bulk(),
         machine: services.machine.clone(),
         machine_origin: machine_sub.as_ref().map(machine::Subscription::id),
         panes: services.panes.clone(),
@@ -125,6 +126,7 @@ where
     // is intentional: last-Arc drop must not delay peer retirement or GUI release.
 
     conn.pool.close();
+    conn.bulk_pool.close();
     conn.watches.clear();
     conn.read_sessions.clear();
     conn.write_sessions.clear();

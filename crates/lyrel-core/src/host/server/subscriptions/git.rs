@@ -67,7 +67,7 @@ impl GitStreams {
                             *stopped = Some(StreamStop::Unencodable);
                             return;
                         };
-                        if sink.send_frame(kind, &payload).is_err() {
+                        if sink.send_bulk_frame(kind, &payload).is_err() {
                             *stopped = Some(StreamStop::LinkGone);
                             return;
                         }

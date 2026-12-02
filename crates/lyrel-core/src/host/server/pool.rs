@@ -2,7 +2,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 
-use super::{MAX_QUEUED, MAX_WORKERS, WORKER_LINGER};
+use super::{MAX_BULK_QUEUED, MAX_BULK_WORKERS, MAX_QUEUED, MAX_WORKERS, WORKER_LINGER};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -13,6 +13,9 @@ pub(super) struct Pool {
 struct PoolInner {
     state: Mutex<PoolState>,
     wake: Condvar,
+    max_workers: usize,
+    max_queued: usize,
+    thread_name: &'static str,
 }
 
 struct PoolState {
@@ -20,16 +23,29 @@ struct PoolState {
     workers: usize,
     idle: usize,
     closed: bool,
+    peak_queued: usize,
 }
 
 impl PoolState {
-    fn wants_another_worker(&self) -> bool {
-        self.jobs.len() > self.idle && self.workers < MAX_WORKERS
+    fn wants_another_worker(&self, max_workers: usize) -> bool {
+        self.jobs.len() > self.idle && self.workers < max_workers
     }
 }
 
 impl Pool {
     pub(super) fn new() -> Pool {
+        Self::with_limits(MAX_WORKERS, MAX_QUEUED, "lyrel-control-worker")
+    }
+
+    pub(super) fn new_bulk() -> Pool {
+        Self::with_limits(MAX_BULK_WORKERS, MAX_BULK_QUEUED, "lyrel-bulk-worker")
+    }
+
+    pub(super) fn with_limits(
+        max_workers: usize,
+        max_queued: usize,
+        thread_name: &'static str,
+    ) -> Pool {
         Pool {
             inner: Arc::new(PoolInner {
                 state: Mutex::new(PoolState {
@@ -37,30 +53,44 @@ impl Pool {
                     workers: 0,
                     idle: 0,
                     closed: false,
+                    peak_queued: 0,
                 }),
                 wake: Condvar::new(),
+                max_workers,
+                max_queued,
+                thread_name,
             }),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn peak_queued(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peak_queued
+    }
+
     pub(super) fn submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed || st.jobs.len() >= MAX_QUEUED {
+        if st.closed || st.jobs.len() >= self.inner.max_queued {
             return false;
         }
         st.jobs.push_back(Box::new(job));
+        st.peak_queued = st.peak_queued.max(st.jobs.len());
 
-        if st.wants_another_worker() {
+        if st.wants_another_worker(self.inner.max_workers) {
             st.workers += 1;
             let inner = Arc::clone(&self.inner);
             match std::thread::Builder::new()
-                .name("lyrel-control-worker".into())
+                .name(self.inner.thread_name.into())
                 .spawn(move || worker(inner))
             {
                 Ok(_) => return true,
                 Err(e) => {
                     st.workers -= 1;
-                    log::warn!("could not start a control worker: {e}");
+                    log::warn!("could not start a {} thread: {e}", self.inner.thread_name);
                     if st.workers == 0 {
                         st.jobs.pop_back();
                         return false;

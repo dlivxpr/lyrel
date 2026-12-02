@@ -96,6 +96,7 @@ impl Requests {
 
     // Remove correlation before taking the output lock; never retain inflight while
     // sending or activating a watch. Cancellation drops only the reply, not host work.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &self,
         sink: &Arc<Sink>,
@@ -104,6 +105,7 @@ impl Requests {
         reply: ControlReply,
         blob: Vec<u8>,
         wants_blob: bool,
+        is_bulk: bool,
     ) {
         let cancelled = self
             .inflight
@@ -128,13 +130,20 @@ impl Requests {
             ControlServerMsg::Response { req_id, reply }
         };
         let delivered = match msg.to_frame() {
-            Ok((k, payload)) => match sink.send_frame(k, &payload) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::debug!("control reply {req_id} could not be written: {e}");
-                    false
+            Ok((k, payload)) => {
+                let sent = if is_bulk {
+                    sink.send_bulk_frame(k, &payload)
+                } else {
+                    sink.send_frame(k, &payload)
+                };
+                match sent {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::debug!("control reply {req_id} could not be written: {e}");
+                        false
+                    }
                 }
-            },
+            }
             Err(e) => {
                 log::warn!("control reply {req_id} could not be encoded: {e}");
                 let excuse = ControlServerMsg::Response {
