@@ -429,6 +429,7 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
                 let restorable = restorable_pane_ids(&registry);
                 crate::daemon::scrollback::sweep(&restorable);
                 crate::daemon::history::sweep(&restorable);
+                crate::daemon::resume::sweep(&restorable);
                 marks.retain(|id, _| registry.get(*id).is_some());
             }
         });
@@ -497,11 +498,13 @@ fn kill_pane(registry: &Registry, pane_id: u64) {
     if let Some(pane) = registry.remove_pending_reopen(pane_id) {
         pane.kill();
         crate::daemon::scrollback::forget(pane.id);
+        crate::daemon::resume::forget(pane.id);
     }
     if let Some(pane) = registry.remove(pane_id) {
         pane.kill();
     }
     crate::daemon::scrollback::forget(pane_id);
+    crate::daemon::resume::forget(pane_id);
 }
 
 /// Phase 1 of two-phase hibernation: persist a pane's terminal history while
@@ -1216,17 +1219,21 @@ fn handle_conn(stream: Stream, registry: Arc<Registry>) -> anyhow::Result<()> {
                     // Set up the new shell's history file before launching it.
                     crate::daemon::history::carry(dead, id);
                 }
+                let resume_plan = predecessor
+                    .map(|dead| crate::daemon::resume::prepare_restore_execution(dead, cwd.as_deref()))
+                    .unwrap_or(crate::daemon::resume::RestoreResumePlan::NormalShell);
                 let restore = restore.and_then(restored_screen);
                 log::info!(
                     "pane {id} spawn requested; restore_from={predecessor:?} screen_restored={}",
                     restore.is_some()
                 );
-                DaemonPane::spawn(
+                DaemonPane::spawn_with_resume(
                     id,
                     crate::daemon::pane::PaneSpawnSpec { cwd, size, shell },
                     owner,
                     workspace,
                     restore,
+                    resume_plan,
                     allow_remote_clipboard_write,
                     reaper(registry.clone(), id),
                 )

@@ -115,6 +115,32 @@ fn group_media_locality(
     found.then_some(true)
 }
 
+/// Whether `target_pid` is `shell_pid` or a descendant of `shell_pid` in the
+/// current OS process table.
+pub(crate) fn tree_contains_pid(shell_pid: u32, target_pid: u32) -> bool {
+    if target_pid == 0 || shell_pid == 0 {
+        return false;
+    }
+    if target_pid == shell_pid {
+        return true;
+    }
+    let table = process_table();
+    let mut cursor = target_pid;
+    for _ in 0..MAX_TREE {
+        let Some(row) = table.get(&cursor) else {
+            return false;
+        };
+        if row.ppid == shell_pid {
+            return true;
+        }
+        if row.ppid == 0 || row.ppid == cursor {
+            return false;
+        }
+        cursor = row.ppid;
+    }
+    false
+}
+
 pub fn snapshot(shell_pid: u32, fg_pgid: Option<i32>) -> PaneProcs {
     let table = process_table();
     let procs = walk(&table, shell_pid, fg_pgid);

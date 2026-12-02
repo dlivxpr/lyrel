@@ -33,7 +33,7 @@ use facts::{FactReader, ForegroundProbes, MetadataRequest, PaneFacts};
 pub mod subscriptions;
 #[cfg(test)]
 mod test_support;
-use launch::build_spawn_config;
+use launch::{build_resume_spawn_config, build_spawn_config};
 pub(crate) use lyrel_protocol::daemon::LYREL_PANE_ENV;
 #[cfg(test)]
 use replay::RING_CAP;
@@ -73,6 +73,15 @@ struct PaneState {
     /// local shell's: resolving locality may block on a process query, and it
     /// must never hold output hostage.
     pending_prompt_signals: u32,
+    /// Per-pane secret token for authenticating OSC 7577 program resume reports.
+    /// Kept in memory only; never persisted or broadcast.
+    resume_token: Option<crate::core::program_resume::PaneResumeToken>,
+    /// Last accepted OSC 7577 report timestamp (Unix seconds) for replay protection.
+    last_resume_ts: Option<u64>,
+    /// Redacted summary of this pane's resume state, safe for idle queries and diagnostics.
+    resume_diagnostic: crate::core::program_resume::ResumeDiagnostic,
+    /// Local PTY root shell PID for verifying owning PID on OSC 7577 reports.
+    shell_pid: Option<u32>,
     /// A native SSH pane's connection phase, as last sent. Status frames go
     /// only to whoever is attached at the time, so a window reattaching to a
     /// live session learned nothing and drew it as an unknown remote — no
@@ -721,11 +730,152 @@ impl DaemonPane {
         allow_remote_clipboard_write: bool,
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
-        let pty = PtyLaunch::open(spec.size)?;
-        let spawn = build_spawn_config(id, spec.cwd, spec.shell, workspace.as_deref())?;
+        Self::spawn_with_resume(
+            id,
+            spec,
+            owner,
+            workspace,
+            restore,
+            crate::daemon::resume::RestoreResumePlan::NormalShell,
+            allow_remote_clipboard_write,
+            on_dead,
+        )
+    }
 
-        let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_resume(
+        id: u64,
+        spec: PaneSpawnSpec,
+        owner: Option<String>,
+        workspace: Option<String>,
+        mut restore: Option<Restore>,
+        resume_plan: crate::daemon::resume::RestoreResumePlan,
+        allow_remote_clipboard_write: bool,
+        on_dead: impl FnOnce() + Send + 'static,
+    ) -> anyhow::Result<Arc<Self>> {
+        let resume_token = crate::core::program_resume::PaneResumeToken::new_random();
+        let mut fallback_notice: Option<String> = None;
 
+        let (parts, spawn) = match resume_plan {
+            crate::daemon::resume::RestoreResumePlan::Execute(exec) => {
+                let resume_cfg = build_resume_spawn_config(
+                    id,
+                    &exec,
+                    workspace.as_deref(),
+                    resume_token.as_str(),
+                );
+                let launched = resume_cfg.and_then(|cfg| {
+                    let pty = PtyLaunch::open(spec.size)?;
+                    let parts = pty.spawn(id, cfg.cmd, None)?;
+                    Ok((
+                        parts,
+                        launch::SpawnConfig {
+                            cmd: portable_pty::CommandBuilder::new(&exec.program),
+                            initial_cwd: cfg.initial_cwd,
+                            integration_dir: None,
+                            remote: None,
+                            shell: None,
+                        },
+                    ))
+                });
+                match launched {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        let reason = crate::core::program_resume::ResumeRefusal::LaunchFailed {
+                            program: exec.program.clone(),
+                            reason: err.to_string(),
+                        }
+                        .to_string();
+                        log::warn!("pane {id} {reason}; falling back to shell");
+                        fallback_notice =
+                            Some(format!("Program resume failed: {reason} — starting shell"));
+                        let pty = PtyLaunch::open(spec.size)?;
+                        let spawn = build_spawn_config(
+                            id,
+                            spec.cwd,
+                            spec.shell,
+                            workspace.as_deref(),
+                            Some(resume_token.as_str()),
+                        )?;
+                        let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                        (
+                            parts,
+                            launch::SpawnConfig {
+                                cmd: portable_pty::CommandBuilder::new(""),
+                                initial_cwd: spawn.initial_cwd,
+                                integration_dir: None,
+                                remote: spawn.remote,
+                                shell: spawn.shell,
+                            },
+                        )
+                    }
+                }
+            }
+            crate::daemon::resume::RestoreResumePlan::FallbackWithReason(reason) => {
+                fallback_notice =
+                    Some(format!("Program resume skipped: {reason} — starting shell"));
+                let pty = PtyLaunch::open(spec.size)?;
+                let spawn = build_spawn_config(
+                    id,
+                    spec.cwd,
+                    spec.shell,
+                    workspace.as_deref(),
+                    Some(resume_token.as_str()),
+                )?;
+                let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                (
+                    parts,
+                    launch::SpawnConfig {
+                        cmd: portable_pty::CommandBuilder::new(""),
+                        initial_cwd: spawn.initial_cwd,
+                        integration_dir: None,
+                        remote: spawn.remote,
+                        shell: spawn.shell,
+                    },
+                )
+            }
+            crate::daemon::resume::RestoreResumePlan::NormalShell => {
+                let pty = PtyLaunch::open(spec.size)?;
+                let spawn = build_spawn_config(
+                    id,
+                    spec.cwd,
+                    spec.shell,
+                    workspace.as_deref(),
+                    Some(resume_token.as_str()),
+                )?;
+                let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                (
+                    parts,
+                    launch::SpawnConfig {
+                        cmd: portable_pty::CommandBuilder::new(""),
+                        initial_cwd: spawn.initial_cwd,
+                        integration_dir: None,
+                        remote: spawn.remote,
+                        shell: spawn.shell,
+                    },
+                )
+            }
+        };
+
+        if let Some(notice) = fallback_notice {
+            match &mut restore {
+                Some(existing) => {
+                    existing.banner = Some(match existing.banner.take() {
+                        Some(prev) if !prev.trim().is_empty() => format!("{prev} · {notice}"),
+                        _ => notice,
+                    });
+                }
+                None => {
+                    restore = Some(Restore {
+                        segments: Vec::new(),
+                        banner: Some(notice),
+                        title: None,
+                    });
+                }
+            }
+        }
+
+        let shell_pid = parts.shell_pid();
         let (ring, restored_title) = initial_screen(spec.size, restore);
 
         Ok(Self::over_pty(
@@ -757,6 +907,10 @@ impl DaemonPane {
                 ),
                 program: crate::core::program_status::ProgramStatusStore::new(),
                 pending_prompt_signals: 0,
+                resume_token: Some(resume_token),
+                last_resume_ts: None,
+                resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+                shell_pid,
                 ssh_phase: None,
                 modes: TerminalModes::default(),
                 alive: true,
@@ -924,6 +1078,10 @@ impl DaemonPane {
                 facts,
                 program: carried_program.unwrap_or_default(),
                 pending_prompt_signals: 0,
+                resume_token: None,
+                last_resume_ts: None,
+                resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+                shell_pid: parts.shell_pid(),
                 ssh_phase: None,
                 modes,
                 alive: true,
@@ -984,6 +1142,10 @@ impl DaemonPane {
             facts: PaneFacts::new(None, restored_title, None, Some(remote)),
             program: crate::core::program_status::ProgramStatusStore::new(),
             pending_prompt_signals: 0,
+            resume_token: None,
+            last_resume_ts: None,
+            resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+            shell_pid: None,
             ssh_phase: None,
             modes: TerminalModes::default(),
             alive: true,
@@ -1128,6 +1290,7 @@ impl DaemonPane {
             .spawn(move || {
                 crate::core::threads::promote_to_user_interactive();
                 let mut facts_reader = FactReader::new(probes);
+                let mut resume = crate::daemon::resume::ResumeSniffer::new();
                 let mut clipboard = ClipboardSniffer::default();
                 // Glyph Protocol framing runs before kitty graphics: accepted
                 // `r`/`c` bodies are re-emitted in place, rejected/malformed
@@ -1208,7 +1371,7 @@ impl DaemonPane {
                             };
                             let extracted = {
                                 let mut media_locality = || facts_reader.indirect_media_locality(&before);
-                                graphics_reader::extract(raw, &mut clipboard, &mut glyph, &mut graphics, &mut media_locality, &mut discovery)
+                                graphics_reader::extract(raw, &mut resume, &mut clipboard, &mut glyph, &mut graphics, &mut media_locality, &mut discovery)
                             };
                             // Parse once from the stripped slices, without joining ordinary
                             // output. Only cheap OSC metadata precedes the readiness marker;
@@ -2212,6 +2375,7 @@ mod tests {
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(std::io::sink())));
         let run = |chunks: &[&[u8]]| {
+            let mut resume = crate::daemon::resume::ResumeSniffer::new();
             let mut clipboard = ClipboardSniffer::default();
             clipboard.set_controller(Some(1), true);
             let mut glyph = GlyphSniffer::new();
@@ -2227,6 +2391,7 @@ mod tests {
             for chunk in chunks {
                 let extracted = graphics_reader::extract(
                     chunk,
+                    &mut resume,
                     &mut clipboard,
                     &mut glyph,
                     &mut graphics,

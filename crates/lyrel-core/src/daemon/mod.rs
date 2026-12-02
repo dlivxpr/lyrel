@@ -22,6 +22,7 @@ pub mod remote_link;
 /// Disclaiming the launcher's privacy attribution at startup (#909).
 #[cfg(target_os = "macos")]
 pub mod responsibility;
+pub(crate) mod resume;
 pub mod router;
 pub mod scrollback;
 pub mod server;
