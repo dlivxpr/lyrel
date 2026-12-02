@@ -18,6 +18,7 @@ pub(super) type SlotLease = Rc<dyn Fn(EntityId, Option<WorkspaceId>, &App) -> bo
 pub(super) struct Creation {
     native: Option<Box<NativeSshSpec>>,
     recover_native: bool,
+    skip_attach: bool,
     route: Option<PaneRoute>,
     lease: Option<SlotLease>,
     generation: u64,
@@ -135,6 +136,7 @@ impl PendingSpawn {
         self,
         route: &PaneRoute,
         attach_only: bool,
+        skip_attach: bool,
         native: Option<Box<NativeSshSpec>>,
         recover_native: bool,
         cancellation: &SpawnCancellation,
@@ -155,7 +157,7 @@ impl PendingSpawn {
             });
         if let Some(mut spec) = native {
             let persist = Box::new(spec.without_secrets());
-            if let Some(pane_id) = self.restore_pane {
+            if !skip_attach && let Some(pane_id) = self.restore_pane {
                 match PaneHandshake::attach_native_ssh(
                     TermSize::new(80, 24),
                     8,
@@ -202,15 +204,20 @@ impl PendingSpawn {
                 restored: false,
             });
         }
-        let attached = match self.restore_pane {
-            Some(pane) => match PaneHandshake::attach_on(route, TermSize::new(80, 24), 8, 17, pane)
-            {
-                Ok(terminal) => Some((terminal, pane, None)),
-                Err(error) if !attach_only && attach_refused(&error) => None,
-                Err(error) => return Err(attach_error(pane, error)),
-            },
-            None if attach_only => anyhow::bail!("an attach-only sidecar has no owning pane"),
-            None => None,
+        let attached = if skip_attach && !attach_only {
+            None
+        } else {
+            match self.restore_pane {
+                Some(pane) => {
+                    match PaneHandshake::attach_on(route, TermSize::new(80, 24), 8, 17, pane) {
+                        Ok(terminal) => Some((terminal, pane, None)),
+                        Err(error) if !attach_only && attach_refused(&error) => None,
+                        Err(error) => return Err(attach_error(pane, error)),
+                    }
+                }
+                None if attach_only => anyhow::bail!("an attach-only sidecar has no owning pane"),
+                None => None,
+            }
         };
         let restored = attached.is_some();
         let (terminal, pane_id, shell_spec) = match attached {
@@ -264,6 +271,11 @@ impl PendingPane {
         self
     }
 
+    pub(crate) fn skip_attach(mut self, skip: bool) -> Self {
+        self.creation.skip_attach = skip;
+        self
+    }
+
     pub(crate) fn start(&mut self, lease: SlotLease, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cancellation) = self.creation.cancellation.take() {
             cancellation.cancel();
@@ -284,6 +296,7 @@ impl PendingPane {
             .clone();
         let native = self.creation.native.clone();
         let recover_native = self.creation.recover_native;
+        let skip_attach = self.creation.skip_attach;
         let attach_only = self.attach_only;
         let cancellation = SpawnCancellation::default();
         self.creation.cancellation = Some(cancellation.clone());
@@ -297,7 +310,14 @@ impl PendingPane {
                 // in both native execution and isolated nextest processes.
                 let Some(result) = lyrel_ui_base::host_ops::off_thread(move || {
                     spawn
-                        .create(&route, attach_only, native, recover_native, &cancellation)
+                        .create(
+                            &route,
+                            attach_only,
+                            skip_attach,
+                            native,
+                            recover_native,
+                            &cancellation,
+                        )
                         .map(|parts| OwnedTerminal {
                             parts: Some(parts),
                             executor,

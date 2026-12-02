@@ -500,6 +500,7 @@ pub struct RemoteTerminal {
     /// recorded it. Kept so a routed pane reports the remote's guarantees, not
     /// this build's.
     pane_version: Option<DaemonVersion>,
+    pub(crate) restore_unsupported: Option<handshake::RestoreUnsupported>,
     pub exited: bool,
     /// This link reattached to a pane that was already running rather than
     /// spawning a fresh one, so whatever it reports first — an agent in the
@@ -1010,7 +1011,12 @@ impl RemoteTerminal {
             connection,
             local_conpty,
             color_scheme_updates,
+            restore_unsupported: None,
         })
+    }
+
+    pub fn restore_unsupported(&self) -> Option<&handshake::RestoreUnsupported> {
+        self.restore_unsupported.as_ref()
     }
 
     pub fn claim_spawn(&mut self) {

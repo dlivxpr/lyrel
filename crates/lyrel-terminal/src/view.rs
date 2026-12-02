@@ -1545,6 +1545,10 @@ impl TerminalView {
         self.ssh_spec.clone()
     }
 
+    pub fn restore_unsupported(&self) -> Option<&crate::remote::handshake::RestoreUnsupported> {
+        self.terminal.restore_unsupported()
+    }
+
     pub fn set_restored_ssh_spec(
         &mut self,
         spec: Option<Box<lyrel_core::daemon::protocol::NativeSshSpec>>,

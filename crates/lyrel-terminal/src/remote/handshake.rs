@@ -43,9 +43,57 @@ pub struct BatchAttachTimings {
     pub total_data_connect_duration: std::time::Duration,
 }
 
+/// Recorded when a spawn requested scrollback restore, but the negotiated
+/// endpoint (local daemon or routed `lyrel-server`) did not advertise
+/// [`FEATURE_RESTORE_SCROLLBACK`](lyrel_core::daemon::protocol::FEATURE_RESTORE_SCROLLBACK).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreUnsupported {
+    pub pane_id: u64,
+    pub build: String,
+    pub protocol: u32,
+    pub remote: bool,
+}
+
+fn gate_restore_for_version(
+    restore: Option<RestoreFrom>,
+    version: &DaemonVersion,
+    remote: bool,
+) -> (Option<RestoreFrom>, Option<RestoreUnsupported>) {
+    let Some(want) = restore else {
+        return (None, None);
+    };
+    if version.has_feature(lyrel_core::daemon::protocol::FEATURE_RESTORE_SCROLLBACK) {
+        return (Some(want), None);
+    }
+    log::info!(
+        "not asking to restore pane {}'s screen: endpoint (build {}, pane protocol v{}, remote={remote}) \
+         does not advertise {}",
+        want.pane_id,
+        version.build,
+        version.protocol,
+        lyrel_core::daemon::protocol::FEATURE_RESTORE_SCROLLBACK,
+    );
+    let reason = RestoreUnsupported {
+        pane_id: want.pane_id,
+        build: version.build.clone(),
+        protocol: version.protocol,
+        remote,
+    };
+    (None, Some(reason))
+}
+
 impl PaneHandshake {
     fn open(route: &PaneRoute, cell_w: u16, cell_h: u16) -> anyhow::Result<Self> {
-        let mut stream = connect_routed(route)?;
+        let stream = connect_routed(route)?;
+        Self::open_stream(stream, route, cell_w, cell_h)
+    }
+
+    fn open_stream(
+        mut stream: Stream,
+        route: &PaneRoute,
+        cell_w: u16,
+        cell_h: u16,
+    ) -> anyhow::Result<Self> {
         let version = Self::negotiate_pane_protocol(&mut stream, attach_reply_wait(route))?;
         Self::require_pane_colors(&version)?;
         if version.has_feature(lyrel_core::daemon::protocol::FEATURE_VIEWPORT_ATTACH) {
@@ -121,6 +169,14 @@ impl PaneHandshake {
     }
 
     fn spawn_once(request: &SpawnRequest<'_>) -> anyhow::Result<(RemoteTerminal, u64)> {
+        let stream = connect_routed(request.route)?;
+        Self::spawn_on_stream(stream, request)
+    }
+
+    pub(crate) fn spawn_on_stream(
+        stream: Stream,
+        request: &SpawnRequest<'_>,
+    ) -> anyhow::Result<(RemoteTerminal, u64)> {
         let SpawnRequest {
             route,
             size,
@@ -136,7 +192,7 @@ impl PaneHandshake {
             mut stream,
             images,
             version,
-        } = Self::open(route, *cell_w, *cell_h)?;
+        } = Self::open_stream(stream, route, *cell_w, *cell_h)?;
         let await_claim = route.is_local() && cancellation.is_some();
         if await_claim
             && !lyrel_core::daemon::spawn::local_daemon_supports(
@@ -159,31 +215,12 @@ impl PaneHandshake {
                 )
         });
 
-        // Only the local daemon's feature list is known here; a routed spawn
-        // reaches a server whose build we have not asked about, and one that
-        // predates the field would silently drop it. Sending it anyway would
-        // cost nothing but would make the log claim a restore that never
-        // happened, so the local case is the only one that asks.
-        let restore = restore.clone().and_then(|want| {
-            let local = route.is_local();
-            let supported = lyrel_core::daemon::spawn::local_daemon_supports(
-                lyrel_core::daemon::protocol::FEATURE_RESTORE_SCROLLBACK,
-            );
-            if local && supported {
-                return Some(want);
-            }
-            // Said out loud, because the symptom of dropping it here is a pane
-            // that opens blank — which is also what a pane with nothing stored
-            // looks like, and what a daemon that refused would produce. Three
-            // causes, one appearance; without this line the only way to tell
-            // them apart is to read the source.
-            log::info!(
-                "not asking to restore pane {}'s screen: local={local} \
-                 daemon-supports-restore={supported}",
-                want.pane_id
-            );
-            None
-        });
+        // Gate restore on the endpoint we actually negotiated with (local
+        // daemon or routed remote server). If an older remote server did not
+        // advertise `FEATURE_RESTORE_SCROLLBACK`, omit `restore` so we never
+        // send an unsupported request and surface the reason on the terminal.
+        let (restore, restore_unsupported) =
+            gate_restore_for_version(restore.clone(), &version, !route.is_local());
 
         ClientMsg::Spawn {
             cwd: cwd.clone(),
@@ -223,6 +260,7 @@ impl PaneHandshake {
             images,
             Some(version),
         )?;
+        term.restore_unsupported = restore_unsupported;
         term.connection
             .finish_spawn((*route).clone(), await_claim.then_some((pane_id, win)));
         term.seed_cwd(spawned_in);
@@ -533,6 +571,8 @@ impl PaneHandshake {
         let user = spec.user.clone();
         let auto_supplied_password = spec.password.is_some();
 
+        let (restore, restore_unsupported) = gate_restore_for_version(restore, &version, false);
+
         ClientMsg::SpawnNativeSsh {
             cwd: remote_start_dir,
             size: win,
@@ -572,6 +612,7 @@ impl PaneHandshake {
             images,
             Some(version),
         )?;
+        term.restore_unsupported = restore_unsupported;
         term.ssh_endpoint = Some(endpoint);
         term.ssh_user = Some(user);
         term.auto_supplied_password = auto_supplied_password;

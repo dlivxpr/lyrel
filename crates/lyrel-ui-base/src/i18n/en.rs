@@ -9,6 +9,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
             "This machine predates validated terminal titles; its pane titles may be trimmed until lyrel-server is updated"
         }
+        L10nKey::PaneRestoreNeedsDaemonUpdate => {
+            "Saved history was not restored: this endpoint (build {build}, protocol v{protocol}) predates scrollback restore; update lyrel-server"
+        }
         L10nKey::TerminalReturnLive => "↓ {rows} lines · Return to live",
         L10nKey::NotificationInbox => "Notifications",
         L10nKey::NotificationClearHistory => "Clear notification history",
