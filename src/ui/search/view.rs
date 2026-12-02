@@ -528,6 +528,20 @@ impl SearchView {
         cx.notify();
     }
 
+    pub(crate) fn is_composing(&self, cx: &App) -> bool {
+        self.query_input.read(cx).is_composing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_index_for_test(&self, cx: &App) -> Option<IndexPath> {
+        self.list.read(cx).selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_input_for_test(&self) -> &Entity<InputState> {
+        &self.query_input
+    }
+
     fn dispatch_list_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
         self.list
             .focus_handle(cx)
@@ -1373,6 +1387,22 @@ impl Render for SearchView {
                     }
                 },
             ))
+            .capture_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if let Some(step) = lyrel_ui_base::config::picker_ctrl_jk_step(
+                        &ev.keystroke,
+                        this.is_composing(cx),
+                        cx,
+                    ) {
+                        if step.is_down() {
+                            this.dispatch_list_action(&SelectDown, window, cx);
+                        } else {
+                            this.dispatch_list_action(&SelectUp, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(
                 cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
                     if is_edit_gesture(&ev.keystroke) && this.on_edit_gesture(window, cx) {

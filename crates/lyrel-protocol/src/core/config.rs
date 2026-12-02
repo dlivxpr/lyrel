@@ -567,6 +567,12 @@ pub struct Config {
     pub prompt_cursor_style: PromptCursorStyle,
 
     pub macos_option_as_alt: bool,
+    /// Optional Ctrl+J / Ctrl+K down/up navigation in Search Everywhere and
+    /// list pickers when list navigation has focus (never while composing IME
+    /// or inside terminal panes). Off by default so Ctrl+K keeps its standard
+    /// delete-to-end-of-line editing behavior.
+    #[serde(default)]
+    pub picker_ctrl_jk_navigation: bool,
     pub mouse_hide_while_typing: bool,
     pub focus_follows_mouse: bool,
     pub mouse_scroll_multiplier: f32,
@@ -1219,6 +1225,7 @@ impl Default for Config {
             cursor_style: CursorStyle::Block,
             prompt_cursor_style: PromptCursorStyle::Follow,
             macos_option_as_alt: false,
+            picker_ctrl_jk_navigation: false,
             mouse_hide_while_typing: true,
             focus_follows_mouse: false,
             mouse_scroll_multiplier: 1.0,
@@ -4517,5 +4524,22 @@ mod tests {
                 ("SHARED".to_string(), "1".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn picker_ctrl_jk_navigation_defaults_false_and_roundtrips() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.picker_ctrl_jk_navigation);
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.picker_ctrl_jk_navigation);
+
+        let enabled: Config =
+            serde_json::from_str(r#"{"picker_ctrl_jk_navigation": true}"#).unwrap();
+        assert!(enabled.picker_ctrl_jk_navigation);
+
+        let serialized = serde_json::to_string(&enabled).unwrap();
+        let reparsed: Config = serde_json::from_str(&serialized).unwrap();
+        assert!(reparsed.picker_ctrl_jk_navigation);
     }
 }

@@ -1737,7 +1737,17 @@ impl LyrelApp {
             }))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| {
                 this.confirm_browser_list_selection(window, cx);
-            }));
+            }))
+            .on_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if let Some(step) =
+                        lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, false, cx)
+                    {
+                        this.move_browser_list_selection(step.is_down(), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            );
         for (ix, tab) in layout.web_tabs.iter().enumerate() {
             // Two lines a row: the title reads live once the page reports
             // one (the stored hint covers restore until then), the URL is

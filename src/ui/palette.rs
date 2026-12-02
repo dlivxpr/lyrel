@@ -98,6 +98,11 @@ fn intercept(ev: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     if edits_text(ks, cx) {
         return;
     }
+    if lyrel_ui_base::config::picker_ctrl_jk_step(ks, search.read(cx).is_composing(cx), cx)
+        .is_some()
+    {
+        return;
+    }
     let (bindings, _) = cx
         .key_bindings()
         .borrow()
@@ -282,5 +287,157 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(showing(&app, &mut vcx), Some(SearchTab::All));
         assert_eq!(pane_input(daemon), None, "nothing reached the pane");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_jk_navigation_in_search_everywhere_is_opt_in_live_and_ime_safe(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::EntityInputHandler as _;
+        use lyrel_ui_base::config::Config;
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        let _lock = Config::lock_config_file();
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
+
+        let palette = key("TogglePalette", &mut vcx);
+        vcx.simulate_keystrokes(&palette);
+        vcx.run_until_parked();
+
+        let selected = |app: &Entity<LyrelApp>, vcx: &mut VisualTestContext| {
+            app.read_with(vcx, |app, cx| {
+                app.search
+                    .view()
+                    .and_then(|view| view.read(cx).selected_index_for_test(cx))
+            })
+        };
+
+        let initial = selected(&app, &mut vcx).expect("palette starts with a selected row");
+
+        // Default OFF: Ctrl+J and Ctrl+K do not move selection.
+        assert!(!vcx.update(|_, cx| cx.global::<Config>().picker_ctrl_jk_navigation));
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert_eq!(
+            selected(&app, &mut vcx),
+            Some(initial),
+            "Ctrl+J must not navigate when setting is disabled"
+        );
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.run_until_parked();
+        assert_eq!(
+            selected(&app, &mut vcx),
+            Some(initial),
+            "Ctrl+K must not navigate when setting is disabled"
+        );
+
+        // Toggling ON via SettingsWindow takes effect immediately.
+        let settings = open(&app, &mut vcx);
+        settings.update(&mut vcx, |s, cx| {
+            s.set_picker_ctrl_jk_navigation(true, cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| cx.global::<Config>().picker_ctrl_jk_navigation));
+
+        // Return focus to Search Everywhere and navigate with Ctrl+J / Ctrl+K.
+        app.update_in(&mut vcx, |app, window, cx| {
+            if let Some(view) = app.search.view() {
+                view.update(cx, |view, cx| view.focus(window, cx));
+            }
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        let moved_down = selected(&app, &mut vcx).expect("selection after Ctrl+J");
+        assert_ne!(
+            moved_down, initial,
+            "Ctrl+J moves selection down when enabled"
+        );
+
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.run_until_parked();
+        assert_eq!(
+            selected(&app, &mut vcx),
+            Some(initial),
+            "Ctrl+K moves selection back up when enabled"
+        );
+
+        // Active IME composition: Ctrl+J / Ctrl+K must NOT move selection or cancel composition.
+        let query_input = app.read_with(&vcx, |app, cx| {
+            app.search
+                .view()
+                .expect("palette open")
+                .read(cx)
+                .query_input_for_test()
+                .clone()
+        });
+        query_input.update_in(&mut vcx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(query_input.read_with(&vcx, |input, _| input.is_composing()));
+        let before_ime_key = selected(&app, &mut vcx);
+
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert_eq!(
+            selected(&app, &mut vcx),
+            before_ime_key,
+            "Ctrl+J must not move selection while IME composition is active"
+        );
+        assert!(
+            query_input.read_with(&vcx, |input, _| input.is_composing()),
+            "IME composition must remain intact"
+        );
+
+        // End composition and clear query so multiple rows are available again.
+        query_input.update_in(&mut vcx, |input, window, cx| {
+            input.unmark_text(window, cx);
+            input.set_value("", window, cx);
+        });
+        vcx.run_until_parked();
+        let after_clear = selected(&app, &mut vcx).expect("selection after clearing query");
+
+        // Toggling OFF takes effect immediately.
+        settings.update(&mut vcx, |s, cx| {
+            s.set_picker_ctrl_jk_navigation(false, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert_eq!(
+            selected(&app, &mut vcx),
+            Some(after_clear),
+            "Ctrl+J stops navigating immediately after toggling OFF"
+        );
+
+        // Re-enable ON, close settings and palette, focus terminal: Ctrl+J and Ctrl+K reach the PTY untouched.
+        settings.update_in(&mut vcx, |s, window, cx| {
+            s.set_picker_ctrl_jk_navigation(true, cx);
+            s.close_settings(window, cx);
+        });
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            if app.search.is_open() {
+                app.toggle_search(window, cx);
+            }
+            app.focus_active(window, cx);
+        });
+        vcx.run_until_parked();
+
+        let daemon = &mut streams[0];
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert!(
+            pane_input(daemon).is_some(),
+            "Ctrl+J must still reach terminal PTY when terminal has focus"
+        );
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.run_until_parked();
+        assert!(
+            pane_input(daemon).is_some(),
+            "Ctrl+K must still reach terminal PTY when terminal has focus"
+        );
     }
 }

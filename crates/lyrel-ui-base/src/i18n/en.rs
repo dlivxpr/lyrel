@@ -1410,6 +1410,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsKeyboard => "Keyboard",
         L10nKey::SettingsOptionAsMeta => "Option (⌥) acts as Meta",
         L10nKey::SettingsOptionAsMetaDesc => "⌥+key sends Meta, e.g. ⌥B moves back a word.",
+        L10nKey::SettingsPickerCtrlJkNavigation => "Ctrl+J / Ctrl+K navigation in pickers",
+        L10nKey::SettingsPickerCtrlJkNavigationDesc => {
+            "Use Ctrl+J and Ctrl+K to move down and up in Search Everywhere and list pickers when list navigation has focus."
+        }
+        L10nKey::SettingsSearchPickerCtrlJkNavigationKeywords => {
+            "ctrl+j ctrl+k picker list navigation search everywhere switcher vim"
+        }
         L10nKey::SettingsAgentsIntro => "Agent hooks",
         L10nKey::SettingsAgentsIntroDesc => {
             "Hooks show each agent's status — working, waiting, done — in the tab bar."

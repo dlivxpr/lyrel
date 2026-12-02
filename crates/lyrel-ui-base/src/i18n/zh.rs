@@ -1241,6 +1241,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsKeyboard => "键盘",
         L10nKey::SettingsOptionAsMeta => "Option (⌥) 作为 Meta",
         L10nKey::SettingsOptionAsMetaDesc => "⌥+按键 作为 Meta，如 ⌥B 后退一词。",
+        L10nKey::SettingsPickerCtrlJkNavigation => "选择器中使用 Ctrl+J / Ctrl+K 导航",
+        L10nKey::SettingsPickerCtrlJkNavigationDesc => {
+            "在全局搜索和列表选择器中聚焦列表导航时，使用 Ctrl+J 和 Ctrl+K 上下移动选中项。"
+        }
+        L10nKey::SettingsSearchPickerCtrlJkNavigationKeywords => {
+            "ctrl+j ctrl+k 选择器 列表 导航 全局搜索 切换器 vim"
+        }
         L10nKey::SettingsAgentsIntro => "Agent 钩子",
         L10nKey::SettingsAgentsIntroDesc => {
             "安装 hook 后，agent 的状态（进行中 / 等待中 / 已完成）会显示在标签栏。"

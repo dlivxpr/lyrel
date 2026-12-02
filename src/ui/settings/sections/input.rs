@@ -10,6 +10,7 @@ impl SettingsWindow {
         let mouse_reporting = cfg.mouse_reporting;
         let mouse_zoom = cfg.mouse_zoom_modifier;
         let option_as_alt = cfg.macos_option_as_alt;
+        let picker_ctrl_jk = cfg.picker_ctrl_jk_navigation;
         let smart_select = cfg.smart_select;
         let copy_on_select = cfg.copy_on_select;
         let clip_trim = cfg.clipboard_trim_trailing_spaces;
@@ -86,27 +87,40 @@ impl SettingsWindow {
                 },
             )
             .into_any_element();
-        let option_group = mac.then(|| {
+        let picker_ctrl_jk_switch = self.settings_switch(
+            "term-picker-ctrl-jk",
+            picker_ctrl_jk,
+            cx,
+            |this, on, _, cx| this.set_picker_ctrl_jk_navigation(on, cx),
+        );
+        let mut keyboard_rows = vec![
+            self.settings_row(
+                t(L10nKey::SettingsPickerCtrlJkNavigation),
+                t(L10nKey::SettingsPickerCtrlJkNavigationDesc),
+                picker_ctrl_jk_switch,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if mac {
             let control = self.settings_switch(
                 "term-option-as-alt",
                 option_as_alt,
                 cx,
                 |this, on, _, cx| this.set_macos_option_as_alt(on, cx),
             );
-            self.settings_group(
-                Some(t(L10nKey::SettingsKeyboard)),
-                None,
-                [self
-                    .settings_row(
-                        t(L10nKey::SettingsOptionAsMeta),
-                        t(L10nKey::SettingsOptionAsMetaDesc),
-                        control,
-                        cx,
-                    )
-                    .into_any_element()],
-                cx,
-            )
-        });
+            keyboard_rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsOptionAsMeta),
+                    t(L10nKey::SettingsOptionAsMetaDesc),
+                    control,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let keyboard_group =
+            self.settings_group(Some(t(L10nKey::SettingsKeyboard)), None, keyboard_rows, cx);
 
         let mut groups = vec![
             self.settings_group(
@@ -148,8 +162,8 @@ impl SettingsWindow {
                 .map(IntoElement::into_any_element),
                 cx,
             ),
+            keyboard_group,
         ];
-        groups.extend(option_group);
         groups.push(
             self.settings_group(
                 Some(t(L10nKey::SettingsMouse)),

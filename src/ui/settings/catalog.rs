@@ -287,6 +287,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: KeyboardMouse,
+            title: SettingsPickerCtrlJkNavigation,
+            keywords: SettingsSearchPickerCtrlJkNavigationKeywords,
+        },
+        SearchEntry {
+            section: KeyboardMouse,
             title: SettingsSmartSelection,
             keywords: SettingsSearchSmartSelectionKeywords,
         },
@@ -545,6 +550,7 @@ impl SearchEntry {
             L10nKey::SettingsPerPaneHistory => "per_pane_history",
             L10nKey::SettingsShowTrayIcon => "show_tray_icon",
             L10nKey::SettingsOptionAsMeta => "macos_option_as_alt",
+            L10nKey::SettingsPickerCtrlJkNavigation => "picker_ctrl_jk_navigation",
             L10nKey::SettingsHideMouseWhileTyping => "mouse_hide_while_typing",
             L10nKey::SettingsFocusFollowsMouse => "focus_follows_mouse",
             L10nKey::SettingsReportMouseToApps => "mouse_reporting",
@@ -639,6 +645,9 @@ impl SearchEntry {
             L10nKey::SettingsTabCompletion => t(L10nKey::SettingsTabCompletionDesc),
             L10nKey::SettingsHistorySearch => t(L10nKey::SettingsHistorySearchDesc),
             L10nKey::SettingsOptionAsMeta => t(L10nKey::SettingsOptionAsMetaDesc),
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                t(L10nKey::SettingsPickerCtrlJkNavigationDesc)
+            }
             L10nKey::SettingsSmartSelection => t(L10nKey::SettingsSmartSelectionDesc),
             L10nKey::SettingsCopyOnSelect => t(L10nKey::SettingsCopyOnSelectDesc),
             L10nKey::SettingsTrimTrailingSpaces => t(L10nKey::SettingsTrimTrailingSpacesDesc),
@@ -773,6 +782,9 @@ impl SearchEntry {
             L10nKey::SettingsShowTrayIcon => cfg.show_tray_icon != defaults.show_tray_icon,
             L10nKey::SettingsOptionAsMeta => {
                 cfg.macos_option_as_alt != defaults.macos_option_as_alt
+            }
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                cfg.picker_ctrl_jk_navigation != defaults.picker_ctrl_jk_navigation
             }
             L10nKey::SettingsHideMouseWhileTyping => {
                 cfg.mouse_hide_while_typing != defaults.mouse_hide_while_typing
