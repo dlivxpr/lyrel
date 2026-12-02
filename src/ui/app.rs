@@ -251,6 +251,9 @@ pub struct LyrelApp {
     pub(crate) worktree_removal: Option<crate::ui::worktree_picker::WorktreeRemoval>,
     pub(crate) status_checkout_focus: gpui_kit::FocusHandle,
     pub(crate) maximized: Option<Entity<TerminalView>>,
+    /// Tabs currently executing two-phase hibernation on the daemon.
+    /// Keeps `on_child_exited` from treating phase-2 process stops as unexpected exits.
+    pub(crate) hibernating_tabs: std::collections::HashSet<lyrel_core::core::machine::TabId>,
     pub(crate) mod_hint_badges: bool,
     /// Generation that owns the pending badge fade-out, independent of later
     /// modifier events which only invalidate the hold-to-reveal timer.
@@ -2899,6 +2902,9 @@ impl LyrelApp {
         else {
             return;
         };
+        if self.hibernating_tabs.contains(&self.tabs[index].id()) {
+            return;
+        }
         if view.read(cx).ssh_disconnected() {
             cx.notify();
             return;
@@ -3590,30 +3596,127 @@ impl LyrelApp {
         SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_some()
     }
 
-    /// Put tab `index` to sleep: stop its panes, keep its place (#762).
-    ///
-    /// The window lets go of the panes first and the machine stops them after,
-    /// from the sync this ends with. That order is what keeps a stopped pane
-    /// from reading as one that died: by the time its shell exits there is no
-    /// view left here to take the exit as a reason to close the pane, or the
-    /// tab with it. The machine, for its part, marks the tab before it stops
-    /// anything, so a restore reading the tree in between never takes the
-    /// panes for dead ones and spawns them straight back.
+    /// Put tab `index` to sleep using two-phase hibernation (#545): ask the
+    /// daemon to save every pane's terminal history before stopping any
+    /// process. Only after the daemon confirms the whole tab hibernated does
+    /// the window switch away and release its live pane views; if saving any
+    /// pane fails, the tab stays awake and interactive with the concrete
+    /// reason and a "Retry hibernate" action.
     pub(crate) fn hibernate_tab(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(next) =
-            SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx)
-        else {
+        if SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_none() {
             return;
-        };
-        if index == self.tabs.active_index() {
-            self.activate(next, window, cx);
         }
-        self.put_to_sleep(index, window, cx);
+        let tab_id = self.tabs[index].id();
+        if !self.hibernating_tabs.insert(tab_id) {
+            return;
+        }
+        let host = WorkspaceStore::host_of(cx, self.workspace);
+        let machine_ws = crate::ui::tree_sync::tree_workspace_id(cx, self.workspace);
+        let client = match crate::ui::tree_sync::tree_control_for(cx, host) {
+            crate::ui::tree_sync::TreeLink::Ready(client) => client,
+            crate::ui::tree_sync::TreeLink::Unserved => {
+                self.hibernating_tabs.remove(&tab_id);
+                self.notify_hibernate_failed(
+                    tab_id,
+                    "this machine's server does not serve the workspace tree".to_string(),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            crate::ui::tree_sync::TreeLink::Down => {
+                self.hibernating_tabs.remove(&tab_id);
+                self.notify_hibernate_failed(
+                    tab_id,
+                    "control link is disconnected".to_string(),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.call(
+                        lyrel_core::daemon::control::ControlRequest::TabSetHibernated {
+                            workspace: machine_ws,
+                            tab: tab_id,
+                            hibernated: true,
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.hibernating_tabs.remove(&tab_id);
+                match result {
+                    Ok(_) => {
+                        let Some(index) = app.tabs.iter().position(|t| t.id() == tab_id) else {
+                            return;
+                        };
+                        if index == app.tabs.active_index()
+                            && let Some(next) = app.tabs.awake_besides(index)
+                        {
+                            app.activate(next, window, cx);
+                        }
+                        app.put_to_sleep(index, window, cx);
+                    }
+                    Err(err) => {
+                        app.notify_hibernate_failed(tab_id, err.to_string(), window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn hibernate_tab_by_id(
+        &mut self,
+        tab_id: lyrel_core::core::machine::TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.tabs.iter().position(|t| t.id() == tab_id) {
+            self.hibernate_tab(index, window, cx);
+        }
+    }
+
+    fn notify_hibernate_failed(
+        &self,
+        tab_id: lyrel_core::core::machine::TabId,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::Sizable as _;
+
+        let app = cx.entity().downgrade();
+        let note = crate::ui::notification_history::Notification::error(t_fmt(
+            L10nKey::TabHibernateFailed,
+            &[("reason", reason.as_str())],
+        ))
+        .action(move |_toast, _window, cx| {
+            let app = app.clone();
+            gpui_kit::component::button::Button::new("retry-hibernate-tab")
+                .label(t(L10nKey::TabHibernateRetry))
+                .small()
+                .on_click(cx.listener(move |toast, _, window, cx| {
+                    toast.dismiss(window, cx);
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.hibernate_tab_by_id(tab_id, window, cx);
+                        });
+                    }
+                }))
+        });
+        window.notify_app(note, cx);
     }
 
     /// The part of [`Self::hibernate_tab`] that does not ask whether it may:

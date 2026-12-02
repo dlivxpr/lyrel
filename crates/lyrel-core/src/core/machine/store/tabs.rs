@@ -380,6 +380,28 @@ impl MachineStore {
     /// it — it reads the same tab back, minus a field it does not know.
     ///
     /// [`ControlRequest::TabSetHibernated`]: crate::daemon::control::ControlRequest::TabSetHibernated
+    /// Read a tab's current pane IDs and hibernation flag without mutating the
+    /// tree. Used by phase 1 of two-phase hibernation to save every pane's
+    /// history before marking the tab asleep or stopping any process.
+    pub fn tab_hibernation_panes(
+        &self,
+        workspace: WorkspaceId,
+        tab: TabId,
+    ) -> io::Result<(Vec<u64>, bool)> {
+        let m = self.machine();
+        let ws = m
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace not found"))?;
+        let t = ws
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tab not found"))?;
+        Ok((t.root.pane_ids(), t.hibernated))
+    }
+
     pub fn tab_set_hibernated(
         &self,
         workspace: WorkspaceId,

@@ -4342,6 +4342,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TabContextWake => "Wake",
         L10nKey::TabTooltipAsleep => "Hibernated — select to wake",
         L10nKey::TabWakeFailed => "Could not wake the tab: none of its panes could be started",
+        L10nKey::TabHibernateFailed => "Could not hibernate tab: {reason}",
+        L10nKey::TabHibernateRetry => "Retry hibernate",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "Issues",
         L10nKey::GitHubPulls => "Pull Requests",

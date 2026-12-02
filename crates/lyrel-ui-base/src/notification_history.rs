@@ -213,6 +213,18 @@ impl Notification {
         self.toast = self.toast.on_click(callback);
         self
     }
+    pub fn action<F>(mut self, action: F) -> Self
+    where
+        F: Fn(
+                &mut Toast,
+                &mut Window,
+                &mut gpui_kit::Context<Toast>,
+            ) -> gpui_kit::component::button::Button
+            + 'static,
+    {
+        self.toast = self.toast.action(action);
+        self
+    }
     pub fn source(mut self, source: Source) -> Self {
         self.source = Some(source);
         self

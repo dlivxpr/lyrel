@@ -3877,6 +3877,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::TabContextWake => "唤醒",
         L10nKey::TabTooltipAsleep => "已休眠，选中即可唤醒",
         L10nKey::TabWakeFailed => "无法唤醒标签页：其中的窗格都无法启动",
+        L10nKey::TabHibernateFailed => "无法休眠标签页：{reason}",
+        L10nKey::TabHibernateRetry => "重试休眠",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "议题",
         L10nKey::GitHubPulls => "拉取请求",

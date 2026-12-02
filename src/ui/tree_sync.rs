@@ -289,7 +289,7 @@ fn end_unsent_retirements(cx: &mut App, retired: &mut Vec<Retiring>, dropped: &[
     }
 }
 
-fn tree_workspace_id(cx: &App, client_ws: WorkspaceId) -> WorkspaceId {
+pub(crate) fn tree_workspace_id(cx: &App, client_ws: WorkspaceId) -> WorkspaceId {
     WorkspaceStore::all(cx)
         .get(client_ws)
         .and_then(|w| w.host.as_ref())

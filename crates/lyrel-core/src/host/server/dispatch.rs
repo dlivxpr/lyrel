@@ -671,22 +671,38 @@ fn run_request(
                     "this peer serves no panes, so it cannot put a tab to sleep",
                 ));
             };
-            let panes = conn.machine()?.tab_set_hibernated(
-                workspace,
-                tab,
-                hibernated,
-                conn.machine_origin,
-            )?;
-            // After the mark, not before: a pane stopped under a tab the tree
-            // does not yet call asleep is, to anyone reading the tree in
-            // between, a pane that died — and a restore reading it that way
-            // would spawn it straight back.
+            let machine = conn.machine()?;
             if hibernated {
-                for pane in &panes {
-                    directory.hibernate_pane(*pane);
+                let (panes, already_hibernated) = machine.tab_hibernation_panes(workspace, tab)?;
+                if already_hibernated {
+                    return Ok((ReplyOk::Panes(panes), Vec::new()));
                 }
+                // Phase 1: save terminal history for every pane in the tab
+                // before marking the tab asleep or stopping any process.
+                for pane in &panes {
+                    directory.save_pane_scrollback(*pane).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("failed to save terminal history for pane {pane}: {err}"),
+                        )
+                    })?;
+                }
+                // Phase 2: mark the tab asleep first (so a reader in between
+                // never mistakes stopped panes for dead ones), then stop them.
+                let committed =
+                    machine.tab_set_hibernated(workspace, tab, true, conn.machine_origin)?;
+                for pane in &committed {
+                    if !panes.contains(pane) {
+                        let _ = directory.save_pane_scrollback(*pane);
+                    }
+                    directory.stop_hibernated_pane(*pane);
+                }
+                (ReplyOk::Panes(committed), Vec::new())
+            } else {
+                let panes =
+                    machine.tab_set_hibernated(workspace, tab, false, conn.machine_origin)?;
+                (ReplyOk::Panes(panes), Vec::new())
             }
-            (ReplyOk::Panes(panes), Vec::new())
         }
         ControlRequest::PaneSplit {
             workspace,

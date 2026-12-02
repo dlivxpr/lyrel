@@ -186,6 +186,14 @@ impl crate::host::server::PaneDirectory for Registry {
             .unwrap_or_default()
     }
 
+    fn save_pane_scrollback(&self, pane_id: u64) -> std::io::Result<()> {
+        save_pane_scrollback(self, pane_id)
+    }
+
+    fn stop_hibernated_pane(&self, pane_id: u64) {
+        stop_hibernated_pane(self, pane_id);
+    }
+
     fn hibernate_pane(&self, pane_id: u64) {
         hibernate_pane(self, pane_id);
     }
@@ -295,6 +303,29 @@ fn restorable_pane_ids(registry: &Registry) -> std::collections::HashSet<u64> {
 /// daemon's panes and the windows have had time to put their trees back. Both
 /// take the same set, because a pane whose screen is still worth restoring is
 /// exactly a pane whose commands are still worth carrying.
+fn flush_dirty_snapshots_with<F>(
+    panes: &[Arc<DaemonPane>],
+    marks: &mut HashMap<u64, u64>,
+    mut save: F,
+) where
+    F: FnMut(u64, &[crate::daemon::scrollback::Segment], Option<&str>) -> std::io::Result<()>,
+{
+    for pane in panes {
+        if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
+            continue;
+        }
+        let (segments, title, mark) = pane.scrollback_snapshot();
+        match save(pane.id, &segments, title.as_deref()) {
+            Ok(()) => {
+                marks.insert(pane.id, mark);
+            }
+            Err(e) => {
+                log::warn!("could not save pane {}'s scrollback: {e}", pane.id);
+            }
+        }
+    }
+}
+
 fn spawn_snapshot_keeper(registry: Arc<Registry>) {
     let spawned = std::thread::Builder::new()
         .name("lyrel-scrollback".into())
@@ -302,14 +333,8 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
             let mut marks: HashMap<u64, u64> = HashMap::new();
             loop {
                 std::thread::sleep(crate::daemon::scrollback::SNAPSHOT_INTERVAL);
-                for pane in registry.all() {
-                    if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
-                        continue;
-                    }
-                    let (segments, title, mark) = pane.scrollback_snapshot();
-                    crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
-                    marks.insert(pane.id, mark);
-                }
+                let panes = registry.all();
+                flush_dirty_snapshots_with(&panes, &mut marks, crate::daemon::scrollback::save);
                 // Before the sweep, so a closed tab that has aged out takes its
                 // screens with it on this pass rather than the next.
                 if let Some(store) = crate::core::machine::observed_store() {
@@ -338,7 +363,12 @@ fn spawn_snapshot_keeper(registry: Arc<Registry>) {
 fn store_scrollback_now(registry: &Registry) {
     for pane in registry.all() {
         let (segments, title, _) = pane.scrollback_snapshot();
-        crate::daemon::scrollback::save(pane.id, &segments, title.as_deref());
+        if let Err(e) = crate::daemon::scrollback::save(pane.id, &segments, title.as_deref()) {
+            log::warn!(
+                "could not save pane {}'s scrollback on shutdown: {e}",
+                pane.id
+            );
+        }
     }
 }
 
@@ -391,6 +421,28 @@ fn kill_pane(registry: &Registry, pane_id: u64) {
     crate::daemon::scrollback::forget(pane_id);
 }
 
+/// Phase 1 of two-phase hibernation: persist a pane's terminal history while
+/// leaving the pane registered and its process running.
+fn save_pane_scrollback(registry: &Registry, pane_id: u64) -> std::io::Result<()> {
+    let Some(pane) = registry.get(pane_id) else {
+        return Ok(());
+    };
+    let (segments, title, _) = pane.scrollback_snapshot();
+    crate::daemon::scrollback::save(pane_id, &segments, title.as_deref())
+}
+
+/// Phase 2 of two-phase hibernation: stop a pane whose history was already
+/// saved in phase 1, keeping its stored screen on disk for wake.
+fn stop_hibernated_pane(registry: &Registry, pane_id: u64) {
+    if let Some(pane) = registry.remove_pending_reopen(pane_id) {
+        pane.kill();
+        crate::daemon::scrollback::forget(pane.id);
+    }
+    if let Some(pane) = registry.remove(pane_id) {
+        pane.kill();
+    }
+}
+
 /// Stop a pane whose tab is going to sleep, keeping its screen.
 ///
 /// [`kill_pane`] with the other half of the bargain: the screen is written one
@@ -407,7 +459,9 @@ fn hibernate_pane(registry: &Registry, pane_id: u64) {
         return;
     };
     let (segments, title, _) = pane.scrollback_snapshot();
-    crate::daemon::scrollback::save(pane_id, &segments, title.as_deref());
+    if let Err(e) = crate::daemon::scrollback::save(pane_id, &segments, title.as_deref()) {
+        log::warn!("could not save pane {pane_id}'s scrollback: {e}");
+    }
     pane.kill();
 }
 
@@ -2715,5 +2769,52 @@ mod spawn_claim_tests {
             registry.get(76).is_none(),
             "an exited provisional pane was resurrected"
         );
+    }
+
+    #[test]
+    fn scheduled_snapshot_marks_generation_saved_only_after_write_succeeds() {
+        let p = pane(77);
+        let panes = vec![Arc::clone(&p)];
+        let mut marks = HashMap::new();
+        let mut attempts = 0usize;
+
+        // First pass fails: mark must NOT be recorded so the pane stays dirty.
+        flush_dirty_snapshots_with(&panes, &mut marks, |id, _, _| {
+            assert_eq!(id, 77);
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated snapshot write fault",
+            ))
+        });
+        assert_eq!(attempts, 1);
+        assert!(
+            !marks.contains_key(&77),
+            "a failed scheduled write must leave the pane dirty for retry"
+        );
+
+        // Second pass retries because the generation was not marked saved.
+        flush_dirty_snapshots_with(&panes, &mut marks, |id, _, _| {
+            assert_eq!(id, 77);
+            attempts += 1;
+            Ok(())
+        });
+        assert_eq!(attempts, 2);
+        let saved_mark = marks
+            .get(&77)
+            .copied()
+            .expect("successful write must record the saved generation");
+        assert_eq!(saved_mark, p.scrollback_mark());
+
+        // Third pass with unchanged generation skips writing.
+        flush_dirty_snapshots_with(&panes, &mut marks, |_, _, _| {
+            attempts += 1;
+            Ok(())
+        });
+        assert_eq!(
+            attempts, 2,
+            "an unchanged saved generation must not be written again"
+        );
+        p.kill();
     }
 }
