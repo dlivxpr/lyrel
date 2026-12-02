@@ -114,9 +114,9 @@ impl SettingsWindow {
                             BtnKind::Secondary,
                         )
                         .disabled(busy)
-                        .on_click(
-                            cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)),
-                        ),
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            crate::core::update::confirm_install_available(window, cx)
+                        })),
                     )
                 })
                 .into_any_element();
@@ -153,9 +153,9 @@ impl SettingsWindow {
                         BtnKind::Primary,
                     )
                     .disabled(busy)
-                    .on_click(
-                        cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)),
-                    ),
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        crate::core::update::confirm_install_available(window, cx)
+                    })),
                 )
                 .into_any_element();
             rows.push(
@@ -180,13 +180,15 @@ impl SettingsWindow {
         // already been dismissed.
         if let Some(upd) = status.available.clone().filter(|_| ready.is_none()) {
             let action = if upd.installable {
-                t(L10nKey::SettingsUpdateAndRelaunch)
+                t(L10nKey::SettingsUpdateInstallNow)
             } else {
                 t(L10nKey::SettingsUpdateViewRelease)
             };
             let control = kit::button("install-update", action, BtnKind::Primary)
                 .disabled(busy)
-                .on_click(cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)))
+                .on_click(cx.listener(|_, _, window, cx| {
+                    crate::core::update::confirm_install_available(window, cx)
+                }))
                 .into_any_element();
             rows.push(
                 self.settings_row(

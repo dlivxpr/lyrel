@@ -197,6 +197,7 @@ impl SettingsWindow {
         let tk = Tk::of(cx);
         let cfg = cx.global::<Config>();
         let link_url = cfg.link_url;
+        let external_link_policy = cfg.external_link_policy;
         let ssh_loopback_forward = cfg.ssh_loopback_forward;
         let scroll_mult = cfg.mouse_scroll_multiplier;
         let smooth_scroll = cfg.smooth_scroll;
@@ -217,6 +218,28 @@ impl SettingsWindow {
         let link_switch = self.settings_switch("term-link-url", link_url, cx, |this, on, _, cx| {
             this.set_link_url(on, cx)
         });
+        let external_link_policy_choice = self.settings_choice(
+            "term-external-link-policy",
+            &[
+                t(L10nKey::SettingsExternalLinkPolicyAskFirst),
+                t(L10nKey::SettingsExternalLinkPolicyAlways),
+                t(L10nKey::SettingsExternalLinkPolicyNever),
+            ],
+            match external_link_policy {
+                lyrel_core::core::config::ExternalLinkPolicy::AskFirst => 0,
+                lyrel_core::core::config::ExternalLinkPolicy::Always => 1,
+                lyrel_core::core::config::ExternalLinkPolicy::Never => 2,
+            },
+            cx,
+            |this, ix, _w, cx| {
+                let policy = match ix {
+                    0 => lyrel_core::core::config::ExternalLinkPolicy::AskFirst,
+                    1 => lyrel_core::core::config::ExternalLinkPolicy::Always,
+                    _ => lyrel_core::core::config::ExternalLinkPolicy::Never,
+                };
+                this.set_external_link_policy(policy, cx);
+            },
+        );
         let loopback_switch = self.settings_switch(
             "term-ssh-loopback-forward",
             ssh_loopback_forward,
@@ -387,6 +410,13 @@ impl SettingsWindow {
                             &[("modifier", LINK_MODIFIER_LABEL)],
                         ),
                         link_switch,
+                        cx,
+                    )
+                    .into_any_element(),
+                    self.settings_row(
+                        t(L10nKey::SettingsExternalLinkPolicy),
+                        t(L10nKey::SettingsExternalLinkPolicyDesc),
+                        external_link_policy_choice,
                         cx,
                     )
                     .into_any_element(),

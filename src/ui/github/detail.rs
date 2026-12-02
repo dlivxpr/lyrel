@@ -401,7 +401,14 @@ impl LyrelApp {
                     t(L10nKey::GitHubOpenOnGitHub),
                     cx,
                 )
-                .on_click(move |_, _window, cx| cx.open_url(&url)),
+                .on_click(move |_, window, cx| {
+                    lyrel_ui_base::external_link::open_external_link(
+                        &url,
+                        lyrel_ui_base::external_link::ExternalLinkSource::GitHub,
+                        window,
+                        cx,
+                    );
+                }),
             )
             .child(
                 div()
@@ -1036,7 +1043,14 @@ fn checks_section(
             row = row
                 .cursor_pointer()
                 .hover(|s| s.bg(gpui_kit::rgb(sf.hover)))
-                .on_click(move |_, _window, cx| cx.open_url(&url));
+                .on_click(move |_, window, cx| {
+                    lyrel_ui_base::external_link::open_external_link(
+                        &url,
+                        lyrel_ui_base::external_link::ExternalLinkSource::GitHub,
+                        window,
+                        cx,
+                    );
+                });
         }
         rows = rows.child(row);
     }
@@ -1346,7 +1360,14 @@ fn more_on_github(id: &'static str, url: String, cx: &gpui_kit::App) -> AnyEleme
         .text_size(rems(META))
         .text_color(cx.theme().link)
         .hover(|s| s.underline())
-        .on_click(move |_, _window, cx| cx.open_url(&url))
+        .on_click(move |_, window, cx| {
+            lyrel_ui_base::external_link::open_external_link(
+                &url,
+                lyrel_ui_base::external_link::ExternalLinkSource::GitHub,
+                window,
+                cx,
+            );
+        })
         .child(t(L10nKey::GitHubMoreOnGitHub))
         .child(Icon::new(IconName::ExternalLink).xsmall())
         .into_any_element()

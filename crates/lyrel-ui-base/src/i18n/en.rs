@@ -1345,6 +1345,27 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsLinks => "Links",
         L10nKey::DetectUrls => "Detect URLs",
         L10nKey::SettingsDetectUrlsDesc => "Underline links on hover; {modifier}-click opens them.",
+        L10nKey::SettingsExternalLinkPolicy => "Links that open apps",
+        L10nKey::SettingsExternalLinkPolicyDesc => {
+            "Choose how custom URL schemes (such as vscode:// or mailto:) are handled when clicked."
+        }
+        L10nKey::SettingsExternalLinkPolicyAskFirst => "Ask first",
+        L10nKey::SettingsExternalLinkPolicyAlways => "Always",
+        L10nKey::SettingsExternalLinkPolicyNever => "Never",
+        L10nKey::ExternalLinkPromptTitle => "Open external app for \"{scheme}:\"?",
+        L10nKey::ExternalLinkPromptDetail => {
+            "A link from {source} wants to open an external application:\n\n{url}"
+        }
+        L10nKey::ExternalLinkPromptOpen => "Open App",
+        L10nKey::ExternalLinkBlocked => {
+            "Blocked opening \"{scheme}:\" link (Links that open apps is set to Never)."
+        }
+        L10nKey::ExternalLinkSchemeBlocked => "Blocked opening unsupported \"{scheme}:\" link.",
+        L10nKey::ExternalLinkSourceTerminal => "a terminal pane",
+        L10nKey::ExternalLinkSourceMarkdown => "a Markdown document",
+        L10nKey::ExternalLinkSourcePdf => "a PDF document",
+        L10nKey::ExternalLinkSourceGitHub => "GitHub",
+        L10nKey::ExternalLinkSourceUi => "lyrel",
         L10nKey::ForwardSshLoopbackLinks => "Forward remote ports",
         L10nKey::SettingsForwardSshLoopbackLinksDesc => {
             "Open a remote pane's localhost links here."
@@ -1598,7 +1619,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsUpdateReadyNextLaunch => {
             "It will be installed the next time you start lyrel."
         }
-        L10nKey::SettingsUpdateInstallNow => "Install and relaunch",
+        L10nKey::SettingsUpdateInstallNow => "Install and restart",
         L10nKey::SettingsUpdateDiscard => "Discard",
         L10nKey::SettingsAutoDownload => "Download updates in the background",
         L10nKey::SettingsAutoDownloadDesc => {
@@ -1610,10 +1631,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::UpdateDialogTitle => "Update available",
         L10nKey::UpdateDialogDetail => {
-            "lyrel {version} is available — you're on {current}. Installing restarts the app; lyrel server keeps running, so your panes survive."
+            "lyrel {version} is available — you're on {current}. Installing restarts the app. Running sessions are kept when the protocol is compatible; if it is incompatible, you will be asked whether to keep or restart lyrel server."
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} is available — you're on {current}. Installing restarts the app and lyrel server: processes in your panes are ended, and your tabs and layout come back with fresh shells."
+            "lyrel {version} is available — you're on {current}. Installing restarts the app and lyrel server: running processes in your panes will end, and your tabs and layout will come back with fresh shells."
         }
         L10nKey::UpdateDialogDetailManual => {
             "lyrel {version} is available — you're on {current}. {hint}"
@@ -1696,6 +1717,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "theme duplicate edit colors folder yaml import background image wallpaper"
         }
         L10nKey::SettingsSearchDetectUrlsKeywords => "links hyperlink clickable open",
+        L10nKey::SettingsSearchExternalLinkPolicyKeywords => {
+            "external app protocol custom scheme url link mailto vscode"
+        }
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "fade unfocused inactive split pane focus opacity highlight active dimming"
         }

@@ -1639,8 +1639,7 @@ pub fn url_span_at(text: &str, col: usize) -> Option<(usize, usize, String)> {
     let mut token: String = chars[start..=end].iter().collect();
     trim_trailing_punct(&mut token);
 
-    const SCHEMES: [&str; 4] = ["https://", "http://", "file://", "ftp://"];
-    if let Some(off) = SCHEMES.iter().filter_map(|s| token.find(s)).min() {
+    if let Some(off) = find_url_scheme_offset(&token) {
         start += token[..off].chars().count();
         token.drain(..off);
         if let Some(bad) = token.find(|c| !is_url_char(c)) {
@@ -1648,6 +1647,9 @@ pub fn url_span_at(text: &str, col: usize) -> Option<(usize, usize, String)> {
         }
         truncate_at_unbalanced_close(&mut token);
         trim_trailing_punct(&mut token);
+        if !token_has_url_body(&token) {
+            return None;
+        }
         let end = start + token.chars().count() - 1;
         return (start..=end).contains(&col).then_some((start, end, token));
     }
@@ -1668,6 +1670,65 @@ pub fn url_span_at(text: &str, col: usize) -> Option<(usize, usize, String)> {
             .then(|| (start, end, format!("https://{token}")))
     } else {
         None
+    }
+}
+
+/// Finds the byte offset of a URL scheme (`<scheme>://` with RFC 3986 scheme of
+/// length >= 2, or `mailto:<local>@<domain>`) inside a whitespace-delimited token.
+fn find_url_scheme_offset(token: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+
+    // 1. Any RFC 3986 `<scheme>://` (handles https://, http://, file://, ftp://,
+    //    and custom app schemes such as vscode://, slack://, obsidian://).
+    let mut search_from = 0;
+    while let Some(rel) = token[search_from..].find("://") {
+        let sep = search_from + rel;
+        let prefix = &token[..sep];
+        let scheme_start = prefix
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .last()
+            .map(|(idx, _)| idx);
+        if let Some(s) = scheme_start {
+            let scheme = &token[s..sep];
+            if scheme.len() >= 2 && scheme.as_bytes()[0].is_ascii_alphabetic() {
+                best = Some(best.map_or(s, |prev| prev.min(s)));
+                break;
+            }
+        }
+        search_from = sep + 3;
+    }
+
+    // 2. `mailto:<local>@<domain>` (case-insensitive).
+    let lower = token.to_ascii_lowercase();
+    if let Some(pos) = lower.find("mailto:") {
+        let boundary_ok = pos == 0
+            || !token[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after = &token[pos + "mailto:".len()..];
+        let has_addr = after
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+        if boundary_ok && has_addr {
+            best = Some(best.map_or(pos, |prev| prev.min(pos)));
+        }
+    }
+
+    best
+}
+
+fn token_has_url_body(token: &str) -> bool {
+    if let Some(sep) = token.find("://") {
+        !token[sep + 3..].is_empty()
+    } else if token.len() > "mailto:".len()
+        && token[.."mailto:".len()].eq_ignore_ascii_case("mailto:")
+    {
+        token["mailto:".len()..].contains('@')
+    } else {
+        false
     }
 }
 

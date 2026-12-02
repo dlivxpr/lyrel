@@ -256,6 +256,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Terminal,
+            title: SettingsExternalLinkPolicy,
+            keywords: SettingsSearchExternalLinkPolicyKeywords,
+        },
+        SearchEntry {
+            section: Terminal,
             title: ForwardSshLoopbackLinks,
             keywords: SettingsSearchForwardSshLoopbackLinksKeywords,
         },
@@ -586,6 +591,7 @@ impl SearchEntry {
             L10nKey::SettingsCheckUpdatesOnLaunch => "check_for_updates",
             L10nKey::SettingsAutoDownload => "auto_download_updates",
             L10nKey::DetectUrls => "link_url",
+            L10nKey::SettingsExternalLinkPolicy => "external_link_policy",
             L10nKey::ForwardSshLoopbackLinks => "ssh_loopback_forward",
             L10nKey::SettingsVerifyHostKeys => "verify_host_keys",
             L10nKey::WarnBeforeClosing => "ssh_warn_on_close",
@@ -708,6 +714,7 @@ impl SearchEntry {
             L10nKey::SettingsAutoDownload => t(L10nKey::SettingsAutoDownloadDesc),
             L10nKey::SettingsPerPaneHistory => t(L10nKey::SettingsPerPaneHistoryDescription),
             L10nKey::DetectUrls => t(L10nKey::SettingsDetectUrlsDesc),
+            L10nKey::SettingsExternalLinkPolicy => t(L10nKey::SettingsExternalLinkPolicyDesc),
             L10nKey::ForwardSshLoopbackLinks => t(L10nKey::SettingsForwardSshLoopbackLinksDesc),
             L10nKey::OpenFilesWith => t(L10nKey::SettingsOpenFilesModeDesc),
             _ => "",
@@ -847,6 +854,9 @@ impl SearchEntry {
                 cfg.auto_download_updates != defaults.auto_download_updates
             }
             L10nKey::DetectUrls => cfg.link_url != defaults.link_url,
+            L10nKey::SettingsExternalLinkPolicy => {
+                cfg.external_link_policy != defaults.external_link_policy
+            }
             L10nKey::ForwardSshLoopbackLinks => {
                 cfg.ssh_loopback_forward != defaults.ssh_loopback_forward
             }
