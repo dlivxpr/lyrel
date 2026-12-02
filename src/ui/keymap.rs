@@ -813,6 +813,14 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("OpenScrollbackInEditor", ""),
         ("ClearPaneScreen", ""),
         ("RestartPaneShell", ""),
+        (
+            "JumpToPreviousPrompt",
+            per_platform("secondary-up", "ctrl-shift-up"),
+        ),
+        (
+            "JumpToNextPrompt",
+            per_platform("secondary-down", "ctrl-shift-down"),
+        ),
         // Ctrl+Tab opens the most-recently-used switcher (a quick tap lands
         // on the tab you were just in); these step to the neighbouring tab
         // in strip order with no popup (#867). ⌘⇧] / ⌘⇧[ is iTerm2's and
@@ -1231,6 +1239,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "RestartPaneShell" => (
             CommandGroup::Terminal,
             t(L10nKey::PaneRestartShell).to_string(),
+        ),
+        "JumpToPreviousPrompt" => (
+            CommandGroup::Terminal,
+            t(L10nKey::CmdJumpToPreviousPrompt).to_string(),
+        ),
+        "JumpToNextPrompt" => (
+            CommandGroup::Terminal,
+            t(L10nKey::CmdJumpToNextPrompt).to_string(),
         ),
         "FocusNextPane" => (CommandGroup::TabsPanes, t(L10nKey::CmdNextPane).to_string()),
         "FocusPrevPane" => (
@@ -2164,7 +2180,9 @@ pub(crate) fn action_context(action: &str) -> Option<&'static str> {
         // `alt_screen` is declared by the pane whenever a full-screen program
         // owns the grid, so this binding is simply absent there and Ctrl+V
         // carries on to the PTY as SYN (#677).
-        "AlternatePaste" => Some("Terminal && !alt_screen"),
+        "AlternatePaste" | "JumpToPreviousPrompt" | "JumpToNextPrompt" => {
+            Some("Terminal && !alt_screen")
+        }
         "ScmCommit" | "ScmCommitAmend" => Some("ScmCommit"),
         "EditorGoToSymbol"
         | "EditorNavigateBack"
@@ -2458,6 +2476,10 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "OpenScrollbackInEditor" => load_binding(keystroke, OpenScrollbackInEditor, None, cx),
         "ClearPaneScreen" => load_binding(keystroke, ClearPaneScreen, None, cx),
         "RestartPaneShell" => load_binding(keystroke, RestartPaneShell, None, cx),
+        "JumpToPreviousPrompt" => {
+            load_binding(keystroke, JumpToPreviousPrompt, action_context(action), cx)
+        }
+        "JumpToNextPrompt" => load_binding(keystroke, JumpToNextPrompt, action_context(action), cx),
         "FocusNextPane" => load_binding(keystroke, FocusNextPane, None, cx),
         "FocusPrevPane" => load_binding(keystroke, FocusPrevPane, None, cx),
         "FocusPaneLeft" => load_binding(keystroke, FocusPaneLeft, None, cx),

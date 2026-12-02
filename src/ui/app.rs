@@ -5601,6 +5601,20 @@ impl LyrelApp {
                 }
             }
             RestartPaneShell => self.restart_pane_shell(window, cx),
+            JumpToPreviousPrompt => {
+                if let Some(view) = self.focused_leaf(window, cx) {
+                    view.update(cx, |view, cx| {
+                        view.jump_to_previous_prompt(cx);
+                    });
+                }
+            }
+            JumpToNextPrompt => {
+                if let Some(view) = self.focused_leaf(window, cx) {
+                    view.update(cx, |view, cx| {
+                        view.jump_to_next_prompt(cx);
+                    });
+                }
+            }
             ClosePane => self.close_pane(window, cx),
             NextPane => self.cycle_pane(true, window, cx),
             PrevPane => self.cycle_pane(false, window, cx),

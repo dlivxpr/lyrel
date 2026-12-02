@@ -390,11 +390,18 @@ impl FrameReader {
                                         .grid
                                         .history_size()
                                         .saturating_sub(history_at_confirmed);
-                                    crate::prompt_reflow::revert_conpty(
-                                        &mut term, confirmed, scrolled,
+                                    crate::prompt_marks::revert_conpty_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        confirmed,
+                                        scrolled,
                                     );
                                 } else {
-                                    term.resize(confirmed);
+                                    crate::prompt_marks::resize_raw_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        confirmed,
+                                    );
                                 }
                             }
                         }
@@ -408,6 +415,7 @@ impl FrameReader {
                                     keyboard: &mut keyboard,
                                     history_limit: Some(&proxy.parse_state.history_limit),
                                     presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                     glyph: Some(crate::glyph::GlyphApply {
                                         store: &proxy.parse_state.glyphs,
                                         authority: &proxy.parse_state.glyph_authority,
@@ -435,9 +443,24 @@ impl FrameReader {
                                             }
                                         }
                                         ReaderCut::Command(mark) => {
-                                            command_cursor.apply(term, mark)
+                                            command_cursor.apply(term, mark);
+                                            if matches!(mark, CommandMark::Started) {
+                                                proxy
+                                                    .parse_state
+                                                    .prompt_marks
+                                                    .lock()
+                                                    .unwrap()
+                                                    .record_command_start();
+                                            }
                                         }
-                                        ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                        ReaderCut::Prompt(mark) => {
+                                            prompt_break.apply(term, mark);
+                                            record_prompt_cut(
+                                                term,
+                                                &proxy.parse_state.prompt_marks,
+                                                mark,
+                                            );
+                                        }
                                         ReaderCut::RetireTitle => term.set_title(None),
                                         ReaderCut::KeyboardBoundary | ReaderCut::PointerReset => {}
                                     }
@@ -613,8 +636,9 @@ impl FrameReader {
                                     let hold_redraw = !replaying_state
                                         && geometry_changed
                                         && (has_agent || alt_screen);
-                                    let delta = crate::prompt_reflow::resize(
+                                    let delta = crate::prompt_marks::resize_with_marks(
                                         &mut term,
+                                        &proxy.parse_state.prompt_marks,
                                         sz,
                                         shell_redraws,
                                         conpty,
@@ -631,7 +655,13 @@ impl FrameReader {
                                     grid_is_reverted,
                                 } => {
                                     if grid_is_reverted {
-                                        crate::prompt_reflow::resize(&mut term, sz, false, conpty);
+                                        crate::prompt_marks::resize_with_marks(
+                                            &mut term,
+                                            &proxy.parse_state.prompt_marks,
+                                            sz,
+                                            false,
+                                            conpty,
+                                        );
                                     }
                                     (false, false)
                                 }
@@ -648,8 +678,9 @@ impl FrameReader {
                                     let grid_matches =
                                         (term.columns(), term.screen_lines()) == (sz.cols, sz.rows);
                                     if was_reverted || !grid_matches {
-                                        let delta = crate::prompt_reflow::resize(
+                                        let delta = crate::prompt_marks::resize_with_marks(
                                             &mut term,
+                                            &proxy.parse_state.prompt_marks,
                                             sz,
                                             shell_redraws,
                                             conpty,
@@ -712,6 +743,7 @@ impl FrameReader {
                                 keyboard: &mut keyboard,
                                 history_limit: Some(&proxy.parse_state.history_limit),
                                 presentation: Some(&proxy.parse_state.presentation),
+                                prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                 // Replayed glyph bodies are not authority: their
                                 // original bytes may have been trimmed, rejected,
                                 // or written by an older daemon that never owned
@@ -723,8 +755,21 @@ impl FrameReader {
                             &bytes,
                             cuts,
                             |term, cut| match cut {
-                                ReaderCut::Command(mark) => command_cursor.apply(term, mark),
-                                ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                ReaderCut::Command(mark) => {
+                                    command_cursor.apply(term, mark);
+                                    if matches!(mark, CommandMark::Started) {
+                                        proxy
+                                            .parse_state
+                                            .prompt_marks
+                                            .lock()
+                                            .unwrap()
+                                            .record_command_start();
+                                    }
+                                }
+                                ReaderCut::Prompt(mark) => {
+                                    prompt_break.apply(term, mark);
+                                    record_prompt_cut(term, &proxy.parse_state.prompt_marks, mark);
+                                }
                                 ReaderCut::RetireTitle => term.set_title(None),
                                 ReaderCut::Parked(_) | ReaderCut::PointerReset => {}
                                 ReaderCut::KeyboardBoundary => {}
@@ -773,6 +818,7 @@ impl FrameReader {
                             facts.cursor = None;
                             facts.resize_hold_until = None;
                         }
+                        proxy.parse_state.prompt_marks.lock().unwrap().clear();
                         last_seq = Some(cp.checkpoint_seq);
                         last_output_seq.store(cp.checkpoint_seq, Ordering::Release);
                         let conpty = local_conpty.load(Ordering::Relaxed);
@@ -784,7 +830,13 @@ impl FrameReader {
                                     return false;
                                 }
                                 let new_size = TermSize::new(ws.cols as usize, ws.rows as usize);
-                                crate::prompt_reflow::resize(&mut term, new_size, false, conpty);
+                                crate::prompt_marks::resize_with_marks(
+                                    &mut term,
+                                    &proxy.parse_state.prompt_marks,
+                                    new_size,
+                                    false,
+                                    conpty,
+                                );
                                 let mut facts = proxy.parse_state.presentation.lock().unwrap();
                                 facts.cursor = None;
                                 facts.resize(term.columns());
@@ -812,6 +864,7 @@ impl FrameReader {
                                     keyboard: &mut keyboard,
                                     history_limit: Some(&proxy.parse_state.history_limit),
                                     presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                     glyph: None,
                                     colors: None,
                                     quit: &quit,
@@ -819,8 +872,25 @@ impl FrameReader {
                                 bytes,
                                 cuts,
                                 |term, cut| match cut {
-                                    ReaderCut::Command(mark) => command_cursor.apply(term, mark),
-                                    ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                    ReaderCut::Command(mark) => {
+                                        command_cursor.apply(term, mark);
+                                        if matches!(mark, CommandMark::Started) {
+                                            proxy
+                                                .parse_state
+                                                .prompt_marks
+                                                .lock()
+                                                .unwrap()
+                                                .record_command_start();
+                                        }
+                                    }
+                                    ReaderCut::Prompt(mark) => {
+                                        prompt_break.apply(term, mark);
+                                        record_prompt_cut(
+                                            term,
+                                            &proxy.parse_state.prompt_marks,
+                                            mark,
+                                        );
+                                    }
                                     ReaderCut::RetireTitle => term.set_title(None),
                                     ReaderCut::Parked(_)
                                     | ReaderCut::PointerReset
@@ -916,7 +986,7 @@ impl FrameReader {
                         } else {
                             let fill = history_fill.take().unwrap();
                             let conpty = local_conpty.load(Ordering::Relaxed);
-                            let Some((rebuilt, rebuilt_processor, rebuilt_keyboard)) =
+                            let Some((rebuilt, rebuilt_processor, rebuilt_keyboard, rebuilt_marks)) =
                                 rebuild_with_history(&term, &proxy, &quit, fill, conpty)
                             else {
                                 return;
@@ -940,6 +1010,7 @@ impl FrameReader {
                                     );
                                 }
                                 *grid = rebuilt;
+                                *proxy.parse_state.prompt_marks.lock().unwrap() = rebuilt_marks;
                                 proxy
                                     .parse_state
                                     .presentation
@@ -1099,8 +1170,12 @@ impl FrameReader {
                                 if (term.columns(), term.screen_lines())
                                     != (new_size.cols, new_size.rows)
                                 {
-                                    crate::prompt_reflow::resize(
-                                        &mut term, new_size, false, conpty,
+                                    crate::prompt_marks::resize_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        new_size,
+                                        false,
+                                        conpty,
                                     );
                                     let mut facts = proxy.parse_state.presentation.lock().unwrap();
                                     facts.cursor = None;
@@ -1120,6 +1195,7 @@ impl FrameReader {
                                     keyboard: &mut keyboard,
                                     history_limit: Some(&proxy.parse_state.history_limit),
                                     presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                     glyph: None,
                                     colors: None,
                                     quit: &quit,
@@ -1127,8 +1203,25 @@ impl FrameReader {
                                 &seg.bytes,
                                 cuts,
                                 |term, cut| match cut {
-                                    ReaderCut::Command(mark) => command_cursor.apply(term, mark),
-                                    ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                    ReaderCut::Command(mark) => {
+                                        command_cursor.apply(term, mark);
+                                        if matches!(mark, CommandMark::Started) {
+                                            proxy
+                                                .parse_state
+                                                .prompt_marks
+                                                .lock()
+                                                .unwrap()
+                                                .record_command_start();
+                                        }
+                                    }
+                                    ReaderCut::Prompt(mark) => {
+                                        prompt_break.apply(term, mark);
+                                        record_prompt_cut(
+                                            term,
+                                            &proxy.parse_state.prompt_marks,
+                                            mark,
+                                        );
+                                    }
                                     ReaderCut::RetireTitle => term.set_title(None),
                                     ReaderCut::Parked(_)
                                     | ReaderCut::PointerReset
@@ -1470,8 +1563,13 @@ impl FrameReader {
                             && !term.mode().contains(Mode::ALT_SCREEN))
                         .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
                         let history_at_confirmed = term.grid.history_size();
-                        let delta =
-                            crate::prompt_reflow::resize(&mut term, spec_size, false, conpty);
+                        let delta = crate::prompt_marks::resize_with_marks(
+                            &mut term,
+                            &proxy.parse_state.prompt_marks,
+                            spec_size,
+                            false,
+                            conpty,
+                        );
                         rec.finish_restore_after_output(prompt_rows_up, history_at_confirmed);
                         let mut facts = proxy.parse_state.presentation.lock().unwrap();
                         facts.cursor = None;
@@ -1719,6 +1817,18 @@ const MAX_LOCKED_FEED: usize = 64 * 1024;
 /// the processor and keyboard stacks, the bridge options, and the retirement
 /// flag that cancels the feed. Grouped so `feed_grid` stops threading nine
 /// positional arguments through every slice.
+fn record_prompt_cut(
+    term: &Crosswords<EventProxy>,
+    prompt_marks: &Mutex<crate::prompt_marks::PromptMarkIndex>,
+    mark: PromptMark,
+) {
+    let mut marks = prompt_marks.lock().unwrap();
+    match mark {
+        PromptMark::Opened => marks.record_prompt_open(term),
+        PromptMark::Ready => marks.record_prompt_ready(term),
+    }
+}
+
 struct FeedSession<'a, T: EventListener + Clone> {
     term: &'a FairMutex<Crosswords<T>>,
     proxy: &'a T,
@@ -1726,6 +1836,7 @@ struct FeedSession<'a, T: EventListener + Clone> {
     keyboard: &'a mut KeyboardStacks,
     history_limit: Option<&'a AtomicUsize>,
     presentation: Option<&'a Mutex<crate::presentation::ParsePresentation>>,
+    prompt_marks: Option<&'a Mutex<crate::prompt_marks::PromptMarkIndex>>,
     glyph: Option<crate::glyph::GlyphApply<'a>>,
     colors: Option<&'a Mutex<lyrel_core::core::pane_colors::PaneColors>>,
     quit: &'a AtomicBool,
@@ -1760,6 +1871,7 @@ fn feed_grid<T: EventListener + Clone>(
         keyboard,
         history_limit,
         presentation,
+        prompt_marks,
         glyph,
         colors,
         quit,
@@ -1793,6 +1905,7 @@ fn feed_grid<T: EventListener + Clone>(
                     (*history_limit).map(|limit| limit.load(Ordering::Relaxed)),
                 )
                 .with_presentation(*presentation)
+                .with_prompt_marks(*prompt_marks)
                 .with_glyph(*glyph)
                 .with_colors(*colors);
                 processor.advance(&mut bridge, &bytes[at..end]);
@@ -1841,7 +1954,12 @@ fn rebuild_with_history(
     quit: &AtomicBool,
     fill: HistoryFillState,
     conpty: bool,
-) -> Option<(Crosswords<EventProxy>, Processor, KeyboardStacks)> {
+) -> Option<(
+    Crosswords<EventProxy>,
+    Processor,
+    KeyboardStacks,
+    crate::prompt_marks::PromptMarkIndex,
+)> {
     let (default_cursor_shape, history_limit) = {
         let grid = live_term.lock();
         if quit.load(Ordering::SeqCst) {
@@ -1874,6 +1992,7 @@ fn rebuild_with_history(
     let mut command_tok = OscTokenizer::new(&[b"133"]);
     let mut command_cursor = CommandCursorStyle::default();
     let mut prompt_break = PromptBreak::default();
+    let prompt_marks = Mutex::new(crate::prompt_marks::PromptMarkIndex::default());
     let mut title_tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
     let mut title_life = TitleLifetime::default();
     let mut current_size = start_ws;
@@ -1889,7 +2008,8 @@ fn rebuild_with_history(
         for (off, cut) in cuts {
             if at < off {
                 let mut bridge =
-                    ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit));
+                    ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit))
+                        .with_prompt_marks(Some(&prompt_marks));
                 processor.advance(&mut bridge, &bytes[at..off]);
                 at = off;
             }
@@ -1899,8 +2019,14 @@ fn rebuild_with_history(
                         rebuilt.end_sync_update();
                     }
                     command_cursor.apply(rebuilt, mark);
+                    if matches!(mark, CommandMark::Started) {
+                        prompt_marks.lock().unwrap().record_command_start();
+                    }
                 }
-                ReaderCut::Prompt(mark) => prompt_break.apply(rebuilt, mark),
+                ReaderCut::Prompt(mark) => {
+                    prompt_break.apply(rebuilt, mark);
+                    record_prompt_cut(rebuilt, &prompt_marks, mark);
+                }
                 ReaderCut::RetireTitle => {
                     rebuilt.end_sync_update();
                     rebuilt.set_title(None);
@@ -1913,7 +2039,8 @@ fn rebuild_with_history(
         }
         if at < bytes.len() {
             let mut bridge =
-                ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit));
+                ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit))
+                    .with_prompt_marks(Some(&prompt_marks));
             processor.advance(&mut bridge, &bytes[at..]);
         }
     };
@@ -1929,8 +2056,9 @@ fn rebuild_with_history(
         }
         for seg in &page.segments {
             if seg.size != current_size {
-                crate::prompt_reflow::resize(
+                crate::prompt_marks::resize_with_marks(
                     &mut rebuilt,
+                    &prompt_marks,
                     TermSize::new(seg.size.cols as usize, seg.size.rows as usize),
                     false,
                     conpty,
@@ -1946,8 +2074,9 @@ fn rebuild_with_history(
             return None;
         }
         if seg.size != current_size {
-            crate::prompt_reflow::resize(
+            crate::prompt_marks::resize_with_marks(
                 &mut rebuilt,
+                &prompt_marks,
                 TermSize::new(seg.size.cols as usize, seg.size.rows as usize),
                 false,
                 conpty,
@@ -1957,8 +2086,9 @@ fn rebuild_with_history(
         feed_bytes(&mut rebuilt, &seg.bytes);
     }
     if fill.checkpoint_size != current_size {
-        crate::prompt_reflow::resize(
+        crate::prompt_marks::resize_with_marks(
             &mut rebuilt,
+            &prompt_marks,
             TermSize::new(
                 fill.checkpoint_size.cols as usize,
                 fill.checkpoint_size.rows as usize,
@@ -1976,8 +2106,9 @@ fn rebuild_with_history(
         match event {
             LiveFillEvent::Size(ws) => {
                 if *ws != current_size {
-                    crate::prompt_reflow::resize(
+                    crate::prompt_marks::resize_with_marks(
                         &mut rebuilt,
+                        &prompt_marks,
                         TermSize::new(ws.cols as usize, ws.rows as usize),
                         false,
                         conpty,
@@ -1992,7 +2123,12 @@ fn rebuild_with_history(
     }
     rebuilt.end_sync_update();
     proxy.parse_state.replaying.store(false, Ordering::Relaxed);
-    Some((rebuilt, processor, keyboard))
+    Some((
+        rebuilt,
+        processor,
+        keyboard,
+        prompt_marks.into_inner().unwrap(),
+    ))
 }
 
 #[cfg(test)]
@@ -2005,6 +2141,8 @@ mod osc_tests;
 mod parked_cursor_tests;
 #[cfg(test)]
 mod pointer_tests;
+#[cfg(test)]
+mod prompt_jump_tests;
 #[cfg(all(test, unix))]
 mod query_tests;
 #[cfg(test)]

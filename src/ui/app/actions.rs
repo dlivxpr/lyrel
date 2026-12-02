@@ -126,6 +126,20 @@ impl LyrelApp {
                 this.restart_pane_shell(window, cx)
             }),
         )
+        .on_action(cx.listener(|this, _: &JumpToPreviousPrompt, window, cx| {
+            if let Some(view) = this.focused_leaf(window, cx) {
+                view.update(cx, |view, cx| {
+                    view.jump_to_previous_prompt(cx);
+                });
+            }
+        }))
+        .on_action(cx.listener(|this, _: &JumpToNextPrompt, window, cx| {
+            if let Some(view) = this.focused_leaf(window, cx) {
+                view.update(cx, |view, cx| {
+                    view.jump_to_next_prompt(cx);
+                });
+            }
+        }))
         .on_action(
             cx.listener(|this, _: &FocusNextPane, window, cx| this.cycle_pane(true, window, cx)),
         )

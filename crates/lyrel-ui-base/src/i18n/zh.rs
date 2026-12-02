@@ -3492,6 +3492,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdFocusPaneDown => "聚焦下方窗格",
         L10nKey::CmdNavigateFocusBack => "焦点后退",
         L10nKey::CmdNavigateFocusForward => "焦点前进",
+        L10nKey::CmdJumpToPreviousPrompt => "跳转到上一个提示符",
+        L10nKey::CmdJumpToNextPrompt => "跳转到下一个提示符",
         L10nKey::CmdResizePaneLeft => "向左调整窗格",
         L10nKey::CmdResizePaneRight => "向右调整窗格",
         L10nKey::CmdResizePaneUp => "向上调整窗格",

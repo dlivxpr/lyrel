@@ -72,6 +72,7 @@ pub struct ParseBridge<'a, T: EventListener> {
     keyboard: &'a mut KeyboardStacks,
     history_limit: Option<usize>,
     presentation: Option<&'a std::sync::Mutex<super::presentation::ParsePresentation>>,
+    prompt_marks: Option<&'a std::sync::Mutex<super::prompt_marks::PromptMarkIndex>>,
     /// Daemon-accepted glyph bodies and the negotiated endpoint authority.
     /// `None` for bridges that are not a live rendering consumer.
     glyph: Option<super::glyph::GlyphApply<'a>>,
@@ -94,9 +95,18 @@ impl<'a, T: EventListener> ParseBridge<'a, T> {
             keyboard,
             history_limit,
             presentation: None,
+            prompt_marks: None,
             glyph: None,
             colors: None,
         }
+    }
+
+    pub fn with_prompt_marks(
+        mut self,
+        prompt_marks: Option<&'a std::sync::Mutex<super::prompt_marks::PromptMarkIndex>>,
+    ) -> Self {
+        self.prompt_marks = prompt_marks;
+        self
     }
 
     pub fn with_colors(
@@ -355,9 +365,19 @@ impl<T: EventListener> Handler for ParseBridge<'_, T> {
 
     fn clear_screen(&mut self, mode: ClearMode) {
         let clears_history = matches!(mode, ClearMode::Saved);
+        let old_live = clears_history.then(|| super::reading::live_start(self.inner));
         self.inner.clear_screen(mode);
-        if clears_history && let Some(presentation) = self.presentation {
-            presentation.lock().unwrap().invalidate_reading();
+        if let Some(old_live) = old_live {
+            if let Some(presentation) = self.presentation {
+                presentation.lock().unwrap().invalidate_reading();
+            }
+            if let Some(prompt_marks) = self.prompt_marks {
+                let new_live = super::reading::live_start(self.inner);
+                prompt_marks
+                    .lock()
+                    .unwrap()
+                    .clear_scrollback(old_live, new_live);
+            }
         }
     }
 
@@ -393,6 +413,9 @@ impl<T: EventListener> Handler for ParseBridge<'_, T> {
             // A full reset releases any application pointer claim with the
             // rest of the emulator state.
             facts.set_pointer(None);
+        }
+        if let Some(prompt_marks) = self.prompt_marks {
+            prompt_marks.lock().unwrap().clear();
         }
         if let Some(limit) = self.history_limit {
             self.inner.grid.update_history(limit);

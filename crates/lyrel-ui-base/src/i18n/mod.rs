@@ -3101,6 +3101,8 @@ l10n_keys! {
     CmdFocusPaneDown,
     CmdNavigateFocusBack,
     CmdNavigateFocusForward,
+    CmdJumpToPreviousPrompt,
+    CmdJumpToNextPrompt,
     CmdResizePaneLeft,
     CmdResizePaneRight,
     CmdResizePaneUp,

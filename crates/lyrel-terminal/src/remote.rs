@@ -136,6 +136,8 @@ struct ParseState {
     history_limit: AtomicUsize,
     /// Cursor compensation and copy tab stops, sampled under the VT guard.
     presentation: Mutex<super::presentation::ParsePresentation>,
+    /// Reflow-safe OSC 133 prompt mark index, always locked after `term`.
+    prompt_marks: Mutex<super::prompt_marks::PromptMarkIndex>,
     /// Derived picture of the daemon-accepted glossary for this pane.
     glyphs: std::sync::Arc<super::glyph::GlyphStore>,
     /// The negotiated endpoint advertises the daemon-owned glossary. Without
@@ -907,6 +909,7 @@ impl RemoteTerminal {
                 replaying: AtomicBool::new(false),
                 history_limit: AtomicUsize::new(user_config.scrollback_limit),
                 presentation: Mutex::new(presentation),
+                prompt_marks: Mutex::new(super::prompt_marks::PromptMarkIndex::default()),
                 glyphs: Arc::new(super::glyph::GlyphStore::new()),
                 glyph_authority: AtomicBool::new(glyph_authority),
                 glyph_state: AtomicBool::new(glyph_state),
@@ -1139,7 +1142,64 @@ impl RemoteTerminal {
             .lock()
             .unwrap()
             .invalidate_reading();
+        {
+            let mut marks = self.proxy.parse_state.prompt_marks.lock().unwrap();
+            if history {
+                marks.clear();
+            } else {
+                marks.clear_active_screen(history_origin);
+            }
+        }
         false
+    }
+
+    /// Snapshot of all surviving prompt marks in absolute GUI-mirror rows.
+    pub fn prompt_marks_snapshot(&self) -> Vec<i64> {
+        let term = self.term.lock();
+        self.proxy
+            .parse_state
+            .prompt_marks
+            .lock()
+            .unwrap()
+            .marks(&term)
+            .to_vec()
+    }
+
+    /// Computes the target absolute row for a prompt jump while `term` is
+    /// already locked by the caller.
+    pub(crate) fn prompt_jump_target(
+        &self,
+        term: &Crosswords<EventProxy>,
+        previous: bool,
+    ) -> Option<i64> {
+        let mut marks = self.proxy.parse_state.prompt_marks.lock().unwrap();
+        if previous {
+            marks.previous_prompt(term)
+        } else {
+            marks.next_prompt(term)
+        }
+    }
+
+    /// Scrolls the terminal grid directly to the previous or next prompt mark.
+    /// Returns `true` when the viewport moved.
+    pub fn jump_to_prompt_direction(&self, previous: bool) -> bool {
+        let mut term = self.term.lock();
+        if term.mode().contains(Mode::ALT_SCREEN) {
+            return false;
+        }
+        let Some(target) = self.prompt_jump_target(&term, previous) else {
+            return false;
+        };
+        let live = super::reading::live_start(&term);
+        let desired = (live - target).clamp(0, term.grid.history_size() as i64) as usize;
+        let current = term.display_offset();
+        if desired == current {
+            return false;
+        }
+        term.scroll_display(rio_vt::crosswords::grid::Scroll::Delta(
+            desired as i32 - current as i32,
+        ));
+        true
     }
 
     /// Returns whether a quiet grid reconciliation needs a follow-up frame.

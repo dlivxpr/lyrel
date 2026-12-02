@@ -1955,6 +1955,48 @@ impl TerminalView {
         self.step_match(direction, cx);
     }
 
+    /// Scrolls the viewport to the previous OSC 133 prompt mark, returning
+    /// `true` if the viewport moved.
+    pub fn jump_to_previous_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.jump_to_prompt_mark(true, cx)
+    }
+
+    /// Scrolls the viewport to the next OSC 133 prompt mark, returning `true`
+    /// if the viewport moved.
+    pub fn jump_to_next_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.jump_to_prompt_mark(false, cx)
+    }
+
+    fn jump_to_prompt_mark(&mut self, previous: bool, cx: &mut Context<Self>) -> bool {
+        self.selection_scroll.cancel_animation();
+        let moved = {
+            let mut term = self.terminal.term.lock();
+            if term.mode().contains(Mode::ALT_SCREEN) {
+                false
+            } else if let Some(target) = self.terminal.prompt_jump_target(&term, previous) {
+                let live = super::reading::live_start(&term);
+                let desired = (live - target).clamp(0, term.grid.history_size() as i64) as usize;
+                let current = term.display_offset();
+                if desired == current {
+                    false
+                } else {
+                    term.scroll_display(rio_vt::crosswords::grid::Scroll::Delta(
+                        desired as i32 - current as i32,
+                    ));
+                    self.selection_scroll.did_scroll(&term, &self.terminal);
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if moved {
+            self.terminal.viewport_reporter().report();
+            cx.notify();
+        }
+        moved
+    }
+
     /// Plain text of the retained buffer, including history and soft-wrapped
     /// Unicode graphemes. Reading it does not alter selection or scroll offset.
     pub fn scrollback_text(&self) -> String {
