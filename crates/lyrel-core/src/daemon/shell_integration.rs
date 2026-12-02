@@ -946,7 +946,7 @@ fn setup_powershell() -> Option<Injection> {
             "-NoLogo".to_string(),
             "-NoExit".to_string(),
             "-EncodedCommand".to_string(),
-            powershell_encoded_command(POWERSHELL_INTEGRATION),
+            powershell_encoded_command(&remote::compact_powershell(POWERSHELL_INTEGRATION)),
         ],
         replaces_argv: false,
         dir: None,
@@ -1757,7 +1757,7 @@ pub mod remote {
     /// one on the command line — and the commentary is half of it. The script
     /// has no here-strings and no string that breaks onto a line starting
     /// with `#`, so such a line is always a comment.
-    fn compact_powershell(script: &str) -> String {
+    pub(super) fn compact_powershell(script: &str) -> String {
         let mut out = String::with_capacity(script.len());
         for line in script.lines().map(str::trim) {
             if !line.is_empty() && !line.starts_with('#') {
@@ -3960,7 +3960,15 @@ builtin printf '\e]777;version;%s.%s\a' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1
                 .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'='),
             "encoded command must be pure base64"
         );
-        assert_eq!(decode_utf16le_base64(b64), POWERSHELL_INTEGRATION);
+        assert_eq!(
+            decode_utf16le_base64(b64),
+            remote::compact_powershell(POWERSHELL_INTEGRATION)
+        );
+        assert!(
+            b64.len() < 30_000,
+            "encoded PowerShell command ({} chars) must stay well below Win32 CreateProcessW's 32767-char limit",
+            b64.len()
+        );
         assert!(inj.env.is_empty());
         assert!(inj.dir.is_none());
         assert!(!inj.replaces_argv);

@@ -821,6 +821,8 @@ if (idx !== -1 && args[idx + 1]) {{
     )
     .unwrap();
 
+    let canonical_project_dir =
+        std::fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
     inst.write_rules(&format!(
         r#"
 version = 1
@@ -842,7 +844,7 @@ takes_value = true
 action = "drop"
 sensitive = true
 "#,
-        toml_escaped(&project_dir)
+        toml_escaped(&canonical_project_dir)
     ));
 
     let daemon1 = inst.start_with_extra_path(Some(&bin_dir));
