@@ -373,26 +373,12 @@ impl CommandKind {
         })
     }
 
-    pub(crate) fn key_spec(&self, cx: &App) -> Option<String> {
+    /// The keymap action name that owns this command's configurable shortcut,
+    /// when this row corresponds to a rebindable action in `ui::keymap`.
+    pub(crate) fn keymap_action(&self) -> Option<&'static str> {
         use CommandKind::*;
-        let inline =
-            |spec: &str| -> Option<String> { cfg!(target_os = "macos").then(|| spec.to_string()) };
-        match self {
-            CopyText => return inline("secondary-c"),
-            CutText => return inline("secondary-x"),
-            PasteText => return inline("secondary-v"),
-            SelectAllText => return inline("secondary-a"),
-            // A fixed `CodeEditor` binding, not one of the keymap's slots.
-            EditorJoinLines => return inline("ctrl-j"),
-            LaunchAgent(agent) => {
-                return crate::ui::keymap::effective_key(
-                    crate::ui::agent_launch::launch_action_name(*agent),
-                    cx,
-                );
-            }
-            _ => {}
-        }
         let action = match self {
+            LaunchAgent(agent) => crate::ui::agent_launch::launch_action_name(*agent),
             NewTab => "NewTab",
             NewWorkspace => "NewWorkspace",
             RenameWorkspace => "RenameWorkspace",
@@ -490,7 +476,6 @@ impl CommandKind {
             EditorTransformLowercase => "EditorTransformLowercase",
             EditorTransformTitleCase => "EditorTransformTitleCase",
             EditorTrimTrailingWhitespace => "EditorTrimTrailingWhitespace",
-            EditorJoinLines => "EditorJoinLines",
             EditorRemoveSurroundingBrackets => "EditorRemoveSurroundingBrackets",
             EditorGoToSymbol => "EditorGoToSymbol",
             EditorToggleWorkspaceLsp => "EditorToggleWorkspaceLsp",
@@ -515,10 +500,11 @@ impl CommandKind {
             OpenBranchPicker => "ScmCheckoutBranch",
             ToggleDiffViewMode => "ToggleDiffViewMode",
             QuickOpenFile => "QuickOpenFile",
-            CopyText
-            | CutText
-            | PasteText
+            CopyText => "CopyText",
+            PasteText => "PasteText",
+            CutText
             | SelectAllText
+            | EditorJoinLines
             | SendSelectionToAgent
             | SendGitDiffToAgent
             | NewGroup
@@ -543,9 +529,25 @@ impl CommandKind {
             | OpenShell(_)
             | SaveSshSessionAsHost
             | QuickConnect(_)
-            | SaveQuickConnect(_)
-            | LaunchAgent(_) => return None,
+            | SaveQuickConnect(_) => return None,
         };
+        crate::ui::keymap::is_rebindable_action(action).then_some(action)
+    }
+
+    pub(crate) fn key_spec(&self, cx: &App) -> Option<String> {
+        use CommandKind::*;
+        let inline =
+            |spec: &str| -> Option<String> { cfg!(target_os = "macos").then(|| spec.to_string()) };
+        match self {
+            CopyText if cfg!(target_os = "macos") => return inline("secondary-c"),
+            CutText => return inline("secondary-x"),
+            PasteText if cfg!(target_os = "macos") => return inline("secondary-v"),
+            SelectAllText => return inline("secondary-a"),
+            // A fixed `CodeEditor` binding, not one of the keymap's slots.
+            EditorJoinLines => return inline("ctrl-j"),
+            _ => {}
+        }
+        let action = self.keymap_action()?;
         crate::ui::keymap::effective_key(action, cx)
     }
 }

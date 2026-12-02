@@ -59,6 +59,11 @@ fn recording_a_shortcut(app: &Entity<LyrelApp>, cx: &App) -> bool {
         .settings
         .as_ref()
         .is_some_and(|view| view.read(cx).recording_shortcut())
+        || app
+            .read(cx)
+            .search
+            .view()
+            .is_some_and(|view| view.read(cx).is_recording_shortcut())
 }
 
 fn intercept(ev: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
@@ -93,6 +98,14 @@ fn intercept(ev: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     if !ev.context_stack.iter().any(|c| c.contains(KEY_CONTEXT)) {
         cx.stop_propagation();
         search.update(cx, |search, cx| search.focus(window, cx));
+        return;
+    }
+    // Cmd+Enter (Ctrl+Enter on Windows) opens the inline shortcut recorder on
+    // rebindable action rows, only while the command palette is open.
+    if crate::ui::search::is_rebind_gesture(ks)
+        && search.update(cx, |search, cx| search.start_rebind_selected(window, cx))
+    {
+        cx.stop_propagation();
         return;
     }
     if edits_text(ks, cx) {

@@ -5222,6 +5222,17 @@ impl LyrelApp {
                     _ => self.open_search(SearchTab::Files, "", window, cx),
                 }
             }
+            SearchEvent::ApplyShortcut(edit) => {
+                let edit = edit.clone();
+                cx.update_global::<Config, _>(|cfg, _| edit.apply(cfg));
+                let config = cx.global::<Config>().clone();
+                if let Err(error) = config.try_save() {
+                    log::warn!("failed to save keybinding from palette: {error}");
+                }
+                crate::ui::keymap::rebind(cx);
+                view.update(cx, |view, cx| view.refresh_keycaps(cx));
+                cx.notify();
+            }
         }
     }
 
