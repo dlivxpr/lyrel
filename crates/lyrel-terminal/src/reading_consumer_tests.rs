@@ -1285,7 +1285,9 @@ fn reading_resize_orders_old_width_scroll_and_latest_geometry_without_more_outpu
     reading_ordered_screen(&mut sender, 101, 1);
     reading_ordered_size(&mut sender, 40, 24);
     graphics_recovery_wait(cx, "latest Size did not reach the mirror", |cx| {
-        view.read_with(cx, |view, _| view.terminal.term.lock().columns() == 40)
+        view.read_with(cx, |view, _| {
+            view.terminal.term.lock().columns() == 40 && !view.terminal.is_resize_pending()
+        })
     });
     window
         .update(cx, |_, window, cx| {
