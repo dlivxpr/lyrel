@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use russh::ChannelMsg;
 
-use crate::daemon::protocol::{PaneProcs, PortProbe, ProcEntry};
+use crate::daemon::protocol::{PaneProcs, PortEntry, PortProbe, ProcEntry};
 use crate::daemon::ssh::{SshConnection, SshManager};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
@@ -61,6 +61,20 @@ const POWERSHELL_DESKTOP: &str = "powershell -NoProfile -NonInteractive -Command
 /// command line (the first token names the process).
 const POSIX_PS: &str = "ps -Ao pid=,ppid=,rss=,time=,args= # lyrel-process-probe";
 
+const POSIX_PORTS: &str = "if command -v ss >/dev/null 2>&1; then printf 'LYREL_PORTS_SS\\n'; ss -Hlnpt 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then printf 'LYREL_PORTS_LSOF\\n'; lsof -nP -iTCP -sTCP:LISTEN -Fpn 2>/dev/null; else printf 'LYREL_PORTS_NONE\\n'; fi # lyrel-process-probe";
+const POWERSHELL_PWSH_PORTS: &str = "pwsh -NoProfile -NonInteractive -Command \"Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress # lyrel-process-probe\"";
+const POWERSHELL_DESKTOP_PORTS: &str = "powershell -NoProfile -NonInteractive -Command \"Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress # lyrel-process-probe\"";
+
+fn port_command_for_proc_cmd(proc_cmd: &str) -> &'static str {
+    if proc_cmd == POWERSHELL_PWSH {
+        POWERSHELL_PWSH_PORTS
+    } else if proc_cmd == POWERSHELL_DESKTOP {
+        POWERSHELL_DESKTOP_PORTS
+    } else {
+        POSIX_PORTS
+    }
+}
+
 pub(crate) fn snapshot(conn: &Arc<SshConnection>, shell: Option<&str>) -> Option<PaneProcs> {
     for cmd in commands_for_shell(shell) {
         let Some(out) = exec(conn, cmd) else {
@@ -69,12 +83,25 @@ pub(crate) fn snapshot(conn: &Arc<SshConnection>, shell: Option<&str>) -> Option
         let Some(procs) = parse(&out) else {
             continue;
         };
+        let (ports, probe) = if procs.is_empty() {
+            (Vec::new(), PortProbe::Ok)
+        } else {
+            let port_cmd = port_command_for_proc_cmd(cmd);
+            match exec(conn, port_cmd) {
+                Some(port_out) if port_cmd == POSIX_PORTS => parse_posix_ports(&port_out, &procs),
+                Some(port_out) => parse_windows_ports(&port_out, &procs),
+                None => (
+                    Vec::new(),
+                    PortProbe::Unavailable(
+                        "remote listening port probe did not answer".to_string(),
+                    ),
+                ),
+            }
+        };
         return Some(PaneProcs {
             procs,
-            ports: Vec::new(),
-            probe: PortProbe::Unavailable(
-                "listening ports are not probed on a native-SSH connection".into(),
-            ),
+            ports,
+            probe,
             context: None,
         });
     }
@@ -328,6 +355,166 @@ fn is_shell(name: &str) -> bool {
     )
 }
 
+fn record_listener(ports: &mut Vec<PortEntry>, name: &str, port: u16, pid: u32, addr: String) {
+    if let Some(seen) = ports.iter_mut().find(|e| e.port == port && e.pid == pid) {
+        if !PortEntry::reaches_loopback(&seen.addr) && PortEntry::reaches_loopback(&addr) {
+            seen.addr = addr;
+        }
+        return;
+    }
+    ports.push(PortEntry {
+        port,
+        pid,
+        name: name.to_string(),
+        addr,
+    });
+}
+
+fn split_host_port(spec: &str) -> Option<(String, u16)> {
+    let trimmed = spec.trim();
+    let (addr, port_str) = trimmed.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok().filter(|p| *p > 0)?;
+    let addr = addr
+        .strip_prefix("[::ffff:")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(addr);
+    Some((addr.to_string(), port))
+}
+
+fn parse_posix_ports(out: &str, procs: &[ProcEntry]) -> (Vec<PortEntry>, PortProbe) {
+    let mut lines = out.lines().skip_while(|l| l.trim().is_empty());
+    let Some(header) = lines.next().map(str::trim) else {
+        return (
+            Vec::new(),
+            PortProbe::Unavailable("remote listening port probe returned no output".into()),
+        );
+    };
+    let rest: Vec<&str> = lines.collect();
+    let body = rest.join("\n");
+    match header {
+        "LYREL_PORTS_SS" => (parse_ss(&body, procs), PortProbe::Ok),
+        "LYREL_PORTS_LSOF" => (parse_lsof(&body, procs), PortProbe::Ok),
+        "LYREL_PORTS_NONE" => (
+            Vec::new(),
+            PortProbe::Unavailable(
+                "neither ss nor lsof is available on the remote host".to_string(),
+            ),
+        ),
+        _ => (
+            Vec::new(),
+            PortProbe::Unavailable("unrecognized remote listening port probe output".into()),
+        ),
+    }
+}
+
+fn parse_ss(text: &str, procs: &[ProcEntry]) -> Vec<PortEntry> {
+    let by_pid: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if state != "LISTEN" {
+            continue;
+        }
+        let Some(local_addr) = parts.nth(2) else {
+            continue;
+        };
+        let Some((addr, port)) = split_host_port(local_addr) else {
+            continue;
+        };
+        // Find every `pid=<N>` in the remaining columns (`users:(("node",pid=302,fd=19))`).
+        let mut rest = line;
+        while let Some(idx) = rest.find("pid=") {
+            rest = &rest[idx + 4..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>()
+                && let Some(&name) = by_pid.get(&pid)
+            {
+                record_listener(&mut ports, name, port, pid, addr.clone());
+            }
+        }
+    }
+    ports.sort_by_key(|e| (e.port, e.pid));
+    ports
+}
+
+fn parse_lsof(text: &str, procs: &[ProcEntry]) -> Vec<PortEntry> {
+    let by_pid: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let mut ports = Vec::new();
+    let mut current_pid = 0u32;
+    for line in text.lines() {
+        let Some((tag, rest)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "p" => current_pid = rest.trim().parse().unwrap_or(0),
+            "n" => {
+                let Some(&name) = by_pid.get(&current_pid) else {
+                    continue;
+                };
+                // `lsof -Fpn` formats TCP addresses as `127.0.0.1:3000`, `*:8080`, `[::1]:5173`.
+                let addr_port = rest.split_whitespace().next().unwrap_or(rest);
+                let Some((addr, port)) = split_host_port(addr_port) else {
+                    continue;
+                };
+                record_listener(&mut ports, name, port, current_pid, addr);
+            }
+            _ => {}
+        }
+    }
+    ports.sort_by_key(|e| (e.port, e.pid));
+    ports
+}
+
+#[derive(serde::Deserialize)]
+struct WinPort {
+    #[serde(rename = "LocalAddress", default)]
+    local_address: String,
+    #[serde(rename = "LocalPort")]
+    local_port: u16,
+    #[serde(rename = "OwningProcess")]
+    owning_process: u32,
+}
+
+fn parse_windows_ports(out: &str, procs: &[ProcEntry]) -> (Vec<PortEntry>, PortProbe) {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), PortProbe::Ok);
+    }
+    let rows: Vec<WinPort> = match serde_json::from_str(trimmed) {
+        Ok(rows) => rows,
+        Err(_) => match serde_json::from_str::<WinPort>(trimmed) {
+            Ok(one) => vec![one],
+            Err(_) => {
+                return (
+                    Vec::new(),
+                    PortProbe::Unavailable("could not parse remote Windows port table".into()),
+                );
+            }
+        },
+    };
+    let by_pid: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    let mut ports = Vec::new();
+    for row in rows {
+        if row.local_port == 0 {
+            continue;
+        }
+        let Some(&name) = by_pid.get(&row.owning_process) else {
+            continue;
+        };
+        let addr = if row.local_address.contains(':') && !row.local_address.starts_with('[') {
+            format!("[{}]", row.local_address)
+        } else {
+            row.local_address
+        };
+        record_listener(&mut ports, name, row.local_port, row.owning_process, addr);
+    }
+    ports.sort_by_key(|e| (e.port, e.pid));
+    (ports, PortProbe::Ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,9 +579,151 @@ mod probe_selection_tests {
 
     #[test]
     fn every_probe_carries_the_marker_it_filters_out() {
-        for cmd in [POWERSHELL_PWSH, POWERSHELL_DESKTOP, POSIX_PS] {
+        for cmd in [
+            POWERSHELL_PWSH,
+            POWERSHELL_DESKTOP,
+            POSIX_PS,
+            POSIX_PORTS,
+            POWERSHELL_PWSH_PORTS,
+            POWERSHELL_DESKTOP_PORTS,
+        ] {
             assert!(cmd.contains(PROBE_MARKER), "missing marker: {cmd}");
         }
+    }
+
+    #[test]
+    fn ss_output_reports_listening_ports_for_pane_tree_only() {
+        let procs = vec![
+            ProcEntry {
+                pid: 300,
+                name: "bash".into(),
+                depth: 0,
+                ..Default::default()
+            },
+            ProcEntry {
+                pid: 302,
+                name: "node".into(),
+                depth: 1,
+                ..Default::default()
+            },
+        ];
+        let out = "\
+LYREL_PORTS_SS
+LISTEN 0 511 127.0.0.1:3000 0.0.0.0:* users:((\"node\",pid=302,fd=19))
+LISTEN 0 128 [::1]:5173 [::]:* users:((\"node\",pid=302,fd=21))
+LISTEN 0 128 [::ffff:127.0.0.1]:8080 [::]:* users:((\"node\",pid=302,fd=22))
+LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=100,fd=3))
+";
+        let (ports, probe) = parse_posix_ports(out, &procs);
+        assert_eq!(probe, PortProbe::Ok);
+        assert_eq!(
+            ports,
+            vec![
+                PortEntry {
+                    port: 3000,
+                    pid: 302,
+                    name: "node".into(),
+                    addr: "127.0.0.1".into(),
+                },
+                PortEntry {
+                    port: 5173,
+                    pid: 302,
+                    name: "node".into(),
+                    addr: "[::1]".into(),
+                },
+                PortEntry {
+                    port: 8080,
+                    pid: 302,
+                    name: "node".into(),
+                    addr: "127.0.0.1".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn lsof_output_reports_listening_ports_for_pane_tree_only() {
+        let procs = vec![ProcEntry {
+            pid: 401,
+            name: "python3".into(),
+            depth: 1,
+            ..Default::default()
+        }];
+        let out = "\
+LYREL_PORTS_LSOF
+p100
+n*:22
+p401
+n10.0.0.5:8000
+n127.0.0.1:8000
+n[::1]:9000
+";
+        let (ports, probe) = parse_posix_ports(out, &procs);
+        assert_eq!(probe, PortProbe::Ok);
+        assert_eq!(
+            ports,
+            vec![
+                PortEntry {
+                    port: 8000,
+                    pid: 401,
+                    name: "python3".into(),
+                    addr: "127.0.0.1".into(),
+                },
+                PortEntry {
+                    port: 9000,
+                    pid: 401,
+                    name: "python3".into(),
+                    addr: "[::1]".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_posix_port_tools_reports_unavailable() {
+        let procs = vec![ProcEntry {
+            pid: 300,
+            name: "bash".into(),
+            depth: 0,
+            ..Default::default()
+        }];
+        let (ports, probe) = parse_posix_ports("LYREL_PORTS_NONE\n", &procs);
+        assert!(ports.is_empty());
+        assert!(matches!(probe, PortProbe::Unavailable(_)));
+    }
+
+    #[test]
+    fn windows_ports_json_reports_listening_ports_for_pane_tree_only() {
+        let procs = vec![ProcEntry {
+            pid: 201,
+            name: "node.exe".into(),
+            depth: 1,
+            ..Default::default()
+        }];
+        let json = r#"[
+            {"LocalAddress":"127.0.0.1","LocalPort":3000,"OwningProcess":201},
+            {"LocalAddress":"::1","LocalPort":5173,"OwningProcess":201},
+            {"LocalAddress":"0.0.0.0","LocalPort":22,"OwningProcess":100}
+        ]"#;
+        let (ports, probe) = parse_windows_ports(json, &procs);
+        assert_eq!(probe, PortProbe::Ok);
+        assert_eq!(
+            ports,
+            vec![
+                PortEntry {
+                    port: 3000,
+                    pid: 201,
+                    name: "node.exe".into(),
+                    addr: "127.0.0.1".into(),
+                },
+                PortEntry {
+                    port: 5173,
+                    pid: 201,
+                    name: "node.exe".into(),
+                    addr: "[::1]".into(),
+                },
+            ]
+        );
     }
 
     #[test]

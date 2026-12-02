@@ -112,6 +112,7 @@ impl Route<'_> {
             target_port,
             description: Some("#437 disposable loopback echo".into()),
             enabled: true,
+            saved: false,
         };
         let reply = self.call(
             ClientMsg::AddForward {

@@ -210,6 +210,7 @@ async fn handshake_with(
         known_hosts_path: Some(known_hosts_path),
         broker,
         remote_forwards: RemoteForwardTable::default(),
+        dead_tx: None,
     };
     let outcome =
         tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, sshd.addr, handler)).await;

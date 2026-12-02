@@ -23,6 +23,16 @@ pub struct ClientHandler {
     pub(crate) known_hosts_path: Option<std::path::PathBuf>,
     pub broker: Arc<PromptBroker>,
     pub remote_forwards: RemoteForwardTable,
+    /// Signaled with `true` when the SSH session disconnects or the handler drops.
+    pub dead_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for ClientHandler {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.dead_tx {
+            let _ = tx.send(true);
+        }
+    }
 }
 
 /// What a host-key status calls for, before anything is asked or written.
@@ -246,6 +256,19 @@ impl russh::client::Handler for ClientHandler {
             }
         });
         Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let Some(tx) = &self.dead_tx {
+            let _ = tx.send(true);
+        }
+        match reason {
+            russh::client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            russh::client::DisconnectReason::Error(e) => Err(e),
+        }
     }
 }
 
