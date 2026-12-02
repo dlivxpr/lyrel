@@ -567,7 +567,10 @@ mod notification_tests {
         play_activity_sound_with_volume(1.8);
         play_activity_sound_with_volume(f32::NAN);
         assert_eq!(take_test_sound_volumes(), vec![0.45, 1.0, 1.0]);
-        assert_eq!(take_test_sounds(), 3);
+
+        play_activity_sound_with_volume(0.5);
+        play_activity_sound_with_volume(0.9);
+        assert_eq!(take_test_sounds(), 2);
     }
 
     #[test]
