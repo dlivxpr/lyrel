@@ -288,6 +288,11 @@ impl SettingsWindow {
         self.update_config(cx, |cfg| cfg.macos_option_as_alt = on);
     }
 
+    pub(crate) fn set_picker_ctrl_jk_navigation(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.picker_ctrl_jk_navigation = on);
+        cx.emit(SettingsEvent::RebindKeymap);
+    }
+
     pub(crate) fn set_mouse_hide_while_typing(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.mouse_hide_while_typing = on);
         crate::ui::theme::apply_cursor_hide_mode(cx);
@@ -477,6 +482,9 @@ impl SettingsWindow {
             L10nKey::SettingsShowTrayIcon => self.set_show_tray_icon(defaults.show_tray_icon, cx),
             L10nKey::SettingsOptionAsMeta => {
                 self.set_macos_option_as_alt(defaults.macos_option_as_alt, cx)
+            }
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                self.set_picker_ctrl_jk_navigation(defaults.picker_ctrl_jk_navigation, cx)
             }
             L10nKey::SettingsHideMouseWhileTyping => {
                 self.set_mouse_hide_while_typing(defaults.mouse_hide_while_typing, cx)

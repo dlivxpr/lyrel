@@ -538,6 +538,17 @@ impl SettingsWindow {
             .gap_0()
             .overflow_hidden()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let composing = this
+                    .active_settings()
+                    .is_some_and(|s| s.menu_query.read(cx).is_composing());
+                if let Some(step) =
+                    lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, composing, cx)
+                {
+                    this.move_theme_menu_highlight(step.is_down(), dark_slot, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let key = ev.keystroke.key.as_str();
                 let len = key_picks.len();
                 match key {

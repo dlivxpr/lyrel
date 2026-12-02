@@ -124,6 +124,14 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     let search = Some(crate::ui::search::KEY_CONTEXT);
     bindings.push(load_binding("tab", SearchNextTab, search, cx));
     bindings.push(load_binding("shift-tab", SearchPrevTab, search, cx));
+    if cx
+        .try_global::<Config>()
+        .is_some_and(|cfg| cfg.picker_ctrl_jk_navigation)
+    {
+        use gpui_kit::base::actions::{SelectDown, SelectUp};
+        bindings.push(KeyBinding::new("ctrl-j", SelectDown, Some("PopupMenu")));
+        bindings.push(KeyBinding::new("ctrl-k", SelectUp, Some("PopupMenu")));
+    }
     // Editor multi-cursor chords rank after the workspace's pane bindings.
     // Scope them to the actual EditorMode: ordinary fields and terminal panes
     // must keep their own commands rather than consume a no-op cursor action.
@@ -466,7 +474,9 @@ pub fn rebind(cx: &mut App) {
 /// own `save()`, which fires on a sidebar drag — so it compares the triple
 /// before and after and only rebinds when one of these actually moved;
 /// otherwise each save would rebuild the keymap for nothing (#548).
-pub(crate) fn keybinding_config(cx: &App) -> (Vec<(String, KeybindingOverride)>, String, String) {
+pub(crate) fn keybinding_config(
+    cx: &App,
+) -> (Vec<(String, KeybindingOverride)>, String, String, bool) {
     let cfg = cx.global::<Config>();
     let mut overrides: Vec<(String, KeybindingOverride)> = cfg
         .keybindings
@@ -476,7 +486,12 @@ pub(crate) fn keybinding_config(cx: &App) -> (Vec<(String, KeybindingOverride)>,
     // A HashMap's order is not stable across reloads, and a reordered map is
     // not a changed binding set.
     overrides.sort();
-    (overrides, cfg.keybinding_preset.clone(), cfg.prefix.clone())
+    (
+        overrides,
+        cfg.keybinding_preset.clone(),
+        cfg.prefix.clone(),
+        cfg.picker_ctrl_jk_navigation,
+    )
 }
 
 const INSERT_NEWLINE_DEFAULT: &str = "shift-enter";
@@ -3992,6 +4007,60 @@ mod gpui_tests {
                 Some(&ToggleSwitcher::name_for_type()),
                 "a terminal still opens the switcher"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn popup_menu_ctrl_jk_bindings_follow_picker_ctrl_jk_navigation(cx: &mut TestAppContext) {
+        use gpui_kit::Action as _;
+        use gpui_kit::KeyContext;
+        use gpui_kit::base::actions::{SelectDown, SelectUp};
+
+        cx.update(|cx| {
+            cx.set_global(Config::default());
+            init(cx);
+
+            let popup_ctx = vec![KeyContext::parse("PopupMenu").unwrap()];
+            let term_ctx = vec![KeyContext::parse("Terminal").unwrap()];
+            let ctrl_j = [Keystroke::parse("ctrl-j").unwrap()];
+            let ctrl_k = [Keystroke::parse("ctrl-k").unwrap()];
+
+            let actions_for =
+                |cx: &App, ks: &[Keystroke], ctx: &[KeyContext]| -> Vec<&'static str> {
+                    cx.key_bindings()
+                        .borrow()
+                        .bindings_for_input(ks, ctx)
+                        .0
+                        .into_iter()
+                        .map(|b| b.action().name())
+                        .collect()
+                };
+
+            // Default OFF: PopupMenu has no Ctrl+J / Ctrl+K selection bindings.
+            assert!(!actions_for(cx, &ctrl_j, &popup_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &popup_ctx).contains(&SelectUp::name_for_type()));
+
+            // Enabled ON + rebind: PopupMenu gets SelectDown / SelectUp; Terminal stays untouched.
+            let before = keybinding_config(cx);
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = true;
+            assert_ne!(keybinding_config(cx), before);
+            rebind(cx);
+            assert_eq!(
+                actions_for(cx, &ctrl_j, &popup_ctx).first(),
+                Some(&SelectDown::name_for_type())
+            );
+            assert_eq!(
+                actions_for(cx, &ctrl_k, &popup_ctx).first(),
+                Some(&SelectUp::name_for_type())
+            );
+            assert!(!actions_for(cx, &ctrl_j, &term_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &term_ctx).contains(&SelectUp::name_for_type()));
+
+            // Toggled back OFF + rebind: PopupMenu drops SelectDown / SelectUp.
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = false;
+            rebind(cx);
+            assert!(!actions_for(cx, &ctrl_j, &popup_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &popup_ctx).contains(&SelectUp::name_for_type()));
         });
     }
 }
