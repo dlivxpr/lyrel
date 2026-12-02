@@ -413,7 +413,11 @@ pub struct Restore {
     pub title: Option<String>,
 }
 
-fn initial_screen(size: WinSize, restore: Option<Restore>) -> (ReplayRing, Option<String>) {
+fn initial_screen(
+    size: WinSize,
+    restore: Option<Restore>,
+    scroll_away: bool,
+) -> (ReplayRing, Option<String>) {
     let Some(restore) = restore else {
         return (ReplayRing::new(size), None);
     };
@@ -421,7 +425,10 @@ fn initial_screen(size: WinSize, restore: Option<Restore>) -> (ReplayRing, Optio
     if let Some(title) = restore.title.as_deref() {
         ring.append(&retitle(title));
     }
-    ring.append(&restore_preamble(restore.banner.as_deref()));
+    ring.append(&restore_preamble_for(
+        restore.banner.as_deref(),
+        scroll_away,
+    ));
     (ring, restore.title)
 }
 
@@ -464,6 +471,15 @@ pub fn retitle(title: &str) -> Vec<u8> {
 /// ([`SCROLL_RESTORED_AWAY`]), which is a correctness requirement rather than a
 /// matter of taste — see that constant.
 pub fn restore_preamble(banner: Option<&str>) -> Vec<u8> {
+    restore_preamble_for(banner, cfg!(windows))
+}
+
+/// Variant of [`restore_preamble`] with explicit `scroll_away` control: local
+/// Windows ConPTY panes must push restored output into scrollback so conhost's
+/// absolute cursor addressing starts at `(0, 0)`, whereas native SSH panes
+/// bridge a remote PTY directly and keep the restored screen visible right
+/// above the separator banner.
+pub fn restore_preamble_for(banner: Option<&str>, scroll_away: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"\x1b[?1049l\x1b[?25h\x1b[?7h\x1b[0m");
     out.extend_from_slice(INPUT_MODE_RESETS);
@@ -474,7 +490,7 @@ pub fn restore_preamble(banner: Option<&str>) -> Vec<u8> {
         out.extend_from_slice(banner.replace(['\r', '\n'], " ").as_bytes());
         out.extend_from_slice(b" \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
     }
-    if cfg!(windows) {
+    if scroll_away {
         out.extend_from_slice(SCROLL_RESTORED_AWAY);
     }
     out
@@ -920,7 +936,7 @@ impl DaemonPane {
         }
 
         let shell_pid = parts.shell_pid();
-        let (ring, restored_title) = initial_screen(spec.size, restore);
+        let (ring, restored_title) = initial_screen(spec.size, restore, cfg!(windows));
 
         Ok(Self::over_pty(
             parts,
@@ -1172,7 +1188,7 @@ impl DaemonPane {
             argv: Vec::new(),
             target,
         };
-        let (ring, restored_title) = initial_screen(size, restore);
+        let (ring, restored_title) = initial_screen(size, restore, false);
 
         let state = Arc::new(Mutex::new(PaneState {
             id,
@@ -3006,6 +3022,31 @@ mod tests {
                  the user asked to have back stays where they can see it"
             );
         }
+    }
+
+    #[test]
+    fn native_ssh_restore_preamble_keeps_visual_separator_without_conpty_scroll_away() {
+        let raw =
+            String::from_utf8(restore_preamble_for(Some("this shell is new"), false)).unwrap();
+        assert!(
+            raw.contains("\x1b[2m── this shell is new ──\x1b[0m"),
+            "restored history must be visually separated from the new shell: {raw:?}"
+        );
+        assert!(
+            !raw.contains("\x1b[2J"),
+            "native SSH reaches a remote PTY rather than local ConPTY, so it must not scroll the restored screen away: {raw:?}"
+        );
+
+        let conpty =
+            String::from_utf8(restore_preamble_for(Some("this shell is new"), true)).unwrap();
+        assert!(
+            conpty.contains("\x1b[2m── this shell is new ──\x1b[0m"),
+            "ConPTY restore still renders the visual separator: {conpty:?}"
+        );
+        assert!(
+            conpty.ends_with("\x1b[2J\x1b[H"),
+            "ConPTY restore still scrolls the viewport into history after the separator: {conpty:?}"
+        );
     }
 
     #[test]

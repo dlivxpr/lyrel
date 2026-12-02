@@ -1895,6 +1895,23 @@ impl LyrelApp {
         let restored = installation.restored();
         let (view, was_focused, launch) = installation.into_parts();
         Self::watch_terminal(&view, window, cx);
+        if let Some(info) = view.read(cx).restore_unsupported().cloned() {
+            let (workspace, pane, route) = {
+                let view = view.read(cx);
+                (view.owner_workspace(), view.pane_id, view.pane_route())
+            };
+            window.notify_app(
+                crate::ui::notification_history::Notification::warning(t_fmt(
+                    L10nKey::PaneRestoreNeedsDaemonUpdate,
+                    &[
+                        ("build", info.build.as_str()),
+                        ("protocol", &info.protocol.to_string()),
+                    ],
+                ))
+                .pane(workspace, pane, &route),
+                cx,
+            );
+        }
         let slot = PaneSlot::Ready(view.clone());
         self.replace_pane_slot(pending.entity_id(), slot.clone(), cx);
         match launch {

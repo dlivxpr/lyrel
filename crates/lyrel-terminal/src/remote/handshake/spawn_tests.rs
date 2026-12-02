@@ -92,3 +92,148 @@ fn only_landing_a_provisional_terminal_sends_its_matching_attach() {
         "a second landing cannot claim twice"
     );
 }
+
+#[test]
+fn routed_spawn_sends_restore_when_remote_negotiates_capability() {
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (client, mut remote_server) = socket_pair();
+    remote_server
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut received_restore = None;
+        while let Ok(msg) = ClientMsg::read(&mut remote_server) {
+            match msg {
+                ClientMsg::Negotiate { .. } => {
+                    DaemonMsg::Version(DaemonVersion::current())
+                        .encode(&mut remote_server)
+                        .unwrap();
+                }
+                ClientMsg::Spawn { restore, .. } => {
+                    received_restore = restore;
+                    DaemonMsg::Spawned { pane_id: 88 }
+                        .encode(&mut remote_server)
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (received_restore, remote_server)
+    });
+
+    let route = PaneRoute::Remote {
+        header: Box::new(
+            lyrel_core::daemon::router::RouteHeader::local_stdio("lyrel-server", &["--stdio"])
+                .for_pane(),
+        ),
+        resize_echo: true,
+    };
+    let request = SpawnRequest {
+        route: &route,
+        size: TermSize::new(80, 24),
+        cell_w: 8,
+        cell_h: 17,
+        cwd: None,
+        shell: None,
+        owner: None,
+        restore: Some(RestoreFrom {
+            pane_id: 77,
+            banner: Some("restored screen".into()),
+        }),
+        cancellation: None,
+    };
+    let (term, pane_id) = PaneHandshake::spawn_on_stream(client, &request).unwrap();
+    assert_eq!(pane_id, 88);
+    assert!(
+        term.restore_unsupported().is_none(),
+        "supported remote endpoint must not report restore unsupported"
+    );
+    let (received_restore, _keep_alive) = server.join().unwrap();
+    assert_eq!(
+        received_restore,
+        Some(RestoreFrom {
+            pane_id: 77,
+            banner: Some("restored screen".into()),
+        })
+    );
+}
+
+#[test]
+fn routed_spawn_omits_restore_and_surfaces_reason_when_remote_lacks_capability() {
+    use lyrel_core::daemon::protocol::{FEATURE_RESTORE_SCROLLBACK, PROTOCOL_VERSION};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (client, mut remote_server) = socket_pair();
+    remote_server
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut received_restore = Some(RestoreFrom {
+            pane_id: 0,
+            banner: None,
+        });
+        while let Ok(msg) = ClientMsg::read(&mut remote_server) {
+            match msg {
+                ClientMsg::Negotiate { .. } => {
+                    let mut version = DaemonVersion::current();
+                    version.build = "26.7.0".into();
+                    version.instance = "older-remote".into();
+                    version
+                        .features
+                        .retain(|feature| feature != FEATURE_RESTORE_SCROLLBACK);
+                    DaemonMsg::Version(version)
+                        .encode(&mut remote_server)
+                        .unwrap();
+                }
+                ClientMsg::Spawn { restore, .. } => {
+                    received_restore = restore;
+                    DaemonMsg::Spawned { pane_id: 89 }
+                        .encode(&mut remote_server)
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (received_restore, remote_server)
+    });
+
+    let route = PaneRoute::Remote {
+        header: Box::new(
+            lyrel_core::daemon::router::RouteHeader::local_stdio("lyrel-server", &["--stdio"])
+                .for_pane(),
+        ),
+        resize_echo: true,
+    };
+    let request = SpawnRequest {
+        route: &route,
+        size: TermSize::new(80, 24),
+        cell_w: 8,
+        cell_h: 17,
+        cwd: None,
+        shell: None,
+        owner: None,
+        restore: Some(RestoreFrom {
+            pane_id: 77,
+            banner: Some("restored screen".into()),
+        }),
+        cancellation: None,
+    };
+    let (term, pane_id) = PaneHandshake::spawn_on_stream(client, &request).unwrap();
+    assert_eq!(pane_id, 89);
+    assert_eq!(
+        term.restore_unsupported(),
+        Some(&RestoreUnsupported {
+            pane_id: 77,
+            build: "26.7.0".into(),
+            protocol: PROTOCOL_VERSION,
+            remote: true,
+        })
+    );
+    let (received_restore, _keep_alive) = server.join().unwrap();
+    assert_eq!(
+        received_restore, None,
+        "must not send restore request to a remote endpoint that did not negotiate restore-scrollback"
+    );
+}

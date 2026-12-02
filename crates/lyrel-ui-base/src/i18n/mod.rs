@@ -91,6 +91,7 @@ l10n_keys! {
     TerminalImageEvicted,
     TerminalGlyphNeedsDaemonUpdate,
     TerminalTitleNeedsDaemonUpdate,
+    PaneRestoreNeedsDaemonUpdate,
     TerminalReturnLive,
     NotificationInbox,
     NotificationClearHistory,

@@ -9,6 +9,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
             "此机器尚未支持校验后的终端标题；更新 lyrel-server 前，其窗格标题可能被裁剪"
         }
+        L10nKey::PaneRestoreNeedsDaemonUpdate => {
+            "未恢复已保存的历史画面：此服务端（版本 {build}，协议 v{protocol}）不支持历史恢复；请更新 lyrel-server"
+        }
         L10nKey::TerminalReturnLive => "↓ {rows} 行 · 回到实时输出",
         L10nKey::NotificationInbox => "通知",
         L10nKey::NotificationClearHistory => "清空通知历史",

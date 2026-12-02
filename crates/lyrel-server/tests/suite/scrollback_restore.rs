@@ -1645,3 +1645,74 @@ fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on
         "both panes must be stopped once hibernation completes, still alive: {alive:?}"
     );
 }
+
+#[test]
+fn hibernated_pane_wake_restores_screen_with_visual_separator() {
+    let instance = Instance::new();
+    let _running = instance.start();
+
+    let mut session = instance
+        .panes()
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn pane");
+    let pane_id = session.pane_id();
+    session
+        .input(b"echo lyrel_wake_before_marker\r")
+        .expect("send pre-hibernate command");
+    collect_until(&mut session, b"lyrel_wake_before_marker");
+
+    let control = ControlClient::connect_at(
+        &instance.control_endpoint(),
+        &ControlHello::host_rpc("wake-restore", "wake-restore"),
+    )
+    .expect("connect control");
+    let ReplyOk::WorkspaceTree(ws) = control
+        .request(ControlRequest::WorkspaceCreate {
+            name: Some("wake-restore-ws".into()),
+            workspace: None,
+        })
+        .expect("create workspace")
+    else {
+        panic!("expected workspace tree");
+    };
+    let ReplyOk::TabTree(tab) = control
+        .request(ControlRequest::TabCreate {
+            workspace: ws.id,
+            at: None,
+            pane: PaneSeed::bare(pane_id),
+            tab: None,
+        })
+        .expect("create tab")
+    else {
+        panic!("expected tab tree");
+    };
+
+    drop(session);
+    let ReplyOk::Panes(retired) = control
+        .request(ControlRequest::TabSetHibernated {
+            workspace: ws.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .expect("hibernate tab")
+    else {
+        panic!("expected retired panes");
+    };
+    assert_eq!(retired, vec![pane_id]);
+
+    let (woken_id, replayed) = instance.spawn_restoring(pane_id);
+    assert_ne!(woken_id, pane_id);
+    let marker_pos = replayed
+        .windows(b"lyrel_wake_before_marker".len())
+        .position(|w| w == b"lyrel_wake_before_marker")
+        .expect("woken pane must replay pre-hibernation history");
+    let banner = "── the shell below is new ──".as_bytes();
+    let banner_pos = replayed
+        .windows(banner.len())
+        .position(|w| w == banner)
+        .expect("woken pane must visually separate restored history from the new shell");
+    assert!(
+        marker_pos < banner_pos,
+        "restored history must precede the visual separator banner"
+    );
+}

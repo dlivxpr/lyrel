@@ -273,3 +273,84 @@ fn a_routed_kill_reaches_the_pane_it_names() {
 
     shutdown(dir.path(), &config);
 }
+
+#[test]
+fn a_routed_pane_wake_restores_saved_history_screen_with_visual_separator() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = dir.path().join("remote-config");
+    std::fs::create_dir_all(&config).unwrap();
+
+    // 1. Spawn a routed pane on the remote daemon and emit a marker.
+    let (mut sock, hub_thread) = routed(dir.path(), "pane-1.sock", &config);
+    ClientMsg::Spawn {
+        cwd: Some(dir.path().to_path_buf()),
+        size: win(),
+        shell: Some(plain_shell()),
+        owner: None,
+        workspace: None,
+        restore: None,
+        allow_remote_clipboard_write: false,
+        await_claim: false,
+    }
+    .encode(&mut sock)
+    .unwrap();
+    let original_id = match DaemonMsg::read(&mut sock).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned through the router, got {other:?}"),
+    };
+    ClientMsg::Input(b"echo rou''ted-history-kept\n".to_vec())
+        .encode(&mut sock)
+        .unwrap();
+    read_until(&mut sock, "routed-history-kept");
+    ClientMsg::Detach.encode(&mut sock).unwrap();
+    drop(sock);
+    let _ = hub_thread.join();
+
+    // 2. Shut down the remote daemon cleanly so it persists the pane's scrollback
+    //    snapshot, then wake via routed `Spawn { restore: Some(...) }`.
+    shutdown(dir.path(), &config);
+
+    let (mut wake, hub_thread) = routed(dir.path(), "pane-wake.sock", &config);
+    ClientMsg::Spawn {
+        cwd: Some(dir.path().to_path_buf()),
+        size: win(),
+        shell: Some(plain_shell()),
+        owner: None,
+        workspace: None,
+        restore: Some(lyrel_core::daemon::protocol::RestoreFrom {
+            pane_id: original_id,
+            banner: Some("restored remote shell".into()),
+        }),
+        allow_remote_clipboard_write: false,
+        await_claim: false,
+    }
+    .encode(&mut wake)
+    .unwrap();
+    let woken_id = match DaemonMsg::read(&mut wake).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned on routed wake, got {other:?}"),
+    };
+    assert_ne!(woken_id, original_id);
+
+    ClientMsg::Input(b"echo rou''ted-live-after\n".to_vec())
+        .encode(&mut wake)
+        .unwrap();
+    let stream = read_until(&mut wake, "routed-live-after");
+    let old_pos = stream
+        .find("routed-history-kept")
+        .expect("routed wake must restore saved history screen");
+    let sep_pos = stream
+        .find("── restored remote shell ──")
+        .expect("routed wake must visually separate restored history from live shell");
+    let new_pos = stream
+        .find("routed-live-after")
+        .expect("new live shell output must appear");
+    assert!(
+        old_pos < sep_pos && sep_pos < new_pos,
+        "expected history < separator < live output, got: {stream:?}"
+    );
+    drop(wake);
+    let _ = hub_thread.join();
+
+    shutdown(dir.path(), &config);
+}
