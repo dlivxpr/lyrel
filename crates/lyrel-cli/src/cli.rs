@@ -173,6 +173,44 @@ pub enum Command {
         about = "Install, inspect, show, or remove the embedded Lyrel usage guide"
     )]
     Skill(SkillCmd),
+
+    #[command(
+        about = "Copy files bidirectionally between this machine and remote machines via the daemon/Host",
+        long_about = "Copy one or more files between local paths and `<machine>:<path>` endpoints.\n\n\
+                      Preflight validates every source and destination before the first write: if any\n\
+                      target conflicts (for example, a directory of the same name), no target is\n\
+                      modified and `lyrel cp` exits non-zero naming the conflicting path.\n\n\
+                      Each file is staged in a temporary file and atomically replaced on commit.\n\
+                      On interruption or disconnect, per-file outcomes (`completed`, `failed`,\n\
+                      `not_started`, `result_unknown`) are reported. When a commit acknowledgement\n\
+                      is lost (`result_unknown`), `lyrel cp` verifies the destination after reconnect\n\
+                      before deciding whether to retransmit."
+    )]
+    Cp(CpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CpArgs {
+    #[arg(
+        short = 'n',
+        long,
+        help = "Fail preflight if any destination file already exists instead of replacing it"
+    )]
+    pub no_clobber: bool,
+
+    #[arg(
+        long,
+        help = "When a commit acknowledgement is lost (`result_unknown`), verify after reconnect without automatically retransmitting"
+    )]
+    pub no_retry_unknown: bool,
+
+    #[arg(
+        required = true,
+        num_args = 2..,
+        value_name = "PATH",
+        help = "One or more source paths followed by the destination path (`<path>` or `<machine>:<path>`)"
+    )]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Args)]

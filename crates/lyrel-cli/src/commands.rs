@@ -7,6 +7,7 @@ use crate::cli::{Cli, Command};
 
 mod agents;
 mod capture;
+mod cp;
 mod diagnostics;
 #[cfg(test)]
 mod dispatch_tests;
@@ -75,6 +76,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Status) => server::status(backend),
         Some(Command::Server(cmd)) => server::execute(cmd, machine.as_deref(), backend),
         Some(Command::Skill(cmd)) => skill::execute(cmd, backend),
+        Some(Command::Cp(args)) => cp::cp(args, machine.as_deref(), backend),
         Some(Command::Machine(cmd)) => server::machine(cmd, backend),
         Some(Command::Doctor) => diagnostics::doctor(ctx, machine.as_deref(), backend),
     }

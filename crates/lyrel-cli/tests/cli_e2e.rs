@@ -16,6 +16,8 @@ mod agents;
 mod capture;
 #[path = "cli_e2e/capture_exec_workload.rs"]
 mod capture_exec_workload;
+#[path = "cli_e2e/cp.rs"]
+mod cp;
 #[path = "cli_e2e/execution.rs"]
 mod execution;
 #[path = "cli_e2e/pane.rs"]
@@ -229,6 +231,14 @@ fn main() {
         (
             "skill_cli_setup_status_show_remove_and_protections",
             skill::skill_cli_setup_status_show_remove_and_protections,
+        ),
+        (
+            "cp_cli_e2e_preflight_atomic_replace_and_json_report",
+            cp::cp_cli_e2e_preflight_atomic_replace_and_json_report,
+        ),
+        (
+            "cp_protocol_transfer_over_real_daemon_control_host",
+            cp::cp_protocol_transfer_over_real_daemon_control_host,
         ),
     ];
 
