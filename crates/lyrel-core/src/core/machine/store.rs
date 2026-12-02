@@ -1,12 +1,13 @@
 //! The sole transaction owner: lock order, acceptance, flush lifecycle, and publication.
 
+use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::core::session::WorkspaceId;
 
@@ -14,13 +15,18 @@ use crate::core::session::WorkspaceId;
 use super::MACHINE_FILE;
 use super::operations::not_found;
 use super::persistence::{self, load_machine};
-use super::{Attachment, LayoutDelta, Machine, PaneRecord, Workspace, default_machine_path};
+use super::{
+    Attachment, LayoutDelta, Machine, PaneRecord, PendingCloseId, Workspace, default_machine_path,
+};
 
 mod facts;
 mod panes;
+mod pending_close;
 mod sidecar;
 mod tabs;
 mod workspaces;
+
+pub use pending_close::PENDING_CLOSE_TTL_ENV;
 
 #[cfg(test)]
 pub(crate) use facts::{OBSERVE_SLOT, withdraw_observations};
@@ -63,6 +69,8 @@ pub struct MachineStore {
     #[cfg(unix)]
     writer: Option<std::fs::File>,
     state: Mutex<Machine>,
+    pending_deadlines: Mutex<HashMap<PendingCloseId, Instant>>,
+    pending_ttl: Mutex<Duration>,
     liveness: Mutex<Option<LivenessProbe>>,
     notify_order: Mutex<()>,
     subscribers: Mutex<Vec<(SubscriberId, Notify)>>,
@@ -93,6 +101,8 @@ impl MachineStore {
             #[cfg(unix)]
             writer,
             state: Mutex::new(machine),
+            pending_deadlines: Mutex::new(HashMap::new()),
+            pending_ttl: Mutex::new(pending_close::default_pending_close_ttl()),
             liveness: Mutex::new(None),
             notify_order: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),

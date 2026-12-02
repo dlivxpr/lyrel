@@ -592,6 +592,7 @@ l10n_keys! {
     CloseTabsTitle,
     CloseTabsBody,
     Keep,
+    TerminateNow,
     SettingsNavAppearance,
     SettingsNavToolbar,
     ToolbarTitleBar,

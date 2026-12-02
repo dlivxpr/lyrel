@@ -325,8 +325,12 @@ fn spawn_orphan_sweep(registry: Arc<Registry>) {
                 let referenced: std::collections::HashSet<u64> = machine
                     .workspaces
                     .iter()
-                    .flat_map(|w| w.tabs.iter())
-                    .flat_map(|t| t.root.pane_ids())
+                    .flat_map(|w| {
+                        w.tabs
+                            .iter()
+                            .flat_map(|t| t.root.pane_ids())
+                            .chain(w.pending_closes.iter().flat_map(|p| p.pane_ids.clone()))
+                    })
                     .collect();
                 let orphans: std::collections::HashSet<u64> = registry
                     .all()
@@ -412,6 +416,32 @@ fn flush_dirty_snapshots_with<F>(
                 log::warn!("could not save pane {}'s scrollback: {e}", pane.id);
             }
         }
+    }
+}
+
+fn spawn_pending_close_reaper(registry: Arc<Registry>) {
+    let spawned = std::thread::Builder::new()
+        .name("lyrel-pending-close".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let Some(store) = crate::core::machine::observed_store() else {
+                    continue;
+                };
+                let expired = store.expire_pending_closes(
+                    crate::core::machine::unix_now(),
+                    std::time::Instant::now(),
+                );
+                for pane in expired.hibernated {
+                    hibernate_pane(&registry, pane);
+                }
+                for pane in expired.killed {
+                    kill_pane(&registry, pane);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("could not start the pending-close reaper: {e}");
     }
 }
 
@@ -962,6 +992,7 @@ fn run_with(registry: Arc<Registry>, alone: bool) -> anyhow::Result<()> {
     // request in the meantime, and a daemon killed outright left its files for
     // exactly this pass to collect.
     spawn_snapshot_keeper(registry.clone());
+    spawn_pending_close_reaper(registry.clone());
 
     for stream in listener.incoming() {
         match stream {

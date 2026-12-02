@@ -9,11 +9,19 @@ use crate::core::group_key::{AutoKey, GroupId, WorkspaceGroups};
 use crate::core::session::WorkspaceId;
 use crate::daemon::protocol::{NativeSshSpec, ShellSpec};
 
-use super::layout::{Axis, Side, Tab, TabId};
+use super::layout::{Axis, PipPane, Side, Tab, TabId};
 
 pub const MAX_WORKSPACES: usize = 1024;
 
 pub const MAX_PANES: usize = 16 * 1024;
+
+/// How long a normally closed pane or tab stays alive in the daemon for
+/// Undo Close (#547). Measured on the daemon's monotonic clock from close time,
+/// independent of client disconnect/reconnect.
+pub const PENDING_CLOSE_TTL: Duration = Duration::from_secs(60);
+
+/// Identifier for one daemon-retained pending-close entry (#547).
+pub type PendingCloseId = uuid::Uuid;
 
 /// How long a closed tab stays reopenable (#1021).
 ///
@@ -113,9 +121,71 @@ pub struct Workspace {
     /// confirms it has applied the result, or the receipt expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_reopen: Option<AcceptedReopen>,
+    /// Panes or tabs held alive in the daemon during the 60-second undo-close
+    /// window (#547). Stripped before writing to disk: live processes do not
+    /// survive a daemon restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_closes: Vec<PendingClose>,
     /// A local owning-daemon projection of a mixed remote workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_view: Option<crate::core::pane_sidecar::ForeignWorkspace>,
+}
+
+/// What was closed into a daemon-owned pending-close slot (#547).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PendingCloseKind {
+    /// A whole tab (one or more panes) closed at `tab_index` in the workspace.
+    Tab { tab: Tab, tab_index: usize },
+    /// A single split pane closed from a surviving tab.
+    Pane {
+        tab_id: TabId,
+        tab_index: usize,
+        pane_id: u64,
+        position: PipPane<u64>,
+    },
+}
+
+/// A pane or tab held alive in the daemon during the undo-close window (#547).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingClose {
+    pub id: PendingCloseId,
+    pub workspace: WorkspaceId,
+    pub kind: PendingCloseKind,
+    /// Pane IDs held alive by this entry.
+    pub pane_ids: Vec<u64>,
+    /// Wall-clock unix seconds when closed, carried into `ClosedTab` if an
+    /// expired tab transitions to 24-hour closed-tab history.
+    #[serde(default)]
+    pub closed_at: u64,
+    /// Remaining undo window in milliseconds as computed by the daemon from
+    /// its monotonic deadline when answering a query.
+    #[serde(default)]
+    pub remaining_ms: u64,
+}
+
+/// Result of undoing a daemon-retained pending close (#547).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UndoneClose {
+    pub entry: PendingClose,
+    /// The restored tab (for a tab close, the restored tab itself; for a split
+    /// pane close, the updated surviving tab or newly recreated tab).
+    pub tab: Tab,
+    /// The tab's index in the workspace's open tab list.
+    pub tab_index: usize,
+    /// Records for the restored pane(s).
+    #[serde(default)]
+    pub panes: Vec<PaneRecord>,
+}
+
+/// Processes the daemon must finalize when pending-close entries expire (#547).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingCloseExpired {
+    /// Panes from expired tabs that transitioned to 24-hour closed-tab history:
+    /// save scrollback to disk, then terminate the process.
+    pub hibernated: Vec<u64>,
+    /// Panes from expired single-pane closes or history entries evicted by
+    /// capacity/TTL: terminate the process and drop scrollback.
+    pub killed: Vec<u64>,
 }
 
 /// A tab closed from a workspace, as the machine keeps it for reopening.
@@ -186,6 +256,7 @@ impl Default for Workspace {
             groups: WorkspaceGroups::default(),
             closed: Vec::new(),
             accepted_reopen: None,
+            pending_closes: Vec::new(),
             foreign_view: None,
         }
     }

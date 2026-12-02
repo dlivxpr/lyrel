@@ -84,6 +84,7 @@ pub fn references(m: &Machine, pane: u64) -> bool {
     m.workspaces.iter().any(|w| {
         w.tabs.iter().any(|t| t.root.contains(pane))
             || w.closed.iter().any(|c| c.tab.root.contains(pane))
+            || w.pending_closes.iter().any(|p| p.pane_ids.contains(&pane))
     })
 }
 

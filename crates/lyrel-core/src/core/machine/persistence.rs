@@ -33,6 +33,7 @@ pub(super) fn persist(path: &Path, m: &Machine) -> io::Result<()> {
     let mut doc = m.clone();
     for ws in &mut doc.workspaces {
         ws.attachment = None;
+        ws.pending_closes.clear();
     }
     let bytes = serde_json::to_vec_pretty(&doc).map_err(io::Error::other)?;
     if let Some(parent) = path.parent() {
@@ -72,6 +73,9 @@ pub(super) fn load_machine(path: &Path) -> Machine {
 
 fn parse_machine(text: &str) -> serde_json::Result<Machine> {
     let mut machine = serde_json::from_str::<Machine>(crate::core::config::strip_bom(text))?;
+    for ws in &mut machine.workspaces {
+        ws.pending_closes.clear();
+    }
     for pane in &mut machine.panes {
         pane.live = false;
     }
