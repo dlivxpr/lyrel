@@ -56,6 +56,15 @@ pub trait Backend {
     /// when `-m <machine>` is set.
     fn host(&mut self) -> Result<SharedHost>;
 
+    /// A [`lyrel_protocol::host::Host`] targeting `machine` (`None` = local
+    /// machine, `Some(name)` = routed `ControlHost` over the local server's
+    /// link to `name`).
+    fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost>;
+
+    /// Re-establish a fresh [`lyrel_protocol::host::Host`] for `machine`
+    /// (used for post-reconnect verification after an ambiguous commit).
+    fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost>;
+
     /// Every pane the server is actually running, straight from its registry —
     /// including ones no workspace tree references. The machine tree cannot see
     /// those, so this is the only way an orphan becomes visible.
@@ -148,6 +157,9 @@ pub mod mock {
         pub local_gui_opens: Vec<WorkspaceId>,
         pub local_gui_open_result: bool,
         pub host: Option<SharedHost>,
+        pub machine_hosts: std::collections::HashMap<Option<String>, SharedHost>,
+        pub reconnect_hosts:
+            std::collections::HashMap<Option<String>, VecDeque<Result<SharedHost, String>>>,
     }
 
     impl Default for MockBackend {
@@ -198,6 +210,8 @@ pub mod mock {
                 local_gui_opens: Vec::new(),
                 local_gui_open_result: true,
                 host: None,
+                machine_hosts: std::collections::HashMap::new(),
+                reconnect_hosts: std::collections::HashMap::new(),
             }
         }
     }
@@ -278,6 +292,30 @@ pub mod mock {
                 .host
                 .clone()
                 .unwrap_or_else(|| lyrel_protocol::host::local::LocalHost::new()))
+        }
+
+        fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+            let key = machine.map(str::to_string);
+            if let Some(h) = self.machine_hosts.get(&key) {
+                return Ok(h.clone());
+            }
+            if machine.is_none() {
+                return self.host();
+            }
+            anyhow::bail!(
+                "no mock host configured for machine '{}'",
+                machine.unwrap_or_default()
+            )
+        }
+
+        fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+            let key = machine.map(str::to_string);
+            if let Some(queue) = self.reconnect_hosts.get_mut(&key)
+                && let Some(next) = queue.pop_front()
+            {
+                return next.map_err(|msg| anyhow::anyhow!("{msg}"));
+            }
+            self.host_for_machine(machine)
         }
 
         fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {

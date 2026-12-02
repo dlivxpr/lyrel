@@ -12,6 +12,7 @@
 pub mod admission;
 pub mod cancellation;
 pub mod chunking;
+pub mod cp;
 pub mod limits;
 pub mod outcome;
 
@@ -23,6 +24,10 @@ pub use cancellation::{CancelOnDrop, CancelToken, Cancelled};
 pub use chunking::{
     MIN_UTF8_CHUNK_BYTES, Utf8Chunks, content_digest, split_byte_chunks, split_utf8_chunks,
     strong_etag, strong_etag_from_digest, verify_etag,
+};
+pub use cp::{
+    BatchCopyReport, CopyOptions, CopyPair, PostReconnectRecord, PreflightConflict,
+    UnknownVerification, copy_batch, preflight_batch, verify_unknown_target,
 };
 pub use limits::{PreviewBudgetExceeded, preview_budget};
 pub use outcome::{BatchTransferSummary, FileTransferResult, TransferOutcome};

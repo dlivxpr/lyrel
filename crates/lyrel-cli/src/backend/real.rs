@@ -253,6 +253,40 @@ impl Backend for RealBackend {
         }
     }
 
+    fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+        let Some(name) = machine else {
+            return Ok(lyrel_protocol::host::local::LocalHost::new());
+        };
+        if self.machine.as_deref() == Some(name) {
+            return Ok(self.control_host()?.into_shared());
+        }
+        let hello = Self::hello_msg();
+        let local = self.local_control(&hello)?;
+        let routes = match local
+            .request(ControlRequest::Routes)
+            .context("asking the local server for its machine links")?
+        {
+            ReplyOk::Routes(routes) => routes,
+            other => bail!("the server answered Routes with {other:?}"),
+        };
+        local.close();
+        let target = resolve_route(name, &routes)?;
+        let key = target.origin_key();
+        let client = ControlClient::routed(target, &hello)
+            .with_context(|| format!("routing to machine '{name}' through the local server"))?;
+        Ok(ControlHost::new(HostId::from_connection_key(&key), Arc::new(client)).into_shared())
+    }
+
+    fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+        if let Some(name) = machine
+            && self.machine.as_deref() == Some(name)
+        {
+            self.control = None;
+            self.route = None;
+        }
+        self.host_for_machine(machine)
+    }
+
     fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {
         let panes = self
             .pane_client()?
