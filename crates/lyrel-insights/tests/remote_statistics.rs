@@ -35,6 +35,7 @@ fn hello_ok(separator: char) -> ControlHelloOk {
         agent_environment: None,
         features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
         instance: "test-instance".into(),
+        started_at: None,
     }
 }
 

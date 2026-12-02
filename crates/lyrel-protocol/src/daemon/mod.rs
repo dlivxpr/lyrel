@@ -8,6 +8,7 @@
 
 pub mod control;
 pub mod control_endpoint;
+pub mod diagnostics;
 pub mod install;
 pub mod pidfile;
 pub mod protocol;

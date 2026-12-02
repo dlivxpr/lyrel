@@ -128,6 +128,55 @@ impl SettingsWindow {
     pub(crate) fn set_ssh_warn_on_close(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.ssh_warn_on_close = on);
     }
+
+    pub(crate) fn set_ssh_agent_status_authorized(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.ssh_agent_status_authorized = on);
+        if on {
+            self.refresh_ssh_agent_status(cx);
+        } else if let Some(s) = self.active_settings_mut() {
+            s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+            s.ssh.agent_status = ssh::SshAgentViewState::Idle;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_ssh_agent_status(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<Config>().ssh_agent_status_authorized {
+            if let Some(s) = self.active_settings_mut() {
+                s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+                s.ssh.agent_status = ssh::SshAgentViewState::Idle;
+            }
+            cx.notify();
+            return;
+        }
+        let seq = {
+            let Some(s) = self.active_settings_mut() else {
+                return;
+            };
+            s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+            s.ssh.agent_status = ssh::SshAgentViewState::Loading;
+            s.ssh.agent_probe_seq
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async { lyrel_core::daemon::ssh::probe_ssh_agent_status_blocking() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !cx.global::<Config>().ssh_agent_status_authorized {
+                    return;
+                }
+                if let Some(s) = this.active_settings_mut()
+                    && s.ssh.agent_probe_seq == seq
+                {
+                    s.ssh.agent_status = ssh::SshAgentViewState::Ready(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     pub(crate) fn set_check_for_updates(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.check_for_updates = on);
     }

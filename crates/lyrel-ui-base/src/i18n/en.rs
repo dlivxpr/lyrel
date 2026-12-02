@@ -4528,6 +4528,47 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::GitHubShowFullText => "Show full text",
         L10nKey::GitHubShowHiddenComments => "Show {count} more comments",
         L10nKey::GitHubShowAllReviewers => "Show all {count} reviewers",
+        L10nKey::SettingsDiagnosticsTitle => "Server Diagnostics",
+        L10nKey::SettingsDiagnosticsIntro => {
+            "Local and connected remote daemon builds, uptime, protocol versions, and negotiated capabilities."
+        }
+        L10nKey::SettingsDiagnosticsLocalServer => "Local server",
+        L10nKey::SettingsDiagnosticsRemoteServer => "Remote server · {label}",
+        L10nKey::SettingsDiagnosticsNoRemoteServers => "No remote servers connected",
+        L10nKey::SettingsDiagnosticsCopyRow => "Diagnostic info",
+        L10nKey::SettingsDiagnosticsCopyRowDesc => {
+            "Preview and copy redacted version or debug details for issue reports."
+        }
+        L10nKey::SettingsCopyVersionInfo => "Copy Version Info",
+        L10nKey::SettingsCopyDebugInfo => "Copy Debug Info",
+        L10nKey::SettingsCopyVersionInfoTitle => "Preview Version Info",
+        L10nKey::SettingsCopyDebugInfoTitle => "Preview Debug Info",
+        L10nKey::SettingsDiagnosticsRedactionNotice => {
+            "Tokens, credentials, proxy passwords, and sensitive arguments are redacted before copying."
+        }
+        L10nKey::SettingsDiagnosticsCopyAction => "Copy to Clipboard",
+        L10nKey::SettingsDiagnosticsCopiedNotice => "Diagnostic info copied to clipboard.",
+        L10nKey::SettingsDiagnosticsCapabilities => "{count} capabilities",
+        L10nKey::SettingsDiagnosticsMissingCapabilities => "Missing capabilities: {detail}",
+        L10nKey::SettingsDiagnosticsIncompatibilities => "Incompatible: {detail}",
+        L10nKey::SettingsDiagnosticsUnreachable => "Not connected",
+        L10nKey::SettingsSshAgentTitle => "SSH Agent",
+        L10nKey::SettingsSshAgentIntro => {
+            "Inspect keys loaded in your local SSH agent. Authorized separately from forwarding agent credentials to remote hosts."
+        }
+        L10nKey::SettingsSshAgentAuthorize => "Inspect local SSH Agent keys",
+        L10nKey::SettingsSshAgentAuthorizeDesc => {
+            "Reads public key metadata from your local SSH agent only; never enables ForwardAgent on remote hosts."
+        }
+        L10nKey::SettingsSshAgentStatusLabel => "Agent status",
+        L10nKey::SettingsSshAgentNotAuthorized => {
+            "Not authorized — enable local inspection above to check loaded SSH agent keys."
+        }
+        L10nKey::SettingsSshAgentLoading => "Checking local SSH agent…",
+        L10nKey::SettingsSshAgentUnavailable => "Unavailable ({reason})",
+        L10nKey::SettingsSshAgentConnectedEmpty => "Connected ({endpoint}) — no keys loaded",
+        L10nKey::SettingsSshAgentConnectedCount => "Connected ({endpoint}) — {count} key(s) loaded",
+        L10nKey::SettingsSshAgentRefresh => "Refresh",
     }
 }
 

@@ -998,6 +998,7 @@ mod tests {
                     agent_environment,
                     features: vec![feature::CONTROL.into()],
                     instance: "remote-hooks-test".into(),
+                    started_at: None,
                 })
                 .encode(&mut w)
                 .unwrap();

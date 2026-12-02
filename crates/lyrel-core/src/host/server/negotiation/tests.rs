@@ -124,6 +124,7 @@ fn the_client_refuses_a_mismatched_peer() {
             agent_environment: None,
             features: vec![],
             instance: "other-instance".into(),
+            started_at: None,
         })
         .encode(&mut s);
     });

@@ -61,6 +61,40 @@ impl HostLinks {
             .collect()
     }
 
+    /// Snapshot of every live control link (`HostId`, display label, and
+    /// cached [`ControlHelloOk`]), sorted with local first and remotes by label (#567).
+    pub fn connected_peers(
+        cx: &App,
+    ) -> Vec<(HostId, String, lyrel_core::daemon::control::ControlHelloOk)> {
+        let Some(links) = cx.try_global::<HostLinks>() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = links
+            .hosts
+            .iter()
+            .filter(|(_, host)| host.client().is_connected())
+            .map(|(id, host)| {
+                let label = if id.is_local() {
+                    "local".to_string()
+                } else {
+                    links
+                        .targets
+                        .get(id)
+                        .map(|t| target_label(cx, t))
+                        .unwrap_or_else(|| format!("remote-{:x}", id.0))
+                };
+                (*id, label, host.peer().clone())
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.0.is_local()
+                .cmp(&b.0.is_local())
+                .reverse()
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
     /// The home directory the host reported when the link came up — the only
     /// thing that can say what a `~` in one of its paths means (#580). Read
     /// through `try_global` rather than `default_global` so a caller holding

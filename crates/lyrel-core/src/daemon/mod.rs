@@ -47,4 +47,6 @@ pub(crate) mod winproc;
 pub(crate) use lyrel_protocol::daemon::DETECTED_SHELL_ENV;
 #[cfg(windows)]
 pub use lyrel_protocol::daemon::update_guard;
-pub use lyrel_protocol::daemon::{control, pidfile, protocol, singleton, spawn, transport};
+pub use lyrel_protocol::daemon::{
+    control, diagnostics, pidfile, protocol, singleton, spawn, transport,
+};

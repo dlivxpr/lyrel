@@ -17,6 +17,14 @@ mod hosts;
 mod tests;
 mod window;
 
+/// Live state of the local SSH Agent inspection panel (#567).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SshAgentViewState {
+    Idle,
+    Loading,
+    Ready(lyrel_core::daemon::ssh::SshAgentStatus),
+}
+
 /// 一个设置会话的 SSH 能力。输入、转换及凭据基线随会话一起释放。
 pub(crate) struct SshSettings {
     form: Option<SshProfileForm>,
@@ -28,6 +36,8 @@ pub(crate) struct SshSettings {
     list_scroll: gpui_kit::ScrollHandle,
     collapsed_groups: std::collections::HashSet<String>,
     credentials: std::sync::Arc<dyn CredentialStore>,
+    pub(crate) agent_status: SshAgentViewState,
+    pub(crate) agent_probe_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -53,7 +63,16 @@ impl SshSettings {
             list_scroll: gpui_kit::ScrollHandle::new(),
             collapsed_groups: Default::default(),
             credentials,
+            agent_status: SshAgentViewState::Idle,
+            agent_probe_seq: 0,
             _subs: vec![subscription],
+        }
+    }
+
+    pub(crate) fn agent_status_summary(&self) -> Option<String> {
+        match &self.agent_status {
+            SshAgentViewState::Ready(status) => Some(status.summary()),
+            _ => None,
         }
     }
 
