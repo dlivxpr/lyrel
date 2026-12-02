@@ -358,6 +358,69 @@ fn settings_badge_channel_controls_the_system_badge(cx: &mut TestAppContext) {
     assert_eq!(refresh(&mut vcx), 1);
 }
 
+#[gpui_kit::test]
+fn running_badge_channel_controls_system_badge_for_working_agents_and_programs(
+    cx: &mut TestAppContext,
+) {
+    let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+    vcx.update(|_, cx| WindowRegistry::init(cx));
+    register(&app, &mut vcx);
+    let agent_view = pane(&app, 0, &mut vcx);
+    let prog_view = pane(&app, 1, &mut vcx);
+    let prog_source = prog_view.read_with(&*vcx, |view, _| view.program_source());
+
+    report(
+        &agent_view,
+        &mut streams[0],
+        AgentStatus::Working,
+        None,
+        false,
+        &mut vcx,
+    );
+    let working_record = ProgramRecord::new(
+        "build".into(),
+        ProgramState::Working,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1,
+        1,
+        0,
+    );
+    app.update(&mut vcx, |app, _| {
+        app.program_attention.observe(
+            prog_source,
+            &ProgramStatusFrame::Baseline(ProgramSnapshot::new(
+                "session-work".into(),
+                1,
+                0,
+                vec![working_record],
+            )),
+            false,
+        );
+    });
+
+    // Running.badge defaults off, so neither Working tab counts yet.
+    assert_eq!(refresh(&mut vcx), 0);
+
+    // Enabling Running.badge via Settings immediately counts both tabs.
+    let settings = crate::ui::settings::test_window::open(&app, &mut vcx);
+    settings.update(&mut vcx, |settings, cx| {
+        settings.set_activity_channel(ActivityState::Running, ActivityChannel::Badge, true, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(refresh(&mut vcx), 2);
+
+    // Turning it back off clears both tabs immediately.
+    settings.update(&mut vcx, |settings, cx| {
+        settings.set_activity_channel(ActivityState::Running, ActivityChannel::Badge, false, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(refresh(&mut vcx), 0);
+}
+
 #[test]
 fn badge_label_caps_at_nine_plus() {
     assert_eq!(label_for(0), None);

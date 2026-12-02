@@ -598,10 +598,19 @@ impl LyrelApp {
                             tab.agent_status(cx)
                                 == Some(crate::core::cli_agent::AgentStatus::Working)
                         });
-                        // Keep blinking while an agent works; once none does,
-                        // settle on "on" with one last frame and go quiet.
-                        if working || !this.working_dot_on {
-                            this.working_dot_on = !this.working_dot_on || !working;
+                        let animate_blocked =
+                            cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion();
+                        let blocked = animate_blocked
+                            && this.tabs.iter().any(|tab| {
+                                tab.agent_indicator_status(cx)
+                                    == Some(crate::core::cli_agent::AgentStatus::Waiting)
+                            });
+                        let pulsing = working || blocked;
+                        // Keep blinking while an agent works or a blocked tab
+                        // is allowed to animate; once none does, settle on "on"
+                        // with one last frame and go quiet.
+                        if pulsing || !this.working_dot_on {
+                            this.working_dot_on = !this.working_dot_on || !pulsing;
                             cx.notify();
                         }
                         // Caffeine's automatic mode uses this tick as its

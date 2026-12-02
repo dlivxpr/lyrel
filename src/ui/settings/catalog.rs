@@ -481,6 +481,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             keywords: SettingsSearchActivityFailedKeywords,
         },
         SearchEntry {
+            section: General,
+            title: SettingsNotificationVolume,
+            keywords: SettingsSearchNotificationVolumeKeywords,
+        },
+        SearchEntry {
+            section: General,
+            title: SettingsNotificationPosition,
+            keywords: SettingsSearchNotificationPositionKeywords,
+        },
+        SearchEntry {
+            section: General,
+            title: SettingsAnimateBlockedTabs,
+            keywords: SettingsSearchAnimateBlockedTabsKeywords,
+        },
+        SearchEntry {
             section: KeyboardMouse,
             title: SettingsSearchKeybindingsTitle,
             keywords: SettingsSearchKeybindingsKeywords,
@@ -545,6 +560,9 @@ impl SearchEntry {
             L10nKey::ActivityRowWaiting => "program_activity",
             L10nKey::ActivityRowEnded => "program_activity",
             L10nKey::ActivityRowFailed => "program_activity",
+            L10nKey::SettingsNotificationVolume => "notification_volume",
+            L10nKey::SettingsNotificationPosition => "notification_position",
+            L10nKey::SettingsAnimateBlockedTabs => "animate_blocked_tabs",
             L10nKey::SettingsTerminalBell => "bell",
             L10nKey::SettingsRestoreLastLayout => "restore_session",
             L10nKey::SettingsPerPaneHistory => "per_pane_history",
@@ -683,6 +701,9 @@ impl SearchEntry {
             L10nKey::ActivityRowWaiting => t(L10nKey::ActivityRowWaitingDesc),
             L10nKey::ActivityRowEnded => t(L10nKey::ActivityRowEndedDesc),
             L10nKey::ActivityRowFailed => t(L10nKey::ActivityRowFailedDesc),
+            L10nKey::SettingsNotificationVolume => t(L10nKey::SettingsNotificationVolumeDesc),
+            L10nKey::SettingsNotificationPosition => t(L10nKey::SettingsNotificationPositionDesc),
+            L10nKey::SettingsAnimateBlockedTabs => t(L10nKey::SettingsAnimateBlockedTabsDesc),
             L10nKey::SettingsAppHttpProxy => t(L10nKey::SettingsAppHttpProxyDesc),
             L10nKey::SettingsAutoDownload => t(L10nKey::SettingsAutoDownloadDesc),
             L10nKey::SettingsPerPaneHistory => t(L10nKey::SettingsPerPaneHistoryDescription),
@@ -775,6 +796,15 @@ impl SearchEntry {
             }
             L10nKey::ActivityRowFailed => {
                 cfg.program_activity.failed != defaults.program_activity.failed
+            }
+            L10nKey::SettingsNotificationVolume => {
+                (cfg.notification_volume - defaults.notification_volume).abs() > f32::EPSILON
+            }
+            L10nKey::SettingsNotificationPosition => {
+                cfg.notification_position != defaults.notification_position
+            }
+            L10nKey::SettingsAnimateBlockedTabs => {
+                cfg.animate_blocked_tabs != defaults.animate_blocked_tabs
             }
             L10nKey::SettingsTerminalBell => cfg.bell != defaults.bell,
             L10nKey::SettingsRestoreLastLayout => cfg.restore_session != defaults.restore_session,

@@ -1697,7 +1697,7 @@ impl LyrelApp {
                 // would be; the badge wins while the modifier is held.
                 let status_dot = match badges_mounted && badge_pos < 9 {
                     true => None,
-                    false => self.row_status_dot(agent_status, agent_unread, rail_fill),
+                    false => self.row_status_dot(agent_status, agent_unread, rail_fill, cx),
                 };
                 let status_extra = match status_dot.is_some() {
                     true => row_metrics::STATUS + row_metrics::GAP,

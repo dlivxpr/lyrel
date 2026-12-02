@@ -198,7 +198,7 @@ fn pane_needs_badge(view: &lyrel_terminal::view::TerminalView, activity: &Progra
     };
     let channels = activity.channels(row);
     match row {
-        ActivityState::Running => false,
+        ActivityState::Running => channels.badge,
         ActivityState::Waiting => channels.badge,
         ActivityState::Ended | ActivityState::Failed => {
             channels.badge && view.agent_result_unread()

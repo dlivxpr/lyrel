@@ -205,8 +205,8 @@ impl SettingsWindow {
     }
 
     /// One cell of the activity matrix: a channel on one activity row.
-    /// `Running` only owns the tab channel — anything else on that row is
-    /// rejected by the matrix itself rather than by the UI hiding it.
+    /// Every row (`Running`, `Waiting`, `Ended`, `Failed`) owns all four
+    /// channels (`Tab`, `Desktop`, `Sound`, `Badge`).
     pub(crate) fn set_activity_channel(
         &mut self,
         activity: lyrel_core::core::config::ActivityState,
@@ -223,19 +223,45 @@ impl SettingsWindow {
                 ActivityChannel::Badge => channels.badge = on,
             };
             match activity {
-                ActivityState::Running => {
-                    if channel == ActivityChannel::Tab {
-                        cfg.program_activity.running.tab = on;
-                    }
-                }
+                ActivityState::Running => match channel {
+                    ActivityChannel::Tab => cfg.program_activity.running.tab = on,
+                    ActivityChannel::Desktop => cfg.program_activity.running.desktop = on,
+                    ActivityChannel::Sound => cfg.program_activity.running.sound = on,
+                    ActivityChannel::Badge => cfg.program_activity.running.badge = on,
+                },
                 ActivityState::Waiting => row(&mut cfg.program_activity.waiting),
                 ActivityState::Ended => row(&mut cfg.program_activity.ended),
                 ActivityState::Failed => row(&mut cfg.program_activity.failed),
             }
         });
-        // The system badge reads this matrix; re-evaluate it now rather than
-        // waiting for the next reconcile tick.
+        // The system badge and sidebar tabs read this matrix; re-evaluate now
+        // rather than waiting for the next reconcile tick.
         crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_notification_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        use lyrel_core::core::config::{NOTIFICATION_VOLUME_MAX, NOTIFICATION_VOLUME_MIN};
+        let clamped = if volume.is_finite() {
+            (volume.clamp(NOTIFICATION_VOLUME_MIN, NOTIFICATION_VOLUME_MAX) * 100.).round() / 100.
+        } else {
+            NOTIFICATION_VOLUME_MAX
+        };
+        self.update_config(cx, |cfg| cfg.notification_volume = clamped);
+    }
+
+    pub(crate) fn set_notification_position(
+        &mut self,
+        position: lyrel_core::core::config::NotificationPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.notification_position = position);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_animate_blocked_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.animate_blocked_tabs = on);
+        cx.refresh_windows();
     }
 
     /// The terminal events' own desktop toggles — ordinary command results
@@ -447,30 +473,44 @@ impl SettingsWindow {
             L10nKey::SettingsProgramActivity => {
                 self.update_config(cx, |cfg| cfg.program_activity = defaults.program_activity);
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
-            L10nKey::ActivityRowRunning => self.set_activity_channel(
-                lyrel_core::core::config::ActivityState::Running,
-                ActivityChannel::Tab,
-                defaults.program_activity.running.tab,
-                cx,
-            ),
+            L10nKey::ActivityRowRunning => {
+                self.update_config(cx, |cfg| {
+                    cfg.program_activity.running = defaults.program_activity.running
+                });
+                crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
+            }
             L10nKey::ActivityRowWaiting => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.waiting = defaults.program_activity.waiting
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
             L10nKey::ActivityRowEnded => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.ended = defaults.program_activity.ended
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
             L10nKey::ActivityRowFailed => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.failed = defaults.program_activity.failed
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
+            }
+            L10nKey::SettingsNotificationVolume => {
+                self.set_notification_volume(defaults.notification_volume, cx)
+            }
+            L10nKey::SettingsNotificationPosition => {
+                self.set_notification_position(defaults.notification_position, cx)
+            }
+            L10nKey::SettingsAnimateBlockedTabs => {
+                self.set_animate_blocked_tabs(defaults.animate_blocked_tabs, cx)
             }
             L10nKey::SettingsTerminalBell => self.set_bell_mode(defaults.bell, cx),
             L10nKey::SettingsRestoreLastLayout => {

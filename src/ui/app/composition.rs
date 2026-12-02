@@ -245,6 +245,7 @@ impl LyrelApp {
                         .into_iter()
                         .flatten()
                         .collect(),
+                    cx.global::<Config>().notification_position,
                 ),
                 |this, el| this.child(el),
             );

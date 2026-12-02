@@ -502,6 +502,16 @@ pub struct Config {
     /// OSC notices — see [`TerminalNotifications`].
     #[serde(default)]
     pub terminal_notifications: TerminalNotifications,
+    /// Volume for notification alert sounds (`0.0` = muted, `1.0` = full).
+    #[serde(default = "default_notification_volume")]
+    pub notification_volume: f32,
+    /// Where floating in-app notices anchor inside the terminal area.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub notification_position: NotificationPosition,
+    /// Whether tabs with a blocked/waiting program or agent pulse their
+    /// indicator in the sidebar. Still yields to `MotionPreference::Reduce`.
+    #[serde(default = "default_true")]
+    pub animate_blocked_tabs: bool,
     /// Whether a found update is fetched and verified before the user asks for
     /// it. On by default: it turns "spend five minutes downloading" into "press
     /// restart", which is the whole difference between an update people apply
@@ -947,19 +957,51 @@ impl Default for ActivityChannels {
     }
 }
 
-/// The `Running` row's channels. Running is never a result, so only the
-/// tab's own activity mark applies to it.
+/// The `Running` (Working) row's channels. `tab` defaults on while `desktop`,
+/// `sound`, and `badge` default off so legacy configs that only wrote `tab`
+/// keep their quiet defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RunningChannels {
     #[serde(default = "default_true")]
     pub tab: bool,
+    #[serde(default)]
+    pub desktop: bool,
+    #[serde(default)]
+    pub sound: bool,
+    #[serde(default)]
+    pub badge: bool,
 }
 
 impl Default for RunningChannels {
     fn default() -> Self {
-        Self { tab: true }
+        Self {
+            tab: true,
+            desktop: false,
+            sound: false,
+            badge: false,
+        }
     }
+}
+
+/// 6-position grid for floating in-app notices over the terminal area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+pub const NOTIFICATION_VOLUME_MIN: f32 = 0.0;
+pub const NOTIFICATION_VOLUME_MAX: f32 = 1.0;
+
+fn default_notification_volume() -> f32 {
+    1.0
 }
 
 /// The notification channel matrix by structured program activity. A field
@@ -1000,8 +1042,9 @@ impl ProgramActivity {
         match activity {
             ActivityState::Running => ActivityChannels {
                 tab: self.running.tab,
-                desktop: false,
-                ..ActivityChannels::default()
+                desktop: self.running.desktop,
+                sound: self.running.sound,
+                badge: self.running.badge,
             },
             ActivityState::Waiting => self.waiting,
             ActivityState::Ended => self.ended,
@@ -1208,6 +1251,9 @@ impl Default for Config {
             program_activity: ProgramActivity::default(),
             badge_defaults_applied: true,
             terminal_notifications: TerminalNotifications::default(),
+            notification_volume: default_notification_volume(),
+            notification_position: NotificationPosition::default(),
+            animate_blocked_tabs: true,
             check_for_updates: true,
             auto_download_updates: true,
             install_cli_on_path: true,
@@ -1581,6 +1627,13 @@ impl Config {
             self.program_activity.waiting.badge = true;
             self.program_activity.failed.badge = true;
             self.badge_defaults_applied = true;
+        }
+        if !self.notification_volume.is_finite() {
+            self.notification_volume = default_notification_volume();
+        } else {
+            self.notification_volume = self
+                .notification_volume
+                .clamp(NOTIFICATION_VOLUME_MIN, NOTIFICATION_VOLUME_MAX);
         }
         // Absent means a config written before file links could open in the
         // built-in editor. Anyone who had already pointed `link_file_command`
@@ -2390,6 +2443,92 @@ mod tests {
         .unwrap();
         chosen.sanitize();
         assert!(!chosen.program_activity.waiting.badge);
+    }
+
+    #[test]
+    fn running_row_supports_all_four_channels_and_preserves_legacy_defaults() {
+        let mut activity = ProgramActivity::default();
+        assert!(activity.running.tab);
+        assert!(!activity.running.desktop);
+        assert!(!activity.running.sound);
+        assert!(!activity.running.badge);
+
+        // A legacy config that only serialized `running.tab` must keep
+        // desktop, sound, and badge off rather than inheriting `ActivityChannels`'s
+        // `desktop: true` default.
+        let legacy: Config =
+            serde_json::from_str(r#"{"program_activity":{"running":{"tab":true}}}"#).unwrap();
+        assert!(legacy.program_activity.running.tab);
+        assert!(!legacy.program_activity.running.desktop);
+        assert!(!legacy.program_activity.running.sound);
+        assert!(!legacy.program_activity.running.badge);
+
+        // Enabling every channel on Running propagates through `channels(Running)`.
+        activity.running.desktop = true;
+        activity.running.sound = true;
+        activity.running.badge = true;
+        let ch = activity.channels(ActivityState::Running);
+        assert!(ch.tab);
+        assert!(ch.desktop);
+        assert!(ch.sound);
+        assert!(ch.badge);
+    }
+
+    #[test]
+    fn notification_volume_position_and_blocked_animation_defaults_and_sanitization() {
+        let defaults = Config::default();
+        assert_eq!(defaults.notification_volume, 1.0);
+        assert_eq!(
+            defaults.notification_position,
+            NotificationPosition::BottomRight
+        );
+        assert!(defaults.animate_blocked_tabs);
+
+        // Older configs without the new keys deserialize cleanly with defaults.
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(old.notification_volume, 1.0);
+        assert_eq!(old.notification_position, NotificationPosition::BottomRight);
+        assert!(old.animate_blocked_tabs);
+
+        // Invalid notification_position falls back leniently without failing parse.
+        let bad_pos: Config =
+            serde_json::from_str(r#"{"notification_position":"middle-earth"}"#).unwrap();
+        assert_eq!(
+            bad_pos.notification_position,
+            NotificationPosition::BottomRight
+        );
+
+        // All 6 grid positions round-trip cleanly.
+        for pos in [
+            NotificationPosition::TopLeft,
+            NotificationPosition::TopCenter,
+            NotificationPosition::TopRight,
+            NotificationPosition::BottomLeft,
+            NotificationPosition::BottomCenter,
+            NotificationPosition::BottomRight,
+        ] {
+            let mut cfg = Config::default();
+            cfg.notification_position = pos;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.notification_position, pos);
+        }
+
+        // Volume clamps into 0.0..=1.0 and recovers from non-finite values.
+        let mut high = Config::default();
+        high.notification_volume = 1.75;
+        high.sanitize();
+        assert_eq!(high.notification_volume, 1.0);
+
+        let mut low = Config::default();
+        low.notification_volume = -0.5;
+        low.sanitize();
+        assert_eq!(low.notification_volume, 0.0);
+
+        let mut nan = Config::default();
+        nan.notification_volume = f32::NAN;
+        nan.sanitize();
+        assert_eq!(nan.notification_volume, 1.0);
     }
 
     #[test]

@@ -48,6 +48,8 @@ mod toolbar;
 pub(crate) mod usage;
 
 #[cfg(test)]
+mod notification_matrix_tests;
+#[cfg(test)]
 pub(crate) mod test_window;
 
 #[cfg(test)]
