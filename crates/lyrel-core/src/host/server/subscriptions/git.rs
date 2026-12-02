@@ -92,11 +92,13 @@ impl GitStreams {
                     (_, Ok(code)) => (code, false),
                     (_, Err(_)) => (None, true),
                 };
-                let _ = sink.send(&ControlServerMsg::Event(ControlEvent::GitEnd {
-                    id,
-                    code,
-                    failed,
-                }));
+                // Send `GitEnd` on the same bulk lane as `GitChunk` so the
+                // priority writer never delivers stream termination ahead of
+                // queued chunks.
+                let end = ControlServerMsg::Event(ControlEvent::GitEnd { id, code, failed });
+                if let Ok((kind, payload)) = end.to_frame() {
+                    let _ = sink.send_bulk_frame(kind, &payload);
+                }
             });
         if spawned.is_err() {
             let _ = output.send(&ControlServerMsg::Event(ControlEvent::GitEnd {

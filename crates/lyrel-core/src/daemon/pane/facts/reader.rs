@@ -161,12 +161,14 @@ pub(in super::super) struct FactReader {
     probes: ForegroundProbes,
     next_remote_check: Instant,
     last_group: Option<MediaProcessRoot>,
+    last_remote: bool,
 }
 
 pub(in super::super) struct ReadProbe {
     managed: bool,
     poll_before: bool,
     remote: Option<Option<RemoteContext>>,
+    remote_active: bool,
     media_local: bool,
 }
 
@@ -177,7 +179,7 @@ impl ReadProbe {
         use crate::core::kitty_graphics::MediaLocality;
         if self.managed {
             MediaLocality::PlainSsh
-        } else if self.remote.as_ref().is_some_and(Option::is_some) {
+        } else if self.remote_active {
             MediaLocality::NestedSsh
         } else if self.media_local {
             MediaLocality::Verified
@@ -194,6 +196,7 @@ impl FactReader {
             probes,
             next_remote_check: Instant::now(),
             last_group: None,
+            last_remote: false,
         }
     }
 
@@ -206,11 +209,16 @@ impl FactReader {
         let poll_before = group != self.last_group || Instant::now() >= self.next_remote_check;
         self.last_group = group;
         let remote = (poll_before && !managed).then(&self.probes.remote);
+        if let Some(polled) = &remote {
+            self.last_remote = polled.is_some();
+        }
+        let remote_active = !managed && self.last_remote;
         let media_local = group.is_some() && remote.as_ref().map_or(cached_local, Option::is_none);
         ReadProbe {
             managed,
             poll_before,
             remote,
+            remote_active,
             media_local,
         }
     }

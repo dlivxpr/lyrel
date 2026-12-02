@@ -169,8 +169,8 @@ fn native_shell_channel_drains_final_output_and_intentional_shutdown_is_silent()
                     contains(&output, b"LIFECYCLE_FINAL"),
                     "native bridge must drain before Exited"
                 );
-                // Native SSH has no local child status probe; do not invent one.
-                assert_eq!(code, None);
+                // Native SSH forwards the remote channel's exit-status (#527).
+                assert_eq!(code, Some(7));
                 break;
             }
             _ => {}
@@ -210,6 +210,7 @@ fn native_reopen_reuses_the_shell_after_an_unread_spawned_reply() {
             at: None,
             pane: PaneSeed::bare(original.id),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -337,6 +338,7 @@ fn native_ssh_hibernated_pane_wake_restores_saved_history_screen() {
             at: None,
             pane: PaneSeed::bare(original_id),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -359,7 +361,10 @@ fn native_ssh_hibernated_pane_wake_restores_saved_history_screen() {
         panic!("expected retired panes from hibernation");
     };
     assert_eq!(retired, vec![original_id]);
-    drop(original);
+    // TabSetHibernated already stopped `original_id` while preserving its
+    // scrollback; dropping `NativePane` would send `ClientMsg::Kill` and
+    // explicitly discard the saved screen.
+    std::mem::forget(original);
 
     let restore = RestoreFrom {
         pane_id: original_id,
@@ -402,7 +407,17 @@ fn collect_native_until(stream: &mut Stream, marker: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     while !contains(&output, marker) {
         match DaemonMsg::read(stream).unwrap() {
-            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+            DaemonMsg::Output(bytes)
+            | DaemonMsg::Snapshot(bytes)
+            | DaemonMsg::OutputSeq { bytes, .. } => output.extend(bytes),
+            DaemonMsg::ViewportCheckpoint(cp) => {
+                if let Some(prelude) = cp.prelude {
+                    output.extend(prelude);
+                }
+                for seg in cp.segments {
+                    output.extend(seg.bytes);
+                }
+            }
             DaemonMsg::Exited { code } => panic!("native pane exited before the marker: {code:?}"),
             DaemonMsg::SshStatus {
                 phase: SshPhase::Failed { reason },
