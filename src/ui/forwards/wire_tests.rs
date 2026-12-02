@@ -114,6 +114,14 @@ impl Registry {
                         target_port: rule.target_port,
                         description: rule.description,
                         enabled: rule.enabled,
+                        state: Some(if matches!(status, ForwardStatus::Listening) {
+                            crate::daemon::protocol::ForwardState::Active
+                        } else {
+                            crate::daemon::protocol::ForwardState::Ended {
+                                reason: "bind refused".into(),
+                            }
+                        }),
+                        saved: rule.saved,
                         status,
                     });
                     self.next_id += 1;
@@ -206,6 +214,8 @@ fn original() -> ManagedForward {
         description: None,
         enabled: true,
         status: ForwardStatus::Listening,
+        state: Some(crate::daemon::protocol::ForwardState::Active),
+        saved: false,
     }
 }
 

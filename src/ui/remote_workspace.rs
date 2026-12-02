@@ -1413,6 +1413,17 @@ impl RemoteLinks {
     pub(crate) fn disconnect(cx: &mut gpui_kit::App, host: HostId) {
         cx.default_global::<RemoteLinks>().suspended.insert(host);
         for (workspace, _) in workspaces_on(cx, host) {
+            if let Some(route) = panes_of(cx, workspace).into_iter().find_map(|view| {
+                let v = view.read(cx);
+                let ws = v.workspace().cloned()?;
+                Some(lyrel_ui_base::route::ForwardRoute::new(v.pane_id, Some(ws)))
+            }) {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = lyrel_terminal::forward_client::ForwardClient::teardown(&route);
+                    })
+                    .detach();
+            }
             release_panes(cx, workspace);
             let links = cx.default_global::<RemoteLinks>();
             links.preempted.remove(&workspace);

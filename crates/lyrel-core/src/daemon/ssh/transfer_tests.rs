@@ -555,6 +555,7 @@ async fn connect_zlib(root: &Path, scratch: &Path) -> ZlibLink {
         &[russh::compression::ZLIB],
         "the client must offer zlib and nothing else"
     );
+    let (dead_tx, _) = tokio::sync::watch::channel(false);
     let handler = ClientHandler {
         host: spec.host.clone(),
         port: spec.port,
@@ -563,6 +564,7 @@ async fn connect_zlib(root: &Path, scratch: &Path) -> ZlibLink {
         known_hosts_path: Some(scratch.join("known_hosts")),
         broker: PromptBroker::new(Box::new(|_| true)),
         remote_forwards: RemoteForwardTable::default(),
+        dead_tx: Some(dead_tx.clone()),
     };
     let remote_forwards = handler.remote_forwards.clone();
     let mut handle = russh::client::connect_stream(config, transport, handler)
@@ -571,7 +573,12 @@ async fn connect_zlib(root: &Path, scratch: &Path) -> ZlibLink {
     auth::authenticate(&mut handle, &spec, &PromptBroker::new(Box::new(|_| true)))
         .await
         .expect("none auth");
-    let conn = SshConnection::new(handle, ConnectionKey::from_spec(&spec), remote_forwards);
+    let conn = SshConnection::new_with_dead_tx(
+        handle,
+        ConnectionKey::from_spec(&spec),
+        remote_forwards,
+        dead_tx,
+    );
     ZlibLink {
         conn,
         received: done_rx,

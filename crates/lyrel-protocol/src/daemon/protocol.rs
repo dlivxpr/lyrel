@@ -266,6 +266,12 @@ pub const FEATURE_VALIDATED_TITLES: &str = "validated-titles";
 /// Older clients keep using `Observe`, which retains image delivery and has no boundary.
 pub const FEATURE_OBSERVER_REPLAY_END: &str = "observer-replay-end";
 
+/// The daemon reports structured port forward lifecycle states (`ForwardState`:
+/// active, waiting to reconnect, port conflict, disabled, ended), distinguishes
+/// saved vs temporary rules across unexpected drops and deliberate disconnects,
+/// and probes listening ports for native SSH panes (#549).
+pub const FEATURE_FORWARD_STATE: &str = "forward-state";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonVersion {
     pub protocol: u32,
@@ -297,6 +303,7 @@ impl DaemonVersion {
             FEATURE_STATIC_SIXEL.to_string(),
             FEATURE_VALIDATED_TITLES.to_string(),
             FEATURE_OBSERVER_REPLAY_END.to_string(),
+            FEATURE_FORWARD_STATE.to_string(),
         ];
         if cfg!(unix) {
             features.push(FEATURE_HANDOFF.to_string());
@@ -601,6 +608,12 @@ pub struct SshForwardRule {
     /// user switched off, which is what it always did.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Whether this rule is an explicitly saved host profile rule (`true`) or a
+    /// temporary session forward (`false`). Saved and enabled rules auto-start on
+    /// subsequent connections; temporary forwards recover across unexpected drops
+    /// and end on manual close or deliberate disconnect.
+    #[serde(default)]
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,6 +774,32 @@ pub enum ForwardStatus {
     Error(String),
 }
 
+/// Real lifecycle state of a managed port forward, separated from the legacy
+/// two-variant [`ForwardStatus`] so older peers still decode frames cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardState {
+    /// Listening and backed by a live SSH carrier.
+    #[default]
+    Active,
+    /// Carrier dropped unexpectedly; waiting to recover on reconnect to the same host.
+    WaitingToReconnect,
+    /// Recovery after reconnect could not bind the original port because it is occupied;
+    /// the user should choose a new port.
+    PortConflict {
+        requested_port: u16,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Manually disabled: the rule is kept in the list, nothing is bound.
+    Disabled,
+    /// Permanently ended (manual close, deliberate disconnect, or unrecoverable bind failure).
+    Ended {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedForward {
     pub id: u64,
@@ -782,6 +821,34 @@ pub struct ManagedForward {
     /// an `Error` saying so, which is what such a peer then draws.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Structured lifecycle state. Additive field so older peers skip it while
+    /// current peers distinguish active, waiting to reconnect, port conflict,
+    /// disabled, and ended states without conflating them with bind errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ForwardState>,
+    /// Whether this forward originated from a saved host profile rule (`true`)
+    /// or was created temporarily (`false`).
+    #[serde(default)]
+    pub saved: bool,
+}
+
+impl ManagedForward {
+    /// The real lifecycle state, falling back to `enabled` / `status` when
+    /// decoded from an older daemon that did not send `state`.
+    pub fn effective_state(&self) -> ForwardState {
+        if let Some(state) = &self.state {
+            return state.clone();
+        }
+        if !self.enabled {
+            return ForwardState::Disabled;
+        }
+        match &self.status {
+            ForwardStatus::Listening => ForwardState::Active,
+            ForwardStatus::Error(reason) => ForwardState::Ended {
+                reason: reason.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2830,6 +2897,7 @@ mod tests {
                     target_port: 80,
                     description: Some("web".into()),
                     enabled: true,
+                    saved: false,
                 },
             },
             ClientMsg::AddForward {
@@ -2842,6 +2910,7 @@ mod tests {
                     target_port: 0,
                     description: None,
                     enabled: false,
+                    saved: true,
                 },
             },
             ClientMsg::RemoveForward {
@@ -3028,6 +3097,8 @@ mod tests {
                     description: Some("web".into()),
                     status: ForwardStatus::Listening,
                     enabled: true,
+                    state: Some(ForwardState::Active),
+                    saved: false,
                 },
                 ManagedForward {
                     id: 2,
@@ -3040,6 +3111,8 @@ mod tests {
                     description: None,
                     status: ForwardStatus::Error("bind refused".into()),
                     enabled: false,
+                    state: Some(ForwardState::Disabled),
+                    saved: true,
                 },
             ]),
             DaemonMsg::Version(DaemonVersion {
@@ -3526,6 +3599,7 @@ mod tests {
                 target_port: 80,
                 description: Some("web".into()),
                 enabled: true,
+                saved: true,
             }],
             keepalive_interval_s: Some(30),
             keepalive_count_max: Some(3),
@@ -3613,6 +3687,7 @@ mod tests {
                     target_port: 5432,
                     description: Some("db".into()),
                     enabled: true,
+                    saved: false,
                 },
             },
             WorkspaceOp::RemoveForward { forward_id: 4 },
@@ -3905,6 +3980,64 @@ mod tests {
         let legacy: LegacyManagedForward = serde_json::from_str(&off).unwrap();
         assert_eq!(legacy.id, 1);
         assert_eq!(legacy.status, ForwardStatus::Error("disabled".into()));
+    }
+
+    #[test]
+    fn forward_state_and_saved_flag_round_trip_and_preserve_legacy_fallback() {
+        assert!(DaemonVersion::current().has_feature(FEATURE_FORWARD_STATE));
+
+        // Legacy JSON without `state` or `saved` still decodes cleanly.
+        let legacy_listening: ManagedForward = serde_json::from_str(
+            r#"{"id":1,"pane_id":7,"kind":"local","bind_host":"127.0.0.1",
+                "bind_port":8080,"status":"listening"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_listening.saved);
+        assert_eq!(legacy_listening.state, None);
+        assert_eq!(legacy_listening.effective_state(), ForwardState::Active);
+
+        let legacy_disabled: ManagedForward = serde_json::from_str(
+            r#"{"id":2,"pane_id":7,"kind":"local","bind_host":"127.0.0.1",
+                "bind_port":8080,"status":{"error":"disabled"},"enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_disabled.effective_state(), ForwardState::Disabled);
+
+        let legacy_error: ManagedForward = serde_json::from_str(
+            r#"{"id":3,"pane_id":7,"kind":"local","bind_host":"127.0.0.1",
+                "bind_port":8080,"status":{"error":"bind failed"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_error.effective_state(),
+            ForwardState::Ended {
+                reason: "bind failed".into()
+            }
+        );
+
+        // Structured states round-trip cleanly.
+        for state in [
+            ForwardState::Active,
+            ForwardState::WaitingToReconnect,
+            ForwardState::PortConflict {
+                requested_port: 3000,
+                reason: "address in use".into(),
+            },
+            ForwardState::Disabled,
+            ForwardState::Ended {
+                reason: "closed".into(),
+            },
+        ] {
+            let fwd = ManagedForward {
+                state: Some(state.clone()),
+                saved: true,
+                ..legacy_listening.clone()
+            };
+            let json = serde_json::to_string(&fwd).unwrap();
+            let back: ManagedForward = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.effective_state(), state);
+            assert!(back.saved);
+        }
     }
     #[test]
     fn unknown_agent_frames_do_not_break_the_terminal_stream() {

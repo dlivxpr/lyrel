@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -305,6 +305,8 @@ fn refuses_every_session(e: &russh::Error) -> bool {
     )
 }
 
+static NEXT_CONNECTION_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub struct SshConnection {
     /// Not behind a lock. Every request on it takes `&self` and waits on a
     /// reply of its own, and a lock held across that wait — a full network
@@ -313,8 +315,14 @@ pub struct SshConnection {
     /// seconds to come back, one tab at a time.
     handle: russh::client::Handle<super::handler::ClientHandler>,
     key: ConnectionKey,
+    /// Monotonic carrier generation so port forward recovery distinguishes
+    /// the dropped connection from a freshly dialled one on the same host.
+    generation: u64,
     remote_forwards: RemoteForwardTable,
     alive: AtomicBool,
+    /// Broadcasts `true` the instant this carrier dies — either via
+    /// `ClientHandler::disconnected`, `ClientHandler::drop`, or `mark_dead()`.
+    dead_tx: tokio::sync::watch::Sender<bool>,
     remote_entry: tokio::sync::Mutex<Option<RemoteEntry>>,
     /// What this connection's server probe proved, once it has. See
     /// [`SshConnection::proved_server`].
@@ -325,16 +333,19 @@ pub struct SshConnection {
 }
 
 impl SshConnection {
-    pub(super) fn new(
+    pub(super) fn new_with_dead_tx(
         handle: russh::client::Handle<super::handler::ClientHandler>,
         key: ConnectionKey,
         remote_forwards: RemoteForwardTable,
+        dead_tx: tokio::sync::watch::Sender<bool>,
     ) -> Arc<Self> {
         Arc::new(Self {
             handle,
             key,
+            generation: NEXT_CONNECTION_GEN.fetch_add(1, Ordering::Relaxed),
             remote_forwards,
             alive: AtomicBool::new(true),
+            dead_tx,
             remote_entry: tokio::sync::Mutex::new(None),
             proved_server: Mutex::new(None),
             saturated_at: Mutex::new(None),
@@ -345,8 +356,16 @@ impl SshConnection {
         &self.key
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn subscribe_dead(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.dead_tx.subscribe()
+    }
+
     pub fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::SeqCst) {
+        if !self.alive.load(Ordering::SeqCst) || *self.dead_tx.borrow() {
             return false;
         }
         !self.handle.is_closed()
@@ -354,6 +373,7 @@ impl SshConnection {
 
     pub(super) fn mark_dead(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        let _ = self.dead_tx.send(true);
     }
 
     /// Whether the server recently refused a session here because every one

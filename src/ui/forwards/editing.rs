@@ -2,9 +2,11 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{App, AppContext as _, Context, Entity, Window};
 
 use super::{ForwardFields, Forwarding, rule_of};
-use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind, SshForwardRule};
+use crate::daemon::protocol::{
+    ForwardState, ForwardStatus, ManagedForward, SshForwardKind, SshForwardRule,
+};
 use lyrel_terminal::forward_client::ForwardClient;
-use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use lyrel_ui_base::route::{ForwardOwnerKey, ForwardRoute};
 
 /// Rejection permits the short form's alternate port; no answer never does.
@@ -366,7 +368,13 @@ impl Forwarding {
         }
         self.mf_kind = forward.kind;
         self.form_pane_id = Some(forward.pane_id);
-        self.mf_error = None;
+        self.mf_error = match forward.effective_state() {
+            ForwardState::PortConflict { requested_port, .. } => Some(t_fmt(
+                L10nKey::ForwardPortConflict,
+                &[("port", &requested_port.to_string())],
+            )),
+            _ => None,
+        };
         // The short form cannot represent a complete existing mapping.
         self.mf_advanced = true;
         let target_port = if forward.target_port == 0 {

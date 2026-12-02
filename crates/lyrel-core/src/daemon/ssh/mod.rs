@@ -348,9 +348,14 @@ impl SshManager {
             Err(e) => return Err(format!("open shell channel failed: {e}")),
         };
 
-        for rule in &spec.forwards {
-            self.forwards.establish(pane_id, conn.clone(), rule).await;
-        }
+        self.forwards
+            .apply_saved_rules(
+                &forward::ForwardOwner::Pane(pane_id),
+                pane_id,
+                &conn,
+                &spec.forwards,
+            )
+            .await;
 
         let (pw, ph) = (
             u32::from(size.cols).saturating_mul(u32::from(size.cell_w)),
@@ -731,6 +736,7 @@ impl SshManager {
                 .map(|v| Duration::from_secs(u64::from(v)))
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
             let remote_forwards = RemoteForwardTable::default();
+            let (dead_tx, _) = tokio::sync::watch::channel(false);
             let handler = ClientHandler {
                 host: spec.host.clone(),
                 port: spec.port,
@@ -739,6 +745,7 @@ impl SshManager {
                 known_hosts_path: None,
                 broker: broker.clone(),
                 remote_forwards: remote_forwards.clone(),
+                dead_tx: Some(dead_tx.clone()),
             };
             let handshake = async {
                 let transport = connect::build_transport(spec, jump).await?;
@@ -769,9 +776,16 @@ impl SshManager {
                 .await
                 .map_err(anyhow::Error::msg)?;
 
-            let conn = SshConnection::new(handle, key, remote_forwards);
+            let conn =
+                SshConnection::new_with_dead_tx(handle, key.clone(), remote_forwards, dead_tx);
             if let Some(guard) = guard.as_mut() {
                 guard.add(&conn);
+            }
+            // Drop the connection-slot lock before recovering waiting forwards
+            // (which may bind local sockets or send remote tcpip-forward RPCs).
+            drop(guard);
+            if reuse {
+                self.forwards.recover_host(&key, &conn).await;
             }
             Ok((conn, false))
         })

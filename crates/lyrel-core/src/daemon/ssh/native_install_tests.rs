@@ -52,6 +52,7 @@ fn native_fish_ssh_installs_restarts_and_reports_refusal() {
     .unwrap();
     let conn = SshManager::global().handle().block_on(async {
         let forwards = RemoteForwardTable::default();
+        let (dead_tx, _) = tokio::sync::watch::channel(false);
         let handler = ClientHandler {
             host: spec.host.clone(),
             port,
@@ -60,6 +61,7 @@ fn native_fish_ssh_installs_restarts_and_reports_refusal() {
             known_hosts_path: Some(known_hosts.into()),
             broker: PromptBroker::new(Box::new(|_| false)),
             remote_forwards: forwards.clone(),
+            dead_tx: Some(dead_tx.clone()),
         };
         let mut handle = russh::client::connect(
             Arc::new(russh::client::Config::default()),
@@ -81,7 +83,7 @@ fn native_fish_ssh_installs_restarts_and_reports_refusal() {
                 .unwrap()
                 .success()
         );
-        SshConnection::new(handle, ConnectionKey::from_spec(&spec), forwards)
+        SshConnection::new_with_dead_tx(handle, ConnectionKey::from_spec(&spec), forwards, dead_tx)
     });
     let ops = SshRemoteOps::new(conn);
     assert_eq!(

@@ -35,7 +35,9 @@ use gpui_kit::component::{
 use gpui_kit::{AnyElement, Context, Div, Entity, FontWeight, Stateful, div, prelude::*, px, rems};
 
 use crate::core::ssh_profile::ForwardRule;
-use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind, SshForwardRule};
+#[cfg(test)]
+use crate::daemon::protocol::ForwardStatus;
+use crate::daemon::protocol::{ForwardState, ManagedForward, SshForwardKind, SshForwardRule};
 use crate::ui::app::LyrelApp;
 use crate::ui::right_panel::{META, TEXT_MONO};
 use crate::ui::settings::kit::{Tk, fs};
@@ -154,6 +156,7 @@ impl ForwardFields {
             target_port,
             description: (!description.is_empty()).then(|| description.to_string()),
             enabled: true,
+            saved: false,
         })
     }
 
@@ -178,6 +181,7 @@ impl ForwardFields {
             // this rule was given.
             description: None,
             enabled: true,
+            saved: false,
         })
     }
 
@@ -213,6 +217,7 @@ pub(crate) fn rule_of(forward: &ManagedForward) -> SshForwardRule {
         target_port: forward.target_port,
         description: forward.description.clone(),
         enabled: forward.enabled,
+        saved: forward.saved,
     }
 }
 
@@ -360,10 +365,11 @@ impl LyrelApp {
             SshForwardKind::Remote => "R",
             SshForwardKind::Dynamic => "D",
         };
-        // A switched-off forward has an error status only because it binds
-        // nothing; it is drawn faded, not red.
-        let off = !forward.enabled;
-        let errored = !off && matches!(forward.status, ForwardStatus::Error(_));
+        let state = forward.effective_state();
+        let off = !forward.enabled || matches!(state, ForwardState::Disabled);
+        let waiting = !off && matches!(state, ForwardState::WaitingToReconnect);
+        let conflict = !off && matches!(state, ForwardState::PortConflict { .. });
+        let errored = !off && matches!(state, ForwardState::Ended { .. });
         let bind = if matches!(forward.bind_host.as_str(), "127.0.0.1" | "localhost" | "") {
             forward.bind_port.to_string()
         } else {
@@ -373,10 +379,29 @@ impl LyrelApp {
             SshForwardKind::Dynamic => "SOCKS".to_string(),
             _ => format!("→ {}:{}", forward.target_host, forward.target_port),
         };
-        let tail = match &forward.status {
+        let tail = match &state {
             _ if off => mapping,
-            ForwardStatus::Error(msg) => msg.clone(),
-            ForwardStatus::Listening => mapping,
+            ForwardState::Active => mapping,
+            ForwardState::WaitingToReconnect => t(L10nKey::ForwardWaitingToReconnect).to_string(),
+            ForwardState::PortConflict { requested_port, .. } => t_fmt(
+                L10nKey::ForwardPortConflict,
+                &[("port", &requested_port.to_string())],
+            ),
+            ForwardState::Disabled => mapping,
+            ForwardState::Ended { reason } => {
+                if reason.is_empty() {
+                    t(L10nKey::ForwardEnded).to_string()
+                } else {
+                    reason.clone()
+                }
+            }
+        };
+        let tone = if errored {
+            theme.danger
+        } else if waiting || conflict {
+            theme.warning
+        } else {
+            muted
         };
         let pane_id = forward.pane_id;
         let forward_id = forward.id;
@@ -403,11 +428,7 @@ impl LyrelApp {
                     .edit(forward_for_edit.clone(), window, cx);
                 cx.notify();
             }))
-            .child(crate::ui::right_panel::git_badge(
-                letter,
-                if errored { theme.danger } else { muted },
-                mono,
-            ))
+            .child(crate::ui::right_panel::git_badge(letter, tone, mono))
             .child(
                 v_flex()
                     .flex_1()
@@ -431,7 +452,7 @@ impl LyrelApp {
                                     .truncate()
                                     .text_size(rems(TEXT_MONO))
                                     .font_family(mono.clone())
-                                    .text_color(if errored { theme.danger } else { muted })
+                                    .text_color(tone)
                                     .child(tail),
                             ),
                     )
@@ -749,6 +770,8 @@ mod tests {
             description: Some("the staging box".to_string()),
             status: ForwardStatus::Listening,
             enabled: true,
+            state: Some(ForwardState::Active),
+            saved: false,
         }
     }
 
@@ -919,7 +942,7 @@ mod managed_forward_gpui_tests {
     use gpui_kit::component::input::InputState;
     use gpui_kit::{Focusable as _, TestAppContext};
 
-    use crate::daemon::protocol::{ForwardStatus, ManagedForward, SshForwardKind};
+    use crate::daemon::protocol::{ForwardState, ForwardStatus, ManagedForward, SshForwardKind};
     use crate::ui::app::test_window::harness_with_tabs;
 
     fn listening(id: u64) -> ManagedForward {
@@ -934,6 +957,8 @@ mod managed_forward_gpui_tests {
             description: None,
             status: ForwardStatus::Listening,
             enabled: true,
+            state: Some(ForwardState::Active),
+            saved: false,
         }
     }
 
@@ -1059,6 +1084,34 @@ mod managed_forward_gpui_tests {
             app.loopback_panel.managed = vec![listening(1)];
             app.set_managed_forward_enabled(1, 1, false, window, cx);
             assert_eq!(app.loopback_panel.managed(), &[listening(1)]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_a_port_conflict_forward_prompts_for_a_new_port(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let mut conflicted = listening(1);
+            conflicted.bind_port = 8080;
+            conflicted.state = Some(ForwardState::PortConflict {
+                requested_port: 8080,
+                reason: "address in use".into(),
+            });
+            app.loopback_panel.edit(conflicted, window, cx);
+            assert_eq!(app.loopback_panel.form_pane_id, Some(1));
+            assert_eq!(
+                app.loopback_panel.mf_bind_port.read(cx).value().as_str(),
+                "8080"
+            );
+            let err = app
+                .loopback_panel
+                .mf_error
+                .as_deref()
+                .expect("conflict edit opens with a prompt to choose a new port");
+            assert!(
+                err.contains("8080"),
+                "prompt names the occupied port: {err}"
+            );
         });
     }
 }

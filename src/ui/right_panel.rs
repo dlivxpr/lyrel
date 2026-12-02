@@ -267,6 +267,7 @@ const HEADING_TILE_GLYPH: f32 = 12.;
 /// on, and its own row is where that switch is.
 pub(crate) fn forwards_port(m: &ManagedForward, port: u16) -> bool {
     m.enabled
+        && m.effective_state() == crate::daemon::protocol::ForwardState::Active
         && m.kind == crate::daemon::protocol::SshForwardKind::Local
         && m.target_port == port
         && crate::daemon::protocol::PortEntry::reaches_loopback(&m.target_host)
@@ -4533,6 +4534,8 @@ mod tests {
             description: None,
             status: ForwardStatus::Listening,
             enabled: true,
+            state: Some(crate::daemon::protocol::ForwardState::Active),
+            saved: false,
         }
     }
 
@@ -4571,6 +4574,13 @@ mod tests {
         let mut off = forward(SshForwardKind::Local, "localhost", 3000);
         off.enabled = false;
         assert!(!forwards_port(&off, 3000));
+
+        let mut waiting = forward(SshForwardKind::Local, "localhost", 3000);
+        waiting.state = Some(crate::daemon::protocol::ForwardState::WaitingToReconnect);
+        assert!(
+            !forwards_port(&waiting, 3000),
+            "a forward waiting to reconnect is not currently reachable"
+        );
     }
 
     fn diff(added: u32, removed: u32, open: bool) -> InfoRow {
