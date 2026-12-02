@@ -141,11 +141,7 @@ impl ServerKey {
 /// Default persistence key for `Config::lsp_workspace_opt_in` when no custom
 /// host key string is supplied.
 pub fn default_host_key(host: HostId) -> String {
-    if host.is_local() {
-        "local".to_owned()
-    } else {
-        format!("host-{}", host.0)
-    }
+    lyrel_core::core::config::lsp_host_key(host)
 }
 
 /// Capability selector used for multi-server routing and aggregation.
@@ -208,6 +204,9 @@ pub struct WorkspaceLspSnapshot {
     pub workspace_opted_in: Option<bool>,
     pub active: bool,
     pub host_supported: bool,
+    /// True when the owning host is a managed machine host (`LocalHost` or
+    /// `RemoteHost`), false for pane-scoped adapters such as `SftpHost`.
+    pub host_is_machine_host: bool,
     pub errors: usize,
     pub warnings: usize,
     /// True when two or more windows hold diverging unsaved edits for this file.
@@ -216,6 +215,26 @@ pub struct WorkspaceLspSnapshot {
 }
 
 impl WorkspaceLspSnapshot {
+    /// True when the unsupported state belongs to an outdated managed remote
+    /// server that can be upgraded via `UpdateRemoteServer` (never local or
+    /// pane-scoped `SftpHost` sessions).
+    pub fn can_update_remote_server(&self) -> bool {
+        !self.host_supported && self.host_is_machine_host && !self.host_id.is_local()
+    }
+
+    /// Localized explanation shown in the LSP capsule popover when the host
+    /// does not support LSP.
+    pub fn unsupported_hint_key(&self) -> Option<L10nKey> {
+        if self.host_supported {
+            return None;
+        }
+        Some(if self.can_update_remote_server() {
+            L10nKey::LspCapsuleUnsupportedHint
+        } else {
+            L10nKey::LspCapsuleRequiresManagedRemote
+        })
+    }
+
     /// Concise status-bar capsule label summarizing the workspace's LSP state.
     pub fn capsule_label(&self) -> String {
         if !self.host_supported {
@@ -919,7 +938,8 @@ impl LspStore {
                 continue;
             }
 
-            let new_specs = servers::effective_servers_for_language(&language, &cfg);
+            let new_specs =
+                servers::effective_servers_for_language_on_host(&language, host.id(), &cfg);
             let new_formatter = cfg
                 .lsp_languages
                 .get(&language)
@@ -1151,16 +1171,20 @@ impl LspStore {
     pub fn restart_server(key: &ServerKey, cx: &mut App) {
         Self::update(cx, |store, cx| {
             store.missing.remove(&(key.host, key.server_id.clone()));
-            let existing = store
-                .servers
-                .get(key)
-                .map(|s| (s.spec.clone(), s.host.clone()));
+            let cfg = cx
+                .try_global::<lyrel_ui_base::config::Config>()
+                .map(|c| c.0.clone())
+                .unwrap_or_default();
+            let refreshed_spec =
+                servers::effective_server_spec_for_host(&key.server_id, key.host, &cfg);
+            let existing = store.servers.get(key).map(|s| {
+                (
+                    refreshed_spec.clone().unwrap_or_else(|| s.spec.clone()),
+                    s.host.clone(),
+                )
+            });
             let spec_and_host = existing.or_else(|| {
-                let cfg = cx
-                    .try_global::<lyrel_ui_base::config::Config>()
-                    .map(|c| c.0.clone())
-                    .unwrap_or_default();
-                let spec = servers::effective_server_spec(&key.server_id, &cfg)?;
+                let spec = refreshed_spec?;
                 let host = store
                     .docs
                     .values()
@@ -1578,7 +1602,7 @@ impl LspStore {
         cx: &App,
     ) -> Option<WorkspaceLspSnapshot> {
         let cfg = cx.try_global::<lyrel_ui_base::config::Config>()?;
-        let specs = servers::effective_servers_for_language(language, &cfg.0);
+        let specs = servers::effective_servers_for_language_on_host(language, host_id, &cfg.0);
         if specs.is_empty() {
             return None;
         }
@@ -1598,7 +1622,15 @@ impl LspStore {
                     .unwrap_or(std::path::MAIN_SEPARATOR);
                 servers::host_parent(path, sep).unwrap_or_else(|| path.to_path_buf())
             });
-        let host_supported = doc.map(|d| d.host_supported).unwrap_or(true);
+        let registered_host = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id);
+        let host_supported = doc
+            .map(|d| d.host_supported)
+            .or_else(|| registered_host.as_ref().map(|h| h.supports_lsp_process()))
+            .unwrap_or(true);
+        let host_is_machine_host = doc
+            .map(|d| d.host.is_machine_host())
+            .or_else(|| registered_host.as_ref().map(|h| h.is_machine_host()))
+            .unwrap_or(true);
         let root_str = workspace_root.to_string_lossy();
         let workspace_opted_in = cfg.lsp_workspace_opted_in(&host_key, &root_str);
         let active = host_supported
@@ -1656,6 +1688,7 @@ impl LspStore {
             workspace_opted_in,
             active,
             host_supported,
+            host_is_machine_host,
             errors,
             warnings,
             multi_window_conflict,
@@ -2174,7 +2207,11 @@ impl LspStore {
             .try_global::<lyrel_ui_base::config::Config>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let specs = servers::effective_servers_for_language(buffer.language.as_ref(), &cfg);
+        let specs = servers::effective_servers_for_language_on_host(
+            buffer.language.as_ref(),
+            buffer.host.id(),
+            &cfg,
+        );
         if specs.is_empty() {
             return;
         }
@@ -2255,13 +2292,7 @@ impl LspStore {
 
         // Off-UI-thread root discovery & host capability check.
         let path = buffer.path.clone();
-        let home = if host.id().is_local() {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-        } else {
-            None
-        };
+        let home = lyrel_ui_base::desktop_lookups::home_for_host(cx, host.id());
         cx.spawn(async move |cx| {
             let Some(outcome) = lyrel_ui_base::host_ops::off_thread(move || {
                 if !host.supports_lsp_process() {

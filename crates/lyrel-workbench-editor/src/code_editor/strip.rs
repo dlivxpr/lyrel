@@ -50,6 +50,10 @@ pub const KEY_CONTEXT: &str = "DocumentStrip";
 pub struct StripCell {
     pub id: BufferId,
     pub name: SharedString,
+    /// Present when the strip mixes buffers from multiple hosts (or a buffer
+    /// from outside the workspace's host), so identically named files from
+    /// different hosts remain distinguishable in tab chrome and tooltips.
+    pub host_label: Option<SharedString>,
     pub tip: String,
     pub active: bool,
     pub dirty: bool,

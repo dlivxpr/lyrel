@@ -237,35 +237,7 @@ pub fn pty_sender() {
             .write_all(b"\x1b_Ga=q,i=4294967294,f=7\x1b\\")
             .unwrap();
         output.flush().unwrap();
-        const UNSUPPORTED: &[u8] = b"\x1b_Gi=4294967294;ENOTSUPPORTED:Unsupported operation\x1b\\";
-        let mut barrier = Vec::new();
-        loop {
-            if let Some(at) = pending.iter().position(|byte| *byte == b'\\') {
-                barrier.extend(pending.drain(..=at));
-            }
-            barrier.append(&mut pending);
-            while !barrier.ends_with(b"\x1b\\") {
-                let mut byte = [0];
-                input.read_exact(&mut byte).unwrap();
-                barrier.push(byte[0]);
-            }
-            if barrier == UNSUPPORTED {
-                break;
-            }
-            // A TITLE request's certificate must not exist before this
-            // barrier is consumed. The test sends the next request the
-            // moment it sees the certificate, and a replayed input or a
-            // concurrent writer can land that line inside this read.
-            // Requeue complete request lines instead of asserting away
-            // the whole request.
-            if !barrier.contains(&b'\n') {
-                panic!(
-                    "unexpected kitty barrier: {:?}",
-                    String::from_utf8_lossy(&barrier)
-                );
-            }
-            pending = std::mem::take(&mut barrier);
-        }
+        read_kitty_barrier(&mut input, &mut pending);
         if operation == "TITLE" {
             write!(output, "\r\nTITLE_DONE_{serial}\r\n").unwrap();
             output.flush().unwrap();
@@ -287,5 +259,74 @@ pub fn pty_sender() {
         if let Some(gate) = gate {
             std::fs::write(gate.with_extension("done"), []).unwrap();
         }
+    }
+}
+
+fn read_kitty_barrier(input: &mut impl Read, pending: &mut Vec<u8>) {
+    const UNSUPPORTED: &[u8] = b"\x1b_Gi=4294967294;ENOTSUPPORTED:Unsupported operation\x1b\\";
+    let mut barrier = Vec::new();
+    while !barrier.ends_with(b"\x1b\\") {
+        let mut byte = [0];
+        input.read_exact(&mut byte).unwrap();
+        barrier.push(byte[0]);
+    }
+    if let Some(prefix) = barrier.strip_suffix(UNSUPPORTED) {
+        // A TITLE request's certificate must not exist before this barrier is
+        // consumed. The test sends the next request the moment it sees the
+        // certificate, and a replayed input or a concurrent writer can land
+        // complete newline-terminated request lines ahead of the barrier reply.
+        if !prefix.is_empty() {
+            if !prefix.ends_with(b"\n") {
+                panic!(
+                    "unexpected kitty barrier: {:?}",
+                    String::from_utf8_lossy(&barrier)
+                );
+            }
+            pending.extend_from_slice(prefix);
+        }
+        return;
+    }
+    panic!(
+        "unexpected kitty barrier: {:?}",
+        String::from_utf8_lossy(&barrier)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::read_kitty_barrier;
+
+    const UNSUPPORTED: &[u8] = b"\x1b_Gi=4294967294;ENOTSUPPORTED:Unsupported operation\x1b\\";
+
+    #[test]
+    fn read_kitty_barrier_accepts_plain_unsupported_reply() {
+        let mut input = Cursor::new(UNSUPPORTED.to_vec());
+        let mut pending = Vec::new();
+        read_kitty_barrier(&mut input, &mut pending);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn read_kitty_barrier_requeues_preceding_request_lines_without_spinning() {
+        let mut bytes = b"SEND 7 0 61 0\n".to_vec();
+        bytes.extend_from_slice(UNSUPPORTED);
+        bytes.extend_from_slice(b"SEND 8 0 62 0\n");
+        let mut input = Cursor::new(bytes);
+        let mut pending = b"SEND 6 0 60 0\n".to_vec();
+        read_kitty_barrier(&mut input, &mut pending);
+        assert_eq!(pending, b"SEND 6 0 60 0\nSEND 7 0 61 0\n");
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut rest).unwrap();
+        assert_eq!(rest, b"SEND 8 0 62 0\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected kitty barrier")]
+    fn read_kitty_barrier_rejects_unexpected_escape_reply() {
+        let mut input = Cursor::new(b"\x1b_Gi=1;OK\x1b\\".to_vec());
+        let mut pending = Vec::new();
+        read_kitty_barrier(&mut input, &mut pending);
     }
 }

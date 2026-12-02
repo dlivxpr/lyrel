@@ -7,11 +7,13 @@
 //! whole-host metrics sampling, the remote SSH host and the server listener.
 
 pub mod content_search;
+pub mod control;
 pub mod disk;
 mod file_version;
 pub mod local;
 pub mod lyrel_usage;
 pub mod metrics;
+pub mod path;
 pub mod read;
 mod read_lease;
 pub mod session_operations;
@@ -331,6 +333,24 @@ pub trait HostRead: Send {
     fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>>;
 }
 
+/// One streaming file write session staged on its Host.
+///
+/// Segments are written sequentially (each at most `transfer::SEGMENT_BYTES_MAX`),
+/// and the target path is only updated when [`HostWrite::commit`] succeeds.
+/// Dropping or calling [`HostWrite::cancel`] removes any temporary staging file
+/// and releases the server-side session without touching the target path.
+pub trait HostWrite: Send {
+    /// Append `bytes` (at most `transfer::SEGMENT_BYTES_MAX`) to the staged file.
+    fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Flush and publish the staged file at its target path, returning the
+    /// resulting metadata.
+    fn commit(self: Box<Self>) -> io::Result<Meta>;
+
+    /// Abort the write session and remove its staging file.
+    fn cancel(self: Box<Self>);
+}
+
 pub trait Host: Send + Sync + 'static {
     fn id(&self) -> HostId;
 
@@ -408,6 +428,14 @@ pub trait Host: Send + Sync + 'static {
     /// "peer" is this process's own daemon over a Unix socket — and from a
     /// remote one whose link is down or has not answered a ping yet.
     fn link_rtt(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Operating system identifier of the host (`std::env::consts::OS`, e.g.
+    /// `"windows"`, `"macos"`, `"linux"`), when known. Used by display helpers
+    /// such as `readable_path_for_os` so cross-OS formatting follows the target
+    /// host rather than the desktop client.
+    fn os(&self) -> Option<&str> {
         None
     }
 
@@ -564,6 +592,30 @@ pub trait Host: Send + Sync + 'static {
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta>;
 
+    /// Open a streaming write session targeting `p` on this Host, or report
+    /// that this transport does not support chunked writes. Never falls back
+    /// silently to [`Host::write_file`]; callers decide whether a bounded
+    /// whole-file write is acceptable when this returns `Unsupported`.
+    fn open_write(&self, _p: &Path) -> io::Result<Box<dyn HostWrite>> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support streaming file writes",
+        ))
+    }
+
+    /// Copy a file or directory tree from `from` to `to` directly on this Host,
+    /// preserving permission bits without transferring payload bytes through
+    /// the caller. Fails closed with `Unsupported` on transports that do not
+    /// implement server-side copy.
+    fn copy_path(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support server-side copy",
+        ))
+    }
+
     fn create_file_new(&self, p: &Path) -> io::Result<()>;
 
     fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()>;
@@ -701,6 +753,12 @@ pub trait Host: Send + Sync + 'static {
             return Err(error(
                 SessionErrorKind::Connection,
                 "OpenCode history Host is disconnected",
+            ));
+        }
+        if !self.id().is_local() {
+            return Err(error(
+                SessionErrorKind::Unsupported,
+                "OpenCode history requires its data-owning Host transport",
             ));
         }
         let mut request = request.clone();
@@ -981,12 +1039,7 @@ pub fn is_content_change(kind: &notify::EventKind) -> bool {
 }
 
 pub fn default_join(dir: &Path, name: &str, sep: char) -> PathBuf {
-    let mut s = dir.to_string_lossy().into_owned();
-    if !s.is_empty() && !s.ends_with(sep) && !s.ends_with('/') {
-        s.push(sep);
-    }
-    s.push_str(name);
-    PathBuf::from(s)
+    path::join(dir, name, sep)
 }
 
 pub type SharedHost = Arc<dyn Host>;
@@ -1159,5 +1212,99 @@ mod tests {
         fn takes_dyn(_h: &dyn Host) {}
         let h: SharedHost = local::LocalHost::new();
         takes_dyn(&*h);
+    }
+
+    #[test]
+    fn default_opencode_sessions_fails_closed_on_non_local_host() {
+        struct NonLocalStub(HostId);
+        impl Host for NonLocalStub {
+            fn id(&self) -> HostId {
+                self.0
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                p.to_string_lossy().starts_with('/')
+            }
+            fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
+                panic!("non-local default opencode_sessions must not touch filesystem")
+            }
+            fn stat(&self, _: &Path) -> io::Result<Meta> {
+                panic!("non-local default opencode_sessions must not stat local paths")
+            }
+            fn exists(&self, _: &Path) -> bool {
+                panic!("non-local default opencode_sessions must not probe paths")
+            }
+            fn read_file(&self, _: &Path, _: u64) -> io::Result<Vec<u8>> {
+                panic!("non-local default opencode_sessions must not read files")
+            }
+            fn canonicalize(&self, _: &Path) -> io::Result<PathBuf> {
+                panic!("non-local default opencode_sessions must not canonicalize")
+            }
+            fn search(
+                &self,
+                _: &[PathBuf],
+                _: &str,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                panic!("non-local default opencode_sessions must not search")
+            }
+            fn search_content(
+                &self,
+                _: &[PathBuf],
+                _: &ContentQuery,
+                _: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                panic!("non-local default opencode_sessions must not search content")
+            }
+            fn write_file(&self, _: &Path, _: &[u8]) -> io::Result<Meta> {
+                panic!("non-local default opencode_sessions must not write")
+            }
+            fn create_file_new(&self, _: &Path) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not create files")
+            }
+            fn create_dir(&self, _: &Path, _: bool) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not create dirs")
+            }
+            fn remove(&self, _: &Path, _: bool) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not remove")
+            }
+            fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+                panic!("non-local default opencode_sessions must not rename")
+            }
+            fn repo_root(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+                panic!("non-local default opencode_sessions must not probe repo_root")
+            }
+            fn git(&self, _: &Path, _: &[&str]) -> io::Result<Output> {
+                panic!("non-local default opencode_sessions must not run git")
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                panic!("non-local default opencode_sessions must not query shells")
+            }
+            fn watch(&self, _: &[PathBuf]) -> io::Result<WatchSub> {
+                panic!("non-local default opencode_sessions must not watch")
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+        }
+
+        let host = NonLocalStub(HostId(7));
+        let request = session_operations::SessionOperation {
+            agent: crate::core::cli_agent::CLIAgent::OpenCode,
+            kind: session_operations::SessionOperationKind::Resume,
+            expected_host: 7,
+            source_id: String::new(),
+            cwd: PathBuf::new(),
+            launch_argv: Vec::new(),
+            scope: session_operations::SessionScope::default(),
+        };
+        let err = host
+            .opencode_sessions(&request)
+            .expect_err("non-local default opencode_sessions must fail closed");
+        assert_eq!(err.kind, session_operations::SessionErrorKind::Unsupported);
     }
 }

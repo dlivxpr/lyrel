@@ -409,6 +409,7 @@ fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
             let reply = client.request(ControlRequest::GuiOpen {
                 path,
                 workspace: None,
+                machine: None,
             });
             client.close();
             reply

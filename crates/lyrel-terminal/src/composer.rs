@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -866,6 +866,27 @@ pub fn mention(agent: Option<CLIAgent>, path: &str, _shell: Option<&str>) -> Str
     }
 }
 
+fn file_index_contains(index: &FileIndex, candidate: &str, cwd: Option<&Path>) -> bool {
+    if candidate.is_empty()
+        || candidate.starts_with('/')
+        || candidate.starts_with('\\')
+        || crate::completion::is_windows_absolute(candidate)
+    {
+        return false;
+    }
+    let normalized = candidate.replace('\\', "/");
+    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let cwd_sep = cwd.map(|c| lyrel_core::host::path::detect_separator(&c.to_string_lossy()));
+    index.files.iter().any(|f| {
+        if f.rel.replace('\\', "/") == normalized {
+            return true;
+        }
+        cwd.zip(cwd_sep)
+            .and_then(|(c, sep)| lyrel_core::host::path::strip_prefix_slash(&f.path, c, sep))
+            .is_some_and(|rel| rel == normalized)
+    })
+}
+
 /// The `@` menu for `query`. The mention is spelled relative to `cwd` — which
 /// is what the agent resolves it against — and in full for a file outside it.
 fn file_items(
@@ -1501,7 +1522,6 @@ impl TerminalView {
             return;
         };
         let host_id = self.host_id();
-        let local = host_id.is_local();
         let cwd = self.files_cwd();
         let Some(c) = self.composer.as_mut() else {
             return;
@@ -1532,9 +1552,7 @@ impl TerminalView {
                 if !matches!(c.files, Files::Ready(..)) {
                     c.files = Files::Walking;
                 }
-                let home = local
-                    .then(|| std::env::var_os("HOME").map(PathBuf::from))
-                    .flatten();
+                let home = lyrel_ui_base::desktop_lookups::home_for_host(cx, host_id);
                 HostOps::run(
                     host,
                     cx,
@@ -1661,11 +1679,11 @@ impl TerminalView {
             return;
         }
         let shell = self.shell_program();
+        let is_local = self.host_id().is_local();
         // Where OpenCode's mentions are looked up, to be picked from its list.
-        let mentions_from = match agent == CLIAgent::OpenCode && self.host_id().is_local() {
-            true => self.files_cwd(),
-            false => None,
-        };
+        let mentions_from = (agent == CLIAgent::OpenCode)
+            .then(|| self.files_cwd())
+            .flatten();
         let Some(c) = self.composer.as_mut() else {
             return;
         };
@@ -1684,10 +1702,26 @@ impl TerminalView {
         };
         let typed = c.input.read(cx).value().to_string();
         let message = &typed;
-        let picked = mentions_from.as_deref().and_then(|cwd| {
-            let exists = |p: &str| Path::new(p).is_relative() && cwd.join(p).exists();
-            opencode_mention_plan(&mention_pieces(message, exists), &c.attached, bracketed)
-        });
+        let cached_files = match &c.files {
+            Files::Ready(index, _) => Some(index.as_ref()),
+            _ => None,
+        };
+        let picked = (agent == CLIAgent::OpenCode)
+            .then(|| {
+                let exists = |p: &str| {
+                    if let Some(index) = cached_files
+                        && file_index_contains(index, p, mentions_from.as_deref())
+                    {
+                        return true;
+                    }
+                    is_local
+                        && mentions_from
+                            .as_deref()
+                            .is_some_and(|cwd| Path::new(p).is_relative() && cwd.join(p).exists())
+                };
+                opencode_mention_plan(&mention_pieces(message, exists), &c.attached, bracketed)
+            })
+            .flatten();
         let mut steps = match picked {
             Some(steps) => steps,
             None => submit_message(agent, message, &c.attached, shell.as_deref(), bracketed),
@@ -2299,6 +2333,7 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn bytes(steps: &[Step]) -> Vec<&[u8]> {
         steps.iter().map(|s| s.bytes.as_slice()).collect()
@@ -2948,5 +2983,393 @@ mod tests {
             items[0].insert, "@/repo/README.md",
             "outside the cwd: in full"
         );
+    }
+
+    #[gpui_kit::test]
+    fn remote_composer_at_menu_excludes_remote_home_and_walks_project(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::daemon::control::ControlHello;
+        use lyrel_core::host::remote::RemoteHost;
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let remote_home = lyrel_core::core::path_spelling::local_spelling_buf(
+            std::fs::canonicalize(temp.path()).unwrap(),
+        );
+        let project_dir = remote_home.join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(remote_home.join("dotfile.txt"), "home").unwrap();
+        std::fs::write(project_dir.join("app.rs"), "fn main() {}\n").unwrap();
+
+        let target = RemoteTarget::Alias {
+            alias: "composer-remote-home-524".into(),
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let thread = std::thread::spawn(move || {
+            lyrel_core::host::server::serve(server, lyrel_core::host::local::LocalHost::new())
+                .unwrap();
+        });
+        let host = RemoteHost::over_tcp(
+            stream,
+            &target.connection_key(),
+            &ControlHello::host_rpc("composer-remote-home-524", "test-window"),
+        )
+        .unwrap();
+        let host_id = target.host_id();
+        let pane_workspace = PaneWorkspace {
+            workspace: WorkspaceId::new(),
+            target,
+            spec: None,
+            label: None,
+            resize_echo: false,
+        };
+
+        let (window, _daemon) = crate::view::test_support::harness(cx);
+        window
+            .update(cx, |view, window, cx| {
+                HostRegistry::insert(cx, host.clone());
+                lyrel_ui_base::desktop_lookups::publish_remote_home(
+                    cx,
+                    host_id,
+                    Some(remote_home.clone()),
+                );
+                view.set_workspace(Some(pane_workspace));
+                view.set_git_status_cwd_for_test(Some(remote_home.clone()));
+                view.ensure_composer(window, cx);
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| state.insert("@dot", window, cx));
+                assert!(
+                    view.composer_trigger(cx).is_some(),
+                    "inserting @dot should activate the @ trigger"
+                );
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = window
+                .update(cx, |view, _, cx| {
+                    let c = view.composer.as_ref().unwrap();
+                    if matches!(c.files, Files::Unwalked | Files::Walking) {
+                        return false;
+                    }
+                    assert!(
+                        !matches!(c.files, Files::Ready(..)),
+                        "Composer @ menu in remote $HOME must not index home directory"
+                    );
+                    assert!(
+                        view.composer_menu(cx).is_none(),
+                        "Composer @ menu in remote $HOME should return no file items"
+                    );
+                    true
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Composer @ warmup in remote $HOME"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // In a project subdirectory under remote $HOME, Composer @ menu indexes normally.
+        window
+            .update(cx, |view, window, cx| {
+                view.set_git_status_cwd_for_test(Some(project_dir.clone()));
+                view.composer.as_mut().unwrap().files = Files::Unwalked;
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.insert("@app", window, cx);
+                });
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = window
+                .update(cx, |view, _, cx| {
+                    let c = view.composer.as_ref().unwrap();
+                    if matches!(c.files, Files::Unwalked | Files::Walking) {
+                        return false;
+                    }
+                    let (_, items) = view
+                        .composer_menu(cx)
+                        .expect("expected Composer @ menu items in project subdirectory");
+                    assert!(
+                        items.iter().any(|item| item.insert == "@app.rs"),
+                        "expected @app.rs in Composer @ menu, got {items:?}"
+                    );
+                    true
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Composer @ warmup in project subdirectory"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        window
+            .update(cx, |_, _, cx| {
+                lyrel_ui_base::desktop_lookups::publish_remote_home(cx, host_id, None);
+            })
+            .unwrap();
+        host.client().close();
+        thread.join().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_opencode_composer_executes_structured_mention_plan_from_cached_index(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::daemon::protocol::DaemonMsg;
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
+            ShellInventory, WatchSub,
+        };
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+        use std::io;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct RemoteMentionHost {
+            id: HostId,
+        }
+
+        impl Host for RemoteMentionHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                p.to_string_lossy().starts_with('/')
+            }
+            fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+                match dir.to_string_lossy().as_ref() {
+                    "/remote-only-529/proj" => Ok(vec![Entry {
+                        name: "src".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                        ignored: false,
+                    }]),
+                    "/remote-only-529/proj/src" => Ok(vec![Entry {
+                        name: "app.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    }]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            fn stat(&self, _p: &Path) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn read_file(&self, _p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _roots: &[PathBuf],
+                _query: &str,
+                _limit: usize,
+                _max_dirs: usize,
+                _show_hidden: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                Ok(vec![SearchHit {
+                    path: PathBuf::from("/remote-only-529/proj/src/app.rs"),
+                    name: "app.rs".into(),
+                    is_dir: false,
+                    ignored: false,
+                }])
+            }
+            fn search_content(
+                &self,
+                _roots: &[PathBuf],
+                _query: &ContentQuery,
+                _limits: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+                Ok(None)
+            }
+            fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<Output> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+        }
+
+        let target = RemoteTarget::Alias {
+            alias: "composer-remote-opencode-529".into(),
+        };
+        let host_id = target.host_id();
+        let pane_workspace = PaneWorkspace {
+            workspace: WorkspaceId::new(),
+            target,
+            spec: None,
+            label: None,
+            resize_echo: false,
+        };
+
+        let (window, mut daemon) = crate::view::test_support::harness(cx);
+        DaemonMsg::Agent(Some(CLIAgent::OpenCode))
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Output(b"\x1b[?2004h".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    view.agent() == Some(CLIAgent::OpenCode)
+                        && view
+                            .terminal
+                            .term
+                            .lock()
+                            .mode()
+                            .contains(Mode::BRACKETED_PASTE)
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                HostRegistry::insert(cx, Arc::new(RemoteMentionHost { id: host_id }));
+                lyrel_ui_base::desktop_lookups::publish_remote_home(
+                    cx,
+                    host_id,
+                    Some(PathBuf::from("/remote-only-529")),
+                );
+                view.set_workspace(Some(pane_workspace));
+                view.set_git_status_cwd_for_test(Some(PathBuf::from("/remote-only-529/proj")));
+                view.ensure_composer(window, cx);
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| state.insert("@app", window, cx));
+                view.warm_menu_sources(cx);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let ready = window
+                .update(cx, |view, _, _| {
+                    matches!(view.composer.as_ref().unwrap().files, Files::Ready(..))
+                })
+                .unwrap();
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for remote Composer file index"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                let input = view.composer.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value("check @src/app.rs please", window, cx);
+                });
+                view.submit_composer(window, cx);
+                let queued: Vec<Vec<u8>> = view
+                    .composer
+                    .as_ref()
+                    .unwrap()
+                    .queue
+                    .iter()
+                    .map(|step| step.bytes.clone())
+                    .collect();
+                assert_eq!(
+                    queued,
+                    vec![
+                        b"\x1b[200~check \x1b[201~".to_vec(),
+                        b"@".to_vec(),
+                        b"\x1b[200~src/app.rs\x1b[201~".to_vec(),
+                        b"\r".to_vec(),
+                        b" ".to_vec(),
+                        b"\x1b[200~please\x1b[201~".to_vec(),
+                        b"\r".to_vec(),
+                    ],
+                    "remote OpenCode submit must execute structured mention plan"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn file_index_contains_matches_windows_remote_paths_relative_to_cwd() {
+        let index = lyrel_ui_base::file_search::build_index(
+            &[PathBuf::from(r"C:\work")],
+            vec![PathBuf::from(r"C:\work\src\main.rs")],
+            false,
+        );
+        assert!(file_index_contains(
+            &index,
+            "main.rs",
+            Some(Path::new(r"C:\work\src")),
+        ));
+        assert!(file_index_contains(
+            &index,
+            "./main.rs",
+            Some(Path::new(r"c:\WORK\src")),
+        ));
+        assert!(!file_index_contains(
+            &index,
+            "other.rs",
+            Some(Path::new(r"C:\work\src")),
+        ));
     }
 }

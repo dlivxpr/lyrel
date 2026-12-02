@@ -293,13 +293,18 @@ impl TerminalView {
         if self.upload_for_remote(paths.clone(), is_clipboard_image, cx) {
             return;
         }
-        // The upload declined: a local pane, a WSL pane, which needs a rewrite
-        // rather than a transfer, or a workspace with no SSH spec to
+        // The upload declined: a local pane, a WSL pane (either a WSL workspace
+        // or a local `wsl.exe` pane whose `workspace` is `None`), which needs a
+        // rewrite rather than a transfer, or a workspace with no SSH spec to
         // piggyback on.
         let shares_localhost = self
             .workspace
             .as_ref()
-            .is_some_and(|w| w.shares_localhost());
+            .is_some_and(|w| w.shares_localhost())
+            || (self.host_id.is_local()
+                && self
+                    .remote_context()
+                    .is_some_and(|ctx| ctx.kind == lyrel_core::daemon::protocol::RemoteKind::Wsl));
         let spelled: Vec<String> = paths
             .iter()
             .map(|p| local_path_for_pane(&p.to_string_lossy(), shares_localhost))
@@ -333,8 +338,13 @@ impl TerminalView {
         img: &gpui_kit::Image,
         cx: &mut Context<Self>,
     ) -> bool {
-        let is_remote =
-            remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref()).is_some();
+        let shares_localhost = self
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.shares_localhost());
+        let is_remote = remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref())
+            .is_some()
+            || (!self.host_id.is_local() && !shares_localhost);
         if !stages_clipboard_image(is_remote) {
             return false;
         }
@@ -350,23 +360,63 @@ impl TerminalView {
 
     /// Upload local files to the pane's remote host and paste their remote
     /// paths, all off the UI thread. Answers whether this pane took the paste
-    /// over; `false` means a local, WSL, or spec-less pane the caller should
+    /// over; `false` means a local, WSL, or unreachable pane the caller should
     /// paste the local paths for.
     ///
     /// Clipboard images and small regular files wait for the upload to finish
-    /// (and rename into place + `chmod 0600`) before pasting, because coding
-    /// agents `stat()` pasted image paths immediately on bracketed paste. Large
-    /// files and directories paste as soon as the transfer starts so Ctrl+V
-    /// does not stall on the wire, and watch for failures in the background.
+    /// (and rename into place + `chmod 0600` on POSIX) before pasting, because
+    /// coding agents `stat()` pasted image paths immediately on bracketed
+    /// paste. Large files and directories paste as soon as the transfer starts
+    /// so Ctrl+V does not stall on the wire, and watch for failures in the
+    /// background. When SFTP is unavailable or fails on a Managed Remote pane,
+    /// falls back to staging through the pane's `RemoteHost` (`Host` RPCs).
     fn upload_for_remote(
         &mut self,
         sources: Vec<std::path::PathBuf>,
         is_clipboard_image: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(spec) = remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref())
-        else {
-            return false;
+        let shares_localhost = self
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.shares_localhost());
+        let spec = remote_paste_spec(self.workspace.as_ref(), self.ssh_spec.as_deref());
+        let host_fallback = (!self.host_id.is_local() && !shares_localhost)
+            .then(|| {
+                let remote_host =
+                    lyrel_ui_base::host_registry::HostRegistry::lookup(cx, self.host_id)?;
+                let remote_home = lyrel_ui_base::desktop_lookups::home_for_host(cx, self.host_id)?;
+                Some((remote_host, remote_home))
+            })
+            .flatten();
+
+        let Some(spec) = spec else {
+            let Some((remote_host, remote_home)) = host_fallback else {
+                return false;
+            };
+            let host_label = self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.label.clone())
+                .unwrap_or_else(|| {
+                    lyrel_ui_base::i18n::t(
+                        lyrel_ui_base::i18n::L10nKey::SftpPasteRemoteHostFallback,
+                    )
+                    .to_string()
+                });
+            cx.spawn(async move |this, cx| {
+                Self::stage_via_host_fallback(
+                    &this,
+                    cx,
+                    remote_host,
+                    remote_home,
+                    &sources,
+                    &host_label,
+                )
+                .await;
+            })
+            .detach();
+            return true;
         };
         let wait_before_paste = should_await_remote_paste(&sources, is_clipboard_image);
         let host = format!("{}@{}", spec.user, spec.host);
@@ -378,7 +428,19 @@ impl TerminalView {
             let dir = match this.update(cx, |view, _| view.remote_paste.prepared(prepared)) {
                 Ok(Ok(dir)) => dir,
                 Ok(Err(reason)) => {
-                    Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                    if let Some((remote_host, remote_home)) = host_fallback {
+                        Self::stage_via_host_fallback(
+                            &this,
+                            cx,
+                            remote_host,
+                            remote_home,
+                            &sources,
+                            &host,
+                        )
+                        .await;
+                    } else {
+                        Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                    }
                     return;
                 }
                 Err(_) => return,
@@ -388,7 +450,19 @@ impl TerminalView {
             let uploads = match started {
                 Ok(uploads) => uploads,
                 Err(reason) => {
-                    Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                    if let Some((remote_host, remote_home)) = host_fallback {
+                        Self::stage_via_host_fallback(
+                            &this,
+                            cx,
+                            remote_host,
+                            remote_home,
+                            &sources,
+                            &host,
+                        )
+                        .await;
+                    } else {
+                        Self::paste_local_fallback(&this, cx, &sources, &host, &reason);
+                    }
                     return;
                 }
             };
@@ -423,6 +497,48 @@ impl TerminalView {
         })
         .detach();
         true
+    }
+
+    async fn stage_via_host_fallback(
+        this: &gpui_kit::WeakEntity<Self>,
+        cx: &mut gpui_kit::AsyncApp,
+        remote_host: lyrel_ui_base::host_ops::SharedHost,
+        remote_home: std::path::PathBuf,
+        sources: &[std::path::PathBuf],
+        host_label: &str,
+    ) {
+        let sources_owned = sources.to_vec();
+        let Some(staged) = lyrel_ui_base::host_ops::off_thread(move || {
+            crate::paste::stage_via_host(&*remote_host, &remote_home, &sources_owned)
+        })
+        .await
+        else {
+            return;
+        };
+        match staged {
+            Ok(results) => {
+                let mut spelled = Vec::with_capacity(results.len());
+                let mut failures = Vec::new();
+                for (local, outcome) in results {
+                    match outcome {
+                        Ok(remote) => spelled.push(remote),
+                        Err(reason) => {
+                            spelled.push(local.to_string_lossy().into_owned());
+                            failures.push((local, reason));
+                        }
+                    }
+                }
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.paste_paths(spelled, cx);
+                    for (local, reason) in failures {
+                        view.warn_paste_upload_failed(&local, host_label, &reason, window, cx);
+                    }
+                });
+            }
+            Err(reason) => {
+                Self::paste_local_fallback(this, cx, sources, host_label, &reason);
+            }
+        }
     }
 
     /// Fall back to the local paths when nothing could be staged on the remote

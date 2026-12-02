@@ -107,7 +107,11 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// whole-host process termination (`HostEndProcess`) gated by `host-procs-v1`.
 /// v27 separates closed-tab selection from durable layout acceptance (#516).
 /// v28 identifies reopen attempts and acknowledges delivery separately from durable acceptance.
-pub const CONTROL_VERSION: u32 = 28;
+/// v29 adds server-side same-host copy (`CopyPath`, gated by `host-copy-v1`)
+/// and chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
+/// `CancelWrite` + `ReplyOk::WriteOpened`, gated by `host-file-write-v1`),
+/// removing the 63 MiB single-frame ceiling for remote file operations (#530).
+pub const CONTROL_VERSION: u32 = 29;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -287,6 +291,18 @@ pub mod feature {
     pub const LSP_PROCESS_V1: &str = "lsp-process-v1";
     /// Whole-host process listing and verified single-process termination.
     pub const HOST_PROCS: &str = "host-procs-v1";
+    /// `ControlRequest::GuiOpen` and `ControlEvent::GuiOpen` accept an optional
+    /// `machine` route origin key so a remote `lyrel -m <machine> new --open`
+    /// can hand off to a local desktop GUI (#533). Additive on v26.
+    pub const GUI_OPEN_REMOTE: &str = "gui-open-remote-v1";
+    /// Server-side same-host file/directory copy (`ControlRequest::CopyPath`),
+    /// preserving executable/permission bits without pulling bytes through the
+    /// client (#530). A peer without it is never asked; callers see `Unsupported`.
+    pub const HOST_COPY: &str = "host-copy-v1";
+    /// Chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
+    /// `CancelWrite`), removing the single-frame ceiling (#530). A peer without
+    /// it is never asked; callers see `Unsupported`.
+    pub const FILE_WRITE: &str = "host-file-write-v1";
 }
 
 pub use crate::host::{
@@ -371,6 +387,33 @@ pub enum ControlRequest {
 
     WriteFile {
         path: String,
+    },
+    /// Open a streaming write session targeting `path` on the peer. Gated on
+    /// [`feature::FILE_WRITE`]; answers [`ReplyOk::WriteOpened`].
+    OpenWrite {
+        path: String,
+    },
+    /// Append the accompanying binary request blob (up to `SEGMENT_BYTES_MAX`)
+    /// to an open write session. Gated on [`feature::FILE_WRITE`].
+    WriteChunk {
+        session: u64,
+    },
+    /// Flush and atomically publish an open write session at its target path.
+    /// Gated on [`feature::FILE_WRITE`]; answers [`ReplyOk::Meta`].
+    CommitWrite {
+        session: u64,
+    },
+    /// Abort an open write session and discard its temporary staging file.
+    /// Safe for a peer to ignore when the session is already gone.
+    CancelWrite {
+        session: u64,
+    },
+    /// Server-side copy of a file or directory tree on the owning Host,
+    /// preserving permission bits without transferring payload bytes through
+    /// the client. Gated on [`feature::HOST_COPY`].
+    CopyPath {
+        from: String,
+        to: String,
     },
     CreateFileNew {
         path: String,
@@ -505,6 +548,12 @@ pub enum ControlRequest {
         /// wrong one.
         #[serde(default)]
         workspace: Option<WorkspaceId>,
+        /// Optional remote route origin key (e.g. `user@host:port` or
+        /// `wsl:<distro>`) when asking a local desktop GUI to open a workspace
+        /// created on a connected remote machine (#533). Gated on
+        /// [`feature::GUI_OPEN_REMOTE`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
 
     /// An agent's request to show one page in the Side Panel of the control
@@ -836,8 +885,14 @@ impl ControlRequest {
             // instead of a dead link.
             PaneEndProcessPlan { .. } => Duration::from_secs(10),
             PaneEndProcess { .. } => Duration::from_secs(15),
-            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } => Duration::from_secs(30),
-            OpenRead { .. } | CloseRead { .. } => Duration::from_secs(5),
+            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } | WriteChunk { .. } => {
+                Duration::from_secs(30)
+            }
+            OpenRead { .. } | CloseRead { .. } | OpenWrite { .. } | CancelWrite { .. } => {
+                Duration::from_secs(5)
+            }
+            CommitWrite { .. } => Duration::from_secs(30),
+            CopyPath { .. } => Duration::from_secs(300),
             // The server's own progress handler ends a query on its seconds
             // budget; this deadline sits past it, so the peer still gets to
             // report the timeout as a SQLite error instead of a dead link.
@@ -906,7 +961,9 @@ impl ControlRequest {
     pub fn takes_blob(&self) -> bool {
         matches!(
             self,
-            ControlRequest::WriteFile { .. } | ControlRequest::StdioWrite { .. }
+            ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteChunk { .. }
+                | ControlRequest::StdioWrite { .. }
         )
     }
 
@@ -959,6 +1016,10 @@ pub enum ReplyOk {
     ReadOpened {
         session: u64,
         meta: Meta,
+    },
+    /// One open streaming write session.
+    WriteOpened {
+        session: u64,
     },
     /// One revision-addressed file version; `present` separates an absent
     /// side from an empty file, and `len` is the byte count of the blob that
@@ -1212,6 +1273,8 @@ pub enum ControlEvent {
         path: Option<String>,
         #[serde(default)]
         workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// One preview an agent requested, delivered only to the control link
     /// that holds the pane's workspace and negotiated preview support
@@ -1318,6 +1381,10 @@ pub struct ControlHelloOk {
     pub build: String,
     pub separator: char,
     pub home: String,
+    /// Target host OS (`std::env::consts::OS`: `"windows"`, `"macos"`, `"linux"`).
+    /// Additive optional field so older servers decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_environment: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
@@ -2294,6 +2361,7 @@ mod tests {
                 build: "test".into(),
                 separator: '/',
                 home: "/home/me".into(),
+                os: None,
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test-instance".into(),
@@ -2475,6 +2543,12 @@ mod tests {
             ControlRequest::GuiOpen {
                 path: Some("/home/me/proj".into()),
                 workspace: None,
+                machine: None,
+            },
+            ControlRequest::GuiOpen {
+                path: None,
+                workspace: Some(WorkspaceId::new()),
+                machine: Some("me@build-box:22".into()),
             },
             ControlRequest::PreviewOpen {
                 pane: 7,
@@ -2731,6 +2805,12 @@ mod tests {
             ControlEvent::GuiOpen {
                 path: Some("/home/me/proj".into()),
                 workspace: Some(WorkspaceId::new()),
+                machine: None,
+            },
+            ControlEvent::GuiOpen {
+                path: None,
+                workspace: Some(WorkspaceId::new()),
+                machine: Some("me@build-box:22".into()),
             },
             ControlEvent::PreviewOpen {
                 workspace: WorkspaceId::new().to_string(),
@@ -2833,6 +2913,7 @@ mod tests {
             build: "26.7.5".into(),
             separator: '/',
             home: "/home/me".into(),
+            os: None,
             agent_environment: None,
             features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
             instance: "test-instance".into(),
@@ -3444,6 +3525,7 @@ mod tests {
                 R::GuiOpen {
                     path: None,
                     workspace: None,
+                    machine: None,
                 },
                 s(5),
             ),

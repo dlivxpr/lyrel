@@ -975,7 +975,9 @@ impl DaemonPane {
             broker: Some(broker.clone()),
         });
 
+        let exit_code = bridge.exit_code.clone();
         let death = Arc::new(DeathReporter::new(on_dead));
+        death.probe_exit_code(move || *exit_code.lock().unwrap());
 
         let reader = Self::spawn_reader(
             state,
@@ -1005,6 +1007,7 @@ impl DaemonPane {
             broker,
             bridge.data_tx,
             bridge.cmd_rx,
+            bridge.exit_code,
             connection,
         );
 

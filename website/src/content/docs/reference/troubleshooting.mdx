@@ -127,7 +127,7 @@ PROMPT_COMMAND="__lyrel_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 
 窗格始终不报告目录，还可能有另外两个原因：
 
-- **该 shell 不在 lyrel 的集成范围内。** 本地支持向 zsh、bash、fish、PowerShell 和 nushell 注入集成，通过 SSH 则支持 zsh、bash 和 fish。如果远程主机的 `$SHELL` 是其他 shell，就不会执行引导初始化，也不会发出提示。
+- **该 shell 不在 lyrel 的集成范围内。** 本地与通过 SSH 均支持向 zsh、bash、fish、PowerShell（Windows OpenSSH 默认 PowerShell／`pwsh`，以及 `$env:SHELL` 指向绝对路径的 Unix `pwsh`）和 nushell 注入集成；Windows OpenSSH 默认的 `cmd.exe` 与其他未支持 shell（如 elvish、xonsh）不会执行引导初始化，也不会发出提示。详见 [Shell 集成](/reference/shell-integration/#which-shells)。
 - **你在 `shell` 或某个 `custom_shells` 条目中为 shell 提供了自定义参数**，这会按设计关闭注入。
 
 在 lyrel 能够看到窗格进程的情况下，它会回退到读取前台进程的工作目录。这就是为什么**远程工作区**中未集成的 shell 通常也能跟上目录变化。不过，这一后备机制使用轮询，仅在窗格产生输出时采样，因此执行 `cd` 后可能要等到窗格再次输出才会更新。**SSH 窗格**（进程位于远端）和 **Windows** 上的本地窗格均没有这种后备机制。

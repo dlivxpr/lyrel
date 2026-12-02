@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::core::lsp::{
     BUILTIN_LSP_PRESETS, BuiltinLspPreset, COMMON_LSP_LANGUAGES, CommonLspLanguage,
-    LspActivationMode, LspLanguageConfig, LspServerConfig, SemanticTokensMode, builtin_lsp_preset,
-    candidate_servers_for_language, default_primary_server_for_language, lsp_workspace_key,
-    presets_for_language, resolve_local_command_on_path,
+    LspActivationMode, LspLanguageConfig, LspServerConfig, LspServerHostOverride,
+    SemanticTokensMode, builtin_lsp_preset, candidate_servers_for_language,
+    default_primary_server_for_language, lsp_host_key, lsp_workspace_key, presets_for_language,
+    resolve_local_command_on_path,
 };
 
 /// Actual translation languages; `system` is a selection mode, not a locale.
@@ -1613,6 +1614,14 @@ impl Config {
                     *lang = trimmed;
                 }
             }
+            server.local.normalize();
+            server.remote.normalize();
+            for ov in server.hosts.values_mut() {
+                ov.normalize();
+            }
+            server
+                .hosts
+                .retain(|k, ov| !k.trim().is_empty() && !ov.is_empty());
         }
         for lang_cfg in self.lsp_languages.values_mut() {
             lang_cfg.primary = lang_cfg
@@ -4252,6 +4261,7 @@ mod tests {
                 env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
                 settings: Some(serde_json::json!({"trace": "verbose"})),
                 initialization_options: Some(serde_json::json!({"experimental": true})),
+                ..Default::default()
             },
         );
         cfg.lsp_languages.insert(
@@ -4365,5 +4375,147 @@ mod tests {
         let (cfg, outcome) = Config::load_from(&global_cfg);
         assert_eq!(outcome, LoadOutcome::Parsed);
         assert!(cfg.lsp_servers.is_empty());
+    }
+
+    #[test]
+    fn lsp_server_host_overrides_round_trip_normalize_and_preserve_legacy_configs() {
+        use crate::host::HostId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{
+                "lsp_servers": {
+                    "rust-analyzer": {
+                        "enabled": true,
+                        "command": "/usr/bin/rust-analyzer",
+                        "args": ["--log-file", "/tmp/ra.log"],
+                        "env": { "RUST_LOG": "warn" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let (legacy_cfg, outcome) = Config::load_from(&legacy_path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        let ra = legacy_cfg.lsp_servers.get("rust-analyzer").unwrap();
+        assert!(ra.local.is_empty());
+        assert!(ra.remote.is_empty());
+        assert!(ra.hosts.is_empty());
+        assert_eq!(
+            ra.effective_command(HostId::LOCAL),
+            Some("/usr/bin/rust-analyzer")
+        );
+        assert_eq!(
+            ra.effective_command(HostId(42)),
+            Some("/usr/bin/rust-analyzer")
+        );
+
+        // Saving a legacy entry without host overrides must not emit empty local/remote/hosts keys.
+        let legacy_json = serde_json::to_value(ra).unwrap();
+        assert!(legacy_json.get("local").is_none());
+        assert!(legacy_json.get("remote").is_none());
+        assert!(legacy_json.get("hosts").is_none());
+
+        // Host-scoped overrides round-trip cleanly and resolve by precedence.
+        let path = dir.path().join("overrides.json");
+        let mut cfg = Config::default();
+        cfg.lsp_servers.insert(
+            "rust-analyzer".to_string(),
+            LspServerConfig {
+                enabled: true,
+                env: BTreeMap::from([("SHARED".to_string(), "1".to_string())]),
+                local: LspServerHostOverride {
+                    command: Some(r"  C:\Users\dev\.cargo\bin\rust-analyzer.exe  ".to_string()),
+                    args: Some(vec!["--local-flag".to_string()]),
+                    env: BTreeMap::from([
+                        ("SHARED".to_string(), "local".to_string()),
+                        ("LOCAL_ONLY".to_string(), "yes".to_string()),
+                    ]),
+                },
+                remote: LspServerHostOverride {
+                    command: Some("/opt/rust/bin/rust-analyzer".to_string()),
+                    args: Some(vec!["--remote-flag".to_string()]),
+                    env: BTreeMap::from([("REMOTE_ENV".to_string(), "1".to_string())]),
+                },
+                hosts: BTreeMap::from([
+                    (
+                        lsp_host_key(HostId(99)),
+                        LspServerHostOverride {
+                            command: Some("/srv/custom/rust-analyzer".to_string()),
+                            args: None,
+                            env: BTreeMap::from([("REMOTE_ENV".to_string(), "host99".to_string())]),
+                        },
+                    ),
+                    (
+                        "host-empty".to_string(),
+                        LspServerHostOverride {
+                            command: Some("   ".to_string()),
+                            args: None,
+                            env: BTreeMap::new(),
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        cfg.try_save_to(&path).unwrap();
+
+        let (loaded, outcome) = Config::load_from(&path);
+        assert_eq!(outcome, LoadOutcome::Parsed);
+        let ra = loaded.lsp_servers.get("rust-analyzer").unwrap();
+        // Empty per-host override is pruned during normalization.
+        assert!(!ra.hosts.contains_key("host-empty"));
+        assert_eq!(
+            ra.effective_command(HostId::LOCAL),
+            Some(r"C:\Users\dev\.cargo\bin\rust-analyzer.exe")
+        );
+        assert_eq!(
+            ra.effective_args(HostId::LOCAL),
+            Some(&["--local-flag".to_string()][..])
+        );
+        assert_eq!(
+            ra.effective_env(HostId::LOCAL),
+            BTreeMap::from([
+                ("LOCAL_ONLY".to_string(), "yes".to_string()),
+                ("SHARED".to_string(), "local".to_string()),
+            ])
+        );
+
+        // Generic remote host uses remote override, never local.
+        assert_eq!(
+            ra.effective_command(HostId(42)),
+            Some("/opt/rust/bin/rust-analyzer")
+        );
+        assert_eq!(
+            ra.effective_args(HostId(42)),
+            Some(&["--remote-flag".to_string()][..])
+        );
+        assert_eq!(
+            ra.effective_env(HostId(42)),
+            BTreeMap::from([
+                ("REMOTE_ENV".to_string(), "1".to_string()),
+                ("SHARED".to_string(), "1".to_string()),
+            ])
+        );
+
+        // Specific remote host overrides command & env while inheriting remote args.
+        assert_eq!(
+            ra.effective_command(HostId(99)),
+            Some("/srv/custom/rust-analyzer")
+        );
+        assert_eq!(
+            ra.effective_args(HostId(99)),
+            Some(&["--remote-flag".to_string()][..])
+        );
+        assert_eq!(
+            ra.effective_env(HostId(99)),
+            BTreeMap::from([
+                ("REMOTE_ENV".to_string(), "host99".to_string()),
+                ("SHARED".to_string(), "1".to_string()),
+            ])
+        );
     }
 }

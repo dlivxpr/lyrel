@@ -23,7 +23,7 @@ use crate::ui::search::{CommandKind, Item, SearchTab};
 use lyrel_workbench_editor::code_editor::outline::{self, SymbolKind};
 use lyrel_workbench_editor::code_editor::{
     BreadcrumbFacts, BufferId, CURSOR_SCROLL_ATTEMPTS, NavOpen, PICKER_LIST_MAX_H, PICKER_ROW_H,
-    PICKER_W, TabCode, path_segments, place_cursor,
+    PICKER_W, TabCode, path_segments_for_sep, place_cursor,
 };
 use lyrel_workbench_editor::lsp::{Found, WorkspaceHit};
 
@@ -336,21 +336,23 @@ impl LyrelApp {
             untitled,
             language,
             host,
+            separator,
             caret,
         } = self.editor.read(cx).breadcrumb_facts(id, tab, group, cx)?;
         // A picture has no caret to chain symbols from.
         let caret = caret?;
+        let on_workspace_host = host == self.spawn_host(cx);
         let segments: Vec<String> = if untitled {
             vec![label.to_string()]
         } else {
             let roots = self.tab_code().map(|c| c.roots.as_slice()).unwrap_or(&[]);
-            let local = host == self.spawn_host(cx);
-            match local {
-                true => path_segments(
+            match on_workspace_host {
+                true => path_segments_for_sep(
                     &self.file_tree.read(cx).project_spelling(host, roots, &path),
                     roots,
+                    separator,
                 ),
-                false => path_segments(&path, &[]),
+                false => path_segments_for_sep(&path, &[], separator),
             }
         };
         let file = (!untitled).then(|| path.clone());
@@ -403,13 +405,17 @@ impl LyrelApp {
             .flex_shrink(1.)
             .min_w_0()
             .overflow_hidden()
-            .cursor_pointer()
+            .when(on_workspace_host && file.is_some(), |d| d.cursor_pointer())
             .child(path_row)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if let Some(file) = &file {
-                    this.file_tree_reveal_path(file, cx);
-                }
-            }));
+            .when(on_workspace_host, |d| {
+                d.on_click(cx.listener(move |this, _, _window, cx| {
+                    if let Some(file) = &file
+                        && host == this.spawn_host(cx)
+                    {
+                        this.file_tree_reveal_path(file, cx);
+                    }
+                }))
+            });
 
         let symbols = supported.then(|| {
             let mut row = h_flex().min_w_0().overflow_hidden().items_center();

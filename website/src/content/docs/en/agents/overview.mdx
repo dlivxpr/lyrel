@@ -104,9 +104,7 @@ working directory are re-verified; an existing pane with the same ID is focused 
 and Fork stays closed per the [#386 gate](/en/agents/sessions/#antigravity-fork-gate): the official `/fork` only switches the
 terminal that issued it, and there is no non-interactive CLI entry point for independent creation.
 
-In a remote workspace, Lyrel cannot read the remote computer's `PATH`, so it only offers agents it has already seen running on that remote computer:
-start one manually once and the agent joins the list. A wrapper script named in the local `agent_launch` is recognized remotely only if the same name is also configured in the remote
-`config.json`.
+In a connected [remote workspace](/en/remote/workspaces/), Lyrel probes installed supported agents through the remote Host so they appear in Quick Launch immediately; where remote executable probing is unavailable (such as bare SSH panes), Quick Launch falls back to agents already observed running on that host. A wrapper script named in the local `agent_launch` is recognized remotely only if the same name is also configured in the remote `config.json`.
 
 <a id="what-you-get-for-free"></a>
 ## What you get for free

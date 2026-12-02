@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +17,8 @@ use crate::host::read_lease::ReadLease;
 use crate::host::sqlite::SqliteEngine;
 use crate::host::transfer::SEGMENT_BYTES_MAX;
 use crate::host::{
-    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, MTime, Meta,
-    Output, SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
+    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, HostWrite, MTime,
+    Meta, Output, SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
 };
 
 const COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -286,6 +286,10 @@ impl Host for LocalHost {
                 "disk usage is unavailable on this transport",
             )
         })?(dir)
+    }
+
+    fn os(&self) -> Option<&str> {
+        Some(std::env::consts::OS)
     }
 
     fn separator(&self) -> char {
@@ -594,6 +598,63 @@ impl Host for LocalHost {
         self.stat(p)
     }
 
+    fn open_write(&self, p: &Path) -> io::Result<Box<dyn HostWrite>> {
+        guard_off_ui();
+        let existing = match fs::symlink_metadata(p) {
+            Ok(md) => Some(md),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(md) = &existing {
+            if md.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!("{} is a directory", p.display()),
+                ));
+            }
+            if md.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is read-only", p.display()),
+                ));
+            }
+        }
+        let (tmp_path, tmp) = create_temp_beside_result(p)?;
+        if let Some(md) = &existing
+            && let Err(e) = tmp.set_permissions(md.permissions())
+        {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(Box::new(LocalWrite {
+            target: p.to_path_buf(),
+            tmp_path,
+            file: Some(tmp),
+            finished: false,
+        }))
+    }
+
+    fn copy_path(&self, from: &Path, to: &Path) -> io::Result<()> {
+        guard_off_ui();
+        if from == to || to.starts_with(from) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot copy {} into {}", from.display(), to.display()),
+            ));
+        }
+        if let (Ok(canon_from), Some(to_parent)) = (fs::canonicalize(from), to.parent())
+            && let Ok(canon_parent) = fs::canonicalize(to_parent)
+            && (canon_parent == canon_from || canon_parent.starts_with(&canon_from))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot copy {} into {}", from.display(), to.display()),
+            ));
+        }
+        copy_local_tree(from, to, 0)
+    }
+
     fn create_file_new(&self, p: &Path) -> io::Result<()> {
         guard_off_ui();
         fs::File::create_new(p).map(|_| ())
@@ -891,9 +952,27 @@ fn replace_is_invisible(md: &fs::Metadata) -> bool {
 /// atomic (and fails outright), and it must be new, so two saves racing each
 /// other — or a leftover from a crash — can never share one.
 fn create_temp_beside(p: &Path) -> Option<(PathBuf, fs::File)> {
+    create_temp_beside_result(p).ok()
+}
+
+fn create_temp_beside_result(p: &Path) -> io::Result<(PathBuf, fs::File)> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = p.parent()?;
-    let name = p.file_name()?.to_string_lossy();
+    let dir = p.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", p.display()),
+        )
+    })?;
+    let name = p
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no file name", p.display()),
+            )
+        })?
+        .to_string_lossy();
+    let mut last_err = None;
     for _ in 0..8 {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.lyrel-{}-{n}.tmp", std::process::id()));
@@ -902,12 +981,134 @@ fn create_temp_beside(p: &Path) -> Option<(PathBuf, fs::File)> {
             .create_new(true)
             .open(&tmp)
         {
-            Ok(f) => return Some((tmp, f)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
-    None
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a temporary staging file",
+        )
+    }))
+}
+
+const MAX_COPY_DEPTH: usize = 64;
+
+fn copy_local_tree(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("directory nesting exceeded {MAX_COPY_DEPTH} levels"),
+        ));
+    }
+    let meta = fs::metadata(from)?;
+    if !meta.is_dir() {
+        if is_wsl_share(to) {
+            let mut src = fs::File::open(from)?;
+            let mut dst = fs::File::create(to)?;
+            io::copy(&mut src, &mut dst)?;
+            return Ok(());
+        }
+        fs::copy(from, to)?;
+        return Ok(());
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let child_to = to.join(entry.file_name());
+        copy_local_tree(&entry.path(), &child_to, depth + 1)?;
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(to, meta.permissions());
+    }
+    Ok(())
+}
+
+struct LocalWrite {
+    target: PathBuf,
+    tmp_path: PathBuf,
+    file: Option<fs::File>,
+    finished: bool,
+}
+
+impl HostWrite for LocalWrite {
+    fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
+        guard_off_ui();
+        if bytes.len() as u64 > SEGMENT_BYTES_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a write segment must be at most {SEGMENT_BYTES_MAX} bytes, not {}",
+                    bytes.len()
+                ),
+            ));
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write session is already closed",
+            ));
+        };
+        if !bytes.is_empty() {
+            file.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn commit(mut self: Box<Self>) -> io::Result<Meta> {
+        guard_off_ui();
+        self.finished = true;
+        let Some(file) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write session is already closed",
+            ));
+        };
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(e);
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&self.tmp_path, &self.target) {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(e);
+        }
+        sync_parent_dir(&self.target);
+        let lmd = fs::symlink_metadata(&self.target)?;
+        let is_symlink = lmd.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_symlink = is_symlink || is_reparse_point(&lmd);
+        let md = fs::metadata(&self.target)?;
+        Ok(Meta {
+            is_dir: md.is_dir(),
+            is_symlink,
+            len: md.len(),
+            mtime: md.modified().ok().map(MTime::from_system_time),
+            readonly: md.permissions().readonly(),
+        })
+    }
+
+    fn cancel(mut self: Box<Self>) {
+        self.finished = true;
+        self.file = None;
+        let _ = fs::remove_file(&self.tmp_path);
+    }
+}
+
+impl Drop for LocalWrite {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.file = None;
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 /// Flushes the directory entry the rename just changed, so the new name

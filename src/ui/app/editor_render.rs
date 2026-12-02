@@ -383,24 +383,63 @@ impl LyrelApp {
             (!f.path.as_os_str().is_empty() && lyrel_core::core::web::is_html_preview_path(&f.path))
                 .then(|| (f.host.id(), f.path.clone()))
         });
+        // When open buffers in this strip span multiple hosts (or belong to a
+        // host other than the workspace's own), surface the owning host label
+        // in tab chrome and tooltips so identically named paths from different
+        // hosts stay distinguishable.
+        let workspace_host = self.spawn_host(cx);
+        let show_host_labels = {
+            let editor = self.editor.read(cx);
+            let mut distinct_hosts = std::collections::HashSet::new();
+            if let Some(code) = self.tab_code() {
+                for id in &code.files {
+                    if let Some(f) = editor.buffers().get(*id) {
+                        distinct_hosts.insert(f.host.id());
+                    }
+                }
+            }
+            distinct_hosts.len() > 1 || distinct_hosts.iter().any(|h| *h != workspace_host)
+        };
         // The cells the strip actually draws, in strip order — the group's
         // remembered focus target is clamped to these, so closing a document
         // or a group switch never leaves the keyboard on a cell that is gone.
         let mut nav_ids: Vec<BufferId> = Vec::with_capacity(shown.len());
-        let cells: Vec<(usize, BufferId, SharedString, String, bool, bool)> = shown
+        let cells: Vec<(
+            usize,
+            BufferId,
+            SharedString,
+            Option<SharedString>,
+            String,
+            bool,
+            bool,
+        )> = shown
             .into_iter()
             .filter_map(|(pos, id)| {
                 let editor = self.editor.read(cx);
                 let f = editor.buffers().get(id)?;
                 nav_ids.push(id);
+                let host_label = show_host_labels
+                    .then(|| SharedString::from(self.editor_buffer_host_label(&f.host, cx)));
                 // A file that has never been saved is not anywhere yet: its
                 // path is empty until the first save, so the label stands in
                 // for a location.
-                let tip = match f.path.as_os_str().is_empty() {
+                let base_tip = match f.path.as_os_str().is_empty() {
                     true => f.label().to_string(),
                     false => f.path.display().to_string(),
                 };
-                Some((pos, id, f.label(), tip, Some(id) == active_id, f.dirty))
+                let tip = match &host_label {
+                    Some(host) => format!("{host} — {base_tip}"),
+                    None => base_tip,
+                };
+                Some((
+                    pos,
+                    id,
+                    f.label(),
+                    host_label,
+                    tip,
+                    Some(id) == active_id,
+                    f.dirty,
+                ))
             })
             .collect();
         let strip_focused = self.editor.read(cx).strip_keyboard().is_focused(window);
@@ -439,11 +478,12 @@ impl LyrelApp {
                 .gap(px(2.))
                 .overflow_hidden()
                 .children(cells.into_iter().enumerate().map(
-                    |(index, (_, id, name, tip, active, dirty))| {
+                    |(index, (_, id, name, host_label, tip, active, dirty))| {
                         self.render_file_tab(
                             strip::StripCell {
                                 id,
                                 name,
+                                host_label,
                                 tip,
                                 active,
                                 dirty,
@@ -536,6 +576,24 @@ impl LyrelApp {
             )
     }
 
+    pub(crate) fn editor_buffer_host_label(
+        &self,
+        host: &lyrel_core::host::SharedHost,
+        cx: &gpui_kit::App,
+    ) -> String {
+        let id = host.id();
+        if id.is_local() {
+            return t(L10nKey::BrowserHostLocal).to_string();
+        }
+        if let Some(target) = crate::ui::desktop_lookups::HostLinks::target(cx, id) {
+            return lyrel_ui_base::desktop_lookups::in_memory_target_label(cx, &target);
+        }
+        if !host.is_machine_host() {
+            return "SFTP".to_string();
+        }
+        t_fmt(L10nKey::StatusRemoteHost, &[("id", &id.0.to_string())])
+    }
+
     /// One file in the header's strip: its name, and a slot that shows the
     /// unsaved dot at rest and the close button under the pointer — the dot
     /// says there is something to lose before the × offers to lose it.
@@ -543,6 +601,7 @@ impl LyrelApp {
         let StripCell {
             id,
             name,
+            host_label,
             tip,
             active,
             dirty,
@@ -587,14 +646,17 @@ impl LyrelApp {
                         .bg(muted),
                 )
             });
+        let accessible_name = match (&host_label, dirty) {
+            (Some(host), true) => format!("{name} ({host}), {}", t(L10nKey::SettingsUnsaved)),
+            (Some(host), false) => format!("{name} ({host})"),
+            (None, true) => format!("{name}, {}", t(L10nKey::SettingsUnsaved)),
+            (None, false) => name.to_string(),
+        };
         div()
             .id(("editor-file-tab", id.as_u64()))
             .test_support()
             .role(gpui_kit::Role::Tab)
-            .aria_label(match dirty {
-                true => format!("{name}, {}", t(L10nKey::SettingsUnsaved)),
-                false => name.to_string(),
-            })
+            .aria_label(accessible_name)
             .aria_selected(active)
             .aria_position_in_set(position)
             .aria_size_of_set(count)
@@ -642,6 +704,16 @@ impl LyrelApp {
                     .text_ellipsis()
                     .child(name),
             )
+            .children(host_label.map(|host| {
+                div()
+                    .id(("editor-file-tab-host", id.as_u64()))
+                    .test_support()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                    .text_color(muted)
+                    .child(host)
+            }))
             .child(
                 div()
                     .relative()
@@ -678,7 +750,7 @@ impl LyrelApp {
     }
 
     fn render_editor_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.editor.read(cx).render_bar(cx)
+        self.editor.update(cx, |editor, cx| editor.render_bar(cx))
     }
 
     fn render_editor_empty(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -1298,7 +1370,7 @@ impl LyrelApp {
                         }
                     }),
                 );
-        } else if local && self.can_spawn_locally(cx) && !code_editor::is_program(&path) {
+        } else if local && !code_editor::is_program(&path) {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::AppMenuOpenLinkWithDefaultApp)).on_click({
                     let app = app.clone();
@@ -1325,6 +1397,16 @@ impl LyrelApp {
                     }
                 }),
             );
+        } else {
+            menu = menu.item(PopupMenuItem::new(t(L10nKey::Download)).on_click({
+                let app = app.clone();
+                let path = path.clone();
+                move |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.download_remote_path(host_id, path.clone(), window, cx);
+                    });
+                }
+            }));
         }
         let copy = |label: L10nKey, text: String| {
             PopupMenuItem::new(t(label)).on_click(move |_, _window, cx| {

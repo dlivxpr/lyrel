@@ -442,7 +442,8 @@ fn a_tcp_protocol_error_releases_attachment_and_unregisters_the_gui() {
             2,
             ControlRequest::GuiOpen {
                 path: None,
-                workspace: None
+                workspace: None,
+                machine: None,
             }
         ),
         ControlReply::Ok(ReplyOk::Bool(true)),
@@ -473,7 +474,8 @@ fn a_tcp_protocol_error_releases_attachment_and_unregisters_the_gui() {
             1,
             ControlRequest::GuiOpen {
                 path: None,
-                workspace: None
+                workspace: None,
+                machine: None,
             }
         ),
         ControlReply::Ok(ReplyOk::Bool(false)),

@@ -11,11 +11,45 @@
 //! connection for a remote one. Desktop drops use the local source Host;
 //! clipboard copies retain the source Host instead of reinterpreting its paths.
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use lyrel_core::host::transfer::{CancelToken, Cancelled, SEGMENT_BYTES};
 use lyrel_ui_base::host_ops::Host;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
+
+/// Live progress snapshot reported during streaming uploads and downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TransferProgress {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: String,
+}
+
+struct TransferTracker<'a> {
+    bytes_done: u64,
+    bytes_total: u64,
+    cancel: &'a CancelToken,
+    progress: &'a mut dyn FnMut(TransferProgress),
+}
+
+impl<'a> TransferTracker<'a> {
+    fn check_cancel(&self) -> io::Result<()> {
+        self.cancel.check().map_err(Cancelled::into_io)
+    }
+
+    fn advance(&mut self, delta: u64, current: &str) {
+        self.bytes_done = self.bytes_done.saturating_add(delta);
+        if self.bytes_done > self.bytes_total {
+            self.bytes_total = self.bytes_done;
+        }
+        (self.progress)(TransferProgress {
+            bytes_done: self.bytes_done,
+            bytes_total: self.bytes_total,
+            current: current.to_string(),
+        });
+    }
+}
 
 /// How deep a dropped folder is followed before the copy gives up.
 ///
@@ -64,6 +98,7 @@ impl DropReport {
 ///
 /// Two passes: name and vet every source first, then write. That is what lets
 /// the panel ask about name collisions before anything has been overwritten.
+#[cfg(test)]
 pub(crate) fn copy_into_dir(
     host: &dyn Host,
     sources: &[PathBuf],
@@ -74,6 +109,7 @@ pub(crate) fn copy_into_dir(
     copy_between_hosts(local.as_ref(), host, sources, dir, overwrite)
 }
 
+#[cfg(test)]
 pub(crate) fn copy_between_hosts(
     source: &dyn Host,
     host: &dyn Host,
@@ -81,11 +117,32 @@ pub(crate) fn copy_between_hosts(
     dir: &Path,
     overwrite: bool,
 ) -> DropReport {
+    copy_between_hosts_streaming(
+        source,
+        host,
+        sources,
+        dir,
+        overwrite,
+        &CancelToken::default(),
+        &mut |_| {},
+    )
+}
+
+pub(crate) fn copy_between_hosts_streaming(
+    source: &dyn Host,
+    host: &dyn Host,
+    sources: &[PathBuf],
+    dir: &Path,
+    overwrite: bool,
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(TransferProgress),
+) -> DropReport {
     let mut report = DropReport::default();
     let mut planned: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
+    let src_sep = source.separator();
     for src in sources {
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        let Some(name) = lyrel_core::host::path::file_name(src, src_sep) else {
             // A root directory, or a path ending in `..`: nothing to name the
             // copy after.
             continue;
@@ -94,10 +151,14 @@ pub(crate) fn copy_between_hosts(
         // — since every row is both a drag source and a drop target — on
         // itself, which is where an abandoned drag lands. Both are misses, and
         // a miss is not worth a notification.
-        if source.id() == host.id() && (src.parent() == Some(dir) || dir == src) {
+        let same_parent =
+            lyrel_core::host::path::parent(src, src_sep).is_some_and(|parent| parent == dir);
+        if source.id() == host.id() && (same_parent || dir == src) {
             continue;
         }
-        if source.id() == host.id() && dir.starts_with(src) {
+        if source.id() == host.id()
+            && lyrel_core::host::path::strip_prefix_slash(dir, src, src_sep).is_some()
+        {
             report.fail(&name, t(L10nKey::FileDropIntoItself).to_string());
             continue;
         }
@@ -133,7 +194,26 @@ pub(crate) fn copy_between_hosts(
         return report;
     }
 
+    let bytes_total = if source.id() != host.id() {
+        planned
+            .iter()
+            .map(|(src, _, _)| measure_tree_bytes(source, src, 0))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        0
+    };
+    let mut tracker = TransferTracker {
+        bytes_done: 0,
+        bytes_total,
+        cancel,
+        progress,
+    };
+
     for (src, dest, name) in planned {
+        if let Err(e) = tracker.check_cancel() {
+            report.errors.push((name, e));
+            break;
+        }
         // Replace rather than merge: a folder dropped onto a folder of the
         // same name should end up as what was dropped, not as the union of the
         // two, which is what writing into it one file at a time would leave.
@@ -145,15 +225,47 @@ pub(crate) fn copy_between_hosts(
         // copy lands beside it instead, and only takes its place once it is
         // whole.
         let done = match host.exists(&dest) {
-            true => copy_over(source, host, &src, dir, &dest, &name),
-            false => copy_tree(source, host, &src, &dest, 0),
+            true => copy_over(source, host, &src, dir, &dest, &name, &mut tracker),
+            false => copy_tree(source, host, &src, &dest, 0, &mut tracker),
         };
         match done {
             Ok(()) => report.copied.push(name),
-            Err(e) => report.errors.push((name, e)),
+            Err(e) => {
+                let interrupted = e.kind() == io::ErrorKind::Interrupted;
+                report.errors.push((name, e));
+                if interrupted {
+                    break;
+                }
+            }
         }
     }
     report
+}
+
+fn measure_tree_bytes(source: &dyn Host, src: &Path, depth: usize) -> u64 {
+    if depth > MAX_DEPTH {
+        return 0;
+    }
+    let Ok(meta) = source.stat(src) else {
+        return 0;
+    };
+    if !meta.is_dir {
+        return meta.len;
+    }
+    let mut sum = 0u64;
+    if source.id().is_local() {
+        if let Ok(entries) = std::fs::read_dir(src) {
+            for entry in entries.flatten() {
+                sum = sum.saturating_add(measure_tree_bytes(source, &entry.path(), depth + 1));
+            }
+        }
+    } else if let Ok(entries) = source.read_dir(src, None) {
+        for entry in entries {
+            let child = source.join(src, &entry.name);
+            sum = sum.saturating_add(measure_tree_bytes(source, &child, depth + 1));
+        }
+    }
+    sum
 }
 
 /// Copy `src` onto a `dest` that is already there, without `dest` ever being
@@ -173,9 +285,10 @@ fn copy_over(
     dir: &Path,
     dest: &Path,
     name: &str,
+    tracker: &mut TransferTracker<'_>,
 ) -> io::Result<()> {
     let (staged, _) = free_name_beside(host, dir, "partial", name)?;
-    if let Err(e) = copy_tree(source, host, src, &staged, 0) {
+    if let Err(e) = copy_tree(source, host, src, &staged, 0, tracker) {
         let _ = host.remove(&staged, true);
         return Err(e);
     }
@@ -256,22 +369,35 @@ fn copy_tree(
     src: &Path,
     dest: &Path,
     depth: usize,
+    tracker: &mut TransferTracker<'_>,
 ) -> io::Result<()> {
+    tracker.check_cancel()?;
     if depth > MAX_DEPTH {
         return Err(io::Error::other(t_fmt(
             L10nKey::FileDropTooDeep,
             &[("n", &MAX_DEPTH.to_string())],
         )));
     }
+    // Same-host remote copy: ask the remote server to copy files/directories
+    // directly on disk, preserving permission bits without pulling bytes
+    // through the desktop or hitting the 63 MiB frame cap.
+    if depth == 0 && source.id() == host.id() && !host.id().is_local() {
+        match host.copy_path(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
     let meta = source.stat(src)?;
     if !meta.is_dir {
-        return copy_file(source, host, src, dest, meta.len);
+        return copy_file(source, host, src, dest, meta.len, tracker);
     }
     host.create_dir(dest, true)?;
     if source.id().is_local() {
         // Keep native names locally: Host directory entries carry UTF-8 wire
         // names, whereas a local filesystem can also contain non-UTF-8 names.
         for entry in std::fs::read_dir(src)? {
+            tracker.check_cancel()?;
             let entry = entry?;
             let name = entry.file_name();
             let child = if host.id().is_local() {
@@ -279,13 +405,14 @@ fn copy_tree(
             } else {
                 host.join(dest, &name.to_string_lossy())
             };
-            copy_tree(source, host, &entry.path(), &child, depth + 1)?;
+            copy_tree(source, host, &entry.path(), &child, depth + 1, tracker)?;
         }
     } else {
         for entry in source.read_dir(src, None)? {
+            tracker.check_cancel()?;
             let child_source = source.join(src, &entry.name);
             let child = host.join(dest, &entry.name);
-            copy_tree(source, host, &child_source, &child, depth + 1)?;
+            copy_tree(source, host, &child_source, &child, depth + 1, tracker)?;
         }
     }
     Ok(())
@@ -297,7 +424,13 @@ fn copy_file(
     src: &Path,
     dest: &Path,
     len: u64,
+    tracker: &mut TransferTracker<'_>,
 ) -> io::Result<()> {
+    tracker.check_cancel()?;
+    let label = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| src.display().to_string());
     // One syscall path locally, and the one that keeps the mode bits:
     // `write_file` would drop the executable bit off every script copied in.
     if source.id().is_local() && host.id().is_local() {
@@ -315,6 +448,105 @@ fn copy_file(
         std::fs::copy(src, dest)?;
         return Ok(());
     }
+
+    // Local -> Remote streaming upload via Host::open_write.
+    if source.id().is_local() && !host.id().is_local() {
+        match host.open_write(dest) {
+            Ok(mut writer) => {
+                let mut file = std::fs::File::open(src)?;
+                let mut buf = vec![0u8; SEGMENT_BYTES as usize];
+                loop {
+                    if let Err(e) = tracker.check_cancel() {
+                        writer.cancel();
+                        return Err(e);
+                    }
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Err(e) = writer.write_segment(&buf[..n]) {
+                        writer.cancel();
+                        return Err(e);
+                    }
+                    tracker.advance(n as u64, &label);
+                }
+                if let Err(e) = tracker.check_cancel() {
+                    writer.cancel();
+                    return Err(e);
+                }
+                writer.commit()?;
+                if len == 0 {
+                    tracker.advance(0, &label);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Remote -> Local streaming download via Host::open_read.
+    if !source.id().is_local() && host.id().is_local() {
+        match source.open_read(src) {
+            Ok(mut reader) => {
+                let mut file = std::fs::File::create(dest)?;
+                let res = stream_reader_to_file(&mut *reader, &mut file, &label, tracker);
+                if let Err(e) = res {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Remote -> Remote streaming copy when both sides support sessions.
+    if !source.id().is_local() && !host.id().is_local() {
+        if let (Ok(mut reader), Ok(mut writer)) = (source.open_read(src), host.open_write(dest)) {
+            let meta = reader.meta();
+            let mut copied = 0u64;
+            while copied < meta.len {
+                if let Err(e) = tracker.check_cancel() {
+                    writer.cancel();
+                    return Err(e);
+                }
+                let want = (meta.len - copied).min(SEGMENT_BYTES);
+                let chunk = match reader.read_segment(want) {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        writer.cancel();
+                        return Err(e);
+                    }
+                };
+                if chunk.is_empty() {
+                    writer.cancel();
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF during streaming remote copy",
+                    ));
+                }
+                if let Err(e) = writer.write_segment(&chunk) {
+                    writer.cancel();
+                    return Err(e);
+                }
+                copied += chunk.len() as u64;
+                tracker.advance(chunk.len() as u64, &label);
+            }
+            if let Err(e) = tracker.check_cancel() {
+                writer.cancel();
+                return Err(e);
+            }
+            writer.commit()?;
+            if meta.len == 0 {
+                tracker.advance(0, &label);
+            }
+            return Ok(());
+        }
+    }
+
     if len > REMOTE_FILE_MAX {
         return Err(io::Error::other(t_fmt(
             L10nKey::FileDropTooLarge,
@@ -322,7 +554,38 @@ fn copy_file(
         )));
     }
     let bytes = source.read_file(src, REMOTE_FILE_MAX)?;
+    tracker.check_cancel()?;
     host.write_file(dest, &bytes)?;
+    tracker.advance(bytes.len() as u64, &label);
+    Ok(())
+}
+
+fn stream_reader_to_file(
+    reader: &mut dyn lyrel_core::host::HostRead,
+    file: &mut std::fs::File,
+    label: &str,
+    tracker: &mut TransferTracker<'_>,
+) -> io::Result<()> {
+    let total = reader.meta().len;
+    let mut read = 0u64;
+    while read < total {
+        tracker.check_cancel()?;
+        let want = (total - read).min(SEGMENT_BYTES);
+        let chunk = reader.read_segment(want)?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("unexpected EOF after {read} of {total} bytes"),
+            ));
+        }
+        file.write_all(&chunk)?;
+        read += chunk.len() as u64;
+        tracker.advance(chunk.len() as u64, label);
+    }
+    tracker.check_cancel()?;
+    if total == 0 {
+        tracker.advance(0, label);
+    }
     Ok(())
 }
 
@@ -337,18 +600,61 @@ fn copy_file(
 /// `max` is the ceiling on the file; over it, nothing is transferred. For a
 /// remote host that is [`REMOTE_FILE_MAX`], since `read_file` answers in a
 /// single control frame just as `write_file` asks in one.
+#[cfg(test)]
 pub(crate) fn download_path(
     host: &dyn Host,
     src: &Path,
     dir: &Path,
     max: u64,
 ) -> io::Result<PathBuf> {
-    use std::io::Write as _;
+    let mut tracker = TransferTracker {
+        bytes_done: 0,
+        bytes_total: 0,
+        cancel: &CancelToken::default(),
+        progress: &mut |_| {},
+    };
+    download_one_path(host, src, dir, Some(max), &mut tracker)
+}
 
-    let name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+/// Stream one or more remote paths (files or directories) into `dir`,
+/// supporting files beyond 63 MiB via [`Host::open_read`] with live progress
+/// and cancellation. Falls back to [`Host::read_file`] bounded by
+/// [`REMOTE_FILE_MAX`] when the peer does not support segmented reads.
+pub(crate) fn download_paths_streaming(
+    host: &dyn Host,
+    sources: &[PathBuf],
+    dir: &Path,
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(TransferProgress),
+) -> io::Result<Vec<PathBuf>> {
+    let bytes_total = sources
+        .iter()
+        .map(|src| measure_tree_bytes(host, src, 0))
+        .fold(0u64, u64::saturating_add);
+    let mut tracker = TransferTracker {
+        bytes_done: 0,
+        bytes_total,
+        cancel,
+        progress,
+    };
+    let mut landed = Vec::with_capacity(sources.len());
+    for src in sources {
+        tracker.check_cancel()?;
+        let dest = download_one_path(host, src, dir, None, &mut tracker)?;
+        landed.push(dest);
+    }
+    Ok(landed)
+}
+
+fn download_one_path(
+    host: &dyn Host,
+    src: &Path,
+    dir: &Path,
+    legacy_cap: Option<u64>,
+    tracker: &mut TransferTracker<'_>,
+) -> io::Result<PathBuf> {
+    tracker.check_cancel()?;
+    let name = lyrel_core::host::path::file_name(src, host.separator()).unwrap_or_default();
     // A remote name is whatever the far side's filesystem allows, which can be
     // a path on this one.
     if !crate::daemon::ssh::sftp::safe_local_name(&name) {
@@ -372,7 +678,7 @@ pub(crate) fn download_path(
             };
             match std::fs::create_dir(&dest) {
                 Ok(()) => {
-                    if let Err(e) = copy_tree(host, local.as_ref(), src, &dest, 0) {
+                    if let Err(e) = copy_tree(host, local.as_ref(), src, &dest, 0, tracker) {
                         let _ = std::fs::remove_dir_all(&dest);
                         return Err(e);
                     }
@@ -387,6 +693,45 @@ pub(crate) fn download_path(
             &[("name", &name)],
         )));
     }
+
+    // When no explicit legacy cap is forced, prefer streaming via open_read so
+    // files larger than 63 MiB stream directly to disk with progress & cancel.
+    if legacy_cap.is_none() {
+        match host.open_read(src) {
+            Ok(mut reader) => {
+                for _ in 0..WORKING_NAME_TRIES {
+                    let Some(dest) =
+                        crate::ui::sftp::free_local_path(dir, &name, &Default::default(), false)
+                    else {
+                        break;
+                    };
+                    let mut file = match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                    {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if let Err(e) = stream_reader_to_file(&mut *reader, &mut file, &name, tracker) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest);
+                        return Err(e);
+                    }
+                    return Ok(dest);
+                }
+                return Err(io::Error::other(t_fmt(
+                    L10nKey::SftpErrorNoFreeLocalName,
+                    &[("name", &name)],
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let max = legacy_cap.unwrap_or(REMOTE_FILE_MAX);
     // Asked up front so the answer is the limit, not whatever the far end
     // says when `read_file` refuses — and so nothing crosses the wire first.
     if meta.len > max {
@@ -396,6 +741,7 @@ pub(crate) fn download_path(
         )));
     }
     let bytes = host.read_file(src, max)?;
+    tracker.check_cancel()?;
     // The name is chosen only once the bytes are here, and taken with
     // `create_new`: two downloads of the same file racing each other each get
     // their own number instead of one landing on the other.
@@ -418,6 +764,7 @@ pub(crate) fn download_path(
             let _ = std::fs::remove_file(&dest);
             return Err(e);
         }
+        tracker.advance(bytes.len() as u64, &name);
         return Ok(dest);
     }
     Err(io::Error::other(t_fmt(
@@ -811,5 +1158,148 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(dest.join("top.txt")).unwrap(), "t");
         }
+    }
+
+    struct FakeWindowsRemoteHost {
+        id: lyrel_core::host::HostId,
+        root: PathBuf,
+        local: lyrel_core::host::SharedHost,
+    }
+
+    impl FakeWindowsRemoteHost {
+        fn map(&self, p: &Path) -> PathBuf {
+            let raw = p.to_string_lossy();
+            let stripped = raw
+                .strip_prefix("C:\\")
+                .or_else(|| raw.strip_prefix("C:/"))
+                .unwrap_or(&raw);
+            let mut out = self.root.clone();
+            for part in stripped.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                out.push(part);
+            }
+            out
+        }
+    }
+
+    impl Host for FakeWindowsRemoteHost {
+        fn id(&self) -> lyrel_core::host::HostId {
+            self.id
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn separator(&self) -> char {
+            '\\'
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            lyrel_core::host::path::is_absolute(p, '\\')
+        }
+        fn read_dir(
+            &self,
+            dir: &Path,
+            root: Option<&Path>,
+        ) -> io::Result<Vec<lyrel_core::host::Entry>> {
+            self.local
+                .read_dir(&self.map(dir), root.map(|r| self.map(r)).as_deref())
+        }
+        fn stat(&self, p: &Path) -> io::Result<lyrel_core::host::Meta> {
+            self.local.stat(&self.map(p))
+        }
+        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+            self.local.read_file(&self.map(p), max_bytes)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.local.canonicalize(&self.map(p))
+        }
+        fn search(
+            &self,
+            _roots: &[PathBuf],
+            _query: &str,
+            _limit: usize,
+            _max_dirs: usize,
+            _show_hidden: bool,
+        ) -> io::Result<Vec<lyrel_core::host::SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn search_content(
+            &self,
+            _roots: &[PathBuf],
+            _query: &lyrel_core::host::ContentQuery,
+            _limits: &lyrel_core::host::ContentLimits,
+        ) -> io::Result<lyrel_core::host::ContentResults> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<lyrel_core::host::Meta> {
+            self.local.write_file(&self.map(p), bytes)
+        }
+        fn create_file_new(&self, p: &Path) -> io::Result<()> {
+            self.local.create_file_new(&self.map(p))
+        }
+        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.local.create_dir(&self.map(p), recursive)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.local.rename(&self.map(from), &self.map(to))
+        }
+        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
+            self.local.remove(&self.map(p), recursive)
+        }
+        fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<lyrel_core::host::Output> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn shells(&self) -> io::Result<lyrel_core::host::ShellInventory> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+        fn watch(&self, _dirs: &[PathBuf]) -> io::Result<lyrel_core::host::WatchSub> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "test stub"))
+        }
+    }
+
+    #[test]
+    fn windows_remote_paths_extract_leaf_and_parent_across_os() {
+        let root = scratch("win-remote");
+        write(&root.join("work").join("a.txt"), "payload");
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let remote = FakeWindowsRemoteHost {
+            id: lyrel_core::host::HostId(9901),
+            root: root.clone(),
+            local: LocalHost::new(),
+        };
+
+        let src = PathBuf::from(r"C:\work\a.txt");
+        // Dropping onto its own parent is a silent no-op.
+        let noop = copy_between_hosts(
+            &remote,
+            &remote,
+            std::slice::from_ref(&src),
+            Path::new(r"C:\work"),
+            false,
+        );
+        assert!(noop.copied.is_empty());
+        assert!(noop.errors.is_empty());
+
+        // Copying to another folder extracts `a.txt` via Windows separator rules.
+        let report = copy_between_hosts(
+            &remote,
+            &remote,
+            std::slice::from_ref(&src),
+            Path::new(r"C:\dest"),
+            false,
+        );
+        assert_eq!(report.copied, ["a.txt"]);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("dest").join("a.txt")).unwrap(),
+            "payload"
+        );
+
+        // Downloading extracts `a.txt` as the local filename.
+        let downloads = root.join("downloads");
+        let landed = download_path(&remote, &src, &downloads, 1024).unwrap();
+        assert_eq!(landed, downloads.join("a.txt"));
+        assert_eq!(std::fs::read_to_string(&landed).unwrap(), "payload");
     }
 }

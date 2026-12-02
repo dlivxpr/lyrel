@@ -234,6 +234,27 @@ fn run_request(
         ControlRequest::WriteFile { path } => {
             (ReplyOk::Meta(h.write_file(&p(&path), &blob)?), Vec::new())
         }
+        ControlRequest::OpenWrite { path } => {
+            let writer = h.open_write(&p(&path))?;
+            let session = conn.write_sessions.open(writer)?;
+            (ReplyOk::WriteOpened { session }, Vec::new())
+        }
+        ControlRequest::WriteChunk { session } => {
+            conn.write_sessions.write(session, &blob)?;
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::CommitWrite { session } => {
+            let meta = conn.write_sessions.commit(session)?;
+            (ReplyOk::Meta(meta), Vec::new())
+        }
+        ControlRequest::CancelWrite { session } => {
+            conn.write_sessions.cancel(session);
+            (ReplyOk::Unit, Vec::new())
+        }
+        ControlRequest::CopyPath { from, to } => {
+            h.copy_path(&p(&from), &p(&to))?;
+            (ReplyOk::Unit, Vec::new())
+        }
         ControlRequest::CreateFileNew { path } => {
             h.create_file_new(&p(&path))?;
             (ReplyOk::Unit, Vec::new())
@@ -382,8 +403,12 @@ fn run_request(
             conn.identity.detach(conn.machine.as_deref(), &id)?;
             (ReplyOk::Unit, Vec::new())
         }
-        ControlRequest::GuiOpen { path, workspace } => (
-            ReplyOk::Bool(conn.identity.open_gui(path, workspace)),
+        ControlRequest::GuiOpen {
+            path,
+            workspace,
+            machine,
+        } => (
+            ReplyOk::Bool(conn.identity.open_gui(path, workspace, machine)),
             Vec::new(),
         ),
         ControlRequest::PreviewOpen {

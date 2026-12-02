@@ -127,7 +127,7 @@ PROMPT_COMMAND="__lyrel_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 
 A pane that never reports its directory can also have two other causes:
 
-- **The shell is outside lyrel's integration coverage.** Locally, injection supports zsh, bash, fish, PowerShell, and nushell; over SSH, zsh, bash, and fish. If the remote host's `$SHELL` is something else, no bootstrap runs and nothing is reported.
+- **The shell is outside lyrel's integration coverage.** Both local panes and SSH connections support injecting zsh, bash, fish, PowerShell (Windows OpenSSH default Windows PowerShell/`pwsh`, plus Unix `pwsh` login shells when `$env:SHELL` points to an absolute `pwsh`), and nushell; Windows OpenSSH's default `cmd.exe` and other unsupported shells (such as elvish and xonsh) are left as plain shells without bootstrap or warning. See [Shell Integration](/en/reference/shell-integration/#which-shells).
 - **You gave the shell custom arguments in `shell` or a `custom_shells` entry**, which turns injection off by design.
 
 Where lyrel can see the pane's processes, it falls back to reading the foreground process's working directory. That is why an unintegrated shell in a **remote workspace** usually keeps up. But the fallback polls and samples only while the pane produces output, so after a `cd` it may not update until the pane prints again. **SSH panes** (processes on the far side) and local panes on **Windows** have no such fallback.

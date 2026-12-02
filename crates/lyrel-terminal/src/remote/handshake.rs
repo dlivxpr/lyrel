@@ -201,11 +201,12 @@ impl PaneHandshake {
             }
         };
 
+        let pty = PtySource::for_handshake(route, Some(&version));
         let mut term = RemoteTerminal::from_stream_parts(
             stream,
             *size,
             Vec::new(),
-            PtySource::for_route(route),
+            pty,
             false,
             images,
             Some(version),
@@ -291,15 +292,16 @@ impl PaneHandshake {
             attach_reply_wait(route),
             &images,
         )?;
+        let pty = if native.is_some() {
+            PtySource::Raw
+        } else {
+            PtySource::for_handshake(route, Some(&version))
+        };
         let mut term = RemoteTerminal::from_stream_parts(
             stream,
             size,
             buffered,
-            if native.is_some() {
-                PtySource::Raw
-            } else {
-                PtySource::for_route(route)
-            },
+            pty,
             true,
             images,
             Some(version),

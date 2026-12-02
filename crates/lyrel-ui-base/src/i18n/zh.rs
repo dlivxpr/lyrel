@@ -510,6 +510,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SearchPlaceholderFiles => "按名称转到文件，加上 :行号 可直接跳转…",
         L10nKey::SearchFilesNoRoots => "没有可搜索的项目",
         L10nKey::SearchFilesNoRootsHint => "文件在终端所在的项目中查找。cd 进入一个项目即可搜索。",
+        L10nKey::SearchFilesDisconnected => "远程主机已断开连接",
+        L10nKey::SearchFilesDisconnectedHint => "重新连接到此远程工作区即可搜索其中的文件。",
         L10nKey::SearchFilesIndexing => "正在索引文件…",
         L10nKey::SearchFilesFailed => "无法列出这个项目的文件。",
         L10nKey::SearchFilesGoToLine => "第 {line} 行",
@@ -1676,6 +1678,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTransferError => "错误",
         L10nKey::SftpTransferListFailed => "无法获取传输状态：{error}",
         L10nKey::SftpPasteUploadFailed => "无法将 {name} 上传到 {host}：{error}",
+        L10nKey::SftpPasteRemoteHostFallback => "远程主机",
         L10nKey::LinkFileOpenFailed => "无法打开 {path}：{error}",
         L10nKey::ForwardDisconnected => "已断开",
         L10nKey::ForwardDisconnectedFrom => "与 {host} 的连接已断开",
@@ -1716,6 +1719,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeRenameFailed => "无法重命名 {name}",
         L10nKey::FileTreeDownloadFailed => "无法下载 {name}",
         L10nKey::FileTreeDownloaded => "已下载到 {path}",
+        L10nKey::FileTreeDownloadedMany => "已将 {n} 项下载到 {path}",
         L10nKey::FileTreeDownloadTooLarge => "超过 {limit} MB，请改用 scp 或 rsync 下载。",
         L10nKey::FileTreeContextOpen => "打开",
         L10nKey::FileTreeContextCdHere => "cd 到此处",
@@ -1729,6 +1733,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeContextHideDotfiles => "隐藏点文件",
         L10nKey::MarkdownImageChooseLocation => "插入图片前，请先选择文档保存位置",
         L10nKey::MarkdownInsertImage => "插入图片",
+        L10nKey::MarkdownInsertImageFromLocal => "从本机上传",
         L10nKey::MarkdownImageLimit => "图片超过 32 MiB 输入、1600 万像素或文档 256 MiB 图片上限",
         L10nKey::MarkdownImageUnsupported => {
             "请使用 PNG、JPEG、GIF、WebP、BMP、TIFF、ICO 或自包含 SVG 图片"
@@ -1798,6 +1803,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorLnCol => "行 {line}，列 {column}",
         L10nKey::EditorToggleLineEnding => "在 LF 与 CRLF 换行符之间切换",
         L10nKey::StatusRemoteHost => "远端主机 {id}",
+        L10nKey::StatusRemoteConnected => "已连接",
+        L10nKey::StatusRemoteDegraded => "连接较慢",
+        L10nKey::StatusRemoteDisconnected => "已断开",
         L10nKey::ProgramSource => "程序",
         L10nKey::ProgramIdle => "空闲",
         L10nKey::ProgramWorking => "工作中",
@@ -1874,6 +1882,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorImageUndecodable => "无法按图片解码此文件",
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "无法打开此 SQLite 数据库",
+        L10nKey::EditorSqliteRequiresManagedRemote => {
+            "浏览远端 SQLite 数据库需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持。"
+        }
+        L10nKey::EditorSqliteRemoteUnsupported => {
+            "此远端服务不支持 sqlite-browse-v1，请更新该 Host 上的 lyrel-server 以浏览远端 SQLite 数据库。"
+        }
         L10nKey::EditorSqliteRefreshed => "读取视图 {view}",
         L10nKey::EditorSqliteCancelled => "已取消",
         L10nKey::EditorSqliteExpired => "此读取视图已过期",
@@ -2504,6 +2518,18 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorServerErrorInvalidArgs => "参数存在未闭合的引号。",
         L10nKey::SettingsEditorServerErrorInvalidEnv => "环境变量每行需使用 KEY=VALUE 格式。",
         L10nKey::SettingsEditorServerErrorInvalidJson => "设置必须是有效的 JSON。",
+        L10nKey::SettingsEditorServersInspectHost => "检查主机",
+        L10nKey::SettingsEditorServersInspectHostDesc => {
+            "在本机或已连接的远程主机上检查语言服务器二进制文件是否可用。"
+        }
+        L10nKey::SettingsEditorServerFieldScope => "命令与环境变量作用域",
+        L10nKey::SettingsEditorServerScopeShared => "所有主机（默认）",
+        L10nKey::SettingsEditorServerScopeLocal => "仅本机",
+        L10nKey::SettingsEditorServerScopeRemote => "远程主机",
+        L10nKey::SettingsEditorServerScopeHost => "当前远程主机（{host}）",
+        L10nKey::SettingsEditorServerOverrideBadgeLocal => "本机覆盖",
+        L10nKey::SettingsEditorServerOverrideBadgeRemote => "远程覆盖",
+        L10nKey::SettingsEditorServerOverrideBadgeHost => "主机覆盖",
         L10nKey::EditorGoToLinePlaceholder => "行号，或 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "跳转到编辑器中的符号",
         L10nKey::EditorNavigateBack => "后退",
@@ -2529,6 +2555,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorSaveAs => "另存为",
         L10nKey::EditorSaveAsAction => "另存为",
         L10nKey::EditorSaveAsPlaceholder => "要保存到的完整路径",
+        L10nKey::EditorSaveAsBrowse => "浏览",
+        L10nKey::EditorSaveAsEmptyPath => "请输入文件路径",
+        L10nKey::EditorSaveAsRelativePath => "请输入绝对路径",
         L10nKey::EditorReplaceExisting => "“{path}”已存在。要替换吗？",
         L10nKey::EditorReplace => "替换",
         L10nKey::EditorNewFile => "新建文件",
@@ -2561,6 +2590,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspCapsuleUnsupported => "LSP: 不支持",
         L10nKey::LspCapsuleUnsupportedHint => {
             "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
+        }
+        L10nKey::LspCapsuleRequiresManagedRemote => {
+            "远端 LSP 需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持"
         }
         L10nKey::LspCapsuleUpdateRemoteServer => "更新远端服务",
         L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
@@ -2926,6 +2958,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContentRemoteUnsupported => {
             "此远程 Host 无法发送文件版本，内容感知视图不可用；请更新该 Host 上的 lyrel-server，或继续使用行级差异。"
         }
+        L10nKey::DiffContentRequiresManagedRemote => {
+            "内容感知视图需要托管远程工作区（lyrel-server），已显示行级差异。"
+        }
         L10nKey::DiffContentMinimal => "精简",
         L10nKey::DiffContentFull => "完整",
         L10nKey::DiffContentUnchanged => "无内容变化",
@@ -3130,6 +3165,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteActionConnect => "连接",
         L10nKey::RemoteActionRetry => "重试",
         L10nKey::RemoteActionRemoveEntry => "移除条目",
+        L10nKey::RemoteActionConfigureHosts => "配置主机",
         L10nKey::RemoteNoConnectionDetails => {
             "此窗口是 {machine} 上的工作区，但 lyrel 没有它的连接信息了——检查其 SSH 配置或 ~/.ssh/config 条目是否还在。"
         }
@@ -3226,6 +3262,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::RemoteServerRestartFailed => "无法重启 {machine} 上的 lyrel server：{error}",
         L10nKey::RemoteNoRouteToHost => "lyrel 已无法到达 {machine}",
         L10nKey::RemoteMachineTreeUnexpectedReply => "获取机器树时收到意外响应：{reply}",
+        L10nKey::RemoteWorkspaceAttachUnexpectedReply => "挂载工作区时收到意外响应：{reply}",
         L10nKey::RemoteMismatchVersionFromExe => "{version}（来自 {exe}）",
         L10nKey::AppNoRunningCodingAgent => {
             "未找到运行中的编码 agent——请先在某个窗格中启动一个（claude、codex 等）。"
@@ -3251,6 +3288,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherOpenToManage => "打开这个工作区后才能重命名或停止它。",
         L10nKey::SwitcherConnectToUse => "连接这台机器后才能在上面新建工作区。",
         L10nKey::SwitcherOrphanPanes => "后台窗格——仍在运行、但不属于任何窗口的 shell：",
+        L10nKey::SwitcherRemoteOrphanPanes => {
+            "{machine} 上的远程后台窗格——仍在运行、但不属于任何窗口的 shell："
+        }
         L10nKey::SwitcherTabCount => "{n} 个标签页",
         L10nKey::SwitcherTabCountOne => "1 个标签页",
         L10nKey::SwitcherActiveTab => "当前",
@@ -3266,6 +3306,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SwitcherConnectingTo => "正在连接 {machine}…",
         L10nKey::SwitcherFormName => "名字",
         L10nKey::SwitcherFormHost => "主机",
+        L10nKey::SwitcherFormFolder => "文件夹",
+        L10nKey::SwitcherFormFolderPlaceholder => "默认（主目录）",
+        L10nKey::SwitcherFormFolderClear => "清除",
+        L10nKey::RemoteDirChooseFolder => "选择文件夹",
         L10nKey::SwitcherFormNamePlaceholder => "工作区名称",
         L10nKey::SwitcherFormBack => "返回",
         L10nKey::SwitcherFormCreate => "创建",
@@ -3286,6 +3330,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::IoReadOnly => "目标位置是只读的。",
         L10nKey::IoBusy => "它正被其他程序占用。",
         L10nKey::IoTimedOut => "对方没有在规定时间内响应。",
+        L10nKey::IoNotConnected => "远程主机未连接。",
+        L10nKey::IoBrokenPipe => "连接意外中断。",
+        L10nKey::IoConnectionReset => "连接被远程主机重置。",
+        L10nKey::IoConnectionRefused => "远程主机拒绝了连接。",
+        L10nKey::IoUnexpectedEof => "响应尚未完成，连接已断开。",
         L10nKey::TreeWindowOpenedEmpty => {
             "lyrel server 尚未返回这个窗口的标签页，所以窗口暂时是空的。会话没有丢失，server 响应后会自动恢复；如果长时间没有恢复，请在命令面板中执行“重启 lyrel server”。"
         }

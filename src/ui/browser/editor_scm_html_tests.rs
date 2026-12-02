@@ -971,3 +971,241 @@ fn scm_changes_context_menu_offers_open_and_dual_html_browser_actions_for_local_
         cx.global::<HtmlPreviewService>().purge_host(host_id);
     });
 }
+
+#[gpui_kit::test]
+fn remote_download_and_local_reveal_parity_across_editor_scm_and_binary(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    lyrel_ui_base::i18n::set_locale("en");
+    let remote_root = tempfile::tempdir().expect("remote tempdir");
+    let local_dir = tempfile::tempdir().expect("local tempdir");
+    let download_dir = tempfile::tempdir().expect("download tempdir");
+
+    let remote_repo_disk = remote_root.path().join("repo");
+    std::fs::create_dir_all(&remote_repo_disk).expect("create remote repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&remote_repo_disk)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    std::fs::write(remote_repo_disk.join("remote.txt"), "hello from remote\n").unwrap();
+    std::fs::write(remote_repo_disk.join("scm_note.txt"), "scm remote body\n").unwrap();
+    let binary_payload = b"\x00\x01\x02PNG\x00binary-payload-536";
+    std::fs::write(remote_repo_disk.join("artifact.bin"), binary_payload).unwrap();
+
+    let local_file = local_dir.path().join("local_note.txt");
+    std::fs::write(&local_file, "local content\n").unwrap();
+
+    let remote_ref = RemoteRef::new(
+        RemoteTarget::direct("alice", "remote-dl.example", 22),
+        WorkspaceId::new(),
+    );
+    let host_id = remote_ref.host_id();
+    let remote_host = RemotePosixTestHost::shared(host_id, remote_root.path().to_path_buf());
+    cx.update(|cx| {
+        WorkspaceStore::init(cx);
+        HostRegistry::insert(cx, remote_host.clone());
+    });
+    let client_ws = cx.update(|cx| WorkspaceStore::claim_remote(cx, remote_ref.clone()));
+    let (app, mut vcx) = harness_on_workspace(cx, client_ws);
+    vcx.simulate_resize(size(px(1440.), px(900.)));
+    let (_pane, mut stream) = app.update_in(&mut vcx, |app, window, cx| {
+        app.file_tree.update(cx, |tree, _| {
+            tree.set_test_download_dir(download_dir.path().to_path_buf())
+        });
+        let (view, stream) = quiet_test_pane(1, window, cx);
+        let pane_ws = crate::ui::remote_workspace::pane_workspace_for(cx, client_ws);
+        view.update(cx, |v, _| v.set_workspace(pane_ws));
+        LyrelApp::watch_terminal(&view, window, cx);
+        LyrelApp::watch_pane_focus(&view.focus_handle(cx), view.entity_id(), window, cx);
+        LyrelApp::watch_terminal_scm(&view, cx);
+        app.tabs
+            .push(Tab::new(Pane::leaf(PaneSlot::Ready(view.clone()))));
+        app.tabs.select(0);
+        view.focus_handle(cx).focus(window, cx);
+        app.editor_open_on_host(
+            remote_host.clone(),
+            Path::new("/repo/remote.txt"),
+            window,
+            cx,
+        );
+        app.editor_open_on_host(LocalHost::new(), &local_file, window, cx);
+        cx.notify();
+        (view, stream)
+    });
+    DaemonMsg::Cwd(PathBuf::from("/repo"))
+        .encode(&mut stream)
+        .unwrap();
+    DaemonMsg::Prompt {
+        active: true,
+        at_prompt: true,
+        last_exit: None,
+    }
+    .encode(&mut stream)
+    .unwrap();
+    wait_until(&mut vcx, "remote and local buffers opened", |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.tab_code().is_some_and(|c| c.files.len() == 2)
+        })
+    });
+
+    let (remote_id, local_id) = app.read_with(&vcx, |app, cx| {
+        let buffers = app.editor.read(cx).buffers();
+        let files = &app.tab_code().unwrap().files;
+        let remote_id = files
+            .iter()
+            .copied()
+            .find(|id| {
+                buffers.get(*id).is_some_and(|f| {
+                    f.host.id() == host_id && f.path == Path::new("/repo/remote.txt")
+                })
+            })
+            .expect("remote buffer opened");
+        let local_id = files
+            .iter()
+            .copied()
+            .find(|id| {
+                buffers.get(*id).is_some_and(|f| {
+                    f.host.id().is_local()
+                        && f.path.file_name().and_then(|n| n.to_str()) == Some("local_note.txt")
+                })
+            })
+            .expect("local buffer opened");
+        (remote_id, local_id)
+    });
+
+    // 1. Local buffer opened inside a remote window retains Open with Default App and Reveal.
+    vcx.update(|window, cx| {
+        window.right_click(("editor-file-tab", local_id.as_u64()), cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, _| {
+        let menu = window.within("popup-menu");
+        assert!(
+            menu.try_find_by_label(t(L10nKey::AppMenuOpenLinkWithDefaultApp))
+                .is_some(),
+            "local buffer in remote window must retain Open with Default App"
+        );
+        assert!(
+            menu.try_find_by_label(crate::ui::right_panel::reveal_label())
+                .is_some(),
+            "local buffer in remote window must retain Reveal"
+        );
+        assert!(
+            menu.try_find_by_label(t(L10nKey::Download)).is_none(),
+            "local buffer must not show remote Download"
+        );
+    });
+    vcx.update(|window, cx| window.press("escape", cx));
+    settle(&mut vcx);
+
+    // 2. Remote buffer tab context menu offers Download backed by streaming download pipeline.
+    vcx.update(|window, cx| {
+        window.right_click(("editor-file-tab", remote_id.as_u64()), cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, cx| {
+        let menu = window.within("popup-menu");
+        let pos = menu.find_by_label(t(L10nKey::Download)).bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Left, cx);
+        window.pointer_up(pos, MouseButton::Left, cx);
+    });
+    wait_until(&mut vcx, "remote.txt downloaded from editor tab", |_| {
+        download_dir.path().join("remote.txt").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(download_dir.path().join("remote.txt")).unwrap(),
+        "hello from remote\n"
+    );
+
+    // Wait for the download-completed toast and let it autohide so it does not occlude top-right SCM rows.
+    wait_until(&mut vcx, "remote.txt download toast", |vcx| {
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("notification").is_some()
+        })
+    });
+    vcx.executor().advance_clock(Duration::from_secs(10));
+    settle(&mut vcx);
+
+    // 3. Remote SCM row context menu offers Download backed by streaming download pipeline.
+    app.update_in(&mut vcx, |app, window, cx| {
+        if !app.right_panel_open(cx) {
+            app.toggle_right_panel(cx);
+        }
+        app.set_right_panel_tab(RightPanelTab::Scm, window, cx);
+    });
+    wait_until(&mut vcx, "remote scm row visible", |vcx| {
+        vcx.debug_bounds("scm-row-Untracked-scm_note.txt").is_some()
+    });
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    settle(&mut vcx);
+    let scm_pos = vcx
+        .debug_bounds("scm-row-Untracked-scm_note.txt")
+        .unwrap()
+        .center();
+    vcx.update(|window, cx| {
+        window.pointer_move(scm_pos, None, cx);
+        window.pointer_down(scm_pos, MouseButton::Right, cx);
+        window.pointer_up(scm_pos, MouseButton::Right, cx);
+    });
+    settle(&mut vcx);
+    vcx.update(|window, cx| {
+        let menu = window.within("popup-menu");
+        let pos = menu.find_by_label(t(L10nKey::Download)).bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.pointer_down(pos, MouseButton::Left, cx);
+        window.pointer_up(pos, MouseButton::Left, cx);
+    });
+    wait_until(&mut vcx, "scm_note.txt downloaded from SCM", |_| {
+        download_dir.path().join("scm_note.txt").is_file()
+    });
+    assert_eq!(
+        std::fs::read_to_string(download_dir.path().join("scm_note.txt")).unwrap(),
+        "scm remote body\n"
+    );
+
+    // Wait for the SCM download-completed toast and let it autohide before testing binary file open.
+    wait_until(&mut vcx, "scm_note.txt download toast", |vcx| {
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("notification").is_some()
+        })
+    });
+    vcx.executor().advance_clock(Duration::from_secs(10));
+    settle(&mut vcx);
+
+    // 4. Opening an unsupported remote binary file offers a working Download action.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.editor_open_on_host(
+            remote_host.clone(),
+            Path::new("/repo/artifact.bin"),
+            window,
+            cx,
+        );
+    });
+    wait_until(&mut vcx, "remote binary download notification", |vcx| {
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("notification").is_some()
+        })
+    });
+    vcx.executor().advance_clock(Duration::from_millis(500));
+    settle(&mut vcx);
+    vcx.update(|window, cx| {
+        window.click("notification", cx);
+    });
+    wait_until(
+        &mut vcx,
+        "artifact.bin downloaded from binary notice",
+        |_| download_dir.path().join("artifact.bin").is_file(),
+    );
+    assert_eq!(
+        std::fs::read(download_dir.path().join("artifact.bin")).unwrap(),
+        binary_payload
+    );
+}

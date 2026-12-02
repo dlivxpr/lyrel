@@ -48,6 +48,7 @@ pub struct CompletionCwd<'a> {
     pub local: Option<&'a Path>,
     pub share: Option<&'a Path>,
     pub remote: Option<&'a str>,
+    pub remote_generators: bool,
 }
 
 impl RemoteRequest {
@@ -158,6 +159,7 @@ impl TerminalCompletion {
             local: local_cwd,
             share: share_cwd,
             remote: remote_cwd,
+            remote_generators,
         } = cwd;
         self.observe_context(context.clone());
         if !enabled {
@@ -175,7 +177,13 @@ impl TerminalCompletion {
         let cursor = cmd.cursor();
         let completion = match share_cwd {
             Some(cwd) => super::complete_foreign(&line, cursor, cwd),
-            None => super::complete(&line, cursor, local_cwd, shell),
+            None => super::complete_with_remote_generators(
+                &line,
+                cursor,
+                local_cwd,
+                remote_generators && remote_cwd.is_some(),
+                shell,
+            ),
         };
         let Some(completion) = completion else {
             return match remote_cwd.and_then(|cwd| super::remote_path_request(&line, cursor, cwd)) {
@@ -205,12 +213,17 @@ impl TerminalCompletion {
             completion.pending.len(),
             shell,
         );
-        match (generation, local_cwd) {
+        let generator_cwd = local_cwd.map(Path::to_path_buf).or_else(|| {
+            remote_generators
+                .then(|| remote_cwd.map(PathBuf::from))
+                .flatten()
+        });
+        match (generation, generator_cwd) {
             (Some(generation), Some(cwd)) if !completion.pending.is_empty() => {
                 CompletionWork::Generators {
                     generation,
                     scripts: completion.pending,
-                    cwd: cwd.to_path_buf(),
+                    cwd,
                 }
             }
             _ => CompletionWork::Updated,

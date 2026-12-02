@@ -64,6 +64,7 @@ fn launch_gui(
         Some(path) => match backend.control(ControlRequest::GuiOpen {
             path,
             workspace: None,
+            machine: None,
         }) {
             Ok(ReplyOk::Bool(delivered)) => delivered,
             Ok(other) => bail!("the server answered GuiOpen with {other:?}"),

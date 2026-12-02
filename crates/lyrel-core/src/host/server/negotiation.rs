@@ -31,6 +31,8 @@ pub(super) fn handshake<R: Read>(
         feature::HOST_RPC.to_string(),
         feature::READ_LINK.to_string(),
         feature::FILE_RANGE.to_string(),
+        feature::FILE_WRITE.to_string(),
+        feature::HOST_COPY.to_string(),
         // The request is part of this server's control surface; a Host that
         // cannot answer refuses per request with `Unsupported`. Advertising
         // the name means an older peer is never sent the request.
@@ -50,6 +52,7 @@ pub(super) fn handshake<R: Read>(
         feature::HERMES_STATISTICS.to_string(),
         feature::OPENCODE_STATISTICS.to_string(),
         feature::PREVIEW_HTML.to_string(),
+        feature::GUI_OPEN_REMOTE.to_string(),
     ];
     if host.id().is_local() {
         features.push(feature::HOST_METRICS.to_string());
@@ -109,6 +112,7 @@ pub(super) fn handshake<R: Read>(
         home: home_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        os: host.os().map(str::to_string),
         agent_environment: host.agent_environment().ok(),
         features,
         instance: crate::daemon::control::server_instance().to_string(),

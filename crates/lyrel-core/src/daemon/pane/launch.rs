@@ -600,6 +600,14 @@ fn pane_environment(
     env
 }
 
+const WSL_FORWARD_ENV: [&str; 5] = [
+    "TERM_PROGRAM/u",
+    "TERM_PROGRAM_VERSION/u",
+    "COLORTERM/u",
+    "FORCE_HYPERLINK/u",
+    "LYREL/u",
+];
+
 fn apply_common_command_setup(
     cmd: &mut CommandBuilder,
     initial_cwd: &Option<PathBuf>,
@@ -682,6 +690,21 @@ fn apply_common_command_setup(
         cmd.env(OMP_IMAGE_OVERLAY_ENV, overlay);
     }
 
+    // `wsl.exe` does not forward Windows environment variables into the Linux
+    // distro unless they are listed in `WSLENV`. Merge the terminal capability
+    // baseline (and `LYREL`) here so every local WSL pane — with or without
+    // shell integration — receives them without clobbering existing entries.
+    if shell_integration::is_wsl_program(shell) {
+        let existing = cmd
+            .get_env("WSLENV")
+            .and_then(|value| value.to_str())
+            .map(str::to_owned);
+        cmd.env(
+            "WSLENV",
+            shell_integration::wslenv_with(existing.as_deref(), &WSL_FORWARD_ENV),
+        );
+    }
+
     #[cfg(target_os = "macos")]
     if locale_fallback_is_needed(&extra_env, |key| std::env::var(key).ok())
         && let Some(locale) = character_locale(system_locale_identifier().as_deref(), |name| {
@@ -713,6 +736,92 @@ mod tests {
         cmd.env("ARGV0", "./lyrel-26.9.5-linux-x86_64.AppImage");
         apply_common_command_setup(&mut cmd, &None, 1, None, "sh", None);
         assert_eq!(cmd.get_env("ARGV0"), None);
+    }
+
+    #[test]
+    fn wsl_launch_forwards_terminal_capability_env_vars_in_wslenv() {
+        let mut cmd = CommandBuilder::new(r"C:\Windows\System32\wsl.exe");
+        cmd.env("WSLENV", "EXISTING/p");
+        let integration = shell_integration::Injection {
+            env: std::collections::HashMap::from([(
+                "WSLENV".to_string(),
+                "EXISTING/p:LYREL_RC/p:LYREL_ZDOTDIR/p".to_string(),
+            )]),
+            args: Vec::new(),
+            replaces_argv: false,
+            dir: None,
+        };
+        apply_common_command_setup(
+            &mut cmd,
+            &None,
+            1,
+            None,
+            r"C:\Windows\System32\wsl.exe",
+            Some(&integration),
+        );
+        let wslenv = cmd
+            .get_env("WSLENV")
+            .and_then(|v| v.to_str())
+            .expect("WSLENV set");
+        let names: Vec<&str> = wslenv
+            .split(':')
+            .map(|entry| entry.split('/').next().unwrap_or(entry))
+            .collect();
+        for required in [
+            "EXISTING",
+            "LYREL_RC",
+            "LYREL_ZDOTDIR",
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "COLORTERM",
+            "FORCE_HYPERLINK",
+            crate::core::agent_hooks::LYREL_ENV_MARKER,
+        ] {
+            assert!(
+                names.contains(&required),
+                "missing {required} in WSLENV={wslenv}"
+            );
+        }
+        assert_eq!(
+            cmd.get_env("TERM_PROGRAM").and_then(|v| v.to_str()),
+            Some("lyrel")
+        );
+        assert_eq!(
+            cmd.get_env("COLORTERM").and_then(|v| v.to_str()),
+            Some("truecolor")
+        );
+        assert_eq!(
+            cmd.get_env("FORCE_HYPERLINK").and_then(|v| v.to_str()),
+            Some("1")
+        );
+        assert_eq!(
+            cmd.get_env(crate::core::agent_hooks::LYREL_ENV_MARKER)
+                .and_then(|v| v.to_str()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        // Even without shell integration, a wsl.exe pane still forwards them.
+        let mut plain = CommandBuilder::new("wsl.exe");
+        plain.env_remove("WSLENV");
+        apply_common_command_setup(&mut plain, &None, 2, None, "wsl.exe", None);
+        let plain_wslenv = plain
+            .get_env("WSLENV")
+            .and_then(|v| v.to_str())
+            .expect("WSLENV set without integration");
+        for required in [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "COLORTERM",
+            "FORCE_HYPERLINK",
+            crate::core::agent_hooks::LYREL_ENV_MARKER,
+        ] {
+            assert!(
+                plain_wslenv
+                    .split(':')
+                    .any(|entry| entry.split('/').next() == Some(required)),
+                "missing {required} in plain WSLENV={plain_wslenv}"
+            );
+        }
     }
 
     #[test]

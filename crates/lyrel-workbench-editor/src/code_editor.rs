@@ -108,7 +108,7 @@ pub use image_document::{ImageActualSize, ImageFit, ImageZoomIn, ImageZoomOut};
 /// JSON 结构树的键盘上下文：撤销／重做只在树持有键盘时走共享 history。
 pub use json_document::KEY_CONTEXT as JSON_KEY_CONTEXT;
 pub use nav::KEY_CONTEXT as NAV_KEY_CONTEXT;
-pub use nav::{BreadcrumbFacts, NavOpen, path_segments};
+pub use nav::{BreadcrumbFacts, NavOpen, path_segments, path_segments_for_sep};
 pub use strip::{PICKER_LIST_MAX_H, PICKER_ROW_H, PICKER_W};
 /// The chords that belong to the editor's text field and still have to work
 /// while the header strip holds the keyboard.
@@ -696,6 +696,7 @@ pub enum EditorPanelEvent {
     /// reference): open it in the editor at the 1-based source position,
     /// through the same shell path a `file.rs:12:5` link takes.
     OpenLocationAt {
+        host: SharedHost,
         path: PathBuf,
         line: u32,
         column: u32,
@@ -720,7 +721,23 @@ pub enum EditorPanelEvent {
     OpenEditorSettings,
     /// Trigger the remote `lyrel-server` update flow when the connected remote
     /// host does not support `lsp-process-v1`.
-    UpdateRemoteServer,
+    /// Trigger the remote server update flow for a specific managed remote
+    /// host lacking a required server capability (e.g. `lsp-process-v1` or
+    /// `sqlite-browse-v1`).
+    UpdateRemoteServer(HostId),
+    /// The remote Save As bar asked to browse directories on the buffer's host.
+    BrowseSaveAsDirectory {
+        id: BufferId,
+        host: SharedHost,
+        start: Option<PathBuf>,
+    },
+    /// A remote Markdown editor asked to browse images on the buffer's host.
+    BrowseRemoteImage {
+        id: BufferId,
+        editor: gpui_kit::EntityId,
+        host: SharedHost,
+        start: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy)]

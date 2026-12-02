@@ -350,3 +350,81 @@ fn visible_sftp_polling_observes_external_create_rename_and_delete(cx: &mut Test
     drop(pane);
     drop(fixture);
 }
+
+#[test]
+#[ignore = "requires explicit isolated native SSH-to-Linux fixture and same-commit local server; run alone"]
+fn native_ssh_sftp_host_reports_readonly_and_resolves_symlinks() {
+    use crate::daemon::protocol::{SftpOp, SftpOpResult};
+    use crate::ui::sftp_host::SftpHost;
+    use lyrel_terminal::sftp_client::SftpClient;
+    use lyrel_ui_base::route::SftpRoute;
+
+    let binary = PathBuf::from(
+        std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("same-commit lyrel-server required"),
+    );
+    let fixture = native_fixture::NativeSshFixture::start(&binary);
+    lyrel_core::core::config::set_config_dir(fixture.local_config_dir());
+    let control = fixture.connect_control();
+    fixture.install_sender(&control);
+
+    let directory = fixture.remote_path("sftp-host-meta-symlink");
+    control.create_dir(&directory, false).unwrap();
+    let pane = native_pane(&fixture);
+    let route = SftpRoute::new(pane.0, None);
+    let sftp_host = SftpHost::new(route.clone());
+
+    let target = PathBuf::from(remote_join(&directory.to_string_lossy(), "target.txt"));
+    sftp_host.write_file(&target, b"hello").unwrap();
+
+    assert!(matches!(
+        SftpClient::op(
+            &route,
+            SftpOp::Chmod {
+                path: target.to_string_lossy().into_owned(),
+                mode: 0o444,
+            },
+        ),
+        SftpOpResult::Done
+    ));
+    assert!(
+        sftp_host.stat(&target).unwrap().readonly,
+        "0o444 file must report Meta::readonly = true over SftpHost"
+    );
+
+    assert!(matches!(
+        SftpClient::op(
+            &route,
+            SftpOp::Chmod {
+                path: target.to_string_lossy().into_owned(),
+                mode: 0o644,
+            },
+        ),
+        SftpOpResult::Done
+    ));
+    assert!(
+        !sftp_host.stat(&target).unwrap().readonly,
+        "0o644 file must report Meta::readonly = false over SftpHost"
+    );
+
+    let link = PathBuf::from(remote_join(&directory.to_string_lossy(), "link.txt"));
+    let cmd = format!(
+        "ln -s target.txt '{}'\n",
+        link.to_string_lossy().replace('\'', "'\\''")
+    );
+    fixture.input(pane.0, cmd.into_bytes());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let resolved = loop {
+        match sftp_host.read_link(&link) {
+            Ok(path) => break path,
+            Err(err) if std::time::Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("SftpHost::read_link did not resolve symlink in time: {err}"),
+        }
+    };
+    assert_eq!(resolved, PathBuf::from("target.txt"));
+
+    drop(pane);
+    drop(fixture);
+}

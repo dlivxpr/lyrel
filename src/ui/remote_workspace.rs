@@ -131,9 +131,10 @@ impl RemoteStatus {
             // it can only fail the same way. The only move that changes the
             // answer is installing the server this build speaks to.
             RemoteStatus::ServerMismatch(e) => Some(t(mismatch_action_key(e))),
-            // A retry on a dead route fails deterministically; the switcher
-            // row carries the honest actions (forget the entry, or dismiss).
-            RemoteStatus::RouteLost => None,
+            // A retry on a dead route fails deterministically; offer direct
+            // access to SSH host settings so the user can restore or update
+            // the missing route configuration.
+            RemoteStatus::RouteLost => Some(t(L10nKey::RemoteActionConfigureHosts)),
         }
     }
 
@@ -295,6 +296,9 @@ pub(crate) enum StripAction {
         /// this ends in must offer the same one the button did.
         action: L10nKey,
     },
+    /// The saved SSH profile or alias behind this route is gone: open SSH host
+    /// settings so the user can recreate or inspect the host configuration.
+    OpenSshSettings,
 }
 
 pub const RECONNECT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -423,6 +427,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn refresh_shells(&mut self, cx: &mut Context<Self>) {
+        self.refresh_remote_agents(cx);
         let host_id = self.spawn_host(cx);
         self.shells_host = host_id;
         let Some(host) = lyrel_ui_base::host_registry::HostRegistry::get(cx, host_id) else {
@@ -481,23 +486,26 @@ impl LyrelApp {
         cx: &gpui_kit::App,
     ) -> Option<(&'static str, StripAction)> {
         let label = status.action_label()?;
-        let RemoteStatus::ServerMismatch(refusal) = status else {
-            return Some((label, StripAction::Retry));
-        };
-        // Only a machine whose server is ours to install can be updated from
-        // here. Anything else — a `--stdio` program, a peer someone else runs —
-        // keeps the explanation and loses the button, which is the truth.
-        let own = WorkspaceStore::remote_ref(cx, self.workspace)?;
-        own.target.hosts_our_server().then(|| {
-            (
-                label,
-                StripAction::UpdateServer {
-                    target: own.target.clone(),
-                    label: self.remote_machine_label(cx),
-                    action: mismatch_action_key(refusal),
-                },
-            )
-        })
+        match status {
+            RemoteStatus::RouteLost => Some((label, StripAction::OpenSshSettings)),
+            RemoteStatus::ServerMismatch(refusal) => {
+                // Only a machine whose server is ours to install can be updated from
+                // here. Anything else — a `--stdio` program, a peer someone else runs —
+                // keeps the explanation and loses the button, which is the truth.
+                let own = WorkspaceStore::remote_ref(cx, self.workspace)?;
+                own.target.hosts_our_server().then(|| {
+                    (
+                        label,
+                        StripAction::UpdateServer {
+                            target: own.target.clone(),
+                            label: self.remote_machine_label(cx),
+                            action: mismatch_action_key(refusal),
+                        },
+                    )
+                })
+            }
+            _ => Some((label, StripAction::Retry)),
+        }
     }
 
     /// What the install running against *this* window's machine has reached, if
@@ -529,6 +537,16 @@ impl LyrelApp {
                 label,
                 action,
             } => self.confirm_replace_remote_server(target, label, action, window, cx),
+            StripAction::OpenSshSettings => {
+                self.open_settings_then(window, cx, |this, window, cx| {
+                    this.navigate_settings(
+                        crate::ui::settings::SettingsSection::Ssh,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            }
         }
     }
 
@@ -1073,6 +1091,31 @@ pub(crate) fn pane_route_for(
     workspace: WorkspaceId,
 ) -> lyrel_ui_base::route::PaneRoute {
     lyrel_ui_base::route::PaneRoute::for_workspace(pane_workspace_for(cx, workspace).as_ref())
+}
+
+pub(crate) fn pane_route_for_target(
+    cx: &gpui_kit::App,
+    target: &RemoteTarget,
+) -> lyrel_ui_base::route::PaneRoute {
+    let spec = remote_connect::public_spec_for(target, cx)
+        .ok()
+        .map(|spec| Box::new(spec.without_secrets()));
+    let resize_echo = desktop_lookups::HostLinks::peer_supports(
+        cx,
+        target.host_id(),
+        crate::daemon::protocol::FEATURE_RESIZE_ECHO,
+    );
+    let pane = lyrel_ui_base::route::PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target: target.clone(),
+        spec,
+        label: None,
+        resize_echo,
+    };
+    if let Ok(header) = pane.route_header() {
+        remote_connect::note_origin(&header.target, &pane.target);
+    }
+    lyrel_ui_base::route::PaneRoute::for_workspace(Some(&pane))
 }
 
 pub(crate) const PUMP_TICK: Duration = Duration::from_millis(250);
@@ -1632,8 +1675,11 @@ fn claim_blocking(
     }
     match client.call(ControlRequest::WorkspaceAttach { id: key.to_owned() }) {
         Ok(ReplyOk::Attached { .. }) => Ok(ClaimOutcome::Attached),
-        Ok(other) => Err(format!("WorkspaceAttach answered {other:?}")),
-        Err(error) => Err(error.to_string()),
+        Ok(other) => Err(t_fmt(
+            L10nKey::RemoteWorkspaceAttachUnexpectedReply,
+            &[("reply", &format!("{other:?}"))],
+        )),
+        Err(error) => Err(lyrel_ui_base::host_ops::explain_io(&error)),
     }
 }
 
@@ -1907,6 +1953,13 @@ pub(crate) fn drain_events(cx: &mut gpui_kit::App) {
                     }
                     crate::ui::tree_sync::resync_window_from_tree(cx, workspace);
                 }
+            }
+            ControlEvent::GuiOpen {
+                workspace: Some(remote_workspace),
+                machine: Some(machine),
+                ..
+            } if host.is_local() => {
+                crate::ui::windows::open_remote_workspace_from_cli(cx, &machine, remote_workspace);
             }
             ControlEvent::GuiOpen { workspace, .. } if host.is_local() && workspace.is_some() => {
                 let workspace = workspace.expect("guarded above");

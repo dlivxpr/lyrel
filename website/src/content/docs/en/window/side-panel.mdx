@@ -74,7 +74,9 @@ Read issues and pull requests for the current repository, with state and label f
 <a id="signing-in"></a>
 ### Signing in
 
-Reuses `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; no separate Lyrel login is needed. For private repositories or exhausted quotas, run `gh auth login` and refresh.
+Reuses the local desktop's `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`; no separate Lyrel login is needed. For private repositories or exhausted quotas, run `gh auth login` on your **local desktop** and refresh.
+
+**Remote workspaces also authenticate through your local desktop's `gh auth login`**: all GitHub API requests originate from the desktop client, GitHub credentials are never sent to remote hosts, and you do not need to sign in to `gh` on the remote machine.
 
 GitHub Enterprise is not supported. Anonymous public-repository access has GitHub's rate limits. External images and non-web links have security restrictions.
 

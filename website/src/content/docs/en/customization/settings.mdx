@@ -16,6 +16,7 @@ Press <kbd>⌘ ,</kbd> (Windows: <kbd>Ctrl ,</kbd>) or click the settings icon a
 | Appearance | Themes, fonts, motion, transparency, cursor |
 | Toolbar | Host resource metrics and status-bar components |
 | Terminal | Shell, working directory, prompt, history, scrollback, links |
+| Editor | Display, saving, syntax/semantic highlighting, LSP activation, per-language routing, and server inspection/overrides |
 | Keyboard & Mouse | Shortcuts, Option/Meta, selection, clipboard |
 | SSH | Hosts, authentication, jump hosts, host keys |
 | Integrations | Agent hooks and `lyrel` PATH installation |
@@ -36,7 +37,20 @@ The status-bar bell stores the local app-notification inbox. It can jump to sour
 
 This only affects Lyrel's interface, not terminal bytes, cursor behavior, or a TUI's own animation.
 
+<a id="editor"></a>
+## Editor
+
+**Settings → Editor** centralizes built-in code editor and Language Server Protocol (LSP) options:
+
+- **Display and saving**: soft wrap (`editor_soft_wrap`), Git gutter (`editor_git_gutter`), idle auto-save (`editor_auto_save`, which never triggers format-on-save and never auto-saves untitled buffers or unresolved disk conflicts), and format on explicit save (`editor_format_on_save`).
+- **Syntax and semantic highlighting**: LSP semantic token layering (`editor_semantic_tokens`: `combined` or `off`) and diff syntax highlighting (`editor_diff_syntax_highlight`).
+- **Language server activation**: configure local workspaces (`lsp_local_mode`, default `auto`) and remote workspaces (`lsp_remote_mode`, default `on_demand` to avoid unsolicited high-memory server startup on remote hosts) independently as `auto`, `on_demand`, or `off`, plus the idle shutdown timeout (`lsp_idle_shutdown_secs`, default 60 s or never).
+- **Per-language servers**: choose each language's primary server, additional complementary servers (such as linters), and preferred formatter (`lsp_languages`).
+- **Server inspection and host-scoped overrides**: at the top of the **Language servers** group, pick **This computer** or any connected remote machine to inspect whether each server executable is installed on that host. You can also configure base, local (`local`), default remote (`remote`), or per-remote-host (`hosts["host-<id>"]`) overrides for commands, arguments, and environment variables so local Windows paths never break remote Linux workspaces. All server commands, arguments, and environment variables live strictly in global `config.json` and are never read from repository files.
+
 ## Skills
+
+When opened from a connected remote workspace, the machine selector in **Skills**, **Statistics**, **Sessions**, and **Integrations** defaults to that active remote host.
 
 1. In **Settings → Skills**, choose the local computer or a connected remote machine.
 2. For project skills, enter an absolute project path on that machine.

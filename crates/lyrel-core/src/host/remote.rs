@@ -11,8 +11,8 @@ use crate::daemon::control::{
     KEEPALIVE_PING_INTERVAL, LinkShutdown, ReplyOk, STDIO_WINDOW_REFILL_THRESHOLD,
 };
 use crate::host::{
-    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, Meta, Output,
-    SearchHit, SharedHost, ShellInventory, StdioProcessControl, StdioProcessEvent,
+    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, HostWrite, Meta,
+    Output, SearchHit, SharedHost, ShellInventory, StdioProcessControl, StdioProcessEvent,
     StdioProcessHandle, StdioProcessSpec, StdioStream, WatchHandle, WatchSub, guard_off_ui,
 };
 
@@ -194,6 +194,27 @@ impl Host for RemoteHost {
         self.client.host_metrics()
     }
 
+    fn lyrel_usage(&self) -> io::Result<crate::host::lyrel_usage::LyrelUsage> {
+        guard_off_ui();
+        if !self.has_lyrel_usage() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Lyrel usage is unavailable on this transport",
+            ));
+        }
+        self.host_metrics()?.lyrel_usage().cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Lyrel usage is unavailable on this transport",
+            )
+        })
+    }
+
+    fn has_lyrel_usage(&self) -> bool {
+        self.peer()
+            .has_feature(crate::daemon::control::feature::LYREL_USAGE)
+    }
+
     fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
         guard_off_ui();
         self.client.host_procs()
@@ -217,22 +238,16 @@ impl Host for RemoteHost {
         self.client.disk_usage(&dir.to_string_lossy())
     }
 
+    fn os(&self) -> Option<&str> {
+        self.client.hello().os.as_deref()
+    }
+
     fn separator(&self) -> char {
         self.separator
     }
 
     fn is_absolute(&self, p: &Path) -> bool {
-        let s = p.to_string_lossy();
-        if self.separator == '\\' {
-            let mut c = s.chars();
-            let drive = matches!(
-                (c.next(), c.next(), c.next()),
-                (Some(a), Some(':'), Some('\\' | '/')) if a.is_ascii_alphabetic()
-            );
-            drive || s.starts_with("\\\\") || s.starts_with('\\') || s.starts_with('/')
-        } else {
-            s.starts_with('/')
-        }
+        crate::host::path::is_absolute(p, self.separator)
     }
 
     fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
@@ -529,6 +544,50 @@ impl Host for RemoteHost {
             ReplyOk::Meta(m) => Ok(m),
             other => Err(wrong_shape("the written file's metadata", &other)),
         }
+    }
+
+    fn open_write(&self, p: &Path) -> io::Result<Box<dyn HostWrite>> {
+        guard_off_ui();
+        if !self
+            .peer()
+            .has_feature(crate::daemon::control::feature::FILE_WRITE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the lyrel-server on this host (build {}) cannot stream file writes; update lyrel-server",
+                    self.peer().build
+                ),
+            ));
+        }
+        match self.call(ControlRequest::OpenWrite { path: wire_path(p) })? {
+            ReplyOk::WriteOpened { session } => Ok(Box::new(RemoteWrite {
+                client: Arc::clone(&self.client),
+                session,
+                finished: false,
+            })),
+            other => Err(wrong_shape("an opened write session", &other)),
+        }
+    }
+
+    fn copy_path(&self, from: &Path, to: &Path) -> io::Result<()> {
+        guard_off_ui();
+        if !self
+            .peer()
+            .has_feature(crate::daemon::control::feature::HOST_COPY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the lyrel-server on this host (build {}) does not support server-side copy; update lyrel-server",
+                    self.peer().build
+                ),
+            ));
+        }
+        self.expect_unit(ControlRequest::CopyPath {
+            from: wire_path(from),
+            to: wire_path(to),
+        })
     }
 
     fn create_file_new(&self, p: &Path) -> io::Result<()> {
@@ -1583,6 +1642,83 @@ impl Drop for RemoteRead {
     }
 }
 
+/// A staged streaming write session on the peer, one `WriteChunk` per segment.
+struct RemoteWrite {
+    client: Arc<ControlClient>,
+    session: u64,
+    finished: bool,
+}
+
+impl HostWrite for RemoteWrite {
+    fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
+        guard_off_ui();
+        if bytes.len() as u64 > crate::host::transfer::SEGMENT_BYTES_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a write segment must be at most {} bytes, not {}",
+                    crate::host::transfer::SEGMENT_BYTES_MAX,
+                    bytes.len()
+                ),
+            ));
+        }
+        if self.finished {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write session is already finished",
+            ));
+        }
+        match self.client.call_with_blob(
+            ControlRequest::WriteChunk {
+                session: self.session,
+            },
+            bytes,
+        ) {
+            Ok(ReplyOk::Unit) => Ok(()),
+            Ok(other) => {
+                self.finished = true;
+                Err(wrong_shape("a write chunk acknowledgement", &other))
+            }
+            Err(e) => {
+                self.finished = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn commit(mut self: Box<Self>) -> io::Result<Meta> {
+        guard_off_ui();
+        self.finished = true;
+        match self.client.call(ControlRequest::CommitWrite {
+            session: self.session,
+        })? {
+            ReplyOk::Meta(meta) => Ok(meta),
+            other => Err(wrong_shape("the committed file's metadata", &other)),
+        }
+    }
+
+    fn cancel(mut self: Box<Self>) {
+        if !self.finished {
+            self.finished = true;
+            if self.client.is_connected() {
+                let _ = self.client.call(ControlRequest::CancelWrite {
+                    session: self.session,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for RemoteWrite {
+    fn drop(&mut self) {
+        if !self.finished && self.client.is_connected() {
+            let _ = self.client.post(ControlRequest::CancelWrite {
+                session: self.session,
+            });
+        }
+    }
+}
+
 struct RemoteWatch {
     id: u64,
     client: Arc<ControlClient>,
@@ -1832,6 +1968,7 @@ mod tests {
             build: "test".into(),
             separator,
             home: "/home/me".into(),
+            os: None,
             agent_environment: None,
             features: vec![
                 crate::daemon::control::feature::CONTROL.into(),
@@ -3887,6 +4024,14 @@ mod tests {
         );
         assert!(
             host.peer()
+                .has_feature(crate::daemon::control::feature::HOST_COPY)
+        );
+        assert!(
+            host.peer()
+                .has_feature(crate::daemon::control::feature::FILE_WRITE)
+        );
+        assert!(
+            host.peer()
                 .has_feature(crate::daemon::control::feature::LSP_PROCESS_V1)
         );
         assert!(
@@ -3949,5 +4094,229 @@ mod tests {
             matches!(event, None | Some(StdioProcessEvent::Exited { code: None })),
             "expected EOF or Exited(None) after disconnect, got {event:?}"
         );
+    }
+
+    #[test]
+    fn loopback_server_exposes_lyrel_usage_matching_local_host() {
+        let (host, server) = loopback_server_host();
+        assert!(
+            host.peer()
+                .has_feature(crate::daemon::control::feature::LYREL_USAGE)
+        );
+        assert!(host.has_lyrel_usage());
+
+        let remote_usage = host
+            .lyrel_usage()
+            .expect("RemoteHost with LYREL_USAGE must return a LyrelUsage snapshot");
+        let metrics_usage = host
+            .host_metrics()
+            .expect("host_metrics succeeds")
+            .lyrel_usage()
+            .cloned()
+            .expect("host_metrics carries lyrel_usage");
+        assert_eq!(remote_usage.instance(), metrics_usage.instance());
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_host_without_lyrel_usage_feature_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_host = lyrel_protocol::host::local::LocalHost::new();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = crate::host::server::serve(sock, server_host);
+        });
+        let client_sock = TcpStream::connect(addr).unwrap();
+        let hello = ControlHello::host_rpc("loopback-no-usage-test", "localhost");
+        let host = RemoteHost::over_tcp(client_sock, "tcp:loopback-no-usage", &hello).unwrap();
+        assert!(!host.has_lyrel_usage());
+        let err = host
+            .lyrel_usage()
+            .expect_err("peer without LYREL_USAGE must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_server_copy_path_duplicates_files_and_trees_preserving_permissions() {
+        let (host, server) = loopback_server_host();
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let src_file = dir.path().join("run.sh");
+        std::fs::write(&src_file, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dst_file = dir.path().join("run-copy.sh");
+        host.copy_path(&src_file, &dst_file).unwrap();
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dst_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "executable bit must be preserved");
+        }
+
+        let src_tree = dir.path().join("pkg");
+        std::fs::create_dir_all(src_tree.join("nested")).unwrap();
+        std::fs::write(src_tree.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src_tree.join("nested/b.txt"), b"beta").unwrap();
+        let dst_tree = dir.path().join("pkg-copy");
+        host.copy_path(&src_tree, &dst_tree).unwrap();
+        assert_eq!(std::fs::read(dst_tree.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(dst_tree.join("nested/b.txt")).unwrap(),
+            b"beta"
+        );
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn copy_path_sends_only_copy_rpc_and_fails_closed_without_feature() {
+        use crate::daemon::control::feature::HOST_COPY;
+
+        // Without HOST_COPY, client fails closed with Unsupported and sends no wire request.
+        let (legacy_host, legacy_seen) = host_with_peer_announcing('/', &[], |req| {
+            panic!("legacy peer must never receive request: {req:?}");
+        });
+        let err = legacy_host
+            .copy_path(Path::new("/a"), Path::new("/b"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(legacy_seen.try_recv().is_err());
+
+        // With HOST_COPY, only CopyPath crosses the wire (no ReadFile/WriteFile payload round-trip).
+        let (host, seen) = host_with_peer_announcing('/', &[HOST_COPY], |req| match req {
+            ControlRequest::CopyPath { from, to } => {
+                assert_eq!(from, "/src/big.bin");
+                assert_eq!(to, "/dst/big.bin");
+                Some((ControlReply::Ok(ReplyOk::Unit), Vec::new()))
+            }
+            other => panic!("unexpected wire request during server-side copy: {other:?}"),
+        });
+        host.copy_path(Path::new("/src/big.bin"), Path::new("/dst/big.bin"))
+            .unwrap();
+        let req = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(req, ControlRequest::CopyPath { .. }));
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
+    fn loopback_server_streaming_write_exceeds_64_mib_frame_cap() {
+        let (host, server) = loopback_server_host();
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("huge.bin");
+
+        // 65 MiB: strictly larger than the 64 MiB MAX_FRAME single-frame cap.
+        let total_bytes: u64 = 65 * 1024 * 1024;
+        let chunk_len = 1024 * 1024usize;
+        let mut chunk = vec![0u8; chunk_len];
+
+        let mut writer = host.open_write(&target).unwrap();
+        for i in 0..65usize {
+            chunk.fill((i as u8).wrapping_mul(7).wrapping_add(13));
+            writer.write_segment(&chunk).unwrap();
+        }
+        let meta = writer.commit().unwrap();
+        assert_eq!(meta.len, total_bytes);
+
+        let disk_meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(disk_meta.len(), total_bytes);
+        // Spot-check first, middle, and last MiB markers to confirm exact ordering.
+        let mut f = std::fs::File::open(&target).unwrap();
+        let mut probe = [0u8; 4];
+        use std::io::Seek as _;
+        for idx in [0usize, 32, 64] {
+            f.seek(io::SeekFrom::Start((idx * chunk_len) as u64))
+                .unwrap();
+            f.read_exact(&mut probe).unwrap();
+            let expected = (idx as u8).wrapping_mul(7).wrapping_add(13);
+            assert_eq!(probe, [expected; 4], "mismatch at chunk {idx}");
+        }
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_server_streaming_write_cleans_up_on_cancel_and_drop() {
+        let (host, server) = loopback_server_host();
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let target = dir.path().join("aborted.bin");
+        let mut writer = host.open_write(&target).unwrap();
+        writer.write_segment(b"partial payload").unwrap();
+        // Oversized segment is refused with InvalidInput.
+        let too_big = vec![0u8; crate::host::transfer::SEGMENT_BYTES_MAX as usize + 1];
+        assert_eq!(
+            writer.write_segment(&too_big).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        writer.cancel();
+
+        // Give the posted CancelWrite a moment to land on the loopback server,
+        // then verify via a synchronous Ping round-trip that it has been processed.
+        let _ = host.exists(&target);
+        assert!(
+            !target.exists(),
+            "cancelled write must not publish target file"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cancelled write must remove staging temp files, found {leftovers:?}"
+        );
+
+        // Dropping an uncommitted writer posts CancelWrite asynchronously and cleans up on the server.
+        let dropped_target = dir.path().join("dropped.bin");
+        {
+            let mut writer = host.open_write(&dropped_target).unwrap();
+            writer.write_segment(b"will be dropped").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut leftovers = Vec::new();
+        while Instant::now() < deadline {
+            leftovers = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            if leftovers.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!dropped_target.exists());
+        assert!(
+            leftovers.is_empty(),
+            "dropped write must remove staging temp files, found {leftovers:?}"
+        );
+
+        host.client().close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn open_write_fails_closed_without_file_write_feature() {
+        let (legacy_host, legacy_seen) = host_with_peer_announcing('/', &[], |req| {
+            panic!("legacy peer must never receive request: {req:?}");
+        });
+        let err = match legacy_host.open_write(Path::new("/big.bin")) {
+            Ok(_) => panic!("expected Unsupported on legacy peer"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(legacy_seen.try_recv().is_err());
     }
 }

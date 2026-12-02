@@ -13,8 +13,19 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::host::HostId;
+
 fn default_true() -> bool {
     true
+}
+
+/// Stable host key used for host-scoped LSP overrides and workspace opt-ins.
+pub fn lsp_host_key(host: HostId) -> String {
+    if host.is_local() {
+        "local".to_owned()
+    } else {
+        format!("host-{}", host.0)
+    }
 }
 
 /// How LSP semantic tokens interact with syntax highlighting.
@@ -45,6 +56,39 @@ pub enum LspActivationMode {
     Off,
 }
 
+/// Scope-specific command, argument, and environment overrides for an LSP server.
+///
+/// Applied on top of [`LspServerConfig`]'s base fields when launching or
+/// inspecting the server on a matching host scope (local, remote, or a specific
+/// remote host key).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LspServerHostOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl LspServerHostOverride {
+    pub fn is_empty(&self) -> bool {
+        self.command.as_deref().is_none_or(|c| c.trim().is_empty())
+            && self.args.is_none()
+            && self.env.is_empty()
+    }
+
+    pub fn normalize(&mut self) {
+        self.command = self
+            .command
+            .take()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        self.env.retain(|k, _| !k.trim().is_empty());
+    }
+}
+
 /// User-defined language server entry or override for a built-in preset.
 ///
 /// Stored strictly in global `config.json` (`lsp_servers`), never read from
@@ -66,6 +110,15 @@ pub struct LspServerConfig {
     pub settings: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initialization_options: Option<serde_json::Value>,
+    /// Overrides applied only when running on `LocalHost`.
+    #[serde(default, skip_serializing_if = "LspServerHostOverride::is_empty")]
+    pub local: LspServerHostOverride,
+    /// Overrides applied when running on remote hosts (unless overridden per host).
+    #[serde(default, skip_serializing_if = "LspServerHostOverride::is_empty")]
+    pub remote: LspServerHostOverride,
+    /// Per-remote-host overrides keyed by [`lsp_host_key`] (e.g. `"host-42"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, LspServerHostOverride>,
 }
 
 impl Default for LspServerConfig {
@@ -78,7 +131,73 @@ impl Default for LspServerConfig {
             env: BTreeMap::new(),
             settings: None,
             initialization_options: None,
+            local: LspServerHostOverride::default(),
+            remote: LspServerHostOverride::default(),
+            hosts: BTreeMap::new(),
         }
+    }
+}
+
+impl LspServerConfig {
+    /// Resolve the effective command override for `host`.
+    ///
+    /// Precedence:
+    /// - Local host: `local.command` -> base `command`.
+    /// - Remote host: `hosts[host_key].command` -> `remote.command` -> base `command`.
+    pub fn effective_command(&self, host: HostId) -> Option<&str> {
+        fn non_empty(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        if host.is_local() {
+            non_empty(self.local.command.as_deref()).or_else(|| non_empty(self.command.as_deref()))
+        } else {
+            let key = lsp_host_key(host);
+            self.hosts
+                .get(&key)
+                .and_then(|ov| non_empty(ov.command.as_deref()))
+                .or_else(|| non_empty(self.remote.command.as_deref()))
+                .or_else(|| non_empty(self.command.as_deref()))
+        }
+    }
+
+    /// Resolve the effective argument override for `host`.
+    ///
+    /// Precedence:
+    /// - Local host: `local.args` -> base `args`.
+    /// - Remote host: `hosts[host_key].args` -> `remote.args` -> base `args`.
+    pub fn effective_args(&self, host: HostId) -> Option<&[String]> {
+        if host.is_local() {
+            self.local.args.as_deref().or(self.args.as_deref())
+        } else {
+            let key = lsp_host_key(host);
+            self.hosts
+                .get(&key)
+                .and_then(|ov| ov.args.as_deref())
+                .or(self.remote.args.as_deref())
+                .or(self.args.as_deref())
+        }
+    }
+
+    /// Resolve the effective environment map for `host` by layering overrides on
+    /// top of base `env` (more specific scopes win on key collisions).
+    pub fn effective_env(&self, host: HostId) -> BTreeMap<String, String> {
+        let mut merged = self.env.clone();
+        if host.is_local() {
+            for (k, v) in &self.local.env {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else {
+            for (k, v) in &self.remote.env {
+                merged.insert(k.clone(), v.clone());
+            }
+            let key = lsp_host_key(host);
+            if let Some(ov) = self.hosts.get(&key) {
+                for (k, v) in &ov.env {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        merged
     }
 }
 

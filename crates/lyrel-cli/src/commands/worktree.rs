@@ -15,12 +15,6 @@ pub(super) fn execute(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(machine) = machine {
-        bail!(
-            "`lyrel worktree` works on this machine's repositories only — -m {machine} \
-             would have run git here, not there"
-        );
-    }
     match cmd {
         WorktreeCmd::New {
             name,
@@ -42,16 +36,17 @@ pub(super) fn execute(
                 ws,
                 repo,
             },
+            machine,
             ctx,
             backend,
         ),
-        WorktreeCmd::Ls { repo } => worktree_ls(repo, backend),
+        WorktreeCmd::Ls { repo } => worktree_ls(repo, machine, backend),
         WorktreeCmd::Rm {
             target,
             force,
             close_panes,
             repo,
-        } => worktree_rm(&target, force, close_panes, repo, backend),
+        } => worktree_rm(&target, force, close_panes, repo, machine, backend),
     }
 }
 
@@ -66,23 +61,69 @@ struct WorktreeNew {
     repo: Option<std::path::PathBuf>,
 }
 
-fn repo_or_here(repo: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
-    match repo {
-        Some(repo) => Ok(repo),
-        None => std::env::current_dir().context("cannot read the current directory"),
+fn repo_or_here(
+    repo: Option<std::path::PathBuf>,
+    machine: Option<&str>,
+) -> Result<std::path::PathBuf> {
+    match (repo, machine) {
+        (Some(repo), _) => Ok(repo),
+        (None, Some(machine)) => bail!(
+            "`--repo <PATH>` is required with `-m {machine}` — the local current directory is not on that machine"
+        ),
+        (None, None) => std::env::current_dir().context("cannot read the current directory"),
     }
+}
+
+fn path_segments(path: &std::path::Path, sep: char) -> Vec<&str> {
+    let raw = path.to_str().unwrap_or_default();
+    if sep == '\\' {
+        raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect()
+    } else {
+        raw.split('/').filter(|s| !s.is_empty()).collect()
+    }
+}
+
+fn path_within(cwd: &std::path::Path, root: &std::path::Path, sep: char) -> bool {
+    if sep == '/'
+        && cwd.to_str().is_some_and(|s| s.starts_with('/'))
+            != root.to_str().is_some_and(|s| s.starts_with('/'))
+    {
+        return false;
+    }
+    let cwd_segs = path_segments(cwd, sep);
+    let root_segs = path_segments(root, sep);
+    if root_segs.is_empty() || cwd_segs.len() < root_segs.len() {
+        return false;
+    }
+    if sep == '\\' {
+        cwd_segs
+            .iter()
+            .zip(root_segs.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    } else {
+        cwd_segs[..root_segs.len()] == root_segs[..]
+    }
+}
+
+fn path_depth(path: &std::path::Path, sep: char) -> usize {
+    path_segments(path, sep).len()
 }
 
 /// The same worktree the GUI's New Worktree dialog makes, with the same first
 /// line typed into its tab. Setup runs unless `--no-setup`: whoever can run
 /// this can already run the script by hand, so the GUI's approval step would
 /// guard nothing here.
-fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+fn worktree_new(
+    args: WorktreeNew,
+    machine: Option<&str>,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     use lyrel_protocol::core::cli_agent::CLIAgent;
     use lyrel_protocol::core::worktree::{self, WorktreeRequest, setup};
 
-    let host = lyrel_protocol::host::local::LocalHost::new();
-    let repo = repo_or_here(args.repo)?;
+    let repo = repo_or_here(args.repo, machine)?;
+    let host = backend.host()?;
     let agent = args
         .agent
         .as_deref()
@@ -127,7 +168,7 @@ fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> 
     };
     let wt = worktree::create(&*host, &repo, &req).map_err(anyhow::Error::msg)?;
 
-    let setup = (!args.no_setup && cfg!(unix))
+    let setup = (!args.no_setup && host.separator() == '/')
         .then(|| setup::find(&*host, &wt.path))
         .flatten()
         .zip(setup::env(&*host, &wt.main_root, &wt.path));
@@ -194,9 +235,14 @@ fn worktree_new(args: WorktreeNew, ctx: &Context, backend: &mut dyn Backend) -> 
     )
 }
 
-fn worktree_ls(repo: Option<std::path::PathBuf>, backend: &mut dyn Backend) -> Result<Outcome> {
-    let host = lyrel_protocol::host::local::LocalHost::new();
-    let repo = repo_or_here(repo)?;
+fn worktree_ls(
+    repo: Option<std::path::PathBuf>,
+    machine: Option<&str>,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    let repo = repo_or_here(repo, machine)?;
+    let host = backend.host()?;
+    let sep = host.separator();
     let listed = lyrel_protocol::core::worktree::list(&*host, &repo).map_err(anyhow::Error::msg)?;
     // Each live pane belongs to the deepest checkout its cwd is in: the main
     // checkout contains `.lyrel/worktrees/*`, and a pane in one of those is
@@ -209,8 +255,8 @@ fn worktree_ls(repo: Option<std::path::PathBuf>, backend: &mut dyn Backend) -> R
         let deepest = listed
             .iter()
             .enumerate()
-            .filter(|(_, wt)| cwd.starts_with(&wt.path))
-            .max_by_key(|(_, wt)| wt.path.components().count());
+            .filter(|(_, wt)| path_within(cwd, &wt.path, sep))
+            .max_by_key(|(_, wt)| path_depth(&wt.path, sep));
         if let Some((i, _)) = deepest {
             owner[i].push(pane.pane_id);
         }
@@ -251,17 +297,24 @@ fn worktree_rm(
     force: bool,
     close_panes: bool,
     repo: Option<std::path::PathBuf>,
+    machine: Option<&str>,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
     use lyrel_protocol::core::worktree;
 
-    let host = lyrel_protocol::host::local::LocalHost::new();
-    let repo = repo_or_here(repo)?;
+    let repo = repo_or_here(repo, machine)?;
+    let host = backend.host()?;
+    let sep = host.separator();
     let wt = worktree::find(&*host, &repo, target).map_err(anyhow::Error::msg)?;
     let occupying: Vec<u64> = backend
         .list_panes()?
         .into_iter()
-        .filter(|p| p.alive && p.cwd.as_deref().is_some_and(|c| c.starts_with(&wt.path)))
+        .filter(|p| {
+            p.alive
+                && p.cwd
+                    .as_deref()
+                    .is_some_and(|c| path_within(c, &wt.path, sep))
+        })
         .map(|p| p.pane_id)
         .collect();
     if !occupying.is_empty() {

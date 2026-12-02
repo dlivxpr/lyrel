@@ -1,5 +1,21 @@
 use lyrel_protocol::core::machine::{Axis, Machine, PaneNode, PaneRecord, Tab, TabId, Workspace};
 use lyrel_protocol::core::session::WorkspaceId;
+use lyrel_protocol::daemon::transport;
+
+pub fn stream_pair() -> (transport::Stream, transport::Stream) {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::pair().expect("unix stream pair")
+    }
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        (client, server)
+    }
+}
 
 pub fn two_workspace_machine() -> Machine {
     let api = Workspace {

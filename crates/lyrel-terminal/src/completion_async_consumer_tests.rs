@@ -251,3 +251,244 @@ fn a_directory_change_rejects_the_previous_listing(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(next_input_until_timeout(&mut daemon), None);
 }
+
+#[gpui_kit::test]
+fn managed_remote_pane_completes_paths_windows_cwds_and_git_branches_via_remote_host(
+    cx: &mut TestAppContext,
+) {
+    use lyrel_core::host::{
+        ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
+        ShellInventory, WatchSub,
+    };
+    use lyrel_ui_base::host_ops::HostId;
+    use lyrel_ui_base::host_registry::HostRegistry;
+    use lyrel_ui_base::route::PaneWorkspace;
+    use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct RemoteCompletionTestHost {
+        id: HostId,
+        sep: char,
+    }
+
+    impl Host for RemoteCompletionTestHost {
+        fn id(&self) -> HostId {
+            self.id
+        }
+        fn separator(&self) -> char {
+            self.sep
+        }
+        fn is_absolute(&self, p: &Path) -> bool {
+            let s = p.to_string_lossy();
+            s.starts_with('/') || s.starts_with("C:\\") || s.starts_with("C:/")
+        }
+        fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+            let s = dir.to_string_lossy();
+            match s.as_ref() {
+                "/remote/proj" => Ok(vec![
+                    Entry {
+                        name: "alpha.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    },
+                    Entry {
+                        name: "app.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    },
+                    Entry {
+                        name: "docs".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                        ignored: false,
+                    },
+                ]),
+                r"C:\remote\proj\src\" | r"C:\remote\proj\src" => Ok(vec![
+                    Entry {
+                        name: "lib.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    },
+                    Entry {
+                        name: "main.rs".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        ignored: false,
+                    },
+                ]),
+                other => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unexpected dir: {other}"),
+                )),
+            }
+        }
+        fn stat(&self, _p: &Path) -> io::Result<Meta> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn read_file(&self, _p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            Ok(p.to_path_buf())
+        }
+        fn search(
+            &self,
+            _roots: &[PathBuf],
+            _query: &str,
+            _limit: usize,
+            _max_dirs: usize,
+            _show_hidden: bool,
+        ) -> io::Result<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn search_content(
+            &self,
+            _roots: &[PathBuf],
+            _query: &ContentQuery,
+            _limits: &ContentLimits,
+        ) -> io::Result<ContentResults> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+            Ok(Some(p.to_path_buf()))
+        }
+        fn git(&self, _cwd: &Path, args: &[&str]) -> io::Result<Output> {
+            if args.contains(&"branch") {
+                Ok(Output {
+                    status: Some(0),
+                    stdout: b"* main\n  mainline\n  feature\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            } else {
+                Ok(Output {
+                    status: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+        fn shells(&self) -> io::Result<ShellInventory> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+        fn watch(&self, _roots: &[PathBuf]) -> io::Result<WatchSub> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+        }
+    }
+
+    let wait_cwd = |window: &gpui_kit::WindowHandle<TerminalView>,
+                    cx: &mut TestAppContext,
+                    expected: &str| {
+        let target = PathBuf::from(expected);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            if window.update(cx, |view, _, _| view.cwd() == Some(target.clone())).unwrap() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for cwd {expected}");
+    };
+
+    let wait_items = |window: &gpui_kit::WindowHandle<TerminalView>,
+                      cx: &mut TestAppContext,
+                      expected: &[&str]| {
+        let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            let got = window.update(cx, |view, _, _| shown(view)).unwrap();
+            if got == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = window.update(cx, |view, _, _| shown(view)).unwrap();
+        assert_eq!(got, want, "timed out waiting for completion items");
+    };
+
+    let target = RemoteTarget::Alias {
+        alias: "remote-completion-529".into(),
+    };
+    let host_id = target.host_id();
+    let pane_workspace = PaneWorkspace {
+        workspace: WorkspaceId::new(),
+        target,
+        spec: None, // No SFTP client!
+        label: None,
+        resize_echo: false,
+    };
+
+    let (window, mut daemon) = harness(cx);
+    prompt_ready(&window, cx, &mut daemon);
+    window
+        .update(cx, |view, _, cx| {
+            HostRegistry::insert(
+                cx,
+                Arc::new(RemoteCompletionTestHost {
+                    id: host_id,
+                    sep: '/',
+                }),
+            );
+            view.set_workspace(Some(pane_workspace));
+        })
+        .unwrap();
+
+    // 1. POSIX remote path completion via RemoteHost::read_dir without SFTP.
+    DaemonMsg::Cwd(PathBuf::from("/remote/proj"))
+        .encode(&mut daemon)
+        .unwrap();
+    wait_cwd(&window, cx, "/remote/proj");
+    window
+        .update(cx, |view, _, cx| {
+            view.input.editor_mut().set("zzqqx a");
+            view.complete_tab(true, cx);
+        })
+        .unwrap();
+    wait_items(&window, cx, &["app.rs", "alpha.rs"]);
+
+    // 2. Dynamic git branch completion via RemoteHost::git.
+    window
+        .update(cx, |view, _, cx| {
+            view.close_completion();
+            view.input.editor_mut().set("git checkout ma");
+            view.complete_tab(true, cx);
+        })
+        .unwrap();
+    wait_items(&window, cx, &["main", "mainline"]);
+
+    // 3. Windows remote CWD path completion via RemoteHost::read_dir.
+    DaemonMsg::Cwd(PathBuf::from(r"C:\remote\proj"))
+        .encode(&mut daemon)
+        .unwrap();
+    wait_cwd(&window, cx, r"C:\remote\proj");
+    window
+        .update(cx, |view, _, cx| {
+            view.close_completion();
+            view.input.editor_mut().set(r"zzqqx src\");
+            view.complete_tab(true, cx);
+        })
+        .unwrap();
+    wait_items(&window, cx, &[r"src\lib.rs", r"src\main.rs"]);
+}

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
+use crate::ui::settings::sections::editor::LspServerOverrideScope;
 use crate::ui::settings::test_window::harness;
 use gpui_kit::{TestAppContext, size};
 use lyrel_core::core::config::{LspActivationMode, SemanticTokensMode};
@@ -197,4 +198,426 @@ fn editor_settings_open_config_json_emits_open_file_event(cx: &mut TestAppContex
         path.file_name().and_then(|n| n.to_str()),
         Some("config.json")
     );
+}
+
+struct MockRemoteLspHost {
+    inner: lyrel_core::host::SharedHost,
+    id: HostId,
+    executables: std::collections::HashMap<String, std::path::PathBuf>,
+    probed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl MockRemoteLspHost {
+    fn new(
+        id: HostId,
+        executables: std::collections::HashMap<String, std::path::PathBuf>,
+        probed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> lyrel_core::host::SharedHost {
+        std::sync::Arc::new(Self {
+            inner: lyrel_core::host::local::LocalHost::new(),
+            id,
+            executables,
+            probed,
+        })
+    }
+}
+
+impl lyrel_core::host::Host for MockRemoteLspHost {
+    fn id(&self) -> HostId {
+        self.id
+    }
+    fn separator(&self) -> char {
+        '/'
+    }
+    fn is_absolute(&self, p: &std::path::Path) -> bool {
+        p.to_string_lossy().starts_with('/')
+    }
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn read_dir(
+        &self,
+        p: &std::path::Path,
+        root: Option<&std::path::Path>,
+    ) -> std::io::Result<Vec<lyrel_core::host::Entry>> {
+        self.inner.read_dir(p, root)
+    }
+    fn stat(&self, p: &std::path::Path) -> std::io::Result<lyrel_core::host::Meta> {
+        self.inner.stat(p)
+    }
+    fn read_file(&self, p: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file(p, max)
+    }
+    fn canonicalize(&self, p: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        self.inner.canonicalize(p)
+    }
+    fn search(
+        &self,
+        roots: &[std::path::PathBuf],
+        query: &str,
+        limit: usize,
+        max_dirs: usize,
+        hidden: bool,
+    ) -> std::io::Result<Vec<lyrel_core::host::SearchHit>> {
+        self.inner.search(roots, query, limit, max_dirs, hidden)
+    }
+    fn search_content(
+        &self,
+        roots: &[std::path::PathBuf],
+        query: &lyrel_core::host::ContentQuery,
+        limits: &lyrel_core::host::ContentLimits,
+    ) -> std::io::Result<lyrel_core::host::ContentResults> {
+        self.inner.search_content(roots, query, limits)
+    }
+    fn write_file(
+        &self,
+        p: &std::path::Path,
+        bytes: &[u8],
+    ) -> std::io::Result<lyrel_core::host::Meta> {
+        self.inner.write_file(p, bytes)
+    }
+    fn create_file_new(&self, p: &std::path::Path) -> std::io::Result<()> {
+        self.inner.create_file_new(p)
+    }
+    fn create_dir(&self, p: &std::path::Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.create_dir(p, recursive)
+    }
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, p: &std::path::Path, recursive: bool) -> std::io::Result<()> {
+        self.inner.remove(p, recursive)
+    }
+    fn repo_root(&self, p: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        self.inner.repo_root(p)
+    }
+    fn git(&self, p: &std::path::Path, args: &[&str]) -> std::io::Result<lyrel_core::host::Output> {
+        self.inner.git(p, args)
+    }
+    fn shells(&self) -> std::io::Result<lyrel_core::core::shells::ShellInventory> {
+        self.inner.shells()
+    }
+    fn watch(&self, p: &[std::path::PathBuf]) -> std::io::Result<lyrel_core::host::WatchSub> {
+        self.inner.watch(p)
+    }
+    fn supports_lsp_process(&self) -> bool {
+        true
+    }
+    fn resolve_executable(&self, program: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+        self.probed.lock().unwrap().push(program.to_string());
+        Ok(self.executables.get(program).cloned())
+    }
+}
+
+fn pump_until_editor(
+    vcx: &mut gpui_kit::VisualTestContext,
+    mut cond: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        vcx.run_until_parked();
+        if cond(vcx) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for editor settings condition"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[gpui_kit::test]
+fn editor_settings_selecting_remote_host_probes_resolve_executable_independently_of_local_path(
+    cx: &mut TestAppContext,
+) {
+    use lyrel_ui_base::host_registry::HostRegistry;
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (app, mut vcx) = harness(cx);
+    let remote_id = HostId(88);
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let remote_host = MockRemoteLspHost::new(
+        remote_id,
+        std::collections::HashMap::from([(
+            "rust-analyzer".to_string(),
+            std::path::PathBuf::from("/remote/bin/rust-analyzer"),
+        )]),
+        probed.clone(),
+    );
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        HostRegistry::insert(cx, remote_host.clone());
+        app.open_settings_section(SettingsSection::Editor, window, cx);
+        app.select_editor_lsp_host(remote_id, cx);
+    });
+
+    pump_until_editor(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.active_settings()
+                .is_some_and(|s| s.editor.binary_status.contains_key("rust-analyzer"))
+        })
+    });
+
+    app.read_with(&vcx, |app, _| {
+        let editor = &app.active_settings().unwrap().editor;
+        assert_eq!(editor.host, remote_id);
+        assert_eq!(editor.binary_status.get("rust-analyzer"), Some(&true));
+        assert_eq!(editor.binary_status.get("pyright-langserver"), Some(&false));
+    });
+    assert!(
+        probed.lock().unwrap().iter().any(|p| p == "rust-analyzer"),
+        "expected remote Host::resolve_executable to be probed for rust-analyzer"
+    );
+
+    vcx.simulate_resize(size(px(800.), px(640.)));
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn editor_settings_dialog_saves_local_remote_and_per_host_overrides(cx: &mut TestAppContext) {
+    use lyrel_core::core::config::lsp_host_key;
+    use lyrel_ui_base::host_registry::HostRegistry;
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (app, mut vcx) = harness(cx);
+    let remote_id = HostId(88);
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let remote_host = MockRemoteLspHost::new(
+        remote_id,
+        std::collections::HashMap::from([(
+            "/opt/rust/bin/rust-analyzer".to_string(),
+            std::path::PathBuf::from("/opt/rust/bin/rust-analyzer"),
+        )]),
+        probed.clone(),
+    );
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        HostRegistry::insert(cx, remote_host.clone());
+        app.open_settings_section(SettingsSection::Editor, window, cx);
+        app.open_edit_lsp_server_dialog("rust-analyzer", window, cx);
+
+        // Configure a local-only Windows override.
+        assert!(app.set_editor_server_dialog_scope(LspServerOverrideScope::Local, window, cx));
+        {
+            let dlg = app
+                .active_settings()
+                .unwrap()
+                .editor
+                .server_dialog
+                .as_ref()
+                .unwrap();
+            let cmd_in = dlg.command_input.clone();
+            let args_in = dlg.args_input.clone();
+            let env_in = dlg.env_input.clone();
+            cmd_in.update(cx, |s, cx| {
+                s.set_value(r"C:\tools\rust-analyzer.exe", window, cx)
+            });
+            args_in.update(cx, |s, cx| s.set_value("--local-flag", window, cx));
+            env_in.update(cx, |s, cx| s.set_value("LOCAL_ENV=1", window, cx));
+        }
+
+        // In the same dialog session, switch to Remote scope and configure a Linux remote override.
+        assert!(app.set_editor_server_dialog_scope(LspServerOverrideScope::Remote, window, cx));
+        {
+            let dlg = app
+                .active_settings()
+                .unwrap()
+                .editor
+                .server_dialog
+                .as_ref()
+                .unwrap();
+            let cmd_in = dlg.command_input.clone();
+            let args_in = dlg.args_input.clone();
+            let env_in = dlg.env_input.clone();
+            cmd_in.update(cx, |s, cx| {
+                s.set_value("/opt/rust/bin/rust-analyzer", window, cx)
+            });
+            args_in.update(cx, |s, cx| s.set_value("--remote-flag", window, cx));
+            env_in.update(cx, |s, cx| s.set_value("REMOTE_ENV=2", window, cx));
+        }
+
+        assert!(app.save_editor_server_dialog(window, cx));
+
+        let ra = cx
+            .global::<Config>()
+            .lsp_servers
+            .get("rust-analyzer")
+            .expect("rust-analyzer overrides should be saved");
+        assert_eq!(
+            ra.effective_command(HostId::LOCAL),
+            Some(r"C:\tools\rust-analyzer.exe")
+        );
+        assert_eq!(
+            ra.effective_command(remote_id),
+            Some("/opt/rust/bin/rust-analyzer")
+        );
+        assert_eq!(
+            ra.effective_env(HostId::LOCAL)
+                .get("LOCAL_ENV")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!ra.effective_env(remote_id).contains_key("LOCAL_ENV"));
+        assert_eq!(
+            ra.effective_env(remote_id)
+                .get("REMOTE_ENV")
+                .map(String::as_str),
+            Some("2")
+        );
+
+        // Selecting the remote host probes the remote override binary, not the local Windows path.
+        app.select_editor_lsp_host(remote_id, cx);
+    });
+
+    pump_until_editor(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.active_settings().is_some_and(|s| {
+                s.editor
+                    .binary_status
+                    .contains_key("/opt/rust/bin/rust-analyzer")
+            })
+        })
+    });
+
+    app.read_with(&vcx, |app, _| {
+        let editor = &app.active_settings().unwrap().editor;
+        assert_eq!(
+            editor.binary_status.get("/opt/rust/bin/rust-analyzer"),
+            Some(&true)
+        );
+    });
+    assert!(
+        !probed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == r"C:\tools\rust-analyzer.exe"),
+        "local Windows command must not be probed on the remote host"
+    );
+
+    // Editing while the remote host is selected allows configuring a per-host override.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.open_edit_lsp_server_dialog("rust-analyzer", window, cx);
+        assert_eq!(
+            app.active_settings()
+                .unwrap()
+                .editor
+                .server_dialog
+                .as_ref()
+                .unwrap()
+                .scope,
+            LspServerOverrideScope::Remote
+        );
+        assert!(app.set_editor_server_dialog_scope(
+            LspServerOverrideScope::Host {
+                host_id: remote_id,
+                label: "Remote machine".to_string(),
+            },
+            window,
+            cx,
+        ));
+        {
+            let cmd_in = app
+                .active_settings()
+                .unwrap()
+                .editor
+                .server_dialog
+                .as_ref()
+                .unwrap()
+                .command_input
+                .clone();
+            cmd_in.update(cx, |s, cx| {
+                s.set_value("/srv/box88/rust-analyzer", window, cx)
+            });
+        }
+        assert!(app.save_editor_server_dialog(window, cx));
+
+        let ra = &cx.global::<Config>().lsp_servers["rust-analyzer"];
+        assert_eq!(
+            ra.hosts
+                .get(&lsp_host_key(remote_id))
+                .and_then(|ov| ov.command.as_deref()),
+            Some("/srv/box88/rust-analyzer")
+        );
+        assert_eq!(
+            ra.effective_command(remote_id),
+            Some("/srv/box88/rust-analyzer")
+        );
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn editor_settings_initializes_host_from_settings_context_initial_host(cx: &mut TestAppContext) {
+    use crate::core::keychain::InMemoryCredentialStore;
+    use crate::ui::settings_window::SettingsContext;
+    use gpui_kit::{AppContext as _, VisualTestContext, point};
+    use lyrel_insights::usage::accounts::SecretVault;
+    use lyrel_ui_base::host_registry::HostRegistry;
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    let remote_id = HostId(91);
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let remote_host = MockRemoteLspHost::new(
+        remote_id,
+        std::collections::HashMap::from([(
+            "rust-analyzer".to_string(),
+            std::path::PathBuf::from("/remote/bin/rust-analyzer"),
+        )]),
+        probed.clone(),
+    );
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        lyrel_workbench_editor::code_editor::drawio_document::test_support::mark_automated(cx);
+        cx.set_global(lyrel_ui_base::config::Config::default());
+        cx.set_global(lyrel_ui_base::presentation::SystemAppearance { dark: false });
+        lyrel_ui_base::presets::load_registry(cx);
+        crate::ui::theme::apply_theme(None, cx);
+        HostRegistry::insert(cx, lyrel_core::host::local::shared());
+        HostRegistry::insert(cx, remote_host.clone());
+        crate::ui::keymap::init(cx);
+        crate::ui::windows::WindowRegistry::init(cx);
+        crate::ui::notification_history::install_source_resolver(cx);
+        crate::ui::scm_snapshot::install_scm_snapshot_source(cx);
+    });
+    let credentials = std::sync::Arc::new(InMemoryCredentialStore::new());
+    let usage_vault: std::sync::Arc<dyn SecretVault> = credentials.clone();
+    let window = cx.add_window(|window, cx| {
+        let context = SettingsContext {
+            owner: window.window_handle(),
+            initial_host: remote_id,
+            shells: Rc::new(|_| Vec::new()),
+            live_profiles: Rc::new(|_| std::collections::HashSet::new()),
+            session_sources: Rc::new(|_, _| Vec::new()),
+            live_sessions: Rc::new(|_| Vec::new()),
+            session_scan: Rc::new(|_, _| None),
+            credentials: credentials.clone(),
+            usage_vault: usage_vault.clone(),
+        };
+        let location = (SettingsSection::Editor, point(px(0.), px(0.)));
+        let view = cx.new(|cx| SettingsWindow::new(context, location, window, cx));
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let app = window
+        .update(cx, |root, _, _| {
+            root.view()
+                .clone()
+                .downcast::<SettingsWindow>()
+                .expect("settings window")
+        })
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    pump_until_editor(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.active_settings()
+                .is_some_and(|s| s.editor.binary_status.contains_key("rust-analyzer"))
+        })
+    });
+    app.read_with(&vcx, |app, _| {
+        let editor = &app.active_settings().unwrap().editor;
+        assert_eq!(editor.host, remote_id);
+        assert_eq!(editor.binary_status.get("rust-analyzer"), Some(&true));
+    });
 }

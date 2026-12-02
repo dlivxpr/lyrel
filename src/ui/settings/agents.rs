@@ -2,6 +2,7 @@
 //! sidebar, per machine, and the `lyrel` command on PATH.
 
 use crate::core::agent_hooks::{HookAgent, HooksState};
+use lyrel_ui_base::host_ops::HostOps;
 
 use super::kit::{self, BtnKind, Tk, fs};
 use super::shell::MenuEntry;
@@ -346,9 +347,12 @@ impl SettingsWindow {
         let mark = cli_agent(agent);
         let installed = row.state != HooksState::NotInstalled;
         let outdated = row.state == HooksState::Outdated;
-        let local = self
+        let host_id = self
             .active_settings()
-            .is_some_and(|s| s.agent_hooks_host.is_local());
+            .map_or(lyrel_ui_base::host_ops::HostId::LOCAL, |s| {
+                s.agent_hooks_host
+            });
+        let local = host_id.is_local();
         let target = row.target.clone();
         let refresh_label = if outdated {
             t(L10nKey::SettingsUpdate)
@@ -373,15 +377,19 @@ impl SettingsWindow {
             .icon(IconName::FolderOpen)
             .ghost()
             .xsmall()
-            .disabled(!local || !installed || busy)
+            .disabled(!installed || busy || target.is_empty())
             .accessibility_label(reveal_label)
             .tooltip(reveal_label)
-            .on_click(move |_, _w, _cx| {
-                let dir = hook_directory(&target);
-                if let Err(err) = lyrel_ui_base::desktop_file::open_file_path(&dir) {
-                    log::warn!("failed to open hook directory {}: {err}", dir.display());
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if local {
+                    let dir = hook_directory(&target);
+                    if let Err(err) = lyrel_ui_base::desktop_file::open_file_path(&dir) {
+                        log::warn!("failed to open hook directory {}: {err}", dir.display());
+                    }
+                } else {
+                    this.settings_open_remote_hook_file(host_id, target.clone(), window, cx);
                 }
-            });
+            }));
 
         let toggle = kit::switch(("agent-hooks-toggle", i))
             .small()
@@ -482,6 +490,25 @@ impl SettingsWindow {
             })
             .into_any_element()
     }
+}
+
+fn expand_remote_tilde(
+    host: &dyn lyrel_core::host::Host,
+    home: &std::path::Path,
+    target: &str,
+) -> std::path::PathBuf {
+    let tail = target
+        .strip_prefix("~/")
+        .or_else(|| target.strip_prefix("~\\"))
+        .unwrap_or("");
+    if tail.is_empty() {
+        return home.to_path_buf();
+    }
+    let mut path = home.to_path_buf();
+    for segment in tail.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        path = host.join(&path, segment);
+    }
+    path
 }
 
 fn hook_directory(target: &str) -> std::path::PathBuf {
@@ -721,6 +748,68 @@ impl SettingsWindow {
         Some((host, Some(home)))
     }
 
+    fn settings_open_remote_hook_file(
+        &mut self,
+        host_id: lyrel_ui_base::host_ops::HostId,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = lyrel_ui_base::host_registry::HostRegistry::get(cx, host_id)
+            .filter(|h| h.is_connected())
+        else {
+            return;
+        };
+        let needs_home = target == "~" || target.starts_with("~/") || target.starts_with("~\\");
+        if !needs_home {
+            self.close_settings(window, cx);
+            cx.emit(crate::ui::settings::SettingsEvent::OpenFile(
+                host,
+                std::path::PathBuf::from(target),
+            ));
+            return;
+        }
+        if let Some(home) = crate::ui::desktop_lookups::HostLinks::home(cx, host_id) {
+            let path = expand_remote_tilde(host.as_ref(), &home, &target);
+            self.close_settings(window, cx);
+            cx.emit(crate::ui::settings::SettingsEvent::OpenFile(host, path));
+            return;
+        }
+        let host_for_emit = host.clone();
+        HostOps::run_in(
+            host,
+            window,
+            cx,
+            move |h| {
+                let env = h.agent_environment()?;
+                let home = env
+                    .get("HOME")
+                    .or_else(|| env.get("USERPROFILE"))
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "remote host did not report HOME/USERPROFILE",
+                        )
+                    })?;
+                Ok(expand_remote_tilde(h, &home, &target))
+            },
+            move |this, result: std::io::Result<std::path::PathBuf>, window, cx| match result {
+                Ok(path) => {
+                    this.close_settings(window, cx);
+                    cx.emit(crate::ui::settings::SettingsEvent::OpenFile(
+                        host_for_emit,
+                        path,
+                    ));
+                }
+                Err(err) => {
+                    HostOps::notify_err(window, cx, t(L10nKey::SettingsRevealHookFile), &err);
+                }
+            },
+        );
+    }
+
     pub(crate) fn settings_install_agent_hooks(
         &mut self,
         agent: crate::core::agent_hooks::HookAgent,
@@ -951,5 +1040,71 @@ mod tests {
             !text.contains('/'),
             "Windows hook directory must use native separators, got {text}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn remote_reveal_hook_file_opens_remote_hook_in_editor(cx: &mut gpui_kit::TestAppContext) {
+        use crate::core::agent_hooks::{HookAgent, HooksState};
+        use crate::ui::settings::{AgentHookRow, AgentHooksView, SettingsEvent, SettingsSection};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        cx.executor().allow_parking();
+        let (view, _creds, mut vcx) = harness_standalone(cx);
+        let home = tempfile::tempdir().expect("tempdir");
+        let hook_dir = home.path().join(".claude");
+        std::fs::create_dir_all(&hook_dir).expect("create .claude dir");
+        let hook_file = hook_dir.join("settings.json");
+        std::fs::write(&hook_file, "{}").expect("write hook file");
+
+        let remote_id = lyrel_ui_base::host_ops::HostId(909);
+        let opened: Rc<std::cell::RefCell<Vec<(lyrel_ui_base::host_ops::HostId, PathBuf)>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let opened_sub = Rc::clone(&opened);
+
+        view.update_in(&mut vcx, |this, window, cx| {
+            crate::ui::settings::skills::test_host::install_on(home.path(), remote_id, false, cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &SettingsEvent, _| {
+                if let SettingsEvent::OpenFile(host, path) = event {
+                    opened_sub.borrow_mut().push((host.id(), path.clone()));
+                }
+            })
+            .detach();
+            this.open_settings_section(SettingsSection::Agents, window, cx);
+            if let Some(s) = this.active_settings_mut() {
+                s.agent_hooks_seq = s.agent_hooks_seq.wrapping_add(1);
+                s.agent_hooks_host = remote_id;
+                s.agent_hooks_states = AgentHooksView::Ready(vec![AgentHookRow {
+                    agent: HookAgent::OpenCode,
+                    state: HooksState::Installed,
+                    target: "~/.claude/settings.json".to_string(),
+                    diagnostic: None,
+                }]);
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(("agent-hooks-reveal", 0usize), cx);
+        });
+        for _ in 0..200 {
+            vcx.run_until_parked();
+            if !opened.borrow().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        vcx.update(|window, cx| window.render_frame(cx));
+
+        let opened = opened.borrow();
+        assert_eq!(
+            opened.len(),
+            1,
+            "clicking Reveal Hook File on a remote host must open the hook file in the built-in editor"
+        );
+        assert_eq!(opened[0].0, remote_id);
+        assert_eq!(opened[0].1, hook_file);
     }
 }

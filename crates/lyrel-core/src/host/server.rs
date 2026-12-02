@@ -30,6 +30,7 @@ mod test_support;
 mod unix;
 #[cfg(windows)]
 mod windows;
+mod write_sessions;
 
 pub use attachments::AttachRegistry;
 use attachments::ConnectionIdentity;
@@ -40,6 +41,7 @@ use read_sessions::ReadSessions;
 use requests::Requests;
 use stdio_processes::StdioProcesses;
 use subscriptions::{GitStreams, Watches};
+use write_sessions::WriteSessions;
 
 #[cfg(unix)]
 use unix::control_endpoint_display;
@@ -145,6 +147,7 @@ struct Conn {
     watches: Watches,
     git_streams: GitStreams,
     read_sessions: ReadSessions,
+    write_sessions: WriteSessions,
     stdio_processes: StdioProcesses,
     /// SQLite read views this connection opened. A view belongs to the
     /// connection that opened it: another peer's id is not addressable, and

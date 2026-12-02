@@ -3,10 +3,12 @@
 use chrono::Timelike as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, button::Button, h_flex};
-use gpui_kit::{AnyElement, Context, SharedString, Window, div, prelude::*, px, rems};
+use gpui_kit::{Anchor, AnyElement, Context, SharedString, Window, div, prelude::*, px, rems};
 
 use crate::ui::app::LyrelApp;
+use crate::ui::remote_workspace::RemoteStatus;
 use crate::ui::scm::state::RepoKey;
 use lyrel_ui_base::actions::{OpenSettings, ToggleSwitcher};
 use lyrel_ui_base::i18n::{L10nKey, t};
@@ -197,6 +199,7 @@ impl LyrelApp {
                     })
             },
         );
+        let document_host = location.map(|(id, _)| id);
         let path = if document {
             location.map(|(host, path)| {
                 if host.is_local() {
@@ -251,23 +254,7 @@ impl LyrelApp {
             .items_center()
             .gap_1()
             .when(toolbar.host, |row| {
-                row.child(
-                    context_pill("status-host-pill", cx).max_w(rems(10.)).child(
-                        Button::new("status-host")
-                            .ghost()
-                            .xsmall()
-                            // Button defaults to shrink=0; instance styles
-                            // are applied last, and its native label already
-                            // owns ellipsis.
-                            .flex_shrink_1()
-                            .min_w(rems(1.5))
-                            .label(host.clone())
-                            .tooltip(host)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleSwitcher), cx)
-                            }),
-                    ),
-                )
+                row.child(self.render_status_host_pill(host, document_host, cx))
             })
             .when_some(path, |row, path| {
                 let copied = path.clone();
@@ -405,6 +392,235 @@ impl LyrelApp {
                         row.child(self.notification_bell.clone())
                     }),
             )
+            .into_any_element()
+    }
+
+    fn render_status_host_pill(
+        &self,
+        host: String,
+        document_host: Option<lyrel_ui_base::host_ops::HostId>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let window_remote = lyrel_ui_base::session::WorkspaceStore::remote_ref(cx, self.workspace);
+        let is_remote_subject = match document_host {
+            Some(id) => !id.is_local() && window_remote.as_ref().is_some_and(|r| r.host_id() == id),
+            None => window_remote.is_some(),
+        };
+        let Some(remote) = window_remote.filter(|_| is_remote_subject) else {
+            return context_pill("status-host-pill", cx)
+                .max_w(rems(10.))
+                .child(
+                    Button::new("status-host")
+                        .ghost()
+                        .xsmall()
+                        // Button defaults to shrink=0; instance styles
+                        // are applied last, and its native label already
+                        // owns ellipsis.
+                        .flex_shrink_1()
+                        .min_w(rems(1.5))
+                        .label(host.clone())
+                        .tooltip(host)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleSwitcher), cx)
+                        }),
+                )
+                .into_any_element();
+        };
+
+        let status = self.remote_status(cx).unwrap_or(RemoteStatus::Disconnected);
+        let rtt = (matches!(status, RemoteStatus::Attached)
+            && self.right_panel.link_host == Some(remote.host_id()))
+        .then_some(self.right_panel.link_rtt)
+        .flatten();
+        let rtt_text = rtt.map(crate::ui::right_panel::format_rtt);
+
+        let theme = cx.theme();
+        let (dot_color, health_label) = match &status {
+            RemoteStatus::Attached
+                if rtt.is_some_and(|d| d >= std::time::Duration::from_millis(300)) =>
+            {
+                (theme.warning, t(L10nKey::StatusRemoteDegraded))
+            }
+            RemoteStatus::Attached => (theme.success, t(L10nKey::StatusRemoteConnected)),
+            RemoteStatus::Connecting
+            | RemoteStatus::Reconnecting { .. }
+            | RemoteStatus::Preempted { .. } => (theme.warning, t(L10nKey::StatusRemoteDegraded)),
+            RemoteStatus::Disconnected => {
+                (theme.muted_foreground, t(L10nKey::StatusRemoteDisconnected))
+            }
+            RemoteStatus::Failed(_) | RemoteStatus::ServerMismatch(_) | RemoteStatus::RouteLost => {
+                (theme.danger, t(L10nKey::StatusRemoteDisconnected))
+            }
+        };
+
+        let summary_line = match &rtt_text {
+            Some(rtt_str) => format!("{host} · {health_label} · {rtt_str}"),
+            None => format!("{host} · {health_label}"),
+        };
+
+        let app = cx.entity().downgrade();
+        let target = remote.target;
+        let host_label = host.clone();
+        let menu_status = status;
+        let menu_summary = summary_line.clone();
+        let mut actions_btn = Button::new("status-host-actions")
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .accessibility_label(menu_summary.clone())
+            .tooltip(menu_summary.clone());
+        if let Some(rtt_str) = &rtt_text {
+            actions_btn = actions_btn.label(rtt_str.clone());
+        } else {
+            actions_btn = actions_btn.icon(
+                Icon::new(gpui_kit::component::IconName::ChevronDown)
+                    .size(px(11.))
+                    .text_color(theme.muted_foreground),
+            );
+        }
+        let actions_trigger =
+            actions_btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _window, _cx| {
+                let mut menu = menu
+                    .item(PopupMenuItem::label(menu_summary.clone()))
+                    .item(PopupMenuItem::new(t(L10nKey::CmdSwitchWorkspace)).on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleSwitcher), cx);
+                        },
+                    ))
+                    .separator();
+
+                let engaged = matches!(
+                    menu_status,
+                    RemoteStatus::Attached
+                        | RemoteStatus::Connecting
+                        | RemoteStatus::Reconnecting { .. }
+                );
+                if matches!(menu_status, RemoteStatus::RouteLost) {
+                    let app_cfg = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(L10nKey::RemoteActionConfigureHosts)).on_click(
+                            move |_, window, cx| {
+                                let _ = app_cfg.update(cx, |this, cx| {
+                                    this.open_settings_then(window, cx, |this, window, cx| {
+                                        this.navigate_settings(
+                                            crate::ui::settings::SettingsSection::Ssh,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            },
+                        ),
+                    );
+                } else if engaged {
+                    let app_disc = app.clone();
+                    let target_disc = target.clone();
+                    menu = menu.item(PopupMenuItem::new(t(L10nKey::SwitcherDisconnect)).on_click(
+                        move |_, _window, cx| {
+                            let _ = app_disc.update(cx, |this, cx| {
+                                this.switcher_disconnect(&target_disc, cx);
+                            });
+                        },
+                    ));
+                } else {
+                    let app_conn = app.clone();
+                    let action_label = menu_status
+                        .action_label()
+                        .unwrap_or_else(|| t(L10nKey::RemoteActionConnect));
+                    menu = menu.item(PopupMenuItem::new(action_label).on_click(
+                        move |_, _window, cx| {
+                            let _ = app_conn.update(cx, |this, cx| {
+                                this.remote_retry(cx);
+                            });
+                        },
+                    ));
+                }
+
+                if target.hosts_our_server() {
+                    let app_restart = app.clone();
+                    let target_restart = target.clone();
+                    let label_restart = host_label.clone();
+                    let app_update = app.clone();
+                    let target_update = target.clone();
+                    let label_update = host_label.clone();
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::AppMenuRestartServer)).on_click(
+                                move |_, window, cx| {
+                                    let _ = app_restart.update(cx, |this, cx| {
+                                        this.confirm_restart_remote_server(
+                                            target_restart.clone(),
+                                            label_restart.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ),
+                        )
+                        .item(
+                            PopupMenuItem::new(t(L10nKey::AppMenuUpdateServer)).on_click(
+                                move |_, window, cx| {
+                                    let _ = app_update.update(cx, |this, cx| {
+                                        this.confirm_update_remote_server(
+                                            target_update.clone(),
+                                            label_update.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ),
+                        );
+                }
+
+                if let Some(form_label) = crate::ui::switcher::host_form_label(&target) {
+                    let app_edit = app.clone();
+                    let target_edit = target.clone();
+                    menu = menu
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(form_label).on_click(move |_, window, cx| {
+                                let _ = app_edit.update(cx, |this, cx| {
+                                    this.edit_ssh_host_of_target(&target_edit, window, cx);
+                                });
+                            }),
+                        );
+                }
+
+                menu
+            });
+
+        let max_w = if rtt_text.is_some() {
+            rems(14.)
+        } else {
+            rems(11.)
+        };
+        context_pill("status-host-pill", cx)
+            .max_w(max_w)
+            .child(
+                div()
+                    .id("status-host-dot")
+                    .aria_label(health_label)
+                    .test_support()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(dot_color),
+            )
+            .child(
+                Button::new("status-host")
+                    .ghost()
+                    .xsmall()
+                    .flex_shrink_1()
+                    .min_w(rems(1.5))
+                    .label(host)
+                    .tooltip(summary_line)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSwitcher), cx)),
+            )
+            .child(actions_trigger)
             .into_any_element()
     }
 }
@@ -1134,5 +1350,406 @@ mod tests {
             // Untoggled items stay put.
             assert!(window.find("status-settings").visible());
         });
+    }
+
+    #[gpui_kit::test]
+    fn remote_host_pill_shows_connection_health_rtt_and_quick_actions(cx: &mut TestAppContext) {
+        use lyrel_ui_base::host_ops::{Entry, Host, HostId, Meta, Output, SearchHit, WatchSub};
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::session::{
+            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        struct RttHost {
+            id: HostId,
+            inner: lyrel_ui_base::host_ops::SharedHost,
+            rtt: Arc<Mutex<Option<std::time::Duration>>>,
+        }
+        impl Host for RttHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                self.inner.separator()
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                self.inner.is_absolute(p)
+            }
+            fn read_dir(&self, dir: &Path, root: Option<&Path>) -> std::io::Result<Vec<Entry>> {
+                self.inner.read_dir(dir, root)
+            }
+            fn stat(&self, p: &Path) -> std::io::Result<Meta> {
+                self.inner.stat(p)
+            }
+            fn read_file(&self, p: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+                self.inner.read_file(p, max_bytes)
+            }
+            fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.canonicalize(p)
+            }
+            fn search(
+                &self,
+                roots: &[PathBuf],
+                query: &str,
+                limit: usize,
+                max_dirs: usize,
+                show_hidden: bool,
+            ) -> std::io::Result<Vec<SearchHit>> {
+                self.inner
+                    .search(roots, query, limit, max_dirs, show_hidden)
+            }
+            fn search_content(
+                &self,
+                roots: &[PathBuf],
+                query: &lyrel_core::host::ContentQuery,
+                limits: &lyrel_core::host::ContentLimits,
+            ) -> std::io::Result<lyrel_core::host::ContentResults> {
+                self.inner.search_content(roots, query, limits)
+            }
+            fn write_file(&self, p: &Path, bytes: &[u8]) -> std::io::Result<Meta> {
+                self.inner.write_file(p, bytes)
+            }
+            fn create_file_new(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.create_file_new(p)
+            }
+            fn create_dir(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.create_dir(p, recursive)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn remove(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.remove(p, recursive)
+            }
+            fn repo_root(&self, p: &Path) -> std::io::Result<Option<PathBuf>> {
+                self.inner.repo_root(p)
+            }
+            fn git(&self, cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
+                self.inner.git(cwd, args)
+            }
+            fn shells(&self) -> std::io::Result<lyrel_core::host::ShellInventory> {
+                self.inner.shells()
+            }
+            fn watch(&self, dirs: &[PathBuf]) -> std::io::Result<WatchSub> {
+                self.inner.watch(dirs)
+            }
+            fn link_rtt(&self) -> Option<std::time::Duration> {
+                *self.rtt.lock().unwrap()
+            }
+        }
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _stream) = harness_with_pane(cx);
+        let target = RemoteTarget::Direct {
+            user: "dev".into(),
+            host: "build-box.internal".into(),
+            port: 22,
+        };
+        let host_id = target.host_id();
+        let rtt_cell = Arc::new(Mutex::new(Some(std::time::Duration::from_millis(18))));
+        let rtt_host = Arc::new(RttHost {
+            id: host_id,
+            inner: lyrel_core::host::local::shared(),
+            rtt: Arc::clone(&rtt_cell),
+        });
+        let remote = WindowView::on_remote(RemoteRef::new(target.clone(), WorkspaceId::new()));
+        let ws_id = remote.id;
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            HostRegistry::insert(cx, rtt_host);
+            let mut views = WindowViews::default();
+            views.views.push(remote);
+            WorkspaceStore::install_for_test(cx, views);
+            app.workspace = ws_id;
+            let workspace = app.window_workspace(cx);
+            app.tabs[app.tabs.active_index()].pane.terminals()[0].update(cx, |pane, _| {
+                pane.set_workspace(workspace);
+            });
+            app.right_panel.link_host = Some(host_id);
+            app.right_panel.link_rtt = Some(std::time::Duration::from_millis(18));
+            cx.notify();
+        });
+        settle(&mut vcx);
+
+        // Initially disconnected (no active RemoteLinks attachment).
+        vcx.update(|window, cx| {
+            let dot = window.find("status-host-dot");
+            assert_eq!(dot.label(), Some(t(L10nKey::StatusRemoteDisconnected)));
+            // Opening the quick actions menu exposes Connect + server actions.
+            window.click("status-host-actions", cx);
+        });
+        settle(&mut vcx);
+        vcx.update(|window, _| {
+            let menu = window.within("popup-menu");
+            assert!(
+                menu.try_find_by_label(t(L10nKey::RemoteActionConnect))
+                    .is_some()
+            );
+            assert!(
+                menu.try_find_by_label(t(L10nKey::AppMenuRestartServer))
+                    .is_some()
+            );
+            assert!(
+                menu.try_find_by_label(t(L10nKey::AppMenuUpdateServer))
+                    .is_some()
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        settle(&mut vcx);
+
+        // Mark remote as attached with low RTT -> Connected + RTT shown.
+        app.update_in(&mut vcx, |app, _, cx| {
+            crate::ui::remote_workspace::RemoteLinks::set_attached_for_test(cx, host_id);
+            app.right_panel.link_host = Some(host_id);
+            app.right_panel.link_rtt = Some(std::time::Duration::from_millis(18));
+            cx.notify();
+        });
+        settle(&mut vcx);
+        vcx.update(|window, cx| {
+            let dot = window.find("status-host-dot");
+            assert_eq!(dot.label(), Some(t(L10nKey::StatusRemoteConnected)));
+            let actions = window.find("status-host-actions");
+            assert!(
+                actions.label().unwrap().contains("18 ms"),
+                "expected RTT in status-host-actions label, got {:?}",
+                actions.label()
+            );
+            window.click("status-host-actions", cx);
+        });
+        settle(&mut vcx);
+        vcx.update(|window, _| {
+            assert!(
+                window
+                    .within("popup-menu")
+                    .try_find_by_label(t(L10nKey::SwitcherDisconnect))
+                    .is_some()
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        settle(&mut vcx);
+
+        // High RTT while attached -> Degraded.
+        *rtt_cell.lock().unwrap() = Some(std::time::Duration::from_millis(420));
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.right_panel.link_host = Some(host_id);
+            app.right_panel.link_rtt = Some(std::time::Duration::from_millis(420));
+            cx.notify();
+        });
+        settle(&mut vcx);
+        vcx.update(|window, _| {
+            let dot = window.find("status-host-dot");
+            assert_eq!(dot.label(), Some(t(L10nKey::StatusRemoteDegraded)));
+            let actions = window.find("status-host-actions");
+            assert!(
+                actions.label().unwrap().contains("420 ms"),
+                "expected high RTT in status-host-actions label, got {:?}",
+                actions.label()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn route_lost_status_strip_renders_actionable_recovery_button(cx: &mut TestAppContext) {
+        use lyrel_ui_base::session::{
+            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+        };
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _stream) = harness_with_pane(cx);
+        // A profile UUID that does not exist in Config -> resolves to RouteLost.
+        let missing_profile = uuid::Uuid::new_v4();
+        let target = RemoteTarget::Profile {
+            id: missing_profile,
+        };
+        let remote = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+        let ws_id = remote.id;
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            let mut views = WindowViews::default();
+            views.views.push(remote);
+            WorkspaceStore::install_for_test(cx, views);
+            app.workspace = ws_id;
+            cx.notify();
+        });
+        settle(&mut vcx);
+
+        vcx.update(|window, cx| {
+            let btn = window.find("remote-status-action");
+            assert!(btn.visible());
+            assert_eq!(btn.label(), Some(t(L10nKey::RemoteActionConfigureHosts)));
+            window.click("remote-status-action", cx);
+        });
+        settle(&mut vcx);
+        assert!(
+            app.read_with(&vcx, |app, _| app.settings.is_some()),
+            "clicking the RouteLost recovery button must open Settings"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn remote_checkout_view_files_reveals_repo_in_files_panel(cx: &mut TestAppContext) {
+        use lyrel_ui_base::host_ops::{Entry, Host, HostId, Meta, Output, SearchHit, WatchSub};
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::session::{
+            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+
+        struct RemoteLocalMirrorHost {
+            id: HostId,
+            inner: lyrel_ui_base::host_ops::SharedHost,
+        }
+        impl Host for RemoteLocalMirrorHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                self.inner.separator()
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                self.inner.is_absolute(p)
+            }
+            fn read_dir(&self, dir: &Path, root: Option<&Path>) -> std::io::Result<Vec<Entry>> {
+                self.inner.read_dir(dir, root)
+            }
+            fn stat(&self, p: &Path) -> std::io::Result<Meta> {
+                self.inner.stat(p)
+            }
+            fn read_file(&self, p: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+                self.inner.read_file(p, max_bytes)
+            }
+            fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.canonicalize(p)
+            }
+            fn search(
+                &self,
+                roots: &[PathBuf],
+                query: &str,
+                limit: usize,
+                max_dirs: usize,
+                show_hidden: bool,
+            ) -> std::io::Result<Vec<SearchHit>> {
+                self.inner
+                    .search(roots, query, limit, max_dirs, show_hidden)
+            }
+            fn search_content(
+                &self,
+                roots: &[PathBuf],
+                query: &lyrel_core::host::ContentQuery,
+                limits: &lyrel_core::host::ContentLimits,
+            ) -> std::io::Result<lyrel_core::host::ContentResults> {
+                self.inner.search_content(roots, query, limits)
+            }
+            fn write_file(&self, p: &Path, bytes: &[u8]) -> std::io::Result<Meta> {
+                self.inner.write_file(p, bytes)
+            }
+            fn create_file_new(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.create_file_new(p)
+            }
+            fn create_dir(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.create_dir(p, recursive)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn remove(&self, p: &Path, recursive: bool) -> std::io::Result<()> {
+                self.inner.remove(p, recursive)
+            }
+            fn repo_root(&self, p: &Path) -> std::io::Result<Option<PathBuf>> {
+                self.inner.repo_root(p)
+            }
+            fn git(&self, cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
+                self.inner.git(cwd, args)
+            }
+            fn shells(&self) -> std::io::Result<lyrel_core::host::ShellInventory> {
+                self.inner.shells()
+            }
+            fn watch(&self, dirs: &[PathBuf]) -> std::io::Result<WatchSub> {
+                self.inner.watch(dirs)
+            }
+        }
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_root = tmp.path().join("remote-repo");
+        std::fs::create_dir_all(&repo_root).expect("create repo dir");
+
+        let (app, mut vcx, _stream) = harness_with_pane(cx);
+        let target = RemoteTarget::Direct {
+            user: "dev".into(),
+            host: "repo-box.internal".into(),
+            port: 22,
+        };
+        let host_id = target.host_id();
+        let host = Arc::new(RemoteLocalMirrorHost {
+            id: host_id,
+            inner: lyrel_core::host::local::shared(),
+        });
+        let remote = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+        let ws_id = remote.id;
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
+            HostRegistry::insert(cx, host);
+            let mut views = WindowViews::default();
+            views.views.push(remote);
+            WorkspaceStore::install_for_test(cx, views);
+            app.workspace = ws_id;
+            let workspace = app.window_workspace(cx);
+            app.tabs[app.tabs.active_index()].pane.terminals()[0].update(cx, |pane, _| {
+                pane.set_workspace(workspace);
+                pane.set_git_status_cwd_for_test(Some(repo_root.clone()));
+                pane.terminal.seed_cwd(Some(repo_root.clone()));
+            });
+            cx.default_global::<GitStatusCache>().finish_probe(
+                host_id,
+                &repo_root,
+                Some(RepoSnapshot {
+                    root: repo_root.clone(),
+                    home: repo_root.clone(),
+                    branch: "main".into(),
+                    counts: Some((0, 0)),
+                }),
+            );
+            app.right_panel_visible = false;
+            app.right_panel_tab = lyrel_core::core::config::RightPanelTab::Info;
+            cx.notify();
+        });
+        settle(&mut vcx);
+
+        vcx.update(|window, cx| {
+            window.click("status-git-branch", cx);
+        });
+        settle(&mut vcx);
+
+        vcx.update(|window, cx| {
+            use gpui_kit::test::TestEventExt as _;
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            let item = menu.find_by_label(t(L10nKey::StatusCheckoutViewFiles));
+            let pos = item.bounds().center();
+            window.pointer_down(pos, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(pos, gpui_kit::MouseButton::Left, cx);
+        });
+        settle(&mut vcx);
+
+        let (panel_open, tab, is_selected, focused) = vcx.update(|window, cx| {
+            let a = app.read(cx);
+            let open = a.right_panel_open(cx);
+            let tab = a.right_panel_tab;
+            let is_selected = a
+                .file_tree
+                .read(cx)
+                .selected()
+                .contains(host_id, &repo_root);
+            let focused = a.file_tree.read(cx).focus_handle.is_focused(window);
+            (open, tab, is_selected, focused)
+        });
+        assert!(panel_open, "Files panel should open for remote repo");
+        assert_eq!(tab, lyrel_core::core::config::RightPanelTab::Files);
+        assert!(is_selected, "repo root should be selected in File Tree");
+        assert!(focused, "File Tree should be focused after View Files");
     }
 }

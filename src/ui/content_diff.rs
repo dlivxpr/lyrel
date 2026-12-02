@@ -136,6 +136,9 @@ pub(crate) enum ContentFailure {
     /// the bounded read has no route. This is a capability gap, not a read
     /// failure: the server needs updating.
     RemoteUnsupported,
+    /// The file belongs to an unmanaged pane-scoped SSH/SFTP session rather
+    /// than a Managed Remote Workspace (`lyrel-server`).
+    RequiresManagedRemote,
 }
 
 impl ContentFailure {
@@ -153,6 +156,7 @@ impl ContentFailure {
             ContentFailure::PictureIncompatible => L10nKey::DiffPictureIncompatible,
             ContentFailure::ReadFailed => L10nKey::DiffContentReadFailed,
             ContentFailure::RemoteUnsupported => L10nKey::DiffContentRemoteUnsupported,
+            ContentFailure::RequiresManagedRemote => L10nKey::DiffContentRequiresManagedRemote,
             ContentFailure::Notice(notice) => crate::ui::diff_container::notice_key(
                 notice,
                 lyrel_content_diff::non_text::ContainerKind::Members,
@@ -449,7 +453,7 @@ fn read_side(
                 // deletion; the snapshot still lists it so the block can show
                 // what left the tree.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(error) => Err(budget.failure(error.kind())),
+                Err(error) => Err(budget.failure(error.kind(), host.is_machine_host())),
             }
         }
         VersionSpec::Index => read_git_side(host, root, &format!(":{path}"), budget),
@@ -481,7 +485,7 @@ fn read_git_side(
     match host.git_blob(root, spec, budget.bytes() as u64) {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(budget.failure(error.kind())),
+        Err(error) => Err(budget.failure(error.kind(), host.is_machine_host())),
     }
 }
 
@@ -536,9 +540,15 @@ impl ReadBudget {
         }
     }
 
-    fn failure(self, error: std::io::ErrorKind) -> ContentFailure {
+    fn failure(self, error: std::io::ErrorKind, is_machine_host: bool) -> ContentFailure {
         match error {
-            std::io::ErrorKind::Unsupported => ContentFailure::RemoteUnsupported,
+            std::io::ErrorKind::Unsupported => {
+                if is_machine_host {
+                    ContentFailure::RemoteUnsupported
+                } else {
+                    ContentFailure::RequiresManagedRemote
+                }
+            }
             std::io::ErrorKind::FileTooLarge => match self {
                 Self::Text => ContentFailure::TextByteLimit,
                 Self::NonText => ContentFailure::BinaryByteLimit,
@@ -789,16 +799,21 @@ mod tests {
     #[test]
     fn a_failed_version_read_keeps_the_reason_it_found() {
         assert_eq!(
-            ReadBudget::Text.failure(std::io::ErrorKind::Unsupported),
+            ReadBudget::Text.failure(std::io::ErrorKind::Unsupported, true),
             ContentFailure::RemoteUnsupported,
-            "a capability gap is not an ordinary read failure"
+            "a capability gap on a managed remote host is not an ordinary read failure"
         );
         assert_eq!(
-            ReadBudget::Text.failure(std::io::ErrorKind::FileTooLarge),
+            ReadBudget::Text.failure(std::io::ErrorKind::Unsupported, false),
+            ContentFailure::RequiresManagedRemote,
+            "an unmanaged SSH/SFTP session explains that a Managed Remote Workspace is required"
+        );
+        assert_eq!(
+            ReadBudget::Text.failure(std::io::ErrorKind::FileTooLarge, true),
             ContentFailure::TextByteLimit
         );
         assert_eq!(
-            ReadBudget::NonText.failure(std::io::ErrorKind::ConnectionReset),
+            ReadBudget::NonText.failure(std::io::ErrorKind::ConnectionReset, true),
             ContentFailure::ReadFailed
         );
     }

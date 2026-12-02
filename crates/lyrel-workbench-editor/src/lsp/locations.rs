@@ -147,15 +147,20 @@ impl EditorPanelState {
             return;
         }
         let open = self.lsp_open_texts(host.id(), cx);
+        let open_host = host.clone();
         cx.spawn_in(window, async move |editor, cx| {
             let found = cx
                 .background_spawn(async move { resolve_on_host(&host, places, open, encoding) })
                 .await;
             let _ = editor.update(cx, |editor, cx| match found.as_slice() {
                 [] => {}
-                [one] => {
-                    editor.open_location_at(one.path.clone(), one.line + 1, one.column + 1, cx)
-                }
+                [one] => editor.open_location_at(
+                    open_host,
+                    one.path.clone(),
+                    one.line + 1,
+                    one.column + 1,
+                    cx,
+                ),
                 many => cx.emit(EditorPanelEvent::ShowLocations {
                     heading,
                     root,

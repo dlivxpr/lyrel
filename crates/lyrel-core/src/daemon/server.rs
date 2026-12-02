@@ -1978,12 +1978,12 @@ pub(crate) fn spawn_writer(
                 let _ = write_stream.flush();
             }
             // End both directions after channel closure or a write failure.
-            // Closing only Read leaves the peer waiting for FIN until the
-            // other clone's blocked reader exits, which can itself wait for
-            // the peer (notably on Windows). On normal closure the queue has
-            // drained; closing Write sends the already-flushed frames' orderly
-            // end without depending on that read thread.
-            let _ = write_stream.shutdown(std::net::Shutdown::Both);
+            // Close Write first so the peer observes orderly EOF immediately
+            // even on XNU/macOS where Shutdown::Read waits in sorflush() for
+            // any active soreceive() to release SB_LOCK; then close Read to
+            // unblock or retire the local reader.
+            let _ = write_stream.shutdown(std::net::Shutdown::Write);
+            let _ = write_stream.shutdown(std::net::Shutdown::Read);
         })
         .expect("spawn daemon writer thread")
 }
@@ -2109,7 +2109,9 @@ mod tests {
 
     #[cfg(unix)]
     mod conn {
-        use super::super::{OUTPUT_COALESCE_CAP, Registry, handle_conn, spawn_writer};
+        use super::super::{
+            INPUT_RETIRE_WAIT, OUTPUT_COALESCE_CAP, Registry, handle_conn, spawn_writer,
+        };
         use crate::daemon::protocol::{ClientMsg, DaemonMsg, WinSize};
         use std::os::unix::net::UnixStream;
         use std::sync::{Arc, mpsc};
@@ -2350,6 +2352,12 @@ mod tests {
         fn a_closed_writer_channel_wakes_the_controller_parked_in_read() {
             let (client, server) = UnixStream::pair().unwrap();
             let mut reader = server.try_clone().expect("clone the read half");
+            // Match run_stream's bounded read timeout: on XNU/macOS,
+            // shutdown(SHUT_RD) waits in sorflush() for an active soreceive()
+            // to release SB_LOCK before marking the socket cantrcvmore.
+            reader
+                .set_read_timeout(Some(INPUT_RETIRE_WAIT))
+                .expect("set bounded read timeout");
             let (tx, rx) = mpsc::channel::<DaemonMsg>();
             let writer = spawn_writer(
                 rx,
@@ -2360,7 +2368,22 @@ mod tests {
             // Exactly where run_stream sits between frames.
             let parked = thread::spawn(move || {
                 let mut buf = [0u8; 64];
-                std::io::Read::read(&mut reader, &mut buf).ok()
+                loop {
+                    match std::io::Read::read(&mut reader, &mut buf) {
+                        Ok(n) => return Some(n),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return None,
+                    }
+                }
             });
 
             // A handover: the pane seats a new controller and drops this one's

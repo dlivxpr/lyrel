@@ -20,9 +20,9 @@ import { Aside } from '@astrojs/starlight/components';
 | **bash** | 使用一个先加载你自己的配置文件的 rcfile。 |
 | **fish** | 使用 `-C` 初始化命令。 |
 | **PowerShell** | 使用经过编码的初始化命令，包装现有的 `prompt` 函数和 PSReadLine 的行读取器。 |
-| **nushell** | 使用 `--config` 包装配置，其中的 `config.nu` 先加载你的配置，再添加 lyrel 的钩子。仅适用于本地窗格。 |
-| **WSL** *（Windows）* | 使用相同的脚本引导初始化发行版的 shell。 |
-| **远程窗格** | 通过 SSH 引导初始化 zsh、Bash、fish 或已探测的 PowerShell；没有远端 Nushell 引导。可在**设置 → SSH →** 某个配置文件 **→ 高级 → 会话 → Shell 集成**中切换。 |
+| **nushell** | 本地使用 `--config` 包装配置（`config.nu` 先加载你的配置，再添加 lyrel 的钩子）；远程登录 Shell 通过 SSH 探测后以 `-l -e` 内联引导。 |
+| **WSL** *（Windows）* | 使用相同的脚本引导初始化发行版的 shell，并通过 `WSLENV` 转发 `TERM_PROGRAM=lyrel`、`TERM_PROGRAM_VERSION`、`COLORTERM=truecolor`、`FORCE_HYPERLINK=1` 和 `LYREL`。 |
+| **远程窗格** | 通过 SSH 探测并引导初始化 zsh、Bash、fish、PowerShell（Windows OpenSSH 默认 PowerShell／`pwsh`，以及 `$env:SHELL` 指向绝对路径的 Unix `pwsh`）和 Nushell；Windows OpenSSH 默认的 `cmd.exe` 保持普通 Shell。同时导出 `TERM_PROGRAM=lyrel`、`TERM_PROGRAM_VERSION`、`COLORTERM=truecolor` 和 `FORCE_HYPERLINK=1`。可在**设置 → SSH →** 某个配置文件 **→ 高级 → 会话 → Shell 集成**中切换。 |
 
 集成启用后会设置 `LYREL_SHELL_INTEGRATION`，防止 shell 嵌套时重复注入。它不会将集成带入嵌套的 shell——[你自行启动的 shell](#shells-you-start-yourself) 不会获得集成。
 
@@ -46,7 +46,7 @@ Bash 4.4 及以上仍通过公开的 `PS0` 报告命令开始，保留用户 `PS
 
 PowerShell 5.1 不支持末尾 `&` 后台运算符；应使用 `Start-Job`／`Wait-Job`，并在 job 内显式提供目标 agent 的命令作用域（任意 scriptblock 不会被自动识别为直接启动）。真实 PTY 消费者通过生产 launch encoder 生成 job 内的局部环境，并检查 job 内恢复及父提示符不泄漏；pwsh 7 另外保留直接 `omp ... &` 的自动 scope 与下一提示符恢复检查。旧日志中的 `AmpersandNotAllowed` 是解析失败，不是有效后台启动证据。
 
-本地 Nushell 不从没有命令文本的 `pre_execution` 猜测启动，而为六个正式名称定义小型 `def --wrapped`，用 `with-env` 调用相同名称的外部程序。参数保持为列表，`^` 保留外部 executable/PATH resolution；没有 PATH shim 或替代 binary。绝对路径、`^omp`、用户自己的同名命令／alias 或复杂 wrapper 应使用显式 `with-env`；不声称远端 Nushell 自动集成。
+Nushell 不从没有命令文本的 `pre_execution` 猜测启动，而为六个正式名称定义小型 `def --wrapped`，用 `with-env` 调用相同名称的外部程序。参数保持为列表，`^` 保留外部 executable/PATH resolution；没有 PATH shim 或替代 binary。绝对路径、`^omp`、用户自己的同名命令／alias 或复杂 wrapper 应使用显式 `with-env`。
 
 快捷启动、`agent_launch`、明确 `agent_commands` 映射、恢复／分叉与待连接窗格都通过已知 agent 的 launch preparation 带入相同 defaults，保留所选 Host／shell 和显式非敏感 selector。待连接窗格单独保留 agent 意图；Hermes 的缺省 marker 在目标 shell 执行时才补入，因此已有的非空／空 marker 都不被客户端覆盖。不解析 wrapper 脚本内容，也不扩大凭据 scope。自定义启动命令应为字面量 executable 与 argv（wrapper 可以是任意用户脚本）；需要 shell expression 的启动会显示不支持的原因，而不是猜测重放语义。
 

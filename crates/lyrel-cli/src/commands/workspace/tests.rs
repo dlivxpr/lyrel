@@ -262,3 +262,57 @@ fn ws_rename_rm_attach_detach_build_their_requests() {
         }
     );
 }
+
+#[test]
+fn remote_new_open_falls_back_to_local_desktop_gui_when_remote_has_no_gui() {
+    let mut backend = mock();
+    let created = Workspace::default();
+    backend
+        .replies
+        .push_back(ReplyOk::WorkspaceTree(Box::new(created.clone())));
+    backend
+        .replies
+        .push_back(ReplyOk::TabTree(Box::new(Tab::leaf(6))));
+    // Remote daemon answers GuiOpen with false (no GUI on remote host).
+    backend.replies.push_back(ReplyOk::Bool(false));
+    backend.local_gui_open_result = true;
+
+    let out = run_cli(
+        &["lyrel", "-m", "devbox", "new", "/srv/app", "--open"],
+        &Context::default(),
+        &mut backend,
+    );
+    let json = json_of(out);
+    assert_eq!(json["id"], created.id.to_string());
+    assert_eq!(json["opened"], true);
+    assert_eq!(backend.local_gui_opens, vec![created.id]);
+    assert!(backend.control_calls.contains(&ControlRequest::GuiOpen {
+        path: None,
+        workspace: Some(created.id),
+        machine: None,
+    }));
+}
+
+#[test]
+fn remote_new_open_keeps_remote_gui_when_remote_answers_true() {
+    let mut backend = mock();
+    let created = Workspace::default();
+    backend
+        .replies
+        .push_back(ReplyOk::WorkspaceTree(Box::new(created.clone())));
+    backend
+        .replies
+        .push_back(ReplyOk::TabTree(Box::new(Tab::leaf(6))));
+    backend.replies.push_back(ReplyOk::Bool(true));
+
+    let out = run_cli(
+        &["lyrel", "-m", "devbox", "new", "--open"],
+        &Context::default(),
+        &mut backend,
+    );
+    assert_eq!(json_of(out)["opened"], true);
+    assert!(
+        backend.local_gui_opens.is_empty(),
+        "must not also open locally when remote GUI handled it"
+    );
+}

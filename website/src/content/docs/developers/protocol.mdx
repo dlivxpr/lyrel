@@ -62,8 +62,12 @@ pane 能力以实际协商为准：不能用本机 build 的 feature 列表代�
 | `agent-environment`、`agent-state-age`、`hermes-history-v1`、`hermes-statistics-v1`、`opencode-statistics-v1`、`antigravity-v1` | agent 环境、状态时长与各家历史／统计 |
 | `preview-html-v1` | `PreviewOpen` 接受工作区 HTML 路径 |
 | `lsp-process-v1` | 受控 Host stdio 子进程与可执行文件解析（v25，ADR-0003） |
+| `host-procs-v1` | 整机进程列表与验证后的单进程终止（v26） |
+| `gui-open-remote-v1` | 远端无 GUI 时由本机桌面 GUI 打开 `lyrel -m <machine> new --open` 创建的工作区（v26） |
+| `host-copy-v1` | 服务端同机文件／目录树复制，保留权限位（v29，`CopyPath`） |
+| `host-file-write-v1` | 分段流式写入，解除单帧上限（v29，`OpenWrite`／`WriteChunk`／`CommitWrite`／`CancelWrite`） |
 
-pane 侧能力名（`protocol.rs` 的 `FEATURE_*` 常量）包括：`pane-owner`、`spawn-claim`、`agent-results`、`agent-requests`、`agent-state-age`、`resize-echo`、`xtgettcap-owner`、`static-sixel`、`restore-scrollback`、`handoff`、`update-server`、`glyph-registry`、`glyph-state`、`glyph-support`、`pane-colors`、`program-status`、`validated-titles`、`observer-replay-end`。每个常量的注释说明缺少它时客户端必须怎样降级——例如未见 `static-sixel` 时不得在 DA1 应答中广告 Sixel，未见 `glyph-support` 时 `q`／`s` 保持静默。
+pane 侧能力名（`protocol.rs` 的 `FEATURE_*` 常量）包括：`pane-owner`、`spawn-claim`、`agent-results`、`agent-requests`、`agent-state-age`、`resize-echo`、`xtgettcap-owner`、`static-sixel`、`restore-scrollback`、`conpty`、`handoff`、`update-server`、`glyph-registry`、`glyph-state`、`glyph-support`、`pane-colors`、`program-status`、`validated-titles`、`observer-replay-end`。每个常量的注释说明缺少它时客户端必须怎样降级——例如未见 `static-sixel` 时不得在 DA1 应答中广告 Sixel，未见 `glyph-support` 时 `q`／`s` 保持静默。
 
 ## dialect 拒绝与远端更新
 

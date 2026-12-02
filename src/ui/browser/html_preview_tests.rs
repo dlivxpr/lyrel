@@ -33,10 +33,19 @@ struct RemotePosixTestHost {
     root: PathBuf,
     local: SharedHost,
     connected: AtomicBool,
+    machine_host: bool,
 }
 
 impl RemotePosixTestHost {
     fn shared(id: HostId, root: PathBuf) -> SharedHost {
+        Self::shared_with_kind(id, root, true)
+    }
+
+    fn shared_sftp_like(id: HostId, root: PathBuf) -> SharedHost {
+        Self::shared_with_kind(id, root, false)
+    }
+
+    fn shared_with_kind(id: HostId, root: PathBuf, machine_host: bool) -> SharedHost {
         let canonical_root = std::fs::canonicalize(&root)
             .map(lyrel_core::core::path_spelling::local_spelling_buf)
             .unwrap_or(root);
@@ -45,6 +54,7 @@ impl RemotePosixTestHost {
             root: canonical_root,
             local: LocalHost::new(),
             connected: AtomicBool::new(true),
+            machine_host,
         })
     }
 
@@ -55,6 +65,7 @@ impl RemotePosixTestHost {
             root: canonical_root,
             local: LocalHost::new(),
             connected: AtomicBool::new(false),
+            machine_host: true,
         })
     }
 
@@ -87,6 +98,10 @@ impl RemotePosixTestHost {
 }
 
 impl Host for RemotePosixTestHost {
+    fn is_machine_host(&self) -> bool {
+        self.machine_host
+    }
+
     fn id(&self) -> HostId {
         self.id
     }
@@ -1240,4 +1255,70 @@ fn html_preview_auto_reloads_on_editor_save_and_fs_events(cx: &mut TestAppContex
     let cmds_after_fs = wait_for_reload_count(&app, &mut vcx, &tab_id, 2);
     assert_eq!(cmds_after_fs.last(), Some(&BrowserCommand::Reload));
     assert_eq!(http_get(mount_url).1, "<p>external-edit</p>");
+}
+
+#[gpui_kit::test]
+fn sftp_host_opens_in_app_html_preview_and_external_browser(cx: &mut TestAppContext) {
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.executor().allow_parking();
+    let sftp_dir = tempfile::tempdir().unwrap();
+    let site = sftp_dir.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<h1>sftp</h1>").unwrap();
+
+    // Registered only in HostRegistry (not in WorkspaceStore), matching SftpHost.
+    let sftp_host_id = HostId::from_connection_key("sftp:pane:77");
+    let sftp_host =
+        RemotePosixTestHost::shared_sftp_like(sftp_host_id, sftp_dir.path().to_path_buf());
+
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    cx.update(|cx| {
+        HostRegistry::insert(cx, sftp_host);
+    });
+
+    let remote_path = PathBuf::from("/site/index.html");
+    let tab_id = app.update_in(&mut vcx, |app, _window, cx| {
+        app.open_html_preview(sftp_host_id, &remote_path, cx);
+        app.active_browser_detail()
+            .expect("SftpHost HTML preview should open a browser tab")
+            .to_string()
+    });
+
+    let cmds = wait_for_commands(&app, &mut vcx, &tab_id, 2);
+    let mount_url = match &cmds[1] {
+        BrowserCommand::Navigate { url } => url.clone(),
+        other => panic!("expected Navigate for SftpHost HTML preview, got {other:?}"),
+    };
+    assert!(mount_url.starts_with("http://127.0.0.1:"));
+    assert!(mount_url.ends_with("/index.html"));
+    let (status, body) = http_get(&mount_url);
+    assert_eq!(status, 200);
+    assert_eq!(body, "<h1>sftp</h1>");
+
+    // Re-opening the same SftpHost HTML file deduplicates to the existing tab.
+    let tab_id_again = app.update_in(&mut vcx, |app, _window, cx| {
+        app.open_html_preview(sftp_host_id, &remote_path, cx);
+        app.active_browser_detail().unwrap().to_string()
+    });
+    assert_eq!(tab_id_again, tab_id);
+
+    // Toolbar "Open in System Browser" resolves the same SftpHost rather than LocalHost.
+    app.update_in(&mut vcx, |app, _window, cx| {
+        app.browser_open_external(&tab_id, cx);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let opened = loop {
+        settle(&mut vcx);
+        if let Some(url) = cx.opened_url() {
+            break url;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for external browser URL"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let (ext_status, ext_body) = http_get(&opened);
+    assert_eq!(ext_status, 200);
+    assert_eq!(ext_body, "<h1>sftp</h1>");
 }

@@ -153,6 +153,7 @@ impl LyrelApp {
     /// is only ever the tree.
     pub(crate) fn open_linked_file(
         &mut self,
+        host_id: lyrel_core::host::HostId,
         path: &Path,
         line: Option<u32>,
         column: Option<u32>,
@@ -161,11 +162,15 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         if is_dir {
-            self.file_tree_show(path, window, cx);
+            self.file_tree_show_on_host(host_id, path, window, cx);
             return;
         }
-        self.open_file_in_editor_at(path, line, column, window, cx);
-        self.file_tree_reveal_path(path, cx);
+        if let Some(host) = lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id) {
+            self.open_file_in_editor_on_host_at(host, path, line, column, window, cx);
+        }
+        if host_id == self.spawn_host(cx) {
+            self.file_tree_reveal_path(path, cx);
+        }
     }
 
     /// [`Self::open_file_in_editor`], landing the cursor on a line the caller
@@ -181,6 +186,20 @@ impl LyrelApp {
         let Some(host) = self.active_host(cx) else {
             return;
         };
+        self.open_file_in_editor_on_host_at(host, path, line, column, window, cx);
+    }
+
+    /// [`Self::open_file_in_editor_at`] against an explicit owning host so
+    /// cross-host panes and `SftpHost` buffers never fall back to `active_host`.
+    pub(crate) fn open_file_in_editor_on_host_at(
+        &mut self,
+        host: SharedHost,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cursor = line.map(|line| Position {
             line: line.saturating_sub(1),
             character: column.unwrap_or(1).saturating_sub(1),
@@ -1745,8 +1764,20 @@ impl LyrelApp {
             EditorPanelEvent::GoToLineRequested { id, line, column } => {
                 self.editor_go_to_line_landed(*id, *line, *column, window, cx);
             }
-            EditorPanelEvent::OpenLocationAt { path, line, column } => {
-                self.open_file_in_editor_at(path, Some(*line), Some(*column), window, cx);
+            EditorPanelEvent::OpenLocationAt {
+                host,
+                path,
+                line,
+                column,
+            } => {
+                self.open_file_in_editor_on_host_at(
+                    host.clone(),
+                    path,
+                    Some(*line),
+                    Some(*column),
+                    window,
+                    cx,
+                );
             }
             EditorPanelEvent::ShowLocations {
                 heading,
@@ -1787,7 +1818,51 @@ impl LyrelApp {
             EditorPanelEvent::OpenEditorSettings => {
                 self.open_settings_section(crate::ui::settings::SettingsSection::Editor, window, cx)
             }
-            EditorPanelEvent::UpdateRemoteServer => self.update_window_remote_server(window, cx),
+            EditorPanelEvent::UpdateRemoteServer(host_id) => {
+                self.update_remote_server_for_host(*host_id, window, cx)
+            }
+            EditorPanelEvent::BrowseSaveAsDirectory { id, host, start } => {
+                let host_id = host.id();
+                let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+                let start_dir = start
+                    .clone()
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.open_remote_dir_browser(
+                    host_id,
+                    host.clone(),
+                    start_dir,
+                    home,
+                    crate::ui::remote_dir_browser::RemoteDirPurpose::EditorSaveAs { id: *id },
+                    window,
+                    cx,
+                );
+            }
+            EditorPanelEvent::BrowseRemoteImage {
+                id,
+                editor,
+                host,
+                start,
+            } => {
+                let host_id = host.id();
+                let home = crate::ui::desktop_lookups::home_for_host(cx, host_id);
+                let start_dir = start
+                    .clone()
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                self.open_remote_dir_browser(
+                    host_id,
+                    host.clone(),
+                    start_dir,
+                    home,
+                    crate::ui::remote_dir_browser::RemoteDirPurpose::MarkdownInsertImage {
+                        id: *id,
+                        editor: *editor,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -1849,10 +1924,22 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !host_id.is_local()
-            || !self.can_spawn_locally(cx)
-            || lyrel_workbench_editor::code_editor::is_program(path)
-        {
+        if !host_id.is_local() {
+            let download_path = path.to_path_buf();
+            let message = t_fmt(
+                L10nKey::EditorBinaryFile,
+                &[("path", &path.display().to_string())],
+            );
+            let note = crate::ui::notification_history::Notification::info(message)
+                .title(t(L10nKey::Download))
+                .autohide(false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.download_remote_path(host_id, download_path.clone(), window, cx);
+                }));
+            window.notify_app(note, cx);
+            return;
+        }
+        if lyrel_workbench_editor::code_editor::is_program(path) {
             window.notify_app(
                 t_fmt(
                     L10nKey::EditorBinaryFile,

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -6,10 +7,12 @@ use lyrel_protocol::client::{ControlClient, PaneClient, PaneSession};
 use lyrel_protocol::core::agent_hooks::{HookAgent, HookTarget, HooksState, hooks_state};
 use lyrel_protocol::core::session::WorkspaceId;
 use lyrel_protocol::daemon::control::{
-    ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo,
+    ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo, feature,
 };
 use lyrel_protocol::daemon::protocol::{DaemonMsg, PaneInfo, PaneProcs, ShellSpec, WinSize};
-use lyrel_protocol::daemon::router::RouteTarget;
+use lyrel_protocol::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget};
+use lyrel_protocol::host::control::ControlHost;
+use lyrel_protocol::host::{HostId, SharedHost};
 
 use super::{Backend, CaptureSegment, RunSpec};
 use crate::exec::{ExecEnd, ExecRun, Transcript};
@@ -40,7 +43,7 @@ const NOT_RUNNING: &str =
 pub struct RealBackend {
     machine: Option<String>,
     route: Option<RouteTarget>,
-    control: Option<ControlClient>,
+    control: Option<Arc<ControlClient>>,
     panes: Option<PaneClient>,
     running: Option<RunningCommand>,
 }
@@ -94,7 +97,7 @@ impl RealBackend {
         Ok(Some(target))
     }
 
-    fn control_client(&mut self) -> Result<&ControlClient> {
+    fn control_client_arc(&mut self) -> Result<Arc<ControlClient>> {
         if self.control.is_none() {
             let hello = Self::hello_msg();
             let client = match self.route()? {
@@ -106,9 +109,27 @@ impl RealBackend {
                 })?,
                 None => self.local_control(&hello)?,
             };
-            self.control = Some(client);
+            self.control = Some(Arc::new(client));
         }
-        Ok(self.control.as_ref().expect("just filled"))
+        Ok(Arc::clone(self.control.as_ref().expect("just filled")))
+    }
+
+    fn control_client(&mut self) -> Result<&ControlClient> {
+        let _ = self.control_client_arc()?;
+        Ok(self.control.as_deref().expect("just filled"))
+    }
+
+    fn control_host(&mut self) -> Result<Arc<ControlHost>> {
+        let client = self.control_client_arc()?;
+        let key = match &self.route {
+            Some(target) => target.origin_key(),
+            None => self
+                .machine
+                .as_deref()
+                .map(|name| format!("machine:{name}"))
+                .unwrap_or_else(|| "remote".into()),
+        };
+        Ok(ControlHost::new(HostId::from_connection_key(&key), client))
     }
 
     fn pane_client(&mut self) -> Result<&PaneClient> {
@@ -204,17 +225,32 @@ impl Backend for RealBackend {
     }
 
     fn agent_hooks_state(&mut self, agent: HookAgent) -> Option<HooksState> {
+        let launch_commands = lyrel_protocol::core::config::Config::load().agent_launch;
         if self.machine.is_some() {
-            return None;
+            let host = self.control_host().ok()?;
+            let home = host.home();
+            if home.as_os_str().is_empty() || host.peer().agent_environment.is_none() {
+                return None;
+            }
+            let target = HookTarget::remote(&*host, home).with_launch_commands(&launch_commands);
+            return Some(hooks_state(&target, agent));
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let executable = crate::gui::find_executable().ok()?;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let executable = crate::server::server_exe().ok()?;
         let host = lyrel_protocol::host::local::LocalHost::new();
-        let target = HookTarget::local_for_exe(&*host, executable)?
-            .with_launch_commands(&lyrel_protocol::core::config::Config::load().agent_launch);
+        let target =
+            HookTarget::local_for_exe(&*host, executable)?.with_launch_commands(&launch_commands);
         Some(hooks_state(&target, agent))
+    }
+
+    fn host(&mut self) -> Result<SharedHost> {
+        if self.machine.is_some() {
+            Ok(self.control_host()?.into_shared())
+        } else {
+            Ok(lyrel_protocol::host::local::LocalHost::new())
+        }
     }
 
     fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {
@@ -437,6 +473,64 @@ impl Backend for RealBackend {
             on_event(event)?;
         }
         Ok(())
+    }
+
+    fn restart_remote_server(&mut self) -> Result<()> {
+        let target = self
+            .route()?
+            .ok_or_else(|| anyhow!("no remote machine selected"))?;
+        let mut stream = lyrel_protocol::daemon::transport::connect().context(NOT_RUNNING)?;
+        let header = RouteHeader {
+            target,
+            server_command: None,
+            channel: RouteChannel::Control,
+            action: RouteAction::RestartServer,
+        };
+        let machine = self.machine.as_deref().unwrap_or_default();
+        let ack = lyrel_protocol::daemon::router::negotiate(&mut stream, &header)
+            .with_context(|| format!("restarting server on machine '{machine}'"))?;
+        if !ack.performed(RouteAction::RestartServer) {
+            bail!("the local server is too old to restart remote servers");
+        }
+        self.control = None;
+        self.panes = None;
+        Ok(())
+    }
+
+    fn read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let resp = self
+            .control_client()?
+            .request_full(
+                ControlRequest::ReadFile {
+                    path: path.to_string(),
+                    max_bytes,
+                },
+                &[],
+            )
+            .with_context(|| format!("reading '{path}'"))?;
+        Ok(resp.blob)
+    }
+
+    fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool> {
+        let target = self
+            .route()?
+            .ok_or_else(|| anyhow!("no remote machine selected"))?;
+        let origin_key = target.origin_key();
+        let local = self.local_control(&Self::hello_msg())?;
+        if !local.hello().has_feature(feature::GUI_OPEN_REMOTE) {
+            local.close();
+            bail!("the local server is too old to open remote workspaces in the GUI");
+        }
+        let reply = local.request(ControlRequest::GuiOpen {
+            path: None,
+            workspace: Some(workspace),
+            machine: Some(origin_key),
+        });
+        local.close();
+        match reply? {
+            ReplyOk::Bool(opened) => Ok(opened),
+            other => bail!("the local server answered GuiOpen with {other:?}"),
+        }
     }
 }
 
@@ -776,5 +870,168 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("jump/proxy chain"), "{err}");
+    }
+
+    #[test]
+    fn remote_agent_hooks_state_inspects_remote_files_over_control_client() {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+
+        use lyrel_protocol::core::agent_hooks::install_hooks;
+        use lyrel_protocol::daemon::control::{
+            CONTROL_VERSION, ControlClientMsg, ControlReply, ControlServerMsg, WireError,
+        };
+        use lyrel_protocol::daemon::protocol::PROTOCOL_VERSION;
+        use lyrel_protocol::host::local::LocalHost;
+
+        let remote_dir = tempfile::tempdir().expect("temp remote home");
+        let home_path = remote_dir.path().to_path_buf();
+        let config_dir = tempfile::tempdir().expect("temp config");
+        lyrel_protocol::core::config::set_config_dir(config_dir.path().to_path_buf());
+
+        let serve_home = |home: PathBuf, with_env: bool| {
+            let (client_end, server_end) = crate::testbed::stream_pair();
+            let server = std::thread::spawn(move || {
+                let mut r = server_end.try_clone().expect("clone");
+                let mut w = server_end;
+                let local = LocalHost::new();
+                assert!(matches!(
+                    ControlClientMsg::read(&mut r).expect("read hello"),
+                    ControlClientMsg::Hello(_)
+                ));
+                let agent_environment = with_env.then(|| {
+                    let mut env = BTreeMap::new();
+                    let home_key = if local.separator() == '\\' {
+                        "USERPROFILE"
+                    } else {
+                        "HOME"
+                    };
+                    env.insert(home_key.into(), home.to_string_lossy().into_owned());
+                    env.insert("LYREL_HOST_OS".into(), std::env::consts::OS.into());
+                    env
+                });
+                ControlServerMsg::HelloOk(ControlHelloOk {
+                    control_version: CONTROL_VERSION,
+                    protocol_version: PROTOCOL_VERSION,
+                    build: "test-remote".into(),
+                    separator: local.separator(),
+                    home: home.to_string_lossy().into_owned(),
+                    os: local.os().map(str::to_string),
+                    agent_environment,
+                    features: vec![feature::CONTROL.into()],
+                    instance: "remote-hooks-test".into(),
+                })
+                .encode(&mut w)
+                .unwrap();
+
+                while let Ok(msg) = ControlClientMsg::read(&mut r) {
+                    match msg {
+                        ControlClientMsg::Request { req_id, req } => match req {
+                            ControlRequest::ReadFile { path, max_bytes } => {
+                                match local.read_file(Path::new(&path), max_bytes) {
+                                    Ok(blob) => {
+                                        let meta = local.stat(Path::new(&path)).unwrap();
+                                        ControlServerMsg::ResponseBlob {
+                                            req_id,
+                                            reply: ControlReply::Ok(ReplyOk::FileMeta { meta }),
+                                            blob,
+                                        }
+                                        .encode(&mut w)
+                                        .unwrap();
+                                    }
+                                    Err(e) => {
+                                        ControlServerMsg::Response {
+                                            req_id,
+                                            reply: ControlReply::Err(WireError::from_io(&e)),
+                                        }
+                                        .encode(&mut w)
+                                        .unwrap();
+                                    }
+                                }
+                            }
+                            ControlRequest::CreateDir { path, recursive } => {
+                                let reply = match local.create_dir(Path::new(&path), recursive) {
+                                    Ok(()) => ControlReply::Ok(ReplyOk::Unit),
+                                    Err(e) => ControlReply::Err(WireError::from_io(&e)),
+                                };
+                                ControlServerMsg::Response { req_id, reply }
+                                    .encode(&mut w)
+                                    .unwrap();
+                            }
+                            ControlRequest::Stat { path } => {
+                                let reply = match local.stat(Path::new(&path)) {
+                                    Ok(meta) => ControlReply::Ok(ReplyOk::Meta(meta)),
+                                    Err(e) => ControlReply::Err(WireError::from_io(&e)),
+                                };
+                                ControlServerMsg::Response { req_id, reply }
+                                    .encode(&mut w)
+                                    .unwrap();
+                            }
+                            other => panic!("unexpected hooks request: {other:?}"),
+                        },
+                        ControlClientMsg::RequestBlob {
+                            req_id,
+                            req: ControlRequest::WriteFile { path },
+                            blob,
+                        } => {
+                            let reply = match local.write_file(Path::new(&path), &blob) {
+                                Ok(meta) => ControlReply::Ok(ReplyOk::Meta(meta)),
+                                Err(e) => ControlReply::Err(WireError::from_io(&e)),
+                            };
+                            ControlServerMsg::Response { req_id, reply }
+                                .encode(&mut w)
+                                .unwrap();
+                        }
+                        other => panic!("unexpected client msg: {other:?}"),
+                    }
+                }
+            });
+            let client = Arc::new(
+                ControlClient::over_stream(client_end, &RealBackend::hello_msg())
+                    .expect("handshake"),
+            );
+            let mut backend = RealBackend::new(Some("devbox".into()));
+            backend.control = Some(Arc::clone(&client));
+            (backend, client, server)
+        };
+
+        // 1. Fresh remote home: Pi hook is NotInstalled.
+        let (mut backend, client, server) = serve_home(home_path.clone(), true);
+        assert_eq!(
+            backend.agent_hooks_state(HookAgent::Pi),
+            Some(HooksState::NotInstalled)
+        );
+
+        // 2. Stale/outdated Pi hook on remote home: Outdated.
+        let pi_ext = home_path
+            .join(".pi")
+            .join("agent")
+            .join("extensions")
+            .join("lyrel")
+            .join("index.ts");
+        std::fs::create_dir_all(pi_ext.parent().unwrap()).unwrap();
+        std::fs::write(&pi_ext, "// lyrel agent-hook pi — stale\n").unwrap();
+        assert_eq!(
+            backend.agent_hooks_state(HookAgent::Pi),
+            Some(HooksState::Outdated)
+        );
+
+        // 3. Up-to-date Pi hook installed for remote target: Installed.
+        let remote_host = backend.host().expect("control host");
+        let target = HookTarget::remote(&*remote_host, home_path.clone());
+        install_hooks(&target, HookAgent::Pi).expect("install remote pi hook");
+        assert_eq!(
+            backend.agent_hooks_state(HookAgent::Pi),
+            Some(HooksState::Installed)
+        );
+
+        client.close();
+        server.join().expect("server thread");
+
+        // 4. Legacy remote peer without agent_environment fails closed with None.
+        let (mut legacy_backend, legacy_client, legacy_server) = serve_home(home_path, false);
+        assert_eq!(legacy_backend.agent_hooks_state(HookAgent::Pi), None);
+        legacy_client.close();
+        legacy_server.join().expect("legacy server thread");
     }
 }

@@ -41,11 +41,21 @@ impl TerminalView {
         self.native_history_seed_pending = false;
         cx.notify();
         let shell_files = self.remote_shell_history_sources(cx);
+        let wsl_fallback = shell_files
+            .is_empty()
+            .then(|| self.local_wsl_history_fallback(cx))
+            .flatten();
         let loading = load.scope().clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {
-                    let files = shell_files
+                    let mut sources = shell_files;
+                    if sources.is_empty()
+                        && let Some((host, distro)) = wsl_fallback
+                    {
+                        sources = discover_wsl_shell_history_sources(host, &distro);
+                    }
+                    let files = sources
                         .into_iter()
                         .filter_map(|(host, path)| {
                             // The name comes along: it is what tells the loader
@@ -101,19 +111,28 @@ impl TerminalView {
     fn follow_pane_history_seed(&mut self, cx: &mut Context<Self>) {
         let owner = (self.host_id, self.pane_id);
         if !cx.global::<Config>().per_pane_history
-            || !self.host_id.is_local()
             || self.remote_context().is_some()
-            || !self.history.scope().is_local()
             || !self.terminal.at_prompt()
             || self.pane_history_seed == Some(owner)
         {
             return;
         }
-        let Some(path) = lyrel_core::daemon::history::path_for(self.pane_id) else {
-            return;
-        };
         let Some(host) = self.host(cx) else {
             return;
+        };
+        if !host.is_connected() {
+            return;
+        }
+        let path = if self.host_id.is_local() {
+            let Some(path) = lyrel_core::daemon::history::path_for(self.pane_id) else {
+                return;
+            };
+            path
+        } else {
+            let Some(home) = lyrel_ui_base::desktop_lookups::home_for_host(cx, self.host_id) else {
+                return;
+            };
+            remote_pane_history_path(host.as_ref(), &home, self.pane_id)
         };
         // The shell finished the seed before reporting this prompt. Read only
         // its private file, never another pane or the mutable .origin path.
@@ -128,15 +147,15 @@ impl TerminalView {
         };
         let load = self.history.seed_load();
         self.pane_history_seed = Some(owner);
-        cx.spawn(async move |this, cx| {
-            let seed = cx
-                .background_spawn(async move {
-                    host.read_file(&path, MAX_HISTORY_BYTES)
-                        .ok()
-                        .map(|bytes| crate::history::from_shell_file(name, &bytes))
-                })
-                .await;
-            this.update(cx, |view, cx| {
+        lyrel_ui_base::host_ops::HostOps::run(
+            host,
+            cx,
+            move |host| {
+                host.read_file(&path, MAX_HISTORY_BYTES)
+                    .ok()
+                    .map(|bytes| crate::history::from_shell_file(name, &bytes))
+            },
+            move |view, seed, cx| {
                 if view.pane_history_seed != Some(owner) {
                     return;
                 }
@@ -152,18 +171,34 @@ impl TerminalView {
                     return;
                 }
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
     }
 
     pub fn remote_shell_history_sources(
         &self,
         cx: &mut Context<Self>,
     ) -> Vec<(lyrel_ui_base::host_ops::SharedHost, std::path::PathBuf)> {
-        if self.history.scope().is_local() || self.host_id.is_local() {
+        if self.history.scope().is_local() {
             return Vec::new();
+        }
+        if self.host_id.is_local() {
+            let Some(ctx) = self.remote_context() else {
+                return Vec::new();
+            };
+            if ctx.kind != lyrel_core::daemon::protocol::RemoteKind::Wsl {
+                return Vec::new();
+            }
+            let Some(home) = wsl_home_from_cwd(self.cwd().as_deref()) else {
+                return Vec::new();
+            };
+            let Some(host) = self.host(cx) else {
+                return Vec::new();
+            };
+            if !host.is_connected() {
+                return Vec::new();
+            }
+            return wsl_shell_history_sources(&host, &ctx.target, &home);
         }
         // The Host reaches the workspace machine's home directory and nothing
         // beyond it. A pane that has ssh'ed onward from there (remote_context)
@@ -187,6 +222,24 @@ impl TerminalView {
             .into_iter()
             .map(|name| (std::sync::Arc::clone(&host), host.join(&home, name)))
             .collect()
+    }
+
+    fn local_wsl_history_fallback(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<(lyrel_ui_base::host_ops::SharedHost, String)> {
+        if self.history.scope().is_local() || !self.host_id.is_local() {
+            return None;
+        }
+        let ctx = self.remote_context()?;
+        if ctx.kind != lyrel_core::daemon::protocol::RemoteKind::Wsl {
+            return None;
+        }
+        let host = self.host(cx)?;
+        if !host.is_connected() {
+            return None;
+        }
+        Some((host, ctx.target))
     }
 
     pub fn flush_pending_history(&mut self) {
@@ -322,6 +375,72 @@ impl TerminalView {
                 .children(footer(hidden_below, format!("↓ {hidden_below} more"))),
         )
     }
+}
+
+fn remote_pane_history_path(
+    host: &dyn lyrel_core::host::Host,
+    home: &std::path::Path,
+    pane_id: u64,
+) -> std::path::PathBuf {
+    let config_dir = if host.separator() == '\\' {
+        let app_data = host.join(home, "AppData");
+        let roaming = host.join(&app_data, "Roaming");
+        host.join(&roaming, "lyrel")
+    } else {
+        let dot_config = host.join(home, ".config");
+        host.join(&dot_config, "lyrel")
+    };
+    let history_dir = host.join(&config_dir, "history");
+    host.join(&history_dir, &format!("pane-{pane_id}"))
+}
+
+fn wsl_home_from_cwd(cwd: Option<&std::path::Path>) -> Option<String> {
+    let raw = cwd?.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix("/home/") {
+        let user = rest.split('/').next().unwrap_or_default();
+        if !user.is_empty() {
+            return Some(format!("/home/{user}"));
+        }
+    }
+    if raw == "/root" || raw.starts_with("/root/") {
+        return Some("/root".to_string());
+    }
+    None
+}
+
+fn wsl_shell_history_sources(
+    host: &lyrel_ui_base::host_ops::SharedHost,
+    distro: &str,
+    posix_home: &str,
+) -> Vec<(lyrel_ui_base::host_ops::SharedHost, std::path::PathBuf)> {
+    crate::history::shell_history_names()
+        .into_iter()
+        .filter_map(|name| {
+            let posix = format!("{}/{name}", posix_home.trim_end_matches('/'));
+            let path = wsl_share_path(distro, &posix)?;
+            Some((std::sync::Arc::clone(host), path))
+        })
+        .collect()
+}
+
+fn discover_wsl_shell_history_sources(
+    host: lyrel_ui_base::host_ops::SharedHost,
+    distro: &str,
+) -> Vec<(lyrel_ui_base::host_ops::SharedHost, std::path::PathBuf)> {
+    if let Some(home_root) = wsl_share_path(distro, "/home")
+        && let Ok(entries) = host.read_dir(&home_root, None)
+    {
+        let mut users: Vec<String> = entries
+            .into_iter()
+            .filter(|entry| entry.is_dir && !entry.name.starts_with('.'))
+            .map(|entry| entry.name)
+            .collect();
+        if users.len() == 1 {
+            let user = users.remove(0);
+            return wsl_shell_history_sources(&host, distro, &format!("/home/{user}"));
+        }
+    }
+    wsl_shell_history_sources(&host, distro, "/root")
 }
 
 // 0ef08cf: a native shell channel owns its SSH/SFTP connection even while

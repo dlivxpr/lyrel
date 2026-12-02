@@ -266,6 +266,7 @@ impl Workload {
             let reply = client.request(ControlRequest::GuiOpen {
                 path: None,
                 workspace: Some(workspace),
+                machine: None,
             });
             match reply {
                 Ok(ReplyOk::Bool(true)) => break,

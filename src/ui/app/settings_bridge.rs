@@ -25,8 +25,18 @@ impl LyrelApp {
         let credentials =
             std::sync::Arc::new(crate::core::keychain::InMemoryCredentialStore::new());
         let usage_vault = credentials.clone();
+        let workspace_host = WorkspaceStore::host_of(cx, self.workspace);
+        let initial_host = if !workspace_host.is_local()
+            && lyrel_ui_base::host_registry::HostRegistry::lookup(cx, workspace_host)
+                .is_some_and(|host| host.is_machine_host() && host.is_connected())
+        {
+            workspace_host
+        } else {
+            HostId::LOCAL
+        };
         SettingsContext {
             owner,
+            initial_host,
             credentials,
             usage_vault,
             shells: Rc::new(move |cx| {

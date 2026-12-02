@@ -131,3 +131,67 @@ fn doctor_exits_nonzero_when_the_server_is_unreachable() {
         backend.control_calls
     );
 }
+
+#[test]
+fn doctor_with_machine_flag_separates_local_shell_env_from_remote_context() {
+    let ctx = Context {
+        pane: Some("7".into()),
+        ws: Some("0d4e1a54-0000-4000-8000-000000000001".into()),
+        config_dir: Some("/cfg/lyrel".into()),
+    };
+    let out = run_cli(
+        &["lyrel", "-m", "devbox", "doctor"],
+        &ctx,
+        &mut doctor_backend(),
+    );
+    let Outcome::Report(r) = out else {
+        panic!("doctor reports");
+    };
+    assert!(
+        r.human.contains("ignored for -m devbox"),
+        "human table should mark local LYREL_WS/LYREL_PANE as ignored for -m: {}",
+        r.human
+    );
+    assert!(
+        r.human.contains("set (/cfg/lyrel)"),
+        "LYREL_CONFIG_DIR still locates the local router: {}",
+        r.human
+    );
+    assert_eq!(r.json["context"]["config_dir"], serde_json::json!(true));
+    assert_eq!(r.json["context"]["workspace"], serde_json::json!(false));
+    assert_eq!(r.json["context"]["pane"], serde_json::json!(false));
+    assert_eq!(r.json["context"]["machine"], serde_json::json!("devbox"));
+    assert_eq!(r.json["local_env"]["workspace"], serde_json::json!(true));
+    assert_eq!(r.json["local_env"]["pane"], serde_json::json!(true));
+}
+
+#[test]
+fn doctor_with_machine_flag_reports_remote_hook_state_instead_of_local_only_message() {
+    use lyrel_protocol::core::agent_hooks::HookAgent;
+
+    let mut backend = doctor_backend();
+    backend.agent_hooks_states = HookAgent::ALL
+        .into_iter()
+        .map(|agent| match agent {
+            HookAgent::Pi => (agent, HooksState::Installed),
+            HookAgent::OhMyPi => (agent, HooksState::Outdated),
+            other => (other, HooksState::NotInstalled),
+        })
+        .collect();
+    let Outcome::Report(r) = run_cli(
+        &["lyrel", "-m", "devbox", "doctor"],
+        &Context::default(),
+        &mut backend,
+    ) else {
+        panic!("doctor reports");
+    };
+    assert!(
+        !r.human.contains("hooks are a local install"),
+        "remote doctor must not claim hooks are a local install: {}",
+        r.human
+    );
+    assert!(r.human.contains("Pi up to date"), "{}", r.human);
+    assert!(r.human.contains("OMP OUTDATED"), "{}", r.human);
+    assert_eq!(r.json["hooks"]["installed"], serde_json::json!(["pi"]));
+    assert_eq!(r.json["hooks"]["outdated"], serde_json::json!(["omp"]));
+}

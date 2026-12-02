@@ -63,13 +63,15 @@ pub fn native_separators(path: &Path) -> Cow<'_, Path> {
     lyrel_protocol::core::path_spelling::native_separators(path)
 }
 
-/// A path as a person knows it, for reading only: macOS keeps `/tmp`, `/var`
-/// and `/etc` under `/private` and links them from `/`, so every real path
-/// `git` or `canonicalize` hands back for a project in `/tmp` reads
-/// `/private/tmp/…` — a spelling no shell, Finder window or pane title uses.
-/// The stored path stays what it is; only what is drawn changes.
-pub fn readable_path(path: &str) -> Cow<'_, str> {
-    if cfg!(target_os = "macos") {
+/// A path as a person knows it on the given target OS (`std::env::consts::OS`
+/// spelling, e.g. `"macos"`, `"linux"`, `"windows"`), for reading only: macOS
+/// keeps `/tmp`, `/var` and `/etc` under `/private` and links them from `/`, so
+/// every real path `git` or `canonicalize` hands back for a project in `/tmp`
+/// reads `/private/tmp/…` — a spelling no shell, Finder window or pane title
+/// uses. Only strips `/private` when the **target** host is macOS, never when
+/// a macOS client is viewing a Linux or Windows remote host.
+pub fn readable_path_for_os<'a>(path: &'a str, target_os: Option<&str>) -> Cow<'a, str> {
+    if target_os == Some("macos") {
         for dir in ["/private/tmp", "/private/var", "/private/etc"] {
             if let Some(rest) = path.strip_prefix(dir)
                 && (rest.is_empty() || rest.starts_with('/'))
@@ -79,6 +81,11 @@ pub fn readable_path(path: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(path)
+}
+
+/// [`readable_path_for_os`] for paths known to live on the local desktop OS.
+pub fn readable_path(path: &str) -> Cow<'_, str> {
+    readable_path_for_os(path, Some(std::env::consts::OS))
 }
 
 /// Shortens `path` to start from `~` when it is (inside) `home` — the home
@@ -159,15 +166,43 @@ pub fn split_path_leaf(s: &str) -> (String, String) {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn private_system_dirs_read_the_way_macos_shows_them() {
-        assert_eq!(readable_path("/private/tmp/x/.lyrel"), "/tmp/x/.lyrel");
-        assert_eq!(readable_path("/private/var/folders"), "/var/folders");
-        assert_eq!(readable_path("/private/tmp"), "/tmp");
-        assert_eq!(readable_path("/private/tmpfoo"), "/private/tmpfoo");
-        assert_eq!(readable_path("/private/Users"), "/private/Users");
-        assert_eq!(readable_path("/Users/x"), "/Users/x");
+    fn readable_path_follows_target_os_not_client_os() {
+        assert_eq!(
+            readable_path_for_os("/private/tmp/x/.lyrel", Some("macos")),
+            "/tmp/x/.lyrel"
+        );
+        assert_eq!(
+            readable_path_for_os("/private/var/folders", Some("macos")),
+            "/var/folders"
+        );
+        assert_eq!(readable_path_for_os("/private/tmp", Some("macos")), "/tmp");
+        assert_eq!(
+            readable_path_for_os("/private/tmpfoo", Some("macos")),
+            "/private/tmpfoo"
+        );
+        assert_eq!(
+            readable_path_for_os("/private/Users", Some("macos")),
+            "/private/Users"
+        );
+        assert_eq!(readable_path_for_os("/Users/x", Some("macos")), "/Users/x");
+        // Non-macOS targets never strip `/private`, even when compiled on macOS.
+        assert_eq!(
+            readable_path_for_os("/private/tmp/x", Some("linux")),
+            "/private/tmp/x"
+        );
+        assert_eq!(
+            readable_path_for_os("/private/tmp/x", Some("windows")),
+            "/private/tmp/x"
+        );
+        assert_eq!(
+            readable_path_for_os("/private/tmp/x", None),
+            "/private/tmp/x"
+        );
+        assert_eq!(
+            readable_path_for_os(r"C:\work\proj\src\lib.rs", Some("windows")),
+            r"C:\work\proj\src\lib.rs"
+        );
     }
 
     #[test]

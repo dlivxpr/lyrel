@@ -700,7 +700,7 @@ fn graphics_consumer_cross_daemon_aggregate_rejects_without_losing_pixels_then_r
         terminals[0].1.update(cx, |view, cx| {
             view.scroll(-10_000, None, &Modifiers::default(), cx)
         });
-        {
+        let mut next_serial = {
             // The viewport and pressure travel to different daemons. Complete
             // a real round trip on the history owner before the new offer.
             graphics_send_fixture(&terminals[0].1, cx, 41, b"\x1b[0m");
@@ -727,7 +727,7 @@ fn graphics_consumer_cross_daemon_aggregate_rejects_without_losing_pixels_then_r
             // offer, which the protocol explicitly leaves retryable.
             let replies = tempfile::TempDir::new().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            let mut serial = 5;
+            let mut serial = 50;
             loop {
                 let reply_path = replies.path().join(format!("probe-{serial}"));
                 let request = format!(
@@ -761,7 +761,7 @@ fn graphics_consumer_cross_daemon_aggregate_rejects_without_losing_pixels_then_r
                 let reply = std::fs::read_to_string(&reply_path).unwrap();
                 let reply = unhex(reply.trim());
                 if reply.ends_with(b";OK\x1b\\") {
-                    break;
+                    break serial + 1;
                 }
                 assert!(
                     reply.ends_with(b"ENOSPC:Desktop graphics budget exhausted\x1b\\"),
@@ -803,10 +803,12 @@ fn graphics_consumer_cross_daemon_aggregate_rejects_without_losing_pixels_then_r
                 "the other daemon must authoritatively announce historical eviction"
             );
         });
+        let refused_serial = next_serial;
+        next_serial += 1;
         graphics_send_fixture(
             &terminals[2].1,
             cx,
-            6,
+            refused_serial,
             b"\x1b_Ga=T,i=8,p=1,c=2,r=1,C=1,f=32,s=1,v=1,q=2;AP8A/w==\x1b\\",
         );
         terminals[2].1.read_with(cx, |view, _| {
@@ -825,7 +827,7 @@ fn graphics_consumer_cross_daemon_aggregate_rejects_without_losing_pixels_then_r
             .unwrap();
         cx.run_until_parked();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut serial = 7;
+        let mut serial = next_serial;
         loop {
             cx.executor()
                 .advance_clock(std::time::Duration::from_millis(350));

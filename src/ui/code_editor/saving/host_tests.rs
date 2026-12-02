@@ -463,3 +463,118 @@ fn markdown_remote_save_as_rejects_identity_changed_while_bar_was_open(cx: &mut 
         );
     });
 }
+
+#[gpui_kit::test]
+fn remote_save_as_validates_empty_and_relative_paths_and_browses_remote_dirs(
+    cx: &mut TestAppContext,
+) {
+    let dir = canonical_tempdir();
+    let dest = dir.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let path = dir.path().join("note.txt");
+    std::fs::write(&path, "remote body").unwrap();
+    let host = FileHost::new(HostId(704));
+    let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+    app.update_in(&mut vcx, |app, window, cx| {
+        lyrel_ui_base::host_registry::HostRegistry::insert(cx, host.clone());
+        app.editor_open_on_host(host.clone(), &path, window, cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| app.active_buffer(cx).is_some())
+    });
+
+    vcx.dispatch_action(EditorSaveAs);
+    settle(&mut vcx);
+
+    // Submitting an empty path shows inline validation feedback instead of silently ignoring Enter.
+    vcx.update(|window, cx| {
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut vcx);
+    app.read_with(&vcx, |app, cx| {
+        let editor = app.editor.read(cx);
+        assert!(editor.has_bar(), "bar stays open on empty path");
+        assert_eq!(
+            editor.bar_error(),
+            Some(lyrel_ui_base::i18n::t(
+                lyrel_ui_base::i18n::L10nKey::EditorSaveAsEmptyPath
+            ))
+        );
+    });
+
+    // Submitting a relative path shows inline validation feedback.
+    vcx.update(|window, cx| {
+        window.input("relative/note.txt", cx);
+        window.press("enter", cx);
+    });
+    settle(&mut vcx);
+    app.read_with(&vcx, |app, cx| {
+        let editor = app.editor.read(cx);
+        assert!(editor.has_bar(), "bar stays open on relative path");
+        assert_eq!(
+            editor.bar_error(),
+            Some(lyrel_ui_base::i18n::t(
+                lyrel_ui_base::i18n::L10nKey::EditorSaveAsRelativePath
+            ))
+        );
+    });
+
+    // Browsing opens the shared remote directory browser on the buffer's host.
+    app.update_in(&mut vcx, |app, _window, cx| {
+        app.editor
+            .update(cx, |editor, cx| editor.browse_save_as_directory(cx));
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.remote_dir_browser
+                .as_ref()
+                .is_some_and(|b| b.browser.ready())
+        })
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        let browser = &app.remote_dir_browser.as_ref().unwrap().browser;
+        assert_eq!(browser.host, HostId(704));
+        app.browse_remote_dir(dest.clone(), window, cx);
+    });
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, _| {
+            app.remote_dir_browser
+                .as_ref()
+                .is_some_and(|b| b.browser.ready() && b.browser.current == dest)
+        })
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.confirm_remote_dir_browser(window, cx);
+    });
+    settle(&mut vcx);
+
+    use lyrel_core::host::Host as _;
+    let expected_target = host.join(&dest, "note.txt");
+    app.read_with(&vcx, |app, cx| {
+        let editor = app.editor.read(cx);
+        assert!(editor.has_bar(), "Save As bar stays open for confirmation");
+        assert!(
+            editor.bar_error().is_none(),
+            "picking a directory clears the validation error"
+        );
+        assert_eq!(
+            editor.bar.as_ref().unwrap().input_value(cx),
+            expected_target.to_string_lossy()
+        );
+    });
+
+    // Pressing Enter now saves explicitly to the browsed remote target.
+    vcx.update(|window, cx| window.press("enter", cx));
+    wait_until(&mut vcx, |vcx| {
+        app.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .is_some_and(|file| file.path == expected_target && !file.dirty && !file.saving)
+        })
+    });
+    assert_eq!(
+        std::fs::read_to_string(&expected_target).unwrap(),
+        "remote body"
+    );
+}

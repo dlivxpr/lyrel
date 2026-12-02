@@ -277,6 +277,10 @@ impl ListDelegate for SearchDelegate {
                     headline = t(L10nKey::SearchFilesNoRoots);
                     t(L10nKey::SearchFilesNoRootsHint)
                 }
+                FileList::Disconnected => {
+                    headline = t(L10nKey::SearchFilesDisconnected);
+                    t(L10nKey::SearchFilesDisconnectedHint)
+                }
                 FileList::Indexing => {
                     headline = t(L10nKey::SearchFilesIndexing);
                     ""
@@ -659,6 +663,7 @@ impl SearchView {
                 std::sync::Arc::ptr_eq(before, after)
             }
             (FileList::NoRoots, FileList::NoRoots)
+            | (FileList::Disconnected, FileList::Disconnected)
             | (FileList::Indexing, FileList::Indexing)
             | (FileList::Failed, FileList::Failed) => true,
             _ => false,
@@ -796,6 +801,14 @@ impl SearchView {
     pub(crate) fn assert_no_file_roots(&self, cx: &App) {
         let delegate = self.list.read(cx).delegate();
         assert!(matches!(delegate.catalog.files, FileList::NoRoots));
+        assert_eq!(delegate.row_count(), 0);
+        assert!(delegate.selected_item().is_none());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_files_disconnected(&self, cx: &App) {
+        let delegate = self.list.read(cx).delegate();
+        assert!(matches!(delegate.catalog.files, FileList::Disconnected));
         assert_eq!(delegate.row_count(), 0);
         assert!(delegate.selected_item().is_none());
     }

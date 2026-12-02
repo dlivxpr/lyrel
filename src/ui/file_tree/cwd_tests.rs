@@ -296,3 +296,189 @@ fn remote_files_tree_and_both_searches_share_the_context_pane_checkout(cx: &mut 
     host.client().close();
     thread.join().unwrap();
 }
+
+#[gpui_kit::test]
+fn remote_quick_open_excludes_remote_home_and_indexes_project_subdirectory(
+    cx: &mut TestAppContext,
+) {
+    let _serial = serial();
+    let temp = tempfile::tempdir().unwrap();
+    let remote_home = lyrel_core::core::path_spelling::local_spelling_buf(
+        std::fs::canonicalize(temp.path()).unwrap(),
+    );
+    let project_dir = remote_home.join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(remote_home.join("dotfile.txt"), "home").unwrap();
+    std::fs::write(project_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let (app, mut vcx, _stream) = harness_with_pane(cx);
+    let target = RemoteTarget::Alias {
+        alias: "quick-open-remote-home-test".into(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let thread = std::thread::spawn(move || {
+        lyrel_core::host::server::serve(server, lyrel_core::host::local::LocalHost::new()).unwrap();
+    });
+    let host = RemoteHost::over_tcp(
+        stream,
+        &target.connection_key(),
+        &ControlHello::host_rpc("quick-open-remote-home-test", "test-window"),
+    )
+    .unwrap();
+    let id = target.host_id();
+    let remote_workspace = WorkspaceId::new();
+    let pane_workspace = PaneWorkspace {
+        workspace: remote_workspace,
+        target: target.clone(),
+        spec: None,
+        label: None,
+        resize_echo: false,
+    };
+    let view = WindowView::on_remote(RemoteRef::new(target, remote_workspace));
+    let window_workspace = view.id;
+
+    let pane = app.update_in(&mut vcx, |app, _window, cx| {
+        let mut views = WorkspaceStore::all(cx).clone();
+        views.views.push(view);
+        WorkspaceStore::install_for_test(cx, views);
+        app.workspace = window_workspace;
+        HostRegistry::insert(cx, host.clone());
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, id, Some(remote_home.clone()));
+        let pane = app.tabs[0]
+            .pane
+            .first_leaf()
+            .unwrap()
+            .terminal()
+            .unwrap()
+            .clone();
+        pane.update(cx, |pane, _| {
+            pane.set_workspace(Some(pane_workspace.clone()));
+            pane.set_git_status_cwd_for_test(Some(remote_home.clone()));
+        });
+        pane
+    });
+
+    // When sitting in remote $HOME, Quick Open must exclude it (NoRoots) instead of walking it.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.refresh_file_index(window, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        vcx.background_executor.run_until_parked();
+        let list = app.read_with(&vcx, |app, cx| app.file_list_now(cx));
+        if !matches!(list, lyrel_ui_base::file_search::FileList::Indexing) {
+            assert!(
+                matches!(list, lyrel_ui_base::file_search::FileList::NoRoots),
+                "Quick Open in remote $HOME should resolve to NoRoots, got {list:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Quick Open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // In a project subdirectory under remote $HOME, Quick Open indexes normally.
+    app.update_in(&mut vcx, |app, window, cx| {
+        pane.update(cx, |pane, _| {
+            pane.set_git_status_cwd_for_test(Some(project_dir.clone()));
+        });
+        app.refresh_file_index(window, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        vcx.background_executor.run_until_parked();
+        let list = app.read_with(&vcx, |app, cx| app.file_list_now(cx));
+        if !matches!(list, lyrel_ui_base::file_search::FileList::Indexing) {
+            let lyrel_ui_base::file_search::FileList::Ready(index) = list else {
+                panic!("expected Ready index for project subdirectory, got {list:?}");
+            };
+            assert!(
+                index.files.iter().any(|f| f.name() == "main.rs"),
+                "expected main.rs in project subdirectory index, got {:?}",
+                index.files
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for project subdirectory Quick Open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    app.update_in(&mut vcx, |app, _, cx| {
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, id, None);
+        app.sftp_close_browser(cx);
+    });
+    host.client().close();
+    thread.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn remote_file_tree_falls_back_to_remote_home_when_no_explicit_roots(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let (app, mut vcx, _stream) = harness_with_pane(cx);
+    let target = RemoteTarget::Alias {
+        alias: "file-tree-remote-home-test".into(),
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let thread = std::thread::spawn(move || {
+        lyrel_core::host::server::serve(server, lyrel_core::host::local::LocalHost::new()).unwrap();
+    });
+    let host = RemoteHost::over_tcp(
+        stream,
+        &target.connection_key(),
+        &ControlHello::host_rpc("file-tree-remote-home-test", "test-window"),
+    )
+    .unwrap();
+    let id = target.host_id();
+    let remote_home = PathBuf::from("/home/remote-user");
+    let remote_workspace = WorkspaceId::new();
+    let pane_workspace = PaneWorkspace {
+        workspace: remote_workspace,
+        target: target.clone(),
+        spec: None,
+        label: None,
+        resize_echo: false,
+    };
+    let view = WindowView::on_remote(RemoteRef::new(target, remote_workspace));
+    let window_workspace = view.id;
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        let mut views = WorkspaceStore::all(cx).clone();
+        views.views.push(view);
+        WorkspaceStore::install_for_test(cx, views);
+        app.workspace = window_workspace;
+        HostRegistry::insert(cx, host.clone());
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, id, Some(remote_home.clone()));
+        let pane = app.tabs[0]
+            .pane
+            .first_leaf()
+            .unwrap()
+            .terminal()
+            .unwrap()
+            .clone();
+        pane.update(cx, |pane, _| {
+            pane.set_workspace(Some(pane_workspace));
+            pane.set_git_status_cwd_for_test(None);
+        });
+        window.focus(&pane.focus_handle(cx), cx);
+        app.file_tree_refresh_roots(window, cx);
+        assert_eq!(
+            app.tab_code().unwrap().roots,
+            vec![remote_home.clone()],
+            "empty remote File Tree should fall back to remote $HOME"
+        );
+        lyrel_ui_base::desktop_lookups::publish_remote_home(cx, id, None);
+        app.sftp_close_browser(cx);
+    });
+    host.client().close();
+    thread.join().unwrap();
+}

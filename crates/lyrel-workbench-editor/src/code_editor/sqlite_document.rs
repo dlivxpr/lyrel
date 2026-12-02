@@ -148,6 +148,7 @@ pub struct UiState {
     total: Option<u64>,
     count_failed: bool,
     error: Option<SharedString>,
+    can_update_remote_server: bool,
     notice: Option<SharedString>,
     stale: bool,
     busy: bool,
@@ -172,6 +173,31 @@ impl UiState {
     }
 }
 
+/// Actionable events emitted by [`SqliteDocument`] for the enclosing editor
+/// panel shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqliteDocumentEvent {
+    /// Request updating the managed remote `lyrel-server` owning this database.
+    UpdateRemoteServer(lyrel_core::host::HostId),
+}
+
+impl gpui_kit::EventEmitter<SqliteDocumentEvent> for SqliteDocument {}
+
+fn open_error_state(host: &dyn lyrel_core::host::Host, error: &io::Error) -> (SharedString, bool) {
+    if error.kind() == io::ErrorKind::Unsupported {
+        if !host.is_machine_host() {
+            return (t(L10nKey::EditorSqliteRequiresManagedRemote).into(), false);
+        }
+        if !host.id().is_local() {
+            return (t(L10nKey::EditorSqliteRemoteUnsupported).into(), true);
+        }
+    }
+    (
+        format!("{}: {error}", t(L10nKey::EditorSqliteOpenFailed)).into(),
+        false,
+    )
+}
+
 /// A database open on its owning Host: the read view, its schema and the
 /// latest page of the selected object.
 pub struct SqliteDocument {
@@ -193,6 +219,7 @@ pub struct SqliteDocument {
     count_failed: bool,
 
     error: Option<SharedString>,
+    can_update_remote_server: bool,
     notice: Option<SharedString>,
     stale: bool,
     /// The schema/table identity every in-flight request is checked against.
@@ -274,6 +301,7 @@ impl SqliteDocument {
             total: None,
             count_failed: false,
             error: None,
+            can_update_remote_server: false,
             notice: None,
             stale: false,
             epoch: 0,
@@ -343,6 +371,7 @@ impl SqliteDocument {
             total: self.total,
             count_failed: self.count_failed,
             error: self.error.clone(),
+            can_update_remote_server: self.can_update_remote_server,
             notice: self.notice.clone(),
             stale: self.stale,
             busy: self.is_busy(),
@@ -373,13 +402,15 @@ impl SqliteDocument {
                 self.total = None;
                 self.count_failed = false;
                 self.error = None;
+                self.can_update_remote_server = false;
                 self.stale = false;
             }
             Err(error) => {
                 self.view = None;
                 self.selected = None;
-                self.error =
-                    Some(format!("{}: {error}", t(L10nKey::EditorSqliteOpenFailed)).into());
+                let (message, can_update) = open_error_state(self.host.as_ref(), &error);
+                self.error = Some(message);
+                self.can_update_remote_server = can_update;
             }
         }
         self.columns_busy = false;
@@ -940,13 +971,21 @@ impl SqliteDocument {
                         document.notice = Some(t(L10nKey::EditorSqliteCancelled).into());
                     }
                     Err(error) => {
-                        document.error =
-                            Some(format!("{}: {error}", t(L10nKey::EditorSqliteOpenFailed)).into());
+                        let (message, can_update) =
+                            open_error_state(document.host.as_ref(), &error);
+                        document.error = Some(message);
+                        document.can_update_remote_server = can_update;
                     }
                 }
                 document.touch_grid(cx);
             },
         );
+    }
+
+    pub fn request_update_remote_server(&mut self, cx: &mut Context<Self>) {
+        if self.can_update_remote_server {
+            cx.emit(SqliteDocumentEvent::UpdateRemoteServer(self.host.id()));
+        }
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -2302,11 +2341,28 @@ impl SqliteView {
                 )
             })
             .child(
-                Button::new("sqlite-retry")
-                    .ghost()
-                    .xsmall()
-                    .label(t(L10nKey::EditorSqliteRefresh))
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .when(self.state.can_update_remote_server, |row| {
+                        row.child(
+                            Button::new("sqlite-update-remote-server")
+                                .outline()
+                                .xsmall()
+                                .label(t(L10nKey::LspCapsuleUpdateRemoteServer))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.document
+                                        .update(cx, |doc, cx| doc.request_update_remote_server(cx));
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("sqlite-retry")
+                            .ghost()
+                            .xsmall()
+                            .label(t(L10nKey::EditorSqliteRefresh))
+                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                    ),
             )
     }
 

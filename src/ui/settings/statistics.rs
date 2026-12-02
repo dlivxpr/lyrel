@@ -123,10 +123,14 @@ impl Presentation {
     }
 }
 impl StatisticsState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
+    pub(crate) fn new(
+        initial_host: HostId,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Self {
         let date = chrono::Local::now().format("%Y-%m-%d").to_string();
         Self {
-            host: HostId::LOCAL,
+            host: initial_host,
             content_scroll: gpui_kit::ScrollHandle::new(),
             agent: None,
             period: Period::Month,

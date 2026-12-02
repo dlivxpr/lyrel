@@ -243,6 +243,8 @@ pub struct LyrelApp {
     pub(crate) session: SessionLifecycle,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) worktree_prompt: Option<crate::ui::worktree_prompt::WorktreePrompt>,
+    pub(crate) remote_dir_browser: Option<crate::ui::remote_dir_browser::WorkbenchDirBrowser>,
+    pub(crate) remote_dir_browser_seq: u64,
     /// The worktree removal confirmation, while it shows. Both Git menus —
     /// the Changes panel's branch menu and the status bar's checkout menu —
     /// open it for the checkout their removal entry names (#352).
@@ -431,6 +433,11 @@ pub struct LyrelApp {
     /// has not been observed yet (#385). A different reported id is a failed
     /// exact resume; the pane itself is left alone.
     pub(crate) exact_resumes: Vec<crate::ui::agent_launch::ExactResumeExpectation>,
+    /// Coding agents discovered on the active connected Managed Remote host via
+    /// `Host::resolve_executable`, scoped to `remote_agents_host`.
+    pub(crate) remote_agents_host: lyrel_ui_base::host_ops::HostId,
+    pub(crate) remote_agents: Vec<crate::core::cli_agent::CLIAgent>,
+    pub(crate) remote_agents_seq: u64,
     /// Why the window opened with no terminal in it. Shown on the home screen,
     /// which is otherwise indistinguishable from having closed everything.
     pub(crate) startup_error: Option<gpui_kit::SharedString>,
@@ -792,6 +799,7 @@ impl LyrelApp {
         let previous_host = self.spawn_host(cx);
         if previous_host != WorkspaceStore::host_of(cx, id) || self.workspace != id {
             self.worktree_prompt = None;
+            self.remote_dir_browser = None;
         }
         self.workspace = id;
         self.adopt_tool_layout(id, cx);
@@ -1270,6 +1278,50 @@ impl LyrelApp {
     fn update_window_remote_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace) else {
             self.update_local_server(window, cx);
+            return;
+        };
+        let target = remote.target.clone();
+        let label = crate::ui::desktop_lookups::route_label(cx, &remote);
+        if !target.hosts_our_server() {
+            window.notify_app(
+                t_fmt(L10nKey::AppRestartServerNoServer, &[("label", &label)]),
+                cx,
+            );
+            return;
+        }
+        self.confirm_update_remote_server(target, label, window, cx);
+    }
+
+    /// Updates the managed remote `lyrel-server` owning `host_id`. Never falls
+    /// back to `update_local_server`: an unmanaged pane adapter (`SftpHost`) or
+    /// local host cannot trigger a local daemon restart from a remote-server
+    /// upgrade affordance (#526).
+    pub(crate) fn update_remote_server_for_host(
+        &mut self,
+        host_id: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if host_id.is_local() {
+            return;
+        }
+        if lyrel_ui_base::host_registry::HostRegistry::lookup(cx, host_id)
+            .is_some_and(|host| !host.is_machine_host())
+        {
+            return;
+        }
+        let Some(remote) = WorkspaceStore::remote_ref(cx, self.workspace)
+            .filter(|remote| remote.host_id() == host_id)
+            .or_else(|| {
+                WorkspaceStore::all(cx)
+                    .views
+                    .iter()
+                    .filter(|view| view.open)
+                    .filter_map(|view| view.host.as_ref())
+                    .find(|remote| remote.host_id() == host_id)
+                    .cloned()
+            })
+        else {
             return;
         };
         let target = remote.target.clone();
@@ -4611,9 +4663,6 @@ impl LyrelApp {
                     .filter(|remote| remote.target.hosts_our_server())
                     .map(|remote| crate::ui::desktop_lookups::route_label(cx, &remote)),
             },
-            WorkspaceStore::all(cx)
-                .get(self.workspace)
-                .is_some_and(|w| w.is_remote()),
             self.unsaved_ssh_session(window, cx).is_some(),
         )
         .with_editor(self.editor_palette_items(cx), self.editor_can_dispatch(cx));
@@ -4909,7 +4958,7 @@ impl LyrelApp {
             RenameTab => self.start_rename(self.tabs.active_index(), window, cx),
             NewWorktreeTab => self.new_worktree_tab(self.tabs.active_index(), window, cx),
             NewGroup => self.new_empty_group(window, cx),
-            OpenFolderAsGroup => self.open_folder_as_group(cx),
+            OpenFolderAsGroup => self.open_folder_as_group(window, cx),
             CloseOtherTabs => self.close_other_tabs(self.tabs.active_index(), window, cx),
             CloseTabsToTheRight => self.close_tabs_right_of(self.tabs.active_index(), window, cx),
             CopyWorkingDirectory => self.copy_active_cwd(window, cx),

@@ -299,6 +299,11 @@ pub fn explain_io(err: &std::io::Error) -> String {
         ErrorKind::ReadOnlyFilesystem => L10nKey::IoReadOnly,
         ErrorKind::ResourceBusy => L10nKey::IoBusy,
         ErrorKind::TimedOut => L10nKey::IoTimedOut,
+        ErrorKind::NotConnected => L10nKey::IoNotConnected,
+        ErrorKind::BrokenPipe => L10nKey::IoBrokenPipe,
+        ErrorKind::ConnectionReset => L10nKey::IoConnectionReset,
+        ErrorKind::ConnectionRefused => L10nKey::IoConnectionRefused,
+        ErrorKind::UnexpectedEof => L10nKey::IoUnexpectedEof,
         _ => return err.to_string(),
     };
     crate::i18n::t(key).to_string()
@@ -447,6 +452,44 @@ mod tests {
             explain_io(&Error::other("the widget frobnicated")),
             "the widget frobnicated"
         );
+    }
+
+    #[test]
+    fn network_disconnect_errors_get_localized_friendly_messages() {
+        use std::io::{Error, ErrorKind};
+
+        let kinds = [
+            ErrorKind::NotConnected,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::UnexpectedEof,
+        ];
+
+        crate::i18n::set_locale("en");
+        let mut en_messages = Vec::new();
+        for kind in kinds {
+            let text = explain_io(&Error::new(kind, "raw-transport-error"));
+            assert!(
+                !text.contains("raw-transport-error"),
+                "en {kind:?} should be localized, got: {text}"
+            );
+            assert!(text.ends_with('.'), "en {kind:?}: {text}");
+            en_messages.push(text);
+        }
+
+        crate::i18n::set_locale("zh-CN");
+        for (kind, en) in kinds.into_iter().zip(en_messages.iter()) {
+            let text = explain_io(&Error::new(kind, "raw-transport-error"));
+            assert!(
+                !text.contains("raw-transport-error"),
+                "zh-CN {kind:?} should be localized, got: {text}"
+            );
+            assert_ne!(&text, en, "zh-CN {kind:?} must differ from en");
+            assert!(text.ends_with('。'), "zh-CN {kind:?}: {text}");
+        }
+
+        crate::i18n::set_locale("en");
     }
     use std::path::{Path, PathBuf};
 

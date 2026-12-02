@@ -38,6 +38,7 @@ pub struct EditorBar {
     kind: BarKind,
     identity: SaveIdentity,
     input: Entity<InputState>,
+    error: Option<SharedString>,
     _sub: Subscription,
 }
 
@@ -780,12 +781,12 @@ impl EditorPanelState {
         } else {
             PathBuf::from(file.label().to_string())
         };
-        let dir = file
-            .path
-            .parent()
-            .filter(|_| file.untitled.is_none())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.to_path_buf());
+        let dir = if file.untitled.is_none() {
+            lyrel_core::host::path::parent(&file.path, file.host.separator())
+                .unwrap_or_else(|| root.to_path_buf())
+        } else {
+            root.to_path_buf()
+        };
         if !file.host.id().is_local() {
             let initial = if dir.as_os_str().is_empty() {
                 suggested
@@ -904,6 +905,15 @@ impl EditorPanelState {
             &input,
             window,
             move |editor, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if editor
+                        .bar
+                        .as_mut()
+                        .is_some_and(|bar| bar.error.take().is_some())
+                    {
+                        cx.notify();
+                    }
+                }
                 InputEvent::PressEnter { .. } => {
                     editor.submit_bar(window, cx);
                 }
@@ -924,6 +934,7 @@ impl EditorPanelState {
             kind,
             identity,
             input,
+            error: None,
             _sub: sub,
         });
         cx.notify();
@@ -945,9 +956,80 @@ impl EditorPanelState {
         self.bar.is_some()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bar_error(&self) -> Option<&str> {
+        self.bar.as_ref().and_then(|b| b.error.as_deref())
+    }
+
     #[cfg(test)]
     pub fn bar_input_value(&self, cx: &gpui_kit::App) -> Option<String> {
         self.bar.as_ref().map(|b| b.input_value(cx))
+    }
+
+    /// Ask the workbench shell to open the shared remote directory browser for
+    /// the active remote Save As bar.
+    pub fn browse_save_as_directory(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.bar.as_ref() else {
+            return;
+        };
+        let BarKind::SaveAs { id } = bar.kind else {
+            return;
+        };
+        let Some(file) = self.buffers.get(id) else {
+            return;
+        };
+        let host = file.host.clone();
+        let windows_paths = host.separator() == '\\';
+        let current_text = bar.input.read(cx).value().trim().to_string();
+        let start = if !current_text.is_empty() && host.is_absolute(Path::new(&current_text)) {
+            remote_path_parent(&current_text, windows_paths)
+        } else if file.untitled.is_none() {
+            remote_path_parent(&file.path.to_string_lossy(), windows_paths)
+        } else {
+            None
+        };
+        cx.emit(EditorPanelEvent::BrowseSaveAsDirectory { id, host, start });
+    }
+
+    /// Apply a directory picked from the shared remote directory browser to the
+    /// open Save As bar, preserving the current filename and clearing any
+    /// validation error.
+    pub fn apply_save_as_directory(
+        &mut self,
+        id: BufferId,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((identity, input)) = self.bar.as_ref().and_then(|bar| match bar.kind {
+            BarKind::SaveAs { id: bar_id } if bar_id == id => {
+                Some((bar.identity.clone(), bar.input.clone()))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        if !self.accepts_prompt(&identity, cx) {
+            return;
+        }
+        let Some(file) = self.buffers.get(id) else {
+            return;
+        };
+        let host = file.host.clone();
+        let windows_paths = host.separator() == '\\';
+        let current_text = input.read(cx).value().trim().to_string();
+        let filename = remote_path_filename(&current_text, windows_paths)
+            .unwrap_or_else(|| suggested_save_as_name(file));
+        let joined = host.join(&directory, &filename);
+        let value = joined.to_string_lossy().into_owned();
+        input.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.focus(window, cx);
+        });
+        if let Some(bar) = self.bar.as_mut() {
+            bar.error = None;
+        }
+        cx.notify();
     }
 
     pub fn bar_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
@@ -989,12 +1071,24 @@ impl EditorPanelState {
                 cx.emit(EditorPanelEvent::RenameRequested { id, offset, name });
             }
             BarKind::SaveAs { id } => {
-                let path = PathBuf::from(text.trim());
+                let trimmed = text.trim();
                 let Some(file) = self.buffers.get(id) else {
                     return;
                 };
                 let host = file.host.clone();
-                if path.as_os_str().is_empty() || !host.is_absolute(&path) {
+                if trimmed.is_empty() {
+                    if let Some(bar) = self.bar.as_mut() {
+                        bar.error = Some(t(L10nKey::EditorSaveAsEmptyPath).into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                let path = PathBuf::from(trimmed);
+                if !host.is_absolute(&path) {
+                    if let Some(bar) = self.bar.as_mut() {
+                        bar.error = Some(t(L10nKey::EditorSaveAsRelativePath).into());
+                    }
+                    cx.notify();
                     return;
                 }
                 self.bar = None;
@@ -1190,39 +1284,97 @@ impl EditorPanelState {
         }
     }
 
-    pub fn render_bar(&self, cx: &gpui_kit::App) -> Option<AnyElement> {
+    pub fn render_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = self.bar.as_ref()?;
         let label = match bar.kind {
             BarKind::GoToLine { .. } => t(L10nKey::EditorGoToLine),
             BarKind::SaveAs { .. } => t(L10nKey::EditorSaveAs),
             BarKind::Rename { .. } => t(L10nKey::LspRenameSymbol),
         };
-        Some(
-            h_flex()
-                .flex_none()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .px(px(lyrel_ui_base::display::CONTENT_INSET))
-                .py_1()
-                .border_b_1()
-                .border_color(cx.theme().sidebar_border)
-                .text_sm()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&bar.input).small()),
-                )
-                .into_any_element(),
-        )
+        let is_save_as = matches!(bar.kind, BarKind::SaveAs { .. });
+        let input = bar.input.clone();
+        let error = bar.error.clone();
+        let mut row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(&input).small()));
+        if is_save_as {
+            row = row.child(
+                Button::new("editor-save-as-browse")
+                    .ghost()
+                    .small()
+                    .label(t(L10nKey::EditorSaveAsBrowse))
+                    .on_click(cx.listener(|editor, _, _, cx| {
+                        editor.browse_save_as_directory(cx);
+                    })),
+            );
+        }
+        let mut container = v_flex()
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .px(px(lyrel_ui_base::display::CONTENT_INSET))
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().sidebar_border)
+            .text_sm()
+            .child(row);
+        if let Some(error) = error {
+            container = container.child(
+                div()
+                    .id("editor-bar-error")
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error),
+            );
+        }
+        Some(container.into_any_element())
     }
+}
+
+fn suggested_save_as_name(file: &OpenFile) -> String {
+    if file.untitled.is_some() {
+        let extension = if file.input.markdown().is_some() {
+            "md"
+        } else if file.input.svg().is_some() {
+            "svg"
+        } else if file.input.yaml().is_some() {
+            "yaml"
+        } else if file.input.toml().is_some() {
+            "toml"
+        } else {
+            "txt"
+        };
+        format!("{}.{extension}", file.label())
+    } else {
+        file.label().to_string()
+    }
+}
+
+fn remote_path_parent(path: &str, windows_paths: bool) -> Option<PathBuf> {
+    let sep = if windows_paths { '\\' } else { '/' };
+    lyrel_protocol::host::path::parent(Path::new(path), sep)
+}
+
+fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
+    let sep = if windows_paths { '\\' } else { '/' };
+    if path.is_empty()
+        || path
+            .chars()
+            .next_back()
+            .is_some_and(|c| lyrel_protocol::host::path::is_sep(c, sep))
+    {
+        return None;
+    }
+    lyrel_protocol::host::path::file_name(Path::new(path), sep)
 }
 
 enum SaveOutcome {

@@ -8,11 +8,10 @@
 //! usual, and quitting it leaves the shell behind.
 //!
 //! Which agents are offered: on this computer, those whose launch program is
-//! on `PATH`. A remote workspace's `PATH` is not something the `Host` trait can
-//! answer — it has no way to run a command or read the far shell's
-//! environment — so there the list is the agents seen running in that
-//! workspace before (`WindowView::seen_agents`). Either way the order is
-//! frecency, recorded the way saved SSH hosts' is.
+//! on `PATH`. On a connected Managed Remote workspace, installed agents are
+//! probed off the UI thread via `Host::resolve_executable` and merged with any
+//! agents already seen running in that workspace (`WindowView::seen_agents`).
+//! Either way the order is frecency, recorded the way saved SSH hosts' is.
 
 use crate::ui::notification_history::NotificationWindowExt as _;
 use std::collections::HashMap;
@@ -71,6 +70,21 @@ pub(crate) fn installed_on(
         .filter(|agent| {
             launch_program(&agent.launch_command(overrides))
                 .is_some_and(|program| program_on_path(&program, path))
+        })
+        .collect()
+}
+
+/// The agents whose launch program resolves on `host` via
+/// `Host::resolve_executable`, in [`CLIAgent::ALL`] order.
+pub(crate) fn installed_on_host(
+    host: &dyn lyrel_core::host::Host,
+    overrides: &HashMap<String, String>,
+) -> Vec<CLIAgent> {
+    CLIAgent::ALL
+        .into_iter()
+        .filter(|agent| {
+            launch_program(&agent.launch_command(overrides))
+                .is_some_and(|program| host.resolve_executable(&program).ok().flatten().is_some())
         })
         .collect()
 }
@@ -399,6 +413,41 @@ fn history_destination_ready(
 }
 
 impl LyrelApp {
+    /// Probe installed coding agents on the active connected Managed Remote host
+    /// via `Host::resolve_executable` off the UI thread so Quick Launch lists
+    /// them before any agent has been observed running.
+    pub(crate) fn refresh_remote_agents(&mut self, cx: &mut Context<Self>) {
+        let host_id = self.spawn_host(cx);
+        self.remote_agents_host = host_id;
+        self.remote_agents_seq = self.remote_agents_seq.wrapping_add(1);
+        let seq = self.remote_agents_seq;
+        if host_id.is_local() {
+            self.remote_agents.clear();
+            return;
+        }
+        let Some(host) = lyrel_ui_base::host_registry::HostRegistry::get(cx, host_id)
+            .filter(|host| host.is_connected())
+        else {
+            self.remote_agents.clear();
+            cx.notify();
+            return;
+        };
+        let overrides = cx.global::<Config>().agent_launch.clone();
+        lyrel_ui_base::host_ops::HostOps::run(
+            host,
+            cx,
+            move |h| installed_on_host(h, &overrides),
+            move |app, found, cx| {
+                if app.remote_agents_host != host_id || app.remote_agents_seq != seq {
+                    return;
+                }
+                app.remote_agents = found;
+                app.refresh_browser_offered_agents(cx);
+                cx.notify();
+            },
+        );
+    }
+
     /// The agents this window's quick launch offers, most likely first.
     pub(crate) fn offered_agents(&self, cx: &App) -> Vec<CLIAgent> {
         let cfg = cx.global::<Config>();
@@ -406,11 +455,21 @@ impl LyrelApp {
             .get(self.workspace)
             .filter(|view| view.is_remote())
         {
-            Some(view) => view
-                .seen_agents
-                .iter()
-                .filter_map(|slug| CLIAgent::from_slug(slug))
-                .collect(),
+            Some(view) => {
+                let mut agents = if self.remote_agents_host == view.host_id() {
+                    self.remote_agents.clone()
+                } else {
+                    Vec::new()
+                };
+                for slug in &view.seen_agents {
+                    if let Some(agent) = CLIAgent::from_slug(slug)
+                        && !agents.contains(&agent)
+                    {
+                        agents.push(agent);
+                    }
+                }
+                agents
+            }
             None => installed_on(
                 &std::env::var_os("PATH").unwrap_or_default(),
                 &cfg.agent_launch,
@@ -1502,5 +1561,137 @@ mod tests {
             agent_for_launch_action("LaunchAgent:pi"),
             Some(CLIAgent::Pi)
         );
+    }
+
+    #[gpui_kit::test]
+    fn remote_quick_launch_probes_installed_agents_via_host_resolve_executable(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use lyrel_core::host::{
+            ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
+            ShellInventory, WatchSub,
+        };
+        use lyrel_ui_base::host_ops::HostId;
+        use lyrel_ui_base::host_registry::HostRegistry;
+        use lyrel_ui_base::session::{RemoteRef, RemoteTarget, WindowView, WorkspaceId};
+        use std::io;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct RemoteAgentProbeHost {
+            id: HostId,
+        }
+
+        impl Host for RemoteAgentProbeHost {
+            fn id(&self) -> HostId {
+                self.id
+            }
+            fn separator(&self) -> char {
+                '/'
+            }
+            fn is_absolute(&self, p: &Path) -> bool {
+                p.to_string_lossy().starts_with('/')
+            }
+            fn read_dir(&self, _dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+                Ok(Vec::new())
+            }
+            fn stat(&self, _p: &Path) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn read_file(&self, _p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(p.to_path_buf())
+            }
+            fn search(
+                &self,
+                _roots: &[PathBuf],
+                _query: &str,
+                _limit: usize,
+                _max_dirs: usize,
+                _show_hidden: bool,
+            ) -> io::Result<Vec<SearchHit>> {
+                Ok(Vec::new())
+            }
+            fn search_content(
+                &self,
+                _roots: &[PathBuf],
+                _query: &ContentQuery,
+                _limits: &ContentLimits,
+            ) -> io::Result<ContentResults> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+                Ok(None)
+            }
+            fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<Output> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn shells(&self) -> io::Result<ShellInventory> {
+                Ok(ShellInventory::default())
+            }
+            fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+            fn resolve_executable(&self, program: &str) -> io::Result<Option<PathBuf>> {
+                match program {
+                    "pi" | "omp" => Ok(Some(PathBuf::from(format!("/usr/local/bin/{program}")))),
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let (app, mut window, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
+        let target = RemoteTarget::Alias {
+            alias: "quick-launch-remote-529".into(),
+        };
+        let host_id = target.host_id();
+        let remote_view = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+        let window_workspace = remote_view.id;
+
+        app.update_in(&mut window, |app, _window, cx| {
+            let mut views = WorkspaceStore::all(cx).clone();
+            views.views.push(remote_view);
+            WorkspaceStore::install_for_test(cx, views);
+            app.workspace = window_workspace;
+            HostRegistry::insert(cx, Arc::new(RemoteAgentProbeHost { id: host_id }));
+            app.refresh_shells(cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            window.run_until_parked();
+            let offered = window.read(|cx| app.read(cx).offered_agents(cx));
+            if offered.contains(&CLIAgent::Pi) && offered.contains(&CLIAgent::OhMyPi) {
+                assert_eq!(
+                    offered.len(),
+                    2,
+                    "only probed remote agents should be listed"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected Quick Launch to discover remote agents via Host::resolve_executable, got: {offered:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

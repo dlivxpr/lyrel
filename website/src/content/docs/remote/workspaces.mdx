@@ -73,6 +73,10 @@ import { remoteServerName } from '../../../lib/documented-protocol.mjs';
 lyrel machine ls
 lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
+lyrel -m devbox new /srv/app --open
+lyrel -m devbox worktree ls --repo /srv/app
+lyrel -m devbox server logs
+lyrel -m devbox doctor
 ```
 
-`-m` 只使用本机 daemon **已经建立**的连接，不会自行拨号。先通过工作区切换器连接目标机器。
+`-m` 只使用本机 daemon **已经建立**的连接，不会自行拨号，并会忽略本机 shell 的 `$LYREL_PANE` 与 `$LYREL_WS`。先通过工作区切换器连接目标机器；完整命令见[命令参考](/cli/reference/)。

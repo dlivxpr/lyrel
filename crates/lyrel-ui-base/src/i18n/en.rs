@@ -567,6 +567,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SearchFilesNoRootsHint => {
             "Files are found in the project your terminal is in. cd into one to search it."
         }
+        L10nKey::SearchFilesDisconnected => "Remote host disconnected",
+        L10nKey::SearchFilesDisconnectedHint => {
+            "Reconnect to this remote workspace to search its files."
+        }
         L10nKey::SearchFilesIndexing => "Indexing files…",
         L10nKey::SearchFilesFailed => "The project's files could not be listed.",
         L10nKey::SearchFilesGoToLine => "line {line}",
@@ -1827,6 +1831,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SftpTransferError => "error",
         L10nKey::SftpTransferListFailed => "Could not check transfers: {error}",
         L10nKey::SftpPasteUploadFailed => "Could not upload {name} to {host}: {error}",
+        L10nKey::SftpPasteRemoteHostFallback => "remote host",
         L10nKey::LinkFileOpenFailed => "Could not open {path}: {error}",
         L10nKey::ForwardDisconnected => "Disconnected",
         L10nKey::ForwardDisconnectedFrom => "Disconnected from {host}",
@@ -1869,6 +1874,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeRenameFailed => "Could not rename {name}",
         L10nKey::FileTreeDownloadFailed => "Could not download {name}",
         L10nKey::FileTreeDownloaded => "Downloaded to {path}",
+        L10nKey::FileTreeDownloadedMany => "Downloaded {n} items to {path}",
         L10nKey::FileTreeDownloadTooLarge => {
             "Larger than {limit} MB — fetch it with scp or rsync instead."
         }
@@ -1884,6 +1890,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::FileTreeContextHideDotfiles => "Hide Dotfiles",
         L10nKey::MarkdownImageChooseLocation => "Choose a save location before inserting the image",
         L10nKey::MarkdownInsertImage => "Insert image",
+        L10nKey::MarkdownInsertImageFromLocal => "Upload from Local",
         L10nKey::MarkdownImageLimit => {
             "The image exceeds the 32 MiB input, 16 megapixel or 256 MiB document image limit"
         }
@@ -1974,6 +1981,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorLnCol => "Ln {line}, Col {column}",
         L10nKey::EditorToggleLineEnding => "Switch line endings between LF and CRLF",
         L10nKey::StatusRemoteHost => "Remote host {id}",
+        L10nKey::StatusRemoteConnected => "Connected",
+        L10nKey::StatusRemoteDegraded => "Degraded",
+        L10nKey::StatusRemoteDisconnected => "Disconnected",
         L10nKey::ProgramSource => "Program",
         L10nKey::ProgramIdle => "Idle",
         L10nKey::ProgramWorking => "Working",
@@ -2056,6 +2066,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorImageUndecodable => "This file could not be decoded as an image",
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "Couldn’t open this SQLite database",
+        L10nKey::EditorSqliteRequiresManagedRemote => {
+            "Browsing remote SQLite databases requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP."
+        }
+        L10nKey::EditorSqliteRemoteUnsupported => {
+            "This remote server lacks sqlite-browse-v1; update lyrel-server there to browse remote SQLite databases."
+        }
         L10nKey::EditorSqliteRefreshed => "Read view {view}",
         L10nKey::EditorSqliteCancelled => "Cancelled",
         L10nKey::EditorSqliteExpired => "This read view expired",
@@ -2782,6 +2798,18 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Environment lines must use KEY=VALUE format."
         }
         L10nKey::SettingsEditorServerErrorInvalidJson => "Settings must be valid JSON.",
+        L10nKey::SettingsEditorServersInspectHost => "Inspect host",
+        L10nKey::SettingsEditorServersInspectHostDesc => {
+            "Check language server binary availability on this computer or a connected remote host."
+        }
+        L10nKey::SettingsEditorServerFieldScope => "Command & environment scope",
+        L10nKey::SettingsEditorServerScopeShared => "All hosts (default)",
+        L10nKey::SettingsEditorServerScopeLocal => "Local only",
+        L10nKey::SettingsEditorServerScopeRemote => "Remote hosts",
+        L10nKey::SettingsEditorServerScopeHost => "This remote host ({host})",
+        L10nKey::SettingsEditorServerOverrideBadgeLocal => "Local override",
+        L10nKey::SettingsEditorServerOverrideBadgeRemote => "Remote override",
+        L10nKey::SettingsEditorServerOverrideBadgeHost => "Host override",
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor",
         L10nKey::EditorNavigateBack => "Go Back",
@@ -2809,6 +2837,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorSaveAs => "Save as",
         L10nKey::EditorSaveAsAction => "Save As",
         L10nKey::EditorSaveAsPlaceholder => "Full path to save to",
+        L10nKey::EditorSaveAsBrowse => "Browse",
+        L10nKey::EditorSaveAsEmptyPath => "Enter a file path",
+        L10nKey::EditorSaveAsRelativePath => "Enter an absolute path",
         L10nKey::EditorReplaceExisting => "\"{path}\" already exists. Replace it?",
         L10nKey::EditorReplace => "Replace",
         L10nKey::EditorNewFile => "New File",
@@ -2841,6 +2872,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspCapsuleUnsupported => "LSP: Unsupported",
         L10nKey::LspCapsuleUnsupportedHint => {
             "Remote server lacks lsp-process-v1; update lyrel-server to enable remote LSP"
+        }
+        L10nKey::LspCapsuleRequiresManagedRemote => {
+            "Remote LSP requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP"
         }
         L10nKey::LspCapsuleUpdateRemoteServer => "Update Remote Server",
         L10nKey::LspCapsuleEnableWorkspace => "Enable LSP for this workspace",
@@ -3283,6 +3317,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffContentRemoteUnsupported => {
             "This remote Host can't send file versions for the content-aware view; update lyrel-server there, or keep using the line diff."
         }
+        L10nKey::DiffContentRequiresManagedRemote => {
+            "Content-aware diff requires a Managed Remote Workspace (lyrel-server); showing the line diff."
+        }
         L10nKey::DiffContentMinimal => "Minimal",
         L10nKey::DiffContentFull => "Full",
         L10nKey::DiffContentUnchanged => "Unchanged",
@@ -3537,6 +3574,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteActionConnect => "Connect",
         L10nKey::RemoteActionRetry => "Retry",
         L10nKey::RemoteActionRemoveEntry => "Remove entry",
+        L10nKey::RemoteActionConfigureHosts => "Configure Hosts",
         L10nKey::RemoteNoConnectionDetails => {
             "This window is a workspace on {machine}, but lyrel has no connection details for it — check its SSH profile or ~/.ssh/config entry still exists."
         }
@@ -3647,6 +3685,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::RemoteMachineTreeUnexpectedReply => {
             "the server answered a machine tree with {reply}"
         }
+        L10nKey::RemoteWorkspaceAttachUnexpectedReply => {
+            "the server answered a workspace attach with {reply}"
+        }
         L10nKey::RemoteMismatchVersionFromExe => "{version} (from {exe})",
         L10nKey::AppNoRunningCodingAgent => {
             "No running coding agent found — start one (claude, codex, …) in a pane first."
@@ -3678,6 +3719,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SwitcherOrphanPanes => {
             "Background panes — shells still running outside any window:"
         }
+        L10nKey::SwitcherRemoteOrphanPanes => {
+            "Remote background panes on {machine} — shells still running outside any window:"
+        }
         L10nKey::SwitcherTabCount => "{n} tabs",
         L10nKey::SwitcherTabCountOne => "1 tab",
         L10nKey::SwitcherActiveTab => "Current",
@@ -3693,6 +3737,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SwitcherConnectingTo => "Connecting to {machine}…",
         L10nKey::SwitcherFormName => "Name",
         L10nKey::SwitcherFormHost => "Host",
+        L10nKey::SwitcherFormFolder => "Folder",
+        L10nKey::SwitcherFormFolderPlaceholder => "Default (home)",
+        L10nKey::SwitcherFormFolderClear => "Clear",
+        L10nKey::RemoteDirChooseFolder => "Choose Folder",
         L10nKey::SwitcherFormNamePlaceholder => "Workspace name",
         L10nKey::SwitcherFormBack => "Back",
         L10nKey::SwitcherFormCreate => "Create",
@@ -3715,6 +3763,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::IoReadOnly => "That location is read-only.",
         L10nKey::IoBusy => "Something else has it open.",
         L10nKey::IoTimedOut => "The machine did not answer in time.",
+        L10nKey::IoNotConnected => "The remote machine is not connected.",
+        L10nKey::IoBrokenPipe => "The connection was closed unexpectedly.",
+        L10nKey::IoConnectionReset => "The connection was reset by the remote host.",
+        L10nKey::IoConnectionRefused => "The remote host refused the connection.",
+        L10nKey::IoUnexpectedEof => "The connection ended before the response completed.",
         L10nKey::TreeWindowOpenedEmpty => {
             "The server never handed over this window's tabs, so it opened empty. Nothing was lost — they come back when it answers. If it doesn't, run \"Restart lyrel server\" from the command palette."
         }
