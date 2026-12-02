@@ -648,6 +648,17 @@ pub fn run() {
             }
             return;
         }
+        if args.first().map(std::ffi::OsString::as_os_str)
+            == Some(std::ffi::OsStr::new("browser-open"))
+        {
+            let rest: Vec<String> = args
+                .iter()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let code = lyrel_core::daemon::browser_handoff::run_browser_open(&rest);
+            std::process::exit(code);
+        }
     }
 
     apply_config_dir_arg(&args);

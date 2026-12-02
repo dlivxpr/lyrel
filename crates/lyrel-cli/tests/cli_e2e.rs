@@ -18,6 +18,8 @@ mod capture;
 mod capture_exec_workload;
 #[path = "cli_e2e/execution.rs"]
 mod execution;
+#[path = "cli_e2e/forward.rs"]
+mod forward;
 #[path = "cli_e2e/pane.rs"]
 mod pane;
 #[path = "cli_e2e/send.rs"]
@@ -229,6 +231,10 @@ fn main() {
         (
             "skill_cli_setup_status_show_remove_and_protections",
             skill::skill_cli_setup_status_show_remove_and_protections,
+        ),
+        (
+            "forward_open_share_browser_handoff_and_oauth_callback_e2e",
+            forward::forward_open_share_browser_handoff_and_oauth_callback_e2e,
         ),
     ];
 

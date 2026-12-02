@@ -111,6 +111,10 @@ where
         // this machine into a `GuiOpen` target (#393).
         conn.identity.register_preview(hello.preview_html);
     }
+    if hello.browser_handoff {
+        // A desktop connection that can open HTTP(S) URLs in its OS browser (#573).
+        conn.identity.register_browser_client();
+    }
 
     if let Some(workspace) = hello.workspace.as_deref()
         && let Err(e) = conn
@@ -136,6 +140,7 @@ where
     // Every exit path converges here, including EOF and protocol errors.
     conn.identity.unregister_gui();
     conn.identity.unregister_preview();
+    conn.identity.unregister_browser_client();
     drop(machine_sub);
     sink.retire();
     let _ = shutdown.shutdown_link();

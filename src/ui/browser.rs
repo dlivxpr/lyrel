@@ -1510,6 +1510,107 @@ impl LyrelApp {
         }
     }
 
+    /// Handles one remote browser hand-off (`ControlEvent::BrowserOpen`, #573).
+    ///
+    /// Opens `address` in the desktop's OS system browser. When this window is
+    /// bound to a remote Host:
+    /// - A direct `localhost` / loopback URL establishes a temporary loopback
+    ///   forward via the source pane's Host before opening.
+    /// - A third-party authorization URL carrying a `localhost` callback query
+    ///   parameter (such as OAuth `redirect_uri`) pre-establishes the temporary
+    ///   loopback forward for that callback port before opening the outer URL
+    ///   so the browser redirect lands on the remote listener.
+    pub(crate) fn open_remote_browser_url(
+        &mut self,
+        _source_workspace: WorkspaceId,
+        _pane: u64,
+        address: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let address = address.trim();
+        if !lyrel_core::core::web::is_preview_address(address) {
+            return Err("remote browser hand-off requires an absolute http(s) URL".to_string());
+        }
+        let host = lyrel_ui_base::session::WorkspaceStore::remote_ref(cx, self.workspace);
+        let Some(host) = host else {
+            cx.open_url(address);
+            return Ok(());
+        };
+        if route::is_loopback(address) {
+            self.open_url_in_system_browser(address, Some(host), cx);
+            return Ok(());
+        }
+        let callbacks = lyrel_core::core::web::extract_loopback_callbacks(address);
+        if callbacks.is_empty() {
+            cx.open_url(address);
+            return Ok(());
+        }
+        let callback = &callbacks[0];
+        let callback_url = callback.loopback.normalized();
+        let plan = route::route_plan_for_host(&host, &callback_url, cx)
+            .map_err(|failure| failure.message)?;
+        match plan {
+            route::RoutePlan::Shared { .. } => {
+                cx.open_url(address);
+                Ok(())
+            }
+            route::RoutePlan::Forward { route, loopback } => {
+                let verifier = cx
+                    .default_global::<route::BrowserForwardVerifier>()
+                    .0
+                    .clone();
+                let host_id = host.host_id();
+                let connection = crate::ui::desktop_lookups::HostLinks::get(cx, host_id);
+                let verify_host = loopback.forward_host().to_string();
+                let verify_port = loopback.port;
+                let outer_url = address.to_string();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { verifier.verify(&route, &verify_host, verify_port) })
+                        .await;
+                    let _ = this.update(cx, |_app, cx| {
+                        let live = crate::ui::desktop_lookups::HostLinks::get(cx, host_id);
+                        let same_connection = match (&connection, &live) {
+                            (Some(before), Some(now)) => {
+                                std::sync::Arc::ptr_eq(before, now) && now.client().is_connected()
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same_connection || route::owning_workspace_for_host(&host, cx).is_err()
+                        {
+                            log::warn!(
+                                "aborted remote browser hand-off for {outer_url}: Host connection changed"
+                            );
+                            return;
+                        }
+                        match result {
+                            Ok(local_port) => {
+                                let final_url =
+                                    lyrel_core::core::web::rewrite_loopback_callback_port(
+                                        &outer_url,
+                                        verify_port,
+                                        local_port,
+                                    );
+                                if lyrel_core::core::web::is_preview_address(&final_url) {
+                                    cx.open_url(&final_url);
+                                }
+                            }
+                            Err(message) => {
+                                log::warn!(
+                                    "failed to forward OAuth callback :{verify_port} for {outer_url}: {message}"
+                                );
+                            }
+                        }
+                    });
+                })
+                .detach();
+                Ok(())
+            }
+        }
+    }
+
     /// Reveals one agent-requested preview in its own workspace (#393, #424).
     ///
     /// Called only for the window that holds `source_workspace`. The Host

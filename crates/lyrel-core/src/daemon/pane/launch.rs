@@ -556,6 +556,12 @@ fn pane_environment(
             executable.to_string_lossy().into_owned(),
         ));
     }
+    if let Some(helper) = crate::daemon::browser_handoff::ensure_browser_helper() {
+        env.push((
+            crate::daemon::browser_handoff::LYREL_BROWSER_HELPER_ENV.to_string(),
+            helper.to_string_lossy().into_owned(),
+        ));
+    }
     // Names the pane's own history file; the integration snippet is what
     // decides to use it, once the user's rc has said where their history was.
     if let Some((key, value)) = crate::daemon::history::env_for(pane, shell) {

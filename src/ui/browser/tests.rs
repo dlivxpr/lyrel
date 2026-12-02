@@ -1991,3 +1991,61 @@ fn multi_element_picker_and_target_selector_switch_between_panes(cx: &mut TestAp
     assert!(sent_text.contains("button.cta"), "{sent_text}");
     assert!(sent_text.contains("Buy Now"), "{sent_text}");
 }
+
+#[gpui_kit::test]
+fn remote_browser_handoff_opens_external_forwards_loopback_and_pre_forwards_oauth_callback(
+    cx: &mut TestAppContext,
+) {
+    let verifier = RecordingVerifier::new(Ok(8400));
+    cx.update(|cx| {
+        cx.set_global(BrowserForwardVerifier(verifier.clone()));
+    });
+    let (remote_app, mut remote_vcx, host, _remote_pane, _stream) = remote_terminal_harness(cx);
+
+    // 1. Ordinary external HTTPS URL opens directly in system browser without forwarding.
+    remote_app.update_in(&mut remote_vcx, |app, _, cx| {
+        app.open_remote_browser_url(host.workspace, 1, "https://example.com/docs", cx)
+            .expect("external URL accepted");
+    });
+    remote_vcx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+    assert!(verifier.calls().is_empty());
+
+    // 2. Direct remote localhost URL establishes temporary loopback forward first.
+    remote_app.update_in(&mut remote_vcx, |app, _, cx| {
+        app.open_remote_browser_url(host.workspace, 1, "http://localhost:3000/app", cx)
+            .expect("loopback URL accepted");
+    });
+    remote_vcx.run_until_parked();
+    assert_eq!(verifier.calls(), [("localhost".to_string(), 3000)]);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("http://127.0.0.1:8400/app")
+    );
+
+    // 3. Third-party OAuth authorization URL redirecting back to a localhost callback
+    // pre-establishes the temporary loopback forward for :8400 before opening,
+    // preserving the exact redirect_uri when the same port is bound locally.
+    let auth_url = "https://auth.example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcallback&state=xyz";
+    remote_app.update_in(&mut remote_vcx, |app, _, cx| {
+        app.open_remote_browser_url(host.workspace, 1, auth_url, cx)
+            .expect("OAuth authorization URL accepted");
+    });
+    remote_vcx.run_until_parked();
+    assert_eq!(
+        verifier.calls(),
+        [
+            ("localhost".to_string(), 3000),
+            ("localhost".to_string(), 8400),
+        ]
+    );
+    assert_eq!(cx.opened_url().as_deref(), Some(auth_url));
+
+    // 4. Non-HTTP(S) schemes are refused.
+    remote_app.update_in(&mut remote_vcx, |app, _, cx| {
+        assert!(
+            app.open_remote_browser_url(host.workspace, 1, "javascript:alert(1)", cx)
+                .is_err()
+        );
+    });
+}

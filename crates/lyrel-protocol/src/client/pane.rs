@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::daemon::protocol::{
-    ClientMsg, DaemonMsg, DaemonVersion, FEATURE_OBSERVER_REPLAY_END, PaneInfo, PaneProcs,
-    ShellSpec, WinSize, is_error_kind, peek_frame_kind, take_frame,
+    ClientMsg, DaemonMsg, DaemonVersion, FEATURE_OBSERVER_REPLAY_END, LoopbackForward,
+    LoopbackForwardRequest, PaneInfo, PaneProcs, ShellSpec, WinSize, is_error_kind,
+    peek_frame_kind, take_frame,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -160,6 +161,26 @@ impl PaneClient {
             DaemonMsg::Procs(procs) => Ok(procs),
             DaemonMsg::Error(message) => Err(io::Error::other(message)),
             other => Err(unexpected_reply("QueryProcs", &other)),
+        }
+    }
+
+    pub fn ensure_loopback_forward(
+        &self,
+        pane_id: u64,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> io::Result<LoopbackForward> {
+        let mut stream = self.open()?;
+        ClientMsg::EnsureLoopbackForward(LoopbackForwardRequest {
+            pane_id,
+            remote_host: remote_host.to_string(),
+            remote_port,
+        })
+        .encode(&mut stream)?;
+        match DaemonMsg::read(&mut stream)? {
+            DaemonMsg::LoopbackForward(forward) => Ok(forward),
+            DaemonMsg::Error(message) => Err(io::Error::other(message)),
+            other => Err(unexpected_reply("EnsureLoopbackForward", &other)),
         }
     }
 

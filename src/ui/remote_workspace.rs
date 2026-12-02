@@ -1922,6 +1922,55 @@ fn deliver_preview_event(
     });
 }
 
+fn deliver_browser_open_event(
+    cx: &mut gpui_kit::App,
+    host: HostId,
+    workspace: &str,
+    pane: u64,
+    url: String,
+) {
+    let source_workspace: WorkspaceId = match workspace.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            log::warn!("browser open from {host:?} names an invalid workspace: {workspace}");
+            return;
+        }
+    };
+    let client_workspace = if host.is_local() {
+        WorkspaceStore::all(cx)
+            .views
+            .iter()
+            .find(|view| view.open && view.host.is_none() && view.id == source_workspace)
+            .or_else(|| {
+                WorkspaceStore::all(cx)
+                    .views
+                    .iter()
+                    .find(|view| view.open && view.host.is_none())
+            })
+            .map(|view| view.id)
+    } else {
+        client_id_for(cx, host, workspace).or_else(|| {
+            workspaces_on(cx, host)
+                .into_iter()
+                .map(|(id, _)| id)
+                .find(|id| crate::ui::windows::WindowRegistry::app_for(cx, *id).is_some())
+        })
+    };
+    let Some(client_workspace) = client_workspace else {
+        log::warn!("browser open from {host:?} for workspace {workspace} has no open window");
+        return;
+    };
+    let Some(app) = crate::ui::windows::WindowRegistry::app_for(cx, client_workspace) else {
+        log::warn!("browser open from {host:?} for workspace {workspace} has no live view");
+        return;
+    };
+    let _ = app.update(cx, |app, cx| {
+        if let Err(error) = app.open_remote_browser_url(source_workspace, pane, &url, cx) {
+            log::warn!("browser open from {host:?} for pane %{pane} was refused: {error}");
+        }
+    });
+}
+
 pub(crate) fn drain_events(cx: &mut gpui_kit::App) {
     let events = match EVENTS.lock() {
         Ok(mut queue) => std::mem::take(&mut *queue),
@@ -1987,6 +2036,13 @@ pub(crate) fn drain_events(cx: &mut gpui_kit::App) {
                 file,
             } => {
                 deliver_preview_event(cx, host, &workspace, pane, url, file, scratch);
+            }
+            ControlEvent::BrowserOpen {
+                workspace,
+                pane,
+                url,
+            } => {
+                deliver_browser_open_event(cx, host, &workspace, pane, url);
             }
             other => log::debug!("unhandled control event from {host:?}: {other:?}"),
         }

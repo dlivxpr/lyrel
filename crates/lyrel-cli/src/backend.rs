@@ -92,6 +92,17 @@ pub trait Backend {
     /// Ask a connected local desktop GUI to open a workspace created on the
     /// remote machine (`-m <machine> new --open`).
     fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool>;
+
+    /// Ensure a temporary loopback forward on `pane` when the pane is a native
+    /// SSH session. Returns `Ok(Some(local_port))` when a loopback forward was
+    /// established, or `Ok(None)` when the pane does not use native SSH
+    /// loopback forwarding.
+    fn ensure_loopback_forward(
+        &mut self,
+        pane: u64,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<Option<u16>>;
 }
 
 #[cfg(test)]
@@ -136,6 +147,10 @@ pub mod mock {
         pub unreachable: bool,
         /// Whether `hello().features` advertises `feature::PREVIEW_HTML`.
         pub preview_html_supported: bool,
+        /// Whether `hello().features` advertises `feature::BROWSER_HANDOFF`.
+        pub browser_handoff_supported: bool,
+        pub loopback_forward_calls: Vec<(u64, String, u16)>,
+        pub loopback_forward_port: Option<u16>,
         pub hello_separator: char,
         pub hello_home: String,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
@@ -173,6 +188,9 @@ pub mod mock {
                 events: Vec::new(),
                 unreachable: false,
                 preview_html_supported: true,
+                browser_handoff_supported: true,
+                loopback_forward_calls: Vec::new(),
+                loopback_forward_port: None,
                 hello_separator: '\\',
                 hello_home: "C:\\Users\\mock".into(),
                 execs: Vec::new(),
@@ -228,6 +246,9 @@ pub mod mock {
             let mut features = vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()];
             if self.preview_html_supported {
                 features.push(feature::PREVIEW_HTML.into());
+            }
+            if self.browser_handoff_supported {
+                features.push(feature::BROWSER_HANDOFF.into());
             }
             Ok(ControlHelloOk {
                 control_version: CONTROL_VERSION,
@@ -346,6 +367,17 @@ pub mod mock {
         fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool> {
             self.local_gui_opens.push(workspace);
             Ok(self.local_gui_open_result)
+        }
+
+        fn ensure_loopback_forward(
+            &mut self,
+            pane: u64,
+            remote_host: &str,
+            remote_port: u16,
+        ) -> Result<Option<u16>> {
+            self.loopback_forward_calls
+                .push((pane, remote_host.to_string(), remote_port));
+            Ok(self.loopback_forward_port)
         }
     }
 }
