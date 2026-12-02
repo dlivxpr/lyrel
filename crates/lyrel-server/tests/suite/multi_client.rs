@@ -563,12 +563,17 @@ fn short_disconnect_catches_up_and_expired_gap_resyncs_from_checkpoint() {
 
     // Now overflow the 64 KiB ring so `base_seq` expires.
     let overflow_cmd = if cfg!(windows) {
-        "for /L %i in (1,1,1100) do @echo OVERFLOW-RING-PADDING-LINE-012345678901234567890123456789-%i"
+        "for /L %i in (1,1,1500) do @echo OVERFLOW-RING-PADDING-LINE-012345678901234567890123456789-%i"
     } else {
-        "i=1; while [ $i -le 1100 ]; do echo OVERFLOW-RING-PADDING-LINE-012345678901234567890123456789-$i; i=$((i+1)); done"
+        "i=1; while [ $i -le 3000 ]; do printf 'OVERFLOW-RING-PADDING-LINE-012345678901234567890123456789-%d\\n' $i; i=$((i+1)); done"
     };
     send_cmd(&mut ctrl, overflow_cmd);
-    send_cmd(&mut ctrl, "echo OVERFLOW-DONE-569");
+    let done_cmd = if cfg!(windows) {
+        "echo OVERFLOW-DONE-569"
+    } else {
+        "printf 'OVERFLOW-%s-569\\n' DONE"
+    };
+    send_cmd(&mut ctrl, done_cmd);
     read_output_until(&mut ctrl, "OVERFLOW-DONE-569", Duration::from_secs(25));
 
     // Reconnecting with expired `base_seq` must fall back to full ViewportCheckpoint resync.

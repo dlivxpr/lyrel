@@ -227,6 +227,7 @@ fn shell_output_marks_reach_pane_replay_and_machine_clients() {
             at: None,
             pane: PaneSeed::bare(pane),
             tab: None,
+            focus: true,
         })
         .unwrap();
     let mut output = Vec::new();

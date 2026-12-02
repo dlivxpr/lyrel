@@ -1094,6 +1094,7 @@ impl DaemonPane {
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         let (parts, size) = PtyParts::adopt(&mut carried)?;
+        let shell_pid = parts.shell_pid();
         let facts = PaneFacts::from_carried(&mut carried);
 
         let (mut ring, modes) =
@@ -1143,7 +1144,7 @@ impl DaemonPane {
                 resume_token: None,
                 last_resume_ts: None,
                 resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
-                shell_pid: parts.shell_pid(),
+                shell_pid,
                 ssh_phase: None,
                 modes,
                 alive: true,

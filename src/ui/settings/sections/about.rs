@@ -357,7 +357,9 @@ impl SettingsWindow {
         }
 
         if !saw_local {
-            let local = if let Some(ver) = crate::daemon::spawn::local_daemon_version() {
+            let local = if let Some(hello) = crate::ui::local_link::LocalLink::hello(cx) {
+                evaluate_endpoint("local", &hello, None)
+            } else if let Some(ver) = crate::daemon::spawn::local_daemon_version() {
                 let hello = ControlHelloOk {
                     control_version: CONTROL_VERSION,
                     protocol_version: ver.protocol,

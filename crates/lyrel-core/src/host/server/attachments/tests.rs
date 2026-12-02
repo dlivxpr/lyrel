@@ -345,6 +345,7 @@ pub(super) fn hello_for(workspace: &str, token: &str, hostname: &str) -> Control
         gui: false,
         preview: false,
         preview_html: false,
+        browser_handoff: false,
     }
 }
 

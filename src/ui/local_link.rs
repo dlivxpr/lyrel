@@ -101,6 +101,15 @@ impl LocalLink {
             .is_some_and(|c| c.is_connected() && c.hello().has_feature(feature))
     }
 
+    /// Cached [`ControlHelloOk`](lyrel_core::daemon::control::ControlHelloOk)
+    /// from the live local control link, if connected (#567).
+    pub fn hello(cx: &App) -> Option<lyrel_core::daemon::control::ControlHelloOk> {
+        cx.try_global::<LocalLink>()
+            .and_then(|link| link.client.as_ref())
+            .filter(|c| c.is_connected())
+            .map(|c| c.hello().clone())
+    }
+
     /// Drops the cached client without waiting for its reader to notice.
     ///
     /// `ControlClient::is_connected` only flips once the reader sees EOF, so

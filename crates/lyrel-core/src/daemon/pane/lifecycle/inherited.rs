@@ -76,7 +76,7 @@ impl MasterPty for AdoptedMaster {
         })
     }
 
-    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
         Ok(Box::new(self.dup()?))
     }
 
