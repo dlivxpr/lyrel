@@ -11,6 +11,10 @@ pub(crate) struct ThemeEditing {
     editor: Option<ThemeEditor>,
     draft: Option<(presets::Theme, presets::Theme)>,
     error: Option<String>,
+    /// Optional manual Light/Dark override for the next theme import:
+    /// `None` auto-classifies from background luminance; `Some(false)` forces
+    /// Light; `Some(true)` forces Dark.
+    import_classification: Option<bool>,
 }
 
 struct ThemeEditor {
@@ -33,6 +37,7 @@ struct ImageSelection {
 
 enum ThemeChange {
     Color(ThemeEdit, u32),
+    Dark(bool),
     Image(Option<std::path::PathBuf>),
     ImageOpacity(f32),
 }
@@ -46,6 +51,7 @@ impl Default for ThemeEditing {
             editor: None,
             draft: None,
             error: None,
+            import_classification: None,
         }
     }
 }
@@ -98,6 +104,14 @@ impl ThemeEditing {
         self.error.as_deref()
     }
 
+    pub(crate) fn import_classification(&self) -> Option<bool> {
+        self.import_classification
+    }
+
+    pub(crate) fn set_import_classification(&mut self, override_dark: Option<bool>) {
+        self.import_classification = override_dark;
+    }
+
     pub(super) fn seed(&self) -> Option<&[(ThemeEdit, Entity<ColorPickerState>)]> {
         self.editor.as_ref().map(|editor| editor.seed.as_slice())
     }
@@ -131,6 +145,9 @@ impl ThemeEditing {
                     theme.ansi16[i] = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
                 }
             },
+            ThemeChange::Dark(dark) => {
+                theme.dark = dark;
+            }
             ThemeChange::Image(path) => {
                 let opacity = theme
                     .image
@@ -629,6 +646,79 @@ impl SettingsWindow {
     ) {
         let id = crate::ui::theme::effective_preset_id(cx);
         self.preview_theme_change(&id, ThemeChange::ImageOpacity(v), window, cx);
+    }
+
+    pub(crate) fn set_import_theme_classification(
+        &mut self,
+        override_dark: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.active_settings_mut() {
+            state.theme.set_import_classification(override_dark);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_active_theme_dark(
+        &mut self,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = crate::ui::theme::effective_preset_id(cx);
+        self.preview_theme_change(&id, ThemeChange::Dark(dark), window, cx);
+    }
+
+    /// Open a native file picker to import a Ghostty theme file or `.itermcolors`
+    /// palette into Lyrel's themes directory.
+    pub(crate) fn pick_import_theme(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = this.import_theme_from_path(&path, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Import a theme file from `path` using the current import classification
+    /// override (`Auto`, `Light`, or `Dark`), reload the theme registry, and
+    /// immediately select it in its classified Light/Dark slot.
+    pub(crate) fn import_theme_from_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<presets::Theme, String> {
+        let dark_override = self
+            .active_settings()
+            .and_then(|s| s.theme.import_classification());
+        match presets::import_theme_file(path, dark_override) {
+            Ok(imported) => {
+                presets::load_registry(cx);
+                self.pick_slot_theme(imported.dark, &imported.id, window, cx);
+                Ok(imported)
+            }
+            Err(err) => {
+                log::warn!("failed to import theme {}: {err}", path.display());
+                lyrel_ui_base::host_ops::HostOps::notify_err(
+                    window,
+                    cx,
+                    t(L10nKey::ThemeImportFailed),
+                    &std::io::Error::other(err.clone()),
+                );
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn rebuild_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {

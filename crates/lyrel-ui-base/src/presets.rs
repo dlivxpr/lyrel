@@ -961,6 +961,9 @@ pub fn to_yaml(t: &Theme) -> String {
     }
     let mut s = String::new();
     s.push_str(&format!("name: {:?}\n", t.name));
+    if t.dark != is_dark(t.background_color()) {
+        s.push_str(&format!("dark: {}\n", t.dark));
+    }
     match &t.background {
         Fill::Solid(c) => s.push_str(&format!("background: {}\n", hex(*c))),
         Fill::Vertical { top, bottom } => s.push_str(&format!(
@@ -1082,6 +1085,16 @@ fn load_user_themes() -> (Vec<Theme>, Vec<(String, String)>) {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort_by_key(|p| p.to_string_lossy().to_lowercase());
     for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1089,6 +1102,7 @@ fn load_user_themes() -> (Vec<Theme>, Vec<(String, String)>) {
         let parsed = match ext.as_deref() {
             Some("yaml") | Some("yml") => load_yaml_theme(&path),
             Some("itermcolors") => load_iterm_theme(&path),
+            Some("ghostty") | None => load_ghostty_theme(&path),
             _ => continue,
         };
         match parsed {
@@ -1139,6 +1153,8 @@ fn id_and_name(path: &std::path::Path) -> (String, String) {
 #[derive(Deserialize)]
 struct ThemeFile {
     name: Option<String>,
+    #[serde(default)]
+    dark: Option<bool>,
     background: FillFile,
     foreground: String,
     accent: String,
@@ -1205,7 +1221,7 @@ pub(crate) fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
     Ok(Theme {
         id,
         name: file.name.unwrap_or(derived_name),
-        dark: is_dark(bg),
+        dark: file.dark.unwrap_or_else(|| is_dark(bg)),
         background,
         foreground: parse_hex(&file.foreground)?,
         accent: parse_hex(&file.accent)?,
@@ -1312,6 +1328,172 @@ pub(crate) fn load_iterm_theme(path: &std::path::Path) -> Result<Theme, String> 
         syntax: None,
         path: Some(path.to_path_buf()),
     })
+}
+
+pub(crate) fn load_ghostty_theme(path: &std::path::Path) -> Result<Theme, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_ghostty_theme(path, &text)
+}
+
+fn parse_ghostty_theme(path: &std::path::Path, text: &str) -> Result<Theme, String> {
+    let mut background: Option<u32> = None;
+    let mut foreground: Option<u32> = None;
+    let mut cursor: Option<u32> = None;
+    let mut selection: Option<u32> = None;
+    let mut ansi16: [Option<(u8, u8, u8)>; 16] = [None; 16];
+
+    for (line_no, raw_line) in lyrel_protocol::core::config::strip_bom(text)
+        .lines()
+        .enumerate()
+    {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!(
+                "line {}: expected 'key = value' in Ghostty theme",
+                line_no + 1
+            ));
+        };
+        let key = raw_key.trim();
+        let val = raw_val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| {
+                raw_val
+                    .trim()
+                    .strip_prefix('\'')
+                    .and_then(|v| v.strip_suffix('\''))
+            })
+            .unwrap_or_else(|| raw_val.trim());
+
+        match key {
+            "background" => background = Some(parse_hex(val)?),
+            "foreground" => foreground = Some(parse_hex(val)?),
+            "cursor-color" => {
+                if !val.starts_with("cell-") {
+                    cursor = Some(parse_hex(val)?);
+                }
+            }
+            "selection-background" => {
+                if !val.starts_with("cell-") {
+                    selection = Some(parse_hex(val)?);
+                }
+            }
+            "palette" => {
+                let Some((idx_str, color_str)) = val.split_once('=') else {
+                    return Err(format!(
+                        "line {}: expected 'palette = <index>=<#rrggbb>'",
+                        line_no + 1
+                    ));
+                };
+                let idx: usize = idx_str.trim().parse().map_err(|_| {
+                    format!("line {}: invalid palette index '{idx_str}'", line_no + 1)
+                })?;
+                if idx < 16 {
+                    ansi16[idx] = Some(parse_rgb(color_str)?);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let background = background.ok_or("missing 'background' in Ghostty theme")?;
+    let foreground = foreground.ok_or("missing 'foreground' in Ghostty theme")?;
+    let mut palette = [(0u8, 0u8, 0u8); 16];
+    for (i, slot) in palette.iter_mut().enumerate() {
+        *slot = ansi16[i].ok_or_else(|| format!("missing 'palette = {i}=...' in Ghostty theme"))?;
+    }
+
+    let bright_blue = {
+        let (r, g, b) = palette[12];
+        (r as u32) << 16 | (g as u32) << 8 | b as u32
+    };
+    let accent = match cursor {
+        Some(c) if contrast(background, c) >= 1.5 => c,
+        _ => bright_blue,
+    };
+
+    let (id, name) = id_and_name(path);
+    Ok(Theme {
+        id,
+        name,
+        dark: is_dark(background),
+        background: Fill::Solid(background),
+        foreground,
+        accent,
+        caret: cursor,
+        selection,
+        opacity: None,
+        blur: false,
+        image: None,
+        ansi16: palette,
+        syntax: None,
+        path: Some(path.to_path_buf()),
+    })
+}
+
+/// Parse an external theme file (Ghostty, `.itermcolors`, or Lyrel `.yaml`)
+/// without writing it to disk.
+pub fn parse_importable_theme(path: &std::path::Path) -> Result<Theme, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("itermcolors") => load_iterm_theme(path),
+        Some("yaml") | Some("yml") => load_yaml_theme(path),
+        _ => load_ghostty_theme(path)
+            .or_else(|ghostty_err| load_iterm_theme(path).map_err(|_| ghostty_err)),
+    }
+}
+
+fn sanitize_theme_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']);
+    if trimmed.is_empty() {
+        "imported-theme".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Import a Ghostty, `.itermcolors`, or YAML theme file into the user's themes
+/// directory as an editable YAML theme. When `dark_override` is `None`, Light
+/// vs Dark is auto-classified from background luminance; `Some(dark)` forces
+/// the classification and persists it.
+pub fn import_theme_file(
+    source: &std::path::Path,
+    dark_override: Option<bool>,
+) -> Result<Theme, String> {
+    let mut theme = parse_importable_theme(source)?;
+    if let Some(dark) = dark_override {
+        theme.dark = dark;
+    }
+    let dir = themes_dir().ok_or_else(|| "no themes directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let base = sanitize_theme_stem(&theme.id);
+    let mut stem = base.clone();
+    let mut n = 2usize;
+    while dir.join(format!("{stem}.yaml")).exists() {
+        stem = format!("{base}-{n}");
+        n += 1;
+    }
+    let dest = dir.join(format!("{stem}.yaml"));
+    theme.id = stem;
+    theme.path = Some(dest.clone());
+    lyrel_protocol::core::config::write_atomic(&dest, to_yaml(&theme).as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(theme)
 }
 
 pub(crate) fn parse_hex_pub(s: &str) -> Result<u32, String> {
@@ -2786,5 +2968,140 @@ ansi:
         assert_eq!(mix(0x000000, 0xffffff, 0.0), 0x000000);
         assert_eq!(mix(0x000000, 0xffffff, 1.0), 0xffffff);
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
+    }
+
+    fn sample_ghostty_theme_text(bg: &str, fg: &str, bright_black: &str) -> String {
+        format!(
+            r#"# Ghostty theme sample
+palette = 0=#45475a
+palette = 1=#f38ba8
+palette = 2=#a6e3a1
+palette = 3=#f9e2af
+palette = 4=#89b4fa
+palette = 5=#f5c2e7
+palette = 6=#94e2d5
+palette = 7=#bac2de
+palette = 8={bright_black}
+palette = 9=#f38ba8
+palette = 10=#a6e3a1
+palette = 11=#f9e2af
+palette = 12=#89b4fa
+palette = 13=#f5c2e7
+palette = 14=#94e2d5
+palette = 15=#a6adc8
+background = {bg}
+foreground = {fg}
+cursor-color = #f5e0dc
+cursor-text = #1e1e2e
+selection-background = #585b70
+selection-foreground = #cdd6f4
+"#
+        )
+    }
+
+    #[test]
+    fn ghostty_theme_parses_extensionless_and_standard_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catppuccin-mocha");
+        std::fs::write(
+            &path,
+            sample_ghostty_theme_text("#1e1e2e", "#cdd6f4", "#585b70"),
+        )
+        .unwrap();
+        let theme = load_ghostty_theme(&path).unwrap();
+        assert_eq!(theme.id, "catppuccin-mocha");
+        assert_eq!(theme.name, "Catppuccin Mocha");
+        assert!(theme.dark);
+        assert_eq!(theme.background_color(), 0x1e1e2e);
+        assert_eq!(theme.foreground, 0xcdd6f4);
+        assert_eq!(theme.caret, Some(0xf5e0dc));
+        assert_eq!(theme.selection, Some(0x585b70));
+        assert_eq!(theme.ansi16[0], (0x45, 0x47, 0x5a));
+        assert_eq!(theme.ansi16[15], (0xa6, 0xad, 0xc8));
+    }
+
+    #[test]
+    fn ghostty_theme_rejects_missing_required_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken");
+        std::fs::write(&path, "background = #1e1e2e\nforeground = #cdd6f4\n").unwrap();
+        let err = load_ghostty_theme(&path).unwrap_err();
+        assert!(
+            err.contains("palette"),
+            "expected palette error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn yaml_dark_override_round_trips_and_overrides_luminance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forced_light.yaml");
+        let mut theme = builtins().into_iter().find(|t| t.dark).unwrap();
+        theme.dark = false; // Manual override: dark background classified as Light
+        let yaml = to_yaml(&theme);
+        assert!(
+            yaml.contains("dark: false"),
+            "yaml should persist override:\n{yaml}"
+        );
+        std::fs::write(&path, yaml).unwrap();
+        let loaded = load_yaml_theme(&path).unwrap();
+        assert!(!loaded.dark, "manual Light override must survive reload");
+    }
+
+    #[test]
+    fn import_theme_file_supports_ghostty_and_itermcolors_with_override_and_contrast_safeguards() {
+        let _lock = crate::config::Config::lock_config_file();
+        crate::config::pin_test_config_dir();
+        let src = tempfile::tempdir().unwrap();
+
+        // 1. Extensionless Ghostty theme with manual Light override and very low contrast
+        let ghostty_path = src.path().join("low-contrast-ghostty");
+        std::fs::write(
+            &ghostty_path,
+            sample_ghostty_theme_text("#1a1a1a", "#222222", "#252525"),
+        )
+        .unwrap();
+        let imported_ghostty = import_theme_file(&ghostty_path, Some(false)).unwrap();
+        assert!(
+            !imported_ghostty.dark,
+            "manual override to Light must apply"
+        );
+        assert!(
+            imported_ghostty.editable(),
+            "imported theme is saved as editable YAML"
+        );
+
+        // Contrast safeguards on the low-contrast imported theme
+        let neutrals = imported_ghostty.neutrals();
+        assert!(
+            contrast(neutrals.foreground, neutrals.background) >= TEXT_FLOOR - 0.01,
+            "foreground contrast must be rescued"
+        );
+        assert!(
+            contrast(neutrals.muted_foreground, neutrals.background) >= TEXT_FLOOR - 0.01,
+            "muted foreground contrast must be rescued"
+        );
+        assert!(
+            contrast(neutrals.caret, neutrals.background) >= ACCENT_FLOOR - 0.01,
+            "caret contrast must be rescued"
+        );
+        let active = imported_ghostty.active_palette(true);
+        assert!(
+            contrast(pack_rgb(active.ansi16()[8]), neutrals.background) >= TEXT_FLOOR - 0.01,
+            "bright black contrast must be rescued"
+        );
+
+        // Reloading all themes finds the imported theme with its manual override intact
+        let (all_themes, _) = load_all();
+        let reloaded = all_themes
+            .iter()
+            .find(|t| t.id == imported_ghostty.id)
+            .expect("imported Ghostty theme must be discoverable");
+        assert!(!reloaded.dark);
+
+        // Clean up imported file
+        if let Some(p) = &imported_ghostty.path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

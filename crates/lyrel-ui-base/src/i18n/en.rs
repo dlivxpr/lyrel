@@ -1082,7 +1082,28 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsCustomThemes => "Custom themes",
         L10nKey::SettingsThemesRejected => "Not loaded from the themes folder",
         L10nKey::ThemeDuplicateFailed => "Could not duplicate the theme",
+        L10nKey::ThemeImportFailed => "Could not import the theme",
         L10nKey::ThemeSaveFailed => "Could not save the theme",
+        L10nKey::SettingsImportTheme => "Import theme",
+        L10nKey::SettingsImportThemeDesc => {
+            "Import a Ghostty theme file or .itermcolors palette with contrast safeguards."
+        }
+        L10nKey::SettingsImportThemeAction => "Import file",
+        L10nKey::SettingsImportThemeAuto => "Auto",
+        L10nKey::SettingsThemeClassification => "Appearance classification",
+        L10nKey::SettingsThemeClassificationDesc => {
+            "Override whether this theme is grouped under Light or Dark."
+        }
+        L10nKey::SettingsPaletteLightGroup => "Light themes",
+        L10nKey::SettingsPaletteDarkGroup => "Dark themes",
+        L10nKey::SettingsTerminalPreviewTitle => "Live preview",
+        L10nKey::SettingsTerminalPreviewDesc => {
+            "Reflects the active theme, font family, size, weight, line height, ligatures, and cursor."
+        }
+        L10nKey::SettingsTerminalPreviewLigaturesOn => "Ligatures on",
+        L10nKey::SettingsTerminalPreviewLigaturesOff => "Ligatures off",
+        L10nKey::SettingsTerminalPreviewBlinkOn => "Blink",
+        L10nKey::SettingsTerminalPreviewBlinkOff => "Steady",
         L10nKey::OpenInFileManagerFailed => "Could not open {path}",
         L10nKey::ExplorerMenuOpenIn => "Open in lyrel",
         L10nKey::ExplorerMenuOpenHere => "Open lyrel here",
