@@ -16,7 +16,12 @@ use crate::{resolve, screen};
 const EXIT_CODE_UNKNOWN: &str = "the command exited but its real exit code could not be determined — exiting 1 as a \
      stand-in, not as the command's own code";
 
-pub(super) fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn run(
+    args: RunArgs,
+    json_mode: bool,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
     let workspace = match args.ws.as_deref() {
         Some(explicit) => {
             let machine = fetch_machine(backend)?;
@@ -38,6 +43,7 @@ pub(super) fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Re
         cwd: args.cwd.clone(),
         command: args.cmd,
         keep: args.keep,
+        stream_to_stderr: json_mode,
     })?;
     if args.keep {
         let workspace = workspace.expect("checked above: --keep requires a workspace");
@@ -52,7 +58,21 @@ pub(super) fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Re
                 shell: None,
             },
             tab: None,
+            focus: args.focus,
         })?;
+    }
+    if !args.wait {
+        backend.run_detach()?;
+        return Ok(Outcome::Report(Report {
+            human: format!("%{pane}"),
+            json: json!({
+                "pane": pane,
+                "pane_id": format!("%{pane}"),
+                "kept": args.keep,
+                "waiting": false,
+                "focus": args.focus,
+            }),
+        }));
     }
     let (code, exact) = match backend.run_wait()? {
         Some(code) => (code, true),
@@ -61,19 +81,21 @@ pub(super) fn run(args: RunArgs, ctx: &Context, backend: &mut dyn Backend) -> Re
             (1, false)
         }
     };
-    // The command's own output already went to stdout as it streamed, so the
-    // human report is empty — but --json still owes the caller a machine
-    // readable answer, and `exit_code_known` is how it tells a real 1 from the
-    // stand-in above.
+    // In `--json` mode child output went to stderr so stdout carries only this
+    // JSON object; in human mode child output already went to stdout so `human`
+    // stays empty. `exit_code_known` distinguishes a real 1 from the stand-in.
     Ok(Outcome::Exit(
         code,
         Report {
             human: String::new(),
             json: json!({
                 "pane": pane,
+                "pane_id": format!("%{pane}"),
                 "exit": code,
                 "exit_code_known": exact,
                 "kept": args.keep,
+                "waiting": true,
+                "focus": args.focus,
             }),
         },
     ))

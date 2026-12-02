@@ -130,6 +130,7 @@ fn a_sleeping_tab_keeps_its_panes_and_says_so_in_a_delta() {
                 ratio: 0.5,
                 new: seed(2, "/work"),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -147,7 +148,9 @@ fn a_sleeping_tab_keeps_its_panes_and_says_so_in_a_delta() {
     let heard = heard.lock().unwrap();
     assert_eq!(heard.len(), 1);
     match &heard[0].1 {
-        LayoutDelta::TabRestructured { tab: t, pane: None } => {
+        LayoutDelta::TabRestructured {
+            tab: t, pane: None, ..
+        } => {
             assert_eq!(t.id, tab.id);
             assert!(t.hibernated, "the delta carries the mark");
         }
@@ -219,6 +222,7 @@ fn a_remembered_close_keeps_the_tab_and_its_pane_records() {
                 ratio: 0.5,
                 new: seed(2, "/else"),
                 first: false,
+                focus: false,
             },
             None,
         )

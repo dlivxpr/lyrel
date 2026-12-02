@@ -8,6 +8,7 @@ pub mod workspace;
 mod auth;
 mod connect;
 mod handler;
+mod link;
 pub(crate) mod procs;
 
 #[cfg(test)]

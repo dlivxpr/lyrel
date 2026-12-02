@@ -9,6 +9,7 @@ fn a_tab_created_delta_that_straddled_a_repull_lands_once_in_the_window_mirror()
     let delta = LayoutDelta::TabCreated {
         at: 0,
         tab: TreeTab::leaf(1),
+        focus: false,
     };
     assert!(apply_to_mirror(&mut mirror, &delta));
     assert!(apply_to_mirror(&mut mirror, &delta));
@@ -35,6 +36,7 @@ fn deltas_advance_the_mirror_exactly_as_the_writers_operations_did() {
         &LayoutDelta::TabCreated {
             at: 0,
             tab: tree_tab,
+            focus: false,
         },
     ));
     assert!(apply_to_mirror(
@@ -59,6 +61,7 @@ fn deltas_advance_the_mirror_exactly_as_the_writers_operations_did() {
                 hibernated: false,
             }),
             pane: None,
+            focus: false,
         },
     ));
     assert!(apply_to_mirror(

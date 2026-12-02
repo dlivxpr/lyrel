@@ -55,6 +55,7 @@ pub(super) fn handshake<R: Read>(
         feature::PREVIEW_HTML.to_string(),
         feature::GUI_OPEN_REMOTE.to_string(),
         feature::BROWSER_HANDOFF.to_string(),
+        feature::MACHINE_LINK.to_string(),
     ];
     if host.id().is_local() {
         features.push(feature::HOST_METRICS.to_string());
@@ -96,6 +97,7 @@ pub(super) fn handshake<R: Read>(
         // The same pair for the same reason: a closed tab is an entry in the
         // tree *and* screens kept by whoever stops the panes.
         features.push(feature::CLOSED_TABS.to_string());
+        features.push(feature::WORKSPACE_STOP.to_string());
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted

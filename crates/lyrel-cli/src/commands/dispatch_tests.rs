@@ -4,28 +4,30 @@ use crate::commands::test_support::cli;
 use crate::commands::test_support::mock;
 
 #[test]
-fn the_still_missing_verbs_say_so_without_touching_the_wire() {
+fn lifecycle_verbs_refuse_without_wire_traffic_when_peer_lacks_capability() {
     for (args, needle) in [
-        (vec!["lyrel", "ws", "stop", "api"], "not implemented"),
+        (vec!["lyrel", "ws", "stop", "api"], "workspace-stop-v1"),
         (
             vec!["lyrel", "machine", "connect", "devbox"],
-            "not implemented",
+            "machine-link-v1",
         ),
         (
             vec!["lyrel", "machine", "disconnect", "devbox"],
-            "not implemented",
+            "machine-link-v1",
         ),
     ] {
         let mut backend = mock();
+        backend.workspace_stop_supported = false;
+        backend.machine_link_supported = false;
         let err = execute(cli(&args), &Context::default(), &mut backend)
-            .expect_err("stubbed verbs must fail loudly, not pretend");
+            .expect_err("verbs must refuse cleanly when peer lacks the capability");
         assert!(
             err.to_string().contains(needle),
             "{args:?} should mention '{needle}': {err}"
         );
         assert!(
             backend.control_calls.is_empty(),
-            "{args:?} must not invent protocol traffic"
+            "{args:?} must not send unsupported requests to older peers"
         );
     }
 }

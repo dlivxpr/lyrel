@@ -151,6 +151,22 @@ fn main() {
             execution::run_keep_files_the_pane_so_ls_shows_it,
         ),
         (
+            "ws_stop_ends_shells_and_keeps_layout_with_json_and_idempotency",
+            workspace::ws_stop_ends_shells_and_keeps_layout_with_json_and_idempotency,
+        ),
+        (
+            "machine_connect_and_disconnect_report_consistent_errors_for_unknown_targets",
+            workspace::machine_connect_and_disconnect_report_consistent_errors_for_unknown_targets,
+        ),
+        (
+            "run_json_separates_structured_result_from_child_stdout_and_passes_exit_code",
+            execution::run_json_separates_structured_result_from_child_stdout_and_passes_exit_code,
+        ),
+        (
+            "run_no_wait_returns_addressable_pane_id_while_child_writes_to_stdout",
+            execution::run_no_wait_returns_addressable_pane_id_while_child_writes_to_stdout,
+        ),
+        (
             "send_then_capture_round_trip",
             send::send_then_capture_round_trip,
         ),

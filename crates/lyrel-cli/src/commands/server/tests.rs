@@ -195,3 +195,52 @@ fn status_and_machine_ls_are_single_aggregate_requests() {
     );
     assert!(rendered.contains("me@build-box:22"), "{rendered}");
 }
+
+#[test]
+fn machine_connect_and_disconnect_route_through_control_and_emit_json() {
+    use crate::commands::test_support::json_of;
+    use lyrel_protocol::daemon::control::RouteInfo;
+
+    let mut backend = mock();
+    backend.replies.push_back(ReplyOk::Route(RouteInfo {
+        key: "me@build-box:22".into(),
+        kind: "ssh".into(),
+        connected: true,
+    }));
+    let out = run_cli(
+        &["lyrel", "machine", "connect", "build-box", "--json"],
+        &Context::default(),
+        &mut backend,
+    );
+    assert_eq!(
+        backend.control_calls,
+        vec![ControlRequest::MachineConnect {
+            profile: "build-box".into(),
+        }]
+    );
+    let json = json_of(out);
+    assert_eq!(json["key"], "me@build-box:22");
+    assert_eq!(json["kind"], "ssh");
+    assert_eq!(json["connected"], true);
+
+    let mut backend = mock();
+    backend.replies.push_back(ReplyOk::Route(RouteInfo {
+        key: "me@build-box:22".into(),
+        kind: "ssh".into(),
+        connected: false,
+    }));
+    let out = run_cli(
+        &["lyrel", "machine", "disconnect", "build-box", "--json"],
+        &Context::default(),
+        &mut backend,
+    );
+    assert_eq!(
+        backend.control_calls,
+        vec![ControlRequest::MachineDisconnect {
+            machine: "build-box".into(),
+        }]
+    );
+    let json = json_of(out);
+    assert_eq!(json["key"], "me@build-box:22");
+    assert_eq!(json["connected"], false);
+}

@@ -247,6 +247,7 @@ fn two_phase_hibernate_keeps_two_pane_tab_alive_on_save_failure_and_retry_comple
                 ratio: 0.5,
                 new: PaneSeed::bare(pane_b),
                 first: false,
+                focus: false,
             },
             None,
         )

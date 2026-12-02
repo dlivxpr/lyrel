@@ -208,6 +208,7 @@ pub(crate) fn note_reopened(
     let created = LayoutDelta::TabCreated {
         at,
         tab: reopened.tab,
+        focus: true,
     };
     if let Some(state) = cx.default_global::<TreeSync>().windows.get_mut(&owner) {
         state.apply_delta(&created);
@@ -1981,8 +1982,16 @@ impl LyrelApp {
             // tree, and the restore that follows is the one path that already
             // knows what a sleeping tab is.
             LayoutDelta::TabCreated { tab, .. } if tab.hibernated => false,
-            LayoutDelta::TabCreated { at, tab } => {
-                self.insert_tab_from_tree((*at).min(self.tabs.len()), tab, window, cx)
+            LayoutDelta::TabCreated { at, tab, focus } => {
+                let inserted =
+                    self.insert_tab_from_tree((*at).min(self.tabs.len()), tab, window, cx);
+                if inserted
+                    && *focus
+                    && let Some(index) = index_of(&self.tabs, tab.id)
+                {
+                    self.activate_from_delta(index, window, cx);
+                }
+                inserted
             }
             LayoutDelta::TabClosed { tab, reason } => {
                 if *reason == lyrel_core::core::machine::TabCloseReason::Explicit {
@@ -2043,11 +2052,22 @@ impl LyrelApp {
                 self.tabs.move_to(*tab, *to);
                 true
             }
-            LayoutDelta::TabRestructured { tab, .. } => match index_of(&self.tabs, tab.id) {
-                Some(index) if tab.hibernated || self.tabs[index].is_asleep() => false,
-                Some(index) => self.rebuild_tab_from_tree(index, tab, window, cx),
-                None => false,
-            },
+            LayoutDelta::TabRestructured { tab, pane, focus } => {
+                match index_of(&self.tabs, tab.id) {
+                    Some(index) if tab.hibernated || self.tabs[index].is_asleep() => false,
+                    Some(index) => {
+                        let rebuilt = self.rebuild_tab_from_tree(index, tab, window, cx);
+                        if rebuilt
+                            && *focus
+                            && let Some(record) = pane
+                        {
+                            self.focus_pane_by_id_from_delta(index, record.id, window, cx);
+                        }
+                        rebuilt
+                    }
+                    None => false,
+                }
+            }
             LayoutDelta::RatioChanged { tab, path, ratio } => {
                 if let Some(index) = index_of(&self.tabs, *tab) {
                     set_gui_ratio(&mut self.tabs[index].pane, path, *ratio)
@@ -2076,6 +2096,29 @@ impl LyrelApp {
         self.tabs.select(index);
         self.wake_active_if_asleep(window, cx);
         self.focus_active(window, cx);
+    }
+
+    fn focus_pane_by_id_from_delta(
+        &mut self,
+        tab_index: usize,
+        pane_id: u64,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if self.tabs.active_index() != tab_index {
+            self.maximized = None;
+            self.tabs.select(tab_index);
+            self.wake_active_if_asleep(window, cx);
+        }
+        let target = self.tabs.get(tab_index).and_then(|tab| {
+            tab.pane.leaves().into_iter().find(|slot| match slot {
+                PaneSlot::Ready(view) => view.read(cx).pane_id == pane_id,
+                PaneSlot::Connecting(pending) => pending.read(cx).restore_pane() == Some(pane_id),
+            })
+        });
+        if let Some(slot) = target {
+            self.focus_leaf(&slot, window, cx);
+        }
     }
 
     fn insert_tab_from_tree(

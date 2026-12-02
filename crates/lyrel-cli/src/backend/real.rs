@@ -51,6 +51,7 @@ pub struct RealBackend {
 struct RunningCommand {
     session: PaneSession,
     keep: bool,
+    stream_to_stderr: bool,
 }
 
 impl RealBackend {
@@ -354,22 +355,32 @@ impl Backend for RealBackend {
         self.running = Some(RunningCommand {
             session,
             keep: spec.keep,
+            stream_to_stderr: spec.stream_to_stderr,
         });
         Ok(pane)
     }
 
     fn run_wait(&mut self) -> Result<Option<i32>> {
-        let RunningCommand { mut session, keep } = self
+        let RunningCommand {
+            mut session,
+            keep,
+            stream_to_stderr,
+        } = self
             .running
             .take()
             .ok_or_else(|| anyhow!("run_wait without a spawned command"))?;
         let code = loop {
             match session.recv() {
                 Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
-                    // Not `stdout.write_all`: a caller who stopped reading
-                    // (`lyrel run -- … | head`) must end the pipeline, not turn
-                    // into an error about the command we were streaming.
-                    crate::stdio::out(&bytes);
+                    if stream_to_stderr {
+                        // Keep stdout strictly for the structured JSON result (#558).
+                        crate::stdio::err(&bytes);
+                    } else {
+                        // Not `stdout.write_all`: a caller who stopped reading
+                        // (`lyrel run -- … | head`) must end the pipeline, not turn
+                        // into an error about the command we were streaming.
+                        crate::stdio::out(&bytes);
+                    }
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
@@ -382,6 +393,15 @@ impl Backend for RealBackend {
             session.kill()?;
         }
         Ok(code)
+    }
+
+    fn run_detach(&mut self) -> Result<()> {
+        let RunningCommand { session, .. } = self
+            .running
+            .take()
+            .ok_or_else(|| anyhow!("run_detach without a spawned command"))?;
+        session.detach()?;
+        Ok(())
     }
 
     fn exec(&mut self, pane: u64, line: Vec<u8>, timeout: Option<Duration>) -> Result<ExecRun> {

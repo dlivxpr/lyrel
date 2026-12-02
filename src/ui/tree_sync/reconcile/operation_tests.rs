@@ -16,6 +16,7 @@ fn opening_the_first_tab_emits_a_create_carrying_the_client_identity() {
             at: Some(0),
             pane: seed(7),
             tab: Some(id),
+            focus: true,
         }],
         "a created tab is active on the server, so no separate active op"
     );
@@ -42,6 +43,7 @@ fn a_split_emits_one_pane_split_against_its_sibling() {
             ratio: 0.5,
             new: seed(2),
             first: false,
+            focus: false,
         }]
     );
     assert_converged(&mirror, &two);
@@ -72,6 +74,7 @@ fn a_new_pane_on_the_upper_side_splits_with_first_set() {
             ratio: 0.4,
             new: seed(2),
             first: true,
+            focus: false,
         }]
     );
     assert_converged(&mirror, &want);
@@ -242,6 +245,7 @@ fn a_pane_leaving_for_a_tab_of_its_own_gives_it_up_before_it_asks_for_it() {
                 at: Some(0),
                 pane: seed(2),
                 tab: Some(fresh),
+                focus: true,
             },
         ],
         "the machine refuses a pane that is in two tabs at once, so the old \
@@ -538,6 +542,7 @@ fn a_deep_tree_materializes_top_split_first_and_converges() {
                 at: Some(0),
                 pane: seed(1),
                 tab: Some(id),
+                focus: true,
             },
             ControlRequest::PaneSplit {
                 workspace: ws,
@@ -546,6 +551,7 @@ fn a_deep_tree_materializes_top_split_first_and_converges() {
                 ratio: 0.6,
                 new: seed(3),
                 first: false,
+                focus: false,
             },
             ControlRequest::PaneSplit {
                 workspace: ws,
@@ -554,6 +560,7 @@ fn a_deep_tree_materializes_top_split_first_and_converges() {
                 ratio: 0.3,
                 new: seed(2),
                 first: false,
+                focus: false,
             },
             ControlRequest::PaneSplit {
                 workspace: ws,
@@ -562,6 +569,7 @@ fn a_deep_tree_materializes_top_split_first_and_converges() {
                 ratio: 0.7,
                 new: seed(4),
                 first: false,
+                focus: false,
             },
         ]
     );

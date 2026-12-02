@@ -51,6 +51,7 @@ fn a_tree_rebuild_keeps_the_native_ssh_split_a_remote_tab_holds(cx: &mut TestApp
             &LayoutDelta::TabRestructured {
                 tab: Box::new(tab),
                 pane: None,
+                focus: false,
             },
             window,
             cx,

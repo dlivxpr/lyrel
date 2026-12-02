@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use lyrel_protocol::daemon::control::{ControlEvent, ControlRequest, ReplyOk};
+use lyrel_protocol::daemon::control::{ControlEvent, ControlRequest, ReplyOk, feature};
 use serde_json::{Value, json};
 
 use super::{Outcome, report};
@@ -154,11 +154,53 @@ fn join_remote(dir: &str, leaf: &str, separator: char) -> String {
 pub(super) fn machine(cmd: MachineCmd, backend: &mut dyn Backend) -> Result<Outcome> {
     match cmd {
         MachineCmd::Ls => machine_ls(backend),
-        MachineCmd::Connect { .. } | MachineCmd::Disconnect { .. } => bail!(
-            "managing machine links from the CLI is not implemented yet — \
-             use the GUI's connection manager for now"
-        ),
+        MachineCmd::Connect { profile } => machine_connect(profile, backend),
+        MachineCmd::Disconnect { machine } => machine_disconnect(machine, backend),
     }
+}
+
+fn machine_connect(profile: String, backend: &mut dyn Backend) -> Result<Outcome> {
+    let hello = backend.hello()?;
+    if !hello.has_feature(feature::MACHINE_LINK) {
+        bail!(
+            "the server does not support `machine connect` (missing capability `{}`)",
+            feature::MACHINE_LINK
+        );
+    }
+    let route = match backend.control(ControlRequest::MachineConnect { profile })? {
+        ReplyOk::Route(route) => route,
+        other => bail!("the server answered MachineConnect with {other:?}"),
+    };
+    report(
+        format!("connected {}\n", route.key),
+        json!({
+            "key": route.key,
+            "kind": route.kind,
+            "connected": route.connected,
+        }),
+    )
+}
+
+fn machine_disconnect(machine: String, backend: &mut dyn Backend) -> Result<Outcome> {
+    let hello = backend.hello()?;
+    if !hello.has_feature(feature::MACHINE_LINK) {
+        bail!(
+            "the server does not support `machine disconnect` (missing capability `{}`)",
+            feature::MACHINE_LINK
+        );
+    }
+    let route = match backend.control(ControlRequest::MachineDisconnect { machine })? {
+        ReplyOk::Route(route) => route,
+        other => bail!("the server answered MachineDisconnect with {other:?}"),
+    };
+    report(
+        format!("disconnected {}\n", route.key),
+        json!({
+            "key": route.key,
+            "kind": route.kind,
+            "connected": route.connected,
+        }),
+    )
 }
 
 fn local_server(

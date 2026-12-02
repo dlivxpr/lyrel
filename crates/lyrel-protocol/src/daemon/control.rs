@@ -118,7 +118,12 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569) and remote
 /// browser hand-off (`ControlRequest::BrowserOpen`, `ReplyOk::BrowserOpen`,
 /// `ControlEvent::BrowserOpen`, `browser-handoff-v1`, #573).
-pub const CONTROL_VERSION: u32 = 31;
+/// v32 adds CLI workspace/machine lifecycle verbs (`WorkspaceStop`,
+/// `MachineConnect`, `MachineDisconnect`, `ReplyOk::Route`, gated by
+/// `workspace-stop-v1` and `machine-link-v1`) and explicit focus control
+/// (`focus` on `TabCreate`, `PaneSplit`, `LayoutDelta::{TabCreated, TabRestructured}`)
+/// so agent-opened task panes do not steal keyboard focus unless requested (#558).
+pub const CONTROL_VERSION: u32 = 32;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -323,6 +328,12 @@ pub mod feature {
     /// without it is never sent `BrowserOpen`; callers see an explicit
     /// unsupported error instead.
     pub const BROWSER_HANDOFF: &str = "browser-handoff-v1";
+    /// Stop all running shells in a workspace while keeping its layout
+    /// (`ControlRequest::WorkspaceStop`, #558).
+    pub const WORKSPACE_STOP: &str = "workspace-stop-v1";
+    /// Open or drop SSH machine links through the local daemon
+    /// (`ControlRequest::MachineConnect`, `ControlRequest::MachineDisconnect`, #558).
+    pub const MACHINE_LINK: &str = "machine-link-v1";
 }
 
 pub use crate::host::{
@@ -647,6 +658,13 @@ pub enum ControlRequest {
     WorkspaceRemove {
         workspace: WorkspaceId,
     },
+    /// Stop every running shell in `workspace` while keeping its tab/pane
+    /// layout intact (tabs are marked hibernated and their panes stopped).
+    /// Answers [`ReplyOk::Panes`] with the pane IDs stopped. Gated on
+    /// [`feature::WORKSPACE_STOP`].
+    WorkspaceStop {
+        workspace: WorkspaceId,
+    },
     WorkspaceTouch {
         workspace: WorkspaceId,
     },
@@ -660,6 +678,10 @@ pub enum ControlRequest {
         pane: PaneSeed,
         #[serde(default)]
         tab: Option<TabId>,
+        /// Move keyboard focus to the new tab in attached GUIs when `true`.
+        /// Defaults to `false` so agent/CLI-opened tabs never steal focus.
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     TabClose {
         workspace: WorkspaceId,
@@ -740,6 +762,11 @@ pub enum ControlRequest {
         ratio: f32,
         new: PaneSeed,
         first: bool,
+        /// Move keyboard focus to the new pane in attached GUIs when `true`.
+        /// Defaults to `false` so agent-opened task panes appear alongside the
+        /// user's work without stealing keyboard focus (#558).
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     PaneClose {
         workspace: WorkspaceId,
@@ -823,7 +850,22 @@ pub enum ControlRequest {
         pane_ids: Vec<u64>,
     },
     Routes,
+    /// Open (or reuse) a daemon-managed SSH link for the named saved profile.
+    /// Answers [`ReplyOk::Route`]. Gated on [`feature::MACHINE_LINK`].
+    MachineConnect {
+        profile: String,
+    },
+    /// Deliberately disconnect a daemon-managed machine link (remote server
+    /// keeps running). Answers [`ReplyOk::Route`]. Gated on
+    /// [`feature::MACHINE_LINK`].
+    MachineDisconnect {
+        machine: String,
+    },
     Status,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One pane's batched attach ticket issued by the owning daemon (#569).
@@ -1017,6 +1059,9 @@ impl ControlRequest {
             | PaneSetRatio { .. }
             | PaneMove { .. }
             | PaneReplace { .. } => Duration::from_secs(10),
+            WorkspaceStop { .. } => Duration::from_secs(30),
+            MachineConnect { .. } => Duration::from_secs(60),
+            MachineDisconnect { .. } => Duration::from_secs(10),
             AgentStates | Routes | Status | RequestAttachTickets { .. } => Duration::from_secs(5),
         }
     }
@@ -1200,6 +1245,7 @@ pub enum ReplyOk {
     /// entry per requested visible pane in request order (#569).
     AttachTickets(Vec<PaneAttachTicket>),
     Routes(Vec<RouteInfo>),
+    Route(RouteInfo),
     Status(ServerStatus),
     /// The answer to [`ControlRequest::BrowserOpen`] (#573).
     BrowserOpen(BrowserOpenOutcome),

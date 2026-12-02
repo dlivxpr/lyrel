@@ -24,6 +24,18 @@ impl MachineStore {
         id: Option<TabId>,
         origin: Option<SubscriberId>,
     ) -> io::Result<Tab> {
+        self.tab_create_with_focus(workspace, at, pane, id, true, origin)
+    }
+
+    pub fn tab_create_with_focus(
+        &self,
+        workspace: WorkspaceId,
+        at: Option<usize>,
+        pane: PaneSeed,
+        id: Option<TabId>,
+        focus: bool,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<Tab> {
         let live = self.seed_is_live(pane.pane);
         self.mutate(origin, |m| {
             if let Some(id) = id
@@ -41,16 +53,22 @@ impl MachineStore {
             }
             let tab = tab;
             let at = at.unwrap_or(ws.tabs.len()).min(ws.tabs.len());
+            let should_activate = focus || ws.active_tab.is_none();
             ws.tabs.insert(at, tab.clone());
-            ws.active_tab = Some(tab.id);
-            let active = tab.id;
-            Ok((
-                tab.clone(),
-                vec![
-                    (workspace, LayoutDelta::TabCreated { at, tab }),
-                    (workspace, LayoutDelta::ActiveTabChanged { tab: active }),
-                ],
-            ))
+            let mut deltas = vec![(
+                workspace,
+                LayoutDelta::TabCreated {
+                    at,
+                    tab: tab.clone(),
+                    focus,
+                },
+            )];
+            if should_activate {
+                let active = tab.id;
+                ws.active_tab = Some(active);
+                deltas.push((workspace, LayoutDelta::ActiveTabChanged { tab: active }));
+            }
+            Ok((tab, deltas))
         })
     }
 
@@ -280,6 +298,7 @@ impl MachineStore {
                     LayoutDelta::TabCreated {
                         at,
                         tab: restored.clone(),
+                        focus: true,
                     },
                 ),
                 (workspace, LayoutDelta::ActiveTabChanged { tab }),
@@ -402,6 +421,27 @@ impl MachineStore {
         Ok((t.root.pane_ids(), t.hibernated))
     }
 
+    /// Read every non-hibernated tab in `workspace` together with its pane IDs.
+    /// Used by `ControlRequest::WorkspaceStop` to stop every shell in a
+    /// workspace while keeping its layout intact (#558).
+    pub fn workspace_active_tabs(
+        &self,
+        workspace: WorkspaceId,
+    ) -> io::Result<Vec<(TabId, Vec<u64>)>> {
+        let m = self.machine();
+        let ws = m
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace)
+            .ok_or_else(|| not_found(format!("no workspace {workspace} on this machine")))?;
+        Ok(ws
+            .tabs
+            .iter()
+            .filter(|t| !t.hibernated)
+            .map(|t| (t.id, t.root.pane_ids()))
+            .collect())
+    }
+
     pub fn tab_set_hibernated(
         &self,
         workspace: WorkspaceId,
@@ -419,6 +459,7 @@ impl MachineStore {
             let delta = LayoutDelta::TabRestructured {
                 tab: Box::new(t.clone()),
                 pane: None,
+                focus: false,
             };
             Ok((panes, vec![(workspace, delta)]))
         })

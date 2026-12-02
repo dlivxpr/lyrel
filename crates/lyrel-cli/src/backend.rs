@@ -28,6 +28,9 @@ pub struct RunSpec {
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub keep: bool,
+    /// When true (e.g. `--json`), child output streams to stderr so stdout
+    /// remains exclusively the structured JSON result (#558).
+    pub stream_to_stderr: bool,
 }
 
 pub trait Backend {
@@ -77,6 +80,10 @@ pub trait Backend {
     fn run_spawn(&mut self, spec: RunSpec) -> Result<u64>;
 
     fn run_wait(&mut self) -> Result<Option<i32>>;
+
+    /// Detach from the spawned command without waiting for exit or killing it
+    /// (used by `lyrel run --wait=false`).
+    fn run_detach(&mut self) -> Result<()>;
 
     /// Type `line` at the pane's shell prompt and follow the pane until its
     /// prompt comes back, the deadline passes, or it exits. Refuses — sending
@@ -151,6 +158,7 @@ pub mod mock {
         pub kill_failures: Vec<u64>,
         pub runs: Vec<RunSpec>,
         pub run_exit: Option<i32>,
+        pub run_detached: usize,
         pub events: Vec<ControlEvent>,
         /// Set to make `hello` fail — doctor's unreachable-server branch.
         pub unreachable: bool,
@@ -160,6 +168,10 @@ pub mod mock {
         pub browser_handoff_supported: bool,
         pub loopback_forward_calls: Vec<(u64, String, u16)>,
         pub loopback_forward_port: Option<u16>,
+        /// Whether `hello().features` advertises `feature::WORKSPACE_STOP`.
+        pub workspace_stop_supported: bool,
+        /// Whether `hello().features` advertises `feature::MACHINE_LINK`.
+        pub machine_link_supported: bool,
         pub hello_separator: char,
         pub hello_home: String,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
@@ -197,12 +209,15 @@ pub mod mock {
                 kill_failures: Vec::new(),
                 runs: Vec::new(),
                 run_exit: Some(0),
+                run_detached: 0,
                 events: Vec::new(),
                 unreachable: false,
                 preview_html_supported: true,
                 browser_handoff_supported: true,
                 loopback_forward_calls: Vec::new(),
                 loopback_forward_port: None,
+                workspace_stop_supported: true,
+                machine_link_supported: true,
                 hello_separator: '\\',
                 hello_home: "C:\\Users\\mock".into(),
                 execs: Vec::new(),
@@ -263,6 +278,12 @@ pub mod mock {
             }
             if self.browser_handoff_supported {
                 features.push(feature::BROWSER_HANDOFF.into());
+            }
+            if self.workspace_stop_supported {
+                features.push(feature::WORKSPACE_STOP.into());
+            }
+            if self.machine_link_supported {
+                features.push(feature::MACHINE_LINK.into());
             }
             Ok(ControlHelloOk {
                 control_version: CONTROL_VERSION,
@@ -360,6 +381,11 @@ pub mod mock {
 
         fn run_wait(&mut self) -> Result<Option<i32>> {
             Ok(self.run_exit)
+        }
+
+        fn run_detach(&mut self) -> Result<()> {
+            self.run_detached += 1;
+            Ok(())
         }
 
         fn exec(

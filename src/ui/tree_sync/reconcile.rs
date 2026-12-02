@@ -264,6 +264,7 @@ fn create_tab(
         at: Some(index as u64),
         pane: seed.clone(),
         tab: Some(want.id),
+        focus: true,
     });
     let mut root = PaneNode::Leaf { pane: *first };
     materialize_splits(workspace, &want.root, &mut root, ops);
@@ -401,6 +402,7 @@ fn materialize_splits(
         ratio: *ratio,
         new: seed.clone(),
         first: false,
+        focus: false,
     });
     root.split_leaf(*anchor, *new, *axis, *ratio, false);
     materialize_splits(workspace, a, root, ops);
@@ -572,6 +574,7 @@ fn try_single_split(
         ratio,
         new: seed,
         first,
+        focus: false,
     });
     true
 }

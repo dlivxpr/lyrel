@@ -352,6 +352,11 @@ pub struct PaneSplitSpec {
     pub ratio: f32,
     pub new: PaneSeed,
     pub first: bool,
+    pub focus: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +378,11 @@ pub enum LayoutDelta {
     TabCreated {
         at: usize,
         tab: Tab,
+        /// Whether the creator explicitly asked the receiving GUI to move
+        /// keyboard focus to the new tab (#558). Defaults to `false` so
+        /// agent/CLI-opened tabs never steal focus unless requested.
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     TabClosed {
         tab: TabId,
@@ -400,6 +410,11 @@ pub enum LayoutDelta {
         /// the serde boundary.
         tab: Box<Tab>,
         pane: Option<PaneRecord>,
+        /// Whether the creator explicitly asked the receiving GUI to move
+        /// keyboard focus to the newly inserted `pane` (#558). Defaults to
+        /// `false` so agent-opened task panes remain non-focus-stealing.
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     RatioChanged {
         tab: TabId,

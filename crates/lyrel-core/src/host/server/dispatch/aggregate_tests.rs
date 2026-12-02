@@ -352,6 +352,7 @@ fn a_tab_put_to_sleep_stops_its_panes_and_keeps_them_in_the_tree() {
                 ratio: 0.5,
                 new: seed(8),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -514,6 +515,7 @@ fn two_phase_hibernation_keeps_tab_running_when_second_pane_save_fails_and_compl
                 ratio: 0.5,
                 new: seed(8),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -642,6 +644,7 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
                 ratio: 0.5,
                 new: seed(8),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -767,4 +770,74 @@ fn a_peer_serving_no_panes_does_not_offer_closed_tabs() {
     let machine = store.machine();
     assert_eq!(machine.workspaces[0].tabs.len(), 1);
     assert!(machine.workspaces[0].closed.is_empty());
+}
+
+#[test]
+fn workspace_stop_hibernates_every_tab_keeps_layout_and_is_idempotent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = MachineStore::open(dir.path().join(machine::MACHINE_FILE));
+    let ws = store
+        .workspace_create(None, Some("work".into()), None)
+        .unwrap();
+    let tab1 = store.tab_create(ws.id, None, seed(10), None, None).unwrap();
+    store
+        .pane_split(
+            ws.id,
+            10,
+            machine::PaneSplitSpec {
+                axis: machine::Axis::Horizontal,
+                ratio: 0.5,
+                new: seed(11),
+                first: false,
+                focus: false,
+            },
+            None,
+        )
+        .unwrap();
+    let tab2 = store.tab_create(ws.id, None, seed(12), None, None).unwrap();
+
+    let recorder = Arc::new(TwoPhaseRecorder {
+        store: Arc::clone(&store),
+        fail_pane: std::sync::Mutex::new(None),
+        steps: std::sync::Mutex::new(Vec::new()),
+    });
+    let client = client_with(Services {
+        machine: Some(Arc::clone(&store)),
+        attachments: Arc::new(AttachRegistry::default()),
+        panes: Some(recorder.clone()),
+    });
+    assert!(client.hello().has_feature(feature::WORKSPACE_STOP));
+    assert!(client.hello().has_feature(feature::MACHINE_LINK));
+
+    let ReplyOk::Panes(stopped) = client
+        .call(ControlRequest::WorkspaceStop { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("WorkspaceStop must answer with stopped panes");
+    };
+    assert_eq!(stopped, vec![10, 11, 12]);
+    let machine = store.machine();
+    let stopped_ws = machine.workspaces.iter().find(|w| w.id == ws.id).unwrap();
+    assert_eq!(stopped_ws.tabs.len(), 2, "layout must be kept intact");
+    assert!(
+        stopped_ws
+            .tabs
+            .iter()
+            .any(|t| t.id == tab1.id && t.hibernated)
+    );
+    assert!(
+        stopped_ws
+            .tabs
+            .iter()
+            .any(|t| t.id == tab2.id && t.hibernated)
+    );
+
+    // Calling WorkspaceStop again is idempotent and stops nothing further.
+    let ReplyOk::Panes(again) = client
+        .call(ControlRequest::WorkspaceStop { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("WorkspaceStop must answer with Panes");
+    };
+    assert!(again.is_empty());
 }

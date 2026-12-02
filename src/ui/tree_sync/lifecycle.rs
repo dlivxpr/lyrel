@@ -542,7 +542,7 @@ fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
             mirror.active = Some(*tab);
             true
         }
-        LayoutDelta::TabCreated { at, tab } => {
+        LayoutDelta::TabCreated { at, tab, .. } => {
             mirror.tabs.retain(|t| t.id != tab.id);
             let at = (*at).min(mirror.tabs.len());
             mirror.tabs.insert(at, tab.clone());

@@ -195,6 +195,7 @@ fn new_spawns_first_and_seeds_the_tab_with_the_daemons_pane_id() {
                     shell: None,
                 },
                 tab: None,
+                focus: false,
             },
         ],
         "the daemon-assigned pane id (6) lands in the tree op, so the spawn came first"
@@ -315,4 +316,26 @@ fn remote_new_open_keeps_remote_gui_when_remote_answers_true() {
         backend.local_gui_opens.is_empty(),
         "must not also open locally when remote GUI handled it"
     );
+}
+
+#[test]
+fn ws_stop_sends_workspace_stop_and_reports_stopped_panes_as_json() {
+    let mut backend = mock();
+    let api = backend.machine.workspaces[0].id;
+    backend.replies.push_back(ReplyOk::Panes(vec![1, 2]));
+    let out = run_cli(
+        &["lyrel", "ws", "stop", "api", "--json"],
+        &Context::default(),
+        &mut backend,
+    );
+    assert_eq!(
+        backend.control_calls,
+        vec![
+            ControlRequest::MachineGet,
+            ControlRequest::WorkspaceStop { workspace: api },
+        ]
+    );
+    let json = json_of(out);
+    assert_eq!(json["stopped"], api.to_string());
+    assert_eq!(json["panes"], serde_json::json!([1, 2]));
 }

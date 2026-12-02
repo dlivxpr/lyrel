@@ -45,6 +45,7 @@ impl MachineStore {
             let delta = LayoutDelta::TabRestructured {
                 tab: Box::new(tab.clone()),
                 pane: Some(record),
+                focus: spec.focus,
             };
             Ok(((), vec![(workspace, delta)]))
         })
@@ -103,6 +104,7 @@ impl MachineStore {
                     LayoutDelta::TabRestructured {
                         tab: Box::new(ws.tabs[index].clone()),
                         pane: None,
+                        focus: false,
                     },
                 )),
                 Some(false) => unreachable!("the tab was chosen because it contains the pane"),
@@ -152,6 +154,7 @@ impl MachineStore {
                     LayoutDelta::TabRestructured {
                         tab: Box::new(tab.clone()),
                         pane: None,
+                        focus: false,
                     },
                 )]
             } else {
@@ -185,6 +188,7 @@ impl MachineStore {
                     LayoutDelta::TabRestructured {
                         tab: Box::new(tab.clone()),
                         pane: None,
+                        focus: false,
                     },
                 )]
             } else {
@@ -215,6 +219,7 @@ impl MachineStore {
                     LayoutDelta::TabRestructured {
                         tab: Box::new(tab.clone()),
                         pane: None,
+                        focus: false,
                     },
                 )]
             } else {
@@ -249,6 +254,7 @@ impl MachineStore {
                     LayoutDelta::TabRestructured {
                         tab: Box::new(tab.clone()),
                         pane: None,
+                        focus: false,
                     },
                 )]
             } else {
@@ -336,6 +342,7 @@ impl MachineStore {
                         LayoutDelta::TabRestructured {
                             tab: Box::new(ws.tabs[from].clone()),
                             pane: None,
+                            focus: false,
                         },
                     ));
                 }
@@ -353,6 +360,7 @@ impl MachineStore {
                 LayoutDelta::TabRestructured {
                     tab: Box::new(dest_tab.clone()),
                     pane: None,
+                    focus: false,
                 },
             ));
             Ok(((), deltas))
@@ -390,6 +398,7 @@ impl MachineStore {
             let delta = LayoutDelta::TabRestructured {
                 tab: Box::new(tab.clone()),
                 pane: Some(record),
+                focus: false,
             };
             m.panes.retain(|p| p.id != old);
             Ok(((), vec![(workspace, delta)]))
