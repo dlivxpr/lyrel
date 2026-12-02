@@ -204,7 +204,7 @@ jobs:
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
 
   # main 无显式 tag 的手动运行仅预热；有效复用可越过全部 skipped 生产 jobs。
-  # 仅汇总 stable draft，不 publish；最终发布仍需 CI、资产与中文说明审核。
+  # 仅汇总 stable draft，不 publish；最终发布仍需 CI、资产与双语说明审核。
   draft-release:
     needs: [version, production]
     if: >-

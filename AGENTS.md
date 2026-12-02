@@ -72,6 +72,7 @@ GUI/CLI 经 `lyrel-protocol` 连接独立 Session Daemon；`lyrel-core` 重导�
 
 ## 文案与交付权限
 
-- `AGENTS.md`、Skill 和 `docs/` 使用简体中文；GitHub issue/PR 的标题、正文、评论及 Git 提交信息使用英文。GitHub Release 标题只用版本 tag，中文变更说明写入正文；路径、命令、代码和 API 保留原文。
+- `AGENTS.md`、Skill 和 `docs/` 使用简体中文；GitHub issue/PR 的标题、正文、评论及 Git 提交信息使用英文。路径、命令、代码和 API 保留原文。
+- 根 README 默认英文，与 `README.zh-CN.md` 同步并互链。GitHub Release 标题只用版本 tag，正文英文在前、简体中文在后，两版内容一致。
 - 工单与规格使用 GitHub Issues，只有明确要求才新建规格、工单或文档目录。提供编号、调研、实现或发布规划均不自动授权额外 GitHub 写操作。
 - 交付方式以任务授权为准：本地任务完成并验证即可；提交、推送、合并、公开发布、历史改写和资源删除不能从完成条件反推授权。分支策略与清理边界见 GitHub Skill；保留用户改动和必需构建资产。
