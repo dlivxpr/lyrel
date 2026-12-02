@@ -1690,11 +1690,18 @@ impl PdfView {
                             .rounded(px(2.))
                             .cursor_pointer()
                             .hover(|link| link.bg(cx.theme().primary.opacity(0.12)))
-                            .on_click(cx.listener(move |this, _, _window, cx| match &target {
+                            .on_click(cx.listener(move |this, _, window, cx| match &target {
                                 lyrel_document::pdf::LinkTarget::Page(destination) => {
                                     this.go_to_destination(destination, cx)
                                 }
-                                lyrel_document::pdf::LinkTarget::Uri(uri) => cx.open_url(uri),
+                                lyrel_document::pdf::LinkTarget::Uri(uri) => {
+                                    lyrel_ui_base::external_link::open_external_link(
+                                        uri,
+                                        lyrel_ui_base::external_link::ExternalLinkSource::Pdf,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             })),
                     );
                 }

@@ -814,6 +814,9 @@ fn http_and_remote_loopback_urls_route_by_shift_modifier(cx: &mut TestAppContext
             assert!(view.open_link_at_with_modifiers(27, 0, false, window, cx));
         })
         .unwrap();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer(t(L10nKey::ExternalLinkPromptOpen));
+    cx.run_until_parked();
     assert_eq!(cx.opened_url().as_deref(), Some("ftp://example.com/file"));
 
     emitted.borrow_mut().clear();
@@ -2443,4 +2446,71 @@ fn native_ssh_loopback_link_forwards_off_ui_thread(cx: &mut TestAppContext) {
         opened.borrow().is_empty(),
         "failed loopback forward must not emit OpenWebPageRequested"
     );
+}
+
+#[gpui_kit::test]
+fn custom_protocol_links_obey_external_link_policy(cx: &mut TestAppContext) {
+    use lyrel_core::core::config::ExternalLinkPolicy;
+
+    let (window, view, mut daemon) = rooted_harness(cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    // Row 0: plain custom scheme URL; Row 1: OSC 8 hyperlink with custom scheme.
+    DaemonMsg::Output(
+        b"open vscode://file/src/main.rs:10 now\r\n\x1b]8;;slack://channel?team=T1\x07slack\x1b]8;;\x07\r\n"
+            .to_vec(),
+    )
+    .encode(&mut daemon)
+    .unwrap();
+    for _ in 0..200 {
+        let seen = view.read_with(&vcx, |view, _| {
+            view.terminal.term.lock().grid[Line(1)][Column(0)].c() == 's'
+        });
+        if seen {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // 1. Default AskFirst: prompts, Cancel does not open, Open App opens.
+    view.update_in(&mut vcx, |view, window, cx| {
+        let mut cfg = Config::default();
+        cfg.external_link_policy = ExternalLinkPolicy::AskFirst;
+        cx.set_global(cfg);
+        assert!(view.open_link_at(8, 0, window, cx));
+    });
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer(t(L10nKey::Cancel));
+    vcx.run_until_parked();
+    assert_eq!(vcx.opened_url(), None);
+
+    view.update_in(&mut vcx, |view, window, cx| {
+        assert!(view.open_link_at(8, 0, window, cx));
+    });
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer(t(L10nKey::ExternalLinkPromptOpen));
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("vscode://file/src/main.rs:10")
+    );
+
+    // 2. Always: opens OSC 8 custom scheme immediately without prompting.
+    view.update_in(&mut vcx, |view, window, cx| {
+        let mut cfg = Config::default();
+        cfg.external_link_policy = ExternalLinkPolicy::Always;
+        cx.set_global(cfg);
+        assert!(view.open_link_at(1, 1, window, cx));
+    });
+    assert!(!vcx.has_pending_prompt());
+    assert_eq!(vcx.opened_url().as_deref(), Some("slack://channel?team=T1"));
+
+    // 3. Never: blocks without prompting or changing opened_url.
+    view.update_in(&mut vcx, |view, window, cx| {
+        let mut cfg = Config::default();
+        cfg.external_link_policy = ExternalLinkPolicy::Never;
+        cx.set_global(cfg);
+        assert!(view.open_link_at(8, 0, window, cx));
+    });
+    assert!(!vcx.has_pending_prompt());
+    assert_eq!(vcx.opened_url().as_deref(), Some("slack://channel?team=T1"));
 }

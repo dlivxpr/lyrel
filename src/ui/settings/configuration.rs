@@ -151,6 +151,14 @@ impl SettingsWindow {
         self.update_config(cx, |cfg| cfg.link_url = on);
     }
 
+    pub(crate) fn set_external_link_policy(
+        &mut self,
+        policy: lyrel_core::core::config::ExternalLinkPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.external_link_policy = policy);
+    }
+
     pub(crate) fn set_link_file_open(
         &mut self,
         mode: lyrel_core::core::config::LinkFileOpen,
@@ -701,6 +709,9 @@ impl SettingsWindow {
                 self.set_auto_download_updates(defaults.auto_download_updates, cx)
             }
             L10nKey::DetectUrls => self.set_link_url(defaults.link_url, cx),
+            L10nKey::SettingsExternalLinkPolicy => {
+                self.set_external_link_policy(defaults.external_link_policy, cx)
+            }
             L10nKey::ForwardSshLoopbackLinks => {
                 self.set_ssh_loopback_forward(defaults.ssh_loopback_forward, cx)
             }

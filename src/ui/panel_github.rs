@@ -303,7 +303,14 @@ impl LyrelApp {
                     t(L10nKey::GitHubOpenOnGitHub),
                     cx,
                 )
-                .on_click(move |_, _window, cx| cx.open_url(&url)),
+                .on_click(move |_, window, cx| {
+                    lyrel_ui_base::external_link::open_external_link(
+                        &url,
+                        lyrel_ui_base::external_link::ExternalLinkSource::GitHub,
+                        window,
+                        cx,
+                    );
+                }),
             )
             .into_any_element()
     }

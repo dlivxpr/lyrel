@@ -390,6 +390,10 @@ pub struct Config {
     pub custom_shells: Vec<CustomShell>,
 
     pub link_url: bool,
+    /// Policy for links whose URL scheme launches another application
+    /// (custom schemes outside `http`/`https`, such as `vscode://` or `mailto:`).
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub external_link_policy: ExternalLinkPolicy,
     /// What a clicked file link opens in. `None` means the key predates this
     /// setting; [`Config::sanitize`] resolves it, and every reader should go
     /// through [`Config::file_open_mode`] rather than read it raw.
@@ -1322,6 +1326,7 @@ impl Default for Config {
             shell: None,
             custom_shells: Vec::new(),
             link_url: true,
+            external_link_policy: ExternalLinkPolicy::default(),
             link_file_open: Some(LinkFileOpen::Internal),
             link_file_command: None,
             ssh_loopback_forward: true,
@@ -2338,6 +2343,21 @@ pub enum LinkFileOpen {
     System,
     /// [`Config::link_file_command`], for people who want their own editor.
     Command,
+}
+
+/// How links with custom URL schemes (non-`http`/`https` links that launch
+/// external applications, such as `vscode://`, `slack://`, `mailto:`) are
+/// handled (#566).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalLinkPolicy {
+    /// Ask the user before handing a custom protocol URL to the OS.
+    #[default]
+    AskFirst,
+    /// Open custom protocol URLs without prompting.
+    Always,
+    /// Never launch external applications from custom protocol URLs.
+    Never,
 }
 
 /// How the diff overlay lays a file out. Side-by-side is the default because
@@ -4926,5 +4946,36 @@ mod tests {
             custom.active_pane_edge_opacity,
             ACTIVE_PANE_EDGE_OPACITY_DEFAULT
         );
+    }
+
+    #[test]
+    fn external_link_policy_defaults_ask_first_leniently_and_roundtrips() {
+        assert_eq!(
+            Config::default().external_link_policy,
+            ExternalLinkPolicy::AskFirst
+        );
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.external_link_policy, ExternalLinkPolicy::AskFirst);
+
+        let unknown: Config = serde_json::from_str(
+            r#"{"external_link_policy": "not_a_real_policy", "font_size": 16.0}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.external_link_policy, ExternalLinkPolicy::AskFirst);
+        assert_eq!(unknown.font_size, 16.0);
+
+        for (raw, expected) in [
+            ("ask_first", ExternalLinkPolicy::AskFirst),
+            ("always", ExternalLinkPolicy::Always),
+            ("never", ExternalLinkPolicy::Never),
+        ] {
+            let parsed: Config =
+                serde_json::from_str(&format!(r#"{{"external_link_policy": "{raw}"}}"#)).unwrap();
+            assert_eq!(parsed.external_link_policy, expected);
+            let encoded = serde_json::to_string(&parsed).unwrap();
+            let reparsed: Config = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed.external_link_policy, expected);
+        }
     }
 }

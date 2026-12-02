@@ -1232,6 +1232,25 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsLinks => "链接",
         L10nKey::DetectUrls => "检测 URL",
         L10nKey::SettingsDetectUrlsDesc => "悬停显示下划线，{modifier}+点击 打开。",
+        L10nKey::SettingsExternalLinkPolicy => "打开外部应用的链接",
+        L10nKey::SettingsExternalLinkPolicyDesc => {
+            "设置点击自定义协议链接（如 vscode://、mailto:）时是否打开外部应用。"
+        }
+        L10nKey::SettingsExternalLinkPolicyAskFirst => "先询问",
+        L10nKey::SettingsExternalLinkPolicyAlways => "始终允许",
+        L10nKey::SettingsExternalLinkPolicyNever => "从不",
+        L10nKey::ExternalLinkPromptTitle => "要打开处理“{scheme}:”的应用吗？",
+        L10nKey::ExternalLinkPromptDetail => "来自{source}的链接请求打开外部应用：\n\n{url}",
+        L10nKey::ExternalLinkPromptOpen => "打开应用",
+        L10nKey::ExternalLinkBlocked => {
+            "已阻止打开“{scheme}:”链接（“打开外部应用的链接”设为“从不”）。"
+        }
+        L10nKey::ExternalLinkSchemeBlocked => "已阻止打开不受支持的“{scheme}:”链接。",
+        L10nKey::ExternalLinkSourceTerminal => "终端窗格",
+        L10nKey::ExternalLinkSourceMarkdown => "Markdown 文档",
+        L10nKey::ExternalLinkSourcePdf => "PDF 文档",
+        L10nKey::ExternalLinkSourceGitHub => "GitHub",
+        L10nKey::ExternalLinkSourceUi => "lyrel",
         L10nKey::ForwardSshLoopbackLinks => "转发远程端口",
         L10nKey::SettingsForwardSshLoopbackLinksDesc => "在本机打开远程窗格的 localhost 链接。",
         L10nKey::SettingsOpenFilesInternal => "内置编辑器",
@@ -1459,10 +1478,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::UpdateDialogTitle => "有可用更新",
         L10nKey::UpdateDialogDetail => {
-            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用；lyrel server 不动，窗格里的东西都还在。"
+            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用。协议兼容时会保留正在运行的会话；若不兼容，会询问你是保留还是重启 lyrel server。"
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用和 lyrel server：窗格里的进程会被结束，标签页和布局以全新的 shell 恢复。"
+            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用和 lyrel server：窗格中正在运行的进程将被结束，标签页和布局会以全新的 shell 恢复。"
         }
         L10nKey::UpdateDialogDetailManual => "lyrel {version} 已发布，你现在是 {current}。{hint}",
         L10nKey::UpdateDialogCannotSelfUpdate => "当前安装方式不支持自动更新。",
@@ -1548,6 +1567,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchDetectUrlsKeywords => {
             "检测URL 链接 超链接 可点击 打开 detect urls links hyperlink open"
+        }
+        L10nKey::SettingsSearchExternalLinkPolicyKeywords => {
+            "外部应用 协议 自定义 链接 打开 应用 external app protocol custom scheme url link mailto vscode"
         }
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "调暗 非活动窗格 淡化 未聚焦 分屏 高亮 active dimming pane focus"

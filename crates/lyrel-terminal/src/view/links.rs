@@ -489,7 +489,12 @@ impl TerminalView {
             .map(crate::loopback::LoopbackUrl::normalized)
             .unwrap_or_else(|| url.to_string());
         if classify(&normalized) != WebRoute::Load {
-            cx.open_url(url);
+            lyrel_ui_base::external_link::open_external_link(
+                url,
+                lyrel_ui_base::external_link::ExternalLinkSource::Terminal,
+                window,
+                cx,
+            );
             return;
         }
 
