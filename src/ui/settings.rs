@@ -39,7 +39,7 @@ mod navigation;
 mod sections;
 mod sessions;
 mod shell;
-mod shortcuts;
+pub(crate) mod shortcuts;
 pub(crate) mod skills;
 mod ssh;
 mod state;

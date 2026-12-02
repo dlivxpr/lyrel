@@ -1,17 +1,23 @@
 //! Shortcut editing owns capture, conflict decisions and delayed-result freshness.
-//! The window only installs GPUI subscriptions and applies accepted configuration edits.
+//! Shared between the Shortcuts settings page and the command palette's inline
+//! shortcut recorder.
 
 use super::super::*;
 use crate::ui::keymap::{effective_chords, extra_bindings, same_chord};
 use lyrel_core::core::config::KeybindingOverride;
 
-pub(in crate::ui) struct ShortcutEditor {
-    search: Entity<InputState>,
-    _search_subscription: Subscription,
+pub(in crate::ui) struct ShortcutRecorder {
+    session: gpui_kit::EntityId,
     recording: Option<Recording>,
     conflict: Option<KeyConflict>,
     note: Option<String>,
     generation: u64,
+}
+
+pub(in crate::ui) struct ShortcutEditor {
+    search: Entity<InputState>,
+    _search_subscription: Subscription,
+    recorder: ShortcutRecorder,
 }
 
 struct Recording {
@@ -26,30 +32,31 @@ struct KeyConflict {
     other: String,
 }
 
-/// Reuse the retained input's identity: a rebuilt settings session cannot accept
+/// Reuse the retained session's identity: a rebuilt session cannot accept
 /// an old timer even if its local generation happens to have the same value.
 #[derive(Clone, Copy)]
-pub(super) struct RecordCommit {
+pub(in crate::ui) struct RecordCommit {
     session: gpui_kit::EntityId,
     generation: u64,
 }
 
-pub(super) enum Capture {
+pub(in crate::ui) enum Capture {
     Ignored,
     Changed,
     Schedule(RecordCommit),
     Edit(ShortcutChange),
 }
 
-pub(super) enum Commit {
+pub(in crate::ui) enum Commit {
     Ignored,
     Conflict,
     Edit(ShortcutChange),
 }
 
 /// An accepted edit; persistence and keymap installation remain on the existing
-/// settings configuration path, including its save-error/dirty handling.
-pub(super) enum ShortcutChange {
+/// configuration path.
+#[derive(Clone)]
+pub(crate) enum ShortcutChange {
     Assign {
         action: String,
         spec: String,
@@ -63,7 +70,7 @@ pub(super) enum ShortcutChange {
 }
 
 impl ShortcutChange {
-    pub(super) fn apply(self, cfg: &mut Config) {
+    pub(in crate::ui) fn apply(self, cfg: &mut Config) {
         match self {
             Self::Assign {
                 action,
@@ -92,21 +99,10 @@ impl ShortcutChange {
     }
 }
 
-impl ShortcutEditor {
-    pub(in crate::ui::settings) fn new(
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) -> Self {
-        let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder(t(L10nKey::SettingsSearchShortcuts)));
-        let subscription = cx.subscribe_in(&search, window, |_, _, ev, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+impl ShortcutRecorder {
+    pub(in crate::ui) fn new(session: gpui_kit::EntityId) -> Self {
         Self {
-            search,
-            _search_subscription: subscription,
+            session,
             recording: None,
             conflict: None,
             note: None,
@@ -114,31 +110,27 @@ impl ShortcutEditor {
         }
     }
 
-    pub(in crate::ui) fn search(&self) -> &Entity<InputState> {
-        &self.search
-    }
-
     pub(in crate::ui) fn is_recording(&self) -> bool {
         self.recording.is_some()
     }
 
-    pub(super) fn recording(&self) -> Option<(&str, &[String])> {
+    pub(in crate::ui) fn recording(&self) -> Option<(&str, &[String])> {
         self.recording
             .as_ref()
             .map(|r| (r.action.as_str(), r.chords.as_slice()))
     }
 
-    pub(super) fn conflict(&self) -> Option<(&str, &str, &str)> {
+    pub(in crate::ui) fn conflict(&self) -> Option<(&str, &str, &str)> {
         self.conflict
             .as_ref()
             .map(|c| (c.action.as_str(), c.spec.as_str(), c.other.as_str()))
     }
 
-    pub(super) fn note(&self) -> Option<&str> {
+    pub(in crate::ui) fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
 
-    pub(super) fn begin(&mut self, action: String, intercept: Subscription) {
+    pub(in crate::ui) fn begin(&mut self, action: String, intercept: Subscription) {
         self.cancel_recording();
         self.note = None;
         self.conflict = None;
@@ -166,12 +158,12 @@ impl ShortcutEditor {
     fn pending_commit(&mut self) -> RecordCommit {
         self.generation = self.generation.wrapping_add(1);
         RecordCommit {
-            session: self.search.entity_id(),
+            session: self.session,
             generation: self.generation,
         }
     }
 
-    pub(super) fn capture(&mut self, key: &gpui_kit::Keystroke) -> Capture {
+    pub(in crate::ui) fn capture(&mut self, key: &gpui_kit::Keystroke) -> Capture {
         let Some(recording) = self.recording.as_mut() else {
             return Capture::Ignored;
         };
@@ -203,8 +195,8 @@ impl ShortcutEditor {
         }
     }
 
-    pub(super) fn commit(&mut self, token: RecordCommit, cx: &App) -> Commit {
-        if token.session != self.search.entity_id() || token.generation != self.generation {
+    pub(in crate::ui) fn commit(&mut self, token: RecordCommit, cx: &App) -> Commit {
+        if token.session != self.session || token.generation != self.generation {
             return Commit::Ignored;
         }
         let Some(recording) = self.recording.as_ref().filter(|r| !r.chords.is_empty()) else {
@@ -235,7 +227,11 @@ impl ShortcutEditor {
         }
     }
 
-    pub(super) fn resolve_conflict(&mut self, replace: bool, cx: &App) -> Option<ShortcutChange> {
+    pub(in crate::ui) fn resolve_conflict(
+        &mut self,
+        replace: bool,
+        cx: &App,
+    ) -> Option<ShortcutChange> {
         let conflict = self.conflict.take()?;
         if !replace {
             return None;
@@ -295,27 +291,112 @@ impl ShortcutEditor {
         self.note = None;
     }
 
-    pub(super) fn unbind(&mut self, action: String) -> ShortcutChange {
+    pub(in crate::ui) fn unbind(&mut self, action: String) -> ShortcutChange {
         self.clear_recording_note();
         ShortcutChange::Unbind(action)
     }
 
-    pub(super) fn reset(&mut self, action: String) -> ShortcutChange {
+    pub(in crate::ui) fn reset(&mut self, action: String) -> ShortcutChange {
         self.clear_recording_note();
         ShortcutChange::Reset(action)
     }
 
-    pub(super) fn restore_defaults(&mut self) -> ShortcutChange {
+    pub(in crate::ui) fn restore_defaults(&mut self) -> ShortcutChange {
         self.clear_recording_note();
         ShortcutChange::RestoreDefaults
     }
 
-    pub(super) fn set_preset(&mut self, preset: &str) -> ShortcutChange {
+    pub(in crate::ui) fn set_preset(&mut self, preset: &str) -> ShortcutChange {
         self.clear_recording_note();
         ShortcutChange::Preset(preset.to_string())
     }
 
-    pub(super) fn set_prefix(&mut self, prefix: &str) -> ShortcutChange {
+    pub(in crate::ui) fn set_prefix(&mut self, prefix: &str) -> ShortcutChange {
         ShortcutChange::Prefix(prefix.to_string())
+    }
+}
+
+impl ShortcutEditor {
+    pub(in crate::ui::settings) fn new(
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Self {
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t(L10nKey::SettingsSearchShortcuts)));
+        let subscription = cx.subscribe_in(&search, window, |_, _, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let session = search.entity_id();
+        Self {
+            search,
+            _search_subscription: subscription,
+            recorder: ShortcutRecorder::new(session),
+        }
+    }
+
+    pub(in crate::ui) fn search(&self) -> &Entity<InputState> {
+        &self.search
+    }
+
+    pub(in crate::ui) fn is_recording(&self) -> bool {
+        self.recorder.is_recording()
+    }
+
+    pub(super) fn recording(&self) -> Option<(&str, &[String])> {
+        self.recorder.recording()
+    }
+
+    pub(super) fn conflict(&self) -> Option<(&str, &str, &str)> {
+        self.recorder.conflict()
+    }
+
+    pub(super) fn note(&self) -> Option<&str> {
+        self.recorder.note()
+    }
+
+    pub(super) fn begin(&mut self, action: String, intercept: Subscription) {
+        self.recorder.begin(action, intercept);
+    }
+
+    pub(in crate::ui) fn cancel_recording(&mut self) {
+        self.recorder.cancel_recording();
+    }
+
+    pub(in crate::ui) fn cancel_conflict(&mut self) -> bool {
+        self.recorder.cancel_conflict()
+    }
+
+    pub(in crate::ui) fn retire(&mut self) {
+        self.recorder.retire();
+    }
+
+    pub(super) fn capture(&mut self, key: &gpui_kit::Keystroke) -> Capture {
+        self.recorder.capture(key)
+    }
+
+    pub(super) fn commit(&mut self, token: RecordCommit, cx: &App) -> Commit {
+        self.recorder.commit(token, cx)
+    }
+
+    pub(super) fn resolve_conflict(&mut self, replace: bool, cx: &App) -> Option<ShortcutChange> {
+        self.recorder.resolve_conflict(replace, cx)
+    }
+
+    pub(super) fn reset(&mut self, action: String) -> ShortcutChange {
+        self.recorder.reset(action)
+    }
+
+    pub(super) fn restore_defaults(&mut self) -> ShortcutChange {
+        self.recorder.restore_defaults()
+    }
+
+    pub(super) fn set_preset(&mut self, preset: &str) -> ShortcutChange {
+        self.recorder.set_preset(preset)
+    }
+
+    pub(super) fn set_prefix(&mut self, prefix: &str) -> ShortcutChange {
+        self.recorder.set_prefix(prefix)
     }
 }
