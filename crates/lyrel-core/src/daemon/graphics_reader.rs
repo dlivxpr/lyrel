@@ -5,7 +5,9 @@ use crate::core::clipboard::{
     Event as ClipboardEvent, Segment as ClipboardSegment, Sniffed as ClipboardSniffed,
 };
 use crate::core::glyph_protocol::{GlyphSegment, GlyphSniffed, GlyphSniffer};
-use crate::core::kitty_graphics::{Action, Control, Image, Segment, Sniffed, response};
+use crate::core::kitty_graphics::{
+    Action, Control, Image, MediaLocality, Segment, Sniffed, response,
+};
 
 pub(super) enum Part {
     Graphics(Segment),
@@ -52,7 +54,7 @@ pub(super) fn extract<'a>(
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
     discovery: &mut crate::core::xtgettcap::Sniffer,
 ) -> Extracted<'a> {
     graphics.begin_read();
@@ -88,7 +90,7 @@ fn extract_after_resume<'a>(
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
     discovery: &mut crate::core::xtgettcap::Sniffer,
 ) -> Extracted<'a> {
     use crate::core::xtgettcap::{Segment as DiscoverySegment, Sniffed as DiscoverySniffed};
@@ -121,7 +123,7 @@ fn extract_terminal<'a>(
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) -> Extracted<'a> {
     match clipboard.sniff(raw) {
         ClipboardSniffed::Plain(bytes) => glyph_then_graphics(bytes, glyph, graphics, locality),
@@ -147,7 +149,7 @@ fn glyph_then_graphics<'a>(
     bytes: &'a [u8],
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) -> Extracted<'a> {
     match glyph.sniff(bytes) {
         GlyphSniffed::Plain(bytes) => match graphics.sniff_part(bytes, locality) {
@@ -189,7 +191,7 @@ fn append_glyph_parts(
     bytes: &[u8],
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) {
     match glyph.sniff(bytes) {
         GlyphSniffed::Plain(run) => match graphics.sniff_part(run, locality) {
@@ -713,6 +715,39 @@ pub(super) fn consume(
                     Part::Graphics(Segment::Reply(bytes))
                     | Part::Clipboard(ClipboardEvent::Reply(bytes)) => {
                         write_graphics_reply(writer, &bytes)
+                    }
+                    Part::Graphics(Segment::IndirectRefused {
+                        medium,
+                        reason,
+                        reply,
+                    }) => {
+                        if let Some(bytes) = reply {
+                            write_graphics_reply(writer, &bytes);
+                        }
+                        if let Some(body) = reason.refusal_reason() {
+                            let mut st = state.lock().unwrap();
+                            let pane_id = st.id;
+                            log::warn!(
+                                "pane {pane_id} refused Kitty indirect image ({medium:?}): {body}"
+                            );
+                            let note_id = uuid::Uuid::from_u64_pair(
+                                0x4b49_5454_5952_4546_u64 ^ pane_id,
+                                reason as u64,
+                            );
+                            let msg =
+                                DaemonMsg::ProgramNote(crate::daemon::protocol::ProgramNote {
+                                    id: note_id,
+                                    title: Some("Kitty image not loaded".to_string()),
+                                    body: body.to_string(),
+                                });
+                            let len = crate::daemon::pane::subscriptions::gated_len(&msg);
+                            let PaneState {
+                                subscriptions,
+                                graphics,
+                                ..
+                            } = &mut *st;
+                            subscriptions.broadcast(msg, len, gate, graphics);
+                        }
                     }
                     Part::Glyph(GlyphPart::Command {
                         body,

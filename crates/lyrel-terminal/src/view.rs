@@ -3594,7 +3594,9 @@ mod gpui_tests {
                             effects
                         }
                         Segment::Command { control, image } => state.apply(control, image),
-                        Segment::Reply(_) => panic!("q=2 must suppress malformed replies"),
+                        Segment::Reply(_) | Segment::IndirectRefused { .. } => {
+                            panic!("q=2 must suppress malformed replies")
+                        }
                     };
                     for effect in effects {
                         match effect {

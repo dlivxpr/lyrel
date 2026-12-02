@@ -284,7 +284,7 @@ mod pipeline_tests {
             &mut clipboard,
             &mut glyph,
             &mut graphics,
-            &mut || Some(true),
+            &mut || crate::core::kitty_graphics::MediaLocality::Verified,
             &mut discovery,
         );
         graphics_reader::consume(extracted, &state, &gate, &writer, Some(1), &mut graphics);

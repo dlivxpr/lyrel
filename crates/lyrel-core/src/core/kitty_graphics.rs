@@ -812,13 +812,89 @@ impl ApcTokenizer {
 /// passthrough sink; it strips every kitty graphics sequence, funnels the
 /// passthrough bytes to the sink (for the replay ring and the client), and
 /// returns complete graphics requests for the pane-owned GraphicsState, or
+/// Result of verifying whether an indirect Kitty graphics transfer (`t=f`,
+/// `t=t`, `t=s`) originates from a process inside the owning daemon's local
+/// namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaLocality {
+    /// Verified to run in the owning daemon's local namespace.
+    Verified,
+    /// Refused because the pane is a plain/native SSH session without an
+    /// owning Lyrel daemon on the remote host.
+    PlainSsh,
+    /// Refused because a nested SSH or remote command is running in the
+    /// pane's foreground.
+    NestedSsh,
+    /// Refused because the foreground process tree crosses a container or
+    /// namespace boundary (e.g. Docker, WSL, mosh, nsenter).
+    NamespaceBridge,
+    /// Refused because the foreground process or namespace could not be
+    /// verified.
+    Unverifiable,
+    /// Refused because host-local media transfer is unsupported on this
+    /// platform.
+    UnsupportedPlatform,
+}
+
+impl MediaLocality {
+    pub fn is_verified(self) -> bool {
+        self == Self::Verified
+    }
+
+    /// Concise Kitty protocol `ENOTSUPPORTED:<reason>` status returned to the
+    /// sending program on the PTY.
+    pub fn kitty_status(self) -> Option<&'static str> {
+        match self {
+            Self::Verified => None,
+            Self::PlainSsh => Some(
+                "ENOTSUPPORTED:Host-local transfer unavailable (plain SSH session has no remote Lyrel daemon)",
+            ),
+            Self::NestedSsh => {
+                Some("ENOTSUPPORTED:Host-local transfer unavailable (nested SSH session)")
+            }
+            Self::NamespaceBridge => Some(
+                "ENOTSUPPORTED:Host-local transfer unavailable (foreground crosses namespace bridge)",
+            ),
+            Self::Unverifiable => Some(
+                "ENOTSUPPORTED:Host-local transfer unavailable (unverifiable source namespace)",
+            ),
+            Self::UnsupportedPlatform => {
+                Some("ENOTSUPPORTED:Host-local transfer unavailable (unsupported platform)")
+            }
+        }
+    }
+
+    /// Explicit user-facing refusal reason surfaced to connected clients when
+    /// an indirect Kitty `t=f/t/s` image cannot be loaded.
+    pub fn refusal_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Verified => None,
+            Self::PlainSsh => Some(
+                "Kitty file/shared-memory image could not be loaded: plain SSH session has no remote Lyrel daemon to verify the source.",
+            ),
+            Self::NestedSsh => Some(
+                "Kitty file/shared-memory image could not be loaded: nested SSH session cannot be verified in this daemon's namespace.",
+            ),
+            Self::NamespaceBridge => Some(
+                "Kitty file/shared-memory image could not be loaded: foreground process crosses a container or namespace bridge.",
+            ),
+            Self::Unverifiable => Some(
+                "Kitty file/shared-memory image could not be loaded: source process namespace could not be verified.",
+            ),
+            Self::UnsupportedPlatform => Some(
+                "Kitty file/shared-memory image could not be loaded: host-local media transfer is unsupported on this platform.",
+            ),
+        }
+    }
+}
+
 /// immediate malformed-transfer replies to write back to the PTY.
 #[derive(Default)]
 pub struct GraphicsSniffer {
     tokenizer: ApcTokenizer,
     parser: GraphicsParser,
     /// A non-local/unknown read tainted this APC before its terminator arrived.
-    locality_denied: bool,
+    locality_denied: Option<MediaLocality>,
 }
 
 impl GraphicsSniffer {
@@ -832,7 +908,7 @@ impl GraphicsSniffer {
         Self {
             tokenizer: ApcTokenizer::new(),
             parser: GraphicsParser::new_local(local),
-            locality_denied: false,
+            locality_denied: None,
         }
     }
 
@@ -883,20 +959,38 @@ impl GraphicsSniffer {
     /// Cache this PTY read's locality and irreversibly taint pending indirect
     /// data on remote/unknown reads. A later local read cannot promote it.
     pub fn set_local(&mut self, local: bool) {
-        if !local {
+        self.set_locality(if local {
+            MediaLocality::Verified
+        } else {
+            MediaLocality::Unverifiable
+        });
+    }
+
+    /// Cache this PTY read's structured locality and irreversibly taint pending
+    /// indirect data on non-verified reads. A later verified read cannot
+    /// promote a tainted transfer.
+    pub fn set_locality(&mut self, locality: MediaLocality) {
+        if !locality.is_verified() {
             if let Some(pending) = &mut self.parser.pending
                 && pending.control.medium != Medium::Direct
+                && pending.locality.is_verified()
             {
-                pending.local = false;
+                pending.locality = locality;
             }
             if matches!(
                 self.tokenizer.state,
                 State::Esc | State::ApcStart | State::ApcGraphics | State::ApcGraphicsEsc
-            ) {
-                self.locality_denied = true;
+            ) && self.locality_denied.is_none()
+            {
+                self.locality_denied = Some(locality);
             }
         }
-        self.parser.local = local;
+        self.parser.local = locality.is_verified();
+        self.parser.default_refusal = if locality.is_verified() {
+            MediaLocality::Unverifiable
+        } else {
+            locality
+        };
     }
 
     /// Feed one chunk of raw PTY output. `on_passthrough` receives the byte
@@ -953,8 +1047,8 @@ impl GraphicsSniffer {
     /// slow path, where the held-`ESC` state carries it across correctly.
     pub fn sniff<'a>(&mut self, bytes: &'a [u8]) -> Sniffed<'a> {
         self.begin_read();
-        let local = self.parser.local;
-        self.sniff_part(bytes, &mut || Some(local))
+        let locality = self.parser.default_locality();
+        self.sniff_part(bytes, &mut || locality)
     }
 
     /// Request fresh proof only for an indirect command or an existing indirect
@@ -962,7 +1056,7 @@ impl GraphicsSniffer {
     pub(crate) fn sniff_part<'a>(
         &mut self,
         bytes: &'a [u8],
-        locality: &mut impl FnMut() -> Option<bool>,
+        locality: &mut impl FnMut() -> MediaLocality,
     ) -> Sniffed<'a> {
         if matches!(self.tokenizer.state, State::Ground)
             && bytes.last() != Some(&0x1b)
@@ -975,9 +1069,9 @@ impl GraphicsSniffer {
         }
         if let Some(pending) = self.parser.pending.as_mut()
             && pending.control.medium != Medium::Direct
-            && pending.local
+            && pending.locality.is_verified()
         {
-            pending.local = locality() == Some(true);
+            pending.locality = locality();
         }
         let Self {
             tokenizer,
@@ -992,7 +1086,7 @@ impl GraphicsSniffer {
         tokenizer.tokenize(
             bytes,
             |run| {
-                denied.set(false);
+                denied.set(None);
                 // Coalesce adjacent passthrough runs into one output segment so
                 // the client applies them in a single `advance`.
                 let mut segs = segments.borrow_mut();
@@ -1003,13 +1097,11 @@ impl GraphicsSniffer {
                 }
             },
             |cmd, aborted, exhausted| {
-                let blocked = denied.replace(false);
+                let blocked = denied.replace(None);
                 if let Some(ev) = if aborted {
                     parser.abort(cmd, exhausted)
                 } else {
-                    parser.feed_with_locality(cmd, &mut || {
-                        if blocked { Some(false) } else { locality() }
-                    })
+                    parser.feed_with_locality(cmd, &mut || blocked.unwrap_or_else(&mut *locality))
                 } {
                     segments.borrow_mut().push(Segment::from(ev));
                 }
@@ -1021,12 +1113,14 @@ impl GraphicsSniffer {
                 });
             },
         );
-        *locality_denied = denied.get()
-            || (!parser.local
+        *locality_denied = denied.get().or_else(|| {
+            (!parser.local
                 && matches!(
                     tokenizer.state,
                     State::Esc | State::ApcStart | State::ApcGraphics | State::ApcGraphicsEsc,
-                ));
+                ))
+            .then_some(parser.default_refusal)
+        });
         Sniffed::Segments(segments.into_inner())
     }
 }
@@ -1040,6 +1134,11 @@ pub enum Segment {
         image: Option<Image>,
     },
     Reply(Vec<u8>),
+    IndirectRefused {
+        medium: Medium,
+        reason: MediaLocality,
+        reply: Option<Vec<u8>>,
+    },
 }
 
 impl From<Event> for Segment {
@@ -1047,6 +1146,15 @@ impl From<Event> for Segment {
         match event {
             Event::Command { control, image } => Self::Command { control, image },
             Event::Reply(reply) => Self::Reply(reply),
+            Event::IndirectRefused {
+                medium,
+                reason,
+                reply,
+            } => Self::IndirectRefused {
+                medium,
+                reason,
+                reply,
+            },
         }
     }
 }
@@ -1764,6 +1872,16 @@ pub enum Event {
         image: Option<Image>,
     },
     Reply(Vec<u8>),
+    /// An indirect (`t=f`, `t=t`, `t=s`) transfer was refused because the
+    /// source could not be verified in the owning daemon's namespace. `reply`
+    /// holds the optional Kitty `ENOTSUPPORTED:<reason>` response for the PTY
+    /// (respecting `q=2` / anonymous suppression), while `reason` lets the
+    /// daemon always surface an explicit refusal reason to connected clients.
+    IndirectRefused {
+        medium: Medium,
+        reason: MediaLocality,
+        reply: Option<Vec<u8>>,
+    },
 }
 
 /// A file/shm transmission the daemon must resolve into pixels. The `name` is
@@ -1789,7 +1907,6 @@ pub struct MediumTransfer {
 /// State for reassembling a chunked (`m=1`) direct transmission. Kitty
 /// serializes chunked transmissions — only one is in flight at a time — so a
 /// single pending accumulator suffices.
-#[derive(Default)]
 struct Pending {
     control: Control,
     /// Decode each base64 chunk before retaining it. This also accepts senders
@@ -1798,7 +1915,7 @@ struct Pending {
     encoded_bytes: usize,
     /// Once a pending indirect transfer sees remote/unknown, it cannot regain
     /// permission merely because a later fragment arrives after a local return.
-    local: bool,
+    locality: MediaLocality,
 }
 
 /// Reassembles and decodes kitty graphics commands emitted by [`ApcTokenizer`].
@@ -1806,15 +1923,27 @@ struct Pending {
 /// The parser owns bounded chunk reassembly, base64 decoding and host-local
 /// medium resolution. GraphicsState validates resources and decides all
 /// identities and placement lifetimes; desktop decoding stays asynchronous.
-#[derive(Default)]
 pub struct GraphicsParser {
     pending: Option<Pending>,
     /// Whether the sender shares this host's filesystem (a local pane). Only
     /// then can we honor file/shm transfer, whose names are host-local; a pane
     /// running over SSH must stay on inline `t=d` so the pixels ride the tunnel.
     local: bool,
+    default_refusal: MediaLocality,
     work: Option<super::graphics_state::retention::Work>,
     completed_bytes: usize,
+}
+
+impl Default for GraphicsParser {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            local: false,
+            default_refusal: MediaLocality::Unverifiable,
+            work: None,
+            completed_bytes: 0,
+        }
+    }
 }
 
 impl GraphicsParser {
@@ -1826,6 +1955,14 @@ impl GraphicsParser {
         Self {
             local,
             ..Self::default()
+        }
+    }
+
+    fn default_locality(&self) -> MediaLocality {
+        if self.local {
+            MediaLocality::Verified
+        } else {
+            self.default_refusal
         }
     }
 
@@ -1859,14 +1996,14 @@ impl GraphicsParser {
     }
 
     pub fn feed(&mut self, command: &[u8]) -> Option<Event> {
-        let local = self.local;
-        self.feed_with_locality(command, &mut || Some(local))
+        let locality = self.default_locality();
+        self.feed_with_locality(command, &mut || locality)
     }
 
     fn feed_with_locality(
         &mut self,
         command: &[u8],
-        locality: &mut impl FnMut() -> Option<bool>,
+        locality: &mut impl FnMut() -> MediaLocality,
     ) -> Option<Event> {
         if command.first() == Some(&b'P') {
             let retained = self.pending.as_ref().map_or(0, |p| p.data.capacity());
@@ -1964,17 +2101,37 @@ impl GraphicsParser {
         &mut self,
         control: Control,
         data: &[u8],
-        locality: &mut impl FnMut() -> Option<bool>,
+        locality: &mut impl FnMut() -> MediaLocality,
     ) -> Option<Event> {
         let first = self.pending.as_ref().map_or(control, |p| p.control);
         let fail = |status| response(&first, first.id, status).map(Event::Reply);
-        if first.medium != Medium::Direct
-            && (!cfg!(any(unix, windows))
-                || self.pending.as_ref().is_some_and(|pending| !pending.local)
-                || locality() != Some(true))
-        {
-            self.cancel_pending();
-            return fail("ENOTSUPPORTED:Host-local transfer unavailable");
+        let refuse_indirect = |reason: MediaLocality| {
+            let status = reason
+                .kitty_status()
+                .unwrap_or("ENOTSUPPORTED:Host-local transfer unavailable");
+            Some(Event::IndirectRefused {
+                medium: first.medium,
+                reason,
+                reply: response(&first, first.id, status),
+            })
+        };
+        if first.medium != Medium::Direct {
+            if !cfg!(any(unix, windows)) {
+                self.cancel_pending();
+                return refuse_indirect(MediaLocality::UnsupportedPlatform);
+            }
+            if let Some(pending) = self.pending.as_ref()
+                && !pending.locality.is_verified()
+            {
+                let reason = pending.locality;
+                self.cancel_pending();
+                return refuse_indirect(reason);
+            }
+            let current = locality();
+            if !current.is_verified() {
+                self.cancel_pending();
+                return refuse_indirect(current);
+            }
         }
         let encoded_bytes = self.pending.as_ref().map_or(0, |p| p.encoded_bytes);
         if data.len() > MAX_TRANSMISSION_BASE64.saturating_sub(encoded_bytes) {
@@ -2050,7 +2207,7 @@ impl GraphicsParser {
             control,
             data: Vec::new(),
             encoded_bytes: 0,
-            local: true,
+            locality: MediaLocality::Verified,
         });
         let start = pending.data.len();
         let required = start + decoded_capacity;
@@ -2102,9 +2259,12 @@ impl GraphicsParser {
             self.cancel_pending();
             return fail("ENOSPC:Graphics transfer budget exhausted");
         }
-        if first.medium != Medium::Direct && locality() != Some(true) {
-            self.cancel_pending();
-            return fail("ENOTSUPPORTED:Host-local transfer unavailable");
+        if first.medium != Medium::Direct {
+            let final_locality = locality();
+            if !final_locality.is_verified() {
+                self.cancel_pending();
+                return refuse_indirect(final_locality);
+            }
         }
         let Pending { control, data, .. } = self.pending.take()?;
         let event = self.finalize(control, data);
@@ -2439,18 +2599,30 @@ mod tests {
             "Ga=q,i=145,t=t,f=32,s=1,v=1,S=4;{}",
             BASE64.encode(path.to_str().unwrap())
         );
-        for revoked in [Some(false), None] {
+        for revoked in [
+            MediaLocality::PlainSsh,
+            MediaLocality::NestedSsh,
+            MediaLocality::NamespaceBridge,
+            MediaLocality::Unverifiable,
+        ] {
             let mut parser = GraphicsParser::new_local(true);
             let mut proofs = 0;
             let result = parser.feed_with_locality(command.as_bytes(), &mut || {
                 proofs += 1;
-                if proofs == 1 { Some(true) } else { revoked }
+                if proofs == 1 {
+                    MediaLocality::Verified
+                } else {
+                    revoked
+                }
             });
+            let expected_reply = format!("\x1b_Gi=145;{}\x1b\\", revoked.kitty_status().unwrap());
             assert_eq!(
                 result,
-                Some(Event::Reply(
-                    b"\x1b_Gi=145;ENOTSUPPORTED:Host-local transfer unavailable\x1b\\".to_vec()
-                ))
+                Some(Event::IndirectRefused {
+                    medium: Medium::TempFile,
+                    reason: revoked,
+                    reply: Some(expected_reply.into_bytes()),
+                })
             );
             assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
             assert!(matches!(
@@ -2458,6 +2630,22 @@ mod tests {
                 Some(Event::Command { image: Some(_), .. })
             ));
         }
+        // Even when q=2 suppresses the PTY reply, IndirectRefused is still
+        // emitted so the daemon can report the explicit reason to the client.
+        let quiet_command = format!(
+            "Ga=T,i=147,t=f,f=32,s=1,v=1,q=2,S=4;{}",
+            BASE64.encode(path.to_str().unwrap())
+        );
+        let mut parser = GraphicsParser::new_local(false);
+        assert_eq!(
+            parser.feed_with_locality(quiet_command.as_bytes(), &mut || MediaLocality::PlainSsh),
+            Some(Event::IndirectRefused {
+                medium: Medium::File,
+                reason: MediaLocality::PlainSsh,
+                reply: None,
+            })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -2568,9 +2756,13 @@ mod tests {
             assert!(!shm_name_is_wellformed(name));
         }
         let mut parser = GraphicsParser::new();
-        assert!(
-            matches!(parser.feed(b"Ga=t,i=7,t=f;L2V0Yy9ob3N0cw=="), Some(Event::Reply(reply))
-            if reply.starts_with(b"\x1b_Gi=7;ENOTSUPPORTED:"))
-        );
+        assert!(matches!(
+            parser.feed(b"Ga=t,i=7,t=f;L2V0Yy9ob3N0cw=="),
+            Some(Event::IndirectRefused {
+                medium: Medium::File,
+                reason: MediaLocality::Unverifiable,
+                reply: Some(reply),
+            }) if reply.starts_with(b"\x1b_Gi=7;ENOTSUPPORTED:")
+        ));
     }
 }

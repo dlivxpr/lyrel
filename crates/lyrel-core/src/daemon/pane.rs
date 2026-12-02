@@ -1591,7 +1591,7 @@ fn run_reader_session(mut stream: idle_wake::PaneStream, mut session: ReaderSess
                 let raw = &buf[..n];
                 let locality = session.state.lock().unwrap().facts.locality();
                 let before = session.facts_reader.before_read(locality);
-                session.graphics.set_local(before.media_local());
+                session.graphics.set_locality(before.media_locality_hint());
                 let controller = {
                     let st = session.state.lock().unwrap();
                     let controller = st.subscriptions.controller_epoch();
