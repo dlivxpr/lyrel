@@ -394,12 +394,18 @@ fn flush_dirty_snapshots_with<F>(
     F: FnMut(u64, &[crate::daemon::scrollback::Segment], Option<&str>) -> std::io::Result<()>,
 {
     for pane in panes {
-        if marks.get(&pane.id) == Some(&pane.scrollback_mark()) {
+        let mark = pane.scrollback_mark();
+        if marks.get(&pane.id) == Some(&mark) {
+            continue;
+        }
+        if pane.is_cleanly_reclaimed() {
+            marks.insert(pane.id, mark);
             continue;
         }
         let (segments, title, mark) = pane.scrollback_snapshot();
         match save(pane.id, &segments, title.as_deref()) {
             Ok(()) => {
+                pane.note_scrollback_saved(mark);
                 marks.insert(pane.id, mark);
             }
             Err(e) => {

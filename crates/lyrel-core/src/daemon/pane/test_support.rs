@@ -32,6 +32,7 @@ pub(super) fn test_state(alive: bool) -> PaneState {
         alive,
         exit_code: None,
         last_redraw_nudge: None,
+        last_saved_mark: None,
     }
 }
 

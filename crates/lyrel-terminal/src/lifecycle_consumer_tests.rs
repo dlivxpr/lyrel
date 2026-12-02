@@ -343,3 +343,95 @@ fn graphics_consumer_window_closed_before_release_returns_images_and_registratio
     graphics_recovery_destroy(reopened, reopened_window, cx);
     daemon.panes().kill(pane).unwrap();
 }
+
+#[gpui_kit::test]
+fn hidden_pane_releases_rebuildable_render_resources_while_preserving_output_gating(
+    cx: &mut TestAppContext,
+) {
+    use std::{cell::Cell, rc::Rc};
+
+    let (window, mut daemon) = harness_on(cx, PtySource::Raw);
+    let pane = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+
+    // Paint once while visible so rebuildable render buffers are populated.
+    DaemonMsg::Output(b"visible line before hide\r\n".to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if pane.read_with(cx, |view, _| {
+            view.scrollback_text().contains("visible line before hide")
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.update(|cx| cx.refresh_windows());
+    cx.run_until_parked();
+    pane.read_with(cx, |view, _| {
+        assert!(
+            view.grid_snap.is_some() && !view.grid_buf.is_empty(),
+            "visible paint must populate grid_buf and grid_snap"
+        );
+    });
+
+    // Hide the pane and observe notifications.
+    cx.update(|cx| declare_displayed(cx, [(pane.entity_id(), false)]));
+    cx.run_until_parked();
+    let notifications = Rc::new(Cell::new(0usize));
+    let count = notifications.clone();
+    let _sub = cx.update(|cx| {
+        cx.observe(&pane, move |_, _| {
+            count.set(count.get() + 1);
+        })
+    });
+
+    // Advance past the foreground tick (or send hidden output) so hidden render
+    // resources are released without waking the window.
+    DaemonMsg::Output(b"output while hidden\r\n".to_vec())
+        .encode(&mut daemon)
+        .unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if pane.read_with(cx, |view, _| {
+            view.scrollback_text().contains("output while hidden")
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(350));
+    cx.run_until_parked();
+
+    pane.read_with(cx, |view, _| {
+        assert!(
+            view.grid_snap.is_none(),
+            "hidden pane must release rebuildable GridSnapshot"
+        );
+        assert_eq!(
+            view.grid_buf.capacity(),
+            0,
+            "hidden pane must release rebuildable RenderCell buffer capacity"
+        );
+    });
+    assert_eq!(
+        notifications.get(),
+        0,
+        "releasing hidden render resources and receiving hidden output must NOT notify the window"
+    );
+
+    // Returning to visible rebuilds render resources cleanly on demand.
+    cx.update(|cx| {
+        declare_displayed(cx, [(pane.entity_id(), true)]);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
+    pane.read_with(cx, |view, _| {
+        assert!(
+            view.grid_snap.is_some() && !view.grid_buf.is_empty(),
+            "becoming visible must rebuild grid_buf and grid_snap on demand"
+        );
+        assert!(view.scrollback_text().contains("output while hidden"));
+    });
+}

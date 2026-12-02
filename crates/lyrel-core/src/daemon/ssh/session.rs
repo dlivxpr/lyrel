@@ -71,18 +71,123 @@ pub struct SshReader {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     leftover: Vec<u8>,
     pos: usize,
+    eof: bool,
+}
+
+impl SshReader {
+    pub(crate) async fn recv_async(&mut self) -> Option<Vec<u8>> {
+        if self.eof {
+            return None;
+        }
+        loop {
+            match self.rx.recv().await {
+                Some(data) if !data.is_empty() => return Some(data),
+                Some(_) => continue,
+                None => {
+                    self.eof = true;
+                    return None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn stash_prefetched(&mut self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if self.pos >= self.leftover.len() {
+            self.leftover = data;
+            self.pos = 0;
+        } else {
+            self.leftover.extend_from_slice(&data);
+        }
+    }
+
+    pub(crate) fn mark_eof(&mut self) {
+        self.eof = true;
+    }
+
+    pub(crate) fn read_or_idle(
+        &mut self,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> io::Result<crate::daemon::pane::idle_wake::ReadOrIdle> {
+        use crate::daemon::pane::idle_wake::ReadOrIdle;
+
+        if self.pos < self.leftover.len() {
+            let n = (self.leftover.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.leftover[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos >= self.leftover.len() {
+                self.leftover.clear();
+                self.leftover.shrink_to_fit();
+                self.pos = 0;
+            }
+            return Ok(ReadOrIdle::Bytes(n));
+        }
+        if self.eof {
+            return Ok(ReadOrIdle::Eof);
+        }
+        // Fast path: non-blocking check before entering the runtime timer.
+        loop {
+            match self.rx.try_recv() {
+                Ok(data) if !data.is_empty() => {
+                    self.leftover = data;
+                    self.pos = 0;
+                    return self.read_or_idle(buf, timeout);
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.eof = true;
+                    return Ok(ReadOrIdle::Eof);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+        let handle = super::SshManager::global().handle();
+        let res = handle.block_on(async {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    match self.rx.recv().await {
+                        Some(data) if !data.is_empty() => return Some(data),
+                        Some(_) => continue,
+                        None => return None,
+                    }
+                }
+            })
+            .await
+        });
+        match res {
+            Ok(Some(data)) => {
+                self.leftover = data;
+                self.pos = 0;
+                self.read_or_idle(buf, timeout)
+            }
+            Ok(None) => {
+                self.eof = true;
+                Ok(ReadOrIdle::Eof)
+            }
+            Err(_) => Ok(ReadOrIdle::Idle),
+        }
+    }
 }
 
 impl Read for SshReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.leftover.len() {
+            if self.eof {
+                return Ok(0);
+            }
             match self.rx.blocking_recv() {
                 Some(data) if !data.is_empty() => {
                     self.leftover = data;
                     self.pos = 0;
                 }
                 Some(_) => continue,
-                None => return Ok(0),
+                None => {
+                    self.eof = true;
+                    return Ok(0);
+                }
             }
         }
         let n = (self.leftover.len() - self.pos).min(buf.len());
@@ -125,6 +230,7 @@ pub fn make_bridge() -> BridgeEnds {
             rx: data_rx,
             leftover: Vec::new(),
             pos: 0,
+            eof: false,
         },
         writer: SshWriter {
             handle: handle.clone(),

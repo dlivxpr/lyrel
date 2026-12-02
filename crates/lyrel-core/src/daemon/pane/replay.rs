@@ -45,6 +45,9 @@ pub(super) struct ReplayRing {
     /// be put in before the first byte still held. See
     /// [`TerminalModes::replay_prelude`].
     head_modes: TerminalModes,
+    /// Whether the ring's in-memory bytes have been reclaimed after persisting
+    /// the scrollback snapshot to disk. Rehydrated transparently on wake.
+    reclaimed: bool,
 }
 
 struct RingSegment {
@@ -192,7 +195,85 @@ impl ReplayRing {
             appended: 0,
             head: HeadCut::default(),
             head_modes: TerminalModes::new(),
+            reclaimed: false,
         }
+    }
+
+    pub(super) fn is_reclaimed(&self) -> bool {
+        self.reclaimed
+    }
+
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.len
+    }
+
+    /// Release all in-memory output bytes after their scrollback snapshot has
+    /// been safely persisted to disk. Sequence numbers, appended mark, tail
+    /// geometry, and head modes stay continuous.
+    pub(super) fn reclaim_to_disk(&mut self) -> usize {
+        let freed = self.len;
+        let tail_size = self
+            .segments
+            .back()
+            .map(|seg| seg.size)
+            .expect("ring always has a tail");
+        let end_seq = self.current_seq();
+        for seg in self.segments.drain(..) {
+            let (a, b) = seg.bytes.as_slices();
+            self.head.fold(a);
+            self.head.fold(b);
+            self.head_modes.feed(a);
+            self.head_modes.feed(b);
+        }
+        self.segments = VecDeque::from([RingSegment::empty(tail_size)]);
+        self.segments.shrink_to_fit();
+        self.len = 0;
+        self.oldest_seq = end_seq;
+        self.reclaimed = true;
+        freed
+    }
+
+    /// Rehydrate a reclaimed ring from its persisted disk snapshot without
+    /// perturbing `current_seq()` or `appended_mark()`.
+    pub(super) fn restore_from_disk(
+        &mut self,
+        mut segments: Vec<crate::daemon::scrollback::Segment>,
+    ) {
+        if !self.reclaimed {
+            return;
+        }
+        self.reclaimed = false;
+        let tail_size = self
+            .segments
+            .back()
+            .map(|seg| seg.size)
+            .expect("ring always has a tail");
+        let end_seq = self.current_seq();
+        if segments.is_empty() {
+            return;
+        }
+        crate::daemon::scrollback::trim_to(&mut segments, self.cap);
+        let mut new_segments = VecDeque::with_capacity(segments.len() + 1);
+        let mut total = 0usize;
+        for seg in segments {
+            if seg.bytes.is_empty() {
+                continue;
+            }
+            total += seg.bytes.len();
+            new_segments.push_back(RingSegment {
+                size: seg.size,
+                bytes: seg.bytes.into(),
+            });
+        }
+        if new_segments.is_empty() {
+            return;
+        }
+        if new_segments.back().is_some_and(|seg| seg.size != tail_size) {
+            new_segments.push_back(RingSegment::empty(tail_size));
+        }
+        self.segments = new_segments;
+        self.len = total;
+        self.oldest_seq = end_seq.saturating_sub(total as u64);
     }
 
     #[cfg(test)]
@@ -1193,5 +1274,44 @@ mod tests {
         let latest = ring.catch_up(ring.oldest_seq()).expect("at oldest_seq");
         assert_eq!(latest.from_seq, ring.oldest_seq());
         assert_eq!(latest.to_seq, ring.current_seq());
+    }
+
+    #[test]
+    fn reclaim_to_disk_and_restore_preserves_seq_mark_and_continuity() {
+        let mut ring = ReplayRing::with_capacity(ws(80, 24), 64 * 1024);
+        ring.append(b"\x1b[?2004hhello world\r\nline two\r\n");
+        let saved = ring.persistence_snapshot();
+        let seq_before = ring.current_seq();
+        let mark_before = ring.appended_mark();
+        assert!(ring.resident_bytes() > 0);
+        assert!(!ring.is_reclaimed());
+
+        let freed = ring.reclaim_to_disk();
+        assert_eq!(freed, seq_before as usize);
+        assert!(ring.is_reclaimed());
+        assert_eq!(ring.resident_bytes(), 0);
+        assert_eq!(ring.current_seq(), seq_before);
+        assert_eq!(ring.appended_mark(), mark_before);
+
+        ring.restore_from_disk(saved);
+        assert!(!ring.is_reclaimed());
+        assert_eq!(ring.current_seq(), seq_before);
+        assert_eq!(ring.appended_mark(), mark_before);
+        assert_eq!(ring.flatten(), b"\x1b[?2004hhello world\r\nline two\r\n");
+
+        // Subsequent output continues seamlessly without gaps or seq jumps.
+        ring.append(b"after wake\r\n");
+        assert_eq!(
+            ring.current_seq(),
+            seq_before + b"after wake\r\n".len() as u64
+        );
+        assert_eq!(
+            ring.appended_mark(),
+            mark_before + b"after wake\r\n".len() as u64
+        );
+        assert_eq!(
+            ring.flatten(),
+            b"\x1b[?2004hhello world\r\nline two\r\nafter wake\r\n"
+        );
     }
 }

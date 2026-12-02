@@ -4,7 +4,8 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
-use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     LoadLibraryW,
@@ -12,7 +13,25 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use crate::conpty_files;
 
+pub(crate) type CreatePseudoConsoleFn = unsafe extern "system" fn(
+    size: COORD,
+    h_input: HANDLE,
+    h_output: HANDLE,
+    dw_flags: u32,
+    ph_pc: *mut HPCON,
+) -> i32;
+pub(crate) type ResizePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON, size: COORD) -> i32;
+pub(crate) type ClosePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON);
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConPtyApi {
+    pub(crate) create: CreatePseudoConsoleFn,
+    pub(crate) resize: ResizePseudoConsoleFn,
+    pub(crate) close: ClosePseudoConsoleFn,
+}
+
 static SERVER_RUNTIME: OnceLock<PathBuf> = OnceLock::new();
+static CONPTY_API: OnceLock<ConPtyApi> = OnceLock::new();
 
 fn executable_directory() -> io::Result<PathBuf> {
     std::env::current_exe()?
@@ -56,6 +75,14 @@ pub(crate) fn ensure_prepared() -> io::Result<()> {
     })
 }
 
+pub(crate) fn api() -> io::Result<ConPtyApi> {
+    ensure_prepared()?;
+    CONPTY_API
+        .get()
+        .copied()
+        .ok_or_else(|| io::Error::other("pinned ConPTY exports were not initialized"))
+}
+
 fn load_pinned(directory: &Path) -> io::Result<()> {
     let arch = conpty_files::architecture(std::env::consts::ARCH)
         .ok_or_else(|| io::Error::other("the pinned Windows ConPTY requires x86_64"))?;
@@ -85,29 +112,47 @@ fn load_pinned(directory: &Path) -> io::Result<()> {
     const BASENAME: [u16; 11] = [99, 111, 110, 112, 116, 121, 46, 100, 108, 108, 0];
     // SAFETY: the name and export strings are NUL-terminated. The owned
     // handles stay live through the checks and each failed load is balanced.
-    let usable = unsafe {
+    let resolved = unsafe {
         let by_name = LoadLibraryW(BASENAME.as_ptr());
-        let usable = by_name == module
-            && [
-                c"CreatePseudoConsole",
-                c"ResizePseudoConsole",
-                c"ClosePseudoConsole",
-            ]
-            .into_iter()
-            .all(|name| GetProcAddress(module, name.as_ptr().cast()).is_some());
+        let api = if by_name == module {
+            match (
+                GetProcAddress(module, c"CreatePseudoConsole".as_ptr().cast()),
+                GetProcAddress(module, c"ResizePseudoConsole".as_ptr().cast()),
+                GetProcAddress(module, c"ClosePseudoConsole".as_ptr().cast()),
+            ) {
+                (Some(create), Some(resize), Some(close)) => Some(ConPtyApi {
+                    create: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        CreatePseudoConsoleFn,
+                    >(create),
+                    resize: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        ResizePseudoConsoleFn,
+                    >(resize),
+                    close: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        ClosePseudoConsoleFn,
+                    >(close),
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if !by_name.is_null() {
             FreeLibrary(by_name);
         }
-        if !usable {
+        if api.is_none() {
             FreeLibrary(module);
         }
-        usable
+        api
     };
-    if !usable {
+    let Some(api) = resolved else {
         return Err(io::Error::other(
             "portable-pty could not resolve the pinned ConPTY exports",
         ));
-    }
+    };
+    let _ = CONPTY_API.set(api);
     // Keep the absolute-path reference until process exit, including before
     // portable-pty takes its own reference on the first pane.
     Ok(())
