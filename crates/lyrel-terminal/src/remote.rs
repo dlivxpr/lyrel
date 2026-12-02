@@ -315,6 +315,11 @@ struct ReaderSignals {
     /// Bounded frames since the last consumer drain. Old frames are dropped
     /// first; the client itself stays authoritative and bounded.
     program_updates: Arc<Mutex<VecDeque<ProgramStatusFrame>>>,
+    /// Whether this link currently holds pane input control (`true` for
+    /// controllers, `false` for read-only observers; updated by `ControlRole`).
+    controlling: Arc<AtomicBool>,
+    /// Last monotonic output sequence applied by this reader (`u64::MAX` = none).
+    last_output_seq: Arc<AtomicU64>,
 }
 
 /// What kind of pty is at the far end of a pane's link, which is what decides
@@ -543,6 +548,8 @@ pub struct RemoteTerminal {
     /// view's poll touches it.
     note_budget: Mutex<NoteBudget>,
     clipboard_write_busy: Arc<AtomicBool>,
+    controlling: Arc<AtomicBool>,
+    last_output_seq: Arc<AtomicU64>,
     proxy: EventProxy,
     connection: PaneConnection,
     /// Whether this pane's pty is a ConPTY, for input encoding and repairing
@@ -775,7 +782,28 @@ impl RemoteTerminal {
             colors: self.color_overrides.clone(),
             program: self.program.clone(),
             program_updates: self.program_updates.clone(),
+            controlling: self.controlling.clone(),
+            last_output_seq: self.last_output_seq.clone(),
         }
+    }
+
+    /// Whether this terminal link currently holds pane input control (#569).
+    pub fn is_controlling(&self) -> bool {
+        self.controlling.load(Ordering::Acquire)
+    }
+
+    /// Explicitly request control takeover on this pane connection (#569).
+    pub fn take_control(&self, allow_remote_clipboard_write: bool) {
+        self.connection.send(ClientMsg::TakeControl {
+            allow_remote_clipboard_write,
+        });
+    }
+
+    /// Latest monotonic output sequence applied by this link, for bounded
+    /// sequence catch-up on reconnect (`ObserveSince`, #569).
+    pub fn last_output_seq(&self) -> Option<u64> {
+        let seq = self.last_output_seq.load(Ordering::Acquire);
+        (seq != u64::MAX).then_some(seq)
     }
 
     /// A pane the client *reattached* to rather than spawned — the shape the
@@ -908,6 +936,8 @@ impl RemoteTerminal {
         let color_overrides = Arc::new(Mutex::new(
             lyrel_core::core::pane_colors::PaneColors::default(),
         ));
+        let controlling = Arc::new(AtomicBool::new(true));
+        let last_output_seq = Arc::new(AtomicU64::new(u64::MAX));
         let connection = PaneConnection::start(
             stream,
             buffered,
@@ -938,6 +968,8 @@ impl RemoteTerminal {
                 colors: color_overrides.clone(),
                 program: program.clone(),
                 program_updates: program_updates.clone(),
+                controlling: controlling.clone(),
+                last_output_seq: last_output_seq.clone(),
             },
         )?;
 
@@ -972,6 +1004,8 @@ impl RemoteTerminal {
             osc_notes,
             note_budget: Mutex::default(),
             clipboard_write_busy,
+            controlling,
+            last_output_seq,
             proxy,
             connection,
             local_conpty,

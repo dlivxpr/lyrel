@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::core::term_modes::TerminalModes;
 use crate::daemon::protocol::{
-    DaemonMsg, HistoryPage, HistorySegment, ViewportCheckpoint, WinSize,
+    CatchUpPayload, DaemonMsg, HistoryPage, HistorySegment, ViewportCheckpoint, WinSize,
 };
 
 pub(super) const RING_CAP: usize = 8 * 1024 * 1024;
@@ -209,7 +209,6 @@ impl ReplayRing {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn oldest_seq(&self) -> u64 {
         self.oldest_seq
     }
@@ -545,6 +544,26 @@ impl ReplayRing {
             prelude,
             has_more,
         }
+    }
+
+    /// Build an incremental sequence catch-up covering `[since_seq, current_seq)`
+    /// when `since_seq` is still inside the bounded ring (`oldest_seq <= since_seq <= current_seq`).
+    /// Returns `None` when the gap has expired (evicted past `oldest_seq`) or
+    /// `since_seq` is ahead of `current_seq`, signaling the caller to fall back
+    /// to a full [`ViewportCheckpoint`] resync (#569).
+    pub(super) fn catch_up(&self, since_seq: u64) -> Option<CatchUpPayload> {
+        let current_seq = self.current_seq();
+        if since_seq < self.oldest_seq || since_seq > current_seq {
+            return None;
+        }
+        let start_offset = (since_seq - self.oldest_seq) as usize;
+        let segments = self.slice_segments(start_offset, self.len);
+        Some(CatchUpPayload {
+            from_seq: since_seq,
+            to_seq: current_seq,
+            size: self.size(),
+            segments,
+        })
     }
 
     /// Extract geometry-tagged segments covering byte offset range `[start, end)`.
@@ -1135,5 +1154,44 @@ mod tests {
         assert!(page.segments.is_empty());
         assert_eq!(page.start_seq, ring.oldest_seq());
         assert_eq!(page.end_seq, ring.oldest_seq());
+    }
+
+    #[test]
+    fn catch_up_returns_exact_missed_bytes_and_none_when_expired() {
+        let mut ring = ReplayRing::with_capacity(ws(80, 24), 64);
+        ring.append(b"alpha-");
+        let after_alpha = ring.current_seq();
+        ring.append(b"beta-");
+        ring.resize(ws(100, 30));
+        ring.append(b"gamma");
+        let head = ring.current_seq();
+
+        // Catch-up from `after_alpha` returns exact missed bytes across resize.
+        let cu = ring.catch_up(after_alpha).expect("within ring");
+        assert_eq!(cu.from_seq, after_alpha);
+        assert_eq!(cu.to_seq, head);
+        assert_eq!(cu.size, ws(100, 30));
+        let flat: Vec<u8> = cu.segments.iter().flat_map(|s| s.bytes.clone()).collect();
+        assert_eq!(flat, b"beta-gamma");
+        assert_eq!(cu.segments.len(), 2);
+        assert_eq!(cu.segments[0].size, ws(80, 24));
+        assert_eq!(cu.segments[1].size, ws(100, 30));
+
+        // Catch-up from `head` returns empty segments with no error.
+        let empty = ring.catch_up(head).expect("at head");
+        assert_eq!(empty.from_seq, head);
+        assert_eq!(empty.to_seq, head);
+        assert!(empty.segments.is_empty());
+
+        // Future seq is rejected so caller resyncs from a fresh checkpoint.
+        assert!(ring.catch_up(head + 1).is_none());
+
+        // Overflow past capacity evicts `after_alpha`, forcing full-checkpoint fallback.
+        ring.append(&vec![b'x'; 128]);
+        assert!(ring.oldest_seq() > after_alpha);
+        assert!(ring.catch_up(after_alpha).is_none());
+        let latest = ring.catch_up(ring.oldest_seq()).expect("at oldest_seq");
+        assert_eq!(latest.from_seq, ring.oldest_seq());
+        assert_eq!(latest.to_seq, ring.current_seq());
     }
 }

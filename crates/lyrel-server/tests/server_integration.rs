@@ -27,6 +27,8 @@ mod handoff;
 mod host_metrics;
 #[path = "suite/machine_tree.rs"]
 mod machine_tree;
+#[path = "suite/multi_client.rs"]
+mod multi_client;
 #[path = "suite/native_ssh_capabilities.rs"]
 pub mod native_ssh_capabilities;
 #[path = "suite/pane_history.rs"]

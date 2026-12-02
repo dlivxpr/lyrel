@@ -872,6 +872,15 @@ fn run_request(
                 Vec::new(),
             )
         }
+        ControlRequest::RequestAttachTickets { pane_ids } => {
+            let panes = conn.panes.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "this server serves no panes")
+            })?;
+            (
+                ReplyOk::AttachTickets(panes.issue_attach_tickets(&pane_ids)),
+                Vec::new(),
+            )
+        }
         ControlRequest::Routes => (
             ReplyOk::Routes(crate::daemon::ssh::SshManager::global().routes()),
             Vec::new(),

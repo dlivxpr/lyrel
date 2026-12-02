@@ -39,6 +39,7 @@ pub(crate) use lyrel_protocol::daemon::LYREL_PANE_ENV;
 use replay::RING_CAP;
 use replay::ReplayRing;
 pub(crate) use replay::has_restorable_output;
+pub use subscriptions::SessionRole;
 use subscriptions::{
     ControllerAttach, GraphicsReplayAdmission, ObserverAttach, OutputGate, ReplayState,
     SubscriberCaps, Subscriptions,
@@ -221,15 +222,19 @@ pub struct AttachFeatures {
     pub glyph_render: bool,
     pub program_status: bool,
     pub viewport_attach: bool,
+    pub multi_client: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ObserveFeatures {
     pub pane_colors: bool,
     pub glyph_state: bool,
+    pub glyph_render: bool,
     pub program_status: bool,
     pub replay_end: bool,
     pub viewport_attach: bool,
+    pub multi_client: bool,
+    pub since_seq: Option<u64>,
 }
 
 /// The launch half of [`DaemonPane::spawn`]: working directory, pty size and
@@ -589,6 +594,7 @@ impl DaemonPane {
                 glyph_render,
                 program_status: false,
                 viewport_attach: false,
+                multi_client: false,
             },
         )
     }
@@ -599,18 +605,30 @@ impl DaemonPane {
         admission: GraphicsReplayAdmission,
         features: AttachFeatures,
     ) -> Result<Option<u64>, String> {
+        self.attach_admitted_with_conn(subscriber, None, admission, features)
+            .map(|res| res.map(|(epoch, _)| epoch))
+    }
+
+    pub fn attach_admitted_with_conn(
+        &self,
+        subscriber: Arc<Sender<DaemonMsg>>,
+        owned_gate: Option<Arc<OutputGate>>,
+        admission: GraphicsReplayAdmission,
+        features: AttachFeatures,
+    ) -> Result<Option<(u64, u64)>, String> {
         let foreground = self.backend.foreground_command_running();
         let mut state = self.state.lock().unwrap();
         // A query is bound to the controller that received it; a replacement
         // controller starts with no answers owed to the previous one.
         state.glyph_queries.clear();
         let (subscriptions, graphics, replay) = state.subscription_parts();
-        subscriptions.attach_admitted(
+        let epoch = subscriptions.attach_admitted(
             replay,
             graphics,
             ControllerAttach {
                 subscriber,
                 gate: &self.gate,
+                owned_gate,
                 allow_clipboard: features.allow_remote_clipboard_write,
             },
             admission,
@@ -622,8 +640,11 @@ impl DaemonPane {
                 program: features.program_status,
                 replay_end: false,
                 viewport_attach: features.viewport_attach,
+                multi_client: features.multi_client,
+                since_seq: None,
             },
-        )
+        )?;
+        Ok(epoch.map(|e| (e, subscriptions.last_conn_id())))
     }
 
     /// Attach a read-only observer whose retained-content replay was already
@@ -656,10 +677,21 @@ impl DaemonPane {
         admission: GraphicsReplayAdmission,
         features: ObserveFeatures,
     ) -> Result<Option<u64>, String> {
+        self.observe_admitted_with_conn(subscriber, gate, admission, features)
+            .map(|res| res.map(|(id, _)| id))
+    }
+
+    pub fn observe_admitted_with_conn(
+        &self,
+        subscriber: Arc<Sender<DaemonMsg>>,
+        gate: Arc<OutputGate>,
+        admission: GraphicsReplayAdmission,
+        features: ObserveFeatures,
+    ) -> Result<Option<(u64, u64)>, String> {
         let foreground = self.backend.foreground_command_running();
         let mut state = self.state.lock().unwrap();
         let (subscriptions, graphics, replay) = state.subscription_parts();
-        subscriptions.observe_admitted(
+        let id = subscriptions.observe_admitted(
             replay,
             graphics,
             ObserverAttach { subscriber, gate },
@@ -669,12 +701,15 @@ impl DaemonPane {
                 foreground,
                 colors: features.pane_colors,
                 glyphs: features.glyph_state,
-                glyph_render: false,
+                glyph_render: features.glyph_render,
                 program: features.program_status,
                 replay_end: features.replay_end,
                 viewport_attach: features.viewport_attach,
+                multi_client: features.multi_client,
+                since_seq: features.since_seq,
             },
-        )
+        )?;
+        Ok(id.map(|id| (id, subscriptions.last_conn_id())))
     }
 
     pub fn spawn(
@@ -1144,7 +1179,13 @@ impl DaemonPane {
                         tr_read_t = std::time::Duration::ZERO;
                         tr_disp_t = std::time::Duration::ZERO;
                     }
-                    gate.wait_below_high_water();
+                    let active_gate = state
+                        .lock()
+                        .unwrap()
+                        .subscriptions
+                        .active_controller_gate()
+                        .unwrap_or_else(|| gate.clone());
+                    active_gate.wait_below_high_water();
                     let tr0 = trace.then(std::time::Instant::now);
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -1307,6 +1348,7 @@ impl DaemonPane {
                 glyph_render,
                 program_status,
                 viewport_attach: false,
+                multi_client: false,
             },
         )
     }
@@ -1316,18 +1358,29 @@ impl DaemonPane {
         subscriber: Sender<DaemonMsg>,
         features: AttachFeatures,
     ) -> u64 {
+        self.attach_with_conn(subscriber, None, features).0
+    }
+
+    pub fn attach_with_conn(
+        &self,
+        subscriber: Sender<DaemonMsg>,
+        owned_gate: Option<Arc<OutputGate>>,
+        features: AttachFeatures,
+    ) -> (u64, u64) {
         // Asked before the state lock, not under it: the probe takes the pty
         // master's lock, and every other caller that holds both takes them in
         // this order.
         let foreground_command = self.backend.foreground_command_running();
         let mut st = self.state.lock().unwrap();
-        let epoch = attach_subscriber_with_features(
+        let epoch = attach_subscriber_with_features_and_gate(
             &mut st,
             subscriber,
             &self.gate,
+            owned_gate,
             foreground_command,
             features,
         );
+        let conn_id = st.subscriptions.last_conn_id();
         st.glyph_queries.clear();
         let nudge = redraw_nudge(
             &mut st,
@@ -1338,7 +1391,7 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        epoch
+        (epoch, conn_id)
     }
 
     /// Serve one newest-first history page to the active controller if it
@@ -1449,10 +1502,20 @@ impl DaemonPane {
         gate: Arc<OutputGate>,
         features: ObserveFeatures,
     ) -> u64 {
+        self.observe_with_conn(observer, gate, features).0
+    }
+
+    pub fn observe_with_conn(
+        &self,
+        observer: Sender<DaemonMsg>,
+        gate: Arc<OutputGate>,
+        features: ObserveFeatures,
+    ) -> (u64, u64) {
         let foreground_command = self.backend.foreground_command_running();
         let mut st = self.state.lock().unwrap();
         let id =
             observe_subscriber_with_features(&mut st, observer, gate, foreground_command, features);
+        let conn_id = st.subscriptions.last_conn_id();
         let nudge = redraw_nudge(
             &mut st,
             self.runs_foreground_program(foreground_command),
@@ -1462,7 +1525,57 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        id
+        (id, conn_id)
+    }
+
+    /// Snapshot of sequence bounds, control status, and current PTY size for
+    /// issuing batched attach tickets (#569).
+    pub fn attach_ticket_info(&self) -> (u64, u64, bool, WinSize) {
+        let st = self.state.lock().unwrap();
+        (
+            st.ring.current_seq(),
+            st.ring.oldest_seq(),
+            st.subscriptions.controller_epoch().is_some(),
+            st.ring.size(),
+        )
+    }
+
+    pub fn role_of_conn(&self, conn_id: u64) -> Option<SessionRole> {
+        self.state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .role_of_conn(conn_id)
+    }
+
+    pub fn take_control_by_conn(&self, conn_id: u64, allow_clipboard: bool) -> Option<u64> {
+        let mut st = self.state.lock().unwrap();
+        st.glyph_queries.clear();
+        let PaneState {
+            subscriptions,
+            graphics,
+            ..
+        } = &mut *st;
+        subscriptions.take_control_by_conn(conn_id, allow_clipboard, &self.gate, graphics)
+    }
+
+    pub fn detach_conn(&self, conn_id: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let was_controller = matches!(
+            st.subscriptions.role_of_conn(conn_id),
+            Some(SessionRole::Controller(_))
+        );
+        if was_controller {
+            st.glyph_queries.clear();
+        }
+        let PaneState {
+            subscriptions,
+            graphics,
+            alive,
+            ..
+        } = &mut *st;
+        subscriptions.detach_conn(conn_id, &self.gate, graphics);
+        !*alive && subscriptions.controller_epoch().is_none()
     }
 
     /// A message for one observer alone, such as a refusal of what it sent.
@@ -1978,14 +2091,34 @@ fn attach_subscriber_with_permissions(
             glyph_render: false,
             program_status: false,
             viewport_attach: false,
+            multi_client: false,
         },
     )
 }
 
+#[cfg(test)]
 fn attach_subscriber_with_features(
     st: &mut PaneState,
     subscriber: impl Into<Arc<Sender<DaemonMsg>>>,
     gate: &OutputGate,
+    foreground_command: bool,
+    features: AttachFeatures,
+) -> u64 {
+    attach_subscriber_with_features_and_gate(
+        st,
+        subscriber,
+        gate,
+        None,
+        foreground_command,
+        features,
+    )
+}
+
+fn attach_subscriber_with_features_and_gate(
+    st: &mut PaneState,
+    subscriber: impl Into<Arc<Sender<DaemonMsg>>>,
+    gate: &OutputGate,
+    owned_gate: Option<Arc<OutputGate>>,
     foreground_command: bool,
     features: AttachFeatures,
 ) -> u64 {
@@ -1996,6 +2129,7 @@ fn attach_subscriber_with_features(
         ControllerAttach {
             subscriber: subscriber.into(),
             gate,
+            owned_gate,
             allow_clipboard: features.allow_remote_clipboard_write,
         },
         SubscriberCaps {
@@ -2006,6 +2140,8 @@ fn attach_subscriber_with_features(
             program: features.program_status,
             replay_end: false,
             viewport_attach: features.viewport_attach,
+            multi_client: features.multi_client,
+            since_seq: None,
         },
     )
 }
@@ -2047,10 +2183,12 @@ fn observe_subscriber_with_features(
             foreground: foreground_command,
             colors: features.pane_colors,
             glyphs: features.glyph_state,
-            glyph_render: false,
+            glyph_render: features.glyph_render,
             program: features.program_status,
             replay_end: features.replay_end,
             viewport_attach: features.viewport_attach,
+            multi_client: features.multi_client,
+            since_seq: features.since_seq,
         },
     )
 }
