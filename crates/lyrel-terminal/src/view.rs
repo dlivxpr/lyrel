@@ -57,6 +57,23 @@ pub use clipboard::RemoteDeliveryOutcome;
 
 pub const GRID_PAD_X: f32 = 8.;
 pub const GRID_PAD_Y: f32 = 4.;
+pub const COMPACT_GRID_PAD_X: f32 = 4.;
+pub const COMPACT_GRID_PAD_Y: f32 = 2.;
+
+pub fn grid_padding(density: lyrel_core::core::config::PaneDensity) -> (f32, f32) {
+    match density {
+        lyrel_core::core::config::PaneDensity::Comfortable => (GRID_PAD_X, GRID_PAD_Y),
+        lyrel_core::core::config::PaneDensity::Compact => (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y),
+    }
+}
+
+pub fn active_grid_padding(cx: &App) -> (f32, f32) {
+    let density = cx
+        .try_global::<Config>()
+        .map(|c| c.pane_density)
+        .unwrap_or_default();
+    grid_padding(density)
+}
 
 actions!(
     terminal,
@@ -2424,13 +2441,13 @@ impl TerminalView {
 
     /// The scrollback bar, laid down the right edge of the grid.
     ///
-    /// The track is inset to the rows themselves — [`GRID_PAD_Y`] is padding
-    /// the grid never scrolls through, and counting it would leave the thumb
-    /// short of the ends by that much.
-    fn render_scrollbar(&self) -> impl IntoElement + use<> {
+    /// The track is inset to the rows themselves — vertical grid padding is
+    /// space the grid never scrolls through, and counting it would leave the
+    /// thumb short of the ends by that much.
+    fn render_scrollbar(&self, pad_y: f32) -> impl IntoElement + use<> {
         div()
             .absolute()
-            .top(px(GRID_PAD_Y))
+            .top(px(pad_y))
             .left_0()
             .right_0()
             .h(self.line_height * self.terminal.size().rows as f32)
@@ -2439,6 +2456,110 @@ impl TerminalView {
             // pane disagreeing with the sidebar about when a scrollbar is worth
             // showing would be the odd one out.
             .child(Scrollbar::vertical(&self.scroll_handle).id("terminal-scrollbar"))
+    }
+
+    /// Background color to fill pane padding (and optionally the pane header)
+    /// when `fill_padding_with_program_colors` is enabled.
+    ///
+    /// Uses the pane's active OSC 11 background (`effective_background`) first;
+    /// when no OSC 11 override is set and a full-screen TUI is active on the
+    /// alternate screen, falls back to the dominant painted perimeter cell
+    /// background so full-screen TUIs blend cleanly into pane edges.
+    pub fn program_padding_background(&self, cx: &App) -> Option<gpui_kit::Hsla> {
+        let enabled = cx
+            .try_global::<Config>()
+            .is_some_and(|c| c.fill_padding_with_program_colors);
+        if !enabled {
+            return None;
+        }
+        let overrides = *self
+            .terminal
+            .color_overrides
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if overrides
+            .get(lyrel_core::core::pane_colors::DEFAULT_BG)
+            .is_some()
+        {
+            let rgb = crate::color_scheme::effective_background(cx, &overrides);
+            let base = crate::element::colors::to_hsla(rgb);
+            let dim = self.dim.clamp(0., 1.);
+            return Some(if dim < 1. {
+                let under = crate::element::colors::dim_under(cx);
+                crate::element::colors::blend_toward(base, dim, under)
+            } else {
+                base
+            });
+        }
+        if self.frame.alt_screen {
+            // `self.grid_buf` already has pane dimming applied during snapshot
+            // construction, so returning the dominant perimeter cell background
+            // directly avoids double-dimming.
+            return self.dominant_alt_screen_background();
+        }
+        None
+    }
+
+    fn dominant_alt_screen_background(&self) -> Option<gpui_kit::Hsla> {
+        let geom = self.cell_geom?;
+        let rows = geom.rows;
+        let cols = geom.cols;
+        if rows == 0 || cols == 0 || self.grid_buf.len() < rows * cols {
+            return None;
+        }
+        let mut counts: [(rio_vt::config::colors::ColorRgb, gpui_kit::Hsla, usize); 8] = [(
+            rio_vt::config::colors::ColorRgb { r: 0, g: 0, b: 0 },
+            gpui_kit::Hsla::default(),
+            0,
+        );
+            8];
+        let mut used = 0usize;
+        let mut perimeter_total = 0usize;
+        let mut painted_total = 0usize;
+
+        let mut sample_cell = |idx: usize| {
+            let cell = &self.grid_buf[idx];
+            if cell.spacer {
+                return;
+            }
+            perimeter_total += 1;
+            if !cell.draw_bg {
+                return;
+            }
+            painted_total += 1;
+            let rgb = crate::palette::hsla_to_rgb(cell.bg);
+            for entry in &mut counts[..used] {
+                if entry.0 == rgb {
+                    entry.2 += 1;
+                    return;
+                }
+            }
+            if used < counts.len() {
+                counts[used] = (rgb, cell.bg, 1);
+                used += 1;
+            }
+        };
+
+        for col in 0..cols {
+            sample_cell(col);
+            if rows > 1 {
+                sample_cell((rows - 1) * cols + col);
+            }
+        }
+        for row in 1..rows.saturating_sub(1) {
+            sample_cell(row * cols);
+            if cols > 1 {
+                sample_cell(row * cols + (cols - 1));
+            }
+        }
+
+        if perimeter_total == 0 || painted_total * 2 < perimeter_total {
+            return None;
+        }
+        counts[..used]
+            .iter()
+            .max_by_key(|entry| entry.2)
+            .map(|entry| entry.1)
     }
 }
 
@@ -6771,5 +6892,184 @@ mod cd_command_tests {
             cd_command_for_directory(cmd_dir, Some("cmd.exe"), true),
             r#"cd /d "D:\work\项目 资料""#
         );
+    }
+}
+
+#[cfg(test)]
+mod pane_presentation_tests {
+    use super::test_support::rooted_harness;
+    use super::{
+        COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y, GRID_PAD_X, GRID_PAD_Y, TerminalView,
+        active_grid_padding, grid_padding,
+    };
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, point, px};
+    use lyrel_core::core::config::PaneDensity;
+    use lyrel_core::daemon::protocol::DaemonMsg;
+    use lyrel_ui_base::config::Config;
+
+    fn painted_quad_rgb_at(
+        _window: gpui_kit::AnyWindowHandle,
+        sample: gpui_kit::Point<gpui_kit::Pixels>,
+        vcx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<(u8, u8, u8)> {
+        vcx.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .iter()
+                .filter_map(|quad| {
+                    let bounds = quad.bounds.map(|pixel| px(pixel.0 / scale));
+                    (bounds.origin.x <= sample.x
+                        && sample.x < bounds.origin.x + bounds.size.width
+                        && bounds.origin.y <= sample.y
+                        && sample.y < bounds.origin.y + bounds.size.height)
+                        .then(|| quad.background.as_solid())
+                        .flatten()
+                })
+                .next_back()
+                .map(|color| {
+                    let color = crate::palette::hsla_to_rgb(color);
+                    (color.r, color.g, color.b)
+                })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn pane_density_switches_terminal_grid_padding_cleanly(cx: &mut TestAppContext) {
+        assert_eq!(
+            grid_padding(PaneDensity::Comfortable),
+            (GRID_PAD_X, GRID_PAD_Y)
+        );
+        assert_eq!(
+            grid_padding(PaneDensity::Compact),
+            (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y)
+        );
+
+        let (window, view, _daemon) = rooted_harness(cx);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let comfortable_origin = vcx.update(|window, cx| {
+            assert_eq!(active_grid_padding(cx), (GRID_PAD_X, GRID_PAD_Y));
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("comfortable frame").origin
+        });
+
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().pane_density = PaneDensity::Compact;
+        });
+        let compact_origin = vcx.update(|window, cx| {
+            assert_eq!(
+                active_grid_padding(cx),
+                (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y)
+            );
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("compact frame").origin
+        });
+
+        assert_eq!(
+            (comfortable_origin.x - compact_origin.x).as_f32(),
+            GRID_PAD_X - COMPACT_GRID_PAD_X
+        );
+        assert_eq!(
+            (comfortable_origin.y - compact_origin.y).as_f32(),
+            GRID_PAD_Y - COMPACT_GRID_PAD_Y
+        );
+
+        // Switching back returns to the exact same origin with no jitter.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().pane_density = PaneDensity::Comfortable;
+        });
+        let restored_origin = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("restored frame").origin
+        });
+        assert_eq!(restored_origin, comfortable_origin);
+    }
+
+    #[gpui_kit::test]
+    fn fill_padding_with_program_colors_uses_osc11_and_alt_screen_bg(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        let any_window: gpui_kit::AnyWindowHandle = window.into();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(any_window, cx);
+
+        // Set OSC 11 default background override on the pane.
+        vcx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.terminal
+                    .color_overrides
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .set(
+                        lyrel_core::core::pane_colors::DEFAULT_BG,
+                        [0x12, 0x34, 0x56],
+                    );
+            });
+        });
+
+        // Off by default: padding is not filled with the program background.
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).program_padding_background(cx), None);
+        });
+        assert_ne!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x12, 0x34, 0x56))
+        );
+
+        // Enabled: padding is filled with the active OSC 11 background color.
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().fill_padding_with_program_colors = true;
+            window.render_frame(cx);
+            let bg = view
+                .read(cx)
+                .program_padding_background(cx)
+                .expect("OSC 11 background fills padding");
+            let rgb = crate::palette::hsla_to_rgb(bg);
+            assert_eq!((rgb.r, rgb.g, rgb.b), (0x12, 0x34, 0x56));
+        });
+        assert_eq!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x12, 0x34, 0x56))
+        );
+
+        // Clear OSC 11 override, enter alt screen, and fill cells with SGR 48;2;#224466.
+        vcx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.terminal
+                    .color_overrides
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .reset(lyrel_core::core::pane_colors::DEFAULT_BG);
+            });
+        });
+        DaemonMsg::Output(b"\x1b[?1049h\x1b[48;2;34;68;102m\x1b[2J\x1b[H".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !vcx.update(|_, cx| view.read(cx).on_alt_screen()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for alt screen"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Two frames: first populates grid_buf from alt-screen cells, second paints surface with it.
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bg = view
+                .read(cx)
+                .program_padding_background(cx)
+                .expect("alt-screen TUI cell background fills padding");
+            let rgb = crate::palette::hsla_to_rgb(bg);
+            assert_eq!((rgb.r, rgb.g, rgb.b), (0x22, 0x44, 0x66));
+        });
+        assert_eq!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x22, 0x44, 0x66))
+        );
+
+        let _ = TerminalView::program_padding_background;
     }
 }

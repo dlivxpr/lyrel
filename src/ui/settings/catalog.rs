@@ -120,6 +120,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Appearance,
+            title: SettingsPaneDensity,
+            keywords: SettingsSearchPaneDensityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsPaneHeaderVisibility,
+            keywords: SettingsSearchPaneHeaderVisibilityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsFillPaddingWithProgramColors,
+            keywords: SettingsSearchFillPaddingKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
             title: SettingsMotionPreference,
             keywords: SettingsSearchMotionKeywords,
         },
@@ -532,6 +547,9 @@ impl SearchEntry {
     pub(super) fn config_key(&self) -> &'static str {
         match self.title {
             L10nKey::SettingsDimInactivePanes => "dim_inactive_panes",
+            L10nKey::SettingsPaneDensity => "pane_density",
+            L10nKey::SettingsPaneHeaderVisibility => "pane_header_visibility",
+            L10nKey::SettingsFillPaddingWithProgramColors => "fill_padding_with_program_colors",
             L10nKey::SettingsMotionPreference => "motion_preference",
             L10nKey::SettingsCursorBlink => "cursor_blink",
             L10nKey::SettingsCursorShape => "cursor_style",
@@ -634,6 +652,11 @@ impl SearchEntry {
             L10nKey::SettingsBlur => t(L10nKey::SettingsBlurDesc),
             L10nKey::SettingsBackdrop => t(L10nKey::SettingsBackdropDesc),
             L10nKey::SettingsDimInactivePanes => t(L10nKey::SettingsDimInactivePanesDesc),
+            L10nKey::SettingsPaneDensity => t(L10nKey::SettingsPaneDensityDesc),
+            L10nKey::SettingsPaneHeaderVisibility => t(L10nKey::SettingsPaneHeaderVisibilityDesc),
+            L10nKey::SettingsFillPaddingWithProgramColors => {
+                t(L10nKey::SettingsFillPaddingWithProgramColorsDesc)
+            }
             L10nKey::SettingsMotionPreference => t(L10nKey::SettingsMotionPreferenceDesc),
             L10nKey::SettingsFontSize => t(L10nKey::SettingsFontSizeDesc),
             L10nKey::SettingsUiFontFamily => t(L10nKey::SettingsUiFontFamilyDesc),
@@ -734,6 +757,13 @@ impl SearchEntry {
         match self.title {
             L10nKey::SettingsDimInactivePanes => {
                 cfg.dim_inactive_panes != defaults.dim_inactive_panes
+            }
+            L10nKey::SettingsPaneDensity => cfg.pane_density != defaults.pane_density,
+            L10nKey::SettingsPaneHeaderVisibility => {
+                cfg.pane_header_visibility != defaults.pane_header_visibility
+            }
+            L10nKey::SettingsFillPaddingWithProgramColors => {
+                cfg.fill_padding_with_program_colors != defaults.fill_padding_with_program_colors
             }
             L10nKey::SettingsMotionPreference => {
                 cfg.motion_preference != defaults.motion_preference

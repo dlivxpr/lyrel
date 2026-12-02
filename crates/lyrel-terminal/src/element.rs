@@ -15,7 +15,7 @@ use super::view::TerminalView;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
 
-mod colors;
+pub(crate) mod colors;
 mod decorations;
 mod osc8_underline;
 mod snapshot;
@@ -57,7 +57,7 @@ pub struct RenderCell {
     pub marks: Option<Box<[char]>>,
     pub fg: Hsla,
     pub bg: Hsla,
-    draw_bg: bool,
+    pub(crate) draw_bg: bool,
     bold: bool,
     italic: bool,
     strikeout: bool,

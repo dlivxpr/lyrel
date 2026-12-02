@@ -217,7 +217,7 @@ fn premultiplied(packed: u32, opacity: f32) -> Rgba {
 /// in the composited result: painting `blend_toward(a)` over `blend_toward(b)`
 /// equals `blend_toward(a over b)`, which is exactly what a uniform opacity
 /// of `dim` over the window background would produce.
-fn blend_toward(c: Hsla, dim: f32, under: Rgba) -> Hsla {
+pub(crate) fn blend_toward(c: Hsla, dim: f32, under: Rgba) -> Hsla {
     let c = Rgba::from(c);
     Rgba {
         r: dim * c.r + (1. - dim) * under.r,

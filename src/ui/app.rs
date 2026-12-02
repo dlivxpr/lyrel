@@ -348,6 +348,10 @@ pub struct LyrelApp {
     pub(crate) sidebar_nav_target: Option<crate::ui::tab_sidebar::SidebarNavTarget>,
     pub(crate) reorder: Rc<RefCell<Option<crate::ui::reorder::Reorder>>>,
     pub(crate) pane_drag: crate::ui::pane_drag::PaneDragState,
+    /// Pane whose header is temporarily revealed via `RevealPaneHeader`.
+    pub(crate) revealed_pane_header: Option<gpui_kit::EntityId>,
+    /// One-shot flag asking `pane_drag::handle` to focus the revealed header.
+    pub(crate) pending_focus_pane_header: Option<gpui_kit::EntityId>,
     pub(crate) parked_deck: Entity<crate::ui::parked_deck::ParkedDeck>,
     _parked_deck_sub: Subscription,
     /// Where a tab held over the layout would be grafted in, as the last
@@ -4296,6 +4300,47 @@ impl LyrelApp {
         cx.notify();
     }
 
+    pub(crate) fn reveal_pane_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = self
+            .maximized
+            .as_ref()
+            .map(|leaf| PaneSlot::Ready(leaf.clone()))
+            .or_else(|| {
+                self.tabs
+                    .get(self.tabs.active_index())
+                    .and_then(|tab| tab.pane.focused_or_first_slot(window, cx))
+            });
+        let Some(slot) = slot else {
+            return;
+        };
+        let id = slot.entity_id();
+        if self.revealed_pane_header == Some(id) {
+            self.revealed_pane_header = None;
+            self.pending_focus_pane_header = None;
+            window.focus(&slot.focus_handle(cx), cx);
+        } else {
+            self.revealed_pane_header = Some(id);
+            self.pending_focus_pane_header = Some(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_revealed_pane_header(
+        &mut self,
+        pane: Option<gpui_kit::EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_clear = match pane {
+            Some(id) => self.revealed_pane_header == Some(id),
+            None => self.revealed_pane_header.is_some(),
+        };
+        if should_clear {
+            self.revealed_pane_header = None;
+            self.pending_focus_pane_header = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab_with_mode(index, CloseConfirm::Ask, window, cx);
     }
@@ -5531,6 +5576,7 @@ impl LyrelApp {
             SplitRight => self.split(Axis::Horizontal, window, cx),
             SplitDown => self.split(Axis::Vertical, window, cx),
             SplitBestFit => self.split_best_fit(window, cx),
+            RevealPaneHeader => self.reveal_pane_header(window, cx),
             MovePaneToTab => self.move_pane_to_tab(window, cx),
             NewPipPane => self.new_pip_pane(window, cx),
             TogglePanePip => self.toggle_pane_pip(window, cx),
@@ -7173,3 +7219,7 @@ mod drag_gpui_tests;
 #[cfg(test)]
 #[path = "tab/tests_quick_pane.rs"]
 mod quick_pane_gpui_tests;
+
+#[cfg(test)]
+#[path = "tab/tests_pane_chrome.rs"]
+mod pane_chrome_gpui_tests;

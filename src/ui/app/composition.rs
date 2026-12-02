@@ -142,6 +142,11 @@ impl LyrelApp {
                         slot.entity_id() == leaf.entity_id() && !active_tab.is_parked_slot(slot, cx)
                     })
                 });
+                let cfg = cx.global::<Config>();
+                let header_visibility = cfg.pane_header_visibility;
+                let density = cfg.pane_density;
+                let fill_padding_with_program_colors = cfg.fill_padding_with_program_colors;
+                let dim_inactive_panes = cfg.dim_inactive_panes;
                 match maximized {
                     Some(leaf) => div()
                         .id("pane-presentations")
@@ -155,6 +160,11 @@ impl LyrelApp {
                                 app: cx.entity().downgrade(),
                                 lifted: None,
                                 drag: self.pane_drag.clone(),
+                                header_visibility,
+                                density,
+                                fill_padding_with_program_colors,
+                                revealed_header: self.revealed_pane_header,
+                                focus_revealed_header: self.pending_focus_pane_header,
                             },
                             window,
                             cx,
@@ -163,10 +173,15 @@ impl LyrelApp {
                     None => {
                         let several = active_tab.pane.leaves().len() > 1;
                         let chrome = crate::ui::pane::PaneChrome {
-                            dim_inactive: several && cx.global::<Config>().dim_inactive_panes,
+                            dim_inactive: several && dim_inactive_panes,
                             app: cx.entity().downgrade(),
                             lifted: crate::ui::pane_drag::lifted(&self.pane_drag),
                             drag: self.pane_drag.clone(),
+                            header_visibility,
+                            density,
+                            fill_padding_with_program_colors,
+                            revealed_header: self.revealed_pane_header,
+                            focus_revealed_header: self.pending_focus_pane_header,
                         };
                         let panes = active_tab.render_panes(&chrome, window, cx);
                         let all_parked = active_tab.pip_slot(cx).is_none()

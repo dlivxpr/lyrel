@@ -951,6 +951,19 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FollowTheme => "跟随主题",
         L10nKey::SettingsDimInactivePanes => "调暗非活动窗格",
         L10nKey::SettingsDimInactivePanesDesc => "在分屏中淡化未聚焦的窗格，让活动窗格更突出。",
+        L10nKey::SettingsPaneDensity => "窗格密度",
+        L10nKey::SettingsPaneDensityDesc => "调整终端窗格的内边距与标题栏间距。",
+        L10nKey::SettingsPaneDensityComfortable => "舒适",
+        L10nKey::SettingsPaneDensityCompact => "紧凑",
+        L10nKey::SettingsPaneHeaderVisibility => "窗格标题栏显示",
+        L10nKey::SettingsPaneHeaderVisibilityDesc => "选择窗格标题栏与菜单手柄的显示时机。",
+        L10nKey::SettingsPaneHeaderAlways => "始终显示",
+        L10nKey::SettingsPaneHeaderShowOnHover => "悬停时显示",
+        L10nKey::SettingsPaneHeaderHidden => "隐藏",
+        L10nKey::SettingsFillPaddingWithProgramColors => "使用程序背景色填充内边距",
+        L10nKey::SettingsFillPaddingWithProgramColorsDesc => {
+            "使窗格内边距与标题栏跟随全屏 TUI 或程序的活动背景色。"
+        }
         L10nKey::SettingsMotionGroup => "动态效果",
         L10nKey::SettingsMotionPreference => "动态效果偏好",
         L10nKey::SettingsMotionPreferenceDesc => {
@@ -1532,6 +1545,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "调暗 非活动窗格 淡化 未聚焦 分屏 高亮 active dimming pane focus"
+        }
+        L10nKey::SettingsSearchPaneDensityKeywords => {
+            "窗格密度 紧凑 舒适 内边距 间距 pane density compact comfortable padding"
+        }
+        L10nKey::SettingsSearchPaneHeaderVisibilityKeywords => {
+            "窗格标题栏 显示 始终 悬停 隐藏 手柄 菜单 pane header visibility always hover hidden"
+        }
+        L10nKey::SettingsSearchFillPaddingKeywords => {
+            "填充内边距 程序背景色 颜色 边界 fill padding program colors background tui"
         }
         L10nKey::SettingsSearchMotionKeywords => {
             "动态效果 动画 减少 降低 无障碍 跟随系统 允许 motion animation reduce accessibility system allow"
@@ -3454,6 +3476,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdSplitRight => "向右分屏",
         L10nKey::CmdSplitDown => "向下分屏",
         L10nKey::CmdSplitBestFit => "自适应分屏",
+        L10nKey::CmdRevealPaneHeader => "显示窗格标题栏",
         L10nKey::CmdZoomPane => "缩放窗格",
         L10nKey::CmdNextPane => "下一窗格",
         L10nKey::CmdPreviousPane => "上一窗格",

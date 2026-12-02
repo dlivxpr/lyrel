@@ -490,6 +490,8 @@ impl LyrelApp {
             sidebar_nav_target: None,
             reorder: Rc::new(RefCell::new(None)),
             pane_drag: Rc::new(RefCell::new(None)),
+            revealed_pane_header: None,
+            pending_focus_pane_header: None,
             parked_deck,
             _parked_deck_sub: parked_deck_sub,
             tab_merge: Cell::new(None),

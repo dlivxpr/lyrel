@@ -1054,6 +1054,23 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsDimInactivePanesDesc => {
             "Fade unfocused panes so the active one stands out."
         }
+        L10nKey::SettingsPaneDensity => "Pane density",
+        L10nKey::SettingsPaneDensityDesc => {
+            "Control padding and header spacing inside terminal panes."
+        }
+        L10nKey::SettingsPaneDensityComfortable => "Comfortable",
+        L10nKey::SettingsPaneDensityCompact => "Compact",
+        L10nKey::SettingsPaneHeaderVisibility => "Pane header visibility",
+        L10nKey::SettingsPaneHeaderVisibilityDesc => {
+            "Choose when the pane header and menu handle appear."
+        }
+        L10nKey::SettingsPaneHeaderAlways => "Always",
+        L10nKey::SettingsPaneHeaderShowOnHover => "Show on hover",
+        L10nKey::SettingsPaneHeaderHidden => "Hidden",
+        L10nKey::SettingsFillPaddingWithProgramColors => "Fill padding with program colors",
+        L10nKey::SettingsFillPaddingWithProgramColorsDesc => {
+            "Match pane padding and header to the active full-screen TUI or program background."
+        }
         L10nKey::SettingsMotionGroup => "Motion",
         L10nKey::SettingsMotionPreference => "Motion preference",
         L10nKey::SettingsMotionPreferenceDesc => {
@@ -1719,6 +1736,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchDetectUrlsKeywords => "links hyperlink clickable open",
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "fade unfocused inactive split pane focus opacity highlight active dimming"
+        }
+        L10nKey::SettingsSearchPaneDensityKeywords => {
+            "pane density compact comfortable padding spacing inset"
+        }
+        L10nKey::SettingsSearchPaneHeaderVisibilityKeywords => {
+            "pane header visibility always hover hidden handle menu chrome reveal"
+        }
+        L10nKey::SettingsSearchFillPaddingKeywords => {
+            "fill padding program colors background tui border edge blend"
         }
         L10nKey::SettingsSearchMotionKeywords => {
             "motion animation animate reduce reduced accessibility vestibular effects system allow"
@@ -3897,6 +3923,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdSplitRight => "Split Right",
         L10nKey::CmdSplitDown => "Split Down",
         L10nKey::CmdSplitBestFit => "Split Best Fit",
+        L10nKey::CmdRevealPaneHeader => "Reveal Pane Header",
         L10nKey::CmdZoomPane => "Zoom Pane",
         L10nKey::CmdNextPane => "Next Pane",
         L10nKey::CmdPreviousPane => "Previous Pane",

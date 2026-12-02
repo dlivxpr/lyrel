@@ -339,6 +339,16 @@ pub struct Config {
     pub window_backdrop: WindowBackdrop,
     #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
+    /// Padding and chrome density inside terminal panes.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub pane_density: PaneDensity,
+    /// When the floating pane header / menu handle is visible.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub pane_header_visibility: PaneHeaderVisibility,
+    /// Fill pane padding (and pane header) with the active full-screen TUI or
+    /// OSC 11 program background color so TUIs blend cleanly into pane edges.
+    #[serde(default)]
+    pub fill_padding_with_program_colors: bool,
     /// Lenient one entry at a time, for the same reason the nested keys below
     /// are: this is hand-edited, and it used to be all-or-nothing. A single
     /// value serde could not read — `"ActivateTab1": null`, a number, an object
@@ -825,6 +835,25 @@ pub enum NewTabPosition {
     End,
 }
 
+/// Padding and chrome density inside terminal panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+/// Visibility mode for the pane header / menu handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneHeaderVisibility {
+    Always,
+    #[default]
+    ShowOnHover,
+    Hidden,
+}
+
 /// The user's application motion policy.
 ///
 /// `System` is the missing-value default: the application reads the operating
@@ -1211,6 +1240,9 @@ impl Default for Config {
             window_blur: None,
             window_backdrop: WindowBackdrop::default(),
             dim_inactive_panes: true,
+            pane_density: PaneDensity::default(),
+            pane_header_visibility: PaneHeaderVisibility::default(),
+            fill_padding_with_program_colors: false,
             keybindings: HashMap::new(),
             keybinding_preset: default_preset(),
             prefix: default_prefix(),
@@ -2772,6 +2804,72 @@ mod tests {
         let json = serde_json::to_string(&off).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.dim_inactive_panes);
+    }
+
+    #[test]
+    fn pane_density_defaults_comfortable_round_trips_and_falls_back_leniently() {
+        assert_eq!(Config::default().pane_density, PaneDensity::Comfortable);
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(old.pane_density, PaneDensity::Comfortable);
+
+        let compact: Config = serde_json::from_str(r#"{"pane_density": "compact"}"#).unwrap();
+        assert_eq!(compact.pane_density, PaneDensity::Compact);
+        let json = serde_json::to_string(&compact).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pane_density, PaneDensity::Compact);
+
+        let invalid: Config = serde_json::from_str(r#"{"pane_density": "unknown"}"#).unwrap();
+        assert_eq!(invalid.pane_density, PaneDensity::Comfortable);
+    }
+
+    #[test]
+    fn pane_header_visibility_defaults_show_on_hover_round_trips_and_falls_back_leniently() {
+        assert_eq!(
+            Config::default().pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(
+            old.pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+
+        for (raw, expected) in [
+            ("always", PaneHeaderVisibility::Always),
+            ("show-on-hover", PaneHeaderVisibility::ShowOnHover),
+            ("hidden", PaneHeaderVisibility::Hidden),
+        ] {
+            let parsed: Config =
+                serde_json::from_str(&format!(r#"{{"pane_header_visibility": "{raw}"}}"#)).unwrap();
+            assert_eq!(parsed.pane_header_visibility, expected);
+            let json = serde_json::to_string(&parsed).unwrap();
+            let back: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.pane_header_visibility, expected);
+        }
+
+        let invalid: Config =
+            serde_json::from_str(r#"{"pane_header_visibility": "bogus"}"#).unwrap();
+        assert_eq!(
+            invalid.pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+    }
+
+    #[test]
+    fn fill_padding_with_program_colors_defaults_off_and_round_trips() {
+        assert!(!Config::default().fill_padding_with_program_colors);
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert!(!old.fill_padding_with_program_colors);
+
+        let on: Config =
+            serde_json::from_str(r#"{"fill_padding_with_program_colors": true}"#).unwrap();
+        assert!(on.fill_padding_with_program_colors);
+        let json = serde_json::to_string(&on).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.fill_padding_with_program_colors);
     }
 
     #[test]
