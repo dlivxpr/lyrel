@@ -3389,6 +3389,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdNewGroupSubtitle => "在侧栏新建一个空的固定分组",
         L10nKey::CmdOpenFolderAsGroup => "将文件夹作为分组打开",
         L10nKey::CmdOpenFolderAsGroupSubtitle => "固定一个文件夹；在其中打开的标签页会加入",
+        L10nKey::CmdGoToDirectory => "前往目录…",
+        L10nKey::CmdGoToDirectorySubtitle => "在空闲 shell 中切换目录，或向右侧打开新窗格",
+        L10nKey::CmdInsertPathOrFile => "插入路径 / 文件 / 图片…",
+        L10nKey::CmdInsertPathOrFileSubtitle => {
+            "选择文件或图片并插入路径（远端窗格会先上传再插入）"
+        }
         L10nKey::CmdRenameTab => "重命名标签页",
         L10nKey::CmdSplitRight => "向右分屏",
         L10nKey::CmdSplitDown => "向下分屏",

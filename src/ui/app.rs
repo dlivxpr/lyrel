@@ -2240,11 +2240,23 @@ impl LyrelApp {
             .maximized
             .as_ref()
             .is_some_and(|view| view.entity_id() == pane);
-        let entries: [(L10nKey, Option<Box<dyn gpui_kit::Action>>, bool, bool); 15] = [
+        let entries: [(L10nKey, Option<Box<dyn gpui_kit::Action>>, bool, bool); 17] = [
             (
                 L10nKey::AppMenuPaste,
                 Some(Box::new(lyrel_terminal::view::PasteText)),
                 !live,
+                false,
+            ),
+            (
+                L10nKey::CmdInsertPathOrFile,
+                Some(Box::new(InsertPathOrFile)),
+                !live,
+                false,
+            ),
+            (
+                L10nKey::CmdGoToDirectory,
+                Some(Box::new(GoToDirectory)),
+                !ready,
                 false,
             ),
             (
@@ -4931,7 +4943,7 @@ impl LyrelApp {
         cx.notify();
     }
 
-    fn focused_leaf(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+    pub(crate) fn focused_leaf(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
         self.tabs.get(self.tabs.active_index()).and_then(|tab| {
             tab.pane
                 .focused_leaf(window, cx)
@@ -5065,6 +5077,8 @@ impl LyrelApp {
             CloseOtherTabs => self.close_other_tabs(self.tabs.active_index(), window, cx),
             CloseTabsToTheRight => self.close_tabs_right_of(self.tabs.active_index(), window, cx),
             CopyWorkingDirectory => self.copy_active_cwd(window, cx),
+            GoToDirectory => self.go_to_directory(window, cx),
+            InsertPathOrFile => self.insert_path_or_file(window, cx),
             MarkTabUnread => self.mark_tab_unread(self.tabs.active_index(), cx),
             HibernateTab => self.hibernate_tab(self.tabs.active_index(), window, cx),
             ForkAgentSession => self.fork_active_pane_session(ForkPlacement::NewTab, window, cx),

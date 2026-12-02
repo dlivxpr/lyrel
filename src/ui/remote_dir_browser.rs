@@ -489,6 +489,7 @@ pub(crate) enum RemoteDirPurpose {
     SetGroupFolder(GroupId),
     EditorSaveAs { id: BufferId },
     NewWorkspaceInitialDir,
+    GoToDirectory,
     MarkdownInsertImage { id: BufferId, editor: EntityId },
 }
 
@@ -499,7 +500,8 @@ impl RemoteDirPurpose {
             Self::OpenFolderAsGroup
             | Self::SetGroupFolder(_)
             | Self::EditorSaveAs { .. }
-            | Self::NewWorkspaceInitialDir => BrowserMode::DirectoriesOnly,
+            | Self::NewWorkspaceInitialDir
+            | Self::GoToDirectory => BrowserMode::DirectoriesOnly,
         }
     }
 
@@ -509,6 +511,7 @@ impl RemoteDirPurpose {
             Self::SetGroupFolder(_) => t(L10nKey::SidebarSetGroupFolder),
             Self::EditorSaveAs { .. } => t(L10nKey::EditorSaveAsAction),
             Self::NewWorkspaceInitialDir => t(L10nKey::RemoteDirChooseFolder),
+            Self::GoToDirectory => t(L10nKey::CmdGoToDirectory),
             Self::MarkdownInsertImage { .. } => t(L10nKey::MarkdownInsertImage),
         }
     }
@@ -518,7 +521,8 @@ impl RemoteDirPurpose {
             Self::OpenFolderAsGroup
             | Self::SetGroupFolder(_)
             | Self::EditorSaveAs { .. }
-            | Self::NewWorkspaceInitialDir => t(L10nKey::RemoteDirChooseFolder),
+            | Self::NewWorkspaceInitialDir
+            | Self::GoToDirectory => t(L10nKey::RemoteDirChooseFolder),
             Self::MarkdownInsertImage { .. } => t(L10nKey::MarkdownInsertImage),
         }
     }
@@ -659,6 +663,7 @@ impl LyrelApp {
         if !state.browser.can_confirm() {
             return;
         }
+        let host = state.browser.host;
         let directory = state.browser.current.clone();
         let selected_file = state.browser.selected_file.clone();
         let connection = state.browser.connection.clone();
@@ -691,6 +696,9 @@ impl LyrelApp {
             RemoteDirPurpose::NewWorkspaceInitialDir => {
                 self.switcher_form_set_directory(Some(directory), window, cx);
             }
+            RemoteDirPurpose::GoToDirectory => {
+                self.apply_go_to_directory(host, directory, window, cx);
+            }
             RemoteDirPurpose::MarkdownInsertImage { id, editor } => {
                 if let Some(path) = selected_file
                     && let Some(resources) = self.editor.read(cx).markdown_resources(id)
@@ -702,6 +710,205 @@ impl LyrelApp {
             }
         }
         cx.notify();
+    }
+
+    /// Open `Go to Directory…` backed by the workspace's target Host (#574).
+    pub(crate) fn go_to_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_host = self.spawn_host(cx);
+        self.go_to_directory_on_host(target_host, window, cx);
+    }
+
+    /// Open `Go to Directory…` backed by `target_host` (#574).
+    ///
+    /// Remote hosts browse through the shared Host-backed directory picker
+    /// without interpreting remote paths locally; local hosts use the native
+    /// folder picker.
+    pub(crate) fn go_to_directory_on_host(
+        &mut self,
+        target_host: HostId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target_host.is_local() {
+            let Some(connection) =
+                HostRegistry::lookup(cx, target_host).filter(|h| h.is_connected())
+            else {
+                HostOps::notify_err(
+                    window,
+                    cx,
+                    t(L10nKey::CmdGoToDirectory),
+                    &std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        t(L10nKey::BrowserHtmlHostDisconnected),
+                    ),
+                );
+                return;
+            };
+            let home = crate::ui::desktop_lookups::home_for_host(cx, target_host);
+            let start = self
+                .context_pane(window, cx)
+                .filter(|leaf| leaf.read(cx).host_id() == target_host)
+                .and_then(|leaf| leaf.read(cx).cwd())
+                .or_else(|| home.clone())
+                .unwrap_or_else(|| {
+                    if connection.separator() == '\\' {
+                        PathBuf::from("C:\\")
+                    } else {
+                        PathBuf::from("/")
+                    }
+                });
+            self.open_remote_dir_browser(
+                target_host,
+                connection,
+                start,
+                home,
+                RemoteDirPurpose::GoToDirectory,
+                window,
+                cx,
+            );
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t(L10nKey::CmdGoToDirectory).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.apply_go_to_directory(HostId::LOCAL, dir, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Execute `Go to Directory…` once a directory on `target_host` is chosen (#574).
+    ///
+    /// Changes directory in place ONLY when the context pane belongs to
+    /// `target_host`, the shell is confirmed idle, and the input line is
+    /// confirmed empty. Otherwise opens a new pane to the right in the same
+    /// workspace starting a shell in `dir` on `target_host` and focuses it,
+    /// leaving the original task and draft untouched.
+    pub(crate) fn apply_go_to_directory(
+        &mut self,
+        target_host: HostId,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let context = self.context_pane(window, cx);
+        if let Some(leaf) = context.as_ref()
+            && leaf.read(cx).can_cd_in_place(target_host, cx)
+        {
+            let shell_program = leaf.read(cx).shell_program();
+            let windows_paths = HostRegistry::lookup(cx, target_host)
+                .map(|h| h.separator() == '\\')
+                .unwrap_or(cfg!(windows) && target_host.is_local());
+            let cmd = lyrel_terminal::view::cd_command_for_directory(
+                &dir,
+                shell_program.as_deref(),
+                windows_paths,
+            );
+            leaf.read(cx).run_command_line(&cmd);
+            self.focus_leaf(&crate::ui::pane::PaneSlot::Ready(leaf.clone()), window, cx);
+            cx.notify();
+            return;
+        }
+
+        use crate::ui::tab::presentation::SpawnAs;
+        let spawn = if target_host == self.spawn_host(cx) {
+            let shell = context
+                .as_ref()
+                .filter(|leaf| {
+                    let view = leaf.read(cx);
+                    view.host_id() == target_host
+                        && (!target_host.is_local()
+                            || (view.remote_context().is_none() && view.ssh_spec().is_none()))
+                })
+                .and_then(|leaf| leaf.read(cx).shell_spec());
+            SpawnAs::Shell(shell)
+        } else if let Some(spec) = context
+            .as_ref()
+            .filter(|leaf| leaf.read(cx).host_id() == target_host)
+            .and_then(|leaf| leaf.read(cx).ssh_spec())
+        {
+            SpawnAs::Ssh(crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx))
+        } else {
+            SpawnAs::Shell(None)
+        };
+
+        if self.tabs.is_empty() {
+            let shell = match spawn {
+                SpawnAs::Shell(shell) => shell,
+                SpawnAs::Ssh(_) => None,
+            };
+            self.new_tab_slot(Some(dir), shell, window, cx);
+        } else {
+            self.split_slot(
+                gpui_kit::Axis::Horizontal,
+                Some(spawn),
+                Some(dir),
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Pick local files, folders (where the OS dialog allows mixed selection),
+    /// or photos and insert them into the target terminal pane through the
+    /// verified upload-then-deliver path (#574, #571).
+    pub(crate) fn insert_path_or_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .context_pane(window, cx)
+            .or_else(|| self.focused_leaf(window, cx))
+        else {
+            return;
+        };
+        let target_weak = target.downgrade();
+        // macOS NSOpenPanel supports picking both files and directories in one
+        // sheet; Windows IFileOpenDialog requires files-only or folders-only.
+        let directories = cfg!(target_os = "macos");
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories,
+            multiple: true,
+            prompt: Some(t(L10nKey::CmdInsertPathOrFile).into()),
+        });
+        cx.spawn(async move |_this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = target_weak.update(cx, |view, cx| {
+                    view.paste_local_paths(paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Insert local paths into the current context/focused terminal pane
+    /// through the verified upload-then-deliver path (#574, #571).
+    #[cfg(test)]
+    pub(crate) fn insert_local_paths_into_context_pane(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self
+            .context_pane(window, cx)
+            .or_else(|| self.focused_leaf(window, cx))
+        else {
+            return false;
+        };
+        target.update(cx, |view, cx| {
+            view.paste_local_paths(paths, cx);
+        });
+        true
     }
 
     pub(crate) fn render_remote_dir_browser_overlay(

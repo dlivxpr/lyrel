@@ -509,7 +509,15 @@ impl LyrelApp {
             .get(self.tabs.active_index())
             .and_then(|t| t.pane.focused_or_first(window, cx))
         {
+            let tree_host = self.spawn_host(cx);
             leaf.update(cx, |view, cx| {
+                // If the file lives on this machine while the focused pane runs
+                // on a remote host (e.g. a Native SSH pane in a local workspace),
+                // route through the upload-then-deliver path (#574, #571).
+                if tree_host.is_local() && !view.host_id().is_local() {
+                    view.paste_local_paths(vec![path.to_path_buf()], cx);
+                    return;
+                }
                 let program = view.shell_spec().map(|spec| spec.program);
                 view.paste(shell_quote_for(path, program.as_deref()), cx);
             });
