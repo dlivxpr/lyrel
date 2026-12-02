@@ -1483,3 +1483,165 @@ fn a_replacement_shell_does_not_reactivate_old_glyph_registrations() {
     let _ = ClientMsg::Detach.encode(&mut stream);
     drop(stream);
 }
+
+#[test]
+fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on_retry() {
+    let instance = Instance::new();
+    let _running = instance.start();
+
+    let mut session_a = instance
+        .panes()
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn pane A");
+    session_a
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound pane A reads");
+    let pane_a = session_a.pane_id();
+    session_a
+        .input(b"echo lyrel_hib_a_1\r")
+        .expect("pane A takes input");
+    collect_until(&mut session_a, b"lyrel_hib_a_1");
+
+    let mut session_b = instance
+        .panes()
+        .spawn(None, size(), Some(interactive_shell()), None, None)
+        .expect("spawn pane B");
+    session_b
+        .set_recv_timeout(Some(STREAM_WITHIN))
+        .expect("bound pane B reads");
+    let pane_b = session_b.pane_id();
+    session_b
+        .input(b"echo lyrel_hib_b_1\r")
+        .expect("pane B takes input");
+    collect_until(&mut session_b, b"lyrel_hib_b_1");
+
+    let control = ControlClient::connect_at(
+        &instance.control_endpoint(),
+        &ControlHello::host_rpc("two-phase-hibernate", "two-phase-hibernate"),
+    )
+    .expect("control handshake");
+    let ReplyOk::WorkspaceTree(ws) = control
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .expect("create workspace")
+    else {
+        panic!("expected workspace tree");
+    };
+    let ReplyOk::TabTree(tab) = control
+        .request(ControlRequest::TabCreate {
+            workspace: ws.id,
+            at: None,
+            pane: PaneSeed::bare(pane_a),
+            tab: None,
+        })
+        .expect("create tab")
+    else {
+        panic!("expected tab tree");
+    };
+    control
+        .request(ControlRequest::PaneSplit {
+            workspace: ws.id,
+            pane: pane_a,
+            axis: lyrel_core::core::machine::Axis::Horizontal,
+            ratio: 0.5,
+            new: PaneSeed::bare(pane_b),
+            first: false,
+        })
+        .expect("split second pane into tab");
+
+    // Inject a real save fault for the second pane by placing a directory at
+    // its snapshot path so atomic persist fails.
+    let blocker = instance
+        .path()
+        .join("scrollback")
+        .join(format!("{pane_b}.bin"));
+    std::fs::create_dir_all(&blocker).expect("create blocker directory for pane B");
+
+    let err = control
+        .request(ControlRequest::TabSetHibernated {
+            workspace: ws.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .expect_err("hibernation must fail when saving the second pane fails");
+    assert!(
+        err.to_string().contains(&format!("pane {pane_b}")),
+        "error should identify failing pane {pane_b}, got: {err}"
+    );
+
+    // Tab must remain awake in the machine tree.
+    let ReplyOk::WorkspaceTree(after_fail) = control
+        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .expect("read workspace tree after failed hibernate")
+    else {
+        panic!("expected workspace tree");
+    };
+    assert!(
+        !after_fail.tabs[0].hibernated,
+        "tab must stay awake when phase 1 save fails"
+    );
+
+    // Both original PTY processes must still be alive and interactive.
+    session_a
+        .input(b"echo lyrel_hib_a_2\r")
+        .expect("pane A still accepts input after failed hibernate");
+    collect_until(&mut session_a, b"lyrel_hib_a_2");
+    session_b
+        .input(b"echo lyrel_hib_b_2\r")
+        .expect("pane B still accepts input after failed hibernate");
+    collect_until(&mut session_b, b"lyrel_hib_b_2");
+
+    // Clear the save fault and retry hibernation.
+    std::fs::remove_dir(&blocker).expect("clear blocker directory");
+    let ReplyOk::Panes(panes) = control
+        .request(ControlRequest::TabSetHibernated {
+            workspace: ws.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .expect("retrying hibernate after clearing fault must succeed")
+    else {
+        panic!("expected panes reply");
+    };
+    assert_eq!(panes, vec![pane_a, pane_b]);
+
+    let ReplyOk::WorkspaceTree(after_retry) = control
+        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .expect("read workspace tree after retry")
+    else {
+        panic!("expected workspace tree");
+    };
+    assert!(after_retry.tabs[0].hibernated, "tab must now be hibernated");
+
+    // Both panes' latest terminal history must be saved on disk.
+    let snap_a = instance
+        .snapshot_of(pane_a)
+        .expect("pane A snapshot saved on disk");
+    let (segs_a, _) = lyrel_core::daemon::scrollback::decode(&snap_a).expect("decode pane A");
+    let bytes_a: Vec<u8> = segs_a.into_iter().flat_map(|s| s.bytes).collect();
+    assert!(
+        windows_contain(&bytes_a, b"lyrel_hib_a_2"),
+        "pane A snapshot must contain post-failure output"
+    );
+
+    let snap_b = instance
+        .snapshot_of(pane_b)
+        .expect("pane B snapshot saved on disk");
+    let (segs_b, _) = lyrel_core::daemon::scrollback::decode(&snap_b).expect("decode pane B");
+    let bytes_b: Vec<u8> = segs_b.into_iter().flat_map(|s| s.bytes).collect();
+    assert!(
+        windows_contain(&bytes_b, b"lyrel_hib_b_2"),
+        "pane B snapshot must contain post-failure output"
+    );
+
+    // Both original pane processes must now be stopped.
+    let alive = instance.panes().list().expect("list live panes");
+    assert!(
+        !alive
+            .iter()
+            .any(|p| p.pane_id == pane_a || p.pane_id == pane_b),
+        "both panes must be stopped once hibernation completes, still alive: {alive:?}"
+    );
+}

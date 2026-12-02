@@ -111,6 +111,16 @@ pub trait PaneDirectory: Send + Sync {
             })
             .collect()
     }
+    /// Phase 1 of two-phase tab hibernation: save a pane's terminal history
+    /// without stopping its process.
+    fn save_pane_scrollback(&self, _pane_id: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// Phase 2 of two-phase tab hibernation: stop a pane whose history has
+    /// already been saved, keeping its stored screen on disk for wake.
+    fn stop_hibernated_pane(&self, pane_id: u64) {
+        self.hibernate_pane(pane_id);
+    }
     /// Stop a pane for a tab going to sleep: the processes go, the pane's last
     /// screen stays on disk for the wake to open with. Unlike closing a pane,
     /// which drops that screen because nobody will ask for it again.

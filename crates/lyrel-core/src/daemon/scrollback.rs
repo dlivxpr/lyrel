@@ -234,25 +234,27 @@ fn path_for(pane_id: u64) -> Option<PathBuf> {
 /// Renamed into place so a reader never sees a half-written file, and mode 0600
 /// from creation rather than after the fact — a window in which someone else's
 /// terminal output is world-readable is not one worth leaving open.
-pub fn save(pane_id: u64, segments: &[Segment], title: Option<&str>) {
-    let Some(path) = path_for(pane_id) else {
-        return;
-    };
+pub fn save(pane_id: u64, segments: &[Segment], title: Option<&str>) -> std::io::Result<()> {
+    let path = path_for(pane_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "scrollback directory is unavailable",
+        )
+    })?;
+    save_to(&path, pane_id, segments, title)
+}
+
+fn save_to(
+    path: &Path,
+    pane_id: u64,
+    segments: &[Segment],
+    title: Option<&str>,
+) -> std::io::Result<()> {
     let parent = path.parent().expect("a snapshot path is under scrollback/");
-    if let Err(e) = std::fs::create_dir_all(parent) {
-        log::warn!("no scrollback directory ({e}); pane {pane_id} is not persisted");
-        return;
-    }
-    let staged = match stage_snapshot(parent, pane_id, &encode(segments, title)) {
-        Ok(staged) => staged,
-        Err(e) => {
-            log::warn!("could not stage pane {pane_id}'s scrollback: {e}");
-            return;
-        }
-    };
-    if let Err(e) = staged.persist(path) {
-        log::warn!("could not store pane {pane_id}'s scrollback: {e}");
-    }
+    std::fs::create_dir_all(parent)?;
+    let staged = stage_snapshot(parent, pane_id, &encode(segments, title))?;
+    staged.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn stage_snapshot(
@@ -495,7 +497,7 @@ mod tests {
     fn a_stored_screen_comes_back_and_can_be_dropped() {
         pin_config_dir();
         let pane = 90_001;
-        save(pane, &[seg(80, b"what the pane had on it")], None);
+        save(pane, &[seg(80, b"what the pane had on it")], None).unwrap();
         assert_eq!(
             load(pane)
                 .map(|(s, _)| s)
@@ -513,8 +515,8 @@ mod tests {
     fn saving_twice_replaces_rather_than_appends() {
         pin_config_dir();
         let pane = 90_002;
-        save(pane, &[seg(80, b"first")], None);
-        save(pane, &[seg(80, b"second")], None);
+        save(pane, &[seg(80, b"first")], None).unwrap();
+        save(pane, &[seg(80, b"second")], None).unwrap();
         assert_eq!(
             load(pane).map(|(s, _)| s).expect("still readable"),
             vec![seg(80, b"second")],
@@ -644,7 +646,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         pin_config_dir();
         let pane = 90_005;
-        save(pane, &[seg(80, b"a token someone echoed")], None);
+        save(pane, &[seg(80, b"a token someone echoed")], None).unwrap();
         let mode = std::fs::metadata(path_for(pane).expect("a path under the config dir"))
             .expect("the file exists")
             .permissions()
@@ -655,6 +657,27 @@ mod tests {
             "this file is a copy of someone's terminal; group and other get nothing"
         );
         forget(pane);
+    }
+
+    #[test]
+    fn save_returns_error_when_target_cannot_be_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let blocker = dir.path().join("42.bin");
+        std::fs::create_dir(&blocker).unwrap();
+
+        let err = save_to(&blocker, 42, &[seg(80, b"kept")], Some("shell"))
+            .expect_err("persisting over a directory must surface the I/O error");
+        assert!(
+            !err.to_string().is_empty(),
+            "error must carry a concrete reason"
+        );
+
+        std::fs::remove_dir(&blocker).unwrap();
+        save_to(&blocker, 42, &[seg(80, b"kept")], Some("shell"))
+            .expect("clearing the fault allows the snapshot write to succeed");
+        let (decoded, title) = decode(&std::fs::read(&blocker).unwrap()).unwrap();
+        assert_eq!(decoded, vec![seg(80, b"kept")]);
+        assert_eq!(title.as_deref(), Some("shell"));
     }
 
     #[test]

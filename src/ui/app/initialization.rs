@@ -431,6 +431,7 @@ impl LyrelApp {
             worktree_removal: None,
             status_checkout_focus: cx.focus_handle().tab_stop(true),
             maximized: None,
+            hibernating_tabs: std::collections::HashSet::new(),
             mod_hint_badges: false,
             mod_hint_fade_generation: None,
             mod_hint_gen: 0,
