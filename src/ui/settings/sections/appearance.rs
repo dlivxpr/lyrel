@@ -4,13 +4,252 @@
 
 use std::rc::Rc;
 
-use super::kit::{self, BtnKind, Stepper, Tk};
+use super::kit::{self, BtnKind, Stepper, Tk, fs};
 #[cfg(target_os = "windows")]
 use super::shell::MenuEntry;
 use super::shell::SearchOption;
 use super::*;
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TerminalPreviewSnapshot {
+    pub theme_id: String,
+    pub font_family: String,
+    pub font_family_bold: Option<String>,
+    pub font_family_italic: Option<String>,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub ligatures: bool,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub bg: u32,
+    pub fg: u32,
+    pub dim: u32,
+    pub caret: u32,
+}
+
 impl SettingsWindow {
+    pub(crate) fn terminal_preview_snapshot(cx: &App) -> TerminalPreviewSnapshot {
+        let cfg = cx.global::<Config>();
+        let theme_id = crate::ui::theme::effective_preset_id(cx);
+        let theme = presets::by_id(cx, &theme_id);
+        let neutrals = theme.neutrals();
+        let ligatures = cfg.font_features.as_ref().is_some_and(|features| {
+            features.is_calt_enabled() == Some(true)
+                || features
+                    .tag_value_list()
+                    .iter()
+                    .any(|(tag, value)| tag == "liga" && *value != 0)
+        });
+        TerminalPreviewSnapshot {
+            theme_id,
+            font_family: cfg.font_family.clone(),
+            font_family_bold: cfg.font_family_bold.clone(),
+            font_family_italic: cfg.font_family_italic.clone(),
+            font_size: cfg.font_size,
+            line_height: cfg.line_height,
+            ligatures,
+            cursor_style: cfg.cursor_style,
+            cursor_blink: cfg.cursor_blink,
+            bg: neutrals.background,
+            fg: neutrals.foreground,
+            dim: neutrals.muted_foreground,
+            caret: neutrals.caret,
+        }
+    }
+
+    pub(crate) fn render_terminal_live_preview(
+        &self,
+        suffix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tk = Tk::of(cx);
+        let cfg = cx.global::<Config>();
+        let snap = Self::terminal_preview_snapshot(cx);
+        let theme = presets::by_id(cx, &snap.theme_id);
+        let active_palette = theme.active_palette(cfg.theme_legible_palette);
+        let ansi = |i: usize| {
+            let [r, g, b] = active_palette.ansi16()[i];
+            rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)
+        };
+        let gpui_features = if snap.ligatures {
+            cfg.font_features
+                .as_ref()
+                .map(lyrel_ui_base::config::gpui_font_features)
+                .unwrap_or_default()
+        } else {
+            gpui_kit::FontFeatures::disable_ligatures()
+        };
+
+        let line_px = (snap.font_size * snap.line_height).round().max(14.);
+        let cell_w = (snap.font_size * 0.6).round().max(6.);
+        let cursor_h = (snap.font_size * 1.15).round().max(12.);
+        let caret = rgb(snap.caret);
+
+        let cursor_el = match snap.cursor_style {
+            CursorStyle::Block => div()
+                .id(SharedString::from(format!(
+                    "terminal-live-preview-cursor-{suffix}"
+                )))
+                .w(px(cell_w))
+                .h(px(cursor_h))
+                .rounded(px(1.))
+                .bg(caret)
+                .into_any_element(),
+            CursorStyle::Bar => div()
+                .id(SharedString::from(format!(
+                    "terminal-live-preview-cursor-{suffix}"
+                )))
+                .w(px(2.))
+                .h(px(cursor_h))
+                .rounded(px(1.))
+                .bg(caret)
+                .into_any_element(),
+            CursorStyle::Underline => div()
+                .id(SharedString::from(format!(
+                    "terminal-live-preview-cursor-{suffix}"
+                )))
+                .w(px(cell_w))
+                .h(px(cursor_h))
+                .flex()
+                .items_end()
+                .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(caret))
+                .into_any_element(),
+        };
+
+        let cursor_label = match snap.cursor_style {
+            CursorStyle::Block => t(L10nKey::CursorShapeBlock),
+            CursorStyle::Bar => t(L10nKey::CursorShapeBar),
+            CursorStyle::Underline => t(L10nKey::CursorShapeUnderline),
+        };
+        let ligatures_label = if snap.ligatures {
+            t(L10nKey::SettingsTerminalPreviewLigaturesOn)
+        } else {
+            t(L10nKey::SettingsTerminalPreviewLigaturesOff)
+        };
+        let blink_label = if snap.cursor_blink {
+            t(L10nKey::SettingsTerminalPreviewBlinkOn)
+        } else {
+            t(L10nKey::SettingsTerminalPreviewBlinkOff)
+        };
+        let meta = format!(
+            "{} · {:.0} pt · {:.2}× · {} · {} ({})",
+            snap.font_family,
+            snap.font_size,
+            snap.line_height,
+            ligatures_label,
+            cursor_label,
+            blink_label
+        );
+        let bold_family: SharedString = snap
+            .font_family_bold
+            .clone()
+            .unwrap_or_else(|| snap.font_family.clone())
+            .into();
+        let italic_family: SharedString = snap
+            .font_family_italic
+            .clone()
+            .unwrap_or_else(|| snap.font_family.clone())
+            .into();
+
+        v_flex()
+            .id(SharedString::from(format!(
+                "terminal-live-preview-{suffix}"
+            )))
+            .my(px(6.))
+            .p(px(10.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .bg(tk.k04)
+            .shadow(vec![kit::ring(tk.k08, 0.5, false)])
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(fs(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tk.k6)
+                            .child(t(L10nKey::SettingsTerminalPreviewTitle)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "terminal-live-preview-meta-{suffix}"
+                            )))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(fs(11.))
+                            .text_color(tk.k45)
+                            .child(meta),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .rounded(px(6.))
+                    .bg(rgb(snap.bg))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .shadow(vec![kit::ring(tk.k08, 0.5, true)])
+                    .font_family(SharedString::from(snap.font_family))
+                    .font_features(gpui_features)
+                    .text_size(px(snap.font_size))
+                    .line_height(px(line_px))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(div().text_color(ansi(4)).child("~/lyrel "))
+                            .child(div().text_color(ansi(5)).child("main "))
+                            .child(div().text_color(ansi(2)).child("❯ "))
+                            .child(
+                                div()
+                                    .font_family(bold_family.clone())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(snap.fg))
+                                    .child("cargo test"),
+                            )
+                            .child(div().text_color(rgb(snap.fg)).child(" \"你好\" "))
+                            .child(cursor_el),
+                    )
+                    .child(
+                        h_flex()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .font_family(bold_family)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ansi(5))
+                                    .child("fn "),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(snap.fg))
+                                    .child("check(a != b && x >= 0) => ok === true "),
+                            )
+                            .child(
+                                div()
+                                    .font_family(italic_family)
+                                    .italic()
+                                    .text_color(rgb(snap.dim))
+                                    .child("// 中英文混排"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(div().text_color(ansi(2)).child("✓ 42 passed"))
+                            .child(div().text_color(ansi(1)).child("   ✗ 0 failed"))
+                            .child(div().text_color(rgb(snap.dim)).child("   0.42s")),
+                    ),
+            )
+            .into_any_element()
+    }
     /// A font menu over every installed family. `default_label` names the
     /// first row for the menus whose empty value means "follow something
     /// else".
@@ -289,6 +528,7 @@ impl SettingsWindow {
                 Some(t(L10nKey::SettingsTerminalFontGroup)),
                 None,
                 [
+                    self.render_terminal_live_preview("appearance", cx),
                     self.settings_row(
                         t(L10nKey::SettingsFontFamily),
                         t(L10nKey::SettingsFontFamilyDesc),

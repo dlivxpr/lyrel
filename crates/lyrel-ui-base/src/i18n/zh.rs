@@ -973,7 +973,26 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsCustomThemes => "自定义主题",
         L10nKey::SettingsThemesRejected => "主题文件夹里这些没能加载",
         L10nKey::ThemeDuplicateFailed => "无法复制主题",
+        L10nKey::ThemeImportFailed => "无法导入主题",
         L10nKey::ThemeSaveFailed => "无法保存主题",
+        L10nKey::SettingsImportTheme => "导入主题",
+        L10nKey::SettingsImportThemeDesc => {
+            "导入 Ghostty 主题文件或 .itermcolors 配色，并应用可读性对比度保护。"
+        }
+        L10nKey::SettingsImportThemeAction => "导入文件",
+        L10nKey::SettingsImportThemeAuto => "自动",
+        L10nKey::SettingsThemeClassification => "明暗分类",
+        L10nKey::SettingsThemeClassificationDesc => "手动覆盖该主题归类为浅色或深色。",
+        L10nKey::SettingsPaletteLightGroup => "浅色主题",
+        L10nKey::SettingsPaletteDarkGroup => "深色主题",
+        L10nKey::SettingsTerminalPreviewTitle => "实时预览",
+        L10nKey::SettingsTerminalPreviewDesc => {
+            "实时呈现当前主题、字体、字号、字重、行高、连字和光标效果。"
+        }
+        L10nKey::SettingsTerminalPreviewLigaturesOn => "连字已开",
+        L10nKey::SettingsTerminalPreviewLigaturesOff => "连字已关",
+        L10nKey::SettingsTerminalPreviewBlinkOn => "闪烁",
+        L10nKey::SettingsTerminalPreviewBlinkOff => "常亮",
         L10nKey::OpenInFileManagerFailed => "无法打开 {path}",
         L10nKey::ExplorerMenuOpenIn => "在 lyrel 中打开",
         L10nKey::ExplorerMenuOpenHere => "在此处打开 lyrel",

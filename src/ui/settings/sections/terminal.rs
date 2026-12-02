@@ -335,6 +335,12 @@ impl SettingsWindow {
         );
 
         Self::settings_page([
+            self.settings_group(
+                Some(t(L10nKey::SettingsTerminalPreviewTitle)),
+                Some(t(L10nKey::SettingsTerminalPreviewDesc).to_string()),
+                [self.render_terminal_live_preview("terminal", cx)],
+                cx,
+            ),
             self.render_shell_group(cx),
             self.render_prompt_group(cx),
             self.settings_group(
