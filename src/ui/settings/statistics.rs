@@ -80,7 +80,7 @@ pub(crate) struct StatisticsState {
     scan_generation: Option<Uuid>,
     shared_revision: Option<Uuid>,
     aggregate_version: Arc<AtomicU64>,
-    loading: bool,
+    pub(super) loading: bool,
     error: Option<String>,
     pending_refresh: bool,
     results: HashMap<(HostId, Option<&'static str>), Presentation>,
@@ -556,7 +556,7 @@ impl SettingsWindow {
         }
         self.load_statistics(cx);
     }
-    fn select_statistics_period(&mut self, period: Period, cx: &mut Context<Self>) {
+    pub(super) fn select_statistics_period(&mut self, period: Period, cx: &mut Context<Self>) {
         if let Some(s) = self.active_settings_mut() {
             s.statistics.period = period;
         }
@@ -570,7 +570,11 @@ impl SettingsWindow {
         self.load_statistics(cx);
     }
 
-    pub(crate) fn render_settings_statistics(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_settings_statistics(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(settings) = self.active_settings() else {
             return div().into_any_element();
         };
@@ -768,9 +772,9 @@ impl SettingsWindow {
                     .into_any_element(),
             );
         }
-        rows.push(self.render_statistics_tiles(presentation, cx));
+        rows.push(self.render_statistics_tiles(presentation, window, cx));
         if let Some(p) = presentation {
-            rows.push(self.render_statistics_analysis(p, cx));
+            rows.push(self.render_statistics_analysis(p, window, cx));
         }
         rows.push(self.render_statistics_management_entry(cx));
         let body = div()

@@ -355,6 +355,7 @@ impl SettingsWindow {
     pub(super) fn render_statistics_analysis(
         &self,
         p: &Presentation,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let activity = self.render_statistics_activity(p, cx);
@@ -378,8 +379,8 @@ impl SettingsWindow {
                     .items_stretch()
                     .flex_wrap()
                     .gap_3()
-                    .child(self.render_statistics_agents(analysis, cx))
-                    .child(self.render_statistics_common(analysis, cx)),
+                    .child(self.render_statistics_agents(analysis, window, cx))
+                    .child(self.render_statistics_common(analysis, window, cx)),
             )
             .into_any_element()
     }
@@ -759,7 +760,12 @@ impl SettingsWindow {
         grid.into_any_element()
     }
 
-    fn render_statistics_common(&self, analysis: &Analysis, cx: &mut Context<Self>) -> AnyElement {
+    fn render_statistics_common(
+        &self,
+        analysis: &Analysis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let state = &self.active_settings().unwrap().statistics.analysis;
         let tk = Tk::of(cx);
         let groups_menu = self.analysis_menu(
@@ -809,80 +815,111 @@ impl SettingsWindow {
             .fold(0., f64::max);
         let pages = groups.len().div_ceil(10).max(1);
         let page = state.page.min(pages - 1);
-        let common =
-            v_flex()
-                .flex_grow(1.)
-                .flex_shrink(1.)
-                .flex_basis(rems(17.5))
-                .min_w_0()
-                .gap_2()
-                .py_3()
-                .child(
+        let common = v_flex()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .flex_basis(rems(17.5))
+            .min_w_0()
+            .gap_2()
+            .py_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t(L10nKey::StatisticsCommon)),
+                    )
+                    .child(groups_menu),
+            )
+            .children(groups.iter().skip(page * 10).take(10).map(|group| {
+                self.render_statistics_breakdown(group, false, analysis, maximum, window, cx)
+            }))
+            .when(groups.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(tk.k5)
+                        .child(t(L10nKey::StatisticsEmpty)),
+                )
+            })
+            .when(pages > 1, |common| {
+                common.child(
                     h_flex()
-                        .justify_between()
                         .gap_2()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(t(L10nKey::StatisticsCommon)),
-                        )
-                        .child(groups_menu),
-                )
-                .children(groups.iter().skip(page * 10).take(10).map(|group| {
-                    self.render_statistics_breakdown(group, false, analysis, maximum, cx)
-                }))
-                .when(groups.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(tk.k5)
-                            .child(t(L10nKey::StatisticsEmpty)),
-                    )
-                })
-                .when(pages > 1, |common| {
-                    common.child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                self.analysis_button(
-                                    "statistics-group-previous",
-                                    "‹",
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.change_analysis(
-                                            |s| s.page = page.saturating_sub(1),
-                                            false,
-                                            cx,
-                                        )
-                                    },
-                                )
-                                .accessibility_label(t(L10nKey::StatisticsPreviousPage))
-                                .disabled(page == 0),
+                            self.analysis_button(
+                                "statistics-group-previous",
+                                "‹",
+                                cx,
+                                move |this, _, cx| {
+                                    this.change_analysis(
+                                        |s| s.page = page.saturating_sub(1),
+                                        false,
+                                        cx,
+                                    )
+                                },
                             )
-                            .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
-                            .child(
-                                self.analysis_button(
-                                    "statistics-group-next",
-                                    "›",
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.change_analysis(|s| s.page = page + 1, false, cx)
-                                    },
-                                )
-                                .accessibility_label(t(L10nKey::StatisticsNextPage))
-                                .disabled(page + 1 >= pages),
-                            ),
-                    )
-                });
+                            .accessibility_label(t(L10nKey::StatisticsPreviousPage))
+                            .disabled(page == 0),
+                        )
+                        .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
+                        .child(
+                            self.analysis_button(
+                                "statistics-group-next",
+                                "›",
+                                cx,
+                                move |this, _, cx| {
+                                    this.change_analysis(|s| s.page = page + 1, false, cx)
+                                },
+                            )
+                            .accessibility_label(t(L10nKey::StatisticsNextPage))
+                            .disabled(page + 1 >= pages),
+                        ),
+                )
+            });
         common.into_any_element()
     }
 
-    fn render_statistics_agents(&self, analysis: &Analysis, cx: &mut Context<Self>) -> AnyElement {
+    fn render_statistics_agents(
+        &self,
+        analysis: &Analysis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let state = &self.active_settings().unwrap().statistics.analysis;
         let tk = Tk::of(cx);
         let agent_pages = analysis.agents().len().div_ceil(10).max(1);
         let agent_page = state.agent_page.min(agent_pages - 1);
+        let agent_bars: Vec<AnyElement> = analysis
+            .agents()
+            .iter()
+            .filter_map(|group| {
+                let total = breakdown_value(analysis.totals(), state.metric).filter(|v| *v > 0.)?;
+                let value = breakdown_value(group.totals(), state.metric)?;
+                let bar_id =
+                    SharedString::from(format!("statistics-agent-share-{}", group.agent()));
+                let target = (value / total).clamp(0., 1.) as f32;
+                let ratio = gpui_kit::base::transition(
+                    bar_id.clone(),
+                    target,
+                    crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+                    window,
+                    cx,
+                );
+                Some(
+                    div()
+                        .id(bar_id)
+                        .test_support()
+                        .h_full()
+                        .w(gpui_kit::relative(ratio.clamp(0., 1.)))
+                        .bg(cx.theme().primary.opacity(agent_opacity(group.agent())))
+                        .into_any_element(),
+                )
+            })
+            .collect();
         let agents = v_flex()
             .flex_grow(1.)
             .flex_shrink(1.)
@@ -903,17 +940,7 @@ impl SettingsWindow {
                     .rounded_sm()
                     .overflow_hidden()
                     .bg(tk.k08)
-                    .children(analysis.agents().iter().filter_map(|group| {
-                        let total =
-                            breakdown_value(analysis.totals(), state.metric).filter(|v| *v > 0.)?;
-                        let value = breakdown_value(group.totals(), state.metric)?;
-                        Some(
-                            div()
-                                .h_full()
-                                .w(gpui_kit::relative((value / total).clamp(0., 1.) as f32))
-                                .bg(cx.theme().primary.opacity(agent_opacity(group.agent()))),
-                        )
-                    })),
+                    .children(agent_bars),
             )
             .child(
                 h_flex()
@@ -947,7 +974,9 @@ impl SettingsWindow {
                     .iter()
                     .skip(agent_page * 10)
                     .take(10)
-                    .map(|group| self.render_statistics_breakdown(group, true, analysis, 0., cx)),
+                    .map(|group| {
+                        self.render_statistics_breakdown(group, true, analysis, 0., window, cx)
+                    }),
             )
             .when(analysis.agents().is_empty(), |el| {
                 el.child(
@@ -1009,6 +1038,7 @@ impl SettingsWindow {
         table: bool,
         analysis: &lyrel_insights::statistics::analysis::Analysis,
         maximum: f64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tk = Tk::of(cx);
@@ -1117,6 +1147,17 @@ impl SettingsWindow {
                 .child(div().w_8().text_right().text_color(tk.k5).child(share))
                 .into_any_element()
         } else {
+            let bar_id = SharedString::from(format!("statistics-breakdown-bar-{key}"));
+            let target = metric_value
+                .filter(|_| maximum > 0.)
+                .map_or(0.0_f32, |value| (value / maximum).clamp(0., 1.) as f32);
+            let ratio = gpui_kit::base::transition(
+                bar_id.clone(),
+                target,
+                crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+                window,
+                cx,
+            );
             v_flex()
                 .w_full()
                 .min_w_0()
@@ -1138,11 +1179,13 @@ impl SettingsWindow {
                         .rounded_sm()
                         .overflow_hidden()
                         .bg(tk.k08)
-                        .when_some(metric_value.filter(|_| maximum > 0.), |bar, value| {
+                        .when(ratio > 0.0005, |bar| {
                             bar.child(
                                 div()
+                                    .id(bar_id)
+                                    .test_support()
                                     .h_full()
-                                    .w(gpui_kit::relative((value / maximum).clamp(0., 1.) as f32))
+                                    .w(gpui_kit::relative(ratio.clamp(0., 1.)))
                                     .bg(tk.k5),
                             )
                         }),
