@@ -63,7 +63,8 @@ impl SettingsWindow {
     fn render_statistics_composition(
         &self,
         totals: Option<&Totals>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let tk = Tk::of(cx);
         let tokens = totals.map(Totals::tokens);
@@ -92,6 +93,33 @@ impl SettingsWindow {
             cx.theme().primary.opacity(0.3),
             cx.theme().foreground.opacity(0.65),
         ];
+        let segments: Vec<AnyElement> = parts
+            .iter()
+            .zip(colors)
+            .enumerate()
+            .filter_map(|(ix, ((_, value), color))| {
+                let target = total.zip(*value).map_or(0.0_f32, |(total, value)| {
+                    (value as f32 / total as f32).clamp(0., 1.)
+                });
+                let seg_id = SharedString::from(format!("statistics-composition-segment-{ix}"));
+                let ratio = gpui_kit::base::transition(
+                    seg_id.clone(),
+                    target,
+                    crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+                    window,
+                    cx,
+                );
+                (ratio > 0.0005).then(|| {
+                    div()
+                        .id(seg_id)
+                        .test_support()
+                        .h_full()
+                        .w(relative(ratio.clamp(0., 1.)))
+                        .bg(color)
+                        .into_any_element()
+                })
+            })
+            .collect();
         let bar = h_flex()
             .id("statistics-token-composition")
             .role(gpui_kit::Role::Group)
@@ -114,17 +142,7 @@ impl SettingsWindow {
             .rounded_sm()
             .overflow_hidden()
             .bg(tk.k08)
-            .when_some(total, |bar, total| {
-                bar.children(parts.iter().zip(colors).filter_map(|((_, value), color)| {
-                    let value = (*value)?;
-                    (value > 0).then(|| {
-                        div()
-                            .h_full()
-                            .w(relative(value as f32 / total as f32))
-                            .bg(color)
-                    })
-                }))
-            })
+            .children(segments)
             .test_support();
         v_flex()
             .gap_1()
@@ -169,7 +187,8 @@ impl SettingsWindow {
         &self,
         presentation: Option<&Presentation>,
         metric: Metric,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let tk = Tk::of(cx);
         // Analysis owns local-calendar attribution. Never distribute cumulative totals over dates.
@@ -224,32 +243,48 @@ impl SettingsWindow {
             .role(gpui_kit::Role::Group)
             .aria_label(caption.clone());
         if has_segment {
+            let maximum = days
+                .iter()
+                .filter_map(|(_, value)| *value)
+                .fold(0., f64::max);
+            let animated_ratios: Vec<Option<f32>> = days
+                .iter()
+                .enumerate()
+                .map(|(ix, (_, value))| {
+                    let target = value.map_or(0.0_f32, |v| {
+                        if maximum > 0. {
+                            (v / maximum).clamp(0., 1.) as f32
+                        } else {
+                            0.
+                        }
+                    });
+                    let animated = gpui_kit::base::transition(
+                        SharedString::from(format!("{id}-{ix}")),
+                        target,
+                        crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+                        window,
+                        cx,
+                    );
+                    value.map(|_| animated.clamp(0., 1.))
+                })
+                .collect();
             region = region.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let maximum = days
-                            .iter()
-                            .filter_map(|(_, value)| *value)
-                            .fold(0., f64::max);
                         let mut path = PathBuilder::stroke(window.rem_size() / 16.);
                         let mut connected = false;
-                        for (ix, (_, value)) in days.iter().enumerate() {
-                            let Some(value) = value else {
+                        let last_ix = animated_ratios.len().saturating_sub(1).max(1) as f32;
+                        for (ix, ratio) in animated_ratios.iter().enumerate() {
+                            let Some(ratio) = ratio else {
                                 connected = false;
                                 continue;
                             };
                             let position = point(
-                                bounds.left()
-                                    + bounds.size.width * (ix as f32 / (days.len() - 1) as f32),
+                                bounds.left() + bounds.size.width * (ix as f32 / last_ix),
                                 bounds.bottom()
                                     - window.rem_size() / 16.
-                                    - (bounds.size.height - window.rem_size() / 8.)
-                                        * if maximum > 0. {
-                                            (*value / maximum) as f32
-                                        } else {
-                                            0.
-                                        },
+                                    - (bounds.size.height - window.rem_size() / 8.) * *ratio,
                             );
                             if connected {
                                 path.line_to(position);
@@ -278,6 +313,7 @@ impl SettingsWindow {
     pub(super) fn render_statistics_tiles(
         &self,
         presentation: Option<&Presentation>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tk = Tk::of(cx);
@@ -388,9 +424,9 @@ impl SettingsWindow {
                         ),
                     };
                     let visualization = if selected_metric == Metric::Tokens {
-                        self.render_statistics_composition(totals, cx)
+                        self.render_statistics_composition(totals, window, cx)
                     } else {
-                        self.render_statistics_mini_trend(presentation, selected_metric, cx)
+                        self.render_statistics_mini_trend(presentation, selected_metric, window, cx)
                     };
                     let content = v_flex()
                         .w_full()

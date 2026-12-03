@@ -16,6 +16,10 @@ pub(crate) struct SettingsNavigation {
     rows: RefCell<Option<Vec<(L10nKey, AnyElement)>>>,
     focused_setting: Option<L10nKey>,
     scroll: gpui_kit::ScrollHandle,
+    nav_scroll: gpui_kit::ScrollHandle,
+    nav_keyboard: Cell<bool>,
+    prev_nav_section: Cell<Option<SettingsSection>>,
+    prev_nav_hidden: Cell<bool>,
     anchor: gpui_kit::ScrollAnchor,
     reveal: Cell<bool>,
     hit_anchored: Cell<bool>,
@@ -36,6 +40,10 @@ impl SettingsNavigation {
             rows: RefCell::new(None),
             focused_setting: None,
             scroll,
+            nav_scroll: gpui_kit::ScrollHandle::new(),
+            nav_keyboard: Cell::new(false),
+            prev_nav_section: Cell::new(None),
+            prev_nav_hidden: Cell::new(false),
             anchor,
             reveal: Cell::new(false),
             hit_anchored: Cell::new(false),
@@ -71,6 +79,27 @@ impl SettingsNavigation {
     }
     pub(super) fn scroll(&self) -> &gpui_kit::ScrollHandle {
         &self.scroll
+    }
+    pub(super) fn nav_scroll(&self) -> &gpui_kit::ScrollHandle {
+        &self.nav_scroll
+    }
+    pub(crate) fn mark_keyboard_navigation(&self, keyboard: bool) {
+        self.nav_keyboard.set(keyboard);
+    }
+    pub(super) fn last_nav_keyboard(&self) -> bool {
+        self.nav_keyboard.get()
+    }
+    pub(super) fn prev_nav_section(&self) -> Option<SettingsSection> {
+        self.prev_nav_section.get()
+    }
+    pub(super) fn set_prev_nav_section(&self, section: Option<SettingsSection>) {
+        self.prev_nav_section.set(section);
+    }
+    pub(super) fn prev_nav_hidden(&self) -> bool {
+        self.prev_nav_hidden.get()
+    }
+    pub(super) fn set_prev_nav_hidden(&self, hidden: bool) {
+        self.prev_nav_hidden.set(hidden);
     }
     pub(super) fn anchor(&self) -> gpui_kit::ScrollAnchor {
         self.anchor.clone()

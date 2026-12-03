@@ -333,7 +333,11 @@ impl SettingsWindow {
         )
     }
 
-    pub(crate) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_settings_appearance(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use lyrel_core::core::config::{
             FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, UI_FONT_SIZE_MAX,
             UI_FONT_SIZE_MIN,
@@ -523,7 +527,7 @@ impl SettingsWindow {
         );
 
         let mut groups = vec![self.render_theme_group(cx)];
-        groups.extend(self.render_theme_editor_group(cx));
+        groups.extend(self.render_theme_editor_group(window, cx));
         groups.push(
             self.settings_group(
                 Some(t(L10nKey::SettingsMotionGroup)),

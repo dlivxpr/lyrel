@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::kit::{self, BtnKind, Tk, fs};
 use super::*;
 use crate::ui::window_chrome::{TITLE_BAR_BORDER, TitleStripRow as _};
-use gpui_kit::base::{Tab as NavTab, Tabs as NavTabs};
+use gpui_kit::base::{Tab as NavTab, Tabs as NavTabs, TestSupportExt as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Axis, ClickEvent};
 
@@ -791,14 +791,14 @@ impl SettingsWindow {
         let prof = crate::ui::perf::enabled()
             .then(|| (std::time::Instant::now(), section.profile_label()));
 
-        let nav = self.render_settings_nav(nav_width(viewport_w, scale), searching, cx);
+        let nav = self.render_settings_nav(nav_width(viewport_w, scale), searching, window, cx);
 
         let (title, subtitle, content) = if searching {
-            self.render_settings_results(cx)
+            self.render_settings_results(window, cx)
         } else {
             let content = match section {
                 SettingsSection::General => self.render_settings_general(cx),
-                SettingsSection::Appearance => self.render_settings_appearance(cx),
+                SettingsSection::Appearance => self.render_settings_appearance(window, cx),
                 SettingsSection::Toolbar => self.render_settings_toolbar(cx),
                 SettingsSection::Terminal => self.render_settings_terminal(cx),
                 SettingsSection::Editor => self.render_settings_editor(cx),
@@ -806,7 +806,7 @@ impl SettingsWindow {
                 SettingsSection::Ssh => self.render_settings_ssh(cx),
                 SettingsSection::Agents => self.render_settings_agents(cx),
                 SettingsSection::Skills => self.render_settings_skills(cx),
-                SettingsSection::Statistics => self.render_settings_statistics(cx),
+                SettingsSection::Statistics => self.render_settings_statistics(window, cx),
                 SettingsSection::Sessions => self.render_settings_sessions(cx),
                 SettingsSection::Usage => self.render_settings_usage(cx),
                 SettingsSection::Keybindings => self.render_settings_keybindings(cx),
@@ -1190,8 +1190,13 @@ impl SettingsWindow {
         &self,
         width: f32,
         searching: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const NAV_ROW_HEIGHT: f32 = 28.;
+        const NAV_ROW_GAP: f32 = 1.;
+        const NAV_ROW_STRIDE: f32 = NAV_ROW_HEIGHT + NAV_ROW_GAP;
+
         let tk = Tk::of(cx);
         let Some(s) = self.active_settings() else {
             return div().into_any_element();
@@ -1199,6 +1204,7 @@ impl SettingsWindow {
         let section = s.navigation.section().navigation_section();
         let search = s.navigation.search().clone();
         let modified_only = s.navigation.modified_only();
+        let nav_scroll = s.navigation.nav_scroll().clone();
         let cfg = cx.global::<Config>();
         let modified_in = |target: SettingsSection| {
             settings_search_entries()
@@ -1214,6 +1220,62 @@ impl SettingsWindow {
         let search_focused = self.settings_input_focused(&search, cx);
         // Same rail, same rungs as the main window's tab list.
         let rail = cx.global::<presets::Surfaces>().rail;
+
+        let pill = if searching {
+            s.navigation.set_prev_nav_hidden(true);
+            None
+        } else {
+            SettingsSection::ALL
+                .iter()
+                .position(|&item| item == section)
+                .map(|active_index| {
+                    let target_y = active_index as f32 * NAV_ROW_STRIDE;
+                    let scroll_y = nav_scroll.offset().y.as_f32();
+                    let viewport_h = nav_scroll.bounds().size.height.as_f32();
+                    let prev_hidden = s.navigation.prev_nav_hidden();
+                    let prev_section = s.navigation.prev_nav_section();
+                    let prev_offscreen = prev_section
+                        .filter(|&prev| prev != section && viewport_h > 0.)
+                        .and_then(|prev| SettingsSection::ALL.iter().position(|&item| item == prev))
+                        .is_some_and(|prev_idx| {
+                            let prev_top = prev_idx as f32 * NAV_ROW_STRIDE + scroll_y;
+                            prev_top + NAV_ROW_HEIGHT <= 0. || prev_top >= viewport_h
+                        });
+                    let should_snap = prev_hidden || prev_section.is_none() || prev_offscreen;
+                    s.navigation.set_prev_nav_section(Some(section));
+                    s.navigation.set_prev_nav_hidden(false);
+
+                    let policy = if should_snap {
+                        gpui_kit::base::Transition::new(std::time::Duration::ZERO)
+                    } else {
+                        let base_ms = if s.navigation.last_nav_keyboard() {
+                            (crate::ui::motion::TRANSITION_MS as f32
+                                * crate::ui::motion::KEYBOARD_SCALE)
+                                .round() as u64
+                        } else {
+                            crate::ui::motion::TRANSITION_MS
+                        };
+                        crate::ui::motion::transition_quint(base_ms, cx)
+                    };
+                    let pill_y = gpui_kit::base::transition(
+                        "settings-nav-pill",
+                        target_y,
+                        policy,
+                        window,
+                        cx,
+                    );
+                    div()
+                        .id("settings-nav-pill")
+                        .test_support()
+                        .absolute()
+                        .left(px(12.))
+                        .right(px(12.))
+                        .top(px(pill_y + scroll_y))
+                        .h(px(NAV_ROW_HEIGHT))
+                        .rounded(px(7.))
+                        .bg(gpui_kit::rgb(rail.selected))
+                })
+        };
 
         let ring = cx.theme().ring;
         let items = counts.into_iter().map(|(target, count)| {
@@ -1237,13 +1299,12 @@ impl SettingsWindow {
                     inset: true,
                 }])
             })
-            .h(px(28.))
+            .h(px(NAV_ROW_HEIGHT))
             .px(px(8.))
             .gap(px(10.))
             .items_center()
             .rounded(px(7.))
             .cursor_pointer()
-            .when(active, |r| r.bg(gpui_kit::rgb(rail.selected)))
             .when(!active, |r| {
                 r.hover(move |s| s.bg(gpui_kit::rgb(rail.hover)))
             })
@@ -1271,8 +1332,12 @@ impl SettingsWindow {
                 )
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let keyboard = !matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_));
+                if let Some(s) = this.active_settings() {
+                    s.navigation.mark_keyboard_navigation(keyboard);
+                }
                 this.navigate_settings(target, None, window, cx);
-                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
+                if !keyboard {
                     this.settings_navigation_pointer(window, cx);
                 }
             }))
@@ -1325,19 +1390,27 @@ impl SettingsWindow {
                     ),
             )
             .child(
-                NavTabs::new("settings-nav")
-                    .axis(Axis::Vertical)
-                    // One roving tab stop for the whole column: Tab enters on
-                    // the selected page, Up/Down move without selecting, and
-                    // the next Tab leaves the group.
-                    .track_focus(self.navigation_focus_handle())
-                    .tab_stop(false)
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(12.))
-                    .gap(px(1.))
-                    .children(items),
+                    .overflow_hidden()
+                    .when_some(pill, |d, pill| d.child(pill))
+                    .child(
+                        NavTabs::new("settings-nav")
+                            .axis(Axis::Vertical)
+                            // One roving tab stop for the whole column: Tab enters on
+                            // the selected page, Up/Down move without selecting, and
+                            // the next Tab leaves the group.
+                            .track_focus(self.navigation_focus_handle())
+                            .track_scroll(&nav_scroll)
+                            .tab_stop(false)
+                            .size_full()
+                            .overflow_y_scroll()
+                            .px(px(12.))
+                            .gap(px(NAV_ROW_GAP))
+                            .children(items),
+                    ),
             )
             .child(
                 div().p(px(12.)).border_t_1().border_color(tk.k08).child(
@@ -1437,9 +1510,15 @@ impl SettingsWindow {
             .and_then(|s| s.navigation.search_key(nav_key, cx));
         match activation {
             Some(navigation::SearchActivation::Shortcut(action)) => {
+                if let Some(s) = self.active_settings() {
+                    s.navigation.mark_keyboard_navigation(true);
+                }
                 self.open_shortcut_search(action, window, cx)
             }
             Some(navigation::SearchActivation::Setting(target, title)) => {
+                if let Some(s) = self.active_settings() {
+                    s.navigation.mark_keyboard_navigation(true);
+                }
                 self.navigate_settings(target, Some(title), window, cx)
             }
             None => cx.notify(),
@@ -1469,6 +1548,7 @@ impl SettingsWindow {
     /// grouped under the page each lives on.
     fn render_settings_results(
         &self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (String, Option<String>, AnyElement) {
         let tk = Tk::of(cx);
@@ -1501,7 +1581,7 @@ impl SettingsWindow {
                     self.render_settings_general(cx);
                 }
                 SettingsSection::Appearance => {
-                    self.render_settings_appearance(cx);
+                    self.render_settings_appearance(window, cx);
                 }
                 SettingsSection::Terminal => {
                     self.render_settings_terminal(cx);

@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use super::kit::{self, BtnKind, Tk, fs};
 use super::*;
+use gpui_kit::base::TestSupportExt as _;
 
 fn rgb_of([r, g, b]: [u8; 3]) -> gpui_kit::Rgba {
     rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)
@@ -907,9 +908,45 @@ impl SettingsWindow {
 
     /// The editor a custom theme opens: its colors, its background image, and
     /// the sixteen ANSI colors.
-    pub(crate) fn render_theme_editor_group(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_theme_editor_group(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let tk = Tk::of(cx);
-        let editing = &self.active_settings()?.theme;
+        let settings = self.active_settings()?;
+        let capturing_rows = settings.navigation.is_capturing_rows();
+        let editing = &settings.theme;
+        let has_editor = editing.seed().is_some() && editing.ansi().is_some();
+
+        let progress = if capturing_rows {
+            if has_editor { 1. } else { 0. }
+        } else {
+            gpui_kit::base::transition(
+                "settings-theme-editor-disclosure",
+                if has_editor { 1.0_f32 } else { 0.0_f32 },
+                crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+                window,
+                cx,
+            )
+        };
+
+        if !has_editor {
+            if progress <= 0.001 || capturing_rows {
+                return None;
+            }
+            let target_h = editing.editor_height().max(1.);
+            return Some(
+                div()
+                    .id("settings-theme-editor-disclosure")
+                    .test_support()
+                    .h(px((target_h * progress).max(0.)))
+                    .overflow_hidden()
+                    .opacity(progress.clamp(0., 1.))
+                    .into_any_element(),
+            );
+        }
+
         let seed: Vec<(String, Entity<ColorPickerState>)> = editing
             .seed()?
             .iter()
@@ -922,6 +959,7 @@ impl SettingsWindow {
             .collect();
         let ansi: Vec<Entity<ColorPickerState>> =
             editing.ansi()?.iter().map(|(_, s)| s.clone()).collect();
+        let editor_height = editing.editor_height().max(1.);
 
         let theme = presets::by_id(cx, &crate::ui::theme::effective_preset_id(cx));
         let image = theme.image.clone();
@@ -1052,11 +1090,51 @@ impl SettingsWindow {
                 )
                 .into_any_element(),
         );
-        Some(self.settings_group(
+        let group = self.settings_group(
             Some(t(L10nKey::SettingsEditTheme)),
             Some(t(L10nKey::SettingsEditThemeIntro).to_string()),
             rows,
             cx,
-        ))
+        );
+        if capturing_rows {
+            return Some(group);
+        }
+        if progress >= 0.999 {
+            let view = cx.entity().downgrade();
+            Some(
+                div()
+                    .id("settings-theme-editor-disclosure")
+                    .test_support()
+                    .relative()
+                    .child(
+                        gpui_kit::canvas(
+                            move |bounds, _, cx| {
+                                let h = bounds.size.height.as_f32();
+                                let _ = view.update(cx, |this, _| {
+                                    if let Some(s) = this.active_settings() {
+                                        s.theme.set_editor_height(h);
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(group)
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                div()
+                    .id("settings-theme-editor-disclosure")
+                    .test_support()
+                    .h(px((editor_height * progress).max(0.)))
+                    .overflow_hidden()
+                    .opacity(progress.clamp(0., 1.))
+                    .child(group)
+                    .into_any_element(),
+            )
+        }
     }
 }
