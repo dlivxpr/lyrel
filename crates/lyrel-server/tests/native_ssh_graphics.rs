@@ -189,6 +189,7 @@ struct Consumer {
     resource_pixel_bytes: u64,
     graphics_wire_bytes: u64,
     select_packets: u64,
+    program_notes: Vec<protocol::ProgramNote>,
 }
 
 impl Consumer {
@@ -262,6 +263,7 @@ impl Consumer {
             resource_pixel_bytes: 0,
             graphics_wire_bytes: 0,
             select_packets: 0,
+            program_notes: Vec::new(),
         }
     }
 
@@ -380,6 +382,9 @@ impl Consumer {
                     self.state.glyphs = Some(frame);
                     self.state.glyph_snapshots += 1;
                     glyphs_replayed = true;
+                }
+                DaemonMsg::ProgramNote(note) => {
+                    self.program_notes.push(note);
                 }
                 DaemonMsg::Error(error) => panic!("remote consumer refused: {error}"),
                 DaemonMsg::Exited { code } => panic!("real Linux sender exited: {code:?}"),
@@ -1152,6 +1157,18 @@ fn native_ssh_media_case(nested: bool) {
                 [12, 34, 56, 255]
             );
         }
+    }
+    if nested {
+        let expected_reason = lyrel_core::core::kitty_graphics::MediaLocality::NestedSsh
+            .refusal_reason()
+            .unwrap();
+        assert!(
+            pane.program_notes
+                .iter()
+                .any(|note| note.body == expected_reason),
+            "nested SSH refusal must surface explicit reason to client; notes={:?}",
+            pane.program_notes
+        );
     }
     assert_eq!(
         pane.state.pixels(pane.state.placement(1474, 1474)),

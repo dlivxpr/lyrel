@@ -324,6 +324,11 @@ pub struct Config {
     pub theme_preset_dark: String,
     #[serde(default = "default_true")]
     pub theme_legible_palette: bool,
+    /// Opt-in: map hardcoded truecolor and 256-color terminal text to the
+    /// active theme's ANSI palette during cell presentation only. Off by
+    /// default so existing color fidelity is unchanged.
+    #[serde(default)]
+    pub terminal_force_theme_palette: bool,
     /// How much motion the application itself uses. Standard animation
     /// wrappers read the framework flag this drives; terminal content, shell
     /// programs and cursor protocols are untouched.
@@ -339,6 +344,28 @@ pub struct Config {
     pub window_backdrop: WindowBackdrop,
     #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
+    /// Padding and chrome density inside terminal panes.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub pane_density: PaneDensity,
+    /// When the floating pane header / menu handle is visible.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub pane_header_visibility: PaneHeaderVisibility,
+    /// Fill pane padding (and pane header) with the active full-screen TUI or
+    /// OSC 11 program background color so TUIs blend cleanly into pane edges.
+    #[serde(default)]
+    pub fill_padding_with_program_colors: bool,
+    /// Opt-in: draw a configurable border around the focused pane. Off by
+    /// default so default pane framing is unchanged.
+    #[serde(default)]
+    pub active_pane_edge_highlight: bool,
+    /// Optional `#rrggbb` border color for [`Self::active_pane_edge_highlight`].
+    /// `None` follows the active theme's accent border color.
+    #[serde(default)]
+    pub active_pane_edge_color: Option<String>,
+    /// Opacity for [`Self::active_pane_edge_highlight`], clamped to
+    /// [`ACTIVE_PANE_EDGE_OPACITY_MIN`]..=[`ACTIVE_PANE_EDGE_OPACITY_MAX`].
+    #[serde(default = "default_active_pane_edge_opacity")]
+    pub active_pane_edge_opacity: f32,
     /// Lenient one entry at a time, for the same reason the nested keys below
     /// are: this is hand-edited, and it used to be all-or-nothing. A single
     /// value serde could not read — `"ActivateTab1": null`, a number, an object
@@ -363,6 +390,10 @@ pub struct Config {
     pub custom_shells: Vec<CustomShell>,
 
     pub link_url: bool,
+    /// Policy for links whose URL scheme launches another application
+    /// (custom schemes outside `http`/`https`, such as `vscode://` or `mailto:`).
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub external_link_policy: ExternalLinkPolicy,
     /// What a clicked file link opens in. `None` means the key predates this
     /// setting; [`Config::sanitize`] resolves it, and every reader should go
     /// through [`Config::file_open_mode`] rather than read it raw.
@@ -370,6 +401,12 @@ pub struct Config {
     pub link_file_open: Option<LinkFileOpen>,
     pub link_file_command: Option<String>,
     pub ssh_loopback_forward: bool,
+    /// Whether remote panes may read the local system clipboard via OSC 52 /
+    /// OSC 5522. Authorized independently from remote clipboard writes and
+    /// defaults to `false` so remote programs cannot exfiltrate clipboard
+    /// contents unless explicitly enabled (#550).
+    #[serde(default)]
+    pub allow_remote_clipboard_read: bool,
     pub cursor_blink: bool,
     pub scrollback_limit: usize,
     #[serde(default, deserialize_with = "de_lenient")]
@@ -502,6 +539,16 @@ pub struct Config {
     /// OSC notices — see [`TerminalNotifications`].
     #[serde(default)]
     pub terminal_notifications: TerminalNotifications,
+    /// Volume for notification alert sounds (`0.0` = muted, `1.0` = full).
+    #[serde(default = "default_notification_volume")]
+    pub notification_volume: f32,
+    /// Where floating in-app notices anchor inside the terminal area.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub notification_position: NotificationPosition,
+    /// Whether tabs with a blocked/waiting program or agent pulse their
+    /// indicator in the sidebar. Still yields to `MotionPreference::Reduce`.
+    #[serde(default = "default_true")]
+    pub animate_blocked_tabs: bool,
     /// Whether a found update is fetched and verified before the user asks for
     /// it. On by default: it turns "spend five minutes downloading" into "press
     /// restart", which is the whole difference between an update people apply
@@ -565,8 +612,22 @@ pub struct Config {
     /// the prompt and a block inside a TUI that never sets a shape itself.
     #[serde(default, deserialize_with = "de_lenient")]
     pub prompt_cursor_style: PromptCursorStyle,
+    /// Opt-in: ignore application DECSCUSR cursor-style escape sequences and
+    /// always present the user's configured cursor style. Off by default.
+    #[serde(default)]
+    pub terminal_force_cursor_style: bool,
+    /// Where short terminal output anchors vertically within the viewport.
+    /// Defaults to [`TerminalAnchor::Top`] so existing layout is unchanged.
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub terminal_anchor: TerminalAnchor,
 
     pub macos_option_as_alt: bool,
+    /// Optional Ctrl+J / Ctrl+K down/up navigation in Search Everywhere and
+    /// list pickers when list navigation has focus (never while composing IME
+    /// or inside terminal panes). Off by default so Ctrl+K keeps its standard
+    /// delete-to-end-of-line editing behavior.
+    #[serde(default)]
+    pub picker_ctrl_jk_navigation: bool,
     pub mouse_hide_while_typing: bool,
     pub focus_follows_mouse: bool,
     pub mouse_scroll_multiplier: f32,
@@ -621,6 +682,12 @@ pub struct Config {
     pub verify_host_keys: bool,
     #[serde(default)]
     pub ssh_warn_on_close: bool,
+    /// Explicit local authorization to query the system SSH Agent for loaded
+    /// public key metadata in SSH settings (#567). Independent from per-host
+    /// `SshProfile::agent_forward`: authorizing local status inspection never
+    /// forwards SSH agent credentials to remote hosts.
+    #[serde(default)]
+    pub ssh_agent_status_authorized: bool,
     /// How often each saved host is used, keyed by its id — which means
     /// nothing without the hosts it counts, so it lives in [`SERVERS_FILE`]
     /// beside them.
@@ -803,10 +870,67 @@ impl PromptCursorStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum TerminalAnchor {
+    #[default]
+    Top,
+    Bottom,
+}
+
+pub const ACTIVE_PANE_EDGE_OPACITY_MIN: f32 = 0.1;
+pub const ACTIVE_PANE_EDGE_OPACITY_MAX: f32 = 1.0;
+pub const ACTIVE_PANE_EDGE_OPACITY_DEFAULT: f32 = 0.75;
+
+fn default_active_pane_edge_opacity() -> f32 {
+    ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+}
+
+/// Parses a `#rrggbb` or `rrggbb` hex color into RGB bytes.
+pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some((
+        ((value >> 16) & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        (value & 0xff) as u8,
+    ))
+}
+
+/// Normalizes a hex color string to canonical lowercase `#rrggbb`, returning
+/// `None` if blank or invalid.
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(raw)?;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum NewTabPosition {
     #[default]
     AfterCurrent,
     End,
+}
+
+/// Padding and chrome density inside terminal panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+/// Visibility mode for the pane header / menu handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneHeaderVisibility {
+    Always,
+    #[default]
+    ShowOnHover,
+    Hidden,
 }
 
 /// The user's application motion policy.
@@ -941,19 +1065,51 @@ impl Default for ActivityChannels {
     }
 }
 
-/// The `Running` row's channels. Running is never a result, so only the
-/// tab's own activity mark applies to it.
+/// The `Running` (Working) row's channels. `tab` defaults on while `desktop`,
+/// `sound`, and `badge` default off so legacy configs that only wrote `tab`
+/// keep their quiet defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RunningChannels {
     #[serde(default = "default_true")]
     pub tab: bool,
+    #[serde(default)]
+    pub desktop: bool,
+    #[serde(default)]
+    pub sound: bool,
+    #[serde(default)]
+    pub badge: bool,
 }
 
 impl Default for RunningChannels {
     fn default() -> Self {
-        Self { tab: true }
+        Self {
+            tab: true,
+            desktop: false,
+            sound: false,
+            badge: false,
+        }
     }
+}
+
+/// 6-position grid for floating in-app notices over the terminal area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+pub const NOTIFICATION_VOLUME_MIN: f32 = 0.0;
+pub const NOTIFICATION_VOLUME_MAX: f32 = 1.0;
+
+fn default_notification_volume() -> f32 {
+    1.0
 }
 
 /// The notification channel matrix by structured program activity. A field
@@ -994,8 +1150,9 @@ impl ProgramActivity {
         match activity {
             ActivityState::Running => ActivityChannels {
                 tab: self.running.tab,
-                desktop: false,
-                ..ActivityChannels::default()
+                desktop: self.running.desktop,
+                sound: self.running.sound,
+                badge: self.running.badge,
             },
             ActivityState::Waiting => self.waiting,
             ActivityState::Ended => self.ended,
@@ -1157,20 +1314,29 @@ impl Default for Config {
             theme_preset_light: "light".to_string(),
             theme_preset_dark: "dark".to_string(),
             theme_legible_palette: true,
+            terminal_force_theme_palette: false,
             motion_preference: MotionPreference::System,
             window_opacity: None,
             window_blur: None,
             window_backdrop: WindowBackdrop::default(),
             dim_inactive_panes: true,
+            pane_density: PaneDensity::default(),
+            pane_header_visibility: PaneHeaderVisibility::default(),
+            fill_padding_with_program_colors: false,
+            active_pane_edge_highlight: false,
+            active_pane_edge_color: None,
+            active_pane_edge_opacity: ACTIVE_PANE_EDGE_OPACITY_DEFAULT,
             keybindings: HashMap::new(),
             keybinding_preset: default_preset(),
             prefix: default_prefix(),
             shell: None,
             custom_shells: Vec::new(),
             link_url: true,
+            external_link_policy: ExternalLinkPolicy::default(),
             link_file_open: Some(LinkFileOpen::Internal),
             link_file_command: None,
             ssh_loopback_forward: true,
+            allow_remote_clipboard_read: false,
             cursor_blink: true,
             scrollback_limit: 10_000,
             new_tab_position: NewTabPosition::AfterCurrent,
@@ -1202,6 +1368,9 @@ impl Default for Config {
             program_activity: ProgramActivity::default(),
             badge_defaults_applied: true,
             terminal_notifications: TerminalNotifications::default(),
+            notification_volume: default_notification_volume(),
+            notification_position: NotificationPosition::default(),
+            animate_blocked_tabs: true,
             check_for_updates: true,
             auto_download_updates: true,
             install_cli_on_path: true,
@@ -1218,7 +1387,10 @@ impl Default for Config {
             history_search: true,
             cursor_style: CursorStyle::Block,
             prompt_cursor_style: PromptCursorStyle::Follow,
+            terminal_force_cursor_style: false,
+            terminal_anchor: TerminalAnchor::Top,
             macos_option_as_alt: false,
+            picker_ctrl_jk_navigation: false,
             mouse_hide_while_typing: true,
             focus_follows_mouse: false,
             mouse_scroll_multiplier: 1.0,
@@ -1237,6 +1409,7 @@ impl Default for Config {
             ssh_profiles: Vec::new(),
             verify_host_keys: true,
             ssh_warn_on_close: false,
+            ssh_agent_status_authorized: false,
             ssh_profile_frecency: HashMap::new(),
             shell_frecency: HashMap::new(),
             command_frecency: HashMap::new(),
@@ -1546,6 +1719,16 @@ impl Config {
             .window_opacity
             .filter(|o| o.is_finite())
             .map(|o| o.clamp(0.2, 1.0));
+        self.active_pane_edge_color = self
+            .active_pane_edge_color
+            .as_deref()
+            .and_then(normalize_hex_color);
+        if !self.active_pane_edge_opacity.is_finite() {
+            self.active_pane_edge_opacity = ACTIVE_PANE_EDGE_OPACITY_DEFAULT;
+        }
+        self.active_pane_edge_opacity = self
+            .active_pane_edge_opacity
+            .clamp(ACTIVE_PANE_EDGE_OPACITY_MIN, ACTIVE_PANE_EDGE_OPACITY_MAX);
         if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
             self.sidebar_width = default_sidebar_width();
         }
@@ -1574,6 +1757,13 @@ impl Config {
             self.program_activity.waiting.badge = true;
             self.program_activity.failed.badge = true;
             self.badge_defaults_applied = true;
+        }
+        if !self.notification_volume.is_finite() {
+            self.notification_volume = default_notification_volume();
+        } else {
+            self.notification_volume = self
+                .notification_volume
+                .clamp(NOTIFICATION_VOLUME_MIN, NOTIFICATION_VOLUME_MAX);
         }
         // Absent means a config written before file links could open in the
         // built-in editor. Anyone who had already pointed `link_file_command`
@@ -2162,6 +2352,21 @@ pub enum LinkFileOpen {
     Command,
 }
 
+/// How links with custom URL schemes (non-`http`/`https` links that launch
+/// external applications, such as `vscode://`, `slack://`, `mailto:`) are
+/// handled (#566).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalLinkPolicy {
+    /// Ask the user before handing a custom protocol URL to the OS.
+    #[default]
+    AskFirst,
+    /// Open custom protocol URLs without prompting.
+    Always,
+    /// Never launch external applications from custom protocol URLs.
+    Never,
+}
+
 /// How the diff overlay lays a file out. Side-by-side is the default because
 /// that is what everyone already sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2383,6 +2588,92 @@ mod tests {
         .unwrap();
         chosen.sanitize();
         assert!(!chosen.program_activity.waiting.badge);
+    }
+
+    #[test]
+    fn running_row_supports_all_four_channels_and_preserves_legacy_defaults() {
+        let mut activity = ProgramActivity::default();
+        assert!(activity.running.tab);
+        assert!(!activity.running.desktop);
+        assert!(!activity.running.sound);
+        assert!(!activity.running.badge);
+
+        // A legacy config that only serialized `running.tab` must keep
+        // desktop, sound, and badge off rather than inheriting `ActivityChannels`'s
+        // `desktop: true` default.
+        let legacy: Config =
+            serde_json::from_str(r#"{"program_activity":{"running":{"tab":true}}}"#).unwrap();
+        assert!(legacy.program_activity.running.tab);
+        assert!(!legacy.program_activity.running.desktop);
+        assert!(!legacy.program_activity.running.sound);
+        assert!(!legacy.program_activity.running.badge);
+
+        // Enabling every channel on Running propagates through `channels(Running)`.
+        activity.running.desktop = true;
+        activity.running.sound = true;
+        activity.running.badge = true;
+        let ch = activity.channels(ActivityState::Running);
+        assert!(ch.tab);
+        assert!(ch.desktop);
+        assert!(ch.sound);
+        assert!(ch.badge);
+    }
+
+    #[test]
+    fn notification_volume_position_and_blocked_animation_defaults_and_sanitization() {
+        let defaults = Config::default();
+        assert_eq!(defaults.notification_volume, 1.0);
+        assert_eq!(
+            defaults.notification_position,
+            NotificationPosition::BottomRight
+        );
+        assert!(defaults.animate_blocked_tabs);
+
+        // Older configs without the new keys deserialize cleanly with defaults.
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(old.notification_volume, 1.0);
+        assert_eq!(old.notification_position, NotificationPosition::BottomRight);
+        assert!(old.animate_blocked_tabs);
+
+        // Invalid notification_position falls back leniently without failing parse.
+        let bad_pos: Config =
+            serde_json::from_str(r#"{"notification_position":"middle-earth"}"#).unwrap();
+        assert_eq!(
+            bad_pos.notification_position,
+            NotificationPosition::BottomRight
+        );
+
+        // All 6 grid positions round-trip cleanly.
+        for pos in [
+            NotificationPosition::TopLeft,
+            NotificationPosition::TopCenter,
+            NotificationPosition::TopRight,
+            NotificationPosition::BottomLeft,
+            NotificationPosition::BottomCenter,
+            NotificationPosition::BottomRight,
+        ] {
+            let mut cfg = Config::default();
+            cfg.notification_position = pos;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.notification_position, pos);
+        }
+
+        // Volume clamps into 0.0..=1.0 and recovers from non-finite values.
+        let mut high = Config::default();
+        high.notification_volume = 1.75;
+        high.sanitize();
+        assert_eq!(high.notification_volume, 1.0);
+
+        let mut low = Config::default();
+        low.notification_volume = -0.5;
+        low.sanitize();
+        assert_eq!(low.notification_volume, 0.0);
+
+        let mut nan = Config::default();
+        nan.notification_volume = f32::NAN;
+        nan.sanitize();
+        assert_eq!(nan.notification_volume, 1.0);
     }
 
     #[test]
@@ -2626,6 +2917,72 @@ mod tests {
         let json = serde_json::to_string(&off).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.dim_inactive_panes);
+    }
+
+    #[test]
+    fn pane_density_defaults_comfortable_round_trips_and_falls_back_leniently() {
+        assert_eq!(Config::default().pane_density, PaneDensity::Comfortable);
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(old.pane_density, PaneDensity::Comfortable);
+
+        let compact: Config = serde_json::from_str(r#"{"pane_density": "compact"}"#).unwrap();
+        assert_eq!(compact.pane_density, PaneDensity::Compact);
+        let json = serde_json::to_string(&compact).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pane_density, PaneDensity::Compact);
+
+        let invalid: Config = serde_json::from_str(r#"{"pane_density": "unknown"}"#).unwrap();
+        assert_eq!(invalid.pane_density, PaneDensity::Comfortable);
+    }
+
+    #[test]
+    fn pane_header_visibility_defaults_show_on_hover_round_trips_and_falls_back_leniently() {
+        assert_eq!(
+            Config::default().pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(
+            old.pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+
+        for (raw, expected) in [
+            ("always", PaneHeaderVisibility::Always),
+            ("show-on-hover", PaneHeaderVisibility::ShowOnHover),
+            ("hidden", PaneHeaderVisibility::Hidden),
+        ] {
+            let parsed: Config =
+                serde_json::from_str(&format!(r#"{{"pane_header_visibility": "{raw}"}}"#)).unwrap();
+            assert_eq!(parsed.pane_header_visibility, expected);
+            let json = serde_json::to_string(&parsed).unwrap();
+            let back: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.pane_header_visibility, expected);
+        }
+
+        let invalid: Config =
+            serde_json::from_str(r#"{"pane_header_visibility": "bogus"}"#).unwrap();
+        assert_eq!(
+            invalid.pane_header_visibility,
+            PaneHeaderVisibility::ShowOnHover
+        );
+    }
+
+    #[test]
+    fn fill_padding_with_program_colors_defaults_off_and_round_trips() {
+        assert!(!Config::default().fill_padding_with_program_colors);
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert!(!old.fill_padding_with_program_colors);
+
+        let on: Config =
+            serde_json::from_str(r#"{"fill_padding_with_program_colors": true}"#).unwrap();
+        assert!(on.fill_padding_with_program_colors);
+        let json = serde_json::to_string(&on).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.fill_padding_with_program_colors);
     }
 
     #[test]
@@ -4517,5 +4874,115 @@ mod tests {
                 ("SHARED".to_string(), "1".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn picker_ctrl_jk_navigation_defaults_false_and_roundtrips() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.picker_ctrl_jk_navigation);
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.picker_ctrl_jk_navigation);
+
+        let enabled: Config =
+            serde_json::from_str(r#"{"picker_ctrl_jk_navigation": true}"#).unwrap();
+        assert!(enabled.picker_ctrl_jk_navigation);
+
+        let serialized = serde_json::to_string(&enabled).unwrap();
+        let reparsed: Config = serde_json::from_str(&serialized).unwrap();
+        assert!(reparsed.picker_ctrl_jk_navigation);
+    }
+
+    #[test]
+    fn terminal_presentation_options_default_off_and_sanitize() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.terminal_force_theme_palette);
+        assert!(!default_cfg.terminal_force_cursor_style);
+        assert_eq!(default_cfg.terminal_anchor, TerminalAnchor::Top);
+        assert!(!default_cfg.active_pane_edge_highlight);
+        assert_eq!(default_cfg.active_pane_edge_color, None);
+        assert_eq!(
+            default_cfg.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.terminal_force_theme_palette);
+        assert!(!missing.terminal_force_cursor_style);
+        assert_eq!(missing.terminal_anchor, TerminalAnchor::Top);
+        assert!(!missing.active_pane_edge_highlight);
+        assert_eq!(missing.active_pane_edge_color, None);
+        assert_eq!(
+            missing.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
+
+        // Lenient enum fallback on unknown anchor value.
+        let bad_anchor: Config = serde_json::from_str(r#"{"terminal_anchor": "middle"}"#).unwrap();
+        assert_eq!(bad_anchor.terminal_anchor, TerminalAnchor::Top);
+
+        // Valid values roundtrip and sanitize cleanly.
+        let mut custom: Config = serde_json::from_str(
+            r#"{
+                "terminal_force_theme_palette": true,
+                "terminal_force_cursor_style": true,
+                "terminal_anchor": "bottom",
+                "active_pane_edge_highlight": true,
+                "active_pane_edge_color": "  #AABBCC ",
+                "active_pane_edge_opacity": 2.5
+            }"#,
+        )
+        .unwrap();
+        custom.sanitize();
+        assert!(custom.terminal_force_theme_palette);
+        assert!(custom.terminal_force_cursor_style);
+        assert_eq!(custom.terminal_anchor, TerminalAnchor::Bottom);
+        assert!(custom.active_pane_edge_highlight);
+        assert_eq!(custom.active_pane_edge_color.as_deref(), Some("#aabbcc"));
+        assert_eq!(
+            custom.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_MAX
+        );
+
+        // Invalid hex color and NaN opacity fall back safely.
+        custom.active_pane_edge_color = Some("not-a-color".to_string());
+        custom.active_pane_edge_opacity = f32::NAN;
+        custom.sanitize();
+        assert_eq!(custom.active_pane_edge_color, None);
+        assert_eq!(
+            custom.active_pane_edge_opacity,
+            ACTIVE_PANE_EDGE_OPACITY_DEFAULT
+        );
+    }
+
+    #[test]
+    fn external_link_policy_defaults_ask_first_leniently_and_roundtrips() {
+        assert_eq!(
+            Config::default().external_link_policy,
+            ExternalLinkPolicy::AskFirst
+        );
+
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.external_link_policy, ExternalLinkPolicy::AskFirst);
+
+        let unknown: Config = serde_json::from_str(
+            r#"{"external_link_policy": "not_a_real_policy", "font_size": 16.0}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.external_link_policy, ExternalLinkPolicy::AskFirst);
+        assert_eq!(unknown.font_size, 16.0);
+
+        for (raw, expected) in [
+            ("ask_first", ExternalLinkPolicy::AskFirst),
+            ("always", ExternalLinkPolicy::Always),
+            ("never", ExternalLinkPolicy::Never),
+        ] {
+            let parsed: Config =
+                serde_json::from_str(&format!(r#"{{"external_link_policy": "{raw}"}}"#)).unwrap();
+            assert_eq!(parsed.external_link_policy, expected);
+            let encoded = serde_json::to_string(&parsed).unwrap();
+            let reparsed: Config = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(reparsed.external_link_policy, expected);
+        }
     }
 }

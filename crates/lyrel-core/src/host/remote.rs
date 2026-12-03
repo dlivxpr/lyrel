@@ -318,6 +318,49 @@ impl Host for RemoteHost {
         }
     }
 
+    fn open_read_validated(
+        &self,
+        p: &Path,
+        if_none_match: Option<&str>,
+    ) -> io::Result<crate::host::ValidatedRead> {
+        guard_off_ui();
+        if !self
+            .peer()
+            .has_feature(crate::daemon::control::feature::BULK_TRANSFER)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the lyrel-server on this host (build {}) cannot validate downloads with ETag; update lyrel-server",
+                    self.peer().build
+                ),
+            ));
+        }
+        match self.call(ControlRequest::OpenReadValidated {
+            path: wire_path(p),
+            if_none_match: if_none_match.map(str::to_string),
+        })? {
+            ReplyOk::ReadNotModified { meta, etag } => {
+                Ok(crate::host::ValidatedRead::NotModified { meta, etag })
+            }
+            ReplyOk::ReadValidatedOpened {
+                session,
+                meta,
+                etag,
+            } => Ok(crate::host::ValidatedRead::Modified {
+                reader: Box::new(RemoteRead {
+                    client: Arc::clone(&self.client),
+                    session,
+                    meta,
+                    offset: 0,
+                    closed: false,
+                }),
+                etag,
+            }),
+            other => Err(wrong_shape("a validated read reply", &other)),
+        }
+    }
+
     fn sqlite_open(
         &self,
         path: &Path,
@@ -1975,6 +2018,7 @@ mod tests {
                 crate::daemon::control::feature::HOST_RPC.into(),
             ],
             instance: "test-instance".into(),
+            started_at: None,
         }
     }
 

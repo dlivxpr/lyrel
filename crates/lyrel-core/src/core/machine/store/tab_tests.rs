@@ -130,6 +130,7 @@ fn a_sleeping_tab_keeps_its_panes_and_says_so_in_a_delta() {
                 ratio: 0.5,
                 new: seed(2, "/work"),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -147,7 +148,9 @@ fn a_sleeping_tab_keeps_its_panes_and_says_so_in_a_delta() {
     let heard = heard.lock().unwrap();
     assert_eq!(heard.len(), 1);
     match &heard[0].1 {
-        LayoutDelta::TabRestructured { tab: t, pane: None } => {
+        LayoutDelta::TabRestructured {
+            tab: t, pane: None, ..
+        } => {
             assert_eq!(t.id, tab.id);
             assert!(t.hibernated, "the delta carries the mark");
         }
@@ -219,6 +222,7 @@ fn a_remembered_close_keeps_the_tab_and_its_pane_records() {
                 ratio: 0.5,
                 new: seed(2, "/else"),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -486,4 +490,311 @@ fn closed_tabs_survive_the_tree_being_read_back() {
         m.panes.iter().find(|p| p.id == 1).unwrap().cwd.as_deref(),
         Some("/work")
     );
+}
+
+#[test]
+fn pending_close_tab_retains_live_pane_and_restores_original_position() {
+    use std::time::{Duration, Instant};
+
+    let (store, _dir, ws, first) = store_with_tab();
+    let second = store
+        .tab_create(ws, None, seed(2, "/second"), None, None)
+        .unwrap();
+    let third = store
+        .tab_create(ws, None, seed(3, "/third"), None, None)
+        .unwrap();
+
+    let t0 = Instant::now();
+    let (entry, strays) = store
+        .tab_close_pending(ws, second.id, &[2, 99], NOON, t0, None)
+        .unwrap();
+    assert_eq!(entry.pane_ids, vec![2]);
+    assert_eq!(strays, vec![99]);
+    assert!(
+        store.pane(2).unwrap().live,
+        "pending-close pane must stay marked live while retained"
+    );
+    assert_eq!(
+        store.machine().workspaces[0]
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![first.id, third.id]
+    );
+
+    // At +20s, ~40s remain; at +40s, ~20s remain.
+    let (list_20, exp_20) = store
+        .pending_close_list(ws, NOON + 20, t0 + Duration::from_secs(20))
+        .unwrap();
+    assert!(exp_20.hibernated.is_empty() && exp_20.killed.is_empty());
+    assert_eq!(list_20.len(), 1);
+    assert_eq!(list_20[0].remaining_ms, 40_000);
+
+    let (undone, exp) = store
+        .undo_close(ws, None, NOON + 40, t0 + Duration::from_secs(40), None)
+        .unwrap();
+    assert!(exp.hibernated.is_empty() && exp.killed.is_empty());
+    let undone = undone.expect("undo within 60s window must succeed");
+    assert_eq!(undone.tab.id, second.id);
+    assert_eq!(undone.tab_index, 1, "restored at original index");
+    assert_eq!(
+        store.machine().workspaces[0]
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![first.id, second.id, third.id]
+    );
+}
+
+#[test]
+fn pending_close_split_pane_restores_original_split_position_and_expires_to_kill() {
+    use crate::core::machine::{PaneNode, PaneSplitSpec};
+    use std::time::{Duration, Instant};
+
+    let (store, _dir, ws, tab) = store_with_tab();
+    store
+        .pane_split(
+            ws,
+            1,
+            PaneSplitSpec {
+                axis: Axis::Vertical,
+                ratio: 0.35,
+                new: seed(2, "/right"),
+                first: false,
+                focus: true,
+            },
+            None,
+        )
+        .unwrap();
+
+    let t0 = Instant::now();
+    let entry = store.pane_close_pending(ws, 2, NOON, t0, None).unwrap();
+    assert_eq!(entry.pane_ids, vec![2]);
+    assert!(store.pane(2).unwrap().live);
+    assert_eq!(
+        store.machine().workspaces[0].tabs[0].root.pane_ids(),
+        vec![1]
+    );
+
+    // Undo restores pane 2 to its original split side & ratio.
+    let (undone, _) = store
+        .undo_close(
+            ws,
+            Some(entry.id),
+            NOON + 10,
+            t0 + Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    let undone = undone.expect("split pane undo succeeds");
+    assert_eq!(undone.tab.id, tab.id);
+    assert_eq!(undone.tab.root.pane_ids(), vec![1, 2]);
+    match &undone.tab.root {
+        PaneNode::Split { axis, ratio, .. } => {
+            assert_eq!(*axis, Axis::Vertical);
+            assert!((*ratio - 0.35).abs() < 1e-5);
+        }
+        other => panic!("expected restored split, got {other:?}"),
+    }
+
+    // Close again and let it expire past 60s: single pane is killed, not moved to closed-tab history.
+    store
+        .pane_close_pending(ws, 2, NOON + 15, t0 + Duration::from_secs(15), None)
+        .unwrap();
+    let expired = store.expire_pending_closes(NOON + 80, t0 + Duration::from_secs(80));
+    assert!(expired.hibernated.is_empty());
+    assert_eq!(expired.killed, vec![2]);
+    assert!(store.pane(2).is_none());
+    assert!(store.machine().workspaces[0].closed.is_empty());
+}
+
+#[test]
+fn expired_pending_close_tab_transitions_to_closed_tab_history_and_cannot_be_undone() {
+    use std::time::{Duration, Instant};
+
+    let (store, dir, ws, tab) = store_with_tab();
+    let t0 = Instant::now();
+    store
+        .tab_close_pending(ws, tab.id, &[1], NOON, t0, None)
+        .unwrap();
+
+    // Persistence strips pending_closes so restarts never resurrect dead pending entries.
+    let persisted = MachineStore::open(dir.path().join(MACHINE_FILE));
+    assert!(persisted.machine().workspaces[0].pending_closes.is_empty());
+
+    // After 60s, PendingCloseList returns empty, UndoClose returns None,
+    // and the tab is now in 24h closed-tab history with its panes queued for hibernate_pane.
+    let (list, expired) = store
+        .pending_close_list(ws, NOON + 61, t0 + Duration::from_secs(61))
+        .unwrap();
+    assert!(list.is_empty());
+    assert_eq!(expired.hibernated, vec![1]);
+    assert!(expired.killed.is_empty());
+    assert!(!store.pane(1).unwrap().live);
+
+    let (undone, _) = store
+        .undo_close(ws, None, NOON + 61, t0 + Duration::from_secs(61), None)
+        .unwrap();
+    assert!(undone.is_none());
+
+    let (reopened, _) = store.tab_reopen(ws, None, NOON + 62, None).unwrap();
+    let reopened = reopened.expect("expired pending tab must remain reopenable in 24h history");
+    assert_eq!(reopened.tab.id, tab.id);
+    assert_eq!(reopened.tab.root.pane_ids(), vec![1]);
+}
+
+#[test]
+fn tab_move_to_workspace_transfers_tab_and_preserves_pane_records_and_deltas() {
+    use crate::core::machine::PaneSplitSpec;
+    use std::sync::{Arc, Mutex};
+
+    let (store, dir, ws1, tab1) = store_with_tab();
+    store
+        .pane_split(
+            ws1,
+            1,
+            PaneSplitSpec {
+                axis: Axis::Horizontal,
+                ratio: 0.5,
+                new: seed(2, "/work/sub"),
+                first: false,
+                focus: true,
+            },
+            None,
+        )
+        .unwrap();
+    let tab2 = store
+        .tab_create(ws1, None, seed(3, "/stay"), None, None)
+        .unwrap();
+    store.workspace_set_active_tab(ws1, tab1.id, None).unwrap();
+    let group_id = crate::core::group_key::GroupId::new();
+    store
+        .tab_set_group(ws1, tab1.id, Some(group_id), None, None)
+        .unwrap();
+
+    let ws2 = store
+        .workspace_create(None, Some("target".into()), None)
+        .unwrap()
+        .id;
+    let tab3 = store
+        .tab_create(ws2, None, seed(4, "/target"), None, None)
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<(String, LayoutDelta)>::new()));
+    let captured = Arc::clone(&events);
+    let _sub = store.subscribe(Arc::new(move |ws, delta| {
+        captured
+            .lock()
+            .unwrap()
+            .push((ws.to_string(), delta.clone()));
+    }));
+    let moved = store
+        .tab_move_to_workspace(ws1, ws2, tab1.id, Some(0), None)
+        .unwrap();
+
+    assert_eq!(moved.id, tab1.id);
+    assert_eq!(moved.root.pane_ids(), vec![1, 2]);
+    assert_eq!(
+        moved.group, None,
+        "workspace-scoped sidebar group must be cleared on cross-workspace move"
+    );
+
+    let after1 = store.workspace(ws1).unwrap();
+    assert_eq!(
+        after1.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab2.id]
+    );
+    assert_eq!(after1.active_tab, Some(tab2.id));
+
+    let after2 = store.workspace(ws2).unwrap();
+    assert_eq!(
+        after2.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![tab1.id, tab3.id]
+    );
+    assert_eq!(after2.active_tab, Some(tab1.id));
+
+    // Pane records stay intact and live across the transfer.
+    assert!(store.pane(1).unwrap().live);
+    assert_eq!(store.pane(1).unwrap().cwd.as_deref(), Some("/work"));
+    assert!(store.pane(2).unwrap().live);
+    assert_eq!(store.pane(2).unwrap().cwd.as_deref(), Some("/work/sub"));
+
+    let events = events.lock().unwrap();
+    let ws1_key = ws1.to_string();
+    let ws2_key = ws2.to_string();
+    assert!(events.iter().any(|(w, d)| *w == ws1_key
+        && matches!(
+            d,
+            LayoutDelta::TabClosed { tab, reason: TabCloseReason::Explicit } if *tab == tab1.id
+        )));
+    assert!(events.iter().any(|(w, d)| *w == ws1_key
+        && matches!(d, LayoutDelta::ActiveTabChanged { tab } if *tab == tab2.id)));
+    assert!(events.iter().any(|(w, d)| *w == ws2_key
+        && matches!(
+            d,
+            LayoutDelta::TabCreated { at: 0, tab, focus: true } if tab.id == tab1.id
+        )));
+    assert!(events.iter().any(|(w, d)| *w == ws2_key
+        && matches!(d, LayoutDelta::ActiveTabChanged { tab } if *tab == tab1.id)));
+    drop(events);
+
+    // Durable across reopen.
+    drop(store);
+    let reopened = MachineStore::open(dir.path().join(MACHINE_FILE));
+    assert_eq!(
+        reopened
+            .workspace(ws2)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tab1.id, tab3.id]
+    );
+    assert!(reopened.pane(1).is_some());
+    assert!(reopened.pane(2).is_some());
+}
+
+#[test]
+fn tab_move_to_workspace_refuses_invalid_targets_atomically() {
+    let (store, _dir, ws1, tab1) = store_with_tab();
+    let ws2 = store
+        .workspace_create(None, Some("other".into()), None)
+        .unwrap()
+        .id;
+
+    // Same workspace refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, ws1, tab1.id, None, None)
+            .is_err()
+    );
+    // Missing target workspace refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, WorkspaceId::new(), tab1.id, None, None)
+            .is_err()
+    );
+    // Missing tab refused.
+    assert!(
+        store
+            .tab_move_to_workspace(ws1, ws2, TabId::new(), None, None)
+            .is_err()
+    );
+
+    // Source workspace and pane remain untouched.
+    assert_eq!(
+        store
+            .workspace(ws1)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tab1.id]
+    );
+    assert!(store.workspace(ws2).unwrap().tabs.is_empty());
+    assert!(store.pane(1).is_some());
 }

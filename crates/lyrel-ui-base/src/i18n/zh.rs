@@ -9,6 +9,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
             "此机器尚未支持校验后的终端标题；更新 lyrel-server 前，其窗格标题可能被裁剪"
         }
+        L10nKey::PaneRestoreNeedsDaemonUpdate => {
+            "未恢复已保存的历史画面：此服务端（版本 {build}，协议 v{protocol}）不支持历史恢复；请更新 lyrel-server"
+        }
         L10nKey::TerminalReturnLive => "↓ {rows} 行 · 回到实时输出",
         L10nKey::NotificationInbox => "通知",
         L10nKey::NotificationClearHistory => "清空通知历史",
@@ -159,6 +162,25 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SkillsMaintenanceFailed => "失败：{error}",
         L10nKey::SkillsMaintenanceUnknownOutcome => {
             "结果未知：{error}。请先检查列出的路径，不要盲目重复移除。"
+        }
+        L10nKey::SkillsLyrelGuideTitle => "Lyrel 使用指南",
+        L10nKey::SkillsLyrelGuideDescription => {
+            "在所选机器上安装或卸载内置 Lyrel CLI 技能。默认安装至 ~/.agents/skills/lyrel/。"
+        }
+        L10nKey::SkillsLyrelGuideTarget => "目标位置",
+        L10nKey::SkillsLyrelGuideTargetShared => "共享目录（~/.agents/skills/lyrel）",
+        L10nKey::SkillsLyrelGuideTargetProject => "项目目录（.agents/skills/lyrel）",
+        L10nKey::SkillsLyrelGuideStatusInstalled => "已安装",
+        L10nKey::SkillsLyrelGuideStatusOutdated => "有可用更新",
+        L10nKey::SkillsLyrelGuideStatusModified => "本地已修改",
+        L10nKey::SkillsLyrelGuideStatusForeign => "存在外部文件（已保护）",
+        L10nKey::SkillsLyrelGuideStatusNotInstalled => "未安装",
+        L10nKey::SkillsLyrelGuideInstall => "安装",
+        L10nKey::SkillsLyrelGuideUpdate => "更新",
+        L10nKey::SkillsLyrelGuideUninstall => "卸载",
+        L10nKey::SkillsLyrelGuidePreserved => "已卸载 Lyrel 托管文件；已保留用户文件：{files}",
+        L10nKey::SkillsLyrelGuideProjectRequired => {
+            "请先在上方填写并应用项目路径，再管理项目级安装。"
         }
         L10nKey::StatisticsTitle => "统计",
         L10nKey::StatisticsKeywords => {
@@ -416,6 +438,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsReplace => "替换",
         L10nKey::SettingsNoActionsMatch => "没有与“{query}”匹配的操作",
         L10nKey::SettingsSearchShortcuts => "搜索操作或按键",
+        L10nKey::SearchHintRebind => "改键",
+        L10nKey::ShortcutContextGlobal => "全局",
+        L10nKey::ShortcutContextLabel => "作用域：{context}",
+        L10nKey::SettingsKeyLookupHeading => "按键 {keys} 的绑定",
+        L10nKey::SettingsKeyLookupWinner => "生效",
+        L10nKey::SettingsKeyLookupNoMatches => "没有操作绑定到 {keys}",
         L10nKey::SettingsHostsDesc => "最近使用的主机。搜索可找到任意已保存的主机。",
         L10nKey::SettingsAddHost => "添加主机",
         L10nKey::SettingsNoHostsMatch => "没有与“{query}”匹配的主机",
@@ -610,6 +638,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CloseTabsTitle => "关闭 {count} 个标签页？",
         L10nKey::CloseTabsBody => "里面的 shell 也会一并结束。",
         L10nKey::Keep => "保留",
+        L10nKey::TerminateNow => "立即终止",
         L10nKey::SettingsNavAppearance => "外观",
         L10nKey::SettingsNavToolbar => "工具栏",
         L10nKey::ToolbarTitleBar => "顶栏",
@@ -928,6 +957,19 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FollowTheme => "跟随主题",
         L10nKey::SettingsDimInactivePanes => "调暗非活动窗格",
         L10nKey::SettingsDimInactivePanesDesc => "在分屏中淡化未聚焦的窗格，让活动窗格更突出。",
+        L10nKey::SettingsPaneDensity => "窗格密度",
+        L10nKey::SettingsPaneDensityDesc => "调整终端窗格的内边距与标题栏间距。",
+        L10nKey::SettingsPaneDensityComfortable => "舒适",
+        L10nKey::SettingsPaneDensityCompact => "紧凑",
+        L10nKey::SettingsPaneHeaderVisibility => "窗格标题栏显示",
+        L10nKey::SettingsPaneHeaderVisibilityDesc => "选择窗格标题栏与菜单手柄的显示时机。",
+        L10nKey::SettingsPaneHeaderAlways => "始终显示",
+        L10nKey::SettingsPaneHeaderShowOnHover => "悬停时显示",
+        L10nKey::SettingsPaneHeaderHidden => "隐藏",
+        L10nKey::SettingsFillPaddingWithProgramColors => "使用程序背景色填充内边距",
+        L10nKey::SettingsFillPaddingWithProgramColorsDesc => {
+            "使窗格内边距与标题栏跟随全屏 TUI 或程序的活动背景色。"
+        }
         L10nKey::SettingsMotionGroup => "动态效果",
         L10nKey::SettingsMotionPreference => "动态效果偏好",
         L10nKey::SettingsMotionPreferenceDesc => {
@@ -950,7 +992,26 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsCustomThemes => "自定义主题",
         L10nKey::SettingsThemesRejected => "主题文件夹里这些没能加载",
         L10nKey::ThemeDuplicateFailed => "无法复制主题",
+        L10nKey::ThemeImportFailed => "无法导入主题",
         L10nKey::ThemeSaveFailed => "无法保存主题",
+        L10nKey::SettingsImportTheme => "导入主题",
+        L10nKey::SettingsImportThemeDesc => {
+            "导入 Ghostty 主题文件或 .itermcolors 配色，并应用可读性对比度保护。"
+        }
+        L10nKey::SettingsImportThemeAction => "导入文件",
+        L10nKey::SettingsImportThemeAuto => "自动",
+        L10nKey::SettingsThemeClassification => "明暗分类",
+        L10nKey::SettingsThemeClassificationDesc => "手动覆盖该主题归类为浅色或深色。",
+        L10nKey::SettingsPaletteLightGroup => "浅色主题",
+        L10nKey::SettingsPaletteDarkGroup => "深色主题",
+        L10nKey::SettingsTerminalPreviewTitle => "实时预览",
+        L10nKey::SettingsTerminalPreviewDesc => {
+            "实时呈现当前主题、字体、字号、字重、行高、连字和光标效果。"
+        }
+        L10nKey::SettingsTerminalPreviewLigaturesOn => "连字已开",
+        L10nKey::SettingsTerminalPreviewLigaturesOff => "连字已关",
+        L10nKey::SettingsTerminalPreviewBlinkOn => "闪烁",
+        L10nKey::SettingsTerminalPreviewBlinkOff => "常亮",
         L10nKey::OpenInFileManagerFailed => "无法打开 {path}",
         L10nKey::ExplorerMenuOpenIn => "在 lyrel 中打开",
         L10nKey::ExplorerMenuOpenHere => "在此处打开 lyrel",
@@ -1171,6 +1232,25 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsLinks => "链接",
         L10nKey::DetectUrls => "检测 URL",
         L10nKey::SettingsDetectUrlsDesc => "悬停显示下划线，{modifier}+点击 打开。",
+        L10nKey::SettingsExternalLinkPolicy => "打开外部应用的链接",
+        L10nKey::SettingsExternalLinkPolicyDesc => {
+            "设置点击自定义协议链接（如 vscode://、mailto:）时是否打开外部应用。"
+        }
+        L10nKey::SettingsExternalLinkPolicyAskFirst => "先询问",
+        L10nKey::SettingsExternalLinkPolicyAlways => "始终允许",
+        L10nKey::SettingsExternalLinkPolicyNever => "从不",
+        L10nKey::ExternalLinkPromptTitle => "要打开处理“{scheme}:”的应用吗？",
+        L10nKey::ExternalLinkPromptDetail => "来自{source}的链接请求打开外部应用：\n\n{url}",
+        L10nKey::ExternalLinkPromptOpen => "打开应用",
+        L10nKey::ExternalLinkBlocked => {
+            "已阻止打开“{scheme}:”链接（“打开外部应用的链接”设为“从不”）。"
+        }
+        L10nKey::ExternalLinkSchemeBlocked => "已阻止打开不受支持的“{scheme}:”链接。",
+        L10nKey::ExternalLinkSourceTerminal => "终端窗格",
+        L10nKey::ExternalLinkSourceMarkdown => "Markdown 文档",
+        L10nKey::ExternalLinkSourcePdf => "PDF 文档",
+        L10nKey::ExternalLinkSourceGitHub => "GitHub",
+        L10nKey::ExternalLinkSourceUi => "lyrel",
         L10nKey::ForwardSshLoopbackLinks => "转发远程端口",
         L10nKey::SettingsForwardSshLoopbackLinksDesc => "在本机打开远程窗格的 localhost 链接。",
         L10nKey::SettingsOpenFilesInternal => "内置编辑器",
@@ -1218,6 +1298,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsKeyboard => "键盘",
         L10nKey::SettingsOptionAsMeta => "Option (⌥) 作为 Meta",
         L10nKey::SettingsOptionAsMetaDesc => "⌥+按键 作为 Meta，如 ⌥B 后退一词。",
+        L10nKey::SettingsPickerCtrlJkNavigation => "选择器中使用 Ctrl+J / Ctrl+K 导航",
+        L10nKey::SettingsPickerCtrlJkNavigationDesc => {
+            "在全局搜索和列表选择器中聚焦列表导航时，使用 Ctrl+J 和 Ctrl+K 上下移动选中项。"
+        }
+        L10nKey::SettingsSearchPickerCtrlJkNavigationKeywords => {
+            "ctrl+j ctrl+k 选择器 列表 导航 全局搜索 切换器 vim"
+        }
         L10nKey::SettingsAgentsIntro => "Agent 钩子",
         L10nKey::SettingsAgentsIntroDesc => {
             "安装 hook 后，agent 的状态（进行中 / 等待中 / 已完成）会显示在标签栏。"
@@ -1288,10 +1375,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsOscDesktopDesc => "程序显式请求的桌面通知（OSC 9、99、777）。",
         L10nKey::SettingsProgramActivity => "程序活动",
         L10nKey::SettingsProgramActivityDesc => {
-            "按程序报告的活动状态分别配置标签页、桌面和声音渠道。同一次结果只会是结束或失败之一。"
+            "按程序报告的活动状态分别配置标签页、桌面、徽标和声音渠道。同一次结果只会是结束或失败之一。"
         }
         L10nKey::ActivityRowRunning => "运行中",
-        L10nKey::ActivityRowRunningDesc => "程序或 agent 正在工作；只有标签页标记适用。",
+        L10nKey::ActivityRowRunningDesc => "程序或 agent 正在工作。",
         L10nKey::ActivityRowWaiting => "等待中",
         L10nKey::ActivityRowWaitingDesc => "程序或 agent 在等待你的输入。",
         L10nKey::ActivityRowEnded => "已结束",
@@ -1302,6 +1389,22 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ActivityChannelDesktop => "桌面",
         L10nKey::ActivityChannelSound => "声音",
         L10nKey::ActivityChannelBadge => "徽标",
+        L10nKey::SettingsNotificationVolume => "通知声音音量",
+        L10nKey::SettingsNotificationVolumeDesc => {
+            "活动提示音的音量。设为 0% 可静音而不关闭渠道开关。"
+        }
+        L10nKey::SettingsNotificationPosition => "应用内通知位置",
+        L10nKey::SettingsNotificationPositionDesc => "终端区域内浮动提示条的显示位置。",
+        L10nKey::NotificationPositionTopLeft => "左上",
+        L10nKey::NotificationPositionTopCenter => "顶部居中",
+        L10nKey::NotificationPositionTopRight => "右上",
+        L10nKey::NotificationPositionBottomLeft => "左下",
+        L10nKey::NotificationPositionBottomCenter => "底部居中",
+        L10nKey::NotificationPositionBottomRight => "右下",
+        L10nKey::SettingsAnimateBlockedTabs => "等待中标签页动画",
+        L10nKey::SettingsAnimateBlockedTabsDesc => {
+            "等待输入时在侧栏标签页上闪烁状态点。启用减少动效时自动暂停。"
+        }
         L10nKey::SystemBadgeTabsNeedAttention => "需要处理的标签页：{count}",
         L10nKey::SettingsWindow => "启动与恢复",
         L10nKey::NotifyModeNever => "从不",
@@ -1375,10 +1478,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::UpdateDialogTitle => "有可用更新",
         L10nKey::UpdateDialogDetail => {
-            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用；lyrel server 不动，窗格里的东西都还在。"
+            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用。协议兼容时会保留正在运行的会话；若不兼容，会询问你是保留还是重启 lyrel server。"
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用和 lyrel server：窗格里的进程会被结束，标签页和布局以全新的 shell 恢复。"
+            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用和 lyrel server：窗格中正在运行的进程将被结束，标签页和布局会以全新的 shell 恢复。"
         }
         L10nKey::UpdateDialogDetailManual => "lyrel {version} 已发布，你现在是 {current}。{hint}",
         L10nKey::UpdateDialogCannotSelfUpdate => "当前安装方式不支持自动更新。",
@@ -1465,8 +1568,20 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSearchDetectUrlsKeywords => {
             "检测URL 链接 超链接 可点击 打开 detect urls links hyperlink open"
         }
+        L10nKey::SettingsSearchExternalLinkPolicyKeywords => {
+            "外部应用 协议 自定义 链接 打开 应用 external app protocol custom scheme url link mailto vscode"
+        }
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "调暗 非活动窗格 淡化 未聚焦 分屏 高亮 active dimming pane focus"
+        }
+        L10nKey::SettingsSearchPaneDensityKeywords => {
+            "窗格密度 紧凑 舒适 内边距 间距 pane density compact comfortable padding"
+        }
+        L10nKey::SettingsSearchPaneHeaderVisibilityKeywords => {
+            "窗格标题栏 显示 始终 悬停 隐藏 手柄 菜单 pane header visibility always hover hidden"
+        }
+        L10nKey::SettingsSearchFillPaddingKeywords => {
+            "填充内边距 程序背景色 颜色 边界 fill padding program colors background tui"
         }
         L10nKey::SettingsSearchMotionKeywords => {
             "动态效果 动画 减少 降低 无障碍 跟随系统 允许 motion animation reduce accessibility system allow"
@@ -1544,6 +1659,15 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchOscDesktopKeywords => {
             "程序通知 osc 桌面 转义序列 显式 osc notification desktop escape explicit"
+        }
+        L10nKey::SettingsSearchNotificationVolumeKeywords => {
+            "通知 声音 音量 静音 提示音 notification sound volume audio mute alert"
+        }
+        L10nKey::SettingsSearchNotificationPositionKeywords => {
+            "通知 位置 摆放 角落 提示条 网格 notification position placement corner toast grid"
+        }
+        L10nKey::SettingsSearchAnimateBlockedTabsKeywords => {
+            "动画 等待 阻塞 标签页 闪烁 侧栏 动效 animate blocked waiting tabs pulse motion"
         }
         L10nKey::SettingsSearchOpacityKeywords => {
             "不透明度 透明度 窗口 半透明 alpha opacity transparency translucent window"
@@ -1679,6 +1803,19 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SftpTransferListFailed => "无法获取传输状态：{error}",
         L10nKey::SftpPasteUploadFailed => "无法将 {name} 上传到 {host}：{error}",
         L10nKey::SftpPasteRemoteHostFallback => "远程主机",
+        L10nKey::RemoteUploadProgress => "正在上传 {done}/{total} · {name}",
+        L10nKey::RemoteUploadProgressBytes => "正在上传 {done}/{total} · {name} ({pct}%)",
+        L10nKey::RemoteUploadCancel => "取消",
+        L10nKey::RemoteUploadFilesUploadedTitle => "文件已上传",
+        L10nKey::RemoteUploadFilesUploadedMessage => "上传完成前目标已变化：{paths}",
+        L10nKey::RemoteUploadCopyPath => "复制远程路径",
+        L10nKey::RemoteUploadIncomplete => "上传到 {host} 未完成（{details}），未修改终端输入",
+        L10nKey::RemoteUploadOutcomeFailed => "失败",
+        L10nKey::RemoteUploadOutcomeCancelled => "已取消",
+        L10nKey::RemoteUploadOutcomeTaskVanished => "任务已消失",
+        L10nKey::RemoteUploadOutcomeStalled => "已停滞",
+        L10nKey::RemoteUploadOutcomeNotStarted => "未开始",
+        L10nKey::RemoteUploadOutcomeResultUnknown => "结果未知",
         L10nKey::LinkFileOpenFailed => "无法打开 {path}：{error}",
         L10nKey::ForwardDisconnected => "已断开",
         L10nKey::ForwardDisconnectedFrom => "与 {host} 的连接已断开",
@@ -1702,6 +1839,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ForwardAdvancedToggle => "高级",
         L10nKey::ForwardSimpleToggle => "简单",
         L10nKey::ForwardRequestFailed => "联系不上这个会话——什么都没有改动。",
+        L10nKey::ForwardWaitingToReconnect => "等待重连",
+        L10nKey::ForwardPortConflict => "端口 {port} 已被占用——请选择新端口",
+        L10nKey::ForwardEnded => "已结束",
         L10nKey::FileTreePlaceholderFileName => "文件名",
         L10nKey::FileTreePlaceholderFolderName => "文件夹名",
         L10nKey::FileTreePlaceholderNewName => "新名称",
@@ -3354,9 +3494,17 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdNewGroupSubtitle => "在侧栏新建一个空的固定分组",
         L10nKey::CmdOpenFolderAsGroup => "将文件夹作为分组打开",
         L10nKey::CmdOpenFolderAsGroupSubtitle => "固定一个文件夹；在其中打开的标签页会加入",
+        L10nKey::CmdGoToDirectory => "前往目录",
+        L10nKey::CmdGoToDirectorySubtitle => "在空闲 shell 中切换目录，或向右侧打开新窗格",
+        L10nKey::CmdInsertPathOrFile => "插入路径 / 文件 / 图片",
+        L10nKey::CmdInsertPathOrFileSubtitle => {
+            "选择文件或图片并插入路径（远端窗格会先上传再插入）"
+        }
         L10nKey::CmdRenameTab => "重命名标签页",
         L10nKey::CmdSplitRight => "向右分屏",
         L10nKey::CmdSplitDown => "向下分屏",
+        L10nKey::CmdSplitBestFit => "自适应分屏",
+        L10nKey::CmdRevealPaneHeader => "显示窗格标题栏",
         L10nKey::CmdZoomPane => "缩放窗格",
         L10nKey::CmdNextPane => "下一窗格",
         L10nKey::CmdPreviousPane => "上一窗格",
@@ -3364,6 +3512,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdFocusPaneRight => "聚焦右侧窗格",
         L10nKey::CmdFocusPaneUp => "聚焦上方窗格",
         L10nKey::CmdFocusPaneDown => "聚焦下方窗格",
+        L10nKey::CmdNavigateFocusBack => "焦点后退",
+        L10nKey::CmdNavigateFocusForward => "焦点前进",
+        L10nKey::CmdJumpToPreviousPrompt => "跳转到上一个提示符",
+        L10nKey::CmdJumpToNextPrompt => "跳转到下一个提示符",
         L10nKey::CmdResizePaneLeft => "向左调整窗格",
         L10nKey::CmdResizePaneRight => "向右调整窗格",
         L10nKey::CmdResizePaneUp => "向上调整窗格",
@@ -3395,6 +3547,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdForkSession => "Fork 会话",
         L10nKey::CmdForkSessionSubtitle => "将此 agent 会话 fork 到新标签页",
         L10nKey::CmdMarkTabAsUnread => "将标签页标记为未读",
+        L10nKey::CmdMuteTab => "静音标签页",
         L10nKey::CmdHibernateTab => "休眠标签页",
         L10nKey::CmdHibernateTabSubtitle => "停止其中的进程以释放内存，选中即可唤醒",
         L10nKey::CmdClosePaneTab => "关闭窗格/标签页",
@@ -3554,7 +3707,24 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppSplitPaneFailed => "无法拆分窗格：{error}",
         L10nKey::PaneDragHandleTooltip => "拖动移动或停放窗格，点击打开窗格菜单",
         L10nKey::PaneMenuTitle => "窗格操作",
-        L10nKey::PaneMoveToTab => "移至新标签页",
+        L10nKey::PaneMoveToTab => "移动窗格到标签页",
+        L10nKey::PaneMoveToNewTab => "新建标签页",
+        L10nKey::PaneMoveToTabTitle => "移动窗格到标签页",
+        L10nKey::PaneReadOnlyObserver => "只读观察中",
+        L10nKey::PaneTakeControl => "接管控制权",
+        L10nKey::CmdMoveTabToNewWindow => "将标签页移至新窗口",
+        L10nKey::CmdMoveTabToPreviousWorkspace => "将标签页移至上一个工作区",
+        L10nKey::CmdMoveTabToNextWorkspace => "将标签页移至下一个工作区",
+        L10nKey::TabContextMoveToWorkspace => "将标签页移至工作区",
+        L10nKey::TabTransferReasonSingleTab => "这是窗口中唯一的标签页",
+        L10nKey::TabTransferReasonNoOtherWorkspace => "没有其他可用工作区",
+        L10nKey::TabTransferReasonPaneConnecting => "请等待连接中的窗格完成连接",
+        L10nKey::TabTransferReasonMixedHosts => "标签页包含来自不同主机的窗格（含本地 SSH 窗格）",
+        L10nKey::TabTransferReasonHostMismatch => "窗格所在主机与目标工作区不同",
+        L10nKey::TabTransferReasonLocalSshInRemote => "本地原生 SSH 窗格无法移入远程工作区",
+        L10nKey::TabTransferReasonTargetDisconnected => "目标工作区主机未连接",
+        L10nKey::TabTransferReasonServerUnsupported => "目标服务器不支持跨工作区移动标签页",
+        L10nKey::PaneNewPip => "新建画中画终端窗格",
         L10nKey::PaneEnterPip => "将窗格移入画中画",
         L10nKey::PaneRestorePip => "将画中画恢复到分屏布局",
         L10nKey::PaneTogglePip => "切换窗格画中画",
@@ -3873,10 +4043,16 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsNoneLower => "无",
         L10nKey::SettingsSearchCommandLineToolTitle => "命令行工具",
         L10nKey::TabContextMarkUnread => "标记为未读",
+        L10nKey::TabContextMuteTab => "静音标签页",
+        L10nKey::TabContextUnmuteTab => "取消静音标签页",
+        L10nKey::TabTooltipMuted => "已静音此标签页的通知",
+        L10nKey::TabTooltipManualUnread => "已标记为未读",
         L10nKey::TabContextHibernate => "休眠",
         L10nKey::TabContextWake => "唤醒",
         L10nKey::TabTooltipAsleep => "已休眠，选中即可唤醒",
         L10nKey::TabWakeFailed => "无法唤醒标签页：其中的窗格都无法启动",
+        L10nKey::TabHibernateFailed => "无法休眠标签页：{reason}",
+        L10nKey::TabHibernateRetry => "重试休眠",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "议题",
         L10nKey::GitHubPulls => "拉取请求",
@@ -3942,6 +4118,82 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::GitHubShowFullText => "展开全文",
         L10nKey::GitHubShowHiddenComments => "显示另外 {count} 条评论",
         L10nKey::GitHubShowAllReviewers => "显示全部 {count} 位审查人",
+        L10nKey::SettingsTerminalPresentation => "终端呈现",
+        L10nKey::SettingsForceThemePalette => "强制文本使用主题调色板",
+        L10nKey::SettingsForceThemePaletteDesc => {
+            "将程序硬编码的真彩色和 256 色终端文本映射到当前主题调色板。仅影响终端显示，关闭时保留原始颜色。"
+        }
+        L10nKey::SettingsSearchForceThemePaletteKeywords => {
+            "强制 主题 调色板 文本 真彩色 256色 颜色 呈现"
+        }
+        L10nKey::SettingsForceThemePalettePreview => "文本调色板预览",
+        L10nKey::SettingsForceThemePalettePreviewOriginal => "原色",
+        L10nKey::SettingsForceThemePalettePreviewMapped => "主题",
+        L10nKey::SettingsForceCursorStyle => "强制光标样式",
+        L10nKey::SettingsForceCursorStyleDesc => {
+            "忽略应用程序发送的光标样式转义序列（DECSCUSR），始终使用已配置的光标形状。"
+        }
+        L10nKey::SettingsSearchForceCursorStyleKeywords => {
+            "强制 光标 样式 形状 decscusr 覆盖 转义序列"
+        }
+        L10nKey::SettingsTerminalAnchor => "终端输出锚定",
+        L10nKey::SettingsTerminalAnchorDesc => "将较短的终端输出锚定在视口顶部或底部边缘。",
+        L10nKey::SettingsSearchTerminalAnchorKeywords => "终端 锚定 顶部 底部 对齐 视口 输出",
+        L10nKey::SettingsTerminalAnchorTop => "顶部",
+        L10nKey::SettingsTerminalAnchorBottom => "底部",
+        L10nKey::SettingsActivePaneEdgeHighlight => "当前窗格边框高亮",
+        L10nKey::SettingsActivePaneEdgeHighlightDesc => "为当前聚焦的窗格绘制可配置的边框高亮。",
+        L10nKey::SettingsSearchActivePaneEdgeHighlightKeywords => {
+            "当前 聚焦 窗格 边框 高亮 颜色 不透明度"
+        }
+        L10nKey::SettingsActivePaneEdgeColor => "边框高亮颜色",
+        L10nKey::SettingsActivePaneEdgeColorDesc => {
+            "聚焦窗格的边框颜色，可重置为跟随当前主题强调色。"
+        }
+        L10nKey::SettingsActivePaneEdgeOpacity => "边框高亮不透明度",
+        L10nKey::SettingsActivePaneEdgeOpacityDesc => "聚焦窗格边框的不透明度。",
+        L10nKey::SettingsActivePaneEdgePreview => "聚焦窗格",
+        L10nKey::SettingsDiagnosticsTitle => "服务器诊断",
+        L10nKey::SettingsDiagnosticsIntro => {
+            "本地与已连接远端 daemon 的构建版本、运行时间、协议版本和已协商能力。"
+        }
+        L10nKey::SettingsDiagnosticsLocalServer => "本地服务器",
+        L10nKey::SettingsDiagnosticsRemoteServer => "远端服务器 · {label}",
+        L10nKey::SettingsDiagnosticsNoRemoteServers => "当前未连接远端服务器",
+        L10nKey::SettingsDiagnosticsCopyRow => "诊断信息",
+        L10nKey::SettingsDiagnosticsCopyRowDesc => {
+            "在复制前预览已脱敏的版本信息或调试信息，便于反馈问题。"
+        }
+        L10nKey::SettingsCopyVersionInfo => "复制版本信息",
+        L10nKey::SettingsCopyDebugInfo => "复制调试信息",
+        L10nKey::SettingsCopyVersionInfoTitle => "预览版本信息",
+        L10nKey::SettingsCopyDebugInfoTitle => "预览调试信息",
+        L10nKey::SettingsDiagnosticsRedactionNotice => {
+            "令牌、凭据、代理密码和敏感参数已在复制前自动脱敏。"
+        }
+        L10nKey::SettingsDiagnosticsCopyAction => "复制到剪贴板",
+        L10nKey::SettingsDiagnosticsCopiedNotice => "已将脱敏后的诊断信息复制到剪贴板。",
+        L10nKey::SettingsDiagnosticsCapabilities => "{count} 项能力",
+        L10nKey::SettingsDiagnosticsMissingCapabilities => "缺失能力：{detail}",
+        L10nKey::SettingsDiagnosticsIncompatibilities => "不兼容：{detail}",
+        L10nKey::SettingsDiagnosticsUnreachable => "未连接",
+        L10nKey::SettingsSshAgentTitle => "SSH Agent",
+        L10nKey::SettingsSshAgentIntro => {
+            "查看本地 SSH Agent 中已加载的密钥状态。与向远端主机转发 SSH Agent 凭据（ForwardAgent）独立授权。"
+        }
+        L10nKey::SettingsSshAgentAuthorize => "允许查看本地 SSH Agent 密钥",
+        L10nKey::SettingsSshAgentAuthorizeDesc => {
+            "仅在本地读取公钥元数据，不会自动开启任何远端主机的 ForwardAgent 凭据转发。"
+        }
+        L10nKey::SettingsSshAgentStatusLabel => "Agent 状态",
+        L10nKey::SettingsSshAgentNotAuthorized => {
+            "未授权 —— 开启上方开关后才会查询本地 SSH Agent 密钥状态。"
+        }
+        L10nKey::SettingsSshAgentLoading => "正在检查本地 SSH Agent…",
+        L10nKey::SettingsSshAgentUnavailable => "不可用（{reason}）",
+        L10nKey::SettingsSshAgentConnectedEmpty => "已连接（{endpoint}）—— 未加载密钥",
+        L10nKey::SettingsSshAgentConnectedCount => "已连接（{endpoint}）—— 已加载 {count} 个密钥",
+        L10nKey::SettingsSshAgentRefresh => "刷新",
     })
 }
 

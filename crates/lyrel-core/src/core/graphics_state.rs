@@ -353,6 +353,7 @@ pub use lyrel_protocol::daemon::protocol::{MAX_PANE_DECODED_BYTES, MAX_PANE_ENCO
 pub const MAX_IMAGE_DECODED_BYTES: usize = 32 << 20;
 #[path = "graphics_retention.rs"]
 pub(crate) mod retention;
+pub(crate) use retention::GraphicsWake;
 pub use retention::{GRAPHICS_METADATA_BYTES, MAX_DAEMON_METADATA_BYTES, MAX_PANE_METADATA_BYTES};
 pub use retention::{
     MAX_DAEMON_DECODED_BYTES, MAX_DAEMON_ENCODED_BYTES, MAX_DAEMON_WORK_BYTES, MAX_PANE_WORK_BYTES,
@@ -531,7 +532,7 @@ pub enum ProgramSignal {
 pub struct GraphicsState {
     retention: Arc<retention::Retention>,
     owner: u64,
-    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    wake: Option<retention::GraphicsWake>,
     capacity: (usize, usize),
     generation: u64,
     viewport_epoch: u64,
@@ -1050,8 +1051,30 @@ impl GraphicsState {
         })
     }
 
-    pub(crate) fn set_wake(&mut self, wake: std::sync::mpsc::SyncSender<()>) {
+    pub(crate) fn set_wake(&mut self, wake: retention::GraphicsWake) {
         self.wake = Some(wake);
+    }
+
+    pub(crate) fn has_live_images(&self) -> bool {
+        !self.resources.is_empty() || !self.placements.is_empty() || !self.animations.is_empty()
+    }
+
+    /// Release reclaimable scratch buffers and shadow-grid scrollback when the
+    /// owning pane is idle. Live image resources and placements are NEVER
+    /// discarded or persisted to disk, honoring the existing image-persistence
+    /// boundary.
+    pub(crate) fn reclaim_idle(&mut self) {
+        self.replies.shrink_to_fit();
+        self.freed.shrink_to_fit();
+        self.removed.shrink_to_fit();
+        self.program_signals.shrink_to_fit();
+        self.program_queries.shrink_to_fit();
+        if !self.has_live_images() {
+            rio_vt::performer::handler::Handler::clear_screen(
+                &mut self.term,
+                rio_vt::ansi::ClearMode::Saved,
+            );
+        }
     }
 
     pub(crate) fn set_capacity(&mut self, encoded: usize, decoded: usize) -> bool {

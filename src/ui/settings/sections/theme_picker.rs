@@ -11,25 +11,30 @@ use std::rc::Rc;
 use super::kit::{self, BtnKind, Tk, fs};
 use super::*;
 
-fn rgb_of((r, g, b): (u8, u8, u8)) -> gpui_kit::Rgba {
+fn rgb_of([r, g, b]: [u8; 3]) -> gpui_kit::Rgba {
     rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)
 }
 
-/// The colors a theme is recognised by at a glance.
+/// The colors a theme is recognised by at a glance, with Lyrel's readability
+/// contrast safeguards applied.
 struct Swatch {
     bg: gpui_kit::Rgba,
     fg: gpui_kit::Rgba,
     dim: gpui_kit::Rgba,
+    caret: gpui_kit::Rgba,
     ansi: [gpui_kit::Rgba; 16],
 }
 
 impl Swatch {
-    fn of(p: &presets::Theme) -> Self {
-        let ansi = std::array::from_fn(|i| rgb_of(p.ansi16[i]));
+    fn of(p: &presets::Theme, legible: bool) -> Self {
+        let neutrals = p.neutrals();
+        let active = p.active_palette(legible);
+        let ansi = std::array::from_fn(|i| rgb_of(active.ansi16()[i]));
         Self {
-            bg: rgb(p.background_color()),
-            fg: rgb(p.foreground),
-            dim: rgb_of(p.ansi16[8]),
+            bg: rgb(neutrals.background),
+            fg: rgb(neutrals.foreground),
+            dim: rgb(neutrals.muted_foreground),
+            caret: rgb(neutrals.caret),
             ansi,
         }
     }
@@ -56,8 +61,8 @@ impl SettingsWindow {
             cfg.theme_preset_dark.clone(),
         );
         let legible = cfg.theme_legible_palette;
-        let light = Swatch::of(&presets::by_id(cx, &light_id));
-        let dark = Swatch::of(&presets::by_id(cx, &dark_id));
+        let light = Swatch::of(&presets::by_id(cx, &light_id), legible);
+        let dark = Swatch::of(&presets::by_id(cx, &dark_id), legible);
 
         let modes = [
             (ThemeMode::Light, t(L10nKey::SettingsLight), vec![&light]),
@@ -188,7 +193,7 @@ impl SettingsWindow {
                     .into_any_element(),
             );
         }
-        let legible = self.settings_switch(
+        let legible_switch = self.settings_switch(
             "theme-legible-palette",
             legible,
             cx,
@@ -198,12 +203,252 @@ impl SettingsWindow {
             self.settings_row(
                 t(L10nKey::SettingsLegiblePalette),
                 t(L10nKey::SettingsLegiblePaletteDesc),
-                legible,
+                legible_switch,
                 cx,
             )
             .into_any_element(),
         );
+        let import_override = self
+            .active_settings()
+            .and_then(|s| s.theme.import_classification());
+        let import_cls_idx = match import_override {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let import_classification = self.settings_choice(
+            "theme-import-classification",
+            &[
+                t(L10nKey::SettingsImportThemeAuto),
+                t(L10nKey::SettingsLight),
+                t(L10nKey::SettingsDark),
+            ],
+            import_cls_idx,
+            cx,
+            |this, ix, _w, cx| {
+                let override_dark = match ix {
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => None,
+                };
+                this.set_import_theme_classification(override_dark, cx);
+            },
+        );
+        let import_control = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(import_classification)
+            .child(
+                kit::button(
+                    "theme-import-file",
+                    t(L10nKey::SettingsImportThemeAction),
+                    BtnKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _w, cx| this.pick_import_theme(cx))),
+            )
+            .into_any_element();
+        rows.push(
+            self.settings_row(
+                t(L10nKey::SettingsImportTheme),
+                t(L10nKey::SettingsImportThemeDesc),
+                import_control,
+                cx,
+            )
+            .into_any_element(),
+        );
+        rows.push(self.render_palette_cards(legible, cx));
         self.settings_group(Some(t(L10nKey::SettingsThemeIntroTitle)), None, rows, cx)
+    }
+
+    /// Light and Dark grouped palette cards showing sample English/Chinese text,
+    /// cursor, and ANSI color dots with Lyrel's readability safeguards applied.
+    fn render_palette_cards(&self, legible: bool, cx: &mut Context<Self>) -> AnyElement {
+        let tk = Tk::of(cx);
+        let cfg = cx.global::<Config>();
+        let follow_system = cfg.theme_follow_system;
+        let active_light_id = if follow_system {
+            cfg.theme_preset_light.clone()
+        } else {
+            cfg.theme_preset.clone()
+        };
+        let active_dark_id = if follow_system {
+            cfg.theme_preset_dark.clone()
+        } else {
+            cfg.theme_preset.clone()
+        };
+        let all = presets::all(cx);
+        let mut light_themes: Vec<presets::Theme> =
+            all.iter().filter(|p| !p.dark).cloned().collect();
+        let mut dark_themes: Vec<presets::Theme> = all.iter().filter(|p| p.dark).cloned().collect();
+        // Keep built-ins first, followed by custom/imported themes.
+        light_themes.sort_by_key(|p| p.path.is_some());
+        dark_themes.sort_by_key(|p| p.path.is_some());
+
+        let groups = [
+            (
+                "theme-palette-group-light",
+                t(L10nKey::SettingsPaletteLightGroup),
+                false,
+                active_light_id,
+                light_themes,
+            ),
+            (
+                "theme-palette-group-dark",
+                t(L10nKey::SettingsPaletteDarkGroup),
+                true,
+                active_dark_id,
+                dark_themes,
+            ),
+        ];
+
+        let mono = Tk::mono(cx);
+        v_flex()
+            .id("theme-palette-cards")
+            .pt(px(8.))
+            .gap(px(14.))
+            .children(
+                groups
+                    .into_iter()
+                    .filter(|(_, _, _, _, items)| !items.is_empty())
+                    .map(|(group_id, heading, is_dark_group, active_id, items)| {
+                        let cards =
+                            h_flex()
+                                .flex_wrap()
+                                .gap(px(10.))
+                                .children(items.into_iter().map(|theme| {
+                                    let sw = Swatch::of(&theme, legible);
+                                    let selected = theme.id == active_id;
+                                    let pick_id = theme.id.clone();
+                                    let card_id =
+                                        SharedString::from(format!("theme-card-{}", theme.id));
+                                    let custom = theme.path.is_some();
+                                    v_flex()
+                                        .id(ElementId::Name(card_id))
+                                        .w(px(178.))
+                                        .p(px(8.))
+                                        .gap(px(6.))
+                                        .rounded(px(7.))
+                                        .bg(if selected { tk.k06 } else { tk.k04 })
+                                        .shadow(if selected {
+                                            vec![
+                                                kit::ring(tk.page, 1., false),
+                                                kit::ring(tk.fg, 1.5, false),
+                                            ]
+                                        } else {
+                                            vec![kit::ring(tk.k08, 0.5, false)]
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(tk.k06))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(fs(12.))
+                                                        .text_color(tk.fg)
+                                                        .when(selected, |d| {
+                                                            d.font_weight(FontWeight::MEDIUM)
+                                                        })
+                                                        .child(theme.name.clone()),
+                                                )
+                                                .when(custom, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(fs(10.5))
+                                                            .text_color(tk.k45)
+                                                            .child(t(L10nKey::SettingsCustom)),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .rounded(px(5.))
+                                                .bg(sw.bg)
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .gap(px(3.))
+                                                .shadow(vec![kit::ring(tk.k08, 0.5, true)])
+                                                .font_family(mono.clone())
+                                                .text_size(fs(10.))
+                                                .line_height(px(14.))
+                                                .overflow_hidden()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .text_color(sw.ansi[2])
+                                                                .child("❯ "),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(sw.fg)
+                                                                .child("echo \"你好\" "),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(5.5))
+                                                                .h(px(11.))
+                                                                .rounded(px(1.))
+                                                                .bg(sw.caret),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .text_color(sw.ansi[4])
+                                                                .child("✓ ok "),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(sw.dim)
+                                                                .child("· 低对比度"),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(h_flex().gap(px(4.)).items_center().children(
+                                            (0..8).map(|i| {
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .bg(sw.ansi[i])
+                                                    .shadow(vec![kit::ring(tk.k15, 0.5, true)])
+                                            }),
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.pick_slot_theme(
+                                                is_dark_group,
+                                                &pick_id,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                }));
+
+                        v_flex()
+                            .id(group_id)
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(fs(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tk.k5)
+                                    .child(heading),
+                            )
+                            .child(cards)
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Every preset a slot's menu lists, in display order: the slot's own
@@ -330,7 +575,8 @@ impl SettingsWindow {
         let themes = Self::slot_themes(dark_slot, &current_id, cx);
         let start = themes.iter().position(|p| p.id == current_id).unwrap_or(0);
 
-        let sw = Swatch::of(&current);
+        let legible = cfg.theme_legible_palette;
+        let sw = Swatch::of(&current, legible);
         let leading = div()
             .w(px(16.))
             .h(px(12.))
@@ -386,7 +632,8 @@ impl SettingsWindow {
             .get(hi)
             .cloned()
             .unwrap_or_else(|| presets::by_id(cx, current_id));
-        let pv = Swatch::of(&preview_theme);
+        let legible = cx.global::<Config>().theme_legible_palette;
+        let pv = Swatch::of(&preview_theme, legible);
 
         // What the highlighted theme does to a shell session, before it is
         // picked.
@@ -443,7 +690,7 @@ impl SettingsWindow {
             .py(px(4.))
             .gap(px(1.));
         for (row, p) in visible.iter().enumerate() {
-            let sw = Swatch::of(p);
+            let sw = Swatch::of(p, legible);
             let pick = p.id.clone();
             list = list.child(
                 h_flex()
@@ -538,6 +785,17 @@ impl SettingsWindow {
             .gap_0()
             .overflow_hidden()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let composing = this
+                    .active_settings()
+                    .is_some_and(|s| s.menu_query.read(cx).is_composing());
+                if let Some(step) =
+                    lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, composing, cx)
+                {
+                    this.move_theme_menu_highlight(step.is_down(), dark_slot, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let key = ev.keystroke.key.as_str();
                 let len = key_picks.len();
                 match key {
@@ -674,18 +932,32 @@ impl SettingsWindow {
                 .unwrap_or_else(|| i.path.display().to_string())
         });
 
-        let mut rows: Vec<AnyElement> = seed
-            .into_iter()
-            .map(|(label, state)| {
-                self.settings_row(
-                    label,
-                    "",
-                    ColorPicker::new(&state).small().into_any_element(),
+        let mut rows: Vec<AnyElement> = vec![
+            self.settings_row(
+                t(L10nKey::SettingsThemeClassification),
+                t(L10nKey::SettingsThemeClassificationDesc),
+                self.settings_choice(
+                    "theme-edit-classification",
+                    &[t(L10nKey::SettingsLight), t(L10nKey::SettingsDark)],
+                    usize::from(theme.dark),
                     cx,
-                )
-                .into_any_element()
-            })
-            .collect();
+                    |this, ix, window, cx| {
+                        this.set_active_theme_dark(ix == 1, window, cx);
+                    },
+                ),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        rows.extend(seed.into_iter().map(|(label, state)| {
+            self.settings_row(
+                label,
+                "",
+                ColorPicker::new(&state).small().into_any_element(),
+                cx,
+            )
+            .into_any_element()
+        }));
 
         let image_control = h_flex()
             .gap(px(12.))

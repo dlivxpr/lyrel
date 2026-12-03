@@ -73,6 +73,10 @@ impl ControlClient {
         self.link.call(req)
     }
 
+    pub fn post(&self, req: ControlRequest) -> io::Result<()> {
+        self.link.post(req)
+    }
+
     pub fn request_full(&self, req: ControlRequest, blob: &[u8]) -> io::Result<ControlResponse> {
         self.link.call_full(req, blob)
     }
@@ -160,6 +164,7 @@ mod tests {
             agent_environment: None,
             features: vec![feature::CONTROL.into()],
             instance: "unit-instance".into(),
+            started_at: None,
         }
     }
 

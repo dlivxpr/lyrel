@@ -195,3 +195,71 @@ fn doctor_with_machine_flag_reports_remote_hook_state_instead_of_local_only_mess
     assert_eq!(r.json["hooks"]["installed"], serde_json::json!(["pi"]));
     assert_eq!(r.json["hooks"]["outdated"], serde_json::json!(["omp"]));
 }
+
+#[test]
+fn doctor_reports_capabilities_incompatibilities_missing_reasons_and_restart_entry() {
+    use lyrel_protocol::daemon::control::{ControlHelloOk, RouteInfo, ServerStatus, feature};
+
+    let mut backend = mock();
+    backend.hello_override = Some(ControlHelloOk {
+        control_version: CONTROL_VERSION - 1,
+        protocol_version: PROTOCOL_VERSION,
+        build: "25.1.0".into(),
+        separator: '/',
+        home: "/home/dev".into(),
+        os: Some("linux".into()),
+        agent_environment: None,
+        features: vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()],
+        instance: "old-inst".into(),
+        started_at: None,
+    });
+    backend.replies.push_back(ReplyOk::Status(ServerStatus {
+        pid: 9001,
+        uptime_secs: 3725,
+        panes: 4,
+        control_version: CONTROL_VERSION - 1,
+        protocol_version: PROTOCOL_VERSION,
+        build: "25.1.0".into(),
+        socket: "/tmp/control.sock".into(),
+    }));
+    backend.replies.push_back(ReplyOk::Routes(vec![RouteInfo {
+        key: "dev@prod-box:22".into(),
+        kind: "ssh".into(),
+        connected: true,
+    }]));
+
+    let Outcome::Report(r) = run_cli(&["lyrel", "doctor"], &Context::default(), &mut backend)
+    else {
+        panic!("doctor reports");
+    };
+    assert!(r.human.contains("cli build"), "{}", r.human);
+    assert!(r.human.contains("1h 2m"), "{}", r.human);
+    assert!(r.human.contains("capabilities"), "{}", r.human);
+    assert!(r.human.contains("incompatibilities"), "{}", r.human);
+    assert!(r.human.contains("missing capabilities"), "{}", r.human);
+    assert!(r.human.contains("dev@prod-box:22"), "{}", r.human);
+    assert!(r.human.contains("lyrel server restart"), "{}", r.human);
+
+    assert_eq!(
+        r.json["cli_build"],
+        serde_json::json!(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(r.json["server"]["build"], serde_json::json!("25.1.0"));
+    assert_eq!(r.json["server"]["uptime_secs"], serde_json::json!(3725));
+    assert_eq!(
+        r.json["server"]["restart_command"],
+        serde_json::json!("lyrel server restart")
+    );
+    assert!(
+        !r.json["server"]["incompatibilities"]
+            .as_array()
+            .expect("incompatibilities array")
+            .is_empty()
+    );
+    assert!(
+        !r.json["server"]["missing_capabilities"]
+            .as_array()
+            .expect("missing_capabilities array")
+            .is_empty()
+    );
+}

@@ -56,40 +56,179 @@ pub fn notify_desktop_for_pane(title: Option<&str>, body: &str, pane: Option<Ent
     }
 }
 
-/// The notification sound channel's platform alert.
-///
-/// This is deliberately the OS's notification sound, not the terminal bell:
-/// the bell's own Audible setting keeps meaning "the pane asked for a bell".
-/// On macOS that is `NSBeep`; on Windows the Notification scheme entry,
-/// which honours "None" for users who silenced it — the channel's off switch
-/// lives in the activity matrix, so this never re-asks. Returns immediately;
-/// the sound plays asynchronously.
+/// The notification sound channel's platform alert at full volume.
 pub fn play_activity_sound() {
-    #[cfg(test)]
-    TEST_SOUNDS.with(|count| count.set(count.get() + 1));
+    play_activity_sound_with_volume(1.0);
+}
+
+/// Normalize a persisted or caller-supplied volume into `0.0..=1.0`.
+/// Non-finite values fall back to full volume (`1.0`).
+fn normalize_sound_volume(volume: f32) -> f32 {
+    if !volume.is_finite() {
+        1.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    }
+}
+
+/// The notification sound channel's platform alert scaled by `volume`
+/// (`0.0` = muted, `1.0` = full).
+///
+/// This is deliberately separate from the terminal bell: the bell's own
+/// Audible setting keeps meaning "the pane asked for a bell". Returns
+/// immediately; playback happens asynchronously off the UI thread.
+pub fn play_activity_sound_with_volume(volume: f32) {
+    let volume = normalize_sound_volume(volume);
+    if volume <= 0.0 {
+        return;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let captured = TEST_SOUND_VOLUMES.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(volumes) = slot.as_mut() {
+                volumes.push(volume);
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+    }
     #[cfg(not(test))]
     {
         #[cfg(target_os = "macos")]
-        objc2_app_kit::NSBeep();
+        {
+            std::thread::spawn(move || {
+                let status = std::process::Command::new("/usr/bin/afplay")
+                    .arg("-v")
+                    .arg(format!("{volume:.3}"))
+                    .arg("/System/Library/Sounds/Glass.aiff")
+                    .status();
+                if !status.is_ok_and(|s| s.success()) {
+                    objc2_app_kit::NSBeep();
+                }
+            });
+        }
         #[cfg(target_os = "windows")]
-        unsafe {
-            use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-            use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
-            MessageBeep(MB_ICONASTERISK);
+        {
+            let wav = synthesize_chime_wav(volume);
+            std::thread::spawn(move || {
+                #[link(name = "winmm")]
+                unsafe extern "system" {
+                    fn PlaySoundW(
+                        psz_sound: *const u16,
+                        hmod: *mut core::ffi::c_void,
+                        fdw_sound: u32,
+                    ) -> i32;
+                }
+                const SND_SYNC: u32 = 0x0000;
+                const SND_MEMORY: u32 = 0x0004;
+                const SND_NODEFAULT: u32 = 0x0002;
+                let ok = unsafe {
+                    PlaySoundW(
+                        wav.as_ptr().cast(),
+                        core::ptr::null_mut(),
+                        SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                    )
+                };
+                if ok == 0 {
+                    unsafe {
+                        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+                        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+                        MessageBeep(MB_ICONASTERISK);
+                    }
+                }
+            });
         }
     }
 }
 
-// Each test thread tracks its own requested sounds.
-#[cfg(test)]
+/// Synthesize a short, soft 16-bit mono PCM WAV notification chime scaled by
+/// `volume` (`0.0..=1.0`). Used on Windows where `MessageBeep` ignores volume.
+#[cfg(any(target_os = "windows", test))]
+fn synthesize_chime_wav(volume: f32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const DURATION_MS: u32 = 140;
+    const NUM_SAMPLES: usize = (SAMPLE_RATE * DURATION_MS / 1000) as usize;
+    const DATA_BYTES: u32 = (NUM_SAMPLES * 2) as u32;
+    const RIFF_SIZE: u32 = 36 + DATA_BYTES;
+
+    let vol = normalize_sound_volume(volume);
+    let mut buf = Vec::with_capacity(44 + DATA_BYTES as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&RIFF_SIZE.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    buf.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    buf.extend_from_slice(&2u16.to_le_bytes()); // block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&DATA_BYTES.to_le_bytes());
+
+    let peak = (i16::MAX as f32) * 0.35 * vol;
+    for i in 0..NUM_SAMPLES {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let progress = i as f32 / NUM_SAMPLES as f32;
+        let attack = (progress / 0.06).min(1.0);
+        let decay = (1.0 - progress).powi(2);
+        let env = attack * decay;
+        let wave = (2.0 * std::f32::consts::PI * 880.0 * t).sin() * 0.7
+            + (2.0 * std::f32::consts::PI * 1318.5 * t).sin() * 0.3;
+        let sample = (wave * env * peak)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    buf
+}
+
+// Each test thread tracks its own requested sounds (with volume).
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static TEST_SOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SOUND_VOLUMES: std::cell::RefCell<Option<Vec<f32>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scoped to one test thread; dropping it restores any previous capture.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestSoundCapture(Option<Vec<f32>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TestSoundCapture {
+    fn drop(&mut self) {
+        TEST_SOUND_VOLUMES.with(|slot| {
+            slot.replace(self.0.take());
+        });
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_test_sounds() -> TestSoundCapture {
+    TestSoundCapture(TEST_SOUND_VOLUMES.with(|slot| slot.replace(Some(Vec::new()))))
 }
 
 /// The count this test has caused since it last asked.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn take_test_sounds() -> usize {
-    TEST_SOUNDS.with(|count| count.replace(0))
+    take_test_sound_volumes().len()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_test_sound_volumes() -> Vec<f32> {
+    TEST_SOUND_VOLUMES.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
 }
 
 #[cfg(all(not(target_os = "macos"), not(test)))]
@@ -412,5 +551,43 @@ mod notification_tests {
         let out = sanitize_notification_text(&"账".repeat(200), 8);
         assert_eq!(out, format!("{}…", "账".repeat(8)));
         assert_eq!(sanitize_notification_text("short", 8), "short");
+    }
+
+    #[test]
+    fn sound_volume_mutes_at_zero_and_clamps_out_of_range() {
+        let _capture = capture_test_sounds();
+        let _ = take_test_sounds();
+
+        play_activity_sound_with_volume(0.0);
+        play_activity_sound_with_volume(-0.25);
+        assert_eq!(take_test_sound_volumes(), Vec::<f32>::new());
+        assert_eq!(take_test_sounds(), 0);
+
+        play_activity_sound_with_volume(0.45);
+        play_activity_sound_with_volume(1.8);
+        play_activity_sound_with_volume(f32::NAN);
+        assert_eq!(take_test_sound_volumes(), vec![0.45, 1.0, 1.0]);
+
+        play_activity_sound_with_volume(0.5);
+        play_activity_sound_with_volume(0.9);
+        assert_eq!(take_test_sounds(), 2);
+    }
+
+    #[test]
+    fn chime_wav_scales_amplitude_with_volume() {
+        let quiet = synthesize_chime_wav(0.25);
+        let loud = synthesize_chime_wav(1.0);
+        assert_eq!(&quiet[0..4], b"RIFF");
+        assert_eq!(&quiet[8..12], b"WAVE");
+        assert_eq!(quiet.len(), loud.len());
+        let peak = |wav: &[u8]| -> i32 {
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as i32)
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(peak(&quiet) > 0);
+        assert!(peak(&loud) > peak(&quiet) * 3);
     }
 }

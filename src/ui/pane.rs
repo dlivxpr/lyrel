@@ -1,15 +1,19 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
 use gpui_kit::{
-    App, Bounds, Focusable as _, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window, canvas,
-    div,
+    App, Bounds, Focusable as _, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
+    TestSupportExt as _, Window, canvas, div,
 };
 use gpui_kit::{Axis, Entity, InteractiveElement as _, prelude::*, px};
 
 use crate::ui::pending_pane::PendingPane;
 use lyrel_terminal::view::TerminalView;
+use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::pane_dim::{INACTIVE_DIM, LIFTED_DIM};
 
 const MIN_RATIO: f32 = 0.1;
@@ -118,10 +122,87 @@ impl Dir {
 pub(crate) struct PaneChrome {
     /// Fade every pane but the focused one.
     pub dim_inactive: bool,
+    /// Optional focused-pane border highlight color (with configured opacity).
+    pub active_edge_highlight: Option<Hsla>,
     pub app: gpui_kit::WeakEntity<crate::ui::app::LyrelApp>,
     /// The pane being dragged, drawn faded where it came from.
     pub lifted: Option<gpui_kit::EntityId>,
     pub drag: crate::ui::pane_drag::PaneDragState,
+    pub header_visibility: lyrel_core::core::config::PaneHeaderVisibility,
+    pub density: lyrel_core::core::config::PaneDensity,
+    pub fill_padding_with_program_colors: bool,
+    /// Pane whose header was temporarily revealed via `RevealPaneHeader`.
+    pub revealed_header: Option<gpui_kit::EntityId>,
+    /// Pane whose temporarily revealed header should receive focus this frame.
+    pub focus_revealed_header: Option<gpui_kit::EntityId>,
+}
+
+/// Floating indicator + explicit takeover action shown on a pane when this
+/// client is attached as a read-only observer (#569).
+fn render_observer_banner(
+    terminal: Entity<TerminalView>,
+    id: gpui_kit::EntityId,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let theme = cx.theme();
+    let take_target = terminal.clone();
+    div()
+        .id(("pane-observer-banner", id))
+        .test_support()
+        .absolute()
+        .top_2()
+        .right_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(t(L10nKey::PaneReadOnlyObserver))
+        .child(
+            Button::new(("pane-take-control", id))
+                .xsmall()
+                .primary()
+                .label(t(L10nKey::PaneTakeControl))
+                .on_click(move |_, _window, cx| {
+                    take_target.update(cx, |view, cx| view.take_control(cx));
+                }),
+        )
+        .into_any_element()
+}
+
+/// Resolves the focused-pane border color and opacity from config and the live
+/// theme, or `None` when Active Pane Edge Highlight is off.
+pub(crate) fn resolve_active_pane_edge_highlight(
+    cfg: &lyrel_ui_base::config::Config,
+    theme: &gpui_kit::component::Theme,
+) -> Option<Hsla> {
+    if !cfg.active_pane_edge_highlight {
+        return None;
+    }
+    let mut color = cfg
+        .active_pane_edge_color
+        .as_deref()
+        .and_then(lyrel_core::core::config::parse_hex_rgb)
+        .map(|(r, g, b)| {
+            Hsla::from(Rgba {
+                r: f32::from(r) / 255.,
+                g: f32::from(g) / 255.,
+                b: f32::from(b) / 255.,
+                a: 1.,
+            })
+        })
+        .unwrap_or(theme.drag_border);
+    color.a = cfg.active_pane_edge_opacity.clamp(
+        lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MIN,
+        lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MAX,
+    );
+    Some(color)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -760,6 +841,81 @@ impl<L: Clone> Pane<L> {
         out
     }
 
+    /// Like [`Self::leaf_rects`], collapsing subtrees whose leaves are all hidden
+    /// (matching `render_without`).
+    pub fn leaf_rects_without(&self, hidden: &impl Fn(&L) -> bool) -> Vec<(L, Rect)> {
+        let mut out = Vec::new();
+        self.collect_rects_without(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            hidden,
+            &mut out,
+        );
+        out
+    }
+
+    fn has_visible_leaf(&self, hidden: &impl Fn(&L) -> bool) -> bool {
+        match self {
+            Pane::Leaf(v) => !hidden(v),
+            Pane::Split { a, b, .. } => a.has_visible_leaf(hidden) || b.has_visible_leaf(hidden),
+            Pane::Empty => false,
+        }
+    }
+
+    fn collect_rects_without(
+        &self,
+        area: Rect,
+        hidden: &impl Fn(&L) -> bool,
+        out: &mut Vec<(L, Rect)>,
+    ) {
+        match self {
+            Pane::Leaf(v) if !hidden(v) => out.push((v.clone(), area)),
+            Pane::Split {
+                axis, a, b, ratio, ..
+            } => match (a.has_visible_leaf(hidden), b.has_visible_leaf(hidden)) {
+                (true, false) => a.collect_rects_without(area, hidden, out),
+                (false, true) => b.collect_rects_without(area, hidden, out),
+                (true, true) => {
+                    let r = ratio.get().clamp(MIN_RATIO, MAX_RATIO);
+                    match axis {
+                        Axis::Horizontal => {
+                            let aw = area.w * r;
+                            a.collect_rects_without(Rect { w: aw, ..area }, hidden, out);
+                            b.collect_rects_without(
+                                Rect {
+                                    x: area.x + aw,
+                                    w: area.w - aw,
+                                    ..area
+                                },
+                                hidden,
+                                out,
+                            );
+                        }
+                        Axis::Vertical => {
+                            let ah = area.h * r;
+                            a.collect_rects_without(Rect { h: ah, ..area }, hidden, out);
+                            b.collect_rects_without(
+                                Rect {
+                                    y: area.y + ah,
+                                    h: area.h - ah,
+                                    ..area
+                                },
+                                hidden,
+                                out,
+                            );
+                        }
+                    }
+                }
+                (false, false) => {}
+            },
+            _ => {}
+        }
+    }
+
     fn collect_rects(&self, area: Rect, out: &mut Vec<(L, Rect)>) {
         match self {
             Pane::Leaf(v) => out.push((v.clone(), area)),
@@ -1100,13 +1256,26 @@ impl Pane<PaneSlot> {
                         }
                     })
                     .when(grip, |d| {
-                        d.child(crate::ui::pane_drag::handle(
-                            v,
-                            &chrome.drag,
-                            &chrome.app,
-                            window,
-                            cx,
-                        ))
+                        d.child(crate::ui::pane_drag::handle(v, chrome, window, cx))
+                    })
+                    .when_some(
+                        v.terminal()
+                            .filter(|t| !t.read(cx).is_controlling())
+                            .cloned(),
+                        |d, terminal| d.child(render_observer_banner(terminal, id, cx)),
+                    )
+                    .when(focused, |d| {
+                        d.when_some(chrome.active_edge_highlight, |d, edge_color| {
+                            d.child(
+                                div()
+                                    .id(("active-pane-edge-highlight", id))
+                                    .test_support()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_2()
+                                    .border_color(edge_color),
+                            )
+                        })
                     })
                     .into_any_element()
             }

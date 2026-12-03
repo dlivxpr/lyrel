@@ -185,6 +185,7 @@ fn pane_split_builds_the_split_and_spawns_the_new_shell() {
                     shell: None,
                 },
                 first: false,
+                focus: false,
             },
         ],
         "the new pane inherits the split pane's cwd"

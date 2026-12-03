@@ -412,19 +412,48 @@ async fn wait_for_window(cx: &mut AsyncApp) -> Option<AnyWindowHandle> {
     None
 }
 
-fn prompt_update(update: &AvailableUpdate, generation: u64, window: &mut Window, cx: &mut App) {
+/// Target desktop platform whose session consequence the pre-install update
+/// prompt describes (#566).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdatePromptPlatform {
+    Windows,
+    MacOs,
+}
+
+impl UpdatePromptPlatform {
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "windows") {
+        Self::Windows
+    } else {
+        Self::MacOs
+    };
+}
+
+/// Pure, platform-accurate pre-install update prompt content.
+#[derive(Debug)]
+pub(crate) struct UpdatePromptContent {
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) buttons: Vec<gpui_kit::PromptButton>,
+    pub(crate) offered_next_launch: bool,
+}
+
+pub(crate) fn build_update_prompt_content(
+    platform: UpdatePromptPlatform,
+    update: &AvailableUpdate,
+    offer_next_launch: bool,
+) -> UpdatePromptContent {
     let hint = update
         .install_hint
         .as_ref()
         .map(localized_update_install_hint);
     let detail = if update.installable {
         // Windows cannot replace a running daemon's image, so its install path
-        // stops the background service — the promise that panes survive is
-        // only true where the daemon really does keep running (macOS).
-        let detail_key = if cfg!(target_os = "windows") {
-            L10nKey::UpdateDialogDetailWindows
-        } else {
-            L10nKey::UpdateDialogDetail
+        // stops the background service and ends running processes. macOS keeps
+        // sessions alive when the protocol is compatible, and asks whether to
+        // keep or restart the server when incompatible (#566).
+        let detail_key = match platform {
+            UpdatePromptPlatform::Windows => L10nKey::UpdateDialogDetailWindows,
+            UpdatePromptPlatform::MacOs => L10nKey::UpdateDialogDetail,
         };
         let base = t_fmt(
             detail_key,
@@ -458,19 +487,18 @@ fn prompt_update(update: &AvailableUpdate, generation: u64, window: &mut Window,
             ],
         )
     };
+    let offered_next_launch = offer_next_launch && update.installable && !update.needs_elevation();
     // "Later" is the cancel answer: it takes Escape, and a closed window or a
     // dropped channel falls through to it too, so the outcome nobody chose is
-    // always the one that changes nothing. Skipping a version is a decision
-    // people should have to reach for — it lives in Settings, not one stray
-    // keystroke away.
+    // always the one that changes nothing.
     let buttons: Vec<gpui_kit::PromptButton> = if update.installable {
         let mut buttons = vec![gpui_kit::PromptButton::ok(t(
-            L10nKey::SettingsUpdateAndRelaunch,
+            L10nKey::SettingsUpdateInstallNow,
         ))];
         // An unattended next-launch install is a promise an elevation-needing
         // package cannot keep: nobody is there to answer UAC before the first
         // window (#504). The only honest offer is "now".
-        if !update.needs_elevation() {
+        if offered_next_launch {
             buttons.push(gpui_kit::PromptButton::ok(t(
                 L10nKey::UpdateDialogNextLaunch,
             )));
@@ -485,19 +513,32 @@ fn prompt_update(update: &AvailableUpdate, generation: u64, window: &mut Window,
             gpui_kit::PromptButton::cancel(t(L10nKey::UpdateDialogLater)),
         ]
     };
+    UpdatePromptContent {
+        title: t(L10nKey::UpdateDialogTitle).to_string(),
+        detail,
+        buttons,
+        offered_next_launch,
+    }
+}
+
+pub(crate) fn prompt_update(
+    update: &AvailableUpdate,
+    generation: u64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let content = build_update_prompt_content(UpdatePromptPlatform::CURRENT, update, true);
     let answer = window.prompt(
         PromptLevel::Info,
-        t(L10nKey::UpdateDialogTitle),
-        Some(&detail),
-        &buttons,
+        &content.title,
+        Some(&content.detail),
+        &content.buttons,
         cx,
     );
     let update = update.clone();
+    let offered_next_launch = content.offered_next_launch;
     cx.spawn(async move |cx| {
         let installable = update.installable;
-        // With elevation in play, button 1 *is* "Later" — only a layout that
-        // offered "next launch" may treat index 1 as that answer.
-        let offered_next_launch = installable && !update.needs_elevation();
         let answer = answer.await;
         cx.update(|cx| {
             if !check_is_current(cx, generation) {
@@ -510,6 +551,51 @@ fn prompt_update(update: &AvailableUpdate, generation: u64, window: &mut Window,
                 _ => remind_later(),
             }
         });
+    })
+    .detach();
+}
+
+/// Shows the platform-accurate pre-install confirmation prompt before
+/// installing an available or staged update from Settings (#566).
+///
+/// Postponing (`Later`, Escape, or closing the window) never installs or
+/// restarts. Non-installable updates open the release page directly.
+pub fn confirm_install_available(window: &mut Window, cx: &mut App) {
+    let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
+    let offer = if let Some(pending) = status
+        .ready
+        .as_ref()
+        .filter(|p| p.is_usable() && is_update_available(&p.version, current_version()))
+    {
+        AvailableUpdate {
+            version: pending.version.clone(),
+            installable: true,
+            install_hint: None,
+            #[cfg(target_os = "windows")]
+            needs_elevation: pending.needs_elevation,
+            asset: None,
+        }
+    } else if let Some(update) = status.available.clone() {
+        if !update.installable {
+            open_releases_page();
+            return;
+        }
+        update
+    } else {
+        return;
+    };
+    let content = build_update_prompt_content(UpdatePromptPlatform::CURRENT, &offer, false);
+    let answer = window.prompt(
+        PromptLevel::Info,
+        &content.title,
+        Some(&content.detail),
+        &content.buttons,
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if matches!(answer.await, Ok(0)) {
+            cx.update(install_available);
+        }
     })
     .detach();
 }
@@ -3673,5 +3759,146 @@ mod tests {
         let mut short = plan(true, Some(&digest));
         short.rest.truncate(6);
         assert!(short.elevated_plan().is_none());
+    }
+
+    #[test]
+    fn update_prompt_copy_matches_windows_and_macos_session_consequences() {
+        use lyrel_ui_base::i18n::alias_translations;
+
+        let update = AvailableUpdate {
+            version: "27.0.0".into(),
+            installable: true,
+            install_hint: None,
+            #[cfg(target_os = "windows")]
+            needs_elevation: false,
+            asset: None,
+        };
+
+        // Windows prompt content explicitly states running processes will end
+        // and offers Install and restart vs Later (postpone).
+        let win = build_update_prompt_content(UpdatePromptPlatform::Windows, &update, false);
+        assert!(win.detail.contains("27.0.0"));
+        assert_eq!(win.buttons.len(), 2);
+        assert_eq!(win.buttons[0].label(), t(L10nKey::SettingsUpdateInstallNow));
+        assert_eq!(win.buttons[1].label(), t(L10nKey::UpdateDialogLater));
+
+        let all_locales = |key: L10nKey| {
+            let mut texts = vec![t(key)];
+            texts.extend(alias_translations(key));
+            texts
+        };
+
+        // Verify both English and Chinese strings without mutating global locale.
+        let win_all = all_locales(L10nKey::UpdateDialogDetailWindows);
+        assert!(
+            win_all
+                .iter()
+                .any(|s| s.contains("running processes") && s.contains("will end")),
+            "Windows EN update prompt must state running processes will end: {win_all:?}"
+        );
+        assert!(
+            win_all
+                .iter()
+                .any(|s| s.contains("进程") && s.contains("结束")),
+            "Windows ZH update prompt must state running processes will end: {win_all:?}"
+        );
+
+        let mac = build_update_prompt_content(UpdatePromptPlatform::MacOs, &update, false);
+        assert!(mac.detail.contains("27.0.0"));
+        assert_eq!(mac.buttons.len(), 2);
+        assert_eq!(mac.buttons[0].label(), t(L10nKey::SettingsUpdateInstallNow));
+        assert_eq!(mac.buttons[1].label(), t(L10nKey::UpdateDialogLater));
+
+        let mac_all = all_locales(L10nKey::UpdateDialogDetail);
+        assert!(
+            mac_all.iter().any(|s| {
+                s.contains("compatible")
+                    && s.contains("incompatible")
+                    && s.contains("keep or restart")
+            }),
+            "macOS EN update prompt must state compatible/incompatible server consequence: {mac_all:?}"
+        );
+        assert!(
+            mac_all.iter().any(|s| {
+                s.contains("兼容")
+                    && s.contains("不兼容")
+                    && s.contains("保留")
+                    && s.contains("重启")
+            }),
+            "macOS ZH update prompt must state compatible/incompatible server consequence: {mac_all:?}"
+        );
+
+        let install_all = all_locales(L10nKey::SettingsUpdateInstallNow);
+        assert!(install_all.contains(&"Install and restart"));
+        assert!(install_all.contains(&"安装并重启"));
+    }
+
+    #[gpui_kit::test]
+    fn whole_window_update_prompt_postpone_and_blur_never_install(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = UPDATE_STATE_LOCK.lock().unwrap();
+        let (_app, mut vcx) = crate::ui::app::test_window::harness(cx);
+
+        let state_path = UpdateState::path().expect("config dir pinned");
+        let _ = std::fs::remove_file(&state_path);
+
+        let available = AvailableUpdate {
+            version: "27.0.0".into(),
+            installable: true,
+            install_hint: None,
+            #[cfg(target_os = "windows")]
+            needs_elevation: false,
+            asset: None,
+        };
+        let generation = vcx.update(|_window, cx| {
+            update_status(cx, |status| {
+                status.available = Some(available.clone());
+                status.phase = UpdatePhase::Idle;
+                status.check_generation += 1;
+            });
+            cx.global::<UpdateStatus>().check_generation
+        });
+
+        // 1. Settings pre-install prompt: postponing ("Later") must NOT install.
+        vcx.update(|window, cx| confirm_install_available(window, cx));
+        assert!(
+            vcx.has_pending_prompt(),
+            "confirm_install_available must open a pre-install prompt"
+        );
+        vcx.simulate_prompt_answer(t(L10nKey::UpdateDialogLater));
+        vcx.run_until_parked();
+        vcx.update(|_window, cx| {
+            assert_eq!(cx.global::<UpdateStatus>().phase, UpdatePhase::Idle);
+        });
+        assert!(UpdateState::load().pending.is_none());
+
+        // 2. Update-available dialog: postponing ("Later") records remind_after and does NOT install.
+        vcx.update(|window, cx| prompt_update(&available, generation, window, cx));
+        assert!(vcx.has_pending_prompt());
+        vcx.simulate_prompt_answer(t(L10nKey::UpdateDialogLater));
+        vcx.run_until_parked();
+        vcx.update(|_window, cx| {
+            assert_eq!(cx.global::<UpdateStatus>().phase, UpdatePhase::Idle);
+        });
+        let saved = UpdateState::load();
+        assert!(saved.pending.is_none());
+        assert!(
+            saved.remind_after.is_some(),
+            "postponing must set remind_after instead of installing"
+        );
+
+        // 3. Window blur / idle never triggers install or restart.
+        vcx.update(|window, cx| window.blur(cx));
+        vcx.run_until_parked();
+        vcx.update(|_window, cx| {
+            assert_eq!(
+                cx.global::<UpdateStatus>().phase,
+                UpdatePhase::Idle,
+                "blur/idle must never trigger update installation"
+            );
+        });
+
+        let _ = std::fs::remove_file(&state_path);
     }
 }

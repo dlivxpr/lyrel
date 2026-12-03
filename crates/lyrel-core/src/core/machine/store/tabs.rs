@@ -24,6 +24,18 @@ impl MachineStore {
         id: Option<TabId>,
         origin: Option<SubscriberId>,
     ) -> io::Result<Tab> {
+        self.tab_create_with_focus(workspace, at, pane, id, true, origin)
+    }
+
+    pub fn tab_create_with_focus(
+        &self,
+        workspace: WorkspaceId,
+        at: Option<usize>,
+        pane: PaneSeed,
+        id: Option<TabId>,
+        focus: bool,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<Tab> {
         let live = self.seed_is_live(pane.pane);
         self.mutate(origin, |m| {
             if let Some(id) = id
@@ -41,16 +53,22 @@ impl MachineStore {
             }
             let tab = tab;
             let at = at.unwrap_or(ws.tabs.len()).min(ws.tabs.len());
+            let should_activate = focus || ws.active_tab.is_none();
             ws.tabs.insert(at, tab.clone());
-            ws.active_tab = Some(tab.id);
-            let active = tab.id;
-            Ok((
-                tab.clone(),
-                vec![
-                    (workspace, LayoutDelta::TabCreated { at, tab }),
-                    (workspace, LayoutDelta::ActiveTabChanged { tab: active }),
-                ],
-            ))
+            let mut deltas = vec![(
+                workspace,
+                LayoutDelta::TabCreated {
+                    at,
+                    tab: tab.clone(),
+                    focus,
+                },
+            )];
+            if should_activate {
+                let active = tab.id;
+                ws.active_tab = Some(active);
+                deltas.push((workspace, LayoutDelta::ActiveTabChanged { tab: active }));
+            }
+            Ok((tab, deltas))
         })
     }
 
@@ -280,6 +298,7 @@ impl MachineStore {
                     LayoutDelta::TabCreated {
                         at,
                         tab: restored.clone(),
+                        focus: true,
                     },
                 ),
                 (workspace, LayoutDelta::ActiveTabChanged { tab }),
@@ -365,6 +384,90 @@ impl MachineStore {
         })
     }
 
+    /// Atomically transfer `tab` from workspace `from` to workspace `to` on the
+    /// same machine, keeping every pane record and running process intact.
+    ///
+    /// Workspace-scoped sidebar group membership is cleared because `GroupId`s
+    /// belong to the source workspace. Emits `TabClosed` (plus `ActiveTabChanged`
+    /// if healed) on `from` and `TabCreated` + `ActiveTabChanged` on `to`.
+    pub fn tab_move_to_workspace(
+        &self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        tab: TabId,
+        at: Option<usize>,
+        origin: Option<SubscriberId>,
+    ) -> io::Result<Tab> {
+        if from == to {
+            return Err(refuse("cannot move a tab to the same workspace"));
+        }
+        self.mutate(origin, |m| {
+            let from_idx = m
+                .workspaces
+                .iter()
+                .position(|w| w.id == from)
+                .ok_or_else(|| not_found(format!("no workspace {from} on this machine")))?;
+            let to_idx = m
+                .workspaces
+                .iter()
+                .position(|w| w.id == to)
+                .ok_or_else(|| not_found(format!("no workspace {to} on this machine")))?;
+            if m.workspaces[from_idx].foreign_view.is_some()
+                || m.workspaces[to_idx].foreign_view.is_some()
+            {
+                return Err(refuse(
+                    "cannot transfer tabs across foreign-view sidecar workspaces",
+                ));
+            }
+            if m.workspaces[to_idx].tabs.iter().any(|t| t.id == tab) {
+                return Err(refuse(format!(
+                    "target workspace {to} already contains tab {tab}"
+                )));
+            }
+            let tab_idx = m.workspaces[from_idx]
+                .tabs
+                .iter()
+                .position(|t| t.id == tab)
+                .ok_or_else(|| not_found(format!("workspace {from} has no tab {tab}")))?;
+
+            let mut moved = m.workspaces[from_idx].tabs.remove(tab_idx);
+            m.workspaces[from_idx].accepted_reopen = m.workspaces[from_idx]
+                .accepted_reopen
+                .filter(|receipt| receipt.tab != tab);
+            let healed_active = heal_active_tab(&mut m.workspaces[from_idx], tab_idx);
+
+            // Sidebar groups are workspace-scoped; clear pinned group ID.
+            moved.group = None;
+
+            let insert_at = at
+                .unwrap_or(m.workspaces[to_idx].tabs.len())
+                .min(m.workspaces[to_idx].tabs.len());
+            m.workspaces[to_idx].tabs.insert(insert_at, moved.clone());
+            m.workspaces[to_idx].active_tab = Some(moved.id);
+
+            let mut deltas = vec![(
+                from,
+                LayoutDelta::TabClosed {
+                    tab,
+                    reason: TabCloseReason::Explicit,
+                },
+            )];
+            if let Some(active) = healed_active {
+                deltas.push((from, LayoutDelta::ActiveTabChanged { tab: active }));
+            }
+            deltas.push((
+                to,
+                LayoutDelta::TabCreated {
+                    at: insert_at,
+                    tab: moved.clone(),
+                    focus: true,
+                },
+            ));
+            deltas.push((to, LayoutDelta::ActiveTabChanged { tab: moved.id }));
+            Ok((moved, deltas))
+        })
+    }
+
     /// Put a tab to sleep, or mark it awake again. Answers the panes the tab
     /// holds, which for a tab going to sleep are the ones whoever asked is now
     /// expected to stop — see [`ControlRequest::TabSetHibernated`].
@@ -380,6 +483,49 @@ impl MachineStore {
     /// it — it reads the same tab back, minus a field it does not know.
     ///
     /// [`ControlRequest::TabSetHibernated`]: crate::daemon::control::ControlRequest::TabSetHibernated
+    /// Read a tab's current pane IDs and hibernation flag without mutating the
+    /// tree. Used by phase 1 of two-phase hibernation to save every pane's
+    /// history before marking the tab asleep or stopping any process.
+    pub fn tab_hibernation_panes(
+        &self,
+        workspace: WorkspaceId,
+        tab: TabId,
+    ) -> io::Result<(Vec<u64>, bool)> {
+        let m = self.machine();
+        let ws = m
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace not found"))?;
+        let t = ws
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tab not found"))?;
+        Ok((t.root.pane_ids(), t.hibernated))
+    }
+
+    /// Read every non-hibernated tab in `workspace` together with its pane IDs.
+    /// Used by `ControlRequest::WorkspaceStop` to stop every shell in a
+    /// workspace while keeping its layout intact (#558).
+    pub fn workspace_active_tabs(
+        &self,
+        workspace: WorkspaceId,
+    ) -> io::Result<Vec<(TabId, Vec<u64>)>> {
+        let m = self.machine();
+        let ws = m
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace)
+            .ok_or_else(|| not_found(format!("no workspace {workspace} on this machine")))?;
+        Ok(ws
+            .tabs
+            .iter()
+            .filter(|t| !t.hibernated)
+            .map(|t| (t.id, t.root.pane_ids()))
+            .collect())
+    }
+
     pub fn tab_set_hibernated(
         &self,
         workspace: WorkspaceId,
@@ -397,6 +543,7 @@ impl MachineStore {
             let delta = LayoutDelta::TabRestructured {
                 tab: Box::new(t.clone()),
                 pane: None,
+                focus: false,
             };
             Ok((panes, vec![(workspace, delta)]))
         })

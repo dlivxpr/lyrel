@@ -1891,8 +1891,18 @@ impl LyrelApp {
         if sw.renaming.is_some() {
             return;
         }
+        let composing = sw.query.read(cx).is_composing();
         let column = sw.column;
         let layout = self.switcher_layout(cx);
+        if let Some(dir) = lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, composing, cx)
+        {
+            cx.stop_propagation();
+            match column {
+                Column::Left => self.switcher_step_left(&layout, dir.is_down(), window, cx),
+                Column::Right => self.switcher_step_right(&layout, dir.is_down(), window, cx),
+            }
+            return;
+        }
         match key_intent(key, mods, cx) {
             // Escape already returned above; closing again is harmless and
             // beats a panic in the render path if that ever stops being true.
@@ -1941,15 +1951,34 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (open, sel, n) = {
+        let (open, sel, n, host_composing) = {
             let Some(sw) = self.switcher.as_ref() else {
                 return;
             };
             let Page::Create(form) = &sw.page else {
                 return;
             };
-            (form.open, form.sel, self.form_items(form, cx).len())
+            (
+                form.open,
+                form.sel,
+                self.form_items(form, cx).len(),
+                form.host.read(cx).is_composing(),
+            )
         };
+        if open
+            && n > 0
+            && let Some(dir) =
+                lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, host_composing, cx)
+        {
+            cx.stop_propagation();
+            if let Some(sw) = self.switcher.as_mut()
+                && let Page::Create(form) = &mut sw.page
+            {
+                form.sel = step(sel.min(n - 1), n, dir.is_down());
+            }
+            cx.notify();
+            return;
+        }
         let (key, mods) = (ev.keystroke.key.as_str(), ev.keystroke.modifiers);
         let bare = !mods.alt && !mods.function && !mods.control && !mods.secondary(cx);
         match key {
@@ -5638,6 +5667,72 @@ mod key_tests {
             true => assert_eq!(glyph, "⌘"),
             false => assert_eq!(glyph, "Ctrl"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_jk_navigation_in_switcher_honors_setting_and_ime(cx: &mut gpui_kit::TestAppContext) {
+        use crate::ui::app::LyrelApp;
+        use gpui_kit::{Entity, EntityInputHandler as _};
+        use lyrel_ui_base::config::Config;
+        use lyrel_ui_base::session::{WindowView, WindowViews, WorkspaceStore};
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        let _lock = Config::lock_config_file();
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+
+        // Install two local workspaces so the Switcher list has at least two rows.
+        vcx.update(|_, cx| {
+            let mut first = WindowView::default();
+            first.label = Some("first-ws".into());
+            let mut second = WindowView::default();
+            second.label = Some("second-ws".into());
+            let active = Some(first.id);
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![first, second],
+                    active,
+                },
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.toggle_switcher(window, cx);
+        });
+        vcx.run_until_parked();
+
+        let left_sel = |app: &Entity<LyrelApp>, vcx: &mut gpui_kit::VisualTestContext| {
+            app.read_with(vcx, |app, _| app.switcher.as_ref().map(|sw| sw.left_sel))
+        };
+        let initial = left_sel(&app, &mut vcx).expect("switcher open");
+
+        // Default OFF: Ctrl+J does not move selection.
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert_eq!(left_sel(&app, &mut vcx), Some(initial));
+
+        // Enabled ON: Ctrl+J moves down, Ctrl+K moves up.
+        vcx.update(|_, cx| cx.global_mut::<Config>().picker_ctrl_jk_navigation = true);
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        let after_down = left_sel(&app, &mut vcx).expect("selection after Ctrl+J");
+        assert_ne!(after_down, initial);
+
+        vcx.simulate_keystrokes("ctrl-k");
+        vcx.run_until_parked();
+        assert_eq!(left_sel(&app, &mut vcx), Some(initial));
+
+        // Active IME composition on the switcher query suppresses Ctrl+J.
+        let query = app.read_with(&vcx, |app, _| {
+            app.switcher.as_ref().expect("switcher open").query.clone()
+        });
+        query.update_in(&mut vcx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        vcx.run_until_parked();
+        let before_ime = left_sel(&app, &mut vcx);
+        vcx.simulate_keystrokes("ctrl-j");
+        vcx.run_until_parked();
+        assert_eq!(left_sel(&app, &mut vcx), before_ime);
     }
 }
 

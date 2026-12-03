@@ -1,3 +1,4 @@
+pub mod browser_handoff;
 #[cfg(windows)]
 pub(crate) mod conpty;
 pub mod duplex;
@@ -21,6 +22,7 @@ pub mod remote_link;
 /// Disclaiming the launcher's privacy attribution at startup (#909).
 #[cfg(target_os = "macos")]
 pub mod responsibility;
+pub(crate) mod resume;
 pub mod router;
 pub mod scrollback;
 pub mod server;
@@ -45,4 +47,6 @@ pub(crate) mod winproc;
 pub(crate) use lyrel_protocol::daemon::DETECTED_SHELL_ENV;
 #[cfg(windows)]
 pub use lyrel_protocol::daemon::update_guard;
-pub use lyrel_protocol::daemon::{control, pidfile, protocol, singleton, spawn, transport};
+pub use lyrel_protocol::daemon::{
+    control, diagnostics, pidfile, protocol, singleton, spawn, transport,
+};

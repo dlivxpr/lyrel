@@ -336,7 +336,8 @@ fn an_incoming_geometry_update_does_not_take_over_a_local_gesture_or_focus(
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(remote),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx

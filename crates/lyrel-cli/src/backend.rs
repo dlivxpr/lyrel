@@ -28,6 +28,9 @@ pub struct RunSpec {
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub keep: bool,
+    /// When true (e.g. `--json`), child output streams to stderr so stdout
+    /// remains exclusively the structured JSON result (#558).
+    pub stream_to_stderr: bool,
 }
 
 pub trait Backend {
@@ -56,6 +59,15 @@ pub trait Backend {
     /// when `-m <machine>` is set.
     fn host(&mut self) -> Result<SharedHost>;
 
+    /// A [`lyrel_protocol::host::Host`] targeting `machine` (`None` = local
+    /// machine, `Some(name)` = routed `ControlHost` over the local server's
+    /// link to `name`).
+    fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost>;
+
+    /// Re-establish a fresh [`lyrel_protocol::host::Host`] for `machine`
+    /// (used for post-reconnect verification after an ambiguous commit).
+    fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost>;
+
     /// Every pane the server is actually running, straight from its registry —
     /// including ones no workspace tree references. The machine tree cannot see
     /// those, so this is the only way an orphan becomes visible.
@@ -68,6 +80,10 @@ pub trait Backend {
     fn run_spawn(&mut self, spec: RunSpec) -> Result<u64>;
 
     fn run_wait(&mut self) -> Result<Option<i32>>;
+
+    /// Detach from the spawned command without waiting for exit or killing it
+    /// (used by `lyrel run --wait=false`).
+    fn run_detach(&mut self) -> Result<()>;
 
     /// Type `line` at the pane's shell prompt and follow the pane until its
     /// prompt comes back, the deadline passes, or it exits. Refuses — sending
@@ -92,6 +108,17 @@ pub trait Backend {
     /// Ask a connected local desktop GUI to open a workspace created on the
     /// remote machine (`-m <machine> new --open`).
     fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool>;
+
+    /// Ensure a temporary loopback forward on `pane` when the pane is a native
+    /// SSH session. Returns `Ok(Some(local_port))` when a loopback forward was
+    /// established, or `Ok(None)` when the pane does not use native SSH
+    /// loopback forwarding.
+    fn ensure_loopback_forward(
+        &mut self,
+        pane: u64,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<Option<u16>>;
 }
 
 #[cfg(test)]
@@ -131,13 +158,23 @@ pub mod mock {
         pub kill_failures: Vec<u64>,
         pub runs: Vec<RunSpec>,
         pub run_exit: Option<i32>,
+        pub run_detached: usize,
         pub events: Vec<ControlEvent>,
         /// Set to make `hello` fail — doctor's unreachable-server branch.
         pub unreachable: bool,
         /// Whether `hello().features` advertises `feature::PREVIEW_HTML`.
         pub preview_html_supported: bool,
+        /// Whether `hello().features` advertises `feature::BROWSER_HANDOFF`.
+        pub browser_handoff_supported: bool,
+        pub loopback_forward_calls: Vec<(u64, String, u16)>,
+        pub loopback_forward_port: Option<u16>,
+        /// Whether `hello().features` advertises `feature::WORKSPACE_STOP`.
+        pub workspace_stop_supported: bool,
+        /// Whether `hello().features` advertises `feature::MACHINE_LINK`.
+        pub machine_link_supported: bool,
         pub hello_separator: char,
         pub hello_home: String,
+        pub hello_override: Option<ControlHelloOk>,
         pub execs: Vec<(u64, Vec<u8>, Option<std::time::Duration>)>,
         pub exec_run: ExecRun,
         pub remote_restarts: usize,
@@ -148,6 +185,9 @@ pub mod mock {
         pub local_gui_opens: Vec<WorkspaceId>,
         pub local_gui_open_result: bool,
         pub host: Option<SharedHost>,
+        pub machine_hosts: std::collections::HashMap<Option<String>, SharedHost>,
+        pub reconnect_hosts:
+            std::collections::HashMap<Option<String>, VecDeque<Result<SharedHost, String>>>,
     }
 
     impl Default for MockBackend {
@@ -170,11 +210,18 @@ pub mod mock {
                 kill_failures: Vec::new(),
                 runs: Vec::new(),
                 run_exit: Some(0),
+                run_detached: 0,
                 events: Vec::new(),
                 unreachable: false,
                 preview_html_supported: true,
+                browser_handoff_supported: true,
+                loopback_forward_calls: Vec::new(),
+                loopback_forward_port: None,
+                workspace_stop_supported: true,
+                machine_link_supported: true,
                 hello_separator: '\\',
                 hello_home: "C:\\Users\\mock".into(),
+                hello_override: None,
                 execs: Vec::new(),
                 exec_run: ExecRun {
                     end: ExecEnd::Finished {
@@ -198,6 +245,8 @@ pub mod mock {
                 local_gui_opens: Vec::new(),
                 local_gui_open_result: true,
                 host: None,
+                machine_hosts: std::collections::HashMap::new(),
+                reconnect_hosts: std::collections::HashMap::new(),
             }
         }
     }
@@ -225,9 +274,21 @@ pub mod mock {
             if self.unreachable {
                 anyhow::bail!("connect: no server is listening");
             }
+            if let Some(hello) = &self.hello_override {
+                return Ok(hello.clone());
+            }
             let mut features = vec![feature::CONTROL.into(), feature::MACHINE_TREE.into()];
             if self.preview_html_supported {
                 features.push(feature::PREVIEW_HTML.into());
+            }
+            if self.browser_handoff_supported {
+                features.push(feature::BROWSER_HANDOFF.into());
+            }
+            if self.workspace_stop_supported {
+                features.push(feature::WORKSPACE_STOP.into());
+            }
+            if self.machine_link_supported {
+                features.push(feature::MACHINE_LINK.into());
             }
             Ok(ControlHelloOk {
                 control_version: CONTROL_VERSION,
@@ -239,6 +300,7 @@ pub mod mock {
                 agent_environment: None,
                 features,
                 instance: "mock-instance".into(),
+                started_at: None,
             })
         }
 
@@ -280,6 +342,30 @@ pub mod mock {
                 .unwrap_or_else(|| lyrel_protocol::host::local::LocalHost::new()))
         }
 
+        fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+            let key = machine.map(str::to_string);
+            if let Some(h) = self.machine_hosts.get(&key) {
+                return Ok(h.clone());
+            }
+            if machine.is_none() {
+                return self.host();
+            }
+            anyhow::bail!(
+                "no mock host configured for machine '{}'",
+                machine.unwrap_or_default()
+            )
+        }
+
+        fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+            let key = machine.map(str::to_string);
+            if let Some(queue) = self.reconnect_hosts.get_mut(&key)
+                && let Some(next) = queue.pop_front()
+            {
+                return next.map_err(|msg| anyhow::anyhow!("{msg}"));
+            }
+            self.host_for_machine(machine)
+        }
+
         fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {
             Ok(self.registry.clone())
         }
@@ -301,6 +387,11 @@ pub mod mock {
 
         fn run_wait(&mut self) -> Result<Option<i32>> {
             Ok(self.run_exit)
+        }
+
+        fn run_detach(&mut self) -> Result<()> {
+            self.run_detached += 1;
+            Ok(())
         }
 
         fn exec(
@@ -346,6 +437,17 @@ pub mod mock {
         fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool> {
             self.local_gui_opens.push(workspace);
             Ok(self.local_gui_open_result)
+        }
+
+        fn ensure_loopback_forward(
+            &mut self,
+            pane: u64,
+            remote_host: &str,
+            remote_port: u16,
+        ) -> Result<Option<u16>> {
+            self.loopback_forward_calls
+                .push((pane, remote_host.to_string(), remote_port));
+            Ok(self.loopback_forward_port)
         }
     }
 }

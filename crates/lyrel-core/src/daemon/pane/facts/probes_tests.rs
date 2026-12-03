@@ -536,7 +536,15 @@ fn reader_gates_indirect_media_before_first_ssh_bytes_and_restores_local_queries
                 same_group,
                 false,
             );
-            assert_eq!(replies, b"\x1b_Gi=1;OK\x1b\\\x1b_Gi=2;ENOTSUPPORTED:Host-local transfer unavailable\x1b\\\x1b_Gi=3;ENOTSUPPORTED:Host-local transfer unavailable\x1b\\\x1b_Gi=4;OK\x1b\\", "same_group={same_group}, split={cut}");
+            let nested = crate::core::kitty_graphics::MediaLocality::NestedSsh
+                .kitty_status()
+                .unwrap();
+            assert_eq!(
+                replies,
+                format!("\x1b_Gi=1;OK\x1b\\\x1b_Gi=2;{nested}\x1b\\\x1b_Gi=3;{nested}\x1b\\\x1b_Gi=4;OK\x1b\\")
+                    .into_bytes(),
+                "same_group={same_group}, split={cut}"
+            );
         }
     }
     let split = (name.len() / 8) * 4;
@@ -558,13 +566,208 @@ fn reader_gates_indirect_media_before_first_ssh_bytes_and_restores_local_queries
             same_group,
             unknown,
         );
+        let expected_reason = if unknown {
+            crate::core::kitty_graphics::MediaLocality::Unverifiable
+        } else {
+            crate::core::kitty_graphics::MediaLocality::NestedSsh
+        }
+        .kitty_status()
+        .unwrap();
         assert_eq!(
             replies,
-            b"\x1b_Gi=9;ENOTSUPPORTED:Host-local transfer unavailable\x1b\\\x1b_Gi=4;OK\x1b\\",
+            format!("\x1b_Gi=9;{expected_reason}\x1b\\\x1b_Gi=4;OK\x1b\\").into_bytes(),
             "a pending transfer that crossed remote/unknown cannot become local again: same_group={same_group}, unknown={unknown}"
         );
     }
     assert!(path.exists(), "query does not delete a plain file");
+}
+
+#[test]
+fn unverifiable_indirect_media_refuses_without_touching_desktop_and_notifies_client() {
+    use crate::core::kitty_graphics::MediaLocality;
+    use base64::Engine as _;
+
+    struct OneChunk(Option<Vec<u8>>);
+    impl Read for OneChunk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.0.take() else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+    struct Replies(Arc<Mutex<Vec<u8>>>);
+    impl Write for Replies {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Use the `tty-graphics-protocol-` marker with `t=t` so any accidental
+    // local desktop resolution would unlink the sentinel file.
+    let sentinel = dir
+        .path()
+        .join("tty-graphics-protocol-desktop-sentinel.rgba");
+    std::fs::write(&sentinel, [91, 72, 53, 255]).unwrap();
+    let encoded_path = base64::engine::general_purpose::STANDARD.encode(sentinel.to_str().unwrap());
+    let encoded_shm = base64::engine::general_purpose::STANDARD.encode("/lyrel-unverified-shm");
+
+    struct Case {
+        label: &'static str,
+        managed_native_ssh: bool,
+        probes: fn() -> ForegroundProbes,
+        expected: MediaLocality,
+    }
+
+    let cases = [
+        Case {
+            label: "plain_native_ssh",
+            managed_native_ssh: true,
+            probes: || ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: |_| Some(true),
+            },
+            expected: MediaLocality::PlainSsh,
+        },
+        Case {
+            label: "nested_ssh",
+            managed_native_ssh: false,
+            probes: || ForegroundProbes {
+                group: Box::new(|| Some(10)),
+                remote: Box::new(|| {
+                    Some(RemoteContext {
+                        kind: RemoteKind::Ssh,
+                        argv: vec!["ssh".into(), "far-host".into()],
+                        target: "far-host".into(),
+                    })
+                }),
+                agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: |_| Some(true),
+            },
+            expected: MediaLocality::NestedSsh,
+        },
+        Case {
+            label: "namespace_bridge",
+            managed_native_ssh: false,
+            probes: || ForegroundProbes {
+                group: Box::new(|| Some(10)),
+                remote: Box::new(|| None),
+                agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: |_| Some(false),
+            },
+            expected: MediaLocality::NamespaceBridge,
+        },
+        Case {
+            label: "unverifiable_group",
+            managed_native_ssh: false,
+            probes: || ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| crate::daemon::pane::facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: |_| Some(true),
+            },
+            expected: MediaLocality::Unverifiable,
+        },
+    ];
+
+    for case in cases {
+        for (medium, payload, quiet) in [
+            ('f', encoded_path.as_str(), 0),
+            ('t', encoded_path.as_str(), 2),
+            ('s', encoded_shm.as_str(), 0),
+        ] {
+            let mut st = test_state(true);
+            if case.managed_native_ssh {
+                st.facts = PaneFacts::new(
+                    None,
+                    None,
+                    None,
+                    Some(RemoteContext {
+                        kind: RemoteKind::NativeSsh,
+                        argv: Vec::new(),
+                        target: "alice@remote".into(),
+                    }),
+                );
+            }
+            let (sub_tx, sub_rx) = mpsc::channel();
+            attach_subscriber(&mut st, sub_tx);
+            drain(&sub_rx);
+
+            let stream = format!(
+                "\x1b_Ga=T,i=71,t={medium},f=32,s=1,v=1,q={quiet};{payload}\x1b\\\x1b_Ga=q,i=72,f=32,s=1,v=1;/wAA/w==\x1b\\"
+            )
+            .into_bytes();
+            let sink = Arc::new(Mutex::new(Vec::new()));
+            DaemonPane::spawn_reader(
+                Arc::new(Mutex::new(st)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(OutputGate::new()),
+                ReaderEnds {
+                    reader: Box::new(OneChunk(Some(stream))),
+                    writer: Arc::new(Mutex::new(Box::new(Replies(sink.clone())))),
+                },
+                || false,
+                (case.probes)(),
+                Arc::new(DeathReporter::new(|| {})),
+            )
+            .join()
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read(&sentinel).unwrap(),
+                [91, 72, 53, 255],
+                "{} (t={medium}, q={quiet}) must never read or delete desktop file",
+                case.label
+            );
+
+            let replies = sink.lock().unwrap().clone();
+            let expected_status = case.expected.kitty_status().unwrap();
+            let expected_replies = if quiet == 2 {
+                b"\x1b_Gi=72;OK\x1b\\".to_vec()
+            } else {
+                format!("\x1b_Gi=71;{expected_status}\x1b\\\x1b_Gi=72;OK\x1b\\").into_bytes()
+            };
+            assert_eq!(
+                replies, expected_replies,
+                "{} (t={medium}, q={quiet}) PTY reply mismatch",
+                case.label
+            );
+
+            let msgs = drain(&sub_rx);
+            let notes: Vec<_> = msgs
+                .iter()
+                .filter_map(|msg| match msg {
+                    DaemonMsg::ProgramNote(note) => Some(note),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                notes.len(),
+                1,
+                "{} (t={medium}, q={quiet}) must emit one client-visible ProgramNote",
+                case.label
+            );
+            assert_eq!(
+                notes[0].body,
+                case.expected.refusal_reason().unwrap(),
+                "{} (t={medium}, q={quiet}) ProgramNote must carry explicit reason",
+                case.label
+            );
+        }
+    }
 }
 
 #[test]

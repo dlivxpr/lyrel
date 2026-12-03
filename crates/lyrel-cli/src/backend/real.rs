@@ -51,6 +51,7 @@ pub struct RealBackend {
 struct RunningCommand {
     session: PaneSession,
     keep: bool,
+    stream_to_stderr: bool,
 }
 
 impl RealBackend {
@@ -224,6 +225,30 @@ impl Backend for RealBackend {
         Ok(procs)
     }
 
+    fn ensure_loopback_forward(
+        &mut self,
+        pane: u64,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<Option<u16>> {
+        match self
+            .pane_client()?
+            .ensure_loopback_forward(pane, remote_host, remote_port)
+        {
+            Ok(forward) => Ok(Some(forward.local_port)),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("pane has no ssh remote context")
+                    || msg.contains("pane is not a native ssh session")
+                {
+                    Ok(None)
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
     fn agent_hooks_state(&mut self, agent: HookAgent) -> Option<HooksState> {
         let launch_commands = lyrel_protocol::core::config::Config::load().agent_launch;
         if self.machine.is_some() {
@@ -251,6 +276,40 @@ impl Backend for RealBackend {
         } else {
             Ok(lyrel_protocol::host::local::LocalHost::new())
         }
+    }
+
+    fn host_for_machine(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+        let Some(name) = machine else {
+            return Ok(lyrel_protocol::host::local::LocalHost::new());
+        };
+        if self.machine.as_deref() == Some(name) {
+            return Ok(self.control_host()?.into_shared());
+        }
+        let hello = Self::hello_msg();
+        let local = self.local_control(&hello)?;
+        let routes = match local
+            .request(ControlRequest::Routes)
+            .context("asking the local server for its machine links")?
+        {
+            ReplyOk::Routes(routes) => routes,
+            other => bail!("the server answered Routes with {other:?}"),
+        };
+        local.close();
+        let target = resolve_route(name, &routes)?;
+        let key = target.origin_key();
+        let client = ControlClient::routed(target, &hello)
+            .with_context(|| format!("routing to machine '{name}' through the local server"))?;
+        Ok(ControlHost::new(HostId::from_connection_key(&key), Arc::new(client)).into_shared())
+    }
+
+    fn reconnect_host(&mut self, machine: Option<&str>) -> Result<SharedHost> {
+        if let Some(name) = machine
+            && self.machine.as_deref() == Some(name)
+        {
+            self.control = None;
+            self.route = None;
+        }
+        self.host_for_machine(machine)
     }
 
     fn list_panes(&mut self) -> Result<Vec<PaneInfo>> {
@@ -296,22 +355,32 @@ impl Backend for RealBackend {
         self.running = Some(RunningCommand {
             session,
             keep: spec.keep,
+            stream_to_stderr: spec.stream_to_stderr,
         });
         Ok(pane)
     }
 
     fn run_wait(&mut self) -> Result<Option<i32>> {
-        let RunningCommand { mut session, keep } = self
+        let RunningCommand {
+            mut session,
+            keep,
+            stream_to_stderr,
+        } = self
             .running
             .take()
             .ok_or_else(|| anyhow!("run_wait without a spawned command"))?;
         let code = loop {
             match session.recv() {
                 Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
-                    // Not `stdout.write_all`: a caller who stopped reading
-                    // (`lyrel run -- … | head`) must end the pipeline, not turn
-                    // into an error about the command we were streaming.
-                    crate::stdio::out(&bytes);
+                    if stream_to_stderr {
+                        // Keep stdout strictly for the structured JSON result (#558).
+                        crate::stdio::err(&bytes);
+                    } else {
+                        // Not `stdout.write_all`: a caller who stopped reading
+                        // (`lyrel run -- … | head`) must end the pipeline, not turn
+                        // into an error about the command we were streaming.
+                        crate::stdio::out(&bytes);
+                    }
                 }
                 Ok(DaemonMsg::Exited { code }) => break code,
                 Ok(_) => {}
@@ -324,6 +393,15 @@ impl Backend for RealBackend {
             session.kill()?;
         }
         Ok(code)
+    }
+
+    fn run_detach(&mut self) -> Result<()> {
+        let RunningCommand { session, .. } = self
+            .running
+            .take()
+            .ok_or_else(|| anyhow!("run_detach without a spawned command"))?;
+        session.detach()?;
+        Ok(())
     }
 
     fn exec(&mut self, pane: u64, line: Vec<u8>, timeout: Option<Duration>) -> Result<ExecRun> {
@@ -920,6 +998,7 @@ mod tests {
                     agent_environment,
                     features: vec![feature::CONTROL.into()],
                     instance: "remote-hooks-test".into(),
+                    started_at: None,
                 })
                 .encode(&mut w)
                 .unwrap();

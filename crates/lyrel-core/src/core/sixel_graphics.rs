@@ -216,6 +216,12 @@ mod tests {
                     effects.push(GraphicsEffect::Reply(bytes));
                     continue;
                 }
+                Segment::IndirectRefused { reply, .. } => {
+                    if let Some(bytes) = reply {
+                        effects.push(GraphicsEffect::Reply(bytes));
+                    }
+                    continue;
+                }
             };
             for effect in &update {
                 if let GraphicsEffect::Output(bytes) = effect {

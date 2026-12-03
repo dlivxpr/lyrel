@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use lyrel_protocol::core::agent_hooks::{HookAgent, HooksState};
 use lyrel_protocol::daemon::control::{CONTROL_VERSION, ControlRequest, ReplyOk};
+use lyrel_protocol::daemon::diagnostics::{evaluate_endpoint, format_uptime};
 use lyrel_protocol::daemon::protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 
@@ -14,6 +15,11 @@ pub(super) fn doctor(
     machine: Option<&str>,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
+    let cli_build = env!("CARGO_PKG_VERSION");
+    let restart_command = match machine {
+        Some(target) => format!("lyrel -m {target} server restart"),
+        None => "lyrel server restart".to_string(),
+    };
     let mark = |v: &Option<String>| match v {
         Some(value) => format!("set ({value})"),
         None => "missing".to_string(),
@@ -24,11 +30,15 @@ pub(super) fn doctor(
         (None, value) => mark(value),
     };
     let mut rows = vec![
+        vec!["cli build".to_string(), cli_build.to_string()],
         vec![address::ENV_CONFIG_DIR.to_string(), mark(&ctx.config_dir)],
         vec![address::ENV_WS.to_string(), mark_target_env(&ctx.ws)],
         vec![address::ENV_PANE.to_string(), mark_target_env(&ctx.pane)],
     ];
-    let mut server = json!({ "reachable": false });
+    let mut server = json!({
+        "reachable": false,
+        "restart_command": restart_command,
+    });
     let mut hooks: Vec<(HookAgent, HooksState)> = Vec::new();
     match backend.hello() {
         Ok(hello) => {
@@ -43,31 +53,74 @@ pub(super) fn doctor(
                     hello.control_version, hello.protocol_version
                 )
             };
-            rows.push(vec![
-                "server".to_string(),
-                format!("ok (build {})", hello.build),
-            ]);
+            let server_label = match &hello.os {
+                Some(os) => format!("ok (build {}, {os})", hello.build),
+                None => format!("ok (build {})", hello.build),
+            };
+            rows.push(vec!["server".to_string(), server_label]);
             rows.push(vec!["dialect".to_string(), dialect]);
             let status = match backend.control(ControlRequest::Status)? {
                 ReplyOk::Status(status) => status,
                 other => bail!("the server answered Status with {other:?}"),
             };
+            let endpoint_label = machine.unwrap_or("local");
+            let diag = evaluate_endpoint(endpoint_label, &hello, Some(&status));
+            let uptime_human = format_uptime(status.uptime_secs);
             rows.push(vec![
                 "status".to_string(),
                 format!(
-                    "pid {}, up {}s, {} panes",
+                    "pid {}, up {uptime_human} ({}s), {} panes",
                     status.pid, status.uptime_secs, status.panes
                 ),
             ]);
+            rows.push(vec![
+                "capabilities".to_string(),
+                if diag.features.is_empty() {
+                    "none".to_string()
+                } else {
+                    format!(
+                        "{} negotiated ({})",
+                        diag.features.len(),
+                        diag.features.join(", ")
+                    )
+                },
+            ]);
+            if !diag.incompatibilities.is_empty() {
+                rows.push(vec![
+                    "incompatibilities".to_string(),
+                    diag.incompatibilities.join("; "),
+                ]);
+            }
+            if !diag.missing_capabilities.is_empty() {
+                let summary = diag
+                    .missing_capabilities
+                    .iter()
+                    .map(|gap| format!("{}: {}", gap.capability, gap.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                rows.push(vec!["missing capabilities".to_string(), summary]);
+            }
             let routes = match backend.control(ControlRequest::Routes)? {
                 ReplyOk::Routes(routes) => routes,
                 other => bail!("the server answered Routes with {other:?}"),
             };
-            let connected = routes.iter().filter(|r| r.connected).count();
-            rows.push(vec![
-                "machine links".to_string(),
-                format!("{} known, {connected} connected", routes.len()),
-            ]);
+            let connected_keys: Vec<&str> = routes
+                .iter()
+                .filter(|r| r.connected)
+                .map(|r| r.key.as_str())
+                .collect();
+            let links_summary = if connected_keys.is_empty() {
+                format!("{} known, 0 connected", routes.len())
+            } else {
+                format!(
+                    "{} known, {} connected ({})",
+                    routes.len(),
+                    connected_keys.len(),
+                    connected_keys.join(", ")
+                )
+            };
+            rows.push(vec!["machine links".to_string(), links_summary]);
+            rows.push(vec!["restart server".to_string(), restart_command.clone()]);
             // Without hooks an agent reports no status, which means `lyrel
             // agents` shows it standing still and `lyrel wait` never wakes. That
             // failure looks like a hang rather than a missing install, so the
@@ -79,12 +132,21 @@ pub(super) fn doctor(
                 "reachable": true,
                 "dialect_ok": dialect_ok,
                 "build": hello.build,
+                "os": hello.os,
+                "control_version": hello.control_version,
+                "protocol_version": hello.protocol_version,
+                "uptime_secs": status.uptime_secs,
+                "capabilities": diag.features,
+                "incompatibilities": diag.incompatibilities,
+                "missing_capabilities": diag.missing_capabilities,
+                "restart_command": restart_command,
                 "status": serde_json::to_value(&status)?,
                 "routes": serde_json::to_value(&routes)?,
             });
         }
         Err(e) => {
             rows.push(vec!["server".to_string(), format!("unreachable — {e:#}")]);
+            rows.push(vec!["restart server".to_string(), restart_command]);
         }
     }
     let mut human = output::table(&["CHECK", "RESULT"], &rows);
@@ -109,6 +171,7 @@ pub(super) fn doctor(
         context_json["machine"] = json!(target);
     }
     let mut report_json = json!({
+        "cli_build": cli_build,
         "context": context_json,
         "server": server,
         "hooks": hooks_json(&hooks),

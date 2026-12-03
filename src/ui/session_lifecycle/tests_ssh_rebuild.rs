@@ -51,6 +51,7 @@ fn a_tree_rebuild_keeps_the_native_ssh_split_a_remote_tab_holds(cx: &mut TestApp
             &LayoutDelta::TabRestructured {
                 tab: Box::new(tab),
                 pane: None,
+                focus: false,
             },
             window,
             cx,
@@ -137,7 +138,8 @@ fn queued_closes(
         .into_iter()
         .filter_map(|op| match op {
             ControlRequest::TabClose { tab, .. }
-            | ControlRequest::TabCloseRemembered { tab, .. } => Some(tab),
+            | ControlRequest::TabCloseRemembered { tab, .. }
+            | ControlRequest::TabClosePending { tab, .. } => Some(tab),
             _ => None,
         })
         .collect()

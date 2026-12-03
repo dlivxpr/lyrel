@@ -228,30 +228,38 @@ fn a_resize_racing_the_replay_keeps_the_replayed_screen() {
     assert_eq!(columns(&term), 120, "the replay set the grid's geometry");
 
     // First paint: the pane is 100x30 on screen, not the 120x40 the ring
-    // was recorded at. The request goes down the link and the grid stays
-    // where the replay left it.
+    // was recorded at. Under #553 local reflow updates the grid immediately
+    // while confirmed_size() stays at 120x40 until the daemon echoes Size.
     term.resize(TermSize::new(100, 30), 8, 17);
     assert_eq!(
         columns(&term),
-        120,
-        "the grid reflowed at request time instead of waiting for the echo"
+        100,
+        "local reflow should apply the requested width immediately (#553)"
     );
+    assert_eq!(
+        term.confirmed_size(),
+        TermSize::new(120, 40),
+        "confirmed PTY size remains 120x40 until the daemon echoes Size"
+    );
+    assert!(term.is_resize_pending());
     let _ = daemon.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     match ClientMsg::read(&mut daemon) {
         Ok(ClientMsg::Resize(size)) => assert_eq!((size.cols, size.rows), (100, 30)),
         other => panic!("the resize never reached the daemon: {other:?}"),
     }
 
-    // The echo is the stream position the reflow belongs at.
+    // The echo reconciles confirmed_size() without losing the replayed screen.
     DaemonMsg::Size(ws(100, 30)).encode(&mut daemon).unwrap();
     for _ in 0..600 {
-        if columns(&term) == 100 {
+        if !term.is_resize_pending() && term.confirmed_size() == TermSize::new(100, 30) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let text = all_text(&term);
-    assert_eq!(columns(&term), 100, "the echo never reflowed the grid");
+    assert_eq!(columns(&term), 100, "the echo never settled the grid");
+    assert_eq!(term.confirmed_size(), TermSize::new(100, 30));
+    assert!(!term.is_resize_pending());
     assert!(
         text.contains("REPLAYED-SCREEN"),
         "the first paint's resize cost the replay; grid held:\n{text}"
@@ -745,4 +753,249 @@ fn the_later_of_two_racing_attaches_keeps_the_screen_and_the_seat() {
         "the displaced attach's detach took the live seat: the surviving \
          view stopped receiving output"
     );
+}
+
+#[test]
+fn viewport_checkpoint_is_interactive_before_history_pages_finish_and_stitches_live_output() {
+    use lyrel_core::daemon::protocol::{HistoryPage, HistorySegment, ViewportCheckpoint};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (client_side, mut daemon) = socket_pair();
+    daemon
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+
+    let term = RemoteTerminal::from_stream_with(
+        client_side,
+        TermSize::new(80, 24),
+        Vec::new(),
+        PtySource::Raw,
+    )
+    .unwrap();
+
+    let page1_bytes: Vec<u8> = (0..30)
+        .flat_map(|i| format!("OLD-PAGE-1-ROW-{i:03}\r\n").into_bytes())
+        .collect();
+    let page2_bytes: Vec<u8> = (0..30)
+        .flat_map(|i| format!("MID-PAGE-2-ROW-{i:03}\r\n").into_bytes())
+        .collect();
+    let viewport_bytes: Vec<u8> = (0..10)
+        .flat_map(|i| format!("VIEWPORT-ROW-{i:03}\r\n").into_bytes())
+        .collect();
+    let live_bytes = b"LIVE-DURING-FILL-ROW\r\n".to_vec();
+
+    let p1_end = page1_bytes.len() as u64;
+    let p2_end = p1_end + page2_bytes.len() as u64;
+    let cp_end = p2_end + viewport_bytes.len() as u64;
+    let live_end = cp_end + live_bytes.len() as u64;
+
+    // 1. Send only the viewport checkpoint first.
+    DaemonMsg::ViewportCheckpoint(ViewportCheckpoint {
+        checkpoint_seq: cp_end,
+        viewport_start_seq: p2_end,
+        oldest_seq: 0,
+        size: ws(80, 24),
+        prelude: None,
+        segments: vec![HistorySegment {
+            size: ws(80, 24),
+            bytes: viewport_bytes.clone(),
+        }],
+        has_history: true,
+    })
+    .encode(&mut daemon)
+    .unwrap();
+
+    // Viewport becomes visible immediately before any history page is sent.
+    let visible = settled(&term, &["VIEWPORT-ROW-009"]);
+    assert!(
+        visible.contains("VIEWPORT-ROW-000") && visible.contains("VIEWPORT-ROW-009"),
+        "viewport should be visible immediately:\n{visible}"
+    );
+    assert!(
+        !visible.contains("OLD-PAGE-1-ROW-000"),
+        "history has not been sent yet"
+    );
+
+    // Client requests the newest history page (ending at viewport_start_seq).
+    let first_req = ClientMsg::read(&mut daemon).unwrap();
+    assert!(matches!(
+        first_req,
+        ClientMsg::HistoryPageRequest { before_seq, .. } if before_seq == p2_end
+    ));
+
+    // Keyboard input is accepted and reaches the daemon while history is still loading.
+    term.write(&b"interactive-key\r"[..]);
+    let key_msg = ClientMsg::read(&mut daemon).unwrap();
+    assert_eq!(key_msg, ClientMsg::Input(b"interactive-key\r".to_vec()));
+
+    // Duplicate OutputSeq (seq <= checkpoint_seq) is ignored; concurrent live OutputSeq is shown immediately.
+    DaemonMsg::OutputSeq {
+        seq: cp_end,
+        bytes: b"DUPLICATE-SHOULD-NOT-APPEAR\r\n".to_vec(),
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    DaemonMsg::OutputSeq {
+        seq: live_end,
+        bytes: live_bytes.clone(),
+    }
+    .encode(&mut daemon)
+    .unwrap();
+
+    let with_live = settled(&term, &["LIVE-DURING-FILL-ROW"]);
+    assert!(with_live.contains("LIVE-DURING-FILL-ROW"));
+    assert!(
+        !with_live.contains("DUPLICATE-SHOULD-NOT-APPEAR"),
+        "duplicate seq <= checkpoint_seq must be dropped"
+    );
+
+    // 2. Deliver newest history page (page 2), still has_more = true.
+    DaemonMsg::HistoryPage(HistoryPage {
+        start_seq: p1_end,
+        end_seq: p2_end,
+        oldest_seq: 0,
+        segments: vec![HistorySegment {
+            size: ws(80, 24),
+            bytes: page2_bytes,
+        }],
+        prelude: None,
+        has_more: true,
+    })
+    .encode(&mut daemon)
+    .unwrap();
+
+    // Client requests the older page (ending at p1_end).
+    let second_req = ClientMsg::read(&mut daemon).unwrap();
+    assert!(matches!(
+        second_req,
+        ClientMsg::HistoryPageRequest { before_seq, .. } if before_seq == p1_end
+    ));
+
+    // 3. Deliver oldest history page (page 1), has_more = false.
+    DaemonMsg::HistoryPage(HistoryPage {
+        start_seq: 0,
+        end_seq: p1_end,
+        oldest_seq: 0,
+        segments: vec![HistorySegment {
+            size: ws(80, 24),
+            bytes: page1_bytes,
+        }],
+        prelude: None,
+        has_more: false,
+    })
+    .encode(&mut daemon)
+    .unwrap();
+
+    // Once background loading finishes, all history + viewport + live output
+    // appear in original chronological order with no gaps or duplicates.
+    let final_text = settled(&term, &["OLD-PAGE-1-ROW-000", "LIVE-DURING-FILL-ROW"]);
+    let i_old = final_text
+        .find("OLD-PAGE-1-ROW-000")
+        .expect("oldest page present");
+    let i_mid = final_text
+        .find("MID-PAGE-2-ROW-000")
+        .expect("middle page present");
+    let i_vp = final_text
+        .find("VIEWPORT-ROW-000")
+        .expect("viewport present");
+    let i_live = final_text
+        .find("LIVE-DURING-FILL-ROW")
+        .expect("concurrent live output present");
+    assert!(
+        i_old < i_mid && i_mid < i_vp && i_vp < i_live,
+        "chronological order violated:\n{final_text}"
+    );
+    assert_eq!(
+        final_text.matches("VIEWPORT-ROW-000").count(),
+        1,
+        "no duplicate viewport lines"
+    );
+    assert_eq!(
+        final_text.matches("LIVE-DURING-FILL-ROW").count(),
+        1,
+        "no duplicate live lines"
+    );
+    assert!(!final_text.contains("DUPLICATE-SHOULD-NOT-APPEAR"));
+    drop(daemon);
+}
+
+#[test]
+fn catch_up_and_control_role_update_terminal_without_duplicates() {
+    use lyrel_core::daemon::protocol::{CatchUpPayload, HistorySegment};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    let (client, mut daemon) = socket_pair();
+    daemon
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let term = RemoteTerminal::from_stream_reattached(client, TermSize::new(80, 24)).unwrap();
+
+    // Daemon informs client it is a read-only observer and sends CatchUp + live OutputSeq.
+    DaemonMsg::ControlRole {
+        controlling: false,
+        epoch: 2,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let missed = b"CATCHUP-LINE-1\r\nCATCHUP-LINE-2\r\n".to_vec();
+    let from_seq = 100u64;
+    let to_seq = from_seq + missed.len() as u64;
+    DaemonMsg::CatchUp(CatchUpPayload {
+        from_seq,
+        to_seq,
+        size: ws(80, 24),
+        segments: vec![HistorySegment {
+            size: ws(80, 24),
+            bytes: missed,
+        }],
+    })
+    .encode(&mut daemon)
+    .unwrap();
+
+    // Duplicate OutputSeq at or below `to_seq` must be ignored; live OutputSeq > to_seq applied.
+    DaemonMsg::OutputSeq {
+        seq: to_seq,
+        bytes: b"DUP-IGNORED\r\n".to_vec(),
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let live = b"LIVE-AFTER-CATCHUP\r\n".to_vec();
+    let live_seq = to_seq + live.len() as u64;
+    DaemonMsg::OutputSeq {
+        seq: live_seq,
+        bytes: live,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+
+    let text = settled(&term, &["CATCHUP-LINE-1", "LIVE-AFTER-CATCHUP"]);
+    assert!(text.contains("CATCHUP-LINE-2"));
+    assert!(!text.contains("DUP-IGNORED"));
+    assert!(!term.is_controlling());
+    assert_eq!(term.last_output_seq(), Some(live_seq));
+
+    // Client explicitly requests takeover and daemon grants control.
+    term.take_control(true);
+    let msg = ClientMsg::read(&mut daemon).unwrap();
+    assert_eq!(
+        msg,
+        ClientMsg::TakeControl {
+            allow_remote_clipboard_write: true
+        }
+    );
+    DaemonMsg::ControlRole {
+        controlling: true,
+        epoch: 3,
+    }
+    .encode(&mut daemon)
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !term.is_controlling() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "did not become controller"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(daemon);
 }

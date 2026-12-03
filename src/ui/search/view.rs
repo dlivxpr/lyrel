@@ -426,6 +426,14 @@ pub enum SearchEvent {
         line: u32,
         column: u32,
     },
+    /// Commit a shortcut change recorded inline in the command palette.
+    ApplyShortcut(crate::ui::settings::shortcuts::ShortcutChange),
+}
+
+struct PaletteShortcutRecorder {
+    action: String,
+    label: String,
+    recorder: crate::ui::settings::shortcuts::ShortcutRecorder,
 }
 
 pub struct SearchView {
@@ -459,6 +467,8 @@ pub struct SearchView {
     /// The editor's row as this window can fill it (`SearchTab::EDITOR_ORDER`
     /// less what cannot answer), set by whoever opened an editor tab.
     editor_tabs: Vec<SearchTab>,
+    /// Active inline shortcut recorder opened with Cmd+Enter / Ctrl+Enter.
+    shortcut_recorder: Option<PaletteShortcutRecorder>,
     _sub: Subscription,
     _query_sub: Subscription,
 }
@@ -502,6 +512,7 @@ impl SearchView {
             symbol_moved: false,
             heading: None,
             editor_tabs: Vec::new(),
+            shortcut_recorder: None,
             _sub,
             _query_sub,
         };
@@ -526,6 +537,20 @@ impl SearchView {
                 .update(cx, |list, cx| list.set_query(query, window, cx));
         }
         cx.notify();
+    }
+
+    pub(crate) fn is_composing(&self, cx: &App) -> bool {
+        self.query_input.read(cx).is_composing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_index_for_test(&self, cx: &App) -> Option<IndexPath> {
+        self.list.read(cx).selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn query_input_for_test(&self) -> &Entity<InputState> {
+        &self.query_input
     }
 
     fn dispatch_list_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
@@ -628,6 +653,134 @@ impl SearchView {
     pub(super) fn retire(&mut self) {
         self.retired = true;
         self.session_generation += 1;
+        if let Some(rec) = self.shortcut_recorder.as_mut() {
+            rec.recorder.retire();
+        }
+        self.shortcut_recorder = None;
+    }
+
+    pub(crate) fn is_recording_shortcut(&self) -> bool {
+        self.shortcut_recorder
+            .as_ref()
+            .is_some_and(|rec| rec.recorder.is_recording())
+    }
+
+    pub(crate) fn refresh_keycaps(&mut self, cx: &mut Context<Self>) {
+        self.list.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// Opens the compact inline shortcut recorder for the currently selected
+    /// rebindable action row. Returns `false` if no rebindable action is
+    /// selected or a sub-list is active.
+    pub(crate) fn start_rebind_selected(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.in_sub_list() {
+            return false;
+        }
+        let selected = self
+            .list
+            .read(cx)
+            .delegate()
+            .selected_item()
+            .and_then(|item| {
+                let action = item.kind.keymap_action()?;
+                Some((action.to_string(), item.title.clone()))
+            });
+        let Some((action, label)) = selected else {
+            return false;
+        };
+        let this = cx.weak_entity();
+        let intercept = cx.intercept_keystrokes(move |ev, _window, cx| {
+            let keystroke = ev.keystroke.clone();
+            let _ = this.update(cx, |this, cx| this.on_record_shortcut_key(&keystroke, cx));
+            cx.stop_propagation();
+        });
+        let mut recorder =
+            crate::ui::settings::shortcuts::ShortcutRecorder::new(self.list.entity_id());
+        recorder.begin(action.clone(), intercept);
+        self.shortcut_recorder = Some(PaletteShortcutRecorder {
+            action,
+            label,
+            recorder,
+        });
+        cx.notify();
+        true
+    }
+
+    fn on_record_shortcut_key(&mut self, key: &gpui_kit::Keystroke, cx: &mut Context<Self>) {
+        use crate::ui::settings::shortcuts::{Capture, Commit, RECORD_COMMIT_DELAY_MS};
+
+        let Some(active) = self.shortcut_recorder.as_mut() else {
+            return;
+        };
+        match active.recorder.capture(key) {
+            Capture::Ignored => return,
+            Capture::Changed => {
+                if !active.recorder.is_recording() && active.recorder.conflict().is_none() {
+                    self.shortcut_recorder = None;
+                }
+            }
+            Capture::Edit(edit) => {
+                self.shortcut_recorder = None;
+                cx.emit(SearchEvent::ApplyShortcut(edit));
+            }
+            Capture::Schedule(token) => {
+                cx.spawn(async move |this, cx| {
+                    smol::Timer::after(std::time::Duration::from_millis(RECORD_COMMIT_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let outcome = this
+                            .shortcut_recorder
+                            .as_mut()
+                            .map(|active| active.recorder.commit(token, cx));
+                        match outcome {
+                            Some(Commit::Edit(edit)) => {
+                                this.shortcut_recorder = None;
+                                cx.emit(SearchEvent::ApplyShortcut(edit));
+                                cx.notify();
+                            }
+                            Some(Commit::Conflict) => cx.notify(),
+                            Some(Commit::Ignored) | None => {}
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_shortcut_conflict(&mut self, replace: bool, cx: &mut Context<Self>) {
+        let edit = self
+            .shortcut_recorder
+            .as_mut()
+            .and_then(|active| active.recorder.resolve_conflict(replace, cx));
+        self.shortcut_recorder = None;
+        if let Some(edit) = edit {
+            cx.emit(SearchEvent::ApplyShortcut(edit));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_recorded_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(mut active) = self.shortcut_recorder.take() else {
+            return;
+        };
+        let action = active.action.clone();
+        let edit = active.recorder.reset(action);
+        cx.emit(SearchEvent::ApplyShortcut(edit));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_shortcut_recorder(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut active) = self.shortcut_recorder.take() {
+            active.recorder.retire();
+            cx.notify();
+        }
     }
 
     /// The Sessions tab's rows, arrived from a scan that finished after the
@@ -975,11 +1128,24 @@ impl SearchView {
                     None => cx.emit(SearchEvent::Dismiss),
                 }
             }
-            ListEvent::Cancel => match self.in_sub_list() {
-                true => self.close_sub_list(window, cx),
-                false => cx.emit(SearchEvent::Dismiss),
-            },
+            ListEvent::Cancel => {
+                if self.shortcut_recorder.is_some() {
+                    self.cancel_shortcut_recorder(cx);
+                    return;
+                }
+                match self.in_sub_list() {
+                    true => self.close_sub_list(window, cx),
+                    false => cx.emit(SearchEvent::Dismiss),
+                }
+            }
             ListEvent::Select(ix) => {
+                if self
+                    .shortcut_recorder
+                    .as_ref()
+                    .is_some_and(|rec| !rec.recorder.is_recording())
+                {
+                    self.cancel_shortcut_recorder(cx);
+                }
                 if !self.in_sub_list()
                     && self.tab == SearchTab::Symbols
                     && let Some(Row::Item(item)) = list.read(cx).delegate().row_at(*ix)
@@ -1099,6 +1265,199 @@ impl SearchView {
             })
     }
 
+    /// Compact inline shortcut recorder opened with Cmd+Enter / Ctrl+Enter on
+    /// a rebindable action row.
+    fn render_shortcut_recorder(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let active = self.shortcut_recorder.as_ref()?;
+        let action = active.action.clone();
+        let label = active.label.clone();
+        let context_label = crate::ui::keymap::action_context_label(&action);
+        let recording = active
+            .recorder
+            .recording()
+            .map(|(_, chords)| chords.to_vec());
+        let conflict = active
+            .recorder
+            .conflict()
+            .map(|(_, spec, other)| (spec.to_string(), other.to_string()));
+        let overridden = cx
+            .global::<lyrel_ui_base::config::Config>()
+            .keybindings
+            .contains_key(&action);
+
+        let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().popover;
+        let pill_bg = gpui_kit::rgb(sf.selected);
+        let row_bg = gpui_kit::rgb(sf.hover);
+        let theme = cx.theme();
+        let (fg, muted, border, warn, primary_bg, primary_fg) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.border,
+            theme.warning,
+            theme.primary,
+            theme.primary_foreground,
+        );
+
+        let shown_spec: Option<String> = match (&recording, &conflict) {
+            (Some(chords), _) if !chords.is_empty() => Some(chords.join(" ")),
+            (_, Some((spec, _))) => Some(spec.clone()),
+            _ => None,
+        };
+
+        let main_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(ROW_TEXT))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("search-shortcut-context")
+                            .test_support()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(pill_bg)
+                            .text_size(rems(ROW_META))
+                            .text_color(muted)
+                            .child(t_fmt(
+                                L10nKey::ShortcutContextLabel,
+                                &[("context", &context_label)],
+                            )),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .map(|row| match &shown_spec {
+                        Some(spec) => row.child(crate::ui::dialog::chord(
+                            crate::ui::keymap::key_tokens(spec),
+                            cx,
+                        )),
+                        None => row.child(
+                            div()
+                                .text_size(rems(ROW_META))
+                                .text_color(muted)
+                                .child(t(L10nKey::SettingsPressKeysShort)),
+                        ),
+                    })
+                    .when(overridden, |row| {
+                        row.child(
+                            div()
+                                .id("search-shortcut-reset")
+                                .test_support()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(pill_bg)
+                                .text_size(rems(ROW_META))
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .child(t(L10nKey::Reset))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.reset_recorded_shortcut(cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let conflict_row = conflict.map(|(spec, other)| {
+            let keys = crate::ui::keymap::key_chords(&spec)
+                .into_iter()
+                .map(|chord| chord.concat())
+                .collect::<Vec<_>>()
+                .join(&format!(" {} ", t(L10nKey::SettingsKeyThen)));
+            let other_label = crate::ui::keymap::action_entry(&other)
+                .1
+                .trim_end_matches('…')
+                .to_string();
+            let other_ctx = crate::ui::keymap::action_context_label(&other);
+            h_flex()
+                .id("search-shortcut-conflict")
+                .test_support()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .text_size(rems(ROW_META))
+                .text_color(muted)
+                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(warn))
+                .child(div().flex_1().min_w_0().child(format!(
+                    "{} ({})",
+                    t_fmt(
+                        L10nKey::SettingsShortcutConflict,
+                        &[("keys", &keys), ("action", &other_label)],
+                    ),
+                    other_ctx,
+                )))
+                .child(
+                    div()
+                        .id("search-shortcut-replace")
+                        .test_support()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(primary_bg)
+                        .text_color(primary_fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .child(t(L10nKey::SettingsReplace))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.resolve_shortcut_conflict(true, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("search-shortcut-cancel")
+                        .test_support()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .bg(pill_bg)
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .child(t(L10nKey::Cancel))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.resolve_shortcut_conflict(false, cx);
+                        })),
+                )
+        });
+
+        Some(
+            v_flex()
+                .id("search-shortcut-recorder")
+                .test_support()
+                .flex_none()
+                .px(px(16.))
+                .py(px(8.))
+                .gap(px(6.))
+                .bg(row_bg)
+                .border_t_1()
+                .border_color(border)
+                .child(main_row)
+                .children(conflict_row)
+                .into_any_element(),
+        )
+    }
+
     /// The switcher's footer, minus its New workspace button: the keys that
     /// move and run, as caps with a word after each.
     fn render_footer(&self, cx: &App) -> impl IntoElement + use<> {
@@ -1111,6 +1470,14 @@ impl SearchView {
                 .child(label)
         };
         let tabs = !self.in_sub_list() && self.scope_row().is_some();
+        let can_rebind = !self.in_sub_list()
+            && self
+                .list
+                .read(cx)
+                .delegate()
+                .selected_item()
+                .and_then(|item| item.kind.keymap_action())
+                .is_some();
         h_flex()
             .id("search-footer")
             .test_support()
@@ -1131,6 +1498,15 @@ impl SearchView {
                 ))
             })
             .child(div().flex_1())
+            .when(can_rebind, |row| {
+                row.child(hint(
+                    crate::ui::keymap::key_tokens(REBIND_GESTURE)
+                        .into_iter()
+                        .map(|tok| keycap(tok, cx).into_any_element())
+                        .collect(),
+                    t(L10nKey::SearchHintRebind),
+                ))
+            })
             .child(hint(
                 vec![keycap("↑", cx), keycap("↓", cx)],
                 t(L10nKey::SwitcherHintNavigate),
@@ -1212,6 +1588,25 @@ pub(in crate::ui) fn match_range(title: &str, query: &str) -> Option<std::ops::R
                 window[0].0..end
             })
     })
+}
+
+/// The chord that opens the compact inline shortcut recorder for the selected
+/// action row while the command palette is open (`Cmd+Enter` on macOS,
+/// `Ctrl+Enter` on Windows/Linux).
+const REBIND_GESTURE: &str = "secondary-enter";
+
+/// Matches `REBIND_GESTURE` against a live keystroke.
+pub(crate) fn is_rebind_gesture(ks: &gpui_kit::Keystroke) -> bool {
+    if !matches!(ks.key.as_str(), "enter" | "return") {
+        return false;
+    }
+    let m = &ks.modifiers;
+    let secondary = if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
+    };
+    secondary && !m.shift && !m.alt
 }
 
 /// The chord that opens the selected row for editing instead of running it.
@@ -1332,6 +1727,7 @@ impl Render for SearchView {
                     .pb(px(LIST_PAD))
                     .max_h(list_max_h),
             )
+            .children(self.render_shortcut_recorder(cx))
             .child(self.render_footer(cx))
             // Entrance on open only: the overlay unmounts when dismissed, so
             // the one-shot replays each time the picker appears. Under Reduce
@@ -1373,8 +1769,28 @@ impl Render for SearchView {
                     }
                 },
             ))
+            .capture_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if let Some(step) = lyrel_ui_base::config::picker_ctrl_jk_step(
+                        &ev.keystroke,
+                        this.is_composing(cx),
+                        cx,
+                    ) {
+                        if step.is_down() {
+                            this.dispatch_list_action(&SelectDown, window, cx);
+                        } else {
+                            this.dispatch_list_action(&SelectUp, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(
                 cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if is_rebind_gesture(&ev.keystroke) && this.start_rebind_selected(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if is_edit_gesture(&ev.keystroke) && this.on_edit_gesture(window, cx) {
                         cx.stop_propagation();
                     }
@@ -1966,5 +2382,216 @@ mod tests {
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert!(app.read_with(&vcx, |app, _| !app.search.is_open()));
+    }
+
+    fn wait_for_palette_binding(
+        vcx: &mut VisualTestContext,
+        action: &str,
+        expected: serde_json::Value,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.background_executor.run_until_parked();
+            let got = vcx.update(|_, cx| {
+                serde_json::to_value(
+                    cx.global::<lyrel_ui_base::config::Config>()
+                        .keybindings
+                        .get(action),
+                )
+                .expect("a binding serializes")
+            });
+            if got == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "binding for {action} never became {expected:?} (last {got:?})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for_palette_conflict(view: &Entity<SearchView>, vcx: &mut VisualTestContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.background_executor.run_until_parked();
+            let has_conflict = view.read_with(vcx, |view, _| {
+                view.shortcut_recorder
+                    .as_ref()
+                    .and_then(|rec| rec.recorder.conflict())
+                    .is_some()
+            });
+            if has_conflict {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "inline palette recorder never reported a conflict"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_inline_rebind_records_writes_config_refreshes_keycaps_and_resets(
+        cx: &mut TestAppContext,
+    ) {
+        let _lock = lyrel_ui_base::config::Config::lock_config_file();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        lyrel_ui_base::i18n::set_locale("en");
+        let original_key = vcx
+            .update(|_, cx| CommandKind::SplitRight.key_spec(cx))
+            .expect("SplitRight ships with a shortcut");
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_search(SearchTab::Actions, "split right", window, cx)
+        });
+        vcx.run_until_parked();
+        let view = open(&app, &mut vcx);
+        assert_eq!(first_kind(&view, &mut vcx), Some(CommandKind::SplitRight));
+
+        vcx.simulate_keystrokes("secondary-enter");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |view, _| view.is_recording_shortcut()));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("search-shortcut-recorder").is_some());
+            assert!(window.try_find("search-shortcut-context").is_some());
+        });
+
+        vcx.simulate_keystrokes("secondary-shift-f9");
+        wait_for_palette_binding(
+            &mut vcx,
+            "SplitRight",
+            serde_json::json!(["secondary-shift-f9"]),
+        );
+        vcx.run_until_parked();
+
+        assert!(
+            app.read_with(&vcx, |app, _| app.search.is_open()),
+            "palette stays open after inline rebinding"
+        );
+        assert!(!view.read_with(&vcx, |view, _| view.is_recording_shortcut()));
+        vcx.update(|_, cx| {
+            assert_eq!(
+                CommandKind::SplitRight.key_spec(cx).as_deref(),
+                Some("secondary-shift-f9"),
+                "keycaps refresh immediately"
+            );
+            let persisted = lyrel_ui_base::config::Config::load();
+            assert_eq!(
+                serde_json::to_value(persisted.keybindings.get("SplitRight")).unwrap(),
+                serde_json::json!(["secondary-shift-f9"]),
+                "inline rebinding persists to config.json"
+            );
+        });
+
+        // Re-open inline recorder on the overridden action and reset to default.
+        vcx.simulate_keystrokes("secondary-enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("search-shortcut-reset", cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                !cx.global::<lyrel_ui_base::config::Config>()
+                    .keybindings
+                    .contains_key("SplitRight")
+            );
+            assert_eq!(
+                CommandKind::SplitRight.key_spec(cx).as_deref(),
+                Some(original_key.as_str()),
+                "Reset restores the default keycap immediately"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_inline_rebind_validates_conflicts_and_replaces_or_cancels(
+        cx: &mut TestAppContext,
+    ) {
+        let _lock = lyrel_ui_base::config::Config::lock_config_file();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        lyrel_ui_base::i18n::set_locale("en");
+        vcx.update(|_, cx| {
+            cx.global_mut::<lyrel_ui_base::config::Config>().keybindings =
+                serde_json::from_value(serde_json::json!({
+                    "ToggleLeftPanel": ["secondary-shift-f9"],
+                }))
+                .expect("the binding loads");
+            crate::ui::keymap::rebind(cx);
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_search(SearchTab::Actions, "split right", window, cx)
+        });
+        vcx.run_until_parked();
+        let view = open(&app, &mut vcx);
+
+        // Recording a taken chord surfaces a conflict; Escape dismisses the
+        // conflict without closing the palette or changing config.
+        vcx.simulate_keystrokes("secondary-enter");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("secondary-shift-f9");
+        wait_for_palette_conflict(&view, &mut vcx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("search-shortcut-conflict").is_some());
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            app.read_with(&vcx, |app, _| app.search.is_open()),
+            "Escape dismisses conflict without closing palette"
+        );
+        vcx.update(|_, cx| {
+            assert!(
+                !cx.global::<lyrel_ui_base::config::Config>()
+                    .keybindings
+                    .contains_key("SplitRight")
+            );
+        });
+
+        // Recording again and clicking Replace takes the chord from ToggleLeftPanel.
+        vcx.simulate_keystrokes("secondary-enter");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("secondary-shift-f9");
+        wait_for_palette_conflict(&view, &mut vcx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click("search-shortcut-replace", cx);
+        });
+        wait_for_palette_binding(
+            &mut vcx,
+            "SplitRight",
+            serde_json::json!(["secondary-shift-f9"]),
+        );
+        wait_for_palette_binding(&mut vcx, "ToggleLeftPanel", serde_json::json!([]));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_enter_only_records_when_command_palette_is_open(cx: &mut TestAppContext) {
+        let _lock = lyrel_ui_base::config::Config::lock_config_file();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        app.update_in(&mut vcx, |app, window, cx| app.focus_active(window, cx));
+        vcx.run_until_parked();
+        assert!(!app.read_with(&vcx, |app, _| app.search.is_open()));
+
+        vcx.simulate_keystrokes("secondary-enter");
+        vcx.run_until_parked();
+        assert!(
+            !app.read_with(&vcx, |app, _| app.search.is_open()),
+            "secondary-enter outside palette must not open palette or recorder"
+        );
+        vcx.update(|_, cx| {
+            assert!(
+                cx.global::<lyrel_ui_base::config::Config>()
+                    .keybindings
+                    .is_empty(),
+                "no keybindings modified when palette is closed"
+            );
+        });
     }
 }

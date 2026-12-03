@@ -1,6 +1,7 @@
 //! 单一有序 pane 消费者：流位置、解析器与 decoder 代次属于同一个 reader。
 //! 连接编排只启动或退休它，不能单独推进 replay、文字或图形状态。
 
+use super::resize_reconcile::SizeAction;
 use super::{
     EventProxy, GraphicsViewportReporter, LinkSender, PROGRAM_STATUS_PENDING_LIMIT, PaneEvent,
     ReaderSignals, ShellState, TermSize,
@@ -150,6 +151,26 @@ impl ReaderTask {
     }
 }
 
+/// Maximum bytes requested per background history page. Kept modest so
+/// history fill never starves interactive keyboard input or live output.
+const HISTORY_PAGE_REQUEST_BYTES: u32 = 64 * 1024;
+
+enum LiveFillEvent {
+    Size(lyrel_core::daemon::protocol::WinSize),
+    Output(Vec<u8>),
+}
+
+/// Active background history fill state held only while older scrollback pages
+/// are still in flight after a `DaemonMsg::ViewportCheckpoint`. Dropped as soon
+/// as the final page is stitched in original VT order.
+struct HistoryFillState {
+    checkpoint_segments: Vec<lyrel_core::daemon::protocol::HistorySegment>,
+    checkpoint_size: lyrel_core::daemon::protocol::WinSize,
+    expected_before_seq: u64,
+    pages: Vec<lyrel_core::daemon::protocol::HistoryPage>,
+    live_events: Vec<LiveFillEvent>,
+}
+
 /// Private stream-position state. Only consume advances it, on one reader thread.
 struct FrameReader {
     processor: Processor,
@@ -168,6 +189,8 @@ struct FrameReader {
     modes: TerminalModes,
     report_scheme: bool,
     glyph_generation: u64,
+    last_seq: Option<u64>,
+    history_fill: Option<HistoryFillState>,
     pending: Vec<u8>,
     scratch: Vec<u8>,
     out_batch: Vec<u8>,
@@ -194,6 +217,8 @@ impl FrameReader {
             modes: TerminalModes::new(),
             report_scheme: false,
             glyph_generation,
+            last_seq: None,
+            history_fill: None,
             pending: buffered,
             scratch: vec![0u8; 256 * 1024],
             out_batch: Vec::new(),
@@ -231,6 +256,8 @@ impl FrameReader {
             mut modes,
             mut report_scheme,
             glyph_generation,
+            mut last_seq,
+            mut history_fill,
             mut pending,
             mut scratch,
             mut out_batch,
@@ -259,6 +286,9 @@ impl FrameReader {
             colors,
             program,
             program_updates,
+            controlling,
+            last_output_seq,
+            resize_reconciler,
         } = signals;
         let mut awaiting_replay = awaiting_replay;
         proxy.parse_state.presentation.lock().unwrap().cursor = None;
@@ -336,6 +366,45 @@ impl FrameReader {
                         if local_conpty.load(Ordering::Relaxed) {
                             proxy.parse_state.presentation.lock().unwrap().cursor = None;
                         }
+                        // Pre-confirmation bytes were produced by the PTY at
+                        // the last confirmed geometry. If a local speculative
+                        // reflow is active, temporarily revert `term` to the
+                        // confirmed geometry before parsing this batch so
+                        // old-width addressing (e.g. CUP) clamps accurately.
+                        if resize_reconciler
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .has_speculative()
+                        {
+                            let mut term = term.lock();
+                            if quit.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let revert = resize_reconciler
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .take_revert_for_output();
+                            if let Some((confirmed, history_at_confirmed)) = revert {
+                                if local_conpty.load(Ordering::Relaxed) {
+                                    let scrolled = term
+                                        .grid
+                                        .history_size()
+                                        .saturating_sub(history_at_confirmed);
+                                    crate::prompt_marks::revert_conpty_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        confirmed,
+                                        scrolled,
+                                    );
+                                } else {
+                                    crate::prompt_marks::resize_raw_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        confirmed,
+                                    );
+                                }
+                            }
+                        }
                         {
                             let t0 = trace.then(std::time::Instant::now);
                             let Some(waited) = feed_grid(
@@ -346,6 +415,7 @@ impl FrameReader {
                                     keyboard: &mut keyboard,
                                     history_limit: Some(&proxy.parse_state.history_limit),
                                     presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                     glyph: Some(crate::glyph::GlyphApply {
                                         store: &proxy.parse_state.glyphs,
                                         authority: &proxy.parse_state.glyph_authority,
@@ -373,9 +443,24 @@ impl FrameReader {
                                             }
                                         }
                                         ReaderCut::Command(mark) => {
-                                            command_cursor.apply(term, mark)
+                                            command_cursor.apply(term, mark);
+                                            if matches!(mark, CommandMark::Started) {
+                                                proxy
+                                                    .parse_state
+                                                    .prompt_marks
+                                                    .lock()
+                                                    .unwrap()
+                                                    .record_command_start();
+                                            }
                                         }
-                                        ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                        ReaderCut::Prompt(mark) => {
+                                            prompt_break.apply(term, mark);
+                                            record_prompt_cut(
+                                                term,
+                                                &proxy.parse_state.prompt_marks,
+                                                mark,
+                                            );
+                                        }
                                         ReaderCut::RetireTitle => term.set_title(None),
                                         ReaderCut::KeyboardBoundary | ReaderCut::PointerReset => {}
                                     }
@@ -498,7 +583,13 @@ impl FrameReader {
                 // into the shell. A live Output reports once folded.
                 if !matches!(
                     msg,
-                    DaemonMsg::Size(_) | DaemonMsg::Snapshot(_) | DaemonMsg::Output(_)
+                    DaemonMsg::Size(_)
+                        | DaemonMsg::Snapshot(_)
+                        | DaemonMsg::ViewportCheckpoint(_)
+                        | DaemonMsg::HistoryPage(_)
+                        | DaemonMsg::CatchUp(_)
+                        | DaemonMsg::Output(_)
+                        | DaemonMsg::OutputSeq { .. }
                 ) && std::mem::take(&mut report_scheme)
                     && modes.is_on(COLOR_SCHEME_UPDATES)
                 {
@@ -513,6 +604,9 @@ impl FrameReader {
                     // being old-width — everything still queued before
                     // this frame must be parsed into the old grid.
                     DaemonMsg::Size(ws) => {
+                        if let Some(fill) = &mut history_fill {
+                            fill.live_events.push(LiveFillEvent::Size(ws));
+                        }
                         image_decoder.store_metrics(ws.cell_w, ws.cell_h);
                         flush_batch!();
                         // A live echo lands just before the shell's
@@ -524,31 +618,103 @@ impl FrameReader {
                         let has_agent = agent.lock().is_ok_and(|g| g.is_some())
                             || agent_session.lock().is_ok_and(|g| g.state.is_some());
                         let conpty = local_conpty.load(Ordering::Relaxed);
-                        let hold_redraw = {
+                        let (hold_redraw, send_wakeup) = {
                             let mut term = term.lock();
                             if quit.load(Ordering::SeqCst) {
                                 return;
                             }
                             let new_size = TermSize::new(ws.cols as usize, ws.rows as usize);
-                            let geometry_changed = (term.columns(), term.screen_lines())
-                                != (new_size.cols, new_size.rows);
+                            let action = resize_reconciler
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .on_daemon_size(new_size, replaying_state);
                             let alt_screen = term.mode().contains(Mode::ALT_SCREEN);
-                            let hold_redraw =
-                                !replaying_state && geometry_changed && (has_agent || alt_screen);
-                            crate::prompt_reflow::resize(
-                                &mut term,
-                                new_size,
-                                shell_redraws,
-                                conpty,
-                            );
-                            let mut facts = proxy.parse_state.presentation.lock().unwrap();
-                            facts.cursor = None;
-                            facts.resize(term.columns());
-                            facts.resize_hold_until =
-                                hold_redraw.then(|| std::time::Instant::now() + RESIZE_REDRAW_HOLD);
-                            hold_redraw
+                            match action {
+                                SizeAction::Replay(sz) | SizeAction::ApplyAuthoritative(sz) => {
+                                    let geometry_changed =
+                                        (term.columns(), term.screen_lines()) != (sz.cols, sz.rows);
+                                    let hold_redraw = !replaying_state
+                                        && geometry_changed
+                                        && (has_agent || alt_screen);
+                                    let delta = crate::prompt_marks::resize_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        sz,
+                                        shell_redraws,
+                                        conpty,
+                                    );
+                                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                    facts.cursor = None;
+                                    facts.record_reflow(delta);
+                                    facts.resize_hold_until = hold_redraw
+                                        .then(|| std::time::Instant::now() + RESIZE_REDRAW_HOLD);
+                                    (hold_redraw, true)
+                                }
+                                SizeAction::Superseded {
+                                    new_size: sz,
+                                    grid_is_reverted,
+                                } => {
+                                    if grid_is_reverted {
+                                        crate::prompt_marks::resize_with_marks(
+                                            &mut term,
+                                            &proxy.parse_state.prompt_marks,
+                                            sz,
+                                            false,
+                                            conpty,
+                                        );
+                                    }
+                                    (false, false)
+                                }
+                                SizeAction::Confirm {
+                                    old_confirmed,
+                                    new_size: sz,
+                                    was_reverted,
+                                    prompt_rows_up,
+                                } => {
+                                    let confirmed_changed = old_confirmed != sz;
+                                    let hold_redraw = !replaying_state
+                                        && confirmed_changed
+                                        && (has_agent || alt_screen);
+                                    let grid_matches =
+                                        (term.columns(), term.screen_lines()) == (sz.cols, sz.rows);
+                                    if was_reverted || !grid_matches {
+                                        let delta = crate::prompt_marks::resize_with_marks(
+                                            &mut term,
+                                            &proxy.parse_state.prompt_marks,
+                                            sz,
+                                            shell_redraws,
+                                            conpty,
+                                        );
+                                        let mut facts =
+                                            proxy.parse_state.presentation.lock().unwrap();
+                                        facts.cursor = None;
+                                        facts.record_reflow(delta);
+                                        facts.resize_hold_until = hold_redraw.then(|| {
+                                            std::time::Instant::now() + RESIZE_REDRAW_HOLD
+                                        });
+                                    } else {
+                                        if shell_redraws
+                                            && old_confirmed.cols != sz.cols
+                                            && !conpty
+                                            && !alt_screen
+                                            && let Some(rows_up) = prompt_rows_up
+                                        {
+                                            crate::prompt_reflow::handback_prompt(
+                                                &mut term, rows_up,
+                                            );
+                                        }
+                                        let mut facts =
+                                            proxy.parse_state.presentation.lock().unwrap();
+                                        facts.cursor = None;
+                                        facts.resize_hold_until = hold_redraw.then(|| {
+                                            std::time::Instant::now() + RESIZE_REDRAW_HOLD
+                                        });
+                                    }
+                                    (hold_redraw, true)
+                                }
+                            }
                         };
-                        if !hold_redraw {
+                        if send_wakeup && !hold_redraw {
                             proxy.send(PaneEvent::Wakeup);
                         }
                     }
@@ -577,6 +743,7 @@ impl FrameReader {
                                 keyboard: &mut keyboard,
                                 history_limit: Some(&proxy.parse_state.history_limit),
                                 presentation: Some(&proxy.parse_state.presentation),
+                                prompt_marks: Some(&proxy.parse_state.prompt_marks),
                                 // Replayed glyph bodies are not authority: their
                                 // original bytes may have been trimmed, rejected,
                                 // or written by an older daemon that never owned
@@ -588,8 +755,21 @@ impl FrameReader {
                             &bytes,
                             cuts,
                             |term, cut| match cut {
-                                ReaderCut::Command(mark) => command_cursor.apply(term, mark),
-                                ReaderCut::Prompt(mark) => prompt_break.apply(term, mark),
+                                ReaderCut::Command(mark) => {
+                                    command_cursor.apply(term, mark);
+                                    if matches!(mark, CommandMark::Started) {
+                                        proxy
+                                            .parse_state
+                                            .prompt_marks
+                                            .lock()
+                                            .unwrap()
+                                            .record_command_start();
+                                    }
+                                }
+                                ReaderCut::Prompt(mark) => {
+                                    prompt_break.apply(term, mark);
+                                    record_prompt_cut(term, &proxy.parse_state.prompt_marks, mark);
+                                }
                                 ReaderCut::RetireTitle => term.set_title(None),
                                 ReaderCut::Parked(_) | ReaderCut::PointerReset => {}
                                 ReaderCut::KeyboardBoundary => {}
@@ -628,6 +808,218 @@ impl FrameReader {
                         modes.take_color_scheme_queries();
                         report_scheme = true;
                         proxy.send(PaneEvent::Wakeup);
+                    }
+                    DaemonMsg::ViewportCheckpoint(cp) => {
+                        flush_batch!();
+                        cursor_scan.reset();
+                        parked_cursor.reset();
+                        {
+                            let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                            facts.cursor = None;
+                            facts.resize_hold_until = None;
+                        }
+                        proxy.parse_state.prompt_marks.lock().unwrap().clear();
+                        last_seq = Some(cp.checkpoint_seq);
+                        last_output_seq.store(cp.checkpoint_seq, Ordering::Release);
+                        let conpty = local_conpty.load(Ordering::Relaxed);
+                        let apply_replay_size =
+                            |ws: lyrel_core::daemon::protocol::WinSize| -> bool {
+                                image_decoder.store_metrics(ws.cell_w, ws.cell_h);
+                                let mut term = term.lock();
+                                if quit.load(Ordering::SeqCst) {
+                                    return false;
+                                }
+                                let new_size = TermSize::new(ws.cols as usize, ws.rows as usize);
+                                crate::prompt_marks::resize_with_marks(
+                                    &mut term,
+                                    &proxy.parse_state.prompt_marks,
+                                    new_size,
+                                    false,
+                                    conpty,
+                                );
+                                let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                facts.cursor = None;
+                                facts.resize(term.columns());
+                                facts.resize_hold_until = None;
+                                true
+                            };
+                        proxy.parse_state.replaying.store(true, Ordering::Relaxed);
+                        let first_size = cp.segments.first().map(|s| s.size).unwrap_or(cp.size);
+                        if !apply_replay_size(first_size) {
+                            return;
+                        }
+                        let mut feed_replay_chunk = |bytes: &[u8]| -> bool {
+                            if bytes.is_empty() {
+                                return true;
+                            }
+                            let mut cuts: Vec<(usize, ReaderCut)> = Vec::new();
+                            command_cuts(&mut command_tok, bytes, &mut cuts);
+                            title_cuts(&mut title_tok, &mut title_life, bytes, &mut cuts);
+                            pointer_cuts(&mut pointer_tok, bytes, &mut cuts);
+                            let fed = feed_grid(
+                                &mut FeedSession {
+                                    term: &term,
+                                    proxy: &proxy,
+                                    processor: &mut processor,
+                                    keyboard: &mut keyboard,
+                                    history_limit: Some(&proxy.parse_state.history_limit),
+                                    presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
+                                    glyph: None,
+                                    colors: None,
+                                    quit: &quit,
+                                },
+                                bytes,
+                                cuts,
+                                |term, cut| match cut {
+                                    ReaderCut::Command(mark) => {
+                                        command_cursor.apply(term, mark);
+                                        if matches!(mark, CommandMark::Started) {
+                                            proxy
+                                                .parse_state
+                                                .prompt_marks
+                                                .lock()
+                                                .unwrap()
+                                                .record_command_start();
+                                        }
+                                    }
+                                    ReaderCut::Prompt(mark) => {
+                                        prompt_break.apply(term, mark);
+                                        record_prompt_cut(
+                                            term,
+                                            &proxy.parse_state.prompt_marks,
+                                            mark,
+                                        );
+                                    }
+                                    ReaderCut::RetireTitle => term.set_title(None),
+                                    ReaderCut::Parked(_)
+                                    | ReaderCut::PointerReset
+                                    | ReaderCut::KeyboardBoundary => {}
+                                },
+                            );
+                            if fed.is_none() {
+                                return false;
+                            }
+                            mode_tok.feed(bytes, |payload| {
+                                if let Some(mode) = payload.strip_prefix(b"133;V;") {
+                                    shell_vi_mode
+                                        .store(mode.first() == Some(&b'1'), Ordering::Relaxed);
+                                }
+                            });
+                            crate::color_scheme::fold(&mut modes, bytes, &color_scheme_updates);
+                            modes.take_color_scheme_queries();
+                            true
+                        };
+                        if let Some(prelude) = &cp.prelude
+                            && !feed_replay_chunk(prelude)
+                        {
+                            return;
+                        }
+                        let mut last_applied_size = first_size;
+                        for seg in &cp.segments {
+                            if seg.size != last_applied_size {
+                                if !apply_replay_size(seg.size) {
+                                    return;
+                                }
+                                last_applied_size = seg.size;
+                            }
+                            if !feed_replay_chunk(&seg.bytes) {
+                                return;
+                            }
+                        }
+                        if cp.size != last_applied_size && !apply_replay_size(cp.size) {
+                            return;
+                        }
+                        {
+                            let mut term = term.lock();
+                            if quit.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            term.end_sync_update();
+                            proxy
+                                .parse_state
+                                .presentation
+                                .lock()
+                                .unwrap()
+                                .invalidate_reading();
+                        }
+                        proxy.parse_state.replaying.store(false, Ordering::Relaxed);
+                        report_scheme = true;
+                        proxy.send(PaneEvent::Wakeup);
+
+                        if cp.has_history && cp.viewport_start_seq > cp.oldest_seq {
+                            let before_seq = cp.viewport_start_seq;
+                            history_fill = Some(HistoryFillState {
+                                checkpoint_segments: cp.segments,
+                                checkpoint_size: cp.size,
+                                expected_before_seq: before_seq,
+                                pages: Vec::new(),
+                                live_events: Vec::new(),
+                            });
+                            writer.send(ClientMsg::HistoryPageRequest {
+                                before_seq,
+                                max_bytes: HISTORY_PAGE_REQUEST_BYTES,
+                            });
+                        } else {
+                            history_fill = None;
+                        }
+                    }
+                    DaemonMsg::HistoryPage(page) => {
+                        flush_batch!();
+                        let Some(fill) = &mut history_fill else {
+                            continue;
+                        };
+                        if page.end_seq > fill.expected_before_seq {
+                            continue;
+                        }
+                        let need_more = page.has_more
+                            && page.start_seq > page.oldest_seq
+                            && !page.segments.is_empty();
+                        let next_before_seq = page.start_seq;
+                        fill.pages.push(page);
+                        if need_more {
+                            fill.expected_before_seq = next_before_seq;
+                            writer.send(ClientMsg::HistoryPageRequest {
+                                before_seq: next_before_seq,
+                                max_bytes: HISTORY_PAGE_REQUEST_BYTES,
+                            });
+                        } else {
+                            let fill = history_fill.take().unwrap();
+                            let conpty = local_conpty.load(Ordering::Relaxed);
+                            let Some((rebuilt, rebuilt_processor, rebuilt_keyboard, rebuilt_marks)) =
+                                rebuild_with_history(&term, &proxy, &quit, fill, conpty)
+                            else {
+                                return;
+                            };
+                            processor = rebuilt_processor;
+                            keyboard = rebuilt_keyboard;
+                            {
+                                let mut grid = term.lock();
+                                if quit.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let prev_display_offset = grid.display_offset();
+                                let prev_selection = grid.selection.take();
+                                let mut rebuilt = rebuilt;
+                                rebuilt.selection = prev_selection;
+                                if prev_display_offset > 0 {
+                                    rebuilt.scroll_display(
+                                        rio_vt::crosswords::grid::Scroll::Delta(
+                                            prev_display_offset as i32,
+                                        ),
+                                    );
+                                }
+                                *grid = rebuilt;
+                                *proxy.parse_state.prompt_marks.lock().unwrap() = rebuilt_marks;
+                                proxy
+                                    .parse_state
+                                    .presentation
+                                    .lock()
+                                    .unwrap()
+                                    .invalidate_reading();
+                            }
+                            proxy.send(PaneEvent::Wakeup);
+                        }
                     }
                     DaemonMsg::Colors(frame) => {
                         flush_batch!();
@@ -748,6 +1140,142 @@ impl FrameReader {
                         // replay would keep the window open until some
                         // agent it ran *later* reported for the first
                         // time, and that report would be discounted.
+                        awaiting_replay = false;
+                        replaying_state = false;
+                        crate::color_scheme::fold(&mut modes, &bytes, &color_scheme_updates);
+                        if std::mem::take(&mut report_scheme) && modes.is_on(COLOR_SCHEME_UPDATES) {
+                            proxy.send(crate::color_scheme::query_reply());
+                        }
+                        for _ in 0..modes.take_color_scheme_queries() {
+                            proxy.send(crate::color_scheme::query_reply());
+                        }
+                        out_batch.extend_from_slice(&bytes);
+                        tr_frames += 1;
+                    }
+                    DaemonMsg::CatchUp(cu) => {
+                        flush_batch!();
+                        let conpty = local_conpty.load(Ordering::Relaxed);
+                        for seg in &cu.segments {
+                            if seg.bytes.is_empty() {
+                                continue;
+                            }
+                            {
+                                image_decoder.store_metrics(seg.size.cell_w, seg.size.cell_h);
+                                let mut term = term.lock();
+                                if quit.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let new_size =
+                                    TermSize::new(seg.size.cols as usize, seg.size.rows as usize);
+                                if (term.columns(), term.screen_lines())
+                                    != (new_size.cols, new_size.rows)
+                                {
+                                    crate::prompt_marks::resize_with_marks(
+                                        &mut term,
+                                        &proxy.parse_state.prompt_marks,
+                                        new_size,
+                                        false,
+                                        conpty,
+                                    );
+                                    let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                                    facts.cursor = None;
+                                    facts.resize(term.columns());
+                                    facts.resize_hold_until = None;
+                                }
+                            }
+                            let mut cuts: Vec<(usize, ReaderCut)> = Vec::new();
+                            command_cuts(&mut command_tok, &seg.bytes, &mut cuts);
+                            title_cuts(&mut title_tok, &mut title_life, &seg.bytes, &mut cuts);
+                            pointer_cuts(&mut pointer_tok, &seg.bytes, &mut cuts);
+                            let fed = feed_grid(
+                                &mut FeedSession {
+                                    term: &term,
+                                    proxy: &proxy,
+                                    processor: &mut processor,
+                                    keyboard: &mut keyboard,
+                                    history_limit: Some(&proxy.parse_state.history_limit),
+                                    presentation: Some(&proxy.parse_state.presentation),
+                                    prompt_marks: Some(&proxy.parse_state.prompt_marks),
+                                    glyph: None,
+                                    colors: None,
+                                    quit: &quit,
+                                },
+                                &seg.bytes,
+                                cuts,
+                                |term, cut| match cut {
+                                    ReaderCut::Command(mark) => {
+                                        command_cursor.apply(term, mark);
+                                        if matches!(mark, CommandMark::Started) {
+                                            proxy
+                                                .parse_state
+                                                .prompt_marks
+                                                .lock()
+                                                .unwrap()
+                                                .record_command_start();
+                                        }
+                                    }
+                                    ReaderCut::Prompt(mark) => {
+                                        prompt_break.apply(term, mark);
+                                        record_prompt_cut(
+                                            term,
+                                            &proxy.parse_state.prompt_marks,
+                                            mark,
+                                        );
+                                    }
+                                    ReaderCut::RetireTitle => term.set_title(None),
+                                    ReaderCut::Parked(_)
+                                    | ReaderCut::PointerReset
+                                    | ReaderCut::KeyboardBoundary => {}
+                                },
+                            );
+                            if fed.is_none() {
+                                return;
+                            }
+                            crate::color_scheme::fold(
+                                &mut modes,
+                                &seg.bytes,
+                                &color_scheme_updates,
+                            );
+                            modes.take_color_scheme_queries();
+                        }
+                        last_seq = Some(cu.to_seq);
+                        last_output_seq.store(cu.to_seq, Ordering::Release);
+                        history_fill = None;
+                        awaiting_replay = false;
+                        replaying_state = false;
+                        report_scheme = true;
+                        proxy.send(PaneEvent::Wakeup);
+                    }
+                    DaemonMsg::ControlRole {
+                        controlling: is_ctrl,
+                        epoch: _,
+                    } => {
+                        controlling.store(is_ctrl, Ordering::Release);
+                        proxy.send(PaneEvent::Wakeup);
+                    }
+                    DaemonMsg::OutputSeq { seq, mut bytes } => {
+                        if let Some(prev) = last_seq {
+                            if seq <= prev {
+                                continue;
+                            }
+                            let start_seq = seq.saturating_sub(bytes.len() as u64);
+                            if start_seq < prev {
+                                let drop_n = (prev - start_seq) as usize;
+                                if drop_n >= bytes.len() {
+                                    last_seq = Some(seq);
+                                    last_output_seq.store(seq, Ordering::Release);
+                                    continue;
+                                }
+                                bytes.drain(..drop_n);
+                            }
+                        }
+                        last_seq = Some(seq);
+                        last_output_seq.store(seq, Ordering::Release);
+                        if let Some(fill) = &mut history_fill
+                            && !bytes.is_empty()
+                        {
+                            fill.live_events.push(LiveFillEvent::Output(bytes.clone()));
+                        }
                         awaiting_replay = false;
                         replaying_state = false;
                         crate::color_scheme::fold(&mut modes, &bytes, &color_scheme_updates);
@@ -1009,6 +1537,53 @@ impl FrameReader {
             }
             flush_batch!();
 
+            // If pre-confirmation output temporarily reverted the grid to the
+            // confirmed PTY size and confirmation has not arrived in this read,
+            // re-apply the local speculative reflow before parking so the user
+            // keeps seeing the dragged geometry.
+            if resize_reconciler
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pending_restore_size()
+                .is_some()
+            {
+                let conpty = local_conpty.load(Ordering::Relaxed);
+                let shell_at_prompt =
+                    !conpty && shell.lock().is_ok_and(|s| s.active && s.at_prompt);
+                let restored = {
+                    let mut term = term.lock();
+                    if quit.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut rec = resize_reconciler
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(spec_size) = rec.pending_restore_size() {
+                        let prompt_rows_up = (shell_at_prompt
+                            && !term.mode().contains(Mode::ALT_SCREEN))
+                        .then(|| crate::prompt_reflow::wrapped_rows_up(&term));
+                        let history_at_confirmed = term.grid.history_size();
+                        let delta = crate::prompt_marks::resize_with_marks(
+                            &mut term,
+                            &proxy.parse_state.prompt_marks,
+                            spec_size,
+                            false,
+                            conpty,
+                        );
+                        rec.finish_restore_after_output(prompt_rows_up, history_at_confirmed);
+                        let mut facts = proxy.parse_state.presentation.lock().unwrap();
+                        facts.cursor = None;
+                        facts.record_reflow(delta);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if restored {
+                    proxy.send(PaneEvent::Wakeup);
+                }
+            }
+
             // The read always times out within QUIT_POLL so a reader
             // parked on a silent link still notices `quit` promptly —
             // on Windows, `shutdown()` alone would never wake it.
@@ -1242,6 +1817,18 @@ const MAX_LOCKED_FEED: usize = 64 * 1024;
 /// the processor and keyboard stacks, the bridge options, and the retirement
 /// flag that cancels the feed. Grouped so `feed_grid` stops threading nine
 /// positional arguments through every slice.
+fn record_prompt_cut(
+    term: &Crosswords<EventProxy>,
+    prompt_marks: &Mutex<crate::prompt_marks::PromptMarkIndex>,
+    mark: PromptMark,
+) {
+    let mut marks = prompt_marks.lock().unwrap();
+    match mark {
+        PromptMark::Opened => marks.record_prompt_open(term),
+        PromptMark::Ready => marks.record_prompt_ready(term),
+    }
+}
+
 struct FeedSession<'a, T: EventListener + Clone> {
     term: &'a FairMutex<Crosswords<T>>,
     proxy: &'a T,
@@ -1249,6 +1836,7 @@ struct FeedSession<'a, T: EventListener + Clone> {
     keyboard: &'a mut KeyboardStacks,
     history_limit: Option<&'a AtomicUsize>,
     presentation: Option<&'a Mutex<crate::presentation::ParsePresentation>>,
+    prompt_marks: Option<&'a Mutex<crate::prompt_marks::PromptMarkIndex>>,
     glyph: Option<crate::glyph::GlyphApply<'a>>,
     colors: Option<&'a Mutex<lyrel_core::core::pane_colors::PaneColors>>,
     quit: &'a AtomicBool,
@@ -1283,6 +1871,7 @@ fn feed_grid<T: EventListener + Clone>(
         keyboard,
         history_limit,
         presentation,
+        prompt_marks,
         glyph,
         colors,
         quit,
@@ -1316,6 +1905,7 @@ fn feed_grid<T: EventListener + Clone>(
                     (*history_limit).map(|limit| limit.load(Ordering::Relaxed)),
                 )
                 .with_presentation(*presentation)
+                .with_prompt_marks(*prompt_marks)
                 .with_glyph(*glyph)
                 .with_colors(*colors);
                 processor.advance(&mut bridge, &bytes[at..end]);
@@ -1354,6 +1944,193 @@ fn feed_grid<T: EventListener + Clone>(
     Some(waited)
 }
 
+/// Reconstruct a fresh `Crosswords` off-lock by parsing `[oldest prelude] +
+/// [history pages oldest..newest] + [checkpoint segments] + [concurrent live
+/// events]` in exact original VT byte order. Returns `None` if the reader was
+/// retired before completion.
+fn rebuild_with_history(
+    live_term: &FairMutex<Crosswords<EventProxy>>,
+    proxy: &EventProxy,
+    quit: &AtomicBool,
+    fill: HistoryFillState,
+    conpty: bool,
+) -> Option<(
+    Crosswords<EventProxy>,
+    Processor,
+    KeyboardStacks,
+    crate::prompt_marks::PromptMarkIndex,
+)> {
+    let (default_cursor_shape, history_limit) = {
+        let grid = live_term.lock();
+        if quit.load(Ordering::SeqCst) {
+            return None;
+        }
+        (
+            grid.default_cursor_shape,
+            proxy.parse_state.history_limit.load(Ordering::Relaxed),
+        )
+    };
+    let start_ws = fill
+        .pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.segments.iter())
+        .next()
+        .or_else(|| fill.checkpoint_segments.first())
+        .map(|seg| seg.size)
+        .unwrap_or(fill.checkpoint_size);
+    let mut rebuilt = Crosswords::new(
+        TermSize::new(start_ws.cols as usize, start_ws.rows as usize),
+        default_cursor_shape,
+        proxy.clone(),
+        rio_vt::event::WindowId::from(0),
+        0,
+        history_limit,
+    );
+    let mut processor = Processor::default();
+    let mut keyboard = KeyboardStacks::default();
+    let mut command_tok = OscTokenizer::new(&[b"133"]);
+    let mut command_cursor = CommandCursorStyle::default();
+    let mut prompt_break = PromptBreak::default();
+    let prompt_marks = Mutex::new(crate::prompt_marks::PromptMarkIndex::default());
+    let mut title_tok = OscTokenizer::new(&[b"0", b"2", b"133"]);
+    let mut title_life = TitleLifetime::default();
+    let mut current_size = start_ws;
+
+    let mut feed_bytes = |rebuilt: &mut Crosswords<EventProxy>, bytes: &[u8]| {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut cuts: Vec<(usize, ReaderCut)> = Vec::new();
+        command_cuts(&mut command_tok, bytes, &mut cuts);
+        title_cuts(&mut title_tok, &mut title_life, bytes, &mut cuts);
+        let mut at = 0usize;
+        for (off, cut) in cuts {
+            if at < off {
+                let mut bridge =
+                    ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit))
+                        .with_prompt_marks(Some(&prompt_marks));
+                processor.advance(&mut bridge, &bytes[at..off]);
+                at = off;
+            }
+            match cut {
+                ReaderCut::Command(mark) => {
+                    if matches!(mark, CommandMark::Finished) {
+                        rebuilt.end_sync_update();
+                    }
+                    command_cursor.apply(rebuilt, mark);
+                    if matches!(mark, CommandMark::Started) {
+                        prompt_marks.lock().unwrap().record_command_start();
+                    }
+                }
+                ReaderCut::Prompt(mark) => {
+                    prompt_break.apply(rebuilt, mark);
+                    record_prompt_cut(rebuilt, &prompt_marks, mark);
+                }
+                ReaderCut::RetireTitle => {
+                    rebuilt.end_sync_update();
+                    rebuilt.set_title(None);
+                }
+                ReaderCut::KeyboardBoundary => {
+                    ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, None).clear_keyboard();
+                }
+                ReaderCut::Parked(_) | ReaderCut::PointerReset => {}
+            }
+        }
+        if at < bytes.len() {
+            let mut bridge =
+                ParseBridge::new(rebuilt, proxy.clone(), &mut keyboard, Some(history_limit))
+                    .with_prompt_marks(Some(&prompt_marks));
+            processor.advance(&mut bridge, &bytes[at..]);
+        }
+    };
+
+    proxy.parse_state.replaying.store(true, Ordering::Relaxed);
+    if let Some(oldest_prelude) = fill.pages.last().and_then(|page| page.prelude.as_deref()) {
+        feed_bytes(&mut rebuilt, oldest_prelude);
+    }
+    for page in fill.pages.iter().rev() {
+        if quit.load(Ordering::SeqCst) {
+            proxy.parse_state.replaying.store(false, Ordering::Relaxed);
+            return None;
+        }
+        for seg in &page.segments {
+            if seg.size != current_size {
+                crate::prompt_marks::resize_with_marks(
+                    &mut rebuilt,
+                    &prompt_marks,
+                    TermSize::new(seg.size.cols as usize, seg.size.rows as usize),
+                    false,
+                    conpty,
+                );
+                current_size = seg.size;
+            }
+            feed_bytes(&mut rebuilt, &seg.bytes);
+        }
+    }
+    for seg in &fill.checkpoint_segments {
+        if quit.load(Ordering::SeqCst) {
+            proxy.parse_state.replaying.store(false, Ordering::Relaxed);
+            return None;
+        }
+        if seg.size != current_size {
+            crate::prompt_marks::resize_with_marks(
+                &mut rebuilt,
+                &prompt_marks,
+                TermSize::new(seg.size.cols as usize, seg.size.rows as usize),
+                false,
+                conpty,
+            );
+            current_size = seg.size;
+        }
+        feed_bytes(&mut rebuilt, &seg.bytes);
+    }
+    if fill.checkpoint_size != current_size {
+        crate::prompt_marks::resize_with_marks(
+            &mut rebuilt,
+            &prompt_marks,
+            TermSize::new(
+                fill.checkpoint_size.cols as usize,
+                fill.checkpoint_size.rows as usize,
+            ),
+            false,
+            conpty,
+        );
+        current_size = fill.checkpoint_size;
+    }
+    for event in &fill.live_events {
+        if quit.load(Ordering::SeqCst) {
+            proxy.parse_state.replaying.store(false, Ordering::Relaxed);
+            return None;
+        }
+        match event {
+            LiveFillEvent::Size(ws) => {
+                if *ws != current_size {
+                    crate::prompt_marks::resize_with_marks(
+                        &mut rebuilt,
+                        &prompt_marks,
+                        TermSize::new(ws.cols as usize, ws.rows as usize),
+                        false,
+                        conpty,
+                    );
+                    current_size = *ws;
+                }
+            }
+            LiveFillEvent::Output(bytes) => {
+                feed_bytes(&mut rebuilt, bytes);
+            }
+        }
+    }
+    rebuilt.end_sync_update();
+    proxy.parse_state.replaying.store(false, Ordering::Relaxed);
+    Some((
+        rebuilt,
+        processor,
+        keyboard,
+        prompt_marks.into_inner().unwrap(),
+    ))
+}
+
 #[cfg(test)]
 mod chunking_tests;
 #[cfg(test)]
@@ -1364,6 +2141,8 @@ mod osc_tests;
 mod parked_cursor_tests;
 #[cfg(test)]
 mod pointer_tests;
+#[cfg(test)]
+mod prompt_jump_tests;
 #[cfg(all(test, unix))]
 mod query_tests;
 #[cfg(test)]

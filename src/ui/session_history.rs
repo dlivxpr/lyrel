@@ -1794,6 +1794,13 @@ impl LyrelApp {
                     }))
                     .on_key_down(
                         cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                            if let Some(step) =
+                                lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, false, cx)
+                            {
+                                this.move_history_selection(step.is_down(), window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             if crate::ui::search::is_edit_gesture(&ev.keystroke) {
                                 this.open_history_actions(window, cx);
                                 cx.stop_propagation();

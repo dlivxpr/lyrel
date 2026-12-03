@@ -92,8 +92,17 @@ impl LyrelApp {
             cx.listener(|this, _: &SplitDown, window, cx| this.split(Axis::Vertical, window, cx)),
         )
         .on_action(
+            cx.listener(|this, _: &SplitBestFit, window, cx| this.split_best_fit(window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &RevealPaneHeader, window, cx| {
+                this.reveal_pane_header(window, cx)
+            }),
+        )
+        .on_action(
             cx.listener(|this, _: &MovePaneToTab, window, cx| this.move_pane_to_tab(window, cx)),
         )
+        .on_action(cx.listener(|this, _: &NewPipPane, window, cx| this.new_pip_pane(window, cx)))
         .on_action(
             cx.listener(|this, _: &TogglePanePip, window, cx| this.toggle_pane_pip(window, cx)),
         )
@@ -117,6 +126,20 @@ impl LyrelApp {
                 this.restart_pane_shell(window, cx)
             }),
         )
+        .on_action(cx.listener(|this, _: &JumpToPreviousPrompt, window, cx| {
+            if let Some(view) = this.focused_leaf(window, cx) {
+                view.update(cx, |view, cx| {
+                    view.jump_to_previous_prompt(cx);
+                });
+            }
+        }))
+        .on_action(cx.listener(|this, _: &JumpToNextPrompt, window, cx| {
+            if let Some(view) = this.focused_leaf(window, cx) {
+                view.update(cx, |view, cx| {
+                    view.jump_to_next_prompt(cx);
+                });
+            }
+        }))
         .on_action(
             cx.listener(|this, _: &FocusNextPane, window, cx| this.cycle_pane(true, window, cx)),
         )
@@ -136,6 +159,12 @@ impl LyrelApp {
         )
         .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
             this.focus_pane_dir(Dir::Down, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &NavigateFocusBack, window, cx| {
+            this.navigate_focus(false, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &NavigateFocusForward, window, cx| {
+            this.navigate_focus(true, window, cx)
         }))
         .on_action(cx.listener(|this, _: &ResizePaneLeft, window, cx| {
             this.resize_pane(Dir::Left, window, cx)
@@ -170,6 +199,17 @@ impl LyrelApp {
         )
         .on_action(cx.listener(|this, _: &MoveTabLeft, _window, cx| this.move_tab(false, cx)))
         .on_action(cx.listener(|this, _: &MoveTabRight, _window, cx| this.move_tab(true, cx)))
+        .on_action(cx.listener(|this, _: &MoveTabToNewWindow, window, cx| {
+            this.move_active_tab_to_new_window(window, cx);
+        }))
+        .on_action(
+            cx.listener(|this, _: &MoveTabToPreviousWorkspace, window, cx| {
+                this.move_active_tab_to_adjacent_workspace(false, window, cx);
+            }),
+        )
+        .on_action(cx.listener(|this, _: &MoveTabToNextWorkspace, window, cx| {
+            this.move_active_tab_to_adjacent_workspace(true, window, cx);
+        }))
         .on_action(
             cx.listener(|this, _: &ActivateTab1, window, cx| this.activate_visual(0, window, cx)),
         )
@@ -523,8 +563,17 @@ impl LyrelApp {
         .on_action(cx.listener(|this, _: &CopyWorkingDirectory, window, cx| {
             this.copy_active_cwd(window, cx)
         }))
+        .on_action(
+            cx.listener(|this, _: &GoToDirectory, window, cx| this.go_to_directory(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &InsertPathOrFile, window, cx| {
+            this.insert_path_or_file(window, cx)
+        }))
         .on_action(cx.listener(|this, _: &MarkTabUnread, _window, cx| {
             this.mark_tab_unread(this.tabs.active_index(), cx)
+        }))
+        .on_action(cx.listener(|this, _: &MuteTab, _window, cx| {
+            this.toggle_mute_tab(this.tabs.active_index(), cx)
         }))
         .on_action(cx.listener(|this, _: &HibernateTab, window, cx| {
             this.hibernate_tab(this.tabs.active_index(), window, cx)

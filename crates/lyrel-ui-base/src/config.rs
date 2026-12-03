@@ -124,6 +124,49 @@ pub fn gpui_font_features(features: &FontFeatures) -> gpui_kit::FontFeatures {
     gpui_kit::FontFeatures(std::sync::Arc::new(features.tag_value_list().to_vec()))
 }
 
+/// Direction of a vertical list navigation keystroke in pickers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerNavStep {
+    Down,
+    Up,
+}
+
+impl PickerNavStep {
+    /// Returns `true` for [`PickerNavStep::Down`] (forward) and `false` for
+    /// [`PickerNavStep::Up`] (backward).
+    pub fn is_down(self) -> bool {
+        matches!(self, Self::Down)
+    }
+}
+
+/// Matches bare `Ctrl+J` (down) or `Ctrl+K` (up) for optional picker list
+/// navigation when [`CoreConfig::picker_ctrl_jk_navigation`] is enabled and no
+/// IME composition is active (`!composing`).
+pub fn picker_ctrl_jk_step(
+    keystroke: &gpui_kit::Keystroke,
+    composing: bool,
+    cx: &gpui_kit::App,
+) -> Option<PickerNavStep> {
+    if composing
+        || !cx
+            .try_global::<Config>()
+            .is_some_and(|cfg| cfg.picker_ctrl_jk_navigation)
+    {
+        return None;
+    }
+    let m = &keystroke.modifiers;
+    if !m.control || m.alt || m.shift || m.platform || m.function {
+        return None;
+    }
+    if keystroke.key.eq_ignore_ascii_case("j") {
+        Some(PickerNavStep::Down)
+    } else if keystroke.key.eq_ignore_ascii_case("k") {
+        Some(PickerNavStep::Up)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +206,44 @@ mod tests {
             serde_json::to_string(&theirs).unwrap()
         );
         assert_eq!(gpui_font_features(&ours), theirs);
+    }
+
+    #[gpui_kit::test]
+    fn picker_ctrl_jk_step_honors_setting_modifiers_and_ime(cx: &mut gpui_kit::TestAppContext) {
+        let ctrl_j = gpui_kit::Keystroke::parse("ctrl-j").unwrap();
+        let ctrl_k = gpui_kit::Keystroke::parse("ctrl-k").unwrap();
+        let ctrl_shift_k = gpui_kit::Keystroke::parse("ctrl-shift-k").unwrap();
+        let plain_j = gpui_kit::Keystroke::parse("j").unwrap();
+
+        cx.update(|cx| {
+            // Default OFF: never matches.
+            cx.set_global(Config::default());
+            assert_eq!(picker_ctrl_jk_step(&ctrl_j, false, cx), None);
+            assert_eq!(picker_ctrl_jk_step(&ctrl_k, false, cx), None);
+
+            // Enabled ON: bare Ctrl+J / Ctrl+K match when not composing.
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = true;
+            assert_eq!(
+                picker_ctrl_jk_step(&ctrl_j, false, cx),
+                Some(PickerNavStep::Down)
+            );
+            assert_eq!(
+                picker_ctrl_jk_step(&ctrl_k, false, cx),
+                Some(PickerNavStep::Up)
+            );
+
+            // Extra modifiers or bare letters are ignored.
+            assert_eq!(picker_ctrl_jk_step(&ctrl_shift_k, false, cx), None);
+            assert_eq!(picker_ctrl_jk_step(&plain_j, false, cx), None);
+
+            // Active IME composition suppresses Ctrl+J / Ctrl+K interception.
+            assert_eq!(picker_ctrl_jk_step(&ctrl_j, true, cx), None);
+            assert_eq!(picker_ctrl_jk_step(&ctrl_k, true, cx), None);
+
+            // Toggling back OFF takes effect immediately.
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = false;
+            assert_eq!(picker_ctrl_jk_step(&ctrl_j, false, cx), None);
+            assert_eq!(picker_ctrl_jk_step(&ctrl_k, false, cx), None);
+        });
     }
 }

@@ -329,8 +329,27 @@ impl SettingsWindow {
                 .gap_0()
                 .overflow_hidden()
                 .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                    let key = ev.keystroke.key.as_str();
+                    let composing = this
+                        .active_settings()
+                        .is_some_and(|s| s.menu_query.read(cx).is_composing());
                     let len = keys_visible.len();
+                    if let Some(step) =
+                        lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, composing, cx)
+                    {
+                        if let Some(s) = this.active_settings_mut() {
+                            let hi = s.menu_hi.min(len.saturating_sub(1));
+                            s.menu_hi = if step.is_down() {
+                                (hi + 1).min(len.saturating_sub(1))
+                            } else {
+                                hi.saturating_sub(1)
+                            };
+                            s.menu_scroll.scroll_to_item(s.menu_hi);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    let key = ev.keystroke.key.as_str();
                     match key {
                         "down" | "up" => {
                             if let Some(s) = this.active_settings_mut() {
@@ -1391,21 +1410,31 @@ impl SettingsWindow {
             }
             return;
         }
-        if !searching
-            || !self.active_settings().is_some_and(|s| {
-                s.navigation
-                    .search()
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-            })
-            || !matches!(key, "up" | "down" | "enter")
-        {
+        let search_focused = self.active_settings().is_some_and(|s| {
+            s.navigation
+                .search()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        if !searching || !search_focused {
             return;
         }
+        let search_composing = self
+            .active_settings()
+            .is_some_and(|s| s.navigation.search().read(cx).is_composing());
+        let nav_key = if let Some(step) =
+            lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, search_composing, cx)
+        {
+            if step.is_down() { "down" } else { "up" }
+        } else if matches!(key, "up" | "down" | "enter") {
+            key
+        } else {
+            return;
+        };
         let activation = self
             .active_settings_mut()
-            .and_then(|s| s.navigation.search_key(key, cx));
+            .and_then(|s| s.navigation.search_key(nav_key, cx));
         match activation {
             Some(navigation::SearchActivation::Shortcut(action)) => {
                 self.open_shortcut_search(action, window, cx)

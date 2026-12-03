@@ -53,6 +53,58 @@ pub fn resolve(
     }
 }
 
+/// Redmean weighted perceptual distance squared between two RGB colors.
+fn rgb_distance_sq(a: ColorRgb, b: ColorRgb) -> i64 {
+    let r_mean = (i64::from(a.r) + i64::from(b.r)) / 2;
+    let dr = i64::from(a.r) - i64::from(b.r);
+    let dg = i64::from(a.g) - i64::from(b.g);
+    let db = i64::from(a.b) - i64::from(b.b);
+    (((512 + r_mean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - r_mean) * db * db) >> 8)
+}
+
+/// Maps an arbitrary RGB color to the perceptually closest color in the active
+/// theme's 16-color ANSI palette or its default foreground. Used for opt-in
+/// terminal text presentation and its live preview in Settings.
+pub fn map_text_color_to_palette(
+    rgb: ColorRgb,
+    palette: &[ColorRgb; 256],
+    default_fg: ColorRgb,
+) -> ColorRgb {
+    let mut best = default_fg;
+    let mut best_dist = rgb_distance_sq(rgb, default_fg);
+    for &candidate in &palette[..16] {
+        let dist = rgb_distance_sq(rgb, candidate);
+        if dist < best_dist {
+            best = candidate;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
+/// Resolves a text (foreground or underline) color, optionally mapping
+/// hardcoded truecolor (`Spec`) and 256-color (`16..=255`) values onto the
+/// active theme palette while leaving named and ANSI-16 slots untouched.
+pub fn resolve_text_color(
+    color: AnsiColor,
+    palette: &[ColorRgb; 256],
+    default_fg: ColorRgb,
+    default_bg: ColorRgb,
+    force_theme_palette: bool,
+) -> (ColorRgb, bool) {
+    if !force_theme_palette {
+        return resolve(color, palette, default_fg, default_bg);
+    }
+    match color {
+        AnsiColor::Spec(rgb) => (map_text_color_to_palette(rgb, palette, default_fg), false),
+        AnsiColor::Indexed(i) if i >= 16 => (
+            map_text_color_to_palette(palette[i as usize], palette, default_fg),
+            false,
+        ),
+        other => resolve(other, palette, default_fg, default_bg),
+    }
+}
+
 /// SGR 2's colour: the ink at `DIM_OPACITY` over its cell, or — on a light
 /// cell where that fade would be illegible — the opaque ink
 /// `presets::legible_dim` solved for. `legible` is Settings → Appearance's
@@ -217,7 +269,7 @@ fn premultiplied(packed: u32, opacity: f32) -> Rgba {
 /// in the composited result: painting `blend_toward(a)` over `blend_toward(b)`
 /// equals `blend_toward(a over b)`, which is exactly what a uniform opacity
 /// of `dim` over the window background would produce.
-fn blend_toward(c: Hsla, dim: f32, under: Rgba) -> Hsla {
+pub(crate) fn blend_toward(c: Hsla, dim: f32, under: Rgba) -> Hsla {
     let c = Rgba::from(c);
     Rgba {
         r: dim * c.r + (1. - dim) * under.r,
@@ -308,6 +360,9 @@ impl PaintColors {
             legible_dim: cx
                 .try_global::<Config>()
                 .is_none_or(|c| c.theme_legible_palette),
+            force_theme_palette: cx
+                .try_global::<Config>()
+                .is_some_and(|c| c.terminal_force_theme_palette),
         }
     }
 
@@ -332,6 +387,7 @@ impl PaintColors {
             bg_rgb: self.bg_rgb,
             overrides: self.overrides,
             legible_dim: self.legible_dim,
+            force_theme_palette: self.force_theme_palette,
         }
     }
 }
@@ -820,5 +876,66 @@ mod tests {
             b: 125,
         }));
         assert!((opaque.r - 218. / 255.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn force_theme_palette_maps_hardcoded_text_colors_without_affecting_backgrounds() {
+        let theme = lyrel_ui_base::presets::builtins()
+            .into_iter()
+            .find(|t| t.id == "dark")
+            .expect("builtin dark theme");
+        let (mut colors, palette) = builtin_colors(&theme);
+
+        // Hardcoded truecolor red foreground + hardcoded truecolor blue background.
+        let term = painted_term("\x1b[38;2;255;20;20;48;2;10;20;240mX");
+        let point = Pos::new(Line(0), Column(0));
+
+        // Default OFF: exact truecolor preserved for both fg and bg.
+        colors.force_theme_palette = false;
+        let off = CellPainter::new(&term, &palette, &colors, None).at(point);
+        assert_eq!(
+            crate::palette::hsla_to_rgb(off.fg),
+            ColorRgb {
+                r: 255,
+                g: 20,
+                b: 20
+            }
+        );
+        assert_eq!(
+            crate::palette::hsla_to_rgb(off.bg),
+            ColorRgb {
+                r: 10,
+                g: 20,
+                b: 240
+            }
+        );
+
+        // Enabled ON: foreground maps onto active theme's ANSI-16 / default_fg;
+        // background remains untouched.
+        colors.force_theme_palette = true;
+        let on = CellPainter::new(&term, &palette, &colors, None).at(point);
+        let mapped_fg = crate::palette::hsla_to_rgb(on.fg);
+        let in_theme_palette = mapped_fg == colors.fg_rgb || palette[..16].contains(&mapped_fg);
+        assert!(
+            in_theme_palette,
+            "expected mapped foreground {mapped_fg:?} to belong to active theme palette"
+        );
+        assert_ne!(
+            mapped_fg,
+            ColorRgb {
+                r: 255,
+                g: 20,
+                b: 20
+            }
+        );
+        assert_eq!(
+            crate::palette::hsla_to_rgb(on.bg),
+            ColorRgb {
+                r: 10,
+                g: 20,
+                b: 240
+            },
+            "background must stay untouched when forcing theme palette for text"
+        );
     }
 }

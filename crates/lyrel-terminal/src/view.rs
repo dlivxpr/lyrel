@@ -53,9 +53,27 @@ use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 mod clipboard;
+pub use clipboard::RemoteDeliveryOutcome;
 
 pub const GRID_PAD_X: f32 = 8.;
 pub const GRID_PAD_Y: f32 = 4.;
+pub const COMPACT_GRID_PAD_X: f32 = 4.;
+pub const COMPACT_GRID_PAD_Y: f32 = 2.;
+
+pub fn grid_padding(density: lyrel_core::core::config::PaneDensity) -> (f32, f32) {
+    match density {
+        lyrel_core::core::config::PaneDensity::Comfortable => (GRID_PAD_X, GRID_PAD_Y),
+        lyrel_core::core::config::PaneDensity::Compact => (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y),
+    }
+}
+
+pub fn active_grid_padding(cx: &App) -> (f32, f32) {
+    let density = cx
+        .try_global::<Config>()
+        .map(|c| c.pane_density)
+        .unwrap_or_default();
+    grid_padding(density)
+}
 
 actions!(
     terminal,
@@ -287,6 +305,12 @@ pub struct TerminalView {
     owner_workspace: Option<lyrel_ui_base::session::WorkspaceId>,
     ssh_spec: Option<Box<lyrel_core::daemon::protocol::NativeSshSpec>>,
     remote_paste: super::paste::RemotePaste,
+    remote_upload_next_id: u64,
+    remote_uploads: Vec<clipboard::ActiveRemoteUpload>,
+    remote_upload_fallback: Option<clipboard::RemoteUploadFallback>,
+    draft_submit_epoch: u64,
+    pub(crate) composer_submit_epoch: u64,
+    pub(crate) pty_input_epoch: u64,
     remote_clipboard_write_in_flight: Option<u64>,
     remote_clipboard_write_generation: u64,
     pub focus_handle: FocusHandle,
@@ -696,6 +720,21 @@ impl TerminalView {
         self.owner_workspace
     }
 
+    /// Whether this terminal view currently holds pane input control (#569).
+    pub fn is_controlling(&self) -> bool {
+        self.terminal.is_controlling()
+    }
+
+    /// Explicitly request control takeover on this pane's daemon link (#569).
+    pub fn take_control(&mut self, cx: &mut Context<Self>) {
+        let allow_write = clipboard::allows_remote_clipboard_write(
+            self.workspace.as_ref(),
+            self.ssh_spec.as_deref(),
+        );
+        self.terminal.take_control(allow_write);
+        cx.notify();
+    }
+
     pub fn from_native_ssh_parts(
         parts: NativeSshParts,
         window: &mut Window,
@@ -775,6 +814,7 @@ impl TerminalView {
                     view.report_focus_change(focused);
                 },
                 foreground: |view, window, cx| view.poll_foreground(window, cx),
+                release_hidden: Self::release_hidden_render_resources,
                 deactivate: |view| {
                     view.input.forget_keys();
                     view.cancel_pending_link_click();
@@ -802,6 +842,12 @@ impl TerminalView {
             owner_workspace: None,
             ssh_spec: None,
             remote_paste: super::paste::RemotePaste::default(),
+            remote_upload_next_id: 0,
+            remote_uploads: Vec::new(),
+            remote_upload_fallback: None,
+            draft_submit_epoch: 0,
+            composer_submit_epoch: 0,
+            pty_input_epoch: 0,
             remote_clipboard_write_in_flight: None,
             remote_clipboard_write_generation: 0,
             focus_handle,
@@ -862,6 +908,23 @@ impl TerminalView {
 
     pub fn cursor_visible(&self) -> bool {
         self.lifecycle.cursor_visible()
+    }
+
+    /// Drop rebuildable per-frame render buffers (`grid_buf`, `grid_snap`, and
+    /// any pending `grid_retry`) while this pane is hidden. Rebuilt lazily on
+    /// the next visible paint. Never calls `cx.notify()`, preserving
+    /// hidden-pane output notification gating.
+    pub fn release_hidden_render_resources(&mut self) {
+        if self.grid_snap.is_some() {
+            self.grid_snap = None;
+        }
+        if !self.grid_buf.is_empty() || self.grid_buf.capacity() > 0 {
+            self.grid_buf.clear();
+            self.grid_buf.shrink_to_fit();
+        }
+        if self.grid_retry.is_some() {
+            self.grid_retry = None;
+        }
     }
 
     pub fn show_cursor(&mut self) {
@@ -1243,6 +1306,39 @@ impl TerminalView {
         self.terminal.at_prompt() && !self.has_pending_prompt_input()
     }
 
+    /// Whether `Go to Directory…` may `cd` in place in this pane (#574).
+    ///
+    /// True ONLY when:
+    /// - this pane belongs to `target_host` (and, for local targets, is not a
+    ///   nested SSH/WSL session);
+    /// - the pane accepts input and the shell is confirmed idle at a live
+    ///   prompt (no foreground program/agent, not on alternate screen);
+    /// - the input line is confirmed empty (inline prompt editor owns the
+    ///   prompt with no draft text, no pending typeahead, no IME preedit, and
+    ///   no open agent composer).
+    pub fn can_cd_in_place(&self, target_host: lyrel_ui_base::host_ops::HostId, cx: &App) -> bool {
+        if self.host_id != target_host {
+            return false;
+        }
+        if target_host.is_local() && (self.remote_context().is_some() || self.ssh_spec().is_some())
+        {
+            return false;
+        }
+        if !self.accepts_input(cx) {
+            return false;
+        }
+        if !self.idle_shell_ready_for_reuse() {
+            return false;
+        }
+        if self.input.shell_owns_prompt(&self.terminal) {
+            return false;
+        }
+        if !self.input.marked().is_empty() || self.composer_takes_files() {
+            return false;
+        }
+        true
+    }
+
     pub fn agent_result_unread(&self) -> bool {
         self.agent_activity.unread()
     }
@@ -1493,7 +1589,29 @@ impl TerminalView {
                 cmd, bracketed, false,
             ));
     }
+}
 
+/// Build a `cd` command line for `dir` using the target shell's quoting rules.
+///
+/// When `shell_program` is unknown (`None`), falls back to the target Host's
+/// path convention (`windows_paths`) rather than the local desktop OS, so a
+/// Windows desktop talking to a POSIX remote host still uses POSIX quoting.
+pub fn cd_command_for_directory(
+    dir: &std::path::Path,
+    shell_program: Option<&str>,
+    windows_paths: bool,
+) -> String {
+    let raw = dir.to_string_lossy();
+    let effective_shell = shell_program.or(Some(if windows_paths { "pwsh" } else { "sh" }));
+    let quoting = lyrel_core::core::shell_quote::quoting_for(effective_shell);
+    let quoted = lyrel_core::core::shell_quote::quote_for_shell(&raw, effective_shell);
+    match quoting {
+        lyrel_core::core::shell_quote::Quoting::Cmd => format!("cd /d {quoted}"),
+        _ => format!("cd {quoted}"),
+    }
+}
+
+impl TerminalView {
     pub fn shell_spec(&self) -> Option<ShellSpec> {
         self.shell_spec.clone()
     }
@@ -1530,6 +1648,10 @@ impl TerminalView {
 
     pub fn ssh_spec(&self) -> Option<Box<lyrel_core::daemon::protocol::NativeSshSpec>> {
         self.ssh_spec.clone()
+    }
+
+    pub fn restore_unsupported(&self) -> Option<&crate::remote::handshake::RestoreUnsupported> {
+        self.terminal.restore_unsupported()
     }
 
     pub fn set_restored_ssh_spec(
@@ -1846,6 +1968,48 @@ impl TerminalView {
             Direction::Left
         };
         self.step_match(direction, cx);
+    }
+
+    /// Scrolls the viewport to the previous OSC 133 prompt mark, returning
+    /// `true` if the viewport moved.
+    pub fn jump_to_previous_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.jump_to_prompt_mark(true, cx)
+    }
+
+    /// Scrolls the viewport to the next OSC 133 prompt mark, returning `true`
+    /// if the viewport moved.
+    pub fn jump_to_next_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.jump_to_prompt_mark(false, cx)
+    }
+
+    fn jump_to_prompt_mark(&mut self, previous: bool, cx: &mut Context<Self>) -> bool {
+        self.selection_scroll.cancel_animation();
+        let moved = {
+            let mut term = self.terminal.term.lock();
+            if term.mode().contains(Mode::ALT_SCREEN) {
+                false
+            } else if let Some(target) = self.terminal.prompt_jump_target(&term, previous) {
+                let live = super::reading::live_start(&term);
+                let desired = (live - target).clamp(0, term.grid.history_size() as i64) as usize;
+                let current = term.display_offset();
+                if desired == current {
+                    false
+                } else {
+                    term.scroll_display(rio_vt::crosswords::grid::Scroll::Delta(
+                        desired as i32 - current as i32,
+                    ));
+                    self.selection_scroll.did_scroll(&term, &self.terminal);
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if moved {
+            self.terminal.viewport_reporter().report();
+            cx.notify();
+        }
+        moved
     }
 
     /// Plain text of the retained buffer, including history and soft-wrapped
@@ -2334,13 +2498,13 @@ impl TerminalView {
 
     /// The scrollback bar, laid down the right edge of the grid.
     ///
-    /// The track is inset to the rows themselves — [`GRID_PAD_Y`] is padding
-    /// the grid never scrolls through, and counting it would leave the thumb
-    /// short of the ends by that much.
-    fn render_scrollbar(&self) -> impl IntoElement + use<> {
+    /// The track is inset to the rows themselves — vertical grid padding is
+    /// space the grid never scrolls through, and counting it would leave the
+    /// thumb short of the ends by that much.
+    fn render_scrollbar(&self, pad_y: f32) -> impl IntoElement + use<> {
         div()
             .absolute()
-            .top(px(GRID_PAD_Y))
+            .top(px(pad_y))
             .left_0()
             .right_0()
             .h(self.line_height * self.terminal.size().rows as f32)
@@ -2349,6 +2513,110 @@ impl TerminalView {
             // pane disagreeing with the sidebar about when a scrollbar is worth
             // showing would be the odd one out.
             .child(Scrollbar::vertical(&self.scroll_handle).id("terminal-scrollbar"))
+    }
+
+    /// Background color to fill pane padding (and optionally the pane header)
+    /// when `fill_padding_with_program_colors` is enabled.
+    ///
+    /// Uses the pane's active OSC 11 background (`effective_background`) first;
+    /// when no OSC 11 override is set and a full-screen TUI is active on the
+    /// alternate screen, falls back to the dominant painted perimeter cell
+    /// background so full-screen TUIs blend cleanly into pane edges.
+    pub fn program_padding_background(&self, cx: &App) -> Option<gpui_kit::Hsla> {
+        let enabled = cx
+            .try_global::<Config>()
+            .is_some_and(|c| c.fill_padding_with_program_colors);
+        if !enabled {
+            return None;
+        }
+        let overrides = *self
+            .terminal
+            .color_overrides
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if overrides
+            .get(lyrel_core::core::pane_colors::DEFAULT_BG)
+            .is_some()
+        {
+            let rgb = crate::color_scheme::effective_background(cx, &overrides);
+            let base = crate::element::colors::to_hsla(rgb);
+            let dim = self.dim.clamp(0., 1.);
+            return Some(if dim < 1. {
+                let under = crate::element::colors::dim_under(cx);
+                crate::element::colors::blend_toward(base, dim, under)
+            } else {
+                base
+            });
+        }
+        if self.frame.alt_screen {
+            // `self.grid_buf` already has pane dimming applied during snapshot
+            // construction, so returning the dominant perimeter cell background
+            // directly avoids double-dimming.
+            return self.dominant_alt_screen_background();
+        }
+        None
+    }
+
+    fn dominant_alt_screen_background(&self) -> Option<gpui_kit::Hsla> {
+        let geom = self.cell_geom?;
+        let rows = geom.rows;
+        let cols = geom.cols;
+        if rows == 0 || cols == 0 || self.grid_buf.len() < rows * cols {
+            return None;
+        }
+        let mut counts: [(rio_vt::config::colors::ColorRgb, gpui_kit::Hsla, usize); 8] = [(
+            rio_vt::config::colors::ColorRgb { r: 0, g: 0, b: 0 },
+            gpui_kit::Hsla::default(),
+            0,
+        );
+            8];
+        let mut used = 0usize;
+        let mut perimeter_total = 0usize;
+        let mut painted_total = 0usize;
+
+        let mut sample_cell = |idx: usize| {
+            let cell = &self.grid_buf[idx];
+            if cell.spacer {
+                return;
+            }
+            perimeter_total += 1;
+            if !cell.draw_bg {
+                return;
+            }
+            painted_total += 1;
+            let rgb = crate::palette::hsla_to_rgb(cell.bg);
+            for entry in &mut counts[..used] {
+                if entry.0 == rgb {
+                    entry.2 += 1;
+                    return;
+                }
+            }
+            if used < counts.len() {
+                counts[used] = (rgb, cell.bg, 1);
+                used += 1;
+            }
+        };
+
+        for col in 0..cols {
+            sample_cell(col);
+            if rows > 1 {
+                sample_cell((rows - 1) * cols + col);
+            }
+        }
+        for row in 1..rows.saturating_sub(1) {
+            sample_cell(row * cols);
+            if cols > 1 {
+                sample_cell(row * cols + (cols - 1));
+            }
+        }
+
+        if perimeter_total == 0 || painted_total * 2 < perimeter_total {
+            return None;
+        }
+        counts[..used]
+            .iter()
+            .max_by_key(|entry| entry.2)
+            .map(|entry| entry.1)
     }
 }
 
@@ -3504,7 +3772,9 @@ mod gpui_tests {
                             effects
                         }
                         Segment::Command { control, image } => state.apply(control, image),
-                        Segment::Reply(_) => panic!("q=2 must suppress malformed replies"),
+                        Segment::Reply(_) | Segment::IndirectRefused { .. } => {
+                            panic!("q=2 must suppress malformed replies")
+                        }
                     };
                     for effect in effects {
                         match effect {
@@ -6634,6 +6904,132 @@ mod gpui_tests {
         wait_for(cx, &|view| !view.terminal.at_prompt());
         assert_eq!(shape(cx), None, "a running command gets cursor_style back");
     }
+
+    /// #553: Whole-window GPUI test verifying that `TerminalView::set_grid_size`
+    /// on an echoing remote route reflows wrapped text locally right away
+    /// before `DaemonMsg::Size` returns, ignores superseded intermediate echoes
+    /// during continuous drags, and settles cleanly when confirmed.
+    #[gpui_kit::test]
+    fn local_resize_reflow_updates_view_before_remote_size_echo(cx: &mut TestAppContext) {
+        use lyrel_core::daemon::protocol::{ClientMsg, WinSize};
+        use lyrel_ui_base::route::PaneRoute;
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+        use std::io::Write as _;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        cx.update(|cx| cx.global_mut::<Config>().cursor_blink = false);
+
+        // Configure an echoing remote route (simulating a high-latency remote
+        // host advertising FEATURE_RESIZE_ECHO).
+        view.update(cx, |view, _| {
+            view.terminal.set_test_route(PaneRoute::Remote {
+                header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl("Ubuntu-22.04")),
+                resize_echo: true,
+            });
+        });
+
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let (cell, line, scale) = vcx.update(|window, cx| {
+            let view = view.read(cx);
+            (view.cell_width, view.line_height, window.scale_factor())
+        });
+
+        // Establish initial confirmed 80x24 geometry with a 100-char wrapped line.
+        daemon
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let wait_resize =
+            |daemon: &mut lyrel_core::daemon::transport::Stream, cols: u16, rows: u16| {
+                loop {
+                    match ClientMsg::read(daemon).expect("client resize frame") {
+                        ClientMsg::Resize(ws) if ws.cols == cols && ws.rows == rows => break,
+                        _ => continue,
+                    }
+                }
+            };
+        view.update(cx, |view, cx| {
+            view.set_grid_size(80, 24, cell, line, scale, cx);
+        });
+        wait_resize(&mut daemon, 80, 24);
+        let make_ws = |cols: u16, rows: u16| WinSize {
+            cols,
+            rows,
+            cell_w: (cell.as_f32() * scale).round().max(1.) as u16,
+            cell_h: (line.as_f32() * scale).round().max(1.) as u16,
+        };
+        DaemonMsg::Size(make_ws(80, 24))
+            .encode(&mut daemon)
+            .unwrap();
+        let long_line = "q".repeat(100);
+        DaemonMsg::Output(format!("{long_line}\r\n").into_bytes())
+            .encode(&mut daemon)
+            .unwrap();
+        daemon.flush().unwrap();
+
+        for _ in 0..400 {
+            let ready = view.read_with(cx, |view, _| {
+                !view.terminal.is_resize_pending()
+                    && view.terminal.term.lock().bounds_to_string(
+                        Pos::new(Line(1), Column(0)),
+                        Pos::new(Line(1), Column(19)),
+                    ) == "q".repeat(20)
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Continuous drag: 80x24 -> 95x26 -> 120x30 without any daemon echo yet.
+        view.update(cx, |view, cx| {
+            view.set_grid_size(95, 26, cell, line, scale, cx);
+            view.set_grid_size(120, 30, cell, line, scale, cx);
+        });
+        wait_resize(&mut daemon, 95, 26);
+        wait_resize(&mut daemon, 120, 30);
+
+        // Immediately visible before any DaemonMsg::Size returns!
+        view.read_with(cx, |view, _| {
+            let t = view.terminal.term.lock();
+            assert_eq!((t.columns(), t.screen_lines()), (120, 30));
+            assert_eq!(
+                t.bounds_to_string(Pos::new(Line(0), Column(0)), Pos::new(Line(0), Column(99))),
+                long_line
+            );
+            assert!(view.terminal.is_resize_pending());
+            assert_eq!(view.terminal.confirmed_size(), TermSize::new(80, 24));
+        });
+
+        // Superseded echo (95x26) then final confirmed echo (120x30).
+        DaemonMsg::Size(make_ws(95, 26))
+            .encode(&mut daemon)
+            .unwrap();
+        DaemonMsg::Size(make_ws(120, 30))
+            .encode(&mut daemon)
+            .unwrap();
+        daemon.flush().unwrap();
+
+        for _ in 0..400 {
+            let settled = view.read_with(cx, |view, _| {
+                !view.terminal.is_resize_pending()
+                    && view.terminal.confirmed_size() == TermSize::new(120, 30)
+            });
+            if settled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        view.read_with(cx, |view, _| {
+            assert!(!view.terminal.is_resize_pending());
+            assert_eq!(view.terminal.confirmed_size(), TermSize::new(120, 30));
+            let t = view.terminal.term.lock();
+            assert_eq!((t.columns(), t.screen_lines()), (120, 30));
+            assert_eq!(
+                t.bounds_to_string(Pos::new(Line(0), Column(0)), Pos::new(Line(0), Column(99))),
+                long_line
+            );
+        });
+    }
 }
 
 /// The window between the shell reporting a prompt and its line editor
@@ -6644,3 +7040,287 @@ mod gpui_tests {
 #[cfg(test)]
 #[path = "prompt_input/handover_tests.rs"]
 mod prompt_handover_tests;
+
+#[cfg(test)]
+mod cd_command_tests {
+    use super::cd_command_for_directory;
+    use std::path::Path;
+
+    #[test]
+    fn cd_command_quotes_spaces_quotes_and_chinese_for_posix_remote_even_on_windows() {
+        let dir = Path::new("/home/dev/my projects/O'Brien/项目 \"资料\"");
+        assert_eq!(
+            cd_command_for_directory(dir, None, false),
+            r#"cd '/home/dev/my projects/O'\''Brien/项目 "资料"'"#
+        );
+        assert_eq!(
+            cd_command_for_directory(dir, Some("/bin/zsh"), false),
+            r#"cd '/home/dev/my projects/O'\''Brien/项目 "资料"'"#
+        );
+    }
+
+    #[test]
+    fn cd_command_quotes_spaces_quotes_and_chinese_for_powershell_and_cmd() {
+        let dir = Path::new(r"C:\Users\dev\my projects\O'Brien\项目 资料");
+        assert_eq!(
+            cd_command_for_directory(dir, None, true),
+            r"cd 'C:\Users\dev\my projects\O''Brien\项目 资料'"
+        );
+        assert_eq!(
+            cd_command_for_directory(dir, Some("pwsh.exe"), true),
+            r"cd 'C:\Users\dev\my projects\O''Brien\项目 资料'"
+        );
+        let cmd_dir = Path::new(r"D:\work\项目 资料");
+        assert_eq!(
+            cd_command_for_directory(cmd_dir, Some("cmd.exe"), true),
+            r#"cd /d "D:\work\项目 资料""#
+        );
+    }
+}
+
+#[cfg(test)]
+mod pane_presentation_tests {
+    use super::test_support::rooted_harness;
+    use super::{
+        COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y, GRID_PAD_X, GRID_PAD_Y, TerminalView,
+        active_grid_padding, grid_padding,
+    };
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, point, px};
+    use lyrel_core::core::config::PaneDensity;
+    use lyrel_core::daemon::protocol::DaemonMsg;
+    use lyrel_ui_base::config::Config;
+
+    fn painted_quad_rgb_at(
+        _window: gpui_kit::AnyWindowHandle,
+        sample: gpui_kit::Point<gpui_kit::Pixels>,
+        vcx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<(u8, u8, u8)> {
+        vcx.update(|window, _| {
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .iter()
+                .filter_map(|quad| {
+                    let bounds = quad.bounds.map(|pixel| px(pixel.0 / scale));
+                    (bounds.origin.x <= sample.x
+                        && sample.x < bounds.origin.x + bounds.size.width
+                        && bounds.origin.y <= sample.y
+                        && sample.y < bounds.origin.y + bounds.size.height)
+                        .then(|| quad.background.as_solid())
+                        .flatten()
+                })
+                .next_back()
+                .map(|color| {
+                    let color = crate::palette::hsla_to_rgb(color);
+                    (color.r, color.g, color.b)
+                })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn pane_density_switches_terminal_grid_padding_cleanly(cx: &mut TestAppContext) {
+        assert_eq!(
+            grid_padding(PaneDensity::Comfortable),
+            (GRID_PAD_X, GRID_PAD_Y)
+        );
+        assert_eq!(
+            grid_padding(PaneDensity::Compact),
+            (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y)
+        );
+
+        let (window, view, _daemon) = rooted_harness(cx);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        let comfortable_origin = vcx.update(|window, cx| {
+            assert_eq!(active_grid_padding(cx), (GRID_PAD_X, GRID_PAD_Y));
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("comfortable frame").origin
+        });
+
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().pane_density = PaneDensity::Compact;
+        });
+        let compact_origin = vcx.update(|window, cx| {
+            assert_eq!(
+                active_grid_padding(cx),
+                (COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y)
+            );
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("compact frame").origin
+        });
+
+        assert_eq!(
+            (comfortable_origin.x - compact_origin.x).as_f32(),
+            GRID_PAD_X - COMPACT_GRID_PAD_X
+        );
+        assert_eq!(
+            (comfortable_origin.y - compact_origin.y).as_f32(),
+            GRID_PAD_Y - COMPACT_GRID_PAD_Y
+        );
+
+        // Switching back returns to the exact same origin with no jitter.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().pane_density = PaneDensity::Comfortable;
+        });
+        let restored_origin = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            view.read(cx).cell_geom.expect("restored frame").origin
+        });
+        assert_eq!(restored_origin, comfortable_origin);
+    }
+
+    #[gpui_kit::test]
+    fn fill_padding_with_program_colors_uses_osc11_and_alt_screen_bg(cx: &mut TestAppContext) {
+        let (window, view, mut daemon) = rooted_harness(cx);
+        let any_window: gpui_kit::AnyWindowHandle = window.into();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(any_window, cx);
+
+        // Set OSC 11 default background override on the pane.
+        vcx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.terminal
+                    .color_overrides
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .set(
+                        lyrel_core::core::pane_colors::DEFAULT_BG,
+                        [0x12, 0x34, 0x56],
+                    );
+            });
+        });
+
+        // Off by default: padding is not filled with the program background.
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).program_padding_background(cx), None);
+        });
+        assert_ne!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x12, 0x34, 0x56))
+        );
+
+        // Enabled: padding is filled with the active OSC 11 background color.
+        vcx.update(|window, cx| {
+            cx.global_mut::<Config>().fill_padding_with_program_colors = true;
+            window.render_frame(cx);
+            let bg = view
+                .read(cx)
+                .program_padding_background(cx)
+                .expect("OSC 11 background fills padding");
+            let rgb = crate::palette::hsla_to_rgb(bg);
+            assert_eq!((rgb.r, rgb.g, rgb.b), (0x12, 0x34, 0x56));
+        });
+        assert_eq!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x12, 0x34, 0x56))
+        );
+
+        // Clear OSC 11 override, enter alt screen, and fill cells with SGR 48;2;#224466.
+        vcx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.terminal
+                    .color_overrides
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .reset(lyrel_core::core::pane_colors::DEFAULT_BG);
+            });
+        });
+        DaemonMsg::Output(b"\x1b[?1049h\x1b[48;2;34;68;102m\x1b[2J\x1b[H".to_vec())
+            .encode(&mut daemon)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !vcx.update(|_, cx| view.read(cx).on_alt_screen()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for alt screen"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Two frames: first populates grid_buf from alt-screen cells, second paints surface with it.
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bg = view
+                .read(cx)
+                .program_padding_background(cx)
+                .expect("alt-screen TUI cell background fills padding");
+            let rgb = crate::palette::hsla_to_rgb(bg);
+            assert_eq!((rgb.r, rgb.g, rgb.b), (0x22, 0x44, 0x66));
+        });
+        assert_eq!(
+            painted_quad_rgb_at(any_window, point(px(1.), px(1.)), &mut vcx),
+            Some((0x22, 0x44, 0x66))
+        );
+
+        let _ = TerminalView::program_padding_background;
+    }
+
+    #[gpui_kit::test]
+    fn read_only_observer_state_and_explicit_take_control(cx: &mut TestAppContext) {
+        use lyrel_core::daemon::protocol::ClientMsg;
+
+        let (window, view, mut daemon) = rooted_harness(cx);
+        let any_window: gpui_kit::AnyWindowHandle = window.into();
+        let mut vcx = gpui_kit::VisualTestContext::from_window(any_window, cx);
+
+        assert!(vcx.update(|_, cx| view.read(cx).is_controlling()));
+
+        // Daemon demotes this client to a read-only observer.
+        DaemonMsg::ControlRole {
+            controlling: false,
+            epoch: 1,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_controlling()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for read-only observer state"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!vcx.update(|_, cx| view.read(cx).is_controlling()));
+
+        // Explicit takeover sends ClientMsg::TakeControl to the daemon.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.take_control(cx));
+        });
+        let mut saw_take_control = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match ClientMsg::read(&mut daemon) {
+                Ok(ClientMsg::TakeControl { .. }) => {
+                    saw_take_control = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_take_control,
+            "TerminalView::take_control must send ClientMsg::TakeControl"
+        );
+
+        // Daemon grants control back.
+        DaemonMsg::ControlRole {
+            controlling: true,
+            epoch: 2,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !vcx.update(|_, cx| view.read(cx).is_controlling()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for controller role restoration"
+            );
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).is_controlling()));
+    }
+}

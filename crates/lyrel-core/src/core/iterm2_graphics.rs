@@ -613,6 +613,11 @@ mod tests {
                         text.extend(bytes);
                     }
                     Segment::Reply(bytes) => replies.push(bytes),
+                    Segment::IndirectRefused { reply, .. } => {
+                        if let Some(bytes) = reply {
+                            replies.push(bytes);
+                        }
+                    }
                     Segment::Command {
                         control,
                         image: Some(image),

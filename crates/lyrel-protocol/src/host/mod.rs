@@ -333,6 +333,18 @@ pub trait HostRead: Send {
     fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>>;
 }
 
+/// Result of [`Host::open_read_validated`].
+pub enum ValidatedRead {
+    /// The source's strong ETag matches the caller's cached ETag.
+    NotModified { meta: Meta, etag: String },
+    /// The source changed (or no cached ETag was supplied); `reader` is bound
+    /// to the exact file version whose `etag` was computed.
+    Modified {
+        reader: Box<dyn HostRead>,
+        etag: String,
+    },
+}
+
 /// One streaming file write session staged on its Host.
 ///
 /// Segments are written sequentially (each at most `transfer::SEGMENT_BYTES_MAX`),
@@ -470,6 +482,23 @@ pub trait Host: Send + Sync + 'static {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "host does not support versioned segmented reads",
+        ))
+    }
+
+    /// Open `p` as a versioned read session validated with a strong content
+    /// ETag. When `if_none_match` matches the file's current strong ETag,
+    /// returns [`ValidatedRead::NotModified`] without keeping a file handle
+    /// open; otherwise returns [`ValidatedRead::Modified`] bound to the exact
+    /// version whose ETag was computed.
+    fn open_read_validated(
+        &self,
+        _p: &Path,
+        _if_none_match: Option<&str>,
+    ) -> io::Result<ValidatedRead> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host does not support ETag-validated reads",
         ))
     }
 

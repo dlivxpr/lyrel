@@ -83,6 +83,15 @@ pub(crate) struct Tab {
     pub(crate) program_summary_cache:
         std::cell::RefCell<crate::ui::program_summary::ProgramSummaryCache>,
     pub(crate) pip_interaction: Rc<crate::ui::pip_geometry::PipInteraction>,
+    /// Session-scoped mute: suppresses OS desktop notifications and alert sounds
+    /// for panes in this tab while keeping notification history intact.
+    muted: bool,
+    /// Session-scoped manual unread mark, kept strictly separate from program
+    /// attention state so neither clears or overwrites the other.
+    manual_unread: bool,
+    /// A newly spawned `Connecting` pane destined to become this tab's single
+    /// PiP pane as soon as its daemon `pane_id` lands.
+    pending_pip: Option<gpui_kit::EntityId>,
 }
 
 /// A sleeping tab: nothing of it runs, and everything a wake needs is here.
@@ -139,6 +148,9 @@ impl Tab {
             asleep: None,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
+            muted: false,
+            manual_unread: false,
+            pending_pip: None,
         }
     }
 
@@ -169,6 +181,9 @@ impl Tab {
             asleep: None,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
+            muted: false,
+            manual_unread: false,
+            pending_pip: None,
         }
     }
 
@@ -193,6 +208,27 @@ impl Tab {
     }
     pub(crate) fn name(&self) -> &Option<String> {
         &self.name
+    }
+
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub(crate) fn toggle_muted(&mut self) -> bool {
+        self.muted = !self.muted;
+        self.muted
+    }
+
+    pub(crate) fn is_manual_unread(&self) -> bool {
+        self.manual_unread
+    }
+
+    pub(crate) fn set_manual_unread(&mut self, unread: bool) {
+        self.manual_unread = unread;
+    }
+
+    pub(crate) fn clear_manual_unread(&mut self) -> bool {
+        std::mem::replace(&mut self.manual_unread, false)
     }
 
     /// Whether this tab's logical pane tree holds `leaf`, drawn or not.
@@ -448,7 +484,33 @@ impl Tab {
         }).cloned().or_else(|| leaves.iter().find(matches).cloned())
     }
 
+    pub(crate) fn set_pending_pip(&mut self, pane: gpui_kit::EntityId) {
+        self.pending_pip = Some(pane);
+    }
+
+    pub(crate) fn take_pending_pip(&mut self, pane: gpui_kit::EntityId) -> bool {
+        if self.pending_pip == Some(pane) {
+            self.pending_pip = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_pending_pip(&mut self) {
+        self.pending_pip = None;
+    }
+
     pub(crate) fn pip_slot(&self, cx: &App) -> Option<PaneSlot> {
+        if let Some(pending) = self.pending_pip
+            && let Some(slot) = self
+                .pane
+                .leaves()
+                .into_iter()
+                .find(|slot| slot.entity_id() == pending)
+        {
+            return Some(slot);
+        }
         if let Some(presentation) = &self.foreign_presentation {
             let pane = presentation.pip()?.pane();
             return self

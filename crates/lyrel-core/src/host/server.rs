@@ -54,6 +54,15 @@ pub const WORKER_LINGER: Duration = Duration::from_secs(10);
 
 pub const MAX_QUEUED: usize = 1024;
 
+/// Bounded worker concurrency for bulk data requests (`ReadChunk`, `WriteChunk`,
+/// `ReadFile`, `WriteFile`, `CopyPath`, `GitBlob`, search/scan), isolated from
+/// the interactive control pool (#550).
+pub const MAX_BULK_WORKERS: usize = 8;
+
+/// Bounded queue depth for bulk data requests; filling this queue rejects
+/// further bulk work with explicit backpressure without affecting control RPCs.
+pub const MAX_BULK_QUEUED: usize = 64;
+
 /// Read views one control connection may hold. A client opens one per open
 /// database document; the bound keeps a peer from pinning transactions on the
 /// server indefinitely.
@@ -102,6 +111,16 @@ pub trait PaneDirectory: Send + Sync {
             })
             .collect()
     }
+    /// Phase 1 of two-phase tab hibernation: save a pane's terminal history
+    /// without stopping its process.
+    fn save_pane_scrollback(&self, _pane_id: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// Phase 2 of two-phase tab hibernation: stop a pane whose history has
+    /// already been saved, keeping its stored screen on disk for wake.
+    fn stop_hibernated_pane(&self, pane_id: u64) {
+        self.hibernate_pane(pane_id);
+    }
     /// Stop a pane for a tab going to sleep: the processes go, the pane's last
     /// screen stays on disk for the wake to open with. Unlike closing a pane,
     /// which drops that screen because nobody will ask for it again.
@@ -110,6 +129,24 @@ pub trait PaneDirectory: Send + Sync {
     /// because nothing will ask to restore it again — a pane the tree never
     /// recorded, or one whose closed tab has aged off the recently-closed list.
     fn close_pane(&self, pane_id: u64);
+    /// Issue single-use attach tickets for a batch of visible panes in one
+    /// control round-trip (#569).
+    fn issue_attach_tickets(
+        &self,
+        pane_ids: &[u64],
+    ) -> Vec<crate::daemon::control::PaneAttachTicket> {
+        pane_ids
+            .iter()
+            .map(|&pane_id| crate::daemon::control::PaneAttachTicket {
+                pane_id,
+                ticket: None,
+                current_seq: 0,
+                oldest_seq: 0,
+                has_controller: false,
+                size: None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -154,6 +191,7 @@ struct Conn {
     /// every one of these is closed when the link ends.
     sqlite_views: Mutex<HashSet<u64>>,
     pool: Pool,
+    bulk_pool: Pool,
     machine: Option<Arc<MachineStore>>,
     machine_origin: Option<machine::SubscriberId>,
     identity: ConnectionIdentity,

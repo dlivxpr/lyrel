@@ -9,6 +9,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
             "This machine predates validated terminal titles; its pane titles may be trimmed until lyrel-server is updated"
         }
+        L10nKey::PaneRestoreNeedsDaemonUpdate => {
+            "Saved history was not restored: this endpoint (build {build}, protocol v{protocol}) predates scrollback restore; update lyrel-server"
+        }
         L10nKey::TerminalReturnLive => "↓ {rows} lines · Return to live",
         L10nKey::NotificationInbox => "Notifications",
         L10nKey::NotificationClearHistory => "Clear notification history",
@@ -183,6 +186,27 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SkillsMaintenanceFailed => "Failed: {error}",
         L10nKey::SkillsMaintenanceUnknownOutcome => {
             "Outcome unknown: {error}. Inspect the listed paths before retrying; do not repeat the removal blindly."
+        }
+        L10nKey::SkillsLyrelGuideTitle => "Lyrel usage guide",
+        L10nKey::SkillsLyrelGuideDescription => {
+            "Install or remove the built-in Lyrel CLI skill on the selected machine. Defaults to ~/.agents/skills/lyrel/."
+        }
+        L10nKey::SkillsLyrelGuideTarget => "Target",
+        L10nKey::SkillsLyrelGuideTargetShared => "Shared (~/.agents/skills/lyrel)",
+        L10nKey::SkillsLyrelGuideTargetProject => "Project (.agents/skills/lyrel)",
+        L10nKey::SkillsLyrelGuideStatusInstalled => "Installed",
+        L10nKey::SkillsLyrelGuideStatusOutdated => "Update available",
+        L10nKey::SkillsLyrelGuideStatusModified => "Modified locally",
+        L10nKey::SkillsLyrelGuideStatusForeign => "Foreign files (protected)",
+        L10nKey::SkillsLyrelGuideStatusNotInstalled => "Not installed",
+        L10nKey::SkillsLyrelGuideInstall => "Install",
+        L10nKey::SkillsLyrelGuideUpdate => "Update",
+        L10nKey::SkillsLyrelGuideUninstall => "Uninstall",
+        L10nKey::SkillsLyrelGuidePreserved => {
+            "Uninstalled Lyrel-managed files; preserved user files: {files}"
+        }
+        L10nKey::SkillsLyrelGuideProjectRequired => {
+            "Enter and apply a project path above to manage project-level installation."
         }
         L10nKey::StatisticsTitle => "Statistics",
         L10nKey::StatisticsKeywords => {
@@ -462,6 +486,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsReplace => "Replace",
         L10nKey::SettingsNoActionsMatch => "No actions match “{query}”",
         L10nKey::SettingsSearchShortcuts => "Search actions or keys",
+        L10nKey::SearchHintRebind => "Rebind",
+        L10nKey::ShortcutContextGlobal => "Global",
+        L10nKey::ShortcutContextLabel => "Context: {context}",
+        L10nKey::SettingsKeyLookupHeading => "Bindings for {keys}",
+        L10nKey::SettingsKeyLookupWinner => "Active",
+        L10nKey::SettingsKeyLookupNoMatches => "No actions bound to {keys}",
         L10nKey::SettingsHostsDesc => "Recently used hosts. Search to find any saved host.",
         L10nKey::SettingsAddHost => "Add host",
         L10nKey::SettingsNoHostsMatch => "No hosts match “{query}”",
@@ -675,6 +705,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CloseTabsTitle => "Close {count} tabs?",
         L10nKey::CloseTabsBody => "The shells in them end too.",
         L10nKey::Keep => "Keep",
+        L10nKey::TerminateNow => "Terminate now",
         L10nKey::SettingsNavAppearance => "Appearance",
         L10nKey::SettingsNavToolbar => "Toolbar",
         L10nKey::ToolbarTitleBar => "Title bar",
@@ -1029,6 +1060,23 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsDimInactivePanesDesc => {
             "Fade unfocused panes so the active one stands out."
         }
+        L10nKey::SettingsPaneDensity => "Pane density",
+        L10nKey::SettingsPaneDensityDesc => {
+            "Control padding and header spacing inside terminal panes."
+        }
+        L10nKey::SettingsPaneDensityComfortable => "Comfortable",
+        L10nKey::SettingsPaneDensityCompact => "Compact",
+        L10nKey::SettingsPaneHeaderVisibility => "Pane header visibility",
+        L10nKey::SettingsPaneHeaderVisibilityDesc => {
+            "Choose when the pane header and menu handle appear."
+        }
+        L10nKey::SettingsPaneHeaderAlways => "Always",
+        L10nKey::SettingsPaneHeaderShowOnHover => "Show on hover",
+        L10nKey::SettingsPaneHeaderHidden => "Hidden",
+        L10nKey::SettingsFillPaddingWithProgramColors => "Fill padding with program colors",
+        L10nKey::SettingsFillPaddingWithProgramColorsDesc => {
+            "Match pane padding and header to the active full-screen TUI or program background."
+        }
         L10nKey::SettingsMotionGroup => "Motion",
         L10nKey::SettingsMotionPreference => "Motion preference",
         L10nKey::SettingsMotionPreferenceDesc => {
@@ -1057,7 +1105,28 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsCustomThemes => "Custom themes",
         L10nKey::SettingsThemesRejected => "Not loaded from the themes folder",
         L10nKey::ThemeDuplicateFailed => "Could not duplicate the theme",
+        L10nKey::ThemeImportFailed => "Could not import the theme",
         L10nKey::ThemeSaveFailed => "Could not save the theme",
+        L10nKey::SettingsImportTheme => "Import theme",
+        L10nKey::SettingsImportThemeDesc => {
+            "Import a Ghostty theme file or .itermcolors palette with contrast safeguards."
+        }
+        L10nKey::SettingsImportThemeAction => "Import file",
+        L10nKey::SettingsImportThemeAuto => "Auto",
+        L10nKey::SettingsThemeClassification => "Appearance classification",
+        L10nKey::SettingsThemeClassificationDesc => {
+            "Override whether this theme is grouped under Light or Dark."
+        }
+        L10nKey::SettingsPaletteLightGroup => "Light themes",
+        L10nKey::SettingsPaletteDarkGroup => "Dark themes",
+        L10nKey::SettingsTerminalPreviewTitle => "Live preview",
+        L10nKey::SettingsTerminalPreviewDesc => {
+            "Reflects the active theme, font family, size, weight, line height, ligatures, and cursor."
+        }
+        L10nKey::SettingsTerminalPreviewLigaturesOn => "Ligatures on",
+        L10nKey::SettingsTerminalPreviewLigaturesOff => "Ligatures off",
+        L10nKey::SettingsTerminalPreviewBlinkOn => "Blink",
+        L10nKey::SettingsTerminalPreviewBlinkOff => "Steady",
         L10nKey::OpenInFileManagerFailed => "Could not open {path}",
         L10nKey::ExplorerMenuOpenIn => "Open in lyrel",
         L10nKey::ExplorerMenuOpenHere => "Open lyrel here",
@@ -1320,6 +1389,27 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsLinks => "Links",
         L10nKey::DetectUrls => "Detect URLs",
         L10nKey::SettingsDetectUrlsDesc => "Underline links on hover; {modifier}-click opens them.",
+        L10nKey::SettingsExternalLinkPolicy => "Links that open apps",
+        L10nKey::SettingsExternalLinkPolicyDesc => {
+            "Choose how custom URL schemes (such as vscode:// or mailto:) are handled when clicked."
+        }
+        L10nKey::SettingsExternalLinkPolicyAskFirst => "Ask first",
+        L10nKey::SettingsExternalLinkPolicyAlways => "Always",
+        L10nKey::SettingsExternalLinkPolicyNever => "Never",
+        L10nKey::ExternalLinkPromptTitle => "Open external app for \"{scheme}:\"?",
+        L10nKey::ExternalLinkPromptDetail => {
+            "A link from {source} wants to open an external application:\n\n{url}"
+        }
+        L10nKey::ExternalLinkPromptOpen => "Open App",
+        L10nKey::ExternalLinkBlocked => {
+            "Blocked opening \"{scheme}:\" link (Links that open apps is set to Never)."
+        }
+        L10nKey::ExternalLinkSchemeBlocked => "Blocked opening unsupported \"{scheme}:\" link.",
+        L10nKey::ExternalLinkSourceTerminal => "a terminal pane",
+        L10nKey::ExternalLinkSourceMarkdown => "a Markdown document",
+        L10nKey::ExternalLinkSourcePdf => "a PDF document",
+        L10nKey::ExternalLinkSourceGitHub => "GitHub",
+        L10nKey::ExternalLinkSourceUi => "lyrel",
         L10nKey::ForwardSshLoopbackLinks => "Forward remote ports",
         L10nKey::SettingsForwardSshLoopbackLinksDesc => {
             "Open a remote pane's localhost links here."
@@ -1385,6 +1475,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsKeyboard => "Keyboard",
         L10nKey::SettingsOptionAsMeta => "Option (⌥) acts as Meta",
         L10nKey::SettingsOptionAsMetaDesc => "⌥+key sends Meta, e.g. ⌥B moves back a word.",
+        L10nKey::SettingsPickerCtrlJkNavigation => "Ctrl+J / Ctrl+K navigation in pickers",
+        L10nKey::SettingsPickerCtrlJkNavigationDesc => {
+            "Use Ctrl+J and Ctrl+K to move down and up in Search Everywhere and list pickers when list navigation has focus."
+        }
+        L10nKey::SettingsSearchPickerCtrlJkNavigationKeywords => {
+            "ctrl+j ctrl+k picker list navigation search everywhere switcher vim"
+        }
         L10nKey::SettingsAgentsIntro => "Agent hooks",
         L10nKey::SettingsAgentsIntroDesc => {
             "Hooks show each agent's status — working, waiting, done — in the tab bar."
@@ -1465,12 +1562,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsProgramActivity => "Program activity",
         L10nKey::SettingsProgramActivityDesc => {
-            "Tab, desktop and sound channels by the activity a program reports. One result ends or fails, never both."
+            "Tab, desktop, badge and sound channels by the activity a program reports. One result ends or fails, never both."
         }
         L10nKey::ActivityRowRunning => "Running",
-        L10nKey::ActivityRowRunningDesc => {
-            "A program or agent is still working. Only the tab indicator applies."
-        }
+        L10nKey::ActivityRowRunningDesc => "A program or agent is still working.",
         L10nKey::ActivityRowWaiting => "Waiting",
         L10nKey::ActivityRowWaitingDesc => "A program or agent is waiting for your input.",
         L10nKey::ActivityRowEnded => "Ended",
@@ -1481,6 +1576,24 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ActivityChannelDesktop => "Desktop",
         L10nKey::ActivityChannelSound => "Sound",
         L10nKey::ActivityChannelBadge => "Badge",
+        L10nKey::SettingsNotificationVolume => "Notification sound volume",
+        L10nKey::SettingsNotificationVolumeDesc => {
+            "Volume for activity alert sounds. Set to 0% to mute sounds without turning channels off."
+        }
+        L10nKey::SettingsNotificationPosition => "In-app notification position",
+        L10nKey::SettingsNotificationPositionDesc => {
+            "Where floating in-app notices appear inside the terminal area."
+        }
+        L10nKey::NotificationPositionTopLeft => "Top left",
+        L10nKey::NotificationPositionTopCenter => "Top center",
+        L10nKey::NotificationPositionTopRight => "Top right",
+        L10nKey::NotificationPositionBottomLeft => "Bottom left",
+        L10nKey::NotificationPositionBottomCenter => "Bottom center",
+        L10nKey::NotificationPositionBottomRight => "Bottom right",
+        L10nKey::SettingsAnimateBlockedTabs => "Animate blocked tabs",
+        L10nKey::SettingsAnimateBlockedTabsDesc => {
+            "Pulse the status indicator on tabs waiting for your input. Paused when Reduce motion is active."
+        }
         L10nKey::SystemBadgeTabsNeedAttention => "Tabs needing attention: {count}",
         L10nKey::SettingsWindow => "Startup & restore",
         L10nKey::NotifyModeNever => "Never",
@@ -1550,7 +1663,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsUpdateReadyNextLaunch => {
             "It will be installed the next time you start lyrel."
         }
-        L10nKey::SettingsUpdateInstallNow => "Install and relaunch",
+        L10nKey::SettingsUpdateInstallNow => "Install and restart",
         L10nKey::SettingsUpdateDiscard => "Discard",
         L10nKey::SettingsAutoDownload => "Download updates in the background",
         L10nKey::SettingsAutoDownloadDesc => {
@@ -1562,10 +1675,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::UpdateDialogTitle => "Update available",
         L10nKey::UpdateDialogDetail => {
-            "lyrel {version} is available — you're on {current}. Installing restarts the app; lyrel server keeps running, so your panes survive."
+            "lyrel {version} is available — you're on {current}. Installing restarts the app. Running sessions are kept when the protocol is compatible; if it is incompatible, you will be asked whether to keep or restart lyrel server."
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} is available — you're on {current}. Installing restarts the app and lyrel server: processes in your panes are ended, and your tabs and layout come back with fresh shells."
+            "lyrel {version} is available — you're on {current}. Installing restarts the app and lyrel server: running processes in your panes will end, and your tabs and layout will come back with fresh shells."
         }
         L10nKey::UpdateDialogDetailManual => {
             "lyrel {version} is available — you're on {current}. {hint}"
@@ -1648,8 +1761,20 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "theme duplicate edit colors folder yaml import background image wallpaper"
         }
         L10nKey::SettingsSearchDetectUrlsKeywords => "links hyperlink clickable open",
+        L10nKey::SettingsSearchExternalLinkPolicyKeywords => {
+            "external app protocol custom scheme url link mailto vscode"
+        }
         L10nKey::SettingsSearchDimInactivePanesKeywords => {
             "fade unfocused inactive split pane focus opacity highlight active dimming"
+        }
+        L10nKey::SettingsSearchPaneDensityKeywords => {
+            "pane density compact comfortable padding spacing inset"
+        }
+        L10nKey::SettingsSearchPaneHeaderVisibilityKeywords => {
+            "pane header visibility always hover hidden handle menu chrome reveal"
+        }
+        L10nKey::SettingsSearchFillPaddingKeywords => {
+            "fill padding program colors background tui border edge blend"
         }
         L10nKey::SettingsSearchMotionKeywords => {
             "motion animation animate reduce reduced accessibility vestibular effects system allow"
@@ -1713,6 +1838,15 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchOscDesktopKeywords => {
             "osc notification desktop program escape sequence 9 99 777 explicit"
+        }
+        L10nKey::SettingsSearchNotificationVolumeKeywords => {
+            "notification sound volume audio mute alert level"
+        }
+        L10nKey::SettingsSearchNotificationPositionKeywords => {
+            "notification position placement corner toast banner grid"
+        }
+        L10nKey::SettingsSearchAnimateBlockedTabsKeywords => {
+            "animate blocked waiting tabs pulse sidebar indicator motion"
         }
         L10nKey::SettingsSearchOpacityKeywords => {
             "transparency translucent see through window alpha"
@@ -1832,6 +1966,23 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SftpTransferListFailed => "Could not check transfers: {error}",
         L10nKey::SftpPasteUploadFailed => "Could not upload {name} to {host}: {error}",
         L10nKey::SftpPasteRemoteHostFallback => "remote host",
+        L10nKey::RemoteUploadProgress => "Uploading {done}/{total} · {name}",
+        L10nKey::RemoteUploadProgressBytes => "Uploading {done}/{total} · {name} ({pct}%)",
+        L10nKey::RemoteUploadCancel => "Cancel",
+        L10nKey::RemoteUploadFilesUploadedTitle => "Files uploaded",
+        L10nKey::RemoteUploadFilesUploadedMessage => {
+            "Target changed before upload finished: {paths}"
+        }
+        L10nKey::RemoteUploadCopyPath => "Copy remote path",
+        L10nKey::RemoteUploadIncomplete => {
+            "Upload to {host} did not complete ({details}); terminal input was not modified"
+        }
+        L10nKey::RemoteUploadOutcomeFailed => "failed",
+        L10nKey::RemoteUploadOutcomeCancelled => "cancelled",
+        L10nKey::RemoteUploadOutcomeTaskVanished => "task vanished",
+        L10nKey::RemoteUploadOutcomeStalled => "stalled",
+        L10nKey::RemoteUploadOutcomeNotStarted => "not started",
+        L10nKey::RemoteUploadOutcomeResultUnknown => "result unknown",
         L10nKey::LinkFileOpenFailed => "Could not open {path}: {error}",
         L10nKey::ForwardDisconnected => "Disconnected",
         L10nKey::ForwardDisconnectedFrom => "Disconnected from {host}",
@@ -1855,6 +2006,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ForwardAdvancedToggle => "Advanced",
         L10nKey::ForwardSimpleToggle => "Simple",
         L10nKey::ForwardRequestFailed => "Could not reach the session — nothing changed.",
+        L10nKey::ForwardWaitingToReconnect => "Waiting to reconnect",
+        L10nKey::ForwardPortConflict => "Port {port} is occupied — choose a new port",
+        L10nKey::ForwardEnded => "Ended",
         L10nKey::FileTreePlaceholderFileName => "file name",
         L10nKey::FileTreePlaceholderFolderName => "folder name",
         L10nKey::FileTreePlaceholderNewName => "new name",
@@ -3787,9 +3941,19 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdNewGroupSubtitle => "an empty pinned group in the sidebar",
         L10nKey::CmdOpenFolderAsGroup => "Open Folder as Group",
         L10nKey::CmdOpenFolderAsGroupSubtitle => "pin a folder; tabs opened in it join",
+        L10nKey::CmdGoToDirectory => "Go to Directory",
+        L10nKey::CmdGoToDirectorySubtitle => {
+            "change directory in an idle shell, or open a new pane to the right"
+        }
+        L10nKey::CmdInsertPathOrFile => "Insert Path / File / Photo",
+        L10nKey::CmdInsertPathOrFileSubtitle => {
+            "pick files or photos and insert their path (uploading first for remote panes)"
+        }
         L10nKey::CmdRenameTab => "Rename Tab",
         L10nKey::CmdSplitRight => "Split Right",
         L10nKey::CmdSplitDown => "Split Down",
+        L10nKey::CmdSplitBestFit => "Split Best Fit",
+        L10nKey::CmdRevealPaneHeader => "Reveal Pane Header",
         L10nKey::CmdZoomPane => "Zoom Pane",
         L10nKey::CmdNextPane => "Next Pane",
         L10nKey::CmdPreviousPane => "Previous Pane",
@@ -3797,6 +3961,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdFocusPaneRight => "Focus Pane Right",
         L10nKey::CmdFocusPaneUp => "Focus Pane Up",
         L10nKey::CmdFocusPaneDown => "Focus Pane Down",
+        L10nKey::CmdNavigateFocusBack => "Navigate Back",
+        L10nKey::CmdNavigateFocusForward => "Navigate Forward",
+        L10nKey::CmdJumpToPreviousPrompt => "Jump to Previous Prompt",
+        L10nKey::CmdJumpToNextPrompt => "Jump to Next Prompt",
         L10nKey::CmdResizePaneLeft => "Resize Pane Left",
         L10nKey::CmdResizePaneRight => "Resize Pane Right",
         L10nKey::CmdResizePaneUp => "Resize Pane Up",
@@ -3828,6 +3996,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdForkSession => "Fork Session",
         L10nKey::CmdForkSessionSubtitle => "branch this agent session into a new tab",
         L10nKey::CmdMarkTabAsUnread => "Mark Tab as Unread",
+        L10nKey::CmdMuteTab => "Mute Tab",
         L10nKey::CmdHibernateTab => "Hibernate Tab",
         L10nKey::CmdHibernateTabSubtitle => {
             "stop its processes to free memory; selecting it wakes it"
@@ -3995,7 +4164,32 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppSplitPaneFailed => "Could not split the pane: {error}",
         L10nKey::PaneDragHandleTooltip => "Drag to move or park; click for pane commands",
         L10nKey::PaneMenuTitle => "Pane commands",
-        L10nKey::PaneMoveToTab => "Move pane to new tab",
+        L10nKey::PaneMoveToTab => "Move Pane to Tab",
+        L10nKey::PaneMoveToNewTab => "New Tab",
+        L10nKey::PaneMoveToTabTitle => "Move Pane to Tab",
+        L10nKey::PaneReadOnlyObserver => "Read-only observer",
+        L10nKey::PaneTakeControl => "Take control",
+        L10nKey::CmdMoveTabToNewWindow => "Move Tab to New Window",
+        L10nKey::CmdMoveTabToPreviousWorkspace => "Move Tab to Previous Workspace",
+        L10nKey::CmdMoveTabToNextWorkspace => "Move Tab to Next Workspace",
+        L10nKey::TabContextMoveToWorkspace => "Move Tab to Workspace",
+        L10nKey::TabTransferReasonSingleTab => "This is the only tab in the window",
+        L10nKey::TabTransferReasonNoOtherWorkspace => "No other workspace available",
+        L10nKey::TabTransferReasonPaneConnecting => "Wait for connecting panes to finish",
+        L10nKey::TabTransferReasonMixedHosts => {
+            "Tab mixes panes from different hosts (including local SSH panes)"
+        }
+        L10nKey::TabTransferReasonHostMismatch => {
+            "Panes run on a different host than the target workspace"
+        }
+        L10nKey::TabTransferReasonLocalSshInRemote => {
+            "Local native SSH panes cannot move into a remote workspace"
+        }
+        L10nKey::TabTransferReasonTargetDisconnected => "Target workspace host is disconnected",
+        L10nKey::TabTransferReasonServerUnsupported => {
+            "Target server does not support moving tabs across workspaces"
+        }
+        L10nKey::PaneNewPip => "New PiP terminal pane",
         L10nKey::PaneEnterPip => "Move pane to picture-in-picture",
         L10nKey::PaneRestorePip => "Restore picture-in-picture to tiled layout",
         L10nKey::PaneTogglePip => "Toggle pane picture-in-picture",
@@ -4338,10 +4532,16 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsNoneLower => "none",
         L10nKey::SettingsSearchCommandLineToolTitle => "Command line tool",
         L10nKey::TabContextMarkUnread => "Mark as Unread",
+        L10nKey::TabContextMuteTab => "Mute Tab",
+        L10nKey::TabContextUnmuteTab => "Unmute Tab",
+        L10nKey::TabTooltipMuted => "Notifications muted for this tab",
+        L10nKey::TabTooltipManualUnread => "Marked as unread",
         L10nKey::TabContextHibernate => "Hibernate",
         L10nKey::TabContextWake => "Wake",
         L10nKey::TabTooltipAsleep => "Hibernated — select to wake",
         L10nKey::TabWakeFailed => "Could not wake the tab: none of its panes could be started",
+        L10nKey::TabHibernateFailed => "Could not hibernate tab: {reason}",
+        L10nKey::TabHibernateRetry => "Retry hibernate",
         // ---- The right panel's GitHub tab ----
         L10nKey::GitHubIssues => "Issues",
         L10nKey::GitHubPulls => "Pull Requests",
@@ -4411,6 +4611,88 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::GitHubShowFullText => "Show full text",
         L10nKey::GitHubShowHiddenComments => "Show {count} more comments",
         L10nKey::GitHubShowAllReviewers => "Show all {count} reviewers",
+        L10nKey::SettingsTerminalPresentation => "Terminal presentation",
+        L10nKey::SettingsForceThemePalette => "Force theme palette for text",
+        L10nKey::SettingsForceThemePaletteDesc => {
+            "Map hardcoded truecolor and 256-color terminal text to the active theme palette. Terminal display only; off preserves exact program colors."
+        }
+        L10nKey::SettingsSearchForceThemePaletteKeywords => {
+            "force theme palette text truecolor 256 color ansi presentation"
+        }
+        L10nKey::SettingsForceThemePalettePreview => "Text palette preview",
+        L10nKey::SettingsForceThemePalettePreviewOriginal => "Program",
+        L10nKey::SettingsForceThemePalettePreviewMapped => "Theme",
+        L10nKey::SettingsForceCursorStyle => "Force cursor style",
+        L10nKey::SettingsForceCursorStyleDesc => {
+            "Ignore application cursor-style escape sequences (DECSCUSR) and always use your configured cursor shape."
+        }
+        L10nKey::SettingsSearchForceCursorStyleKeywords => {
+            "force cursor style shape decscusr override escape sequence"
+        }
+        L10nKey::SettingsTerminalAnchor => "Terminal anchoring",
+        L10nKey::SettingsTerminalAnchorDesc => {
+            "Anchor short terminal output to the top or bottom edge of the viewport."
+        }
+        L10nKey::SettingsSearchTerminalAnchorKeywords => {
+            "terminal anchor bottom top align viewport output"
+        }
+        L10nKey::SettingsTerminalAnchorTop => "Top",
+        L10nKey::SettingsTerminalAnchorBottom => "Bottom",
+        L10nKey::SettingsActivePaneEdgeHighlight => "Active pane edge highlight",
+        L10nKey::SettingsActivePaneEdgeHighlightDesc => {
+            "Draw a configurable border around the focused pane."
+        }
+        L10nKey::SettingsSearchActivePaneEdgeHighlightKeywords => {
+            "active pane edge highlight focus border color opacity"
+        }
+        L10nKey::SettingsActivePaneEdgeColor => "Edge highlight color",
+        L10nKey::SettingsActivePaneEdgeColorDesc => {
+            "Border color for the focused pane. Reset to follow the active theme accent."
+        }
+        L10nKey::SettingsActivePaneEdgeOpacity => "Edge highlight opacity",
+        L10nKey::SettingsActivePaneEdgeOpacityDesc => "Opacity of the focused pane border.",
+        L10nKey::SettingsActivePaneEdgePreview => "Focused pane",
+        L10nKey::SettingsDiagnosticsTitle => "Server Diagnostics",
+        L10nKey::SettingsDiagnosticsIntro => {
+            "Local and connected remote daemon builds, uptime, protocol versions, and negotiated capabilities."
+        }
+        L10nKey::SettingsDiagnosticsLocalServer => "Local server",
+        L10nKey::SettingsDiagnosticsRemoteServer => "Remote server · {label}",
+        L10nKey::SettingsDiagnosticsNoRemoteServers => "No remote servers connected",
+        L10nKey::SettingsDiagnosticsCopyRow => "Diagnostic info",
+        L10nKey::SettingsDiagnosticsCopyRowDesc => {
+            "Preview and copy redacted version or debug details for issue reports."
+        }
+        L10nKey::SettingsCopyVersionInfo => "Copy Version Info",
+        L10nKey::SettingsCopyDebugInfo => "Copy Debug Info",
+        L10nKey::SettingsCopyVersionInfoTitle => "Preview Version Info",
+        L10nKey::SettingsCopyDebugInfoTitle => "Preview Debug Info",
+        L10nKey::SettingsDiagnosticsRedactionNotice => {
+            "Tokens, credentials, proxy passwords, and sensitive arguments are redacted before copying."
+        }
+        L10nKey::SettingsDiagnosticsCopyAction => "Copy to Clipboard",
+        L10nKey::SettingsDiagnosticsCopiedNotice => "Diagnostic info copied to clipboard.",
+        L10nKey::SettingsDiagnosticsCapabilities => "{count} capabilities",
+        L10nKey::SettingsDiagnosticsMissingCapabilities => "Missing capabilities: {detail}",
+        L10nKey::SettingsDiagnosticsIncompatibilities => "Incompatible: {detail}",
+        L10nKey::SettingsDiagnosticsUnreachable => "Not connected",
+        L10nKey::SettingsSshAgentTitle => "SSH Agent",
+        L10nKey::SettingsSshAgentIntro => {
+            "Inspect keys loaded in your local SSH agent. Authorized separately from forwarding agent credentials to remote hosts."
+        }
+        L10nKey::SettingsSshAgentAuthorize => "Inspect local SSH Agent keys",
+        L10nKey::SettingsSshAgentAuthorizeDesc => {
+            "Reads public key metadata from your local SSH agent only; never enables ForwardAgent on remote hosts."
+        }
+        L10nKey::SettingsSshAgentStatusLabel => "Agent status",
+        L10nKey::SettingsSshAgentNotAuthorized => {
+            "Not authorized — enable local inspection above to check loaded SSH agent keys."
+        }
+        L10nKey::SettingsSshAgentLoading => "Checking local SSH agent…",
+        L10nKey::SettingsSshAgentUnavailable => "Unavailable ({reason})",
+        L10nKey::SettingsSshAgentConnectedEmpty => "Connected ({endpoint}) — no keys loaded",
+        L10nKey::SettingsSshAgentConnectedCount => "Connected ({endpoint}) — {count} key(s) loaded",
+        L10nKey::SettingsSshAgentRefresh => "Refresh",
     }
 }
 

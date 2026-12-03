@@ -147,6 +147,348 @@ pub fn read_file_segmented(
     Ok(ReadOutcome { meta, bytes })
 }
 
+/// Outcome of an ETag-validated segmented download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidatedDownload {
+    /// The remote file's strong ETag matched `if_none_match`; callers can reuse
+    /// their verified cached bytes without transferring payload data.
+    NotModified { meta: Meta, etag: String },
+    /// The remote file differed (or no cached ETag was provided); the downloaded
+    /// bytes have been verified against `etag`.
+    Downloaded {
+        meta: Meta,
+        etag: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Download `path` with ETag validation and bounded chunked pulls.
+///
+/// When `if_none_match` matches the source's strong ETag, returns
+/// [`ValidatedDownload::NotModified`] without transferring file contents.
+/// Otherwise pulls bounded segments and verifies that the reassembled bytes
+/// match the ETag digest before returning [`ValidatedDownload::Downloaded`].
+pub fn download_file_validated(
+    host: &dyn Host,
+    path: &Path,
+    if_none_match: Option<&str>,
+    budget: u64,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(ReadProgress),
+) -> io::Result<ValidatedDownload> {
+    cancel.check().map_err(Cancelled::into_io)?;
+    let (mut reader, etag) = match host.open_read_validated(path, if_none_match)? {
+        super::ValidatedRead::NotModified { meta, etag } => {
+            return Ok(ValidatedDownload::NotModified { meta, etag });
+        }
+        super::ValidatedRead::Modified { reader, etag } => (reader, etag),
+    };
+    let meta = reader.meta();
+    if meta.is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("{} is a directory", path.display()),
+        ));
+    }
+    if let Err(exceeded) =
+        transfer::preview_budget(meta.len <= budget, "the preview input budget was exceeded")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("{}: {exceeded}", path.display()),
+        ));
+    }
+    let capacity = usize::try_from(meta.len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "{} does not fit this platform's address space",
+                path.display()
+            ),
+        )
+    })?;
+    let _reservation =
+        transfer_admission()
+            .reserve(meta.len, meta.len)
+            .map_err(|pressure: WorkingPressure| {
+                io::Error::new(io::ErrorKind::OutOfMemory, pressure.to_string())
+            })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    while (bytes.len() as u64) < meta.len {
+        cancel.check().map_err(Cancelled::into_io)?;
+        let remaining = meta.len - bytes.len() as u64;
+        let segment = reader.read_segment(remaining.min(transfer::SEGMENT_BYTES))?;
+        if segment.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "host returned no bytes with {} of {} read from {}",
+                    bytes.len(),
+                    meta.len,
+                    path.display()
+                ),
+            ));
+        }
+        if segment.len() as u64 > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "host returned {} bytes for the {} left in the opened version of {}",
+                    segment.len(),
+                    remaining,
+                    path.display()
+                ),
+            ));
+        }
+        bytes.extend_from_slice(&segment);
+        progress(ReadProgress {
+            read: bytes.len() as u64,
+            total: meta.len,
+        });
+    }
+    cancel.check().map_err(Cancelled::into_io)?;
+    if !transfer::verify_etag(&bytes, &etag) {
+        return Err(file_changed(format!(
+            "{} digest did not match its validated ETag",
+            path.display()
+        )));
+    }
+    Ok(ValidatedDownload::Downloaded { meta, etag, bytes })
+}
+
+/// Upload raw bytes (arbitrary binary or image data) to `destination` via
+/// bounded streaming segments, returning a unified [`transfer::FileTransferResult`].
+pub fn upload_bytes_segmented(
+    host: &dyn Host,
+    source_label: impl Into<String>,
+    destination: &Path,
+    bytes: &[u8],
+    chunk_bytes: usize,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(ReadProgress),
+) -> transfer::FileTransferResult {
+    let source = source_label.into();
+    let dest_str = Some(destination.to_string_lossy().into_owned());
+    let total = bytes.len() as u64;
+
+    if cancel.is_cancelled() {
+        return transfer::FileTransferResult::with_outcome(
+            source,
+            dest_str,
+            transfer::TransferOutcome::Cancelled,
+            0,
+            Some("transfer cancelled before start".into()),
+        );
+    }
+
+    let mut writer = match host.open_write(destination) {
+        Ok(writer) => writer,
+        Err(err) => {
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Failed,
+                0,
+                Some(err.to_string()),
+            );
+        }
+    };
+
+    let chunk_size = chunk_bytes.clamp(1, transfer::SEGMENT_BYTES_MAX as usize);
+    let mut written: u64 = 0;
+    for chunk in transfer::split_byte_chunks(bytes, chunk_size) {
+        if cancel.is_cancelled() {
+            writer.cancel();
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Cancelled,
+                written,
+                Some("transfer cancelled".into()),
+            );
+        }
+        if let Err(err) = writer.write_segment(chunk) {
+            writer.cancel();
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Failed,
+                written,
+                Some(err.to_string()),
+            );
+        }
+        written += chunk.len() as u64;
+        progress(ReadProgress {
+            read: written,
+            total,
+        });
+    }
+
+    if cancel.is_cancelled() {
+        writer.cancel();
+        return transfer::FileTransferResult::with_outcome(
+            source,
+            dest_str,
+            transfer::TransferOutcome::Cancelled,
+            written,
+            Some("transfer cancelled before commit".into()),
+        );
+    }
+
+    match writer.commit() {
+        Ok(_meta) => {
+            let digest = transfer::content_digest(bytes);
+            let etag = transfer::strong_etag_from_digest(&digest);
+            transfer::FileTransferResult::completed(
+                source,
+                dest_str,
+                written,
+                Some(digest),
+                Some(etag),
+            )
+        }
+        Err(err) => {
+            // A transport disconnect during commit leaves the destination
+            // ambiguous: the remote rename may have succeeded before the reply
+            // was lost, so classify it as `ResultUnknown` rather than `Failed`.
+            let outcome = if is_ambiguous_commit_error(&err) {
+                transfer::TransferOutcome::ResultUnknown
+            } else {
+                transfer::TransferOutcome::Failed
+            };
+            transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                outcome,
+                written,
+                Some(err.to_string()),
+            )
+        }
+    }
+}
+
+/// Upload UTF-8 text to `destination` split strictly on UTF-8 character
+/// boundaries, returning a unified [`transfer::FileTransferResult`].
+pub fn upload_utf8_segmented(
+    host: &dyn Host,
+    source_label: impl Into<String>,
+    destination: &Path,
+    text: &str,
+    chunk_bytes: usize,
+    cancel: &CancelToken,
+    mut progress: impl FnMut(ReadProgress),
+) -> transfer::FileTransferResult {
+    let source = source_label.into();
+    let dest_str = Some(destination.to_string_lossy().into_owned());
+    let total = text.len() as u64;
+
+    if cancel.is_cancelled() {
+        return transfer::FileTransferResult::with_outcome(
+            source,
+            dest_str,
+            transfer::TransferOutcome::Cancelled,
+            0,
+            Some("transfer cancelled before start".into()),
+        );
+    }
+
+    let mut writer = match host.open_write(destination) {
+        Ok(writer) => writer,
+        Err(err) => {
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Failed,
+                0,
+                Some(err.to_string()),
+            );
+        }
+    };
+
+    let chunk_size = chunk_bytes.clamp(
+        transfer::MIN_UTF8_CHUNK_BYTES,
+        transfer::SEGMENT_BYTES_MAX as usize,
+    );
+    let mut written: u64 = 0;
+    for chunk in transfer::split_utf8_chunks(text, chunk_size) {
+        if cancel.is_cancelled() {
+            writer.cancel();
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Cancelled,
+                written,
+                Some("transfer cancelled".into()),
+            );
+        }
+        if let Err(err) = writer.write_segment(chunk.as_bytes()) {
+            writer.cancel();
+            return transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                transfer::TransferOutcome::Failed,
+                written,
+                Some(err.to_string()),
+            );
+        }
+        written += chunk.len() as u64;
+        progress(ReadProgress {
+            read: written,
+            total,
+        });
+    }
+
+    if cancel.is_cancelled() {
+        writer.cancel();
+        return transfer::FileTransferResult::with_outcome(
+            source,
+            dest_str,
+            transfer::TransferOutcome::Cancelled,
+            written,
+            Some("transfer cancelled before commit".into()),
+        );
+    }
+
+    match writer.commit() {
+        Ok(_meta) => {
+            let digest = transfer::content_digest(text.as_bytes());
+            let etag = transfer::strong_etag_from_digest(&digest);
+            transfer::FileTransferResult::completed(
+                source,
+                dest_str,
+                written,
+                Some(digest),
+                Some(etag),
+            )
+        }
+        Err(err) => {
+            let outcome = if is_ambiguous_commit_error(&err) {
+                transfer::TransferOutcome::ResultUnknown
+            } else {
+                transfer::TransferOutcome::Failed
+            };
+            transfer::FileTransferResult::with_outcome(
+                source,
+                dest_str,
+                outcome,
+                written,
+                Some(err.to_string()),
+            )
+        }
+    }
+}
+
+fn is_ambiguous_commit_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

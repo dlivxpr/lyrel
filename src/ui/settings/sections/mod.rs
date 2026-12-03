@@ -6,7 +6,7 @@
 //! [`crate::ui::settings_window::SettingsEvent`] instead of a direct call.
 use super::*;
 
-mod about;
+pub(crate) mod about;
 mod appearance;
 pub(crate) mod editor;
 mod general;

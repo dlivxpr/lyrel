@@ -148,7 +148,12 @@ impl EditorPanelState {
         };
         let (path, anchor) = match target {
             links::Target::External(url) => {
-                cx.open_url(url.as_str());
+                lyrel_ui_base::external_link::open_external_link(
+                    url.as_str(),
+                    lyrel_ui_base::external_link::ExternalLinkSource::Markdown,
+                    window,
+                    cx,
+                );
                 return;
             }
             links::Target::Anchor(anchor) => {

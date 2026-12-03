@@ -94,6 +94,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Appearance,
+            title: SettingsForceThemePalette,
+            keywords: SettingsSearchForceThemePaletteKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
             title: SettingsCustomThemes,
             keywords: SettingsSearchCustomThemesKeywords,
         },
@@ -117,6 +122,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             section: Appearance,
             title: SettingsDimInactivePanes,
             keywords: SettingsSearchDimInactivePanesKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsPaneDensity,
+            keywords: SettingsSearchPaneDensityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsPaneHeaderVisibility,
+            keywords: SettingsSearchPaneHeaderVisibilityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsFillPaddingWithProgramColors,
+            keywords: SettingsSearchFillPaddingKeywords,
         },
         SearchEntry {
             section: Appearance,
@@ -183,6 +203,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             section: Appearance,
             title: SettingsCursorBlink,
             keywords: SettingsSearchCursorBlinkKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsForceCursorStyle,
+            keywords: SettingsSearchForceCursorStyleKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsTerminalAnchor,
+            keywords: SettingsSearchTerminalAnchorKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsActivePaneEdgeHighlight,
+            keywords: SettingsSearchActivePaneEdgeHighlightKeywords,
         },
         SearchEntry {
             section: Appearance,
@@ -256,6 +291,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Terminal,
+            title: SettingsExternalLinkPolicy,
+            keywords: SettingsSearchExternalLinkPolicyKeywords,
+        },
+        SearchEntry {
+            section: Terminal,
             title: ForwardSshLoopbackLinks,
             keywords: SettingsSearchForwardSshLoopbackLinksKeywords,
         },
@@ -284,6 +324,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             section: KeyboardMouse,
             title: SettingsOptionAsMeta,
             keywords: SettingsSearchOptionAsMetaKeywords,
+        },
+        SearchEntry {
+            section: KeyboardMouse,
+            title: SettingsPickerCtrlJkNavigation,
+            keywords: SettingsSearchPickerCtrlJkNavigationKeywords,
         },
         SearchEntry {
             section: KeyboardMouse,
@@ -476,6 +521,21 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
             keywords: SettingsSearchActivityFailedKeywords,
         },
         SearchEntry {
+            section: General,
+            title: SettingsNotificationVolume,
+            keywords: SettingsSearchNotificationVolumeKeywords,
+        },
+        SearchEntry {
+            section: General,
+            title: SettingsNotificationPosition,
+            keywords: SettingsSearchNotificationPositionKeywords,
+        },
+        SearchEntry {
+            section: General,
+            title: SettingsAnimateBlockedTabs,
+            keywords: SettingsSearchAnimateBlockedTabsKeywords,
+        },
+        SearchEntry {
             section: KeyboardMouse,
             title: SettingsSearchKeybindingsTitle,
             keywords: SettingsSearchKeybindingsKeywords,
@@ -512,10 +572,17 @@ impl SearchEntry {
     pub(super) fn config_key(&self) -> &'static str {
         match self.title {
             L10nKey::SettingsDimInactivePanes => "dim_inactive_panes",
+            L10nKey::SettingsPaneDensity => "pane_density",
+            L10nKey::SettingsPaneHeaderVisibility => "pane_header_visibility",
+            L10nKey::SettingsFillPaddingWithProgramColors => "fill_padding_with_program_colors",
             L10nKey::SettingsMotionPreference => "motion_preference",
             L10nKey::SettingsCursorBlink => "cursor_blink",
             L10nKey::SettingsCursorShape => "cursor_style",
             L10nKey::SettingsPromptCursorShape => "prompt_cursor_style",
+            L10nKey::SettingsForceThemePalette => "terminal_force_theme_palette",
+            L10nKey::SettingsForceCursorStyle => "terminal_force_cursor_style",
+            L10nKey::SettingsTerminalAnchor => "terminal_anchor",
+            L10nKey::SettingsActivePaneEdgeHighlight => "active_pane_edge_highlight",
             L10nKey::SettingsScrollback => "scrollback_limit",
             L10nKey::SettingsNewTabPosition => "new_tab_position",
             L10nKey::SettingsConfirmClose => "confirm_close",
@@ -540,11 +607,15 @@ impl SearchEntry {
             L10nKey::ActivityRowWaiting => "program_activity",
             L10nKey::ActivityRowEnded => "program_activity",
             L10nKey::ActivityRowFailed => "program_activity",
+            L10nKey::SettingsNotificationVolume => "notification_volume",
+            L10nKey::SettingsNotificationPosition => "notification_position",
+            L10nKey::SettingsAnimateBlockedTabs => "animate_blocked_tabs",
             L10nKey::SettingsTerminalBell => "bell",
             L10nKey::SettingsRestoreLastLayout => "restore_session",
             L10nKey::SettingsPerPaneHistory => "per_pane_history",
             L10nKey::SettingsShowTrayIcon => "show_tray_icon",
             L10nKey::SettingsOptionAsMeta => "macos_option_as_alt",
+            L10nKey::SettingsPickerCtrlJkNavigation => "picker_ctrl_jk_navigation",
             L10nKey::SettingsHideMouseWhileTyping => "mouse_hide_while_typing",
             L10nKey::SettingsFocusFollowsMouse => "focus_follows_mouse",
             L10nKey::SettingsReportMouseToApps => "mouse_reporting",
@@ -562,6 +633,7 @@ impl SearchEntry {
             L10nKey::SettingsCheckUpdatesOnLaunch => "check_for_updates",
             L10nKey::SettingsAutoDownload => "auto_download_updates",
             L10nKey::DetectUrls => "link_url",
+            L10nKey::SettingsExternalLinkPolicy => "external_link_policy",
             L10nKey::ForwardSshLoopbackLinks => "ssh_loopback_forward",
             L10nKey::SettingsVerifyHostKeys => "verify_host_keys",
             L10nKey::WarnBeforeClosing => "ssh_warn_on_close",
@@ -610,6 +682,11 @@ impl SearchEntry {
             L10nKey::SettingsBlur => t(L10nKey::SettingsBlurDesc),
             L10nKey::SettingsBackdrop => t(L10nKey::SettingsBackdropDesc),
             L10nKey::SettingsDimInactivePanes => t(L10nKey::SettingsDimInactivePanesDesc),
+            L10nKey::SettingsPaneDensity => t(L10nKey::SettingsPaneDensityDesc),
+            L10nKey::SettingsPaneHeaderVisibility => t(L10nKey::SettingsPaneHeaderVisibilityDesc),
+            L10nKey::SettingsFillPaddingWithProgramColors => {
+                t(L10nKey::SettingsFillPaddingWithProgramColorsDesc)
+            }
             L10nKey::SettingsMotionPreference => t(L10nKey::SettingsMotionPreferenceDesc),
             L10nKey::SettingsFontSize => t(L10nKey::SettingsFontSizeDesc),
             L10nKey::SettingsUiFontFamily => t(L10nKey::SettingsUiFontFamilyDesc),
@@ -623,6 +700,12 @@ impl SearchEntry {
             L10nKey::SettingsCursorShape => t(L10nKey::SettingsCursorShapeDesc),
             L10nKey::SettingsPromptCursorShape => t(L10nKey::SettingsPromptCursorShapeDesc),
             L10nKey::SettingsCursorBlink => t(L10nKey::SettingsCursorBlinkDesc),
+            L10nKey::SettingsForceThemePalette => t(L10nKey::SettingsForceThemePaletteDesc),
+            L10nKey::SettingsForceCursorStyle => t(L10nKey::SettingsForceCursorStyleDesc),
+            L10nKey::SettingsTerminalAnchor => t(L10nKey::SettingsTerminalAnchorDesc),
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                t(L10nKey::SettingsActivePaneEdgeHighlightDesc)
+            }
             L10nKey::SettingsBackgroundImage => t(L10nKey::SettingsBackgroundImageDesc),
             L10nKey::SettingsImageOpacity => t(L10nKey::SettingsImageOpacityDesc),
             L10nKey::SettingsProgram => t(L10nKey::SettingsProgramDesc),
@@ -639,6 +722,9 @@ impl SearchEntry {
             L10nKey::SettingsTabCompletion => t(L10nKey::SettingsTabCompletionDesc),
             L10nKey::SettingsHistorySearch => t(L10nKey::SettingsHistorySearchDesc),
             L10nKey::SettingsOptionAsMeta => t(L10nKey::SettingsOptionAsMetaDesc),
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                t(L10nKey::SettingsPickerCtrlJkNavigationDesc)
+            }
             L10nKey::SettingsSmartSelection => t(L10nKey::SettingsSmartSelectionDesc),
             L10nKey::SettingsCopyOnSelect => t(L10nKey::SettingsCopyOnSelectDesc),
             L10nKey::SettingsTrimTrailingSpaces => t(L10nKey::SettingsTrimTrailingSpacesDesc),
@@ -674,10 +760,14 @@ impl SearchEntry {
             L10nKey::ActivityRowWaiting => t(L10nKey::ActivityRowWaitingDesc),
             L10nKey::ActivityRowEnded => t(L10nKey::ActivityRowEndedDesc),
             L10nKey::ActivityRowFailed => t(L10nKey::ActivityRowFailedDesc),
+            L10nKey::SettingsNotificationVolume => t(L10nKey::SettingsNotificationVolumeDesc),
+            L10nKey::SettingsNotificationPosition => t(L10nKey::SettingsNotificationPositionDesc),
+            L10nKey::SettingsAnimateBlockedTabs => t(L10nKey::SettingsAnimateBlockedTabsDesc),
             L10nKey::SettingsAppHttpProxy => t(L10nKey::SettingsAppHttpProxyDesc),
             L10nKey::SettingsAutoDownload => t(L10nKey::SettingsAutoDownloadDesc),
             L10nKey::SettingsPerPaneHistory => t(L10nKey::SettingsPerPaneHistoryDescription),
             L10nKey::DetectUrls => t(L10nKey::SettingsDetectUrlsDesc),
+            L10nKey::SettingsExternalLinkPolicy => t(L10nKey::SettingsExternalLinkPolicyDesc),
             L10nKey::ForwardSshLoopbackLinks => t(L10nKey::SettingsForwardSshLoopbackLinksDesc),
             L10nKey::OpenFilesWith => t(L10nKey::SettingsOpenFilesModeDesc),
             _ => "",
@@ -705,6 +795,13 @@ impl SearchEntry {
             L10nKey::SettingsDimInactivePanes => {
                 cfg.dim_inactive_panes != defaults.dim_inactive_panes
             }
+            L10nKey::SettingsPaneDensity => cfg.pane_density != defaults.pane_density,
+            L10nKey::SettingsPaneHeaderVisibility => {
+                cfg.pane_header_visibility != defaults.pane_header_visibility
+            }
+            L10nKey::SettingsFillPaddingWithProgramColors => {
+                cfg.fill_padding_with_program_colors != defaults.fill_padding_with_program_colors
+            }
             L10nKey::SettingsMotionPreference => {
                 cfg.motion_preference != defaults.motion_preference
             }
@@ -712,6 +809,19 @@ impl SearchEntry {
             L10nKey::SettingsCursorShape => cfg.cursor_style != defaults.cursor_style,
             L10nKey::SettingsPromptCursorShape => {
                 cfg.prompt_cursor_style != defaults.prompt_cursor_style
+            }
+            L10nKey::SettingsForceThemePalette => {
+                cfg.terminal_force_theme_palette != defaults.terminal_force_theme_palette
+            }
+            L10nKey::SettingsForceCursorStyle => {
+                cfg.terminal_force_cursor_style != defaults.terminal_force_cursor_style
+            }
+            L10nKey::SettingsTerminalAnchor => cfg.terminal_anchor != defaults.terminal_anchor,
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                cfg.active_pane_edge_highlight != defaults.active_pane_edge_highlight
+                    || cfg.active_pane_edge_color != defaults.active_pane_edge_color
+                    || (cfg.active_pane_edge_opacity - defaults.active_pane_edge_opacity).abs()
+                        > 1e-4
             }
             L10nKey::SettingsScrollback => cfg.scrollback_limit != defaults.scrollback_limit,
             L10nKey::SettingsNewTabPosition => cfg.new_tab_position != defaults.new_tab_position,
@@ -767,12 +877,24 @@ impl SearchEntry {
             L10nKey::ActivityRowFailed => {
                 cfg.program_activity.failed != defaults.program_activity.failed
             }
+            L10nKey::SettingsNotificationVolume => {
+                (cfg.notification_volume - defaults.notification_volume).abs() > f32::EPSILON
+            }
+            L10nKey::SettingsNotificationPosition => {
+                cfg.notification_position != defaults.notification_position
+            }
+            L10nKey::SettingsAnimateBlockedTabs => {
+                cfg.animate_blocked_tabs != defaults.animate_blocked_tabs
+            }
             L10nKey::SettingsTerminalBell => cfg.bell != defaults.bell,
             L10nKey::SettingsRestoreLastLayout => cfg.restore_session != defaults.restore_session,
             L10nKey::SettingsPerPaneHistory => cfg.per_pane_history != defaults.per_pane_history,
             L10nKey::SettingsShowTrayIcon => cfg.show_tray_icon != defaults.show_tray_icon,
             L10nKey::SettingsOptionAsMeta => {
                 cfg.macos_option_as_alt != defaults.macos_option_as_alt
+            }
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                cfg.picker_ctrl_jk_navigation != defaults.picker_ctrl_jk_navigation
             }
             L10nKey::SettingsHideMouseWhileTyping => {
                 cfg.mouse_hide_while_typing != defaults.mouse_hide_while_typing
@@ -805,6 +927,9 @@ impl SearchEntry {
                 cfg.auto_download_updates != defaults.auto_download_updates
             }
             L10nKey::DetectUrls => cfg.link_url != defaults.link_url,
+            L10nKey::SettingsExternalLinkPolicy => {
+                cfg.external_link_policy != defaults.external_link_policy
+            }
             L10nKey::ForwardSshLoopbackLinks => {
                 cfg.ssh_loopback_forward != defaults.ssh_loopback_forward
             }

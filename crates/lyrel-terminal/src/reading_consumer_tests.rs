@@ -1285,7 +1285,9 @@ fn reading_resize_orders_old_width_scroll_and_latest_geometry_without_more_outpu
     reading_ordered_screen(&mut sender, 101, 1);
     reading_ordered_size(&mut sender, 40, 24);
     graphics_recovery_wait(cx, "latest Size did not reach the mirror", |cx| {
-        view.read_with(cx, |view, _| view.terminal.term.lock().columns() == 40)
+        view.read_with(cx, |view, _| {
+            view.terminal.term.lock().columns() == 40 && !view.terminal.is_resize_pending()
+        })
     });
     window
         .update(cx, |_, window, cx| {
@@ -1294,9 +1296,9 @@ fn reading_resize_orders_old_width_scroll_and_latest_geometry_without_more_outpu
         })
         .unwrap();
     assert_eq!(
-        reading_painted_rows(&view, cx),
-        before,
-        "Size alone cannot pair new text with old graphics geometry"
+        reading_painted_rows(&view, cx)[0],
+        "LINE-047",
+        "local reflow preserves the three rows of user scroll across pending resizes (#553)"
     );
     reading_ordered_screen(&mut sender, 97, 2);
     graphics_assert_production_paint_at(window, &view, cx, TermSize::new(40, 24));

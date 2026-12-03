@@ -48,6 +48,7 @@ pub struct LifecycleCallbacks<T: 'static> {
     pub event: fn(&mut T, PaneEvent, &mut Context<T>),
     pub focus: fn(&mut T, bool, &mut Context<T>),
     pub foreground: fn(&mut T, &mut Window, &mut Context<T>),
+    pub release_hidden: fn(&mut T),
     pub detach: fn(&mut T),
     pub deactivate: fn(&mut T),
 }
@@ -79,6 +80,7 @@ impl TerminalLifecycle {
         let on_event = callbacks.event;
         let event_images = images.clone();
         let state = callbacks.state;
+        let on_release_hidden = callbacks.release_hidden;
         let on_detach = callbacks.detach;
         let pump = cx.spawn(async move |this, cx| {
             let mut batch = Vec::new();
@@ -97,6 +99,9 @@ impl TerminalLifecycle {
                                 continue;
                             }
                             on_event(view, event, cx);
+                        }
+                        if !state(view).is_displayed() {
+                            on_release_hidden(view);
                         }
                         // Admission can be waiting for this exact GPU lease. Even
                         // hidden panes return retired pages after this batch, not
@@ -170,6 +175,9 @@ impl TerminalLifecycle {
                     .await;
                 if this
                     .update_in(cx, |view, window, cx| {
+                        if !state(view).is_displayed() {
+                            on_release_hidden(view);
+                        }
                         poll_images.release_retired(window, cx);
                         // Shell and agent facts must still advance while hidden.
                         on_foreground(view, window, cx);

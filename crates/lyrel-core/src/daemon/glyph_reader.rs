@@ -277,12 +277,14 @@ mod pipeline_tests {
         let mut glyph = GlyphSniffer::new();
         let mut graphics = GraphicsSniffer::new_local(true);
         let mut discovery = crate::core::xtgettcap::Sniffer::default();
+        let mut resume = crate::daemon::resume::ResumeSniffer::new();
         let extracted = graphics_reader::extract(
             b"\x1b_25a1;q;cp=100000\x1b\\",
+            &mut resume,
             &mut clipboard,
             &mut glyph,
             &mut graphics,
-            &mut || Some(true),
+            &mut || crate::core::kitty_graphics::MediaLocality::Verified,
             &mut discovery,
         );
         graphics_reader::consume(extracted, &state, &gate, &writer, Some(1), &mut graphics);

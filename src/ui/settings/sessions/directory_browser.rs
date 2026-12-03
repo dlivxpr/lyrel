@@ -203,6 +203,15 @@ impl SettingsWindow {
                     this.browse_sessions_directory(target, window, cx);
                 }),
                 on_select_file: None,
+                on_step: Some(Rc::new(|this: &mut Self, forward, _window, cx| {
+                    if let Some(browser) = this
+                        .active_settings_mut()
+                        .and_then(|s| s.sessions.directory_browser.as_mut())
+                    {
+                        browser.step_selection(forward);
+                        cx.notify();
+                    }
+                })),
                 on_cancel: Rc::new(|this: &mut Self, window, cx| {
                     this.cancel_sessions_directory(window, cx);
                 }),

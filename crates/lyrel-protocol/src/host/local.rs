@@ -438,6 +438,119 @@ impl Host for LocalHost {
         }))
     }
 
+    fn open_read_validated(
+        &self,
+        p: &Path,
+        if_none_match: Option<&str>,
+    ) -> io::Result<super::ValidatedRead> {
+        use sha2::{Digest as _, Sha256};
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        guard_off_ui();
+        let lmd = fs::metadata(p)?;
+        if lmd.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("{} is a directory", p.display()),
+            ));
+        }
+        if !lmd.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", p.display()),
+            ));
+        }
+        let Some(lease) = ReadLease::acquire(p)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} cannot be held stable for a versioned read: this volume or path grants no read lease",
+                    p.display()
+                ),
+            ));
+        };
+        let mut file = fs::File::open(p)?;
+        let md = file.metadata()?;
+        if md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("{} is a directory", p.display()),
+            ));
+        }
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", p.display()),
+            ));
+        }
+        let Some(version) = FileVersion::of_open_file(&file)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} is on a volume that reports no change time, so one read version cannot be proven",
+                    p.display()
+                ),
+            ));
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if lease.broke() {
+            return Err(super::read::file_changed(format!(
+                "{} changed while its ETag was being computed",
+                p.display()
+            )));
+        }
+        if !version.matches_path(p)? {
+            return Err(super::read::file_changed(format!(
+                "{} was replaced while its ETag was being computed",
+                p.display()
+            )));
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        let etag = super::transfer::strong_etag_from_digest(&hex);
+
+        let lmd = fs::symlink_metadata(p)?;
+        let is_symlink = lmd.file_type().is_symlink();
+        #[cfg(windows)]
+        let is_symlink = is_symlink || is_reparse_point(&lmd);
+        let meta = Meta {
+            is_dir: false,
+            is_symlink,
+            len: md.len(),
+            mtime: md.modified().ok().map(MTime::from_system_time),
+            readonly: md.permissions().readonly(),
+        };
+
+        if if_none_match.is_some_and(|cached| cached == etag) {
+            return Ok(super::ValidatedRead::NotModified { meta, etag });
+        }
+
+        file.seek(SeekFrom::Start(0))?;
+        Ok(super::ValidatedRead::Modified {
+            reader: Box::new(LocalRead {
+                path: p.to_path_buf(),
+                file,
+                lease,
+                version,
+                meta,
+                offset: 0,
+            }),
+            etag,
+        })
+    }
+
     /// The real path behind `p`, in the spelling the rest of lyrel keys by.
     ///
     /// `fs::canonicalize` answers with the extended-length form on Windows —

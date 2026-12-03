@@ -267,6 +267,7 @@ const HEADING_TILE_GLYPH: f32 = 12.;
 /// on, and its own row is where that switch is.
 pub(crate) fn forwards_port(m: &ManagedForward, port: u16) -> bool {
     m.enabled
+        && m.effective_state() == crate::daemon::protocol::ForwardState::Active
         && m.kind == crate::daemon::protocol::SshForwardKind::Local
         && m.target_port == port
         && crate::daemon::protocol::PortEntry::reaches_loopback(&m.target_host)
@@ -1736,7 +1737,17 @@ impl LyrelApp {
             }))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| {
                 this.confirm_browser_list_selection(window, cx);
-            }));
+            }))
+            .on_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if let Some(step) =
+                        lyrel_ui_base::config::picker_ctrl_jk_step(&ev.keystroke, false, cx)
+                    {
+                        this.move_browser_list_selection(step.is_down(), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            );
         for (ix, tab) in layout.web_tabs.iter().enumerate() {
             // Two lines a row: the title reads live once the page reports
             // one (the stored hint covers restore until then), the URL is
@@ -4533,6 +4544,8 @@ mod tests {
             description: None,
             status: ForwardStatus::Listening,
             enabled: true,
+            state: Some(crate::daemon::protocol::ForwardState::Active),
+            saved: false,
         }
     }
 
@@ -4571,6 +4584,13 @@ mod tests {
         let mut off = forward(SshForwardKind::Local, "localhost", 3000);
         off.enabled = false;
         assert!(!forwards_port(&off, 3000));
+
+        let mut waiting = forward(SshForwardKind::Local, "localhost", 3000);
+        waiting.state = Some(crate::daemon::protocol::ForwardState::WaitingToReconnect);
+        assert!(
+            !forwards_port(&waiting, 3000),
+            "a forward waiting to reconnect is not currently reachable"
+        );
     }
 
     fn diff(added: u32, removed: u32, open: bool) -> InfoRow {

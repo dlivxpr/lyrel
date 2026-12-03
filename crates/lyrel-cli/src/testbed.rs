@@ -51,6 +51,7 @@ pub fn two_workspace_machine() -> Machine {
         attachment: None,
         groups: Default::default(),
         closed: Vec::new(),
+        pending_closes: Vec::new(),
         accepted_reopen: None,
         foreign_view: None,
     };
@@ -71,6 +72,7 @@ pub fn two_workspace_machine() -> Machine {
         attachment: None,
         groups: Default::default(),
         closed: Vec::new(),
+        pending_closes: Vec::new(),
         accepted_reopen: None,
         foreign_view: None,
     };

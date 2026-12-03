@@ -58,6 +58,49 @@ impl SettingsWindow {
         });
     }
 
+    pub(crate) fn set_terminal_force_theme_palette(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.terminal_force_theme_palette = on);
+    }
+
+    pub(crate) fn set_terminal_force_cursor_style(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.terminal_force_cursor_style = on);
+        cx.emit(SettingsEvent::TerminalCursorChanged {
+            force_visible: false,
+        });
+    }
+
+    pub(crate) fn set_terminal_anchor(
+        &mut self,
+        anchor: lyrel_core::core::config::TerminalAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.terminal_anchor = anchor);
+    }
+
+    pub(crate) fn set_active_pane_edge_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.active_pane_edge_highlight = on);
+    }
+
+    pub(crate) fn set_active_pane_edge_color(
+        &mut self,
+        color: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = color
+            .as_deref()
+            .and_then(lyrel_core::core::config::normalize_hex_color);
+        self.update_config(cx, |cfg| cfg.active_pane_edge_color = normalized);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_pane_edge_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(
+            lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MIN,
+            lyrel_core::core::config::ACTIVE_PANE_EDGE_OPACITY_MAX,
+        );
+        self.update_config(cx, |cfg| cfg.active_pane_edge_opacity = clamped);
+    }
+
     pub(crate) fn persist_settings_config(&mut self, cx: &mut Context<Self>) {
         let config = cx.global::<Config>().clone();
         let error = config.try_save().err().map(|error| error.to_string());
@@ -109,6 +152,14 @@ impl SettingsWindow {
         self.update_config(cx, |cfg| cfg.link_url = on);
     }
 
+    pub(crate) fn set_external_link_policy(
+        &mut self,
+        policy: lyrel_core::core::config::ExternalLinkPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.external_link_policy = policy);
+    }
+
     pub(crate) fn set_link_file_open(
         &mut self,
         mode: lyrel_core::core::config::LinkFileOpen,
@@ -128,6 +179,55 @@ impl SettingsWindow {
     pub(crate) fn set_ssh_warn_on_close(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.ssh_warn_on_close = on);
     }
+
+    pub(crate) fn set_ssh_agent_status_authorized(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.ssh_agent_status_authorized = on);
+        if on {
+            self.refresh_ssh_agent_status(cx);
+        } else if let Some(s) = self.active_settings_mut() {
+            s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+            s.ssh.agent_status = ssh::SshAgentViewState::Idle;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn refresh_ssh_agent_status(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<Config>().ssh_agent_status_authorized {
+            if let Some(s) = self.active_settings_mut() {
+                s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+                s.ssh.agent_status = ssh::SshAgentViewState::Idle;
+            }
+            cx.notify();
+            return;
+        }
+        let seq = {
+            let Some(s) = self.active_settings_mut() else {
+                return;
+            };
+            s.ssh.agent_probe_seq = s.ssh.agent_probe_seq.wrapping_add(1);
+            s.ssh.agent_status = ssh::SshAgentViewState::Loading;
+            s.ssh.agent_probe_seq
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async { lyrel_core::daemon::ssh::probe_ssh_agent_status_blocking() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !cx.global::<Config>().ssh_agent_status_authorized {
+                    return;
+                }
+                if let Some(s) = this.active_settings_mut()
+                    && s.ssh.agent_probe_seq == seq
+                {
+                    s.ssh.agent_status = ssh::SshAgentViewState::Ready(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     pub(crate) fn set_check_for_updates(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.check_for_updates = on);
     }
@@ -145,6 +245,30 @@ impl SettingsWindow {
 
     pub(crate) fn set_dim_inactive_panes(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.dim_inactive_panes = on);
+    }
+
+    pub(crate) fn set_pane_density(
+        &mut self,
+        density: lyrel_core::core::config::PaneDensity,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.pane_density = density);
+    }
+
+    pub(crate) fn set_pane_header_visibility(
+        &mut self,
+        visibility: lyrel_core::core::config::PaneHeaderVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.pane_header_visibility = visibility);
+    }
+
+    pub(crate) fn set_fill_padding_with_program_colors(
+        &mut self,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.fill_padding_with_program_colors = on);
     }
 
     /// Applies immediately, before the debounced config watcher sees the save:
@@ -205,8 +329,8 @@ impl SettingsWindow {
     }
 
     /// One cell of the activity matrix: a channel on one activity row.
-    /// `Running` only owns the tab channel — anything else on that row is
-    /// rejected by the matrix itself rather than by the UI hiding it.
+    /// Every row (`Running`, `Waiting`, `Ended`, `Failed`) owns all four
+    /// channels (`Tab`, `Desktop`, `Sound`, `Badge`).
     pub(crate) fn set_activity_channel(
         &mut self,
         activity: lyrel_core::core::config::ActivityState,
@@ -223,19 +347,45 @@ impl SettingsWindow {
                 ActivityChannel::Badge => channels.badge = on,
             };
             match activity {
-                ActivityState::Running => {
-                    if channel == ActivityChannel::Tab {
-                        cfg.program_activity.running.tab = on;
-                    }
-                }
+                ActivityState::Running => match channel {
+                    ActivityChannel::Tab => cfg.program_activity.running.tab = on,
+                    ActivityChannel::Desktop => cfg.program_activity.running.desktop = on,
+                    ActivityChannel::Sound => cfg.program_activity.running.sound = on,
+                    ActivityChannel::Badge => cfg.program_activity.running.badge = on,
+                },
                 ActivityState::Waiting => row(&mut cfg.program_activity.waiting),
                 ActivityState::Ended => row(&mut cfg.program_activity.ended),
                 ActivityState::Failed => row(&mut cfg.program_activity.failed),
             }
         });
-        // The system badge reads this matrix; re-evaluate it now rather than
-        // waiting for the next reconcile tick.
+        // The system badge and sidebar tabs read this matrix; re-evaluate now
+        // rather than waiting for the next reconcile tick.
         crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_notification_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        use lyrel_core::core::config::{NOTIFICATION_VOLUME_MAX, NOTIFICATION_VOLUME_MIN};
+        let clamped = if volume.is_finite() {
+            (volume.clamp(NOTIFICATION_VOLUME_MIN, NOTIFICATION_VOLUME_MAX) * 100.).round() / 100.
+        } else {
+            NOTIFICATION_VOLUME_MAX
+        };
+        self.update_config(cx, |cfg| cfg.notification_volume = clamped);
+    }
+
+    pub(crate) fn set_notification_position(
+        &mut self,
+        position: lyrel_core::core::config::NotificationPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.notification_position = position);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn set_animate_blocked_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.animate_blocked_tabs = on);
+        cx.refresh_windows();
     }
 
     /// The terminal events' own desktop toggles — ordinary command results
@@ -286,6 +436,11 @@ impl SettingsWindow {
 
     pub(crate) fn set_macos_option_as_alt(&mut self, on: bool, cx: &mut Context<Self>) {
         self.update_config(cx, |cfg| cfg.macos_option_as_alt = on);
+    }
+
+    pub(crate) fn set_picker_ctrl_jk_navigation(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.picker_ctrl_jk_navigation = on);
+        cx.emit(SettingsEvent::RebindKeymap);
     }
 
     pub(crate) fn set_mouse_hide_while_typing(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -373,6 +528,15 @@ impl SettingsWindow {
             L10nKey::SettingsDimInactivePanes => {
                 self.set_dim_inactive_panes(defaults.dim_inactive_panes, cx)
             }
+            L10nKey::SettingsPaneDensity => self.set_pane_density(defaults.pane_density, cx),
+            L10nKey::SettingsPaneHeaderVisibility => {
+                self.set_pane_header_visibility(defaults.pane_header_visibility, cx)
+            }
+            L10nKey::SettingsFillPaddingWithProgramColors => self
+                .set_fill_padding_with_program_colors(
+                    defaults.fill_padding_with_program_colors,
+                    cx,
+                ),
             L10nKey::SettingsMotionPreference => {
                 self.set_motion_preference(defaults.motion_preference, cx)
             }
@@ -380,6 +544,22 @@ impl SettingsWindow {
             L10nKey::SettingsCursorShape => self.set_cursor_style(defaults.cursor_style, cx),
             L10nKey::SettingsPromptCursorShape => {
                 self.set_prompt_cursor_style(defaults.prompt_cursor_style, cx)
+            }
+            L10nKey::SettingsForceThemePalette => {
+                self.set_terminal_force_theme_palette(defaults.terminal_force_theme_palette, cx)
+            }
+            L10nKey::SettingsForceCursorStyle => {
+                self.set_terminal_force_cursor_style(defaults.terminal_force_cursor_style, cx)
+            }
+            L10nKey::SettingsTerminalAnchor => {
+                self.set_terminal_anchor(defaults.terminal_anchor, cx)
+            }
+            L10nKey::SettingsActivePaneEdgeHighlight => {
+                self.update_config(cx, |cfg| {
+                    cfg.active_pane_edge_highlight = defaults.active_pane_edge_highlight;
+                    cfg.active_pane_edge_color = defaults.active_pane_edge_color.clone();
+                    cfg.active_pane_edge_opacity = defaults.active_pane_edge_opacity;
+                });
             }
             L10nKey::SettingsScrollback => self.set_scrollback_limit(defaults.scrollback_limit, cx),
             L10nKey::SettingsNewTabPosition => {
@@ -442,30 +622,44 @@ impl SettingsWindow {
             L10nKey::SettingsProgramActivity => {
                 self.update_config(cx, |cfg| cfg.program_activity = defaults.program_activity);
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
-            L10nKey::ActivityRowRunning => self.set_activity_channel(
-                lyrel_core::core::config::ActivityState::Running,
-                ActivityChannel::Tab,
-                defaults.program_activity.running.tab,
-                cx,
-            ),
+            L10nKey::ActivityRowRunning => {
+                self.update_config(cx, |cfg| {
+                    cfg.program_activity.running = defaults.program_activity.running
+                });
+                crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
+            }
             L10nKey::ActivityRowWaiting => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.waiting = defaults.program_activity.waiting
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
             L10nKey::ActivityRowEnded => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.ended = defaults.program_activity.ended
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
             }
             L10nKey::ActivityRowFailed => {
                 self.update_config(cx, |cfg| {
                     cfg.program_activity.failed = defaults.program_activity.failed
                 });
                 crate::ui::system_badge::SystemBadgeState::refresh_deferred(cx);
+                cx.refresh_windows();
+            }
+            L10nKey::SettingsNotificationVolume => {
+                self.set_notification_volume(defaults.notification_volume, cx)
+            }
+            L10nKey::SettingsNotificationPosition => {
+                self.set_notification_position(defaults.notification_position, cx)
+            }
+            L10nKey::SettingsAnimateBlockedTabs => {
+                self.set_animate_blocked_tabs(defaults.animate_blocked_tabs, cx)
             }
             L10nKey::SettingsTerminalBell => self.set_bell_mode(defaults.bell, cx),
             L10nKey::SettingsRestoreLastLayout => {
@@ -477,6 +671,9 @@ impl SettingsWindow {
             L10nKey::SettingsShowTrayIcon => self.set_show_tray_icon(defaults.show_tray_icon, cx),
             L10nKey::SettingsOptionAsMeta => {
                 self.set_macos_option_as_alt(defaults.macos_option_as_alt, cx)
+            }
+            L10nKey::SettingsPickerCtrlJkNavigation => {
+                self.set_picker_ctrl_jk_navigation(defaults.picker_ctrl_jk_navigation, cx)
             }
             L10nKey::SettingsHideMouseWhileTyping => {
                 self.set_mouse_hide_while_typing(defaults.mouse_hide_while_typing, cx)
@@ -513,6 +710,9 @@ impl SettingsWindow {
                 self.set_auto_download_updates(defaults.auto_download_updates, cx)
             }
             L10nKey::DetectUrls => self.set_link_url(defaults.link_url, cx),
+            L10nKey::SettingsExternalLinkPolicy => {
+                self.set_external_link_policy(defaults.external_link_policy, cx)
+            }
             L10nKey::ForwardSshLoopbackLinks => {
                 self.set_ssh_loopback_forward(defaults.ssh_loopback_forward, cx)
             }

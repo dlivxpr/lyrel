@@ -16,14 +16,20 @@ mod agents;
 mod capture;
 #[path = "cli_e2e/capture_exec_workload.rs"]
 mod capture_exec_workload;
+#[path = "cli_e2e/cp.rs"]
+mod cp;
 #[path = "cli_e2e/execution.rs"]
 mod execution;
+#[path = "cli_e2e/forward.rs"]
+mod forward;
 #[path = "cli_e2e/pane.rs"]
 mod pane;
 #[path = "cli_e2e/send.rs"]
 mod send;
 #[path = "cli_e2e/server.rs"]
 mod server;
+#[path = "cli_e2e/skill.rs"]
+mod skill;
 #[path = "cli_e2e/tab.rs"]
 mod tab;
 #[path = "cli_e2e/theme.rs"]
@@ -145,6 +151,22 @@ fn main() {
             execution::run_keep_files_the_pane_so_ls_shows_it,
         ),
         (
+            "ws_stop_ends_shells_and_keeps_layout_with_json_and_idempotency",
+            workspace::ws_stop_ends_shells_and_keeps_layout_with_json_and_idempotency,
+        ),
+        (
+            "machine_connect_and_disconnect_report_consistent_errors_for_unknown_targets",
+            workspace::machine_connect_and_disconnect_report_consistent_errors_for_unknown_targets,
+        ),
+        (
+            "run_json_separates_structured_result_from_child_stdout_and_passes_exit_code",
+            execution::run_json_separates_structured_result_from_child_stdout_and_passes_exit_code,
+        ),
+        (
+            "run_no_wait_returns_addressable_pane_id_while_child_writes_to_stdout",
+            execution::run_no_wait_returns_addressable_pane_id_while_child_writes_to_stdout,
+        ),
+        (
             "send_then_capture_round_trip",
             send::send_then_capture_round_trip,
         ),
@@ -167,6 +189,10 @@ fn main() {
         (
             "config_dir_alone_resolves_both_endpoints",
             server::config_dir_alone_resolves_both_endpoints,
+        ),
+        (
+            "doctor_reports_build_uptime_protocol_and_capabilities",
+            server::doctor_reports_build_uptime_protocol_and_capabilities,
         ),
         (
             "legacy_environment_does_not_discover_or_stop_server",
@@ -223,6 +249,22 @@ fn main() {
         (
             "validated_titles_reach_daemon_facts_from_a_real_pty",
             titles::validated_titles_reach_daemon_facts_from_a_real_pty,
+        ),
+        (
+            "skill_cli_setup_status_show_remove_and_protections",
+            skill::skill_cli_setup_status_show_remove_and_protections,
+        ),
+        (
+            "cp_cli_e2e_preflight_atomic_replace_and_json_report",
+            cp::cp_cli_e2e_preflight_atomic_replace_and_json_report,
+        ),
+        (
+            "cp_protocol_transfer_over_real_daemon_control_host",
+            cp::cp_protocol_transfer_over_real_daemon_control_host,
+        ),
+        (
+            "forward_open_share_browser_handoff_and_oauth_callback_e2e",
+            forward::forward_open_share_browser_handoff_and_oauth_callback_e2e,
         ),
     ];
 

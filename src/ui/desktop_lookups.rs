@@ -11,8 +11,9 @@ use lyrel_ui_base::host_registry::HostRegistry;
 
 pub use lyrel_ui_base::desktop_lookups::{
     HostChoice, WorkspaceMirror, available_hosts, filter_hosts, home_for_host,
-    install_accepts_input, install_pane_route_for, label_from_hosts, local_home, pane_ids,
-    pane_route_for, publish_host_mirror, route_label, sweep_wsl, target_label,
+    install_accepts_input, install_pane_muted, install_pane_route_for, label_from_hosts,
+    local_home, pane_ids, pane_route_for, publish_host_mirror, route_label, sweep_wsl,
+    target_label,
 };
 // Consumed by this package's own tests (the machine mirror suite and the
 // whole-window terminal consumers), never by production code.
@@ -58,6 +59,40 @@ impl HostLinks {
             .filter(|(id, host)| !id.is_local() && host.client().is_connected())
             .filter_map(|(id, _)| links.targets.get(id).cloned().map(|target| (*id, target)))
             .collect()
+    }
+
+    /// Snapshot of every live control link (`HostId`, display label, and
+    /// cached [`ControlHelloOk`]), sorted with local first and remotes by label (#567).
+    pub fn connected_peers(
+        cx: &App,
+    ) -> Vec<(HostId, String, lyrel_core::daemon::control::ControlHelloOk)> {
+        let Some(links) = cx.try_global::<HostLinks>() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = links
+            .hosts
+            .iter()
+            .filter(|(_, host)| host.client().is_connected())
+            .map(|(id, host)| {
+                let label = if id.is_local() {
+                    "local".to_string()
+                } else {
+                    links
+                        .targets
+                        .get(id)
+                        .map(|t| target_label(cx, t))
+                        .unwrap_or_else(|| format!("remote-{:x}", id.0))
+                };
+                (*id, label, host.peer().clone())
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.0.is_local()
+                .cmp(&b.0.is_local())
+                .reverse()
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
     }
 
     /// The home directory the host reported when the link came up — the only

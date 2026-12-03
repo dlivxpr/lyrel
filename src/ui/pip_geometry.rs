@@ -157,9 +157,15 @@ pub(crate) fn render(
         state,
         chrome: PaneChrome {
             dim_inactive: false,
+            active_edge_highlight: None,
             app: chrome.app.clone(),
             lifted: None,
             drag: chrome.drag.clone(),
+            header_visibility: chrome.header_visibility,
+            density: chrome.density,
+            fill_padding_with_program_colors: chrome.fill_padding_with_program_colors,
+            revealed_header: chrome.revealed_header,
+            focus_revealed_header: chrome.focus_revealed_header,
         },
     }
     .into_any_element()
@@ -357,9 +363,15 @@ fn render_in_viewport(
     .size_full();
     let terminal_chrome = PaneChrome {
         dim_inactive: false,
+        active_edge_highlight: None,
         app: app.clone(),
         lifted: None,
         drag: chrome.drag.clone(),
+        header_visibility: chrome.header_visibility,
+        density: chrome.density,
+        fill_padding_with_program_colors: chrome.fill_padding_with_program_colors,
+        revealed_header: chrome.revealed_header,
+        focus_revealed_header: chrome.focus_revealed_header,
     };
     let clearance = (rem * 2.)
         .min(viewport.size.width.as_f32() / 4.)

@@ -36,12 +36,14 @@ use super::size::TermSize;
 mod connection;
 pub mod handshake;
 mod reader;
+mod resize_reconcile;
 #[cfg(test)]
 mod test_support;
 mod writer;
 
 use connection::PaneConnection;
 use handshake::{connect, connect_routed};
+use resize_reconcile::ResizeReconciler;
 use writer::LinkSender;
 
 /// What a pane can ask its window to do, whether the request came from the
@@ -134,6 +136,8 @@ struct ParseState {
     history_limit: AtomicUsize,
     /// Cursor compensation and copy tab stops, sampled under the VT guard.
     presentation: Mutex<super::presentation::ParsePresentation>,
+    /// Reflow-safe OSC 133 prompt mark index, always locked after `term`.
+    prompt_marks: Mutex<super::prompt_marks::PromptMarkIndex>,
     /// Derived picture of the daemon-accepted glossary for this pane.
     glyphs: std::sync::Arc<super::glyph::GlyphStore>,
     /// The negotiated endpoint advertises the daemon-owned glossary. Without
@@ -315,6 +319,13 @@ struct ReaderSignals {
     /// Bounded frames since the last consumer drain. Old frames are dropped
     /// first; the client itself stays authoritative and bounded.
     program_updates: Arc<Mutex<VecDeque<ProgramStatusFrame>>>,
+    /// Whether this link currently holds pane input control (`true` for
+    /// controllers, `false` for read-only observers; updated by `ControlRole`).
+    controlling: Arc<AtomicBool>,
+    /// Last monotonic output sequence applied by this reader (`u64::MAX` = none).
+    last_output_seq: Arc<AtomicU64>,
+    /// Shared local speculative resize reflow and PTY size reconciliation state.
+    resize_reconciler: Arc<Mutex<ResizeReconciler>>,
 }
 
 /// What kind of pty is at the far end of a pane's link, which is what decides
@@ -495,6 +506,7 @@ pub struct RemoteTerminal {
     /// recorded it. Kept so a routed pane reports the remote's guarantees, not
     /// this build's.
     pane_version: Option<DaemonVersion>,
+    pub(crate) restore_unsupported: Option<handshake::RestoreUnsupported>,
     pub exited: bool,
     /// This link reattached to a pane that was already running rather than
     /// spawning a fresh one, so whatever it reports first — an agent in the
@@ -543,6 +555,8 @@ pub struct RemoteTerminal {
     /// view's poll touches it.
     note_budget: Mutex<NoteBudget>,
     clipboard_write_busy: Arc<AtomicBool>,
+    controlling: Arc<AtomicBool>,
+    last_output_seq: Arc<AtomicU64>,
     proxy: EventProxy,
     connection: PaneConnection,
     /// Whether this pane's pty is a ConPTY, for input encoding and repairing
@@ -553,6 +567,8 @@ pub struct RemoteTerminal {
     local_conpty: Arc<AtomicBool>,
     /// Whether the program in the pane switched on DEC mode 2031.
     color_scheme_updates: Arc<AtomicBool>,
+    /// Shared local speculative resize reflow and PTY size reconciliation state.
+    resize_reconciler: Arc<Mutex<ResizeReconciler>>,
 }
 
 /// The pane layout a relink must preserve: the ordered grid size plus the
@@ -775,7 +791,29 @@ impl RemoteTerminal {
             colors: self.color_overrides.clone(),
             program: self.program.clone(),
             program_updates: self.program_updates.clone(),
+            controlling: self.controlling.clone(),
+            last_output_seq: self.last_output_seq.clone(),
+            resize_reconciler: self.resize_reconciler.clone(),
         }
+    }
+
+    /// Whether this terminal link currently holds pane input control (#569).
+    pub fn is_controlling(&self) -> bool {
+        self.controlling.load(Ordering::Acquire)
+    }
+
+    /// Explicitly request control takeover on this pane connection (#569).
+    pub fn take_control(&self, allow_remote_clipboard_write: bool) {
+        self.connection.send(ClientMsg::TakeControl {
+            allow_remote_clipboard_write,
+        });
+    }
+
+    /// Latest monotonic output sequence applied by this link, for bounded
+    /// sequence catch-up on reconnect (`ObserveSince`, #569).
+    pub fn last_output_seq(&self) -> Option<u64> {
+        let seq = self.last_output_seq.load(Ordering::Acquire);
+        (seq != u64::MAX).then_some(seq)
     }
 
     /// A pane the client *reattached* to rather than spawned — the shape the
@@ -871,6 +909,7 @@ impl RemoteTerminal {
                 replaying: AtomicBool::new(false),
                 history_limit: AtomicUsize::new(user_config.scrollback_limit),
                 presentation: Mutex::new(presentation),
+                prompt_marks: Mutex::new(super::prompt_marks::PromptMarkIndex::default()),
                 glyphs: Arc::new(super::glyph::GlyphStore::new()),
                 glyph_authority: AtomicBool::new(glyph_authority),
                 glyph_state: AtomicBool::new(glyph_state),
@@ -908,6 +947,9 @@ impl RemoteTerminal {
         let color_overrides = Arc::new(Mutex::new(
             lyrel_core::core::pane_colors::PaneColors::default(),
         ));
+        let controlling = Arc::new(AtomicBool::new(true));
+        let last_output_seq = Arc::new(AtomicU64::new(u64::MAX));
+        let resize_reconciler = Arc::new(Mutex::new(ResizeReconciler::new(size)));
         let connection = PaneConnection::start(
             stream,
             buffered,
@@ -938,6 +980,9 @@ impl RemoteTerminal {
                 colors: color_overrides.clone(),
                 program: program.clone(),
                 program_updates: program_updates.clone(),
+                controlling: controlling.clone(),
+                last_output_seq: last_output_seq.clone(),
+                resize_reconciler: resize_reconciler.clone(),
             },
         )?;
 
@@ -972,11 +1017,19 @@ impl RemoteTerminal {
             osc_notes,
             note_budget: Mutex::default(),
             clipboard_write_busy,
+            controlling,
+            last_output_seq,
             proxy,
             connection,
             local_conpty,
             color_scheme_updates,
+            restore_unsupported: None,
+            resize_reconciler,
         })
+    }
+
+    pub fn restore_unsupported(&self) -> Option<&handshake::RestoreUnsupported> {
+        self.restore_unsupported.as_ref()
     }
 
     pub fn claim_spawn(&mut self) {
@@ -1089,7 +1142,64 @@ impl RemoteTerminal {
             .lock()
             .unwrap()
             .invalidate_reading();
+        {
+            let mut marks = self.proxy.parse_state.prompt_marks.lock().unwrap();
+            if history {
+                marks.clear();
+            } else {
+                marks.clear_active_screen(history_origin);
+            }
+        }
         false
+    }
+
+    /// Snapshot of all surviving prompt marks in absolute GUI-mirror rows.
+    pub fn prompt_marks_snapshot(&self) -> Vec<i64> {
+        let term = self.term.lock();
+        self.proxy
+            .parse_state
+            .prompt_marks
+            .lock()
+            .unwrap()
+            .marks(&term)
+            .to_vec()
+    }
+
+    /// Computes the target absolute row for a prompt jump while `term` is
+    /// already locked by the caller.
+    pub(crate) fn prompt_jump_target(
+        &self,
+        term: &Crosswords<EventProxy>,
+        previous: bool,
+    ) -> Option<i64> {
+        let mut marks = self.proxy.parse_state.prompt_marks.lock().unwrap();
+        if previous {
+            marks.previous_prompt(term)
+        } else {
+            marks.next_prompt(term)
+        }
+    }
+
+    /// Scrolls the terminal grid directly to the previous or next prompt mark.
+    /// Returns `true` when the viewport moved.
+    pub fn jump_to_prompt_direction(&self, previous: bool) -> bool {
+        let mut term = self.term.lock();
+        if term.mode().contains(Mode::ALT_SCREEN) {
+            return false;
+        }
+        let Some(target) = self.prompt_jump_target(&term, previous) else {
+            return false;
+        };
+        let live = super::reading::live_start(&term);
+        let desired = (live - target).clamp(0, term.grid.history_size() as i64) as usize;
+        let current = term.display_offset();
+        if desired == current {
+            return false;
+        }
+        term.scroll_display(rio_vt::crosswords::grid::Scroll::Delta(
+            desired as i32 - current as i32,
+        ));
+        true
     }
 
     /// Returns whether a quiet grid reconciliation needs a follow-up frame.
@@ -1105,7 +1215,32 @@ impl RemoteTerminal {
             &self.local_conpty,
             &self.shell_state,
             &self.images,
+            &self.resize_reconciler,
         )
+    }
+
+    /// The most recent PTY geometry confirmed by the daemon (spawn/attach size
+    /// or last `DaemonMsg::Size`). May differ from `self.size()` while a local
+    /// speculative resize reflow is awaiting remote confirmation.
+    pub fn confirmed_size(&self) -> TermSize {
+        self.resize_reconciler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .confirmed_size()
+    }
+
+    /// Whether a local speculative resize is currently awaiting PTY size
+    /// confirmation from the daemon.
+    pub fn is_resize_pending(&self) -> bool {
+        self.resize_reconciler
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_route(&mut self, route: PaneRoute) {
+        self.connection.finish_spawn(route, None);
     }
 
     pub fn foreground_cwd(&self) -> Option<PathBuf> {

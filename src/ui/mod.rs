@@ -23,6 +23,9 @@ pub mod diff_rows;
 pub mod document_column;
 pub mod file_copy;
 pub mod file_tree;
+pub(crate) mod focus_history;
+#[cfg(test)]
+mod focus_history_consumer_tests;
 pub mod forwards;
 pub mod github;
 pub mod hints;
@@ -89,6 +92,9 @@ mod system_badge_tests;
 pub(crate) mod tab;
 pub mod tab_sidebar;
 pub mod tab_strip;
+pub(crate) mod tab_transfer;
+#[cfg(test)]
+mod tab_transfer_tests;
 pub mod theme;
 pub(crate) mod theme_transition;
 pub mod tray;

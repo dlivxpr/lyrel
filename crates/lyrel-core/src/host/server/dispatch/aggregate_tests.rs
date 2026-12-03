@@ -352,6 +352,7 @@ fn a_tab_put_to_sleep_stops_its_panes_and_keeps_them_in_the_tree() {
                 ratio: 0.5,
                 new: seed(8),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -435,6 +436,154 @@ fn a_peer_serving_no_panes_cannot_put_a_tab_to_sleep() {
     assert!(!store.machine().workspaces[0].tabs[0].hibernated);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HibernateStep {
+    Save(u64),
+    Stop(u64, bool),
+}
+
+struct TwoPhaseRecorder {
+    store: Arc<MachineStore>,
+    fail_pane: std::sync::Mutex<Option<(u64, String)>>,
+    steps: std::sync::Mutex<Vec<HibernateStep>>,
+}
+
+impl PaneDirectory for TwoPhaseRecorder {
+    fn pane_count(&self) -> u64 {
+        0
+    }
+
+    fn panes(&self) -> Vec<PaneInfo> {
+        Vec::new()
+    }
+
+    fn pane_procs(&self, _pane_id: u64) -> crate::daemon::protocol::PaneProcs {
+        Default::default()
+    }
+
+    fn agent_states(&self) -> Vec<PaneAgentState> {
+        Vec::new()
+    }
+
+    fn save_pane_scrollback(&self, pane_id: u64) -> io::Result<()> {
+        self.steps
+            .lock()
+            .unwrap()
+            .push(HibernateStep::Save(pane_id));
+        if let Some((target, reason)) = self.fail_pane.lock().unwrap().as_ref()
+            && *target == pane_id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_hibernated_pane(&self, pane_id: u64) {
+        let asleep = self.store.machine().workspaces.iter().any(|w| {
+            w.tabs
+                .iter()
+                .any(|t| t.hibernated && t.root.contains(pane_id))
+        });
+        self.steps
+            .lock()
+            .unwrap()
+            .push(HibernateStep::Stop(pane_id, asleep));
+    }
+
+    fn hibernate_pane(&self, pane_id: u64) {
+        self.stop_hibernated_pane(pane_id);
+    }
+
+    fn close_pane(&self, _pane_id: u64) {}
+}
+
+#[test]
+fn two_phase_hibernation_keeps_tab_running_when_second_pane_save_fails_and_completes_on_retry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = MachineStore::open(dir.path().join(machine::MACHINE_FILE));
+    let ws = store.workspace_create(None, None, None).unwrap();
+    let tab = store.tab_create(ws.id, None, seed(7), None, None).unwrap();
+    store
+        .pane_split(
+            ws.id,
+            7,
+            machine::PaneSplitSpec {
+                axis: machine::Axis::Horizontal,
+                ratio: 0.5,
+                new: seed(8),
+                first: false,
+                focus: false,
+            },
+            None,
+        )
+        .unwrap();
+    let recorder = Arc::new(TwoPhaseRecorder {
+        store: Arc::clone(&store),
+        fail_pane: std::sync::Mutex::new(Some((8, "scrollback volume read-only".into()))),
+        steps: std::sync::Mutex::new(Vec::new()),
+    });
+    let client = client_with(Services {
+        machine: Some(Arc::clone(&store)),
+        attachments: Arc::new(AttachRegistry::default()),
+        panes: Some(recorder.clone()),
+    });
+
+    let err = client
+        .call(ControlRequest::TabSetHibernated {
+            workspace: ws.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .expect_err("second pane save failure must abort hibernation");
+    assert!(
+        err.to_string().contains("scrollback volume read-only"),
+        "expected concrete failure reason in error, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("pane 8"),
+        "expected failing pane id in error, got: {err}"
+    );
+    assert_eq!(
+        *recorder.steps.lock().unwrap(),
+        vec![HibernateStep::Save(7), HibernateStep::Save(8)],
+        "no pane may be stopped when any pane fails to save"
+    );
+    assert!(
+        !store.machine().workspaces[0].tabs[0].hibernated,
+        "tab must remain awake when phase 1 fails"
+    );
+
+    // Clear the save fault and retry hibernation.
+    *recorder.fail_pane.lock().unwrap() = None;
+    recorder.steps.lock().unwrap().clear();
+
+    let ReplyOk::Panes(panes) = client
+        .call(ControlRequest::TabSetHibernated {
+            workspace: ws.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .expect("retry after clearing fault must succeed")
+    else {
+        panic!("TabSetHibernated must answer with the tab's panes");
+    };
+    assert_eq!(panes, vec![7, 8]);
+    assert_eq!(
+        *recorder.steps.lock().unwrap(),
+        vec![
+            HibernateStep::Save(7),
+            HibernateStep::Save(8),
+            HibernateStep::Stop(7, true),
+            HibernateStep::Stop(8, true),
+        ],
+        "all panes must save before any pane is stopped"
+    );
+    assert!(store.machine().workspaces[0].tabs[0].hibernated);
+}
+
 /// Records what a remembered close does to the panes: each stopped pane
 /// with whether the tree already listed it as a closed tab's at the time,
 /// and each pane ended for good.
@@ -495,6 +644,7 @@ fn a_remembered_close_stops_the_panes_and_a_reopen_hands_the_tab_back() {
                 ratio: 0.5,
                 new: seed(8),
                 first: false,
+                focus: false,
             },
             None,
         )
@@ -620,4 +770,74 @@ fn a_peer_serving_no_panes_does_not_offer_closed_tabs() {
     let machine = store.machine();
     assert_eq!(machine.workspaces[0].tabs.len(), 1);
     assert!(machine.workspaces[0].closed.is_empty());
+}
+
+#[test]
+fn workspace_stop_hibernates_every_tab_keeps_layout_and_is_idempotent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = MachineStore::open(dir.path().join(machine::MACHINE_FILE));
+    let ws = store
+        .workspace_create(None, Some("work".into()), None)
+        .unwrap();
+    let tab1 = store.tab_create(ws.id, None, seed(10), None, None).unwrap();
+    store
+        .pane_split(
+            ws.id,
+            10,
+            machine::PaneSplitSpec {
+                axis: machine::Axis::Horizontal,
+                ratio: 0.5,
+                new: seed(11),
+                first: false,
+                focus: false,
+            },
+            None,
+        )
+        .unwrap();
+    let tab2 = store.tab_create(ws.id, None, seed(12), None, None).unwrap();
+
+    let recorder = Arc::new(TwoPhaseRecorder {
+        store: Arc::clone(&store),
+        fail_pane: std::sync::Mutex::new(None),
+        steps: std::sync::Mutex::new(Vec::new()),
+    });
+    let client = client_with(Services {
+        machine: Some(Arc::clone(&store)),
+        attachments: Arc::new(AttachRegistry::default()),
+        panes: Some(recorder.clone()),
+    });
+    assert!(client.hello().has_feature(feature::WORKSPACE_STOP));
+    assert!(client.hello().has_feature(feature::MACHINE_LINK));
+
+    let ReplyOk::Panes(stopped) = client
+        .call(ControlRequest::WorkspaceStop { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("WorkspaceStop must answer with stopped panes");
+    };
+    assert_eq!(stopped, vec![10, 11, 12]);
+    let machine = store.machine();
+    let stopped_ws = machine.workspaces.iter().find(|w| w.id == ws.id).unwrap();
+    assert_eq!(stopped_ws.tabs.len(), 2, "layout must be kept intact");
+    assert!(
+        stopped_ws
+            .tabs
+            .iter()
+            .any(|t| t.id == tab1.id && t.hibernated)
+    );
+    assert!(
+        stopped_ws
+            .tabs
+            .iter()
+            .any(|t| t.id == tab2.id && t.hibernated)
+    );
+
+    // Calling WorkspaceStop again is idempotent and stops nothing further.
+    let ReplyOk::Panes(again) = client
+        .call(ControlRequest::WorkspaceStop { workspace: ws.id })
+        .unwrap()
+    else {
+        panic!("WorkspaceStop must answer with Panes");
+    };
+    assert!(again.is_empty());
 }

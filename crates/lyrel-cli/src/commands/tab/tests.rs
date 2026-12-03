@@ -241,6 +241,7 @@ fn tab_new_uses_the_workspace_from_the_environment() {
                 shell: None,
             },
             tab: None,
+            focus: false,
         }
     );
     assert_eq!(
@@ -283,6 +284,7 @@ fn tab_new_with_a_pane_re_homes_an_orphan_instead_of_spawning() {
                 shell: None,
             },
             tab: None,
+            focus: false,
         },
         "with no workspace named, the pane goes back to the one it was spawned for"
     );
@@ -323,6 +325,7 @@ fn tab_new_with_a_pane_takes_an_explicit_workspace_and_cwd() {
                 shell: None,
             },
             tab: None,
+            focus: false,
         },
         "a pane with no owner still re-homes wherever it is told to"
     );

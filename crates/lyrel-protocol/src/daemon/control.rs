@@ -111,7 +111,24 @@ use super::protocol::{MAX_FRAME, read_frame, write_frame};
 /// and chunked streaming file writes (`OpenWrite`/`WriteChunk`/`CommitWrite`/
 /// `CancelWrite` + `ReplyOk::WriteOpened`, gated by `host-file-write-v1`),
 /// removing the 63 MiB single-frame ceiling for remote file operations (#530).
-pub const CONTROL_VERSION: u32 = 29;
+/// v30 adds ETag-validated conditional reads (`OpenReadValidated`,
+/// `ReplyOk::ReadNotModified`, `ReplyOk::ReadValidatedOpened`) and isolated
+/// bulk vs control queue scheduling (`bulk-transfer-v1`, #550).
+/// v31 adds batched visible-pane attach ticket requests (`RequestAttachTickets`,
+/// `ReplyOk::AttachTickets`, gated by `multi-client-v1`, #569) and remote
+/// browser hand-off (`ControlRequest::BrowserOpen`, `ReplyOk::BrowserOpen`,
+/// `ControlEvent::BrowserOpen`, `browser-handoff-v1`, #573).
+/// v32 adds CLI workspace/machine lifecycle verbs (`WorkspaceStop`,
+/// `MachineConnect`, `MachineDisconnect`, `ReplyOk::Route`, gated by
+/// `workspace-stop-v1` and `machine-link-v1`), explicit focus control
+/// (`focus` on `TabCreate`, `PaneSplit`, `LayoutDelta::{TabCreated, TabRestructured}`)
+/// so agent-opened task panes do not steal keyboard focus unless requested (#558),
+/// and daemon-owned pending-close retention and undo close
+/// (`TabClosePending`, `PaneClosePending`, `PendingCloseList`, `UndoClose`,
+/// `ReplyOk::{PendingClose, PendingCloses, UndoneClose}`, gated by
+/// `undo-close-v1`, #547), and atomic cross-workspace tab transfer
+/// (`TabMoveToWorkspace`, gated by `tab-transfer-v1`, #554).
+pub const CONTROL_VERSION: u32 = 32;
 
 const DIALECT_MARKER: &str = "speaks control v";
 
@@ -162,6 +179,20 @@ pub fn server_instance() -> &'static str {
 pub fn server_started() -> Instant {
     static STARTED: OnceLock<Instant> = OnceLock::new();
     *STARTED.get_or_init(Instant::now)
+}
+
+/// Wall-clock Unix epoch seconds when the server process started.
+///
+/// Advertised in [`ControlHelloOk::started_at`] so clients can display server
+/// uptime from the cached handshake without an extra `Status` round-trip.
+pub fn server_started_epoch_secs() -> u64 {
+    static STARTED_EPOCH: OnceLock<u64> = OnceLock::new();
+    *STARTED_EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
 }
 
 pub const WATCH_BURST_CAP: usize = 1024;
@@ -303,6 +334,33 @@ pub mod feature {
     /// `CancelWrite`), removing the single-frame ceiling (#530). A peer without
     /// it is never asked; callers see `Unsupported`.
     pub const FILE_WRITE: &str = "host-file-write-v1";
+    /// ETag-validated conditional reads (`OpenReadValidated`) and isolated bulk
+    /// transport scheduling (#550). A peer without it is never sent
+    /// `OpenReadValidated`; callers see `Unsupported`.
+    pub const BULK_TRANSFER: &str = "bulk-transfer-v1";
+    /// Batched visible-pane attach tickets (`RequestAttachTickets`, #569).
+    /// A peer without it is never sent `RequestAttachTickets`; callers see
+    /// `Unsupported`.
+    pub const MULTI_CLIENT: &str = "multi-client-v1";
+    /// Remote browser hand-off (`ControlRequest::BrowserOpen`,
+    /// `ReplyOk::BrowserOpen`, `ControlEvent::BrowserOpen`, #573). A peer
+    /// without it is never sent `BrowserOpen`; callers see an explicit
+    /// unsupported error instead.
+    pub const BROWSER_HANDOFF: &str = "browser-handoff-v1";
+    /// Stop all running shells in a workspace while keeping its layout
+    /// (`ControlRequest::WorkspaceStop`, #558).
+    pub const WORKSPACE_STOP: &str = "workspace-stop-v1";
+    /// Open or drop SSH machine links through the local daemon
+    /// (`ControlRequest::MachineConnect`, `ControlRequest::MachineDisconnect`, #558).
+    pub const MACHINE_LINK: &str = "machine-link-v1";
+    /// Daemon-owned 60-second pending-close retention and undo close for panes
+    /// and tabs (`TabClosePending`, `PaneClosePending`, `PendingCloseList`,
+    /// `UndoClose`, #547). Needs both a tree and panes.
+    pub const UNDO_CLOSE: &str = "undo-close-v1";
+    /// Atomic cross-workspace tab transfer within a single daemon
+    /// (`ControlRequest::TabMoveToWorkspace`, #554). Keeps every pane process
+    /// and record intact across the move.
+    pub const TAB_TRANSFER: &str = "tab-transfer-v1";
 }
 
 pub use crate::host::{
@@ -312,7 +370,8 @@ pub use crate::host::{
 pub use crate::core::shells::{DetectedShell, ShellInventory};
 
 pub use crate::core::machine::{
-    Axis, LayoutDelta, Machine, PaneSeed, ReopenedTab, Side, Tab, TabId,
+    Axis, LayoutDelta, Machine, PaneSeed, PendingClose, PendingCloseId, ReopenedTab, Side, Tab,
+    TabId, UndoneClose,
 };
 pub use crate::core::session::WorkspaceId;
 
@@ -354,6 +413,15 @@ pub enum ControlRequest {
     /// [`feature::FILE_RANGE`]; the reply carries the far-side session id.
     OpenRead {
         path: String,
+    },
+    /// Open one file version on the peer validated with a strong content ETag.
+    /// Gated on [`feature::BULK_TRANSFER`]. Answers [`ReplyOk::ReadNotModified`]
+    /// when `if_none_match` matches the source's current ETag, or
+    /// [`ReplyOk::ReadValidatedOpened`] otherwise.
+    OpenReadValidated {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
     },
     /// The next bytes of an open read session, at most `max_bytes`.
     ReadChunk {
@@ -580,6 +648,18 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<String>,
     },
+    /// Open an `http(s)://` URL in the OS system browser of the desktop client
+    /// attached to `pane`'s workspace (#573). Gated on [`feature::BROWSER_HANDOFF`].
+    ///
+    /// When `client` is `None` and multiple desktop clients make the target
+    /// ambiguous, the daemon answers [`BrowserOpenOutcome::Ambiguous`] without
+    /// opening anything so the caller can prompt the user to select a client.
+    BrowserOpen {
+        pane: u64,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
 
     MachineGet,
     WorkspaceTree {
@@ -606,6 +686,13 @@ pub enum ControlRequest {
     WorkspaceRemove {
         workspace: WorkspaceId,
     },
+    /// Stop every running shell in `workspace` while keeping its tab/pane
+    /// layout intact (tabs are marked hibernated and their panes stopped).
+    /// Answers [`ReplyOk::Panes`] with the pane IDs stopped. Gated on
+    /// [`feature::WORKSPACE_STOP`].
+    WorkspaceStop {
+        workspace: WorkspaceId,
+    },
     WorkspaceTouch {
         workspace: WorkspaceId,
     },
@@ -619,6 +706,10 @@ pub enum ControlRequest {
         pane: PaneSeed,
         #[serde(default)]
         tab: Option<TabId>,
+        /// Move keyboard focus to the new tab in attached GUIs when `true`.
+        /// Defaults to `false` so agent/CLI-opened tabs never steal focus.
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     TabClose {
         workspace: WorkspaceId,
@@ -635,6 +726,39 @@ pub enum ControlRequest {
         tab: TabId,
         #[serde(default)]
         panes: Vec<u64>,
+    },
+    /// Close a tab into the daemon's 60-second pending-close retention table
+    /// (#547): its processes stay alive so [`Self::UndoClose`] can restore the
+    /// same tab, layout, and PIDs. On expiry the daemon saves screens, stops
+    /// processes, and moves the tab into 24-hour closed-tab history.
+    /// Gated on [`feature::UNDO_CLOSE`].
+    TabClosePending {
+        workspace: WorkspaceId,
+        tab: TabId,
+        #[serde(default)]
+        panes: Vec<u64>,
+    },
+    /// Close a single pane into the daemon's 60-second pending-close retention
+    /// table (#547): its process stays alive so [`Self::UndoClose`] can restore
+    /// the same pane and PID in its original layout position.
+    /// Gated on [`feature::UNDO_CLOSE`].
+    PaneClosePending {
+        workspace: WorkspaceId,
+        pane: u64,
+    },
+    /// List active (non-expired) daemon-retained pending closes for a workspace
+    /// with freshly computed remaining milliseconds (#547).
+    /// Gated on [`feature::UNDO_CLOSE`].
+    PendingCloseList {
+        workspace: WorkspaceId,
+    },
+    /// Undo a daemon-retained pending close (by id, or newest in workspace)
+    /// while its retention window is still open (#547).
+    /// Gated on [`feature::UNDO_CLOSE`].
+    UndoClose {
+        workspace: WorkspaceId,
+        #[serde(default)]
+        id: Option<PendingCloseId>,
     },
     /// Return the outstanding reopen, or reserve the named or most recent closed tab.
     /// Answers [`ReplyOk::ReopenedTab`] without releasing its layout or screens.
@@ -669,6 +793,16 @@ pub enum ControlRequest {
         tab: TabId,
         to: u64,
     },
+    /// Atomically move `tab` from workspace `from` to workspace `to` on this
+    /// daemon, preserving every pane record and running process (#554).
+    /// Gated on [`feature::TAB_TRANSFER`].
+    TabMoveToWorkspace {
+        from: WorkspaceId,
+        to: WorkspaceId,
+        tab: TabId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     TabSetGroup {
         workspace: WorkspaceId,
         tab: TabId,
@@ -699,6 +833,11 @@ pub enum ControlRequest {
         ratio: f32,
         new: PaneSeed,
         first: bool,
+        /// Move keyboard focus to the new pane in attached GUIs when `true`.
+        /// Defaults to `false` so agent-opened task panes appear alongside the
+        /// user's work without stealing keyboard focus (#558).
+        #[serde(default, skip_serializing_if = "is_false")]
+        focus: bool,
     },
     PaneClose {
         workspace: WorkspaceId,
@@ -775,8 +914,43 @@ pub enum ControlRequest {
         pane_id: u64,
         scope: Vec<crate::daemon::protocol::ProcIdentity>,
     },
+    /// Request single-use attach tickets for a batch of visible panes in one
+    /// control round-trip so a reconnecting client can open read-only data
+    /// connections without per-pane control queries (#569).
+    RequestAttachTickets {
+        pane_ids: Vec<u64>,
+    },
     Routes,
+    /// Open (or reuse) a daemon-managed SSH link for the named saved profile.
+    /// Answers [`ReplyOk::Route`]. Gated on [`feature::MACHINE_LINK`].
+    MachineConnect {
+        profile: String,
+    },
+    /// Deliberately disconnect a daemon-managed machine link (remote server
+    /// keeps running). Answers [`ReplyOk::Route`]. Gated on
+    /// [`feature::MACHINE_LINK`].
+    MachineDisconnect {
+        machine: String,
+    },
     Status,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One pane's batched attach ticket issued by the owning daemon (#569).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneAttachTicket {
+    pub pane_id: u64,
+    /// Single-use attach token; `None` if `pane_id` is not live on this daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    pub current_seq: u64,
+    pub oldest_seq: u64,
+    pub has_controller: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::daemon::protocol::WinSize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,9 +1059,11 @@ impl ControlRequest {
             // instead of a dead link.
             PaneEndProcessPlan { .. } => Duration::from_secs(10),
             PaneEndProcess { .. } => Duration::from_secs(15),
-            ReadFile { .. } | WriteFile { .. } | ReadChunk { .. } | WriteChunk { .. } => {
-                Duration::from_secs(30)
-            }
+            ReadFile { .. }
+            | WriteFile { .. }
+            | ReadChunk { .. }
+            | WriteChunk { .. }
+            | OpenReadValidated { .. } => Duration::from_secs(30),
             OpenRead { .. } | CloseRead { .. } | OpenWrite { .. } | CancelWrite { .. } => {
                 Duration::from_secs(5)
             }
@@ -924,7 +1100,7 @@ impl ControlRequest {
             SessionBatch { .. } => Duration::from_secs(180),
             WorkspaceAttach { .. } | WorkspaceDetach { .. } => Duration::from_secs(10),
             GuiOpen { .. } => Duration::from_secs(5),
-            PreviewOpen { .. } => Duration::from_secs(5),
+            PreviewOpen { .. } | BrowserOpen { .. } => Duration::from_secs(5),
             MachineGet
             | WorkspaceTree { .. }
             | WorkspaceSidecarGet { .. }
@@ -937,11 +1113,16 @@ impl ControlRequest {
             | TabCreate { .. }
             | TabClose { .. }
             | TabCloseRemembered { .. }
+            | TabClosePending { .. }
+            | PaneClosePending { .. }
+            | PendingCloseList { .. }
+            | UndoClose { .. }
             | TabReopen { .. }
             | TabAcceptReopen { .. }
             | TabFinishReopen { .. }
             | TabRename { .. }
             | TabMove { .. }
+            | TabMoveToWorkspace { .. }
             | TabSetGroup { .. }
             | WorkspaceSetGroups { .. }
             | TabSetHibernated { .. }
@@ -954,7 +1135,10 @@ impl ControlRequest {
             | PaneSetRatio { .. }
             | PaneMove { .. }
             | PaneReplace { .. } => Duration::from_secs(10),
-            AgentStates | Routes | Status => Duration::from_secs(5),
+            WorkspaceStop { .. } => Duration::from_secs(30),
+            MachineConnect { .. } => Duration::from_secs(60),
+            MachineDisconnect { .. } => Duration::from_secs(10),
+            AgentStates | Routes | Status | RequestAttachTickets { .. } => Duration::from_secs(5),
         }
     }
 
@@ -973,6 +1157,23 @@ impl ControlRequest {
             ControlRequest::ReadFile { .. }
                 | ControlRequest::ReadChunk { .. }
                 | ControlRequest::GitBlob { .. }
+        )
+    }
+
+    /// Whether this request belongs to the bounded bulk data queue rather than
+    /// the low-latency interactive control queue (#550).
+    pub fn is_bulk(&self) -> bool {
+        matches!(
+            self,
+            ControlRequest::ReadFile { .. }
+                | ControlRequest::ReadChunk { .. }
+                | ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteChunk { .. }
+                | ControlRequest::CopyPath { .. }
+                | ControlRequest::GitBlob { .. }
+                | ControlRequest::DirectoryScan { .. }
+                | ControlRequest::Search { .. }
+                | ControlRequest::SearchContent { .. }
         )
     }
 }
@@ -1016,6 +1217,18 @@ pub enum ReplyOk {
     ReadOpened {
         session: u64,
         meta: Meta,
+    },
+    /// Cached ETag matched the source file; no bytes need to be transferred.
+    ReadNotModified {
+        meta: Meta,
+        etag: String,
+    },
+    /// One bound read session whose strong ETag differed from `if_none_match`
+    /// (or no ETag was supplied).
+    ReadValidatedOpened {
+        session: u64,
+        meta: Meta,
+        etag: String,
     },
     /// One open streaming write session.
     WriteOpened {
@@ -1094,6 +1307,14 @@ pub enum ReplyOk {
     /// The answer to tab selection and acceptance. Selection returns `None`
     /// when the workspace has nothing left to reopen.
     ReopenedTab(Option<Box<ReopenedTab>>),
+    /// The answer to [`ControlRequest::TabClosePending`] and
+    /// [`ControlRequest::PaneClosePending`] (#547).
+    PendingClose(Box<PendingClose>),
+    /// The answer to [`ControlRequest::PendingCloseList`] (#547).
+    PendingCloses(Vec<PendingClose>),
+    /// The answer to [`ControlRequest::UndoClose`] (#547). `None` when no
+    /// unexpired pending close matches.
+    UndoneClose(Option<Box<UndoneClose>>),
     Panes(Vec<u64>),
     AgentStates(Vec<PaneAgentState>),
     PaneProcs(crate::daemon::protocol::PaneProcs),
@@ -1104,8 +1325,34 @@ pub enum ReplyOk {
     /// The answer to [`ControlRequest::PaneEndProcess`]: one outcome per
     /// confirmed identity, in the order given.
     EndProcessReport(Vec<crate::daemon::protocol::EndProcessOutcome>),
+    /// The answer to [`ControlRequest::RequestAttachTickets`]: one ticket
+    /// entry per requested visible pane in request order (#569).
+    AttachTickets(Vec<PaneAttachTicket>),
     Routes(Vec<RouteInfo>),
+    Route(RouteInfo),
     Status(ServerStatus),
+    /// The answer to [`ControlRequest::BrowserOpen`] (#573).
+    BrowserOpen(BrowserOpenOutcome),
+}
+
+/// Identifying summary of one desktop client registered for browser hand-off (#573).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserClientInfo {
+    pub token: String,
+    pub hostname: String,
+}
+
+/// Result of routing a [`ControlRequest::BrowserOpen`] to attached desktop clients (#573).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserOpenOutcome {
+    /// Delivered to the resolved desktop client.
+    Delivered { client: BrowserClientInfo },
+    /// Multiple attached desktops could receive the URL; the caller must
+    /// prompt or let the user select one and retry with `--client`.
+    Ambiguous { clients: Vec<BrowserClientInfo> },
+    /// No desktop client capable of opening a browser is attached.
+    NoClient,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1291,6 +1538,13 @@ pub enum ControlEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<String>,
     },
+    /// Open an `http(s)://` URL in the receiving desktop's system browser (#573).
+    /// Delivered only to the selected desktop control link.
+    BrowserOpen {
+        workspace: String,
+        pane: u64,
+        url: String,
+    },
     Layout {
         workspace: String,
         /// Boxed: a `LayoutDelta` is hundreds of bytes and this event rides
@@ -1341,6 +1595,11 @@ pub struct ControlHello {
     /// daemon ignores it.
     #[serde(default)]
     pub preview_html: bool,
+    /// This connection can open URLs in its desktop's OS system browser
+    /// (`ControlEvent::BrowserOpen`, #573). Additive on the wire — an older
+    /// daemon ignores it.
+    #[serde(default)]
+    pub browser_handoff: bool,
 }
 
 impl ControlHello {
@@ -1353,6 +1612,7 @@ impl ControlHello {
             gui: false,
             preview: false,
             preview_html: false,
+            browser_handoff: false,
         }
     }
 
@@ -1361,15 +1621,24 @@ impl ControlHello {
             gui: true,
             preview: true,
             preview_html: true,
+            browser_handoff: true,
             ..Self::host_rpc(client_token, client_hostname)
         }
     }
 
-    /// Marks a desktop connection that consumes preview requests but is not
-    /// this machine's GUI launcher. Used by the remote workspace link.
+    /// Marks a desktop connection that consumes preview requests and remote
+    /// browser hand-offs, without marking this machine as a local GUI launcher.
+    /// Used by the remote workspace link.
     pub fn with_preview(mut self) -> Self {
         self.preview = true;
         self.preview_html = true;
+        self.browser_handoff = true;
+        self
+    }
+
+    /// Marks a desktop connection that consumes remote browser hand-offs (#573).
+    pub fn with_browser_handoff(mut self) -> Self {
+        self.browser_handoff = true;
         self
     }
 }
@@ -1391,11 +1660,30 @@ pub struct ControlHelloOk {
     pub features: Vec<String>,
     #[serde(default)]
     pub instance: String,
+    /// Unix epoch seconds when the server process started (#567).
+    /// Additive optional field so older servers decode as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
 }
 
 impl ControlHelloOk {
     pub fn has_feature(&self, name: &str) -> bool {
         self.features.iter().any(|f| f == name)
+    }
+
+    /// Elapsed uptime in seconds derived from [`Self::started_at`], if present.
+    pub fn uptime_secs(&self) -> Option<u64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        self.uptime_secs_at(now)
+    }
+
+    /// Elapsed uptime in seconds relative to `now_epoch_secs`.
+    pub fn uptime_secs_at(&self, now_epoch_secs: u64) -> Option<u64> {
+        self.started_at
+            .map(|started| now_epoch_secs.saturating_sub(started))
     }
 }
 
@@ -2036,6 +2324,37 @@ impl ControlClient {
         self.call(ControlRequest::Ping).map(|_| ())
     }
 
+    /// Request attach tickets for a batch of visible panes in one control RPC,
+    /// returning the tickets together with the measured control request time
+    /// so callers can record control request time and data connection time
+    /// separately (#569).
+    pub fn request_attach_tickets(
+        &self,
+        pane_ids: Vec<u64>,
+    ) -> io::Result<(Vec<PaneAttachTicket>, Duration)> {
+        crate::host::guard_off_ui();
+        if !self.is_connected() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "control link is disconnected",
+            ));
+        }
+        if !self.hello().has_feature(feature::MULTI_CLIENT) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support batched attach tickets",
+            ));
+        }
+        let started = Instant::now();
+        match self.call(ControlRequest::RequestAttachTickets { pane_ids })? {
+            ReplyOk::AttachTickets(tickets) => Ok((tickets, started.elapsed())),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attach tickets reply had an unexpected variant",
+            )),
+        }
+    }
+
     /// Ask this daemon only. Missing capability, a dead link, or an invalid
     /// subject never falls back to a sample taken in the client process.
     pub fn host_metrics(&self) -> io::Result<crate::host::metrics::HostMetrics> {
@@ -2365,6 +2684,7 @@ mod tests {
                 agent_environment: None,
                 features: Vec::new(),
                 instance: "test-instance".into(),
+                started_at: None,
             },
             shutdown: None,
             reader_done: Mutex::new(false),
@@ -2838,6 +3158,7 @@ mod tests {
             gui: false,
             preview: false,
             preview_html: false,
+            browser_handoff: false,
         }
     }
 
@@ -2917,6 +3238,7 @@ mod tests {
             agent_environment: None,
             features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
             instance: "test-instance".into(),
+            started_at: None,
         }
     }
 
@@ -4371,5 +4693,76 @@ mod tests {
             let decoded = ControlServerMsg::read(&mut &wire[..]).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn browser_open_request_reply_and_event_round_trip() {
+        assert_eq!(feature::BROWSER_HANDOFF, "browser-handoff-v1");
+        assert!(ControlHello::gui("t", "h").browser_handoff);
+        assert!(
+            ControlHello::host_rpc("t", "h")
+                .with_preview()
+                .browser_handoff
+        );
+        assert!(
+            ControlHello::host_rpc("t", "h")
+                .with_browser_handoff()
+                .browser_handoff
+        );
+        assert!(!ControlHello::host_rpc("t", "h").browser_handoff);
+
+        let req = ControlClientMsg::Request {
+            req_id: 7,
+            req: ControlRequest::BrowserOpen {
+                pane: 5,
+                url:
+                    "https://auth.example.com/oauth?redirect_uri=http%3A%2F%2Flocalhost%3A8400%2Fcb"
+                        .into(),
+                client: Some("macbook".into()),
+            },
+        };
+        let mut wire = Vec::new();
+        req.encode(&mut wire).unwrap();
+        assert_eq!(ControlClientMsg::read(&mut &wire[..]).unwrap(), req);
+
+        let outcomes = [
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: "tok-1".into(),
+                    hostname: "macbook".into(),
+                },
+            },
+            BrowserOpenOutcome::Ambiguous {
+                clients: vec![
+                    BrowserClientInfo {
+                        token: "tok-1".into(),
+                        hostname: "macbook".into(),
+                    },
+                    BrowserClientInfo {
+                        token: "tok-2".into(),
+                        hostname: "thinkpad".into(),
+                    },
+                ],
+            },
+            BrowserOpenOutcome::NoClient,
+        ];
+        for (i, outcome) in outcomes.into_iter().enumerate() {
+            let msg = ControlServerMsg::Response {
+                req_id: i as u64 + 1,
+                reply: ControlReply::Ok(ReplyOk::BrowserOpen(outcome)),
+            };
+            let mut buf = Vec::new();
+            msg.encode(&mut buf).unwrap();
+            assert_eq!(ControlServerMsg::read(&mut &buf[..]).unwrap(), msg);
+        }
+
+        let ev = ControlServerMsg::Event(ControlEvent::BrowserOpen {
+            workspace: WorkspaceId::new().to_string(),
+            pane: 5,
+            url: "http://localhost:3000/app".into(),
+        });
+        let mut buf = Vec::new();
+        ev.encode(&mut buf).unwrap();
+        assert_eq!(ControlServerMsg::read(&mut &buf[..]).unwrap(), ev);
     }
 }

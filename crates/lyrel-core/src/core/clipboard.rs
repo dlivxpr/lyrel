@@ -1,15 +1,72 @@
-//! Streaming OSC 5522 clipboard-write support.
+//! Streaming OSC 5522 and OSC 52 clipboard authorization and chunking (#550).
 //!
 //! Clipboard packets are intercepted in the daemon before they reach the replay
-//! ring. Completed writes travel to the GUI as compact binary frames; only the
-//! GUI is allowed to touch the system clipboard.
+//! ring. Reads and writes are authorized independently via [`ClipboardPolicy`]:
+//! unauthorized reads are rejected explicitly, text payloads are chunked on
+//! UTF-8 character boundaries, and binary/image payloads are bounded by
+//! [`MAX_CHUNK_BYTES`] and [`MAX_CLIPBOARD_BYTES`].
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use lyrel_protocol::host::transfer::{split_byte_chunks, split_utf8_chunks};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 16 << 20;
-const MAX_CHUNK_BYTES: usize = 4096;
-const MAX_OSC_PAYLOAD: usize = 8 << 10;
+pub const MAX_CHUNK_BYTES: usize = 4096;
+const MAX_OSC5522_PAYLOAD: usize = 8 << 10;
+/// Single-frame encoded capacity limit for OSC 52 (`ESC ] 52 ; <sel> ; <b64>`).
+pub const MAX_OSC52_PAYLOAD: usize = 1 << 20;
+
+/// Independent read and write clipboard authorization policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClipboardPolicy {
+    pub allow_write: bool,
+    pub allow_read: bool,
+}
+
+impl ClipboardPolicy {
+    pub const fn deny_all() -> Self {
+        Self {
+            allow_write: false,
+            allow_read: false,
+        }
+    }
+
+    pub const fn write_only() -> Self {
+        Self {
+            allow_write: true,
+            allow_read: false,
+        }
+    }
+
+    pub const fn read_only() -> Self {
+        Self {
+            allow_write: false,
+            allow_read: true,
+        }
+    }
+
+    pub const fn allow_all() -> Self {
+        Self {
+            allow_write: true,
+            allow_read: true,
+        }
+    }
+}
+
+/// Which clipboard escape protocol originated an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardProtocol {
+    Osc52,
+    Osc5522,
+}
+
+/// Errors produced when encoding chunked clipboard responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardError {
+    CapacityExceeded,
+    UnsupportedMime,
+    InvalidUtf8,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardWrite {
@@ -57,9 +114,27 @@ impl ClipboardWrite {
     }
 }
 
+/// An authorized clipboard read request from OSC 52 or OSC 5522.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardRead {
+    pub protocol: ClipboardProtocol,
+    pub id: Option<String>,
+    pub mimes: Vec<String>,
+    pub selection: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Write(ClipboardWrite),
+    Read(ClipboardRead),
+    ReadDenied {
+        protocol: ClipboardProtocol,
+        id: Option<String>,
+    },
+    WriteDenied {
+        protocol: ClipboardProtocol,
+        id: Option<String>,
+    },
     Reply(Vec<u8>),
 }
 
@@ -74,18 +149,22 @@ struct WriteState {
 #[derive(Default)]
 struct Parser {
     write: Option<WriteState>,
-    allowed: bool,
+    policy: ClipboardPolicy,
     available: bool,
 }
 
 impl Parser {
     fn feed(&mut self, payload: &[u8]) -> Option<Event> {
         if payload == b"probe" {
-            return Some(Event::Reply(capability_reply(self.allowed)));
+            return Some(Event::Reply(capability_reply(self.policy.allow_write)));
         }
         if payload == b"invalid" {
             return self.fail("EINVAL");
         }
+        if let Some(osc52) = payload.strip_prefix(b"52;") {
+            return self.feed_osc52(osc52);
+        }
+        let payload = payload.strip_prefix(b"5522;").unwrap_or(payload);
         let (metadata, data) = match payload.iter().position(|&b| b == b';') {
             Some(at) => (&payload[..at], &payload[at + 1..]),
             None => (payload, &[][..]),
@@ -103,9 +182,56 @@ impl Parser {
             .filter(|value| !value.is_empty());
 
         match kind {
-            "read" => Some(Event::Reply(response_for("read", id.as_deref(), "ENOSYS"))),
+            "read" => {
+                if !self.policy.allow_read {
+                    return Some(Event::Reply(response_for("read", id.as_deref(), "EPERM")));
+                }
+                if !self.available {
+                    return Some(Event::Reply(response_for("read", id.as_deref(), "EBUSY")));
+                }
+                if fields
+                    .iter()
+                    .any(|(k, value)| *k == "loc" && *value == "primary")
+                {
+                    return Some(Event::Reply(response_for("read", id.as_deref(), "ENOSYS")));
+                }
+                let mut mimes = Vec::new();
+                if !data.is_empty() {
+                    let Ok(raw) = std::str::from_utf8(data) else {
+                        return Some(Event::Reply(response_for("read", id.as_deref(), "EINVAL")));
+                    };
+                    for token in raw.split_whitespace() {
+                        let Ok(decoded) = BASE64.decode(token) else {
+                            return Some(Event::Reply(response_for(
+                                "read",
+                                id.as_deref(),
+                                "EINVAL",
+                            )));
+                        };
+                        let Ok(mime) = String::from_utf8(decoded) else {
+                            return Some(Event::Reply(response_for(
+                                "read",
+                                id.as_deref(),
+                                "EINVAL",
+                            )));
+                        };
+                        if supported_mime(&mime) {
+                            mimes.push(mime);
+                        }
+                    }
+                }
+                if mimes.is_empty() {
+                    mimes.push("text/plain;charset=utf-8".to_string());
+                }
+                Some(Event::Read(ClipboardRead {
+                    protocol: ClipboardProtocol::Osc5522,
+                    id,
+                    mimes,
+                    selection: None,
+                }))
+            }
             "write" => {
-                if !self.allowed {
+                if !self.policy.allow_write {
                     self.write = Some(WriteState {
                         id: id.clone(),
                         failed: true,
@@ -143,11 +269,62 @@ impl Parser {
         }
     }
 
+    fn feed_osc52(&mut self, payload: &[u8]) -> Option<Event> {
+        let sep = payload.iter().position(|&b| b == b';')?;
+        let selection = std::str::from_utf8(&payload[..sep]).ok()?.to_string();
+        let data = &payload[sep + 1..];
+
+        if data == b"?" {
+            if !self.policy.allow_read || !self.available {
+                return Some(Event::ReadDenied {
+                    protocol: ClipboardProtocol::Osc52,
+                    id: None,
+                });
+            }
+            return Some(Event::Read(ClipboardRead {
+                protocol: ClipboardProtocol::Osc52,
+                id: None,
+                mimes: vec!["text/plain;charset=utf-8".to_string()],
+                selection: Some(selection),
+            }));
+        }
+
+        if !self.policy.allow_write || !self.available {
+            return Some(Event::WriteDenied {
+                protocol: ClipboardProtocol::Osc52,
+                id: None,
+            });
+        }
+        if data.len() > MAX_OSC52_PAYLOAD {
+            return Some(Event::WriteDenied {
+                protocol: ClipboardProtocol::Osc52,
+                id: None,
+            });
+        }
+        let Ok(decoded) = BASE64.decode(data) else {
+            return Some(Event::WriteDenied {
+                protocol: ClipboardProtocol::Osc52,
+                id: None,
+            });
+        };
+        if decoded.len() > MAX_CLIPBOARD_BYTES || std::str::from_utf8(&decoded).is_err() {
+            return Some(Event::WriteDenied {
+                protocol: ClipboardProtocol::Osc52,
+                id: None,
+            });
+        }
+        Some(Event::Write(ClipboardWrite {
+            mime: "text/plain;charset=utf-8".to_string(),
+            data: decoded,
+            id: None,
+        }))
+    }
+
     fn feed_data(&mut self, fields: Vec<(&str, &str)>, payload: &[u8]) -> Option<Event> {
         if self.write.as_ref()?.failed {
             return None;
         }
-        if !self.allowed {
+        if !self.policy.allow_write {
             return self.fail("EPERM");
         }
         let state = self.write.as_mut()?;
@@ -162,6 +339,9 @@ impl Parser {
                 return Some(Event::Reply(response(state.id.as_deref(), "EINVAL")));
             };
             if state.data.is_empty() {
+                return Some(Event::Reply(response(state.id.as_deref(), "EINVAL")));
+            }
+            if is_text_mime(&mime) && std::str::from_utf8(&state.data).is_err() {
                 return Some(Event::Reply(response(state.id.as_deref(), "EINVAL")));
             }
             return Some(Event::Write(ClipboardWrite {
@@ -221,11 +401,16 @@ fn capability_reply(allowed: bool) -> Vec<u8> {
     }
 }
 
-fn supported_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
-    )
+pub fn is_text_mime(mime: &str) -> bool {
+    matches!(mime, "text/plain" | "text/plain;charset=utf-8")
+}
+
+pub fn supported_mime(mime: &str) -> bool {
+    is_text_mime(mime)
+        || matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        )
 }
 
 fn sanitize_id(id: &str) -> String {
@@ -238,13 +423,76 @@ pub fn response(id: Option<&str>, status: &str) -> Vec<u8> {
     response_for("write", id, status)
 }
 
-fn response_for(kind: &str, id: Option<&str>, status: &str) -> Vec<u8> {
+pub fn response_for(kind: &str, id: Option<&str>, status: &str) -> Vec<u8> {
     let id = id
         .map(sanitize_id)
         .filter(|value| !value.is_empty())
         .map(|value| format!(":id={value}"))
         .unwrap_or_default();
     format!("\x1b]5522;type={kind}:status={status}{id}\x1b\\").into_bytes()
+}
+
+/// Encode an OSC 5522 clipboard read payload as bounded `type=rdata` chunks.
+///
+/// Text MIME types are validated as UTF-8 and split strictly on UTF-8 character
+/// boundaries (<= `max_chunk_bytes` decoded bytes per chunk); binary/image MIME
+/// types are split by raw byte chunks. Payloads exceeding
+/// [`MAX_CLIPBOARD_BYTES`] or unsupported MIME types are rejected explicitly.
+pub fn encode_osc5522_read_chunks(
+    id: Option<&str>,
+    mime: &str,
+    data: &[u8],
+    max_chunk_bytes: usize,
+) -> Result<Vec<Vec<u8>>, ClipboardError> {
+    if !supported_mime(mime) {
+        return Err(ClipboardError::UnsupportedMime);
+    }
+    if data.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ClipboardError::CapacityExceeded);
+    }
+    let chunk_limit = max_chunk_bytes.clamp(4, MAX_CHUNK_BYTES);
+    let id_suffix = id
+        .map(sanitize_id)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!(":id={value}"))
+        .unwrap_or_default();
+    let encoded_mime = BASE64.encode(mime.as_bytes());
+    let mut frames = Vec::new();
+    frames.push(response_for("read", id, "OK"));
+    if is_text_mime(mime) {
+        let text = std::str::from_utf8(data).map_err(|_| ClipboardError::InvalidUtf8)?;
+        for chunk in split_utf8_chunks(text, chunk_limit) {
+            let encoded = BASE64.encode(chunk.as_bytes());
+            frames.push(
+                format!("\x1b]5522;type=rdata:mime={encoded_mime}{id_suffix};{encoded}\x1b\\")
+                    .into_bytes(),
+            );
+        }
+    } else {
+        for chunk in split_byte_chunks(data, chunk_limit) {
+            let encoded = BASE64.encode(chunk);
+            frames.push(
+                format!("\x1b]5522;type=rdata:mime={encoded_mime}{id_suffix};{encoded}\x1b\\")
+                    .into_bytes(),
+            );
+        }
+    }
+    frames.push(format!("\x1b]5522;type=rdata{id_suffix}\x1b\\").into_bytes());
+    frames.push(response_for("read", id, "DONE"));
+    Ok(frames)
+}
+
+/// Encode an OSC 52 clipboard read reply, enforcing [`MAX_OSC52_PAYLOAD`].
+pub fn encode_osc52_read_reply(
+    selection: &str,
+    text: &str,
+    terminator: &str,
+) -> Result<Vec<u8>, ClipboardError> {
+    let encoded = BASE64.encode(text.as_bytes());
+    if encoded.len() > MAX_OSC52_PAYLOAD {
+        return Err(ClipboardError::CapacityExceeded);
+    }
+    Ok(format!("\x1b]52;{selection};{encoded}{terminator}").into_bytes())
 }
 
 #[derive(Default)]
@@ -255,13 +503,29 @@ pub struct ClipboardSniffer {
 }
 
 impl ClipboardSniffer {
-    pub fn set_controller(&mut self, epoch: Option<u64>, allowed: bool) {
+    /// Set the controlling client and write permission (reads remain denied).
+    pub fn set_controller(&mut self, epoch: Option<u64>, allow_write: bool) {
+        self.set_controller_policy(
+            epoch,
+            ClipboardPolicy {
+                allow_write,
+                allow_read: false,
+            },
+        );
+    }
+
+    /// Set the controlling client and independent read/write clipboard policy.
+    pub fn set_controller_policy(&mut self, epoch: Option<u64>, policy: ClipboardPolicy) {
         if self.controller_epoch != epoch {
             self.parser.write = None;
             self.controller_epoch = epoch;
         }
-        self.parser.allowed = allowed;
+        self.parser.policy = policy;
         self.parser.available = epoch.is_some();
+    }
+
+    pub fn policy(&self) -> ClipboardPolicy {
+        self.parser.policy
     }
 
     pub fn sniff<'a>(&mut self, bytes: &'a [u8]) -> Sniffed<'a> {
@@ -286,7 +550,7 @@ impl ClipboardSniffer {
 }
 
 fn might_contain_protocol(bytes: &[u8]) -> bool {
-    const PREFIXES: [&[u8]; 2] = [b"\x1b]5522;", b"\x1b[?5522$p"];
+    const PREFIXES: [&[u8]; 3] = [b"\x1b]5522;", b"\x1b]52;", b"\x1b[?5522$p"];
     PREFIXES.iter().any(|prefix| {
         memchr::memmem::find(bytes, prefix).is_some()
             || (1..prefix.len())
@@ -402,19 +666,28 @@ impl Tokenizer {
                     b => {
                         self.buf.push(b);
                         i += 1;
-                        let target = b"5522";
-                        let wrong_id = match self.buf.iter().position(|&b| b == b';') {
-                            Some(pos) => &self.buf[..pos] != target,
-                            None => !target.starts_with(&self.buf),
+                        let matches_target = match self.buf.iter().position(|&b| b == b';') {
+                            Some(pos) => {
+                                let id = &self.buf[..pos];
+                                id == b"5522" || id == b"52"
+                            }
+                            None => b"5522".starts_with(&self.buf) || b"52".starts_with(&self.buf),
                         };
-                        if wrong_id {
+                        if !matches_target {
                             on_output(b"\x1b]");
                             on_output(&self.buf);
                             self.buf.clear();
                             self.state = TokenState::PassOsc;
-                        } else if self.buf.len() > MAX_OSC_PAYLOAD {
-                            self.buf.clear();
-                            self.state = TokenState::Drop;
+                        } else {
+                            let cap = if self.buf.starts_with(b"52;") {
+                                MAX_OSC52_PAYLOAD + 64
+                            } else {
+                                MAX_OSC5522_PAYLOAD
+                            };
+                            if self.buf.len() > cap {
+                                self.buf.clear();
+                                self.state = TokenState::Drop;
+                            }
                         }
                     }
                 },
@@ -423,14 +696,7 @@ impl Tokenizer {
                         self.finish(true, &mut on_output, &mut on_payload);
                         i += 1;
                     } else {
-                        // Any other byte means the `ESC` cut the OSC short and
-                        // opened a sequence of its own. A clipboard write it
-                        // interrupted is ours and goes unanswered, but anything
-                        // held while the identifier was still undecided was
-                        // the terminal's, and so is the `ESC`: hand them on and
-                        // let `Esc` judge this byte. Dropping them left the
-                        // tail of the new sequence (`[31m`) printed as text.
-                        if !self.buf.starts_with(b"5522;") {
+                        if !self.buf.starts_with(b"5522;") && !self.buf.starts_with(b"52;") {
                             on_output(b"\x1b]");
                             on_output(&self.buf);
                         }
@@ -496,8 +762,8 @@ impl Tokenizer {
         on_output: &mut impl FnMut(&[u8]),
         on_payload: &mut impl FnMut(&[u8]),
     ) {
-        if let Some(payload) = self.buf.strip_prefix(b"5522;") {
-            on_payload(payload);
+        if self.buf.starts_with(b"5522;") || self.buf.starts_with(b"52;") {
+            on_payload(&self.buf);
         } else {
             on_output(b"\x1b]");
             on_output(&self.buf);
@@ -517,9 +783,9 @@ mod tests {
         format!("\x1b]5522;{metadata}{separator}{payload}\x1b\\").into_bytes()
     }
 
-    fn collect(chunks: &[&[u8]]) -> (Vec<u8>, Vec<Event>) {
+    fn collect_with_policy(chunks: &[&[u8]], policy: ClipboardPolicy) -> (Vec<u8>, Vec<Event>) {
         let mut sniffer = ClipboardSniffer::default();
-        sniffer.set_controller(Some(1), true);
+        sniffer.set_controller_policy(Some(1), policy);
         let mut output = Vec::new();
         let mut events = Vec::new();
         for chunk in chunks {
@@ -536,6 +802,10 @@ mod tests {
             }
         }
         (output, events)
+    }
+
+    fn collect(chunks: &[&[u8]]) -> (Vec<u8>, Vec<Event>) {
+        collect_with_policy(chunks, ClipboardPolicy::write_only())
     }
 
     #[test]
@@ -575,19 +845,15 @@ mod tests {
         assert!(events.is_empty());
     }
 
-    /// Everything that is not OSC 5522 must come out byte for byte however the
-    /// reads split it — a held `ESC ]` the tokenizer loses turns the rest of the
-    /// sequence into text on screen (#857). Pi's line marks around CJK text, an
-    /// OSC an `ESC` interrupts before its identifier is known, and one
-    /// interrupted by a new OSC, at every split point and a byte at a time.
     #[test]
     fn foreign_sequences_survive_every_split() {
-        let streams: [&[u8]; 5] = [
+        let streams: [&[u8]; 6] = [
             "\x1b[?2026h\x1b]133;B\x07\x1b]133;C\x07下一步。\r\n\x1b[?2026l".as_bytes(),
             b"a\x1b]\x1b[31mred",
             b"a\x1b]55\x1b[0mb",
             b"a\x1b]552\x1b]0;title\x07b",
             b"a\x1b]5522\x1bXb",
+            b"a\x1b]52\x1bXb",
         ];
         for input in streams {
             for cut in 0..=input.len() {
@@ -600,8 +866,6 @@ mod tests {
         }
     }
 
-    /// An `ESC` that breaks into a clipboard write abandons the write, whose
-    /// bytes are ours to drop — but the escape it starts is the terminal's.
     #[test]
     fn an_escape_interrupting_a_write_still_reaches_the_terminal() {
         let input = b"a\x1b]5522;type=write\x1b[31mred";
@@ -644,7 +908,7 @@ mod tests {
         assert_eq!(events, vec![Event::Reply(response(None, "EINVAL"))]);
 
         let mut parser = Parser {
-            allowed: true,
+            policy: ClipboardPolicy::write_only(),
             write: Some(WriteState {
                 mime: Some("image/png".into()),
                 data: vec![0; MAX_CLIPBOARD_BYTES],
@@ -728,10 +992,6 @@ mod tests {
         assert_eq!(events, vec![Event::Reply(capability_reply(true))]);
     }
 
-    /// The probe has to answer the permission actually in force. A sender that
-    /// reads DECRPM sees 2 — "this terminal knows the mode and it is off" — for
-    /// a host the user never opted in, and stops there instead of pushing an
-    /// image nobody will take.
     #[test]
     fn the_probe_reports_a_host_that_is_not_permitted_as_off() {
         let mut sniffer = ClipboardSniffer::default();
@@ -747,8 +1007,6 @@ mod tests {
         assert_ne!(capability_reply(true), capability_reply(false));
     }
 
-    /// A transfer that fails half way stops being somewhere to park an image:
-    /// the reply goes out and the bytes go with it.
     #[test]
     fn a_failed_transfer_releases_what_it_had_buffered() {
         let png = BASE64.encode("image/png");
@@ -780,11 +1038,134 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_reads_are_explicitly_unsupported() {
-        let (_, events) = collect(&[&osc("type=read:id=read-1", &BASE64.encode("image/png"))]);
+    fn osc5522_authorizes_reads_and_writes_independently() {
+        // Write-only policy rejects reads with EPERM while allowing writes.
+        let (_, events) = collect_with_policy(
+            &[&osc("type=read:id=read-1", &BASE64.encode("image/png"))],
+            ClipboardPolicy::write_only(),
+        );
         assert_eq!(
             events,
-            vec![Event::Reply(response_for("read", Some("read-1"), "ENOSYS"))]
+            vec![Event::Reply(response_for("read", Some("read-1"), "EPERM"))]
+        );
+
+        // Read-only policy allows reads and rejects writes with EPERM.
+        let (_, events) = collect_with_policy(
+            &[
+                &osc("type=read:id=read-2", &BASE64.encode("text/plain")),
+                &osc("type=write:id=write-2", ""),
+            ],
+            ClipboardPolicy::read_only(),
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Read(ClipboardRead {
+                    protocol: ClipboardProtocol::Osc5522,
+                    id: Some("read-2".into()),
+                    mimes: vec!["text/plain".into()],
+                    selection: None,
+                }),
+                Event::Reply(response(Some("write-2"), "EPERM")),
+            ]
+        );
+    }
+
+    #[test]
+    fn osc52_authorizes_reads_and_writes_independently() {
+        let payload = BASE64.encode("你好 OSC 52");
+        let write_seq = format!("x\x1b]52;c;{payload}\x07y");
+        let read_seq = b"a\x1b]52;c;?\x1b\\b";
+
+        // Write-only: write succeeds, read is denied and stripped from output.
+        let (out, events) = collect_with_policy(
+            &[write_seq.as_bytes(), read_seq],
+            ClipboardPolicy::write_only(),
+        );
+        assert_eq!(out, b"xyab");
+        assert_eq!(
+            events,
+            vec![
+                Event::Write(ClipboardWrite {
+                    mime: "text/plain;charset=utf-8".into(),
+                    data: "你好 OSC 52".as_bytes().to_vec(),
+                    id: None,
+                }),
+                Event::ReadDenied {
+                    protocol: ClipboardProtocol::Osc52,
+                    id: None,
+                },
+            ]
+        );
+
+        // Read-only: write is denied, read is emitted.
+        let (out, events) = collect_with_policy(
+            &[write_seq.as_bytes(), read_seq],
+            ClipboardPolicy::read_only(),
+        );
+        assert_eq!(out, b"xyab");
+        assert_eq!(
+            events,
+            vec![
+                Event::WriteDenied {
+                    protocol: ClipboardProtocol::Osc52,
+                    id: None,
+                },
+                Event::Read(ClipboardRead {
+                    protocol: ClipboardProtocol::Osc52,
+                    id: None,
+                    mimes: vec!["text/plain;charset=utf-8".into()],
+                    selection: Some("c".into()),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn osc5522_read_chunking_preserves_chinese_utf8_boundaries_and_enforces_capacity() {
+        let text = "中文剪贴板分块传输验证🚀".repeat(10);
+        let frames =
+            encode_osc5522_read_chunks(Some("r1"), "text/plain;charset=utf-8", text.as_bytes(), 11)
+                .unwrap();
+        // OK + multiple rdata chunks + empty rdata terminator + DONE
+        assert!(frames.len() > 4);
+        assert_eq!(
+            frames.first().unwrap(),
+            &response_for("read", Some("r1"), "OK")
+        );
+        assert_eq!(
+            frames.last().unwrap(),
+            &response_for("read", Some("r1"), "DONE")
+        );
+
+        let mut reassembled = String::new();
+        for frame in &frames[1..frames.len() - 2] {
+            let s = std::str::from_utf8(frame).unwrap();
+            let b64 = s
+                .split_once(";type=rdata:")
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .1
+                .strip_suffix("\x1b\\")
+                .unwrap();
+            let raw = BASE64.decode(b64).unwrap();
+            assert!(raw.len() <= 11);
+            let piece = std::str::from_utf8(&raw).expect("each chunk is valid UTF-8");
+            reassembled.push_str(piece);
+        }
+        assert_eq!(reassembled, text);
+
+        // Capacity limit rejection.
+        let oversized = vec![b'a'; MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(
+            encode_osc5522_read_chunks(None, "text/plain", &oversized, MAX_CHUNK_BYTES),
+            Err(ClipboardError::CapacityExceeded)
+        );
+        assert_eq!(
+            encode_osc5522_read_chunks(None, "application/octet-stream", b"x", MAX_CHUNK_BYTES),
+            Err(ClipboardError::UnsupportedMime)
         );
     }
 
@@ -798,15 +1179,11 @@ mod tests {
             &format!("type=wdata:mime={mime}"),
             &BASE64.encode(b"old"),
         ));
-
         sniffer.set_controller(Some(2), true);
         let events = match sniffer.sniff(&osc("type=wdata", "")) {
             Sniffed::Segments(parts) => parts,
             Sniffed::Plain(_) => panic!("OSC 5522 must be intercepted"),
         };
-        assert!(
-            events.is_empty(),
-            "a new controller must not receive the old controller's partial write"
-        );
+        assert!(events.is_empty());
     }
 }

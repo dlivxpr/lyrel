@@ -19,6 +19,7 @@ pub mod desktop_lookups;
 pub mod dialog;
 pub mod display;
 pub mod document_column;
+pub mod external_link;
 pub mod file_drag;
 pub mod file_search;
 pub mod fuzzy;

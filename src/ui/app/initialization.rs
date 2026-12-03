@@ -58,6 +58,32 @@ impl LyrelApp {
         app
     }
 
+    /// Initialize a new window onto `workspace` seeded directly with a live
+    /// `tab` transferred from another window (#554). No shell is spawned or
+    /// restarted.
+    pub(crate) fn for_workspace_with_tab(
+        workspace: WorkspaceId,
+        tab: crate::ui::tab::Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let workspace = WorkspaceStore::claim(cx, Some(workspace));
+        let is_remote = WorkspaceStore::all(cx)
+            .get(workspace)
+            .is_some_and(|w| w.is_remote());
+        let mut app =
+            Self::with_session_at(Some(workspace), Some(Session::default()), None, window, cx);
+        tab.group.set(None);
+        app.tabs.push(tab);
+        app.tabs.select(0);
+        if !is_remote {
+            crate::ui::tree_sync::mark_window_informed(cx, workspace);
+        }
+        app.focus_active(window, cx);
+        app.save_session(cx);
+        app
+    }
+
     /// Put a version-mismatched local server to the user, with no third way out.
     ///
     /// Both handshakes compare their version for equality and hang up on
@@ -250,6 +276,7 @@ impl LyrelApp {
         crate::ui::desktop_lookups::install_accepts_input(
             crate::ui::remote_workspace::workspace_accepts_input,
         );
+        crate::ui::desktop_lookups::install_pane_muted(Self::pane_tab_is_muted);
         let this = cx.weak_entity();
         let keystroke_watch = cx.intercept_keystrokes(move |_ev, _window, cx| {
             let _ = this.update(cx, |this, cx| this.dismiss_mod_hint(cx));
@@ -284,6 +311,11 @@ impl LyrelApp {
                     lyrel_core::daemon::control::ControlRequest::WorkspaceTouch { workspace: ws }
                 });
                 this.refresh_git_status_all(cx);
+                if let Some(tab) = this.tabs.get_mut(this.tabs.active_index())
+                    && tab.clear_manual_unread()
+                {
+                    cx.notify();
+                }
             }
         });
         // A DPI change — including a move onto a display with a different one,
@@ -431,6 +463,7 @@ impl LyrelApp {
             worktree_removal: None,
             status_checkout_focus: cx.focus_handle().tab_stop(true),
             maximized: None,
+            hibernating_tabs: std::collections::HashSet::new(),
             mod_hint_badges: false,
             mod_hint_fade_generation: None,
             mod_hint_gen: 0,
@@ -483,6 +516,8 @@ impl LyrelApp {
             sidebar_nav_target: None,
             reorder: Rc::new(RefCell::new(None)),
             pane_drag: Rc::new(RefCell::new(None)),
+            revealed_pane_header: None,
+            pending_focus_pane_header: None,
             parked_deck,
             _parked_deck_sub: parked_deck_sub,
             tab_merge: Cell::new(None),
@@ -591,10 +626,19 @@ impl LyrelApp {
                             tab.agent_status(cx)
                                 == Some(crate::core::cli_agent::AgentStatus::Working)
                         });
-                        // Keep blinking while an agent works; once none does,
-                        // settle on "on" with one last frame and go quiet.
-                        if working || !this.working_dot_on {
-                            this.working_dot_on = !this.working_dot_on || !working;
+                        let animate_blocked =
+                            cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion();
+                        let blocked = animate_blocked
+                            && this.tabs.iter().any(|tab| {
+                                tab.agent_indicator_status(cx)
+                                    == Some(crate::core::cli_agent::AgentStatus::Waiting)
+                            });
+                        let pulsing = working || blocked;
+                        // Keep blinking while an agent works or a blocked tab
+                        // is allowed to animate; once none does, settle on "on"
+                        // with one last frame and go quiet.
+                        if pulsing || !this.working_dot_on {
+                            this.working_dot_on = !this.working_dot_on || !pulsing;
                             cx.notify();
                         }
                         // Caffeine's automatic mode uses this tick as its

@@ -397,3 +397,73 @@ fn escape_dismisses_a_conflict_without_installing_or_closing_settings(cx: &mut T
         );
     });
 }
+
+#[gpui_kit::test]
+fn key_combination_search_orders_by_effective_precedence_and_highlights_winner(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let (app, mut vcx) = harness(cx);
+    vcx.update(|_, cx| {
+        cx.global_mut::<Config>().keybindings = serde_json::from_value(serde_json::json!({
+            "NewTab": ["cmd-k"],
+            "ClearScrollback": ["cmd-k"],
+        }))
+        .expect("the bindings load");
+        crate::ui::keymap::rebind(cx);
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.select_settings_section(SettingsSection::Keybindings, cx);
+        let search = app.active_settings().unwrap().shortcuts.search().clone();
+        search.update(cx, |input, cx| input.set_value("cmd+k", window, cx));
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        // Terminal-scoped ClearScrollback has higher context precedence than global NewTab.
+        let winner = window.find("kb-key-winner-ClearScrollback").bounds();
+        let runner_up = window.find("kb-key-row-NewTab").bounds();
+        assert!(
+            winner.top() < runner_up.top(),
+            "winning binding must appear above lower-precedence binding: winner={winner:?}, runner_up={runner_up:?}"
+        );
+        assert!(
+            window.try_find("kb-key-winner-NewTab").is_none(),
+            "only the winning binding is highlighted as active"
+        );
+    });
+
+    // Two global bindings sharing the same chord: configured override beats shipped default.
+    let shipped_new_tab = vcx
+        .update(|_, cx| {
+            cx.global_mut::<Config>().keybindings.clear();
+            crate::ui::keymap::rebind(cx);
+            crate::ui::keymap::effective_key("NewTab", cx)
+        })
+        .expect("NewTab has a shipped default");
+    vcx.update(|_, cx| {
+        cx.global_mut::<Config>().keybindings = serde_json::from_value(serde_json::json!({
+            "SplitRight": [shipped_new_tab],
+        }))
+        .expect("the override loads");
+        crate::ui::keymap::rebind(cx);
+    });
+    let query = shipped_new_tab.replace('-', "+");
+    app.update_in(&mut vcx, |app, window, cx| {
+        let search = app.active_settings().unwrap().shortcuts.search().clone();
+        search.update(cx, |input, cx| input.set_value(&query, window, cx));
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let winner = window.find("kb-key-winner-SplitRight").bounds();
+        let shadowed = window.find("kb-key-row-NewTab").bounds();
+        assert!(
+            winner.top() < shadowed.top(),
+            "configured global override must outrank shipped global binding: winner={winner:?}, shadowed={shadowed:?}"
+        );
+    });
+}

@@ -23,11 +23,16 @@ pub(super) fn test_state(alive: bool) -> PaneState {
         facts: PaneFacts::default(),
         program: crate::core::program_status::ProgramStatusStore::new(),
         pending_prompt_signals: 0,
+        resume_token: None,
+        last_resume_ts: None,
+        resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+        shell_pid: None,
         ssh_phase: None,
         modes: TerminalModes::default(),
         alive,
         exit_code: None,
         last_redraw_nudge: None,
+        last_saved_mark: None,
     }
 }
 

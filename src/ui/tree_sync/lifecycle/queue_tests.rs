@@ -59,6 +59,7 @@ fn a_retired_batch_cannot_discard_successor_window_edits(cx: &mut gpui_kit::Test
                 ws,
                 batch.epoch,
                 batch.retired,
+                batch.retired_panes,
                 Err((refused, io::Error::other("retired link"), batch.ops)),
             );
             assert!(
@@ -76,6 +77,7 @@ fn retiring(tab: TabId, panes: Vec<u64>) -> Retiring {
         tab,
         panes,
         route: lyrel_ui_base::route::PaneRoute::Local,
+        pending: false,
     }
 }
 

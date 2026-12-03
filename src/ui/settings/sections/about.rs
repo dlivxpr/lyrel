@@ -3,6 +3,20 @@
 
 use super::kit::{self, BtnKind, Tk, fs};
 use super::*;
+use crate::ui::desktop_lookups::HostLinks;
+use gpui_kit::TestSupportExt as _;
+use lyrel_core::daemon::control::{CONTROL_VERSION, ControlHelloOk};
+use lyrel_core::daemon::diagnostics::{
+    DiagnosticSnapshot, EndpointDiagnostic, build_debug_info, build_version_info,
+    evaluate_endpoint, format_uptime, unreachable_endpoint,
+};
+use lyrel_core::daemon::protocol::PROTOCOL_VERSION;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticCopyKind {
+    Version,
+    Debug,
+}
 
 impl SettingsWindow {
     pub(crate) fn render_settings_about(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -114,9 +128,9 @@ impl SettingsWindow {
                             BtnKind::Secondary,
                         )
                         .disabled(busy)
-                        .on_click(
-                            cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)),
-                        ),
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            crate::core::update::confirm_install_available(window, cx)
+                        })),
                     )
                 })
                 .into_any_element();
@@ -153,9 +167,9 @@ impl SettingsWindow {
                         BtnKind::Primary,
                     )
                     .disabled(busy)
-                    .on_click(
-                        cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)),
-                    ),
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        crate::core::update::confirm_install_available(window, cx)
+                    })),
                 )
                 .into_any_element();
             rows.push(
@@ -180,13 +194,15 @@ impl SettingsWindow {
         // already been dismissed.
         if let Some(upd) = status.available.clone().filter(|_| ready.is_none()) {
             let action = if upd.installable {
-                t(L10nKey::SettingsUpdateAndRelaunch)
+                t(L10nKey::SettingsUpdateInstallNow)
             } else {
                 t(L10nKey::SettingsUpdateViewRelease)
             };
             let control = kit::button("install-update", action, BtnKind::Primary)
                 .disabled(busy)
-                .on_click(cx.listener(|_, _, _w, cx| crate::core::update::install_available(cx)))
+                .on_click(cx.listener(|_, _, window, cx| {
+                    crate::core::update::confirm_install_available(window, cx)
+                }))
                 .into_any_element();
             rows.push(
                 self.settings_row(
@@ -226,6 +242,7 @@ impl SettingsWindow {
         }
 
         let mut groups = vec![self.settings_group(None, None, rows, cx)];
+        groups.push(self.render_settings_diagnostics(cx));
         groups.push(self.render_settings_maintenance(cx));
         groups.push(
             v_flex()
@@ -323,6 +340,330 @@ impl SettingsWindow {
                 self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
             ]
             .map(IntoElement::into_any_element),
+            cx,
+        )
+    }
+
+    pub(crate) fn collect_diagnostic_endpoints(&self, cx: &App) -> Vec<EndpointDiagnostic> {
+        let peers = HostLinks::connected_peers(cx);
+        let mut endpoints = Vec::new();
+        let mut saw_local = false;
+
+        for (id, label, hello) in peers {
+            if id.is_local() {
+                saw_local = true;
+            }
+            endpoints.push(evaluate_endpoint(label, &hello, None));
+        }
+
+        if !saw_local {
+            let local = if let Some(hello) = crate::ui::local_link::LocalLink::hello(cx) {
+                evaluate_endpoint("local", &hello, None)
+            } else if let Some(ver) = crate::daemon::spawn::local_daemon_version() {
+                let hello = ControlHelloOk {
+                    control_version: CONTROL_VERSION,
+                    protocol_version: ver.protocol,
+                    build: ver.build,
+                    separator: std::path::MAIN_SEPARATOR,
+                    home: String::new(),
+                    os: Some(std::env::consts::OS.to_string()),
+                    agent_environment: None,
+                    features: ver.features,
+                    instance: ver.instance,
+                    started_at: None,
+                };
+                evaluate_endpoint("local", &hello, None)
+            } else {
+                unreachable_endpoint("local", t(L10nKey::SettingsDiagnosticsUnreachable))
+            };
+            endpoints.insert(0, local);
+        }
+
+        endpoints
+    }
+
+    pub(crate) fn build_diagnostic_preview(&self, kind: DiagnosticCopyKind, cx: &App) -> String {
+        let cfg = cx.global::<Config>();
+        let mut extra_notes = Vec::new();
+        if let Some(proxy) = cfg.http_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+            extra_notes.push(("http_proxy".to_string(), proxy.to_string()));
+        }
+        if let Some(shell) = &cfg.shell {
+            if !shell.program.trim().is_empty() {
+                extra_notes.push(("shell".to_string(), shell.program.clone()));
+            }
+            if !shell.args.is_empty() {
+                extra_notes.push(("shell_args".to_string(), shell.args.join(" ")));
+            }
+        }
+        if let Some(path) = lyrel_core::core::config::config_path("config.json") {
+            extra_notes.push((
+                "config_file".to_string(),
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+
+        let ssh_agent_summary = if !cfg.ssh_agent_status_authorized {
+            Some("not authorized (local inspection disabled)".to_string())
+        } else {
+            self.active_settings()
+                .and_then(|s| s.ssh.agent_status_summary())
+                .or_else(|| Some("authorized (pending refresh)".to_string()))
+        };
+
+        let snapshot = DiagnosticSnapshot {
+            app_name: "Lyrel".to_string(),
+            app_build: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            endpoints: self.collect_diagnostic_endpoints(cx),
+            ssh_agent_summary,
+            extra_notes,
+        };
+
+        match kind {
+            DiagnosticCopyKind::Version => build_version_info(&snapshot),
+            DiagnosticCopyKind::Debug => build_debug_info(&snapshot),
+        }
+    }
+
+    pub(crate) fn open_diagnostic_preview(
+        &mut self,
+        kind: DiagnosticCopyKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.build_diagnostic_preview(kind, cx);
+        if let Some(s) = self.active_settings_mut() {
+            s.diagnostic_preview = Some((kind, preview.clone()));
+        }
+        let title = match kind {
+            DiagnosticCopyKind::Version => t(L10nKey::SettingsCopyVersionInfoTitle),
+            DiagnosticCopyKind::Debug => t(L10nKey::SettingsCopyDebugInfoTitle),
+        };
+        let tk = Tk::of(cx);
+        let owner = cx.weak_entity();
+        let copy_owner = owner.clone();
+        let close_owner = owner.clone();
+        let preview_body = preview.clone();
+        let cover = lyrel_ui_base::native_surface::cover(window, cx);
+        window.open_dialog(cx, move |dialog, window, _| {
+            let close_cover = cover.clone();
+            let content = v_flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(fs(12.))
+                        .text_color(tk.k45)
+                        .child(t(L10nKey::SettingsDiagnosticsRedactionNotice)),
+                )
+                .child(
+                    div()
+                        .id("diagnostic-preview-text")
+                        .test_support()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(tk.k15)
+                        .bg(tk.k04)
+                        .font_family(gpui_kit::SharedString::from("monospace"))
+                        .text_size(fs(11.5))
+                        .line_height(px(17.))
+                        .text_color(tk.fg)
+                        .child(preview_body.clone()),
+                );
+            dialog
+                .title(title)
+                .w(window.rem_size() * 38.)
+                .child(content)
+                .on_ok({
+                    let owner = copy_owner.clone();
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.confirm_diagnostic_copy(window, cx);
+                        });
+                        true
+                    }
+                })
+                .on_cancel(|_, _, _| true)
+                .on_close({
+                    let owner = close_owner.clone();
+                    move |_, _, cx| {
+                        close_cover.release(cx);
+                        let _ = owner.update(cx, |this, cx| {
+                            if let Some(s) = this.active_settings_mut() {
+                                s.diagnostic_preview = None;
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_diagnostic_copy(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (_, text) = self.active_settings_mut()?.diagnostic_preview.take()?;
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+        window.push_notification(
+            (
+                gpui_kit::component::notification::NotificationType::Info,
+                t(L10nKey::SettingsDiagnosticsCopiedNotice),
+            ),
+            cx,
+        );
+        cx.notify();
+        Some(text)
+    }
+
+    fn format_endpoint_description(ep: &EndpointDiagnostic) -> String {
+        if !ep.reachable {
+            return ep
+                .error
+                .clone()
+                .unwrap_or_else(|| t(L10nKey::SettingsDiagnosticsUnreachable).to_string());
+        }
+        let mut parts = Vec::new();
+        if let Some(build) = &ep.build {
+            parts.push(format!("v{build}"));
+        }
+        if let Some(os) = &ep.os {
+            parts.push(os.clone());
+        }
+        if let (Some(c), Some(p)) = (ep.control_version, ep.protocol_version) {
+            parts.push(format!("control v{c}, pane v{p}"));
+        }
+        if let Some(up) = ep.uptime_secs {
+            parts.push(format!("up {}", format_uptime(up)));
+        }
+        parts.push(t_fmt(
+            L10nKey::SettingsDiagnosticsCapabilities,
+            &[("count", &ep.features.len().to_string())],
+        ));
+        let mut summary = parts.join(" · ");
+        if !ep.incompatibilities.is_empty() {
+            summary.push_str("\n");
+            summary.push_str(&t_fmt(
+                L10nKey::SettingsDiagnosticsIncompatibilities,
+                &[("detail", &ep.incompatibilities.join("; "))],
+            ));
+        }
+        if !ep.missing_capabilities.is_empty() {
+            let detail = ep
+                .missing_capabilities
+                .iter()
+                .map(|g| format!("{} ({})", g.capability, g.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            summary.push_str("\n");
+            summary.push_str(&t_fmt(
+                L10nKey::SettingsDiagnosticsMissingCapabilities,
+                &[("detail", &detail)],
+            ));
+        }
+        summary
+    }
+
+    fn render_settings_diagnostics(&self, cx: &mut Context<Self>) -> AnyElement {
+        let endpoints = self.collect_diagnostic_endpoints(cx);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut remote_count = 0usize;
+
+        for ep in &endpoints {
+            if ep.label == "local" {
+                let restart = self
+                    .settings_button(
+                        "diagnostics-restart-daemon",
+                        t(L10nKey::SettingsRestartServer),
+                        cx,
+                        |this, window, cx| this.restart_daemon(window, cx),
+                    )
+                    .into_any_element();
+                rows.push(
+                    self.settings_row(
+                        t(L10nKey::SettingsDiagnosticsLocalServer),
+                        Self::format_endpoint_description(ep),
+                        restart,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            } else {
+                remote_count += 1;
+                rows.push(
+                    self.settings_row(
+                        t_fmt(
+                            L10nKey::SettingsDiagnosticsRemoteServer,
+                            &[("label", &ep.label)],
+                        ),
+                        Self::format_endpoint_description(ep),
+                        div().into_any_element(),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+
+        if remote_count == 0 {
+            rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsDiagnosticsNoRemoteServers),
+                    format!(
+                        "GUI v{} · control v{CONTROL_VERSION}, pane v{PROTOCOL_VERSION}",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    div().into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let copy_controls = h_flex()
+            .gap(px(8.))
+            .child(
+                kit::button(
+                    "copy-version-info",
+                    t(L10nKey::SettingsCopyVersionInfo),
+                    BtnKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_diagnostic_preview(DiagnosticCopyKind::Version, window, cx);
+                })),
+            )
+            .child(
+                kit::button(
+                    "copy-debug-info",
+                    t(L10nKey::SettingsCopyDebugInfo),
+                    BtnKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_diagnostic_preview(DiagnosticCopyKind::Debug, window, cx);
+                })),
+            )
+            .into_any_element();
+
+        rows.push(
+            self.settings_row(
+                t(L10nKey::SettingsDiagnosticsCopyRow),
+                t(L10nKey::SettingsDiagnosticsCopyRowDesc),
+                copy_controls,
+                cx,
+            )
+            .into_any_element(),
+        );
+
+        self.settings_group(
+            Some(t(L10nKey::SettingsDiagnosticsTitle)),
+            Some(t(L10nKey::SettingsDiagnosticsIntro).to_string()),
+            rows,
             cx,
         )
     }

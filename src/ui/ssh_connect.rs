@@ -725,6 +725,7 @@ pub(crate) fn map_forward(rule: &ForwardRule) -> SshForwardRule {
         target_port: rule.target.port,
         description: (!rule.description.is_empty()).then(|| rule.description.clone()),
         enabled: rule.enabled,
+        saved: true,
     }
 }
 

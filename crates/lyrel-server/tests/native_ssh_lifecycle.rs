@@ -169,8 +169,8 @@ fn native_shell_channel_drains_final_output_and_intentional_shutdown_is_silent()
                     contains(&output, b"LIFECYCLE_FINAL"),
                     "native bridge must drain before Exited"
                 );
-                // Native SSH has no local child status probe; do not invent one.
-                assert_eq!(code, None);
+                // Native SSH forwards the remote channel's exit-status (#527).
+                assert_eq!(code, Some(7));
                 break;
             }
             _ => {}
@@ -210,6 +210,7 @@ fn native_reopen_reuses_the_shell_after_an_unread_spawned_reply() {
             at: None,
             pane: PaneSeed::bare(original.id),
             tab: None,
+            focus: true,
         })
         .unwrap()
     else {
@@ -311,11 +312,112 @@ fn native_reopen_reuses_the_shell_after_an_unread_spawned_reply() {
     );
 }
 
+#[test]
+#[ignore = "requires explicit isolated SSH endpoint, public host pin, identity and Linux fixture; run alone"]
+fn native_ssh_hibernated_pane_wake_restores_saved_history_screen() {
+    let fixture = NativeSshFixture::start(Path::new(env!("CARGO_BIN_EXE_lyrel-server")));
+    let mut original = NativePane::spawn(&fixture);
+    let original_id = original.id;
+    let control = ControlClient::connect_at(
+        &endpoint(&fixture, "control"),
+        &ControlHello::host_rpc("native-wake", "native-wake"),
+    )
+    .unwrap();
+    let ReplyOk::WorkspaceTree(workspace) = control
+        .request(ControlRequest::WorkspaceCreate {
+            name: None,
+            workspace: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a workspace");
+    };
+    let ReplyOk::TabTree(tab) = control
+        .request(ControlRequest::TabCreate {
+            workspace: workspace.id,
+            at: None,
+            pane: PaneSeed::bare(original_id),
+            tab: None,
+            focus: true,
+        })
+        .unwrap()
+    else {
+        panic!("expected a tab");
+    };
+
+    ClientMsg::Input(b"printf 'NATIVE_WAKE_%s\\n' BEFORE_SLEEP\n".to_vec())
+        .encode(&mut original.stream)
+        .unwrap();
+    collect_native_until(&mut original.stream, b"NATIVE_WAKE_BEFORE_SLEEP");
+
+    let ReplyOk::Panes(retired) = control
+        .request(ControlRequest::TabSetHibernated {
+            workspace: workspace.id,
+            tab: tab.id,
+            hibernated: true,
+        })
+        .unwrap()
+    else {
+        panic!("expected retired panes from hibernation");
+    };
+    assert_eq!(retired, vec![original_id]);
+    // TabSetHibernated already stopped `original_id` while preserving its
+    // scrollback; dropping `NativePane` would send `ClientMsg::Kill` and
+    // explicitly discard the saved screen.
+    std::mem::forget(original);
+
+    let restore = RestoreFrom {
+        pane_id: original_id,
+        banner: Some("New remote shell".into()),
+    };
+    let mut woken = send_spawn(&fixture, Some(restore), false);
+    let woken_id = match DaemonMsg::read(&mut woken).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned on native SSH wake, got {other:?}"),
+    };
+    assert_ne!(woken_id, original_id);
+
+    let restored = collect_native_until(&mut woken, b"LIFECYCLE_READY");
+    ClientMsg::Input(b"printf 'NATIVE_WAKE_%s\\n' LIVE_AFTER\n".to_vec())
+        .encode(&mut woken)
+        .unwrap();
+    let live = collect_native_until(&mut woken, b"NATIVE_WAKE_LIVE_AFTER");
+    let combined = [restored, live].concat();
+
+    let before_pos = combined
+        .windows(b"NATIVE_WAKE_BEFORE_SLEEP".len())
+        .position(|w| w == b"NATIVE_WAKE_BEFORE_SLEEP")
+        .expect("woken native SSH pane must restore saved history screen");
+    let sep = "── New remote shell ──".as_bytes();
+    let sep_pos = combined
+        .windows(sep.len())
+        .position(|w| w == sep)
+        .expect("woken native SSH pane must visually separate restored history from live shell");
+    let after_pos = combined
+        .windows(b"NATIVE_WAKE_LIVE_AFTER".len())
+        .position(|w| w == b"NATIVE_WAKE_LIVE_AFTER")
+        .expect("new live shell output must appear");
+    assert!(
+        before_pos < sep_pos && sep_pos < after_pos,
+        "expected history < separator < live output"
+    );
+}
+
 fn collect_native_until(stream: &mut Stream, marker: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     while !contains(&output, marker) {
         match DaemonMsg::read(stream).unwrap() {
-            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+            DaemonMsg::Output(bytes)
+            | DaemonMsg::Snapshot(bytes)
+            | DaemonMsg::OutputSeq { bytes, .. } => output.extend(bytes),
+            DaemonMsg::ViewportCheckpoint(cp) => {
+                if let Some(prelude) = cp.prelude {
+                    output.extend(prelude);
+                }
+                for seg in cp.segments {
+                    output.extend(seg.bytes);
+                }
+            }
             DaemonMsg::Exited { code } => panic!("native pane exited before the marker: {code:?}"),
             DaemonMsg::SshStatus {
                 phase: SshPhase::Failed { reason },

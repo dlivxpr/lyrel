@@ -326,6 +326,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
                 shell: None,
             },
             tab: None,
+            focus: false,
         })
         .unwrap()
     else {
@@ -366,7 +367,198 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
             .scrollback_text()
             .contains("RECOVERY_AFTER=new@Linux:/")
     });
+    let text = awake.read_with(&view, |pane, _| pane.scrollback_text());
+    let before_pos = text
+        .find("RECOVERY_BEFORE=original@Linux:/")
+        .expect("woken native SSH pane must restore pre-hibernation history screen");
+    let sep_pos = text
+        .find("── ")
+        .expect("restored history must be visually separated from the new shell");
+    let after_pos = text
+        .find("RECOVERY_AFTER=new@Linux:/")
+        .expect("new live shell output must appear");
+    assert!(
+        before_pos < sep_pos && sep_pos < after_pos,
+        "history, separator, and new shell output must appear in order: {text:?}"
+    );
     assert_eq!(panes().len(), 1);
+}
+
+#[test]
+fn native_ssh_wake_preserves_local_snapshot_identity_and_skips_attach() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "ui::session_lifecycle::tests_native_ssh::native_ssh_wake_child",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[gpui_kit::test]
+#[ignore = "isolates the write-once daemon endpoint in a dedicated subprocess"]
+fn native_ssh_wake_child(cx: &mut TestAppContext) {
+    let config = tempfile::tempdir().unwrap();
+    lyrel_core::core::config::set_config_dir(config.path().to_path_buf());
+    lyrel_ui_base::i18n::set_locale("en");
+    let (app, mut view) = harness(cx);
+    let listener = transport::bind().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (keep_running, shutdown) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut successor = None;
+        let mut attach_count = 0usize;
+        let mut spawn_restores: Vec<Option<crate::daemon::protocol::RestoreFrom>> = Vec::new();
+        while !matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+            let mut socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            transport::authenticate(&mut socket).unwrap();
+            while let Ok(message) = ClientMsg::read(&mut socket) {
+                let reply = match message {
+                    ClientMsg::Negotiate { .. } => DaemonMsg::Version(DaemonVersion::current()),
+                    ClientMsg::Attach { .. } => {
+                        attach_count += 1;
+                        DaemonMsg::Error("wake must not attach".into())
+                            .encode(&mut socket)
+                            .unwrap();
+                        break;
+                    }
+                    ClientMsg::SpawnNativeSsh {
+                        cwd,
+                        size,
+                        spec,
+                        restore,
+                        ..
+                    } => {
+                        assert_eq!((spec.host.as_str(), spec.port), ("recorded.test", 2222));
+                        assert_eq!(cwd.as_deref(), Some(std::path::Path::new(RECORDED_DIR)));
+                        spawn_restores.push(restore.clone());
+                        if spawn_restores.len() == 1 {
+                            DaemonMsg::Error("transient ssh connect error".into())
+                                .encode(&mut socket)
+                                .unwrap();
+                            break;
+                        }
+                        DaemonMsg::Spawned { pane_id: SUCCESSOR }
+                            .encode(&mut socket)
+                            .unwrap();
+                        DaemonMsg::Size(size).encode(&mut socket).unwrap();
+                        let banner = restore.as_ref().and_then(|r| r.banner.as_deref());
+                        let mut restored = b"OLD_NATIVE_HISTORY\r\n".to_vec();
+                        restored.extend_from_slice(
+                            &lyrel_core::daemon::pane::restore_preamble_for(banner, false),
+                        );
+                        restored.extend_from_slice(b"NEW_LIVE_PROMPT\r\n");
+                        DaemonMsg::Snapshot(restored).encode(&mut socket).unwrap();
+                        successor = Some(socket);
+                        break;
+                    }
+                    _ => continue,
+                };
+                reply.encode(&mut socket).unwrap();
+            }
+        }
+        drop(successor);
+        (attach_count, spawn_restores)
+    });
+
+    let spec: NativeSshSpec = serde_json::from_value(serde_json::json!({
+        "host": "recorded.test", "port": 2222, "user": "fixture", "auth_mode": "agent"
+    }))
+    .unwrap();
+    let asleep_tab = SessionTab {
+        name: Some("Remote shell".into()),
+        pane: SessionPane::Leaf {
+            cwd: Some(RECORDED_DIR.into()),
+            pane_id: Some(ORIGINAL),
+            shell: None,
+            ssh_spec: Some(Box::new(spec)),
+            agent: None,
+            agent_session_id: None,
+            agent_launch_argv: None,
+            agent_session_scope: None,
+        },
+        presentation: Default::default(),
+        group: None,
+        last_auto: None,
+        tree_id: None,
+        hibernated: true,
+        asleep_view: None,
+    };
+    app.update_in(&mut view, |app, window, cx| {
+        app.tabs
+            .push(crate::ui::tab::Tab::from_asleep(&asleep_tab, None));
+        assert!(app.wake_tab(0, window, cx));
+    });
+
+    // Wait for the first attempt to fail transiently and then auto-retry and land.
+    wait_for_window(&app, &mut view, |app, _| {
+        matches!(app.tabs[0].pane.first_leaf(), Some(PaneSlot::Ready(_)))
+    });
+    let text = app.read_with(&view, |app, cx| {
+        let pane = app.tabs[0].pane.terminals()[0].read(cx);
+        assert_eq!(pane.pane_id, SUCCESSOR);
+        pane.scrollback_text()
+    });
+    let old_pos = text
+        .find("OLD_NATIVE_HISTORY")
+        .expect("restored history must appear in woken native SSH pane");
+    let sep_pos = text
+        .find("── ")
+        .expect("visual separator banner must appear between restored history and live shell");
+    let new_pos = text
+        .find("NEW_LIVE_PROMPT")
+        .expect("new live shell output must appear");
+    assert!(
+        old_pos < sep_pos && sep_pos < new_pos,
+        "expected history < separator < live output, got: {text:?}"
+    );
+
+    drop(keep_running);
+    let (attach_count, spawn_restores) = server.join().unwrap();
+    assert_eq!(
+        attach_count, 0,
+        "waking a hibernated native SSH tab must not send Attach"
+    );
+    assert_eq!(
+        spawn_restores.len(),
+        2,
+        "expected initial wake attempt plus auto-retry"
+    );
+    for (attempt, restore) in spawn_restores.iter().enumerate() {
+        let restore = restore
+            .as_ref()
+            .unwrap_or_else(|| panic!("attempt {attempt} dropped restore identity"));
+        assert_eq!(
+            restore.pane_id, ORIGINAL,
+            "verified local snapshot identity must be preserved across reconnect"
+        );
+        assert!(
+            restore
+                .banner
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty()),
+            "wake restore must supply a non-empty separator banner"
+        );
+    }
 }
 
 fn wait_for_window(

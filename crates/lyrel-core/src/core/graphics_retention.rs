@@ -2,7 +2,25 @@
 //! released under this lock and a coalesced wake asks the pane to publish the
 //! ordered mutation under its own output lock.
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc::SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Coalesced wake handle that notifies the shared daemon graphics timeline hub
+/// for a specific pane without requiring a dedicated thread per pane.
+#[derive(Clone)]
+pub(crate) struct GraphicsWake {
+    pane_id: u64,
+    tx: std::sync::mpsc::Sender<u64>,
+}
+
+impl GraphicsWake {
+    pub(crate) fn new(pane_id: u64, tx: std::sync::mpsc::Sender<u64>) -> Self {
+        Self { pane_id, tx }
+    }
+
+    pub(crate) fn notify(&self) {
+        let _ = self.tx.send(self.pane_id);
+    }
+}
 
 use super::{MAX_PANE_DECODED_BYTES, MAX_PANE_ENCODED_BYTES};
 
@@ -54,7 +72,7 @@ pub(super) struct Resident {
     pub decoded: usize,
     pub priority: Priority,
     pub announced: bool,
-    pub wake: Option<SyncSender<()>>,
+    pub wake: Option<GraphicsWake>,
     pins: u32,
 }
 
@@ -91,7 +109,7 @@ pub(super) struct AdmitRequest<'a> {
     pub group: u64,
     pub decoded: usize,
     pub replacement: Option<&'a Arc<Mutex<Resident>>>,
-    pub wake: Option<SyncSender<()>>,
+    pub wake: Option<GraphicsWake>,
     pub capacity: (usize, usize),
     pub packet: crate::daemon::protocol::GraphicsPacket,
 }
@@ -158,7 +176,7 @@ impl Retention {
             let mut resident = slot.lock().unwrap();
             resident.packet = None;
             if let Some(wake) = &resident.wake {
-                let _ = wake.try_send(());
+                wake.notify();
             }
         }
         true
@@ -278,7 +296,7 @@ impl Retention {
             let mut resident = slot.lock().unwrap();
             resident.packet = None;
             if let Some(wake) = &resident.wake {
-                let _ = wake.try_send(());
+                wake.notify();
             }
         }
         registry.sequence = registry

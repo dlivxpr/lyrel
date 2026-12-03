@@ -25,6 +25,7 @@ mod graphics_admission;
 mod graphics_reader;
 pub use graphics_admission::GraphicsAdmissionBroker;
 pub(crate) mod facts;
+pub(crate) mod idle_wake;
 mod launch;
 mod lifecycle;
 use lifecycle::{DeathReporter, PaneBackend, PtyLaunch, PtyParts, join_bounded};
@@ -33,12 +34,13 @@ use facts::{FactReader, ForegroundProbes, MetadataRequest, PaneFacts};
 pub mod subscriptions;
 #[cfg(test)]
 mod test_support;
-use launch::build_spawn_config;
+use launch::{build_resume_spawn_config, build_spawn_config};
 pub(crate) use lyrel_protocol::daemon::LYREL_PANE_ENV;
 #[cfg(test)]
 use replay::RING_CAP;
 use replay::ReplayRing;
 pub(crate) use replay::has_restorable_output;
+pub use subscriptions::SessionRole;
 use subscriptions::{
     ControllerAttach, GraphicsReplayAdmission, ObserverAttach, OutputGate, ReplayState,
     SubscriberCaps, Subscriptions,
@@ -72,6 +74,15 @@ struct PaneState {
     /// local shell's: resolving locality may block on a process query, and it
     /// must never hold output hostage.
     pending_prompt_signals: u32,
+    /// Per-pane secret token for authenticating OSC 7577 program resume reports.
+    /// Kept in memory only; never persisted or broadcast.
+    resume_token: Option<crate::core::program_resume::PaneResumeToken>,
+    /// Last accepted OSC 7577 report timestamp (Unix seconds) for replay protection.
+    last_resume_ts: Option<u64>,
+    /// Redacted summary of this pane's resume state, safe for idle queries and diagnostics.
+    resume_diagnostic: crate::core::program_resume::ResumeDiagnostic,
+    /// Local PTY root shell PID for verifying owning PID on OSC 7577 reports.
+    shell_pid: Option<u32>,
     /// A native SSH pane's connection phase, as last sent. Status frames go
     /// only to whoever is attached at the time, so a window reattaching to a
     /// live session learned nothing and drew it as an unknown remote — no
@@ -88,6 +99,9 @@ struct PaneState {
     /// When a reattach last made the program on this pane repaint; see
     /// [`redraw_nudge`].
     last_redraw_nudge: Option<std::time::Instant>,
+    /// The `ring.appended_mark()` value last successfully persisted to disk by
+    /// either the periodic snapshot keeper or idle reclamation.
+    last_saved_mark: Option<u64>,
 }
 
 fn notify(st: &mut PaneState, msg: DaemonMsg) {
@@ -187,8 +201,46 @@ fn publish_graphics_effects(st: &mut PaneState, effects: Vec<GraphicsEffect>, ga
 }
 
 fn fan_out_output(st: &mut PaneState, bytes: &[u8], frames: Vec<GraphicsFrame>, gate: &OutputGate) {
+    let end_seq = st.ring.current_seq();
     st.subscriptions
-        .output(bytes, frames, gate, &mut st.graphics);
+        .output(bytes, frames, end_seq, gate, &mut st.graphics);
+}
+
+enum ReaderPhase {
+    /// A dedicated `lyrel-daemon-pane-reader` thread is actively running.
+    Active(Option<JoinHandle<()>>),
+    /// Transitioning to idle park under generation `u64`.
+    Parking(u64),
+    /// Dedicated reader thread exited; parked on the shared idle wake mechanism.
+    Idle(idle_wake::IdleCancelHandle),
+    /// Manual wake cancelled the parked wait; waiting for watcher handback.
+    Waking,
+    /// Pane has exited or been shut down; never respawn reader.
+    Dead,
+}
+
+struct ReaderControlState {
+    phase: ReaderPhase,
+    park_gen: u64,
+    wake_requested: bool,
+}
+
+struct ReaderControl {
+    state: Mutex<ReaderControlState>,
+    dead_cv: std::sync::Condvar,
+}
+
+impl ReaderControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReaderControlState {
+                phase: ReaderPhase::Active(None),
+                park_gen: 0,
+                wake_requested: false,
+            }),
+            dead_cv: std::sync::Condvar::new(),
+        })
+    }
 }
 
 pub struct DaemonPane {
@@ -205,7 +257,7 @@ pub struct DaemonPane {
     shutting_down: Arc<AtomicBool>,
     gate: Arc<OutputGate>,
     state: Arc<Mutex<PaneState>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
+    reader_ctrl: Arc<ReaderControl>,
     broker: Option<Arc<crate::daemon::ssh::PromptBroker>>,
 }
 
@@ -219,14 +271,20 @@ pub struct AttachFeatures {
     pub glyph_state: bool,
     pub glyph_render: bool,
     pub program_status: bool,
+    pub viewport_attach: bool,
+    pub multi_client: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ObserveFeatures {
     pub pane_colors: bool,
     pub glyph_state: bool,
+    pub glyph_render: bool,
     pub program_status: bool,
     pub replay_end: bool,
+    pub viewport_attach: bool,
+    pub multi_client: bool,
+    pub since_seq: Option<u64>,
 }
 
 /// The launch half of [`DaemonPane::spawn`]: working directory, pty size and
@@ -240,6 +298,7 @@ pub struct PaneSpawnSpec {
 
 /// The PTY halves one pane reader thread owns: bytes arriving from the pane,
 /// and the shared writer query replies go back out on.
+#[cfg_attr(not(test), allow(dead_code))]
 struct ReaderEnds {
     reader: Box<dyn Read + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -354,7 +413,11 @@ pub struct Restore {
     pub title: Option<String>,
 }
 
-fn initial_screen(size: WinSize, restore: Option<Restore>) -> (ReplayRing, Option<String>) {
+fn initial_screen(
+    size: WinSize,
+    restore: Option<Restore>,
+    scroll_away: bool,
+) -> (ReplayRing, Option<String>) {
     let Some(restore) = restore else {
         return (ReplayRing::new(size), None);
     };
@@ -362,7 +425,10 @@ fn initial_screen(size: WinSize, restore: Option<Restore>) -> (ReplayRing, Optio
     if let Some(title) = restore.title.as_deref() {
         ring.append(&retitle(title));
     }
-    ring.append(&restore_preamble(restore.banner.as_deref()));
+    ring.append(&restore_preamble_for(
+        restore.banner.as_deref(),
+        scroll_away,
+    ));
     (ring, restore.title)
 }
 
@@ -405,6 +471,15 @@ pub fn retitle(title: &str) -> Vec<u8> {
 /// ([`SCROLL_RESTORED_AWAY`]), which is a correctness requirement rather than a
 /// matter of taste — see that constant.
 pub fn restore_preamble(banner: Option<&str>) -> Vec<u8> {
+    restore_preamble_for(banner, cfg!(windows))
+}
+
+/// Variant of [`restore_preamble`] with explicit `scroll_away` control: local
+/// Windows ConPTY panes must push restored output into scrollback so conhost's
+/// absolute cursor addressing starts at `(0, 0)`, whereas native SSH panes
+/// bridge a remote PTY directly and keep the restored screen visible right
+/// above the separator banner.
+pub fn restore_preamble_for(banner: Option<&str>, scroll_away: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"\x1b[?1049l\x1b[?25h\x1b[?7h\x1b[0m");
     out.extend_from_slice(INPUT_MODE_RESETS);
@@ -415,7 +490,7 @@ pub fn restore_preamble(banner: Option<&str>) -> Vec<u8> {
         out.extend_from_slice(banner.replace(['\r', '\n'], " ").as_bytes());
         out.extend_from_slice(b" \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
     }
-    if cfg!(windows) {
+    if scroll_away {
         out.extend_from_slice(SCROLL_RESTORED_AWAY);
     }
     out
@@ -585,6 +660,8 @@ impl DaemonPane {
                 glyph_state,
                 glyph_render,
                 program_status: false,
+                viewport_attach: false,
+                multi_client: false,
             },
         )
     }
@@ -595,18 +672,31 @@ impl DaemonPane {
         admission: GraphicsReplayAdmission,
         features: AttachFeatures,
     ) -> Result<Option<u64>, String> {
+        self.attach_admitted_with_conn(subscriber, None, admission, features)
+            .map(|res| res.map(|(epoch, _)| epoch))
+    }
+
+    pub fn attach_admitted_with_conn(
+        &self,
+        subscriber: Arc<Sender<DaemonMsg>>,
+        owned_gate: Option<Arc<OutputGate>>,
+        admission: GraphicsReplayAdmission,
+        features: AttachFeatures,
+    ) -> Result<Option<(u64, u64)>, String> {
+        hydrate_reclaimed_ring(&self.state);
         let foreground = self.backend.foreground_command_running();
         let mut state = self.state.lock().unwrap();
         // A query is bound to the controller that received it; a replacement
         // controller starts with no answers owed to the previous one.
         state.glyph_queries.clear();
         let (subscriptions, graphics, replay) = state.subscription_parts();
-        subscriptions.attach_admitted(
+        let epoch = subscriptions.attach_admitted(
             replay,
             graphics,
             ControllerAttach {
                 subscriber,
                 gate: &self.gate,
+                owned_gate,
                 allow_clipboard: features.allow_remote_clipboard_write,
             },
             admission,
@@ -617,8 +707,12 @@ impl DaemonPane {
                 glyph_render: features.glyph_render,
                 program: features.program_status,
                 replay_end: false,
+                viewport_attach: features.viewport_attach,
+                multi_client: features.multi_client,
+                since_seq: None,
             },
-        )
+        )?;
+        Ok(epoch.map(|e| (e, subscriptions.last_conn_id())))
     }
 
     /// Attach a read-only observer whose retained-content replay was already
@@ -651,10 +745,22 @@ impl DaemonPane {
         admission: GraphicsReplayAdmission,
         features: ObserveFeatures,
     ) -> Result<Option<u64>, String> {
+        self.observe_admitted_with_conn(subscriber, gate, admission, features)
+            .map(|res| res.map(|(id, _)| id))
+    }
+
+    pub fn observe_admitted_with_conn(
+        &self,
+        subscriber: Arc<Sender<DaemonMsg>>,
+        gate: Arc<OutputGate>,
+        admission: GraphicsReplayAdmission,
+        features: ObserveFeatures,
+    ) -> Result<Option<(u64, u64)>, String> {
+        hydrate_reclaimed_ring(&self.state);
         let foreground = self.backend.foreground_command_running();
         let mut state = self.state.lock().unwrap();
         let (subscriptions, graphics, replay) = state.subscription_parts();
-        subscriptions.observe_admitted(
+        let id = subscriptions.observe_admitted(
             replay,
             graphics,
             ObserverAttach { subscriber, gate },
@@ -664,11 +770,15 @@ impl DaemonPane {
                 foreground,
                 colors: features.pane_colors,
                 glyphs: features.glyph_state,
-                glyph_render: false,
+                glyph_render: features.glyph_render,
                 program: features.program_status,
                 replay_end: features.replay_end,
+                viewport_attach: features.viewport_attach,
+                multi_client: features.multi_client,
+                since_seq: features.since_seq,
             },
-        )
+        )?;
+        Ok(id.map(|id| (id, subscriptions.last_conn_id())))
     }
 
     pub fn spawn(
@@ -680,12 +790,153 @@ impl DaemonPane {
         allow_remote_clipboard_write: bool,
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
-        let pty = PtyLaunch::open(spec.size)?;
-        let spawn = build_spawn_config(id, spec.cwd, spec.shell, workspace.as_deref())?;
+        Self::spawn_with_resume(
+            id,
+            spec,
+            owner,
+            workspace,
+            restore,
+            crate::daemon::resume::RestoreResumePlan::NormalShell,
+            allow_remote_clipboard_write,
+            on_dead,
+        )
+    }
 
-        let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_resume(
+        id: u64,
+        spec: PaneSpawnSpec,
+        owner: Option<String>,
+        workspace: Option<String>,
+        mut restore: Option<Restore>,
+        resume_plan: crate::daemon::resume::RestoreResumePlan,
+        allow_remote_clipboard_write: bool,
+        on_dead: impl FnOnce() + Send + 'static,
+    ) -> anyhow::Result<Arc<Self>> {
+        let resume_token = crate::core::program_resume::PaneResumeToken::new_random();
+        let mut fallback_notice: Option<String> = None;
 
-        let (ring, restored_title) = initial_screen(spec.size, restore);
+        let (parts, spawn) = match resume_plan {
+            crate::daemon::resume::RestoreResumePlan::Execute(exec) => {
+                let resume_cfg = build_resume_spawn_config(
+                    id,
+                    &exec,
+                    workspace.as_deref(),
+                    resume_token.as_str(),
+                );
+                let launched = resume_cfg.and_then(|cfg| {
+                    let pty = PtyLaunch::open(spec.size)?;
+                    let parts = pty.spawn(id, cfg.cmd, None)?;
+                    Ok((
+                        parts,
+                        launch::SpawnConfig {
+                            cmd: portable_pty::CommandBuilder::new(&exec.program),
+                            initial_cwd: cfg.initial_cwd,
+                            integration_dir: None,
+                            remote: None,
+                            shell: None,
+                        },
+                    ))
+                });
+                match launched {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        let reason = crate::core::program_resume::ResumeRefusal::LaunchFailed {
+                            program: exec.program.clone(),
+                            reason: err.to_string(),
+                        }
+                        .to_string();
+                        log::warn!("pane {id} {reason}; falling back to shell");
+                        fallback_notice =
+                            Some(format!("Program resume failed: {reason} — starting shell"));
+                        let pty = PtyLaunch::open(spec.size)?;
+                        let spawn = build_spawn_config(
+                            id,
+                            spec.cwd,
+                            spec.shell,
+                            workspace.as_deref(),
+                            Some(resume_token.as_str()),
+                        )?;
+                        let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                        (
+                            parts,
+                            launch::SpawnConfig {
+                                cmd: portable_pty::CommandBuilder::new(""),
+                                initial_cwd: spawn.initial_cwd,
+                                integration_dir: None,
+                                remote: spawn.remote,
+                                shell: spawn.shell,
+                            },
+                        )
+                    }
+                }
+            }
+            crate::daemon::resume::RestoreResumePlan::FallbackWithReason(reason) => {
+                fallback_notice =
+                    Some(format!("Program resume skipped: {reason} — starting shell"));
+                let pty = PtyLaunch::open(spec.size)?;
+                let spawn = build_spawn_config(
+                    id,
+                    spec.cwd,
+                    spec.shell,
+                    workspace.as_deref(),
+                    Some(resume_token.as_str()),
+                )?;
+                let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                (
+                    parts,
+                    launch::SpawnConfig {
+                        cmd: portable_pty::CommandBuilder::new(""),
+                        initial_cwd: spawn.initial_cwd,
+                        integration_dir: None,
+                        remote: spawn.remote,
+                        shell: spawn.shell,
+                    },
+                )
+            }
+            crate::daemon::resume::RestoreResumePlan::NormalShell => {
+                let pty = PtyLaunch::open(spec.size)?;
+                let spawn = build_spawn_config(
+                    id,
+                    spec.cwd,
+                    spec.shell,
+                    workspace.as_deref(),
+                    Some(resume_token.as_str()),
+                )?;
+                let parts = pty.spawn(id, spawn.cmd, spawn.integration_dir)?;
+                (
+                    parts,
+                    launch::SpawnConfig {
+                        cmd: portable_pty::CommandBuilder::new(""),
+                        initial_cwd: spawn.initial_cwd,
+                        integration_dir: None,
+                        remote: spawn.remote,
+                        shell: spawn.shell,
+                    },
+                )
+            }
+        };
+
+        if let Some(notice) = fallback_notice {
+            match &mut restore {
+                Some(existing) => {
+                    existing.banner = Some(match existing.banner.take() {
+                        Some(prev) if !prev.trim().is_empty() => format!("{prev} · {notice}"),
+                        _ => notice,
+                    });
+                }
+                None => {
+                    restore = Some(Restore {
+                        segments: Vec::new(),
+                        banner: Some(notice),
+                        title: None,
+                    });
+                }
+            }
+        }
+
+        let shell_pid = parts.shell_pid();
+        let (ring, restored_title) = initial_screen(spec.size, restore, cfg!(windows));
 
         Ok(Self::over_pty(
             parts,
@@ -716,11 +967,16 @@ impl DaemonPane {
                 ),
                 program: crate::core::program_status::ProgramStatusStore::new(),
                 pending_prompt_signals: 0,
+                resume_token: Some(resume_token),
+                last_resume_ts: None,
+                resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+                shell_pid,
                 ssh_phase: None,
                 modes: TerminalModes::default(),
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
+                last_saved_mark: None,
             },
             owner,
             on_dead,
@@ -747,6 +1003,7 @@ impl DaemonPane {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(OutputGate::new());
 
+        let reader_ctrl = ReaderControl::new();
         let pane = Arc::new(Self {
             id,
             owner,
@@ -755,26 +1012,25 @@ impl DaemonPane {
             shutting_down: shutting_down.clone(),
             gate: gate.clone(),
             state: state.clone(),
-            reader: Mutex::new(None),
+            reader_ctrl: reader_ctrl.clone(),
             broker: None,
         });
 
         let death = Arc::new(DeathReporter::new(on_dead));
         pane.backend.monitor_exit(&state, &shutting_down, &death);
         let (foreground_running, probes) = pane.backend.reader_probes();
-        let reader = Self::spawn_reader(
+        let reader = Self::spawn_managed_reader(
             state,
             shutting_down,
             gate,
-            ReaderEnds {
-                reader: reader_handle,
-                writer: writer.clone(),
-            },
+            reader_handle,
+            writer.clone(),
             foreground_running,
             probes,
             death,
+            Some(reader_ctrl.clone()),
         );
-        *pane.reader.lock().unwrap() = Some(reader);
+        reader_ctrl.state.lock().unwrap().phase = ReaderPhase::Active(Some(reader));
 
         pane
     }
@@ -792,6 +1048,7 @@ impl DaemonPane {
     #[cfg(unix)]
     pub fn carry(&self) -> Option<crate::daemon::pane::Carried> {
         let (master_fd, child_pid, integration_dir) = self.backend.carry()?;
+        hydrate_reclaimed_ring(&self.state);
         let st = self.state.lock().unwrap();
         Some(
             st.facts.write_carried(Carried {
@@ -837,6 +1094,7 @@ impl DaemonPane {
         on_dead: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         let (parts, size) = PtyParts::adopt(&mut carried)?;
+        let shell_pid = parts.shell_pid();
         let facts = PaneFacts::from_carried(&mut carried);
 
         let (mut ring, modes) =
@@ -883,11 +1141,16 @@ impl DaemonPane {
                 facts,
                 program: carried_program.unwrap_or_default(),
                 pending_prompt_signals: 0,
+                resume_token: None,
+                last_resume_ts: None,
+                resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+                shell_pid,
                 ssh_phase: None,
                 modes,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
+                last_saved_mark: None,
             },
             carried.owner,
             on_dead,
@@ -910,7 +1173,7 @@ impl DaemonPane {
     ) -> anyhow::Result<Arc<Self>> {
         let allow_remote_clipboard_write = spec.remote_clipboard_write;
         let bridge = crate::daemon::ssh::session::make_bridge();
-        let reader_handle: Box<dyn Read + Send> = Box::new(bridge.reader);
+        let reader_handle = idle_wake::PaneStream::Ssh(bridge.reader);
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(bridge.writer)));
         // The connect task fills this once authenticated; the pane exposes it to
@@ -926,7 +1189,7 @@ impl DaemonPane {
             argv: Vec::new(),
             target,
         };
-        let (ring, restored_title) = initial_screen(size, restore);
+        let (ring, restored_title) = initial_screen(size, restore, false);
 
         let state = Arc::new(Mutex::new(PaneState {
             id,
@@ -943,11 +1206,16 @@ impl DaemonPane {
             facts: PaneFacts::new(None, restored_title, None, Some(remote)),
             program: crate::core::program_status::ProgramStatusStore::new(),
             pending_prompt_signals: 0,
+            resume_token: None,
+            last_resume_ts: None,
+            resume_diagnostic: crate::core::program_resume::ResumeDiagnostic::default(),
+            shell_pid: None,
             ssh_phase: None,
             modes: TerminalModes::default(),
             alive: true,
             exit_code: None,
             last_redraw_nudge: None,
+            last_saved_mark: None,
         }));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(OutputGate::new());
@@ -963,6 +1231,7 @@ impl DaemonPane {
             }))
         };
 
+        let reader_ctrl = ReaderControl::new();
         let pane = Arc::new(Self {
             id,
             owner: None,
@@ -971,7 +1240,7 @@ impl DaemonPane {
             shutting_down: shutting_down.clone(),
             gate: gate.clone(),
             state: state.clone(),
-            reader: Mutex::new(None),
+            reader_ctrl: reader_ctrl.clone(),
             broker: Some(broker.clone()),
         });
 
@@ -979,14 +1248,12 @@ impl DaemonPane {
         let death = Arc::new(DeathReporter::new(on_dead));
         death.probe_exit_code(move || *exit_code.lock().unwrap());
 
-        let reader = Self::spawn_reader(
+        let reader = Self::spawn_managed_reader(
             state,
             shutting_down,
             gate,
-            ReaderEnds {
-                reader: reader_handle,
-                writer: writer.clone(),
-            },
+            reader_handle,
+            writer.clone(),
             || false,
             ForegroundProbes {
                 group: Box::new(|| None),
@@ -996,8 +1263,9 @@ impl DaemonPane {
                 local_group: crate::daemon::procinfo::foreground_group_is_local,
             },
             death,
+            Some(reader_ctrl.clone()),
         );
-        *pane.reader.lock().unwrap() = Some(reader);
+        reader_ctrl.state.lock().unwrap().phase = ReaderPhase::Active(Some(reader));
 
         crate::daemon::ssh::SshManager::global().spawn_native_session(
             id,
@@ -1023,7 +1291,401 @@ impl DaemonPane {
     pub fn ssh_connection(&self) -> Option<Arc<crate::daemon::ssh::SshConnection>> {
         self.backend.ssh_connection()
     }
+}
 
+/// Single shared daemon-wide graphics timeline & eviction publisher.
+/// Replaces the previous one-thread-per-pane `lyrel-graphics-timeline` worker so
+/// idle panes hold zero dedicated timeline threads.
+struct GraphicsTimelineHub {
+    panes: Arc<Mutex<std::collections::HashMap<u64, (Weak<Mutex<PaneState>>, Arc<OutputGate>)>>>,
+    tx: Sender<u64>,
+}
+
+impl GraphicsTimelineHub {
+    fn global() -> &'static Self {
+        static HUB: std::sync::OnceLock<GraphicsTimelineHub> = std::sync::OnceLock::new();
+        HUB.get_or_init(|| {
+            let panes: Arc<
+                Mutex<std::collections::HashMap<u64, (Weak<Mutex<PaneState>>, Arc<OutputGate>)>>,
+            > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let (tx, rx) = std::sync::mpsc::channel::<u64>();
+            let worker_panes = panes.clone();
+            std::thread::Builder::new()
+                .name("lyrel-graphics-timeline".into())
+                .spawn(move || {
+                    let mut deadlines: std::collections::HashMap<u64, std::time::Instant> =
+                        std::collections::HashMap::new();
+                    let process_pane = |pane_id: u64,
+                                        deadlines: &mut std::collections::HashMap<
+                        u64,
+                        std::time::Instant,
+                    >| {
+                        let entry = worker_panes.lock().unwrap().get(&pane_id).cloned();
+                        let Some((weak_state, gate)) = entry else {
+                            deadlines.remove(&pane_id);
+                            return;
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            worker_panes.lock().unwrap().remove(&pane_id);
+                            deadlines.remove(&pane_id);
+                            return;
+                        };
+                        let mut st = state.lock().unwrap();
+                        let effects = st
+                            .graphics
+                            .as_mut()
+                            .map(|graphics| {
+                                let mut effects = graphics.drain_evictions();
+                                effects.extend(graphics.advance_playback());
+                                effects
+                            })
+                            .unwrap_or_default();
+                        publish_graphics_effects(&mut st, effects, &gate);
+                        match st.graphics.as_ref().and_then(GraphicsState::playback_delay) {
+                            Some(delay) => {
+                                deadlines.insert(pane_id, std::time::Instant::now() + delay);
+                            }
+                            None => {
+                                deadlines.remove(&pane_id);
+                            }
+                        }
+                    };
+
+                    loop {
+                        let now = std::time::Instant::now();
+                        let next_deadline = deadlines.values().copied().min();
+                        let received = match next_deadline {
+                            Some(deadline) => {
+                                rx.recv_timeout(deadline.saturating_duration_since(now))
+                            }
+                            None => rx
+                                .recv()
+                                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                        };
+                        match received {
+                            Ok(pane_id) => {
+                                process_pane(pane_id, &mut deadlines);
+                                while let Ok(more_id) = rx.try_recv() {
+                                    process_pane(more_id, &mut deadlines);
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                let now = std::time::Instant::now();
+                                let due: Vec<u64> = deadlines
+                                    .iter()
+                                    .filter_map(|(&id, &at)| (at <= now).then_some(id))
+                                    .collect();
+                                for pane_id in due {
+                                    process_pane(pane_id, &mut deadlines);
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .expect("spawn shared graphics timeline publisher");
+            GraphicsTimelineHub { panes, tx }
+        })
+    }
+
+    fn register(
+        &self,
+        pane_id: u64,
+        state: Weak<Mutex<PaneState>>,
+        gate: Arc<OutputGate>,
+    ) -> crate::core::graphics_state::GraphicsWake {
+        let mut map = self.panes.lock().unwrap();
+        map.retain(|_, (weak, _)| weak.strong_count() > 0);
+        map.insert(pane_id, (state, gate));
+        crate::core::graphics_state::GraphicsWake::new(pane_id, self.tx.clone())
+    }
+}
+
+impl DaemonPane {
+    fn register_graphics_timeline(
+        pane_id: u64,
+        state: &Arc<Mutex<PaneState>>,
+        gate: &Arc<OutputGate>,
+    ) -> Option<u64> {
+        let wake =
+            GraphicsTimelineHub::global().register(pane_id, Arc::downgrade(state), gate.clone());
+        let mut st = state.lock().unwrap();
+        st.graphics.as_mut().map(|graphics| {
+            graphics.set_wake(wake);
+            graphics.work_owner()
+        })
+    }
+}
+
+struct ReaderSession {
+    state: Arc<Mutex<PaneState>>,
+    shutting_down: Arc<AtomicBool>,
+    gate: Arc<OutputGate>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    foreground_running: Box<dyn Fn() -> bool + Send>,
+    death: Arc<DeathReporter>,
+    facts_reader: FactReader,
+    clipboard: ClipboardSniffer,
+    glyph: GlyphSniffer,
+    graphics: GraphicsSniffer,
+    discovery: crate::core::xtgettcap::Sniffer,
+    resume: crate::daemon::resume::ResumeSniffer,
+    ctrl: Option<Arc<ReaderControl>>,
+}
+
+fn respawn_from_idle(stream: idle_wake::PaneStream, session: ReaderSession) {
+    let Some(ctrl) = session.ctrl.clone() else {
+        return;
+    };
+    let mut guard = ctrl.state.lock().unwrap();
+    let shutting_down = session.shutting_down.load(Ordering::SeqCst);
+    let alive = session.state.lock().unwrap().alive;
+    if shutting_down || !alive {
+        guard.phase = ReaderPhase::Dead;
+        ctrl.dead_cv.notify_all();
+        drop(guard);
+        session.death.report(&session.state, &session.shutting_down);
+        return;
+    }
+    guard.wake_requested = false;
+    match std::thread::Builder::new()
+        .name("lyrel-daemon-pane-reader".to_string())
+        .spawn(move || run_reader_session(stream, session))
+    {
+        Ok(handle) => {
+            guard.phase = ReaderPhase::Active(Some(handle));
+        }
+        Err(err) => {
+            log::error!("failed to respawn daemon pane reader thread: {err}");
+            guard.phase = ReaderPhase::Dead;
+            ctrl.dead_cv.notify_all();
+        }
+    }
+}
+
+fn run_reader_session(mut stream: idle_wake::PaneStream, mut session: ReaderSession) {
+    crate::core::threads::promote_to_user_interactive();
+    let mut buf = [0u8; 65536];
+
+    let trace = std::env::var("LYREL_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let mut tr_last = std::time::Instant::now();
+    let mut tr_bytes: u64 = 0;
+    let mut tr_reads: u32 = 0;
+    let mut tr_read_t = std::time::Duration::ZERO;
+    let mut tr_disp_t = std::time::Duration::ZERO;
+
+    loop {
+        if trace && tr_last.elapsed() >= std::time::Duration::from_secs(1) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[trace daemon] {:.1} MB/s | {} reads ({} B/read) | pty wait {:?} dispatch {:?}",
+                tr_bytes as f64 / tr_last.elapsed().as_secs_f64() / 1e6,
+                tr_reads,
+                if tr_reads > 0 {
+                    tr_bytes / tr_reads as u64
+                } else {
+                    0
+                },
+                tr_read_t,
+                tr_disp_t,
+            );
+            tr_last = std::time::Instant::now();
+            tr_bytes = 0;
+            tr_reads = 0;
+            tr_read_t = std::time::Duration::ZERO;
+            tr_disp_t = std::time::Duration::ZERO;
+        }
+        let active_gate = session
+            .state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .active_controller_gate()
+            .unwrap_or_else(|| session.gate.clone());
+        active_gate.wait_below_high_water();
+        let timeout = if stream.can_idle_reclaim() && session.ctrl.is_some() {
+            idle_wake::idle_reclaim_timeout()
+        } else {
+            None
+        };
+        let tr0 = trace.then(std::time::Instant::now);
+        match stream.read_or_idle(&mut buf, timeout) {
+            Ok(idle_wake::ReadOrIdle::Eof) => break,
+            Ok(idle_wake::ReadOrIdle::Idle) => {
+                if session.shutting_down.load(Ordering::SeqCst)
+                    || !session.state.lock().unwrap().alive
+                {
+                    break;
+                }
+                if let Err(err) = reclaim_idle_terminal_state_with(
+                    &session.state,
+                    crate::daemon::scrollback::save,
+                ) {
+                    log::warn!(
+                        "pane {} idle scrollback save failed (retaining dirty state in memory): {err}",
+                        session.state.lock().unwrap().id
+                    );
+                }
+                let Some(ctrl) = session.ctrl.clone() else {
+                    continue;
+                };
+                let park_gen = {
+                    let mut guard = ctrl.state.lock().unwrap();
+                    if guard.wake_requested || session.shutting_down.load(Ordering::SeqCst) {
+                        guard.wake_requested = false;
+                        continue;
+                    }
+                    guard.park_gen = guard.park_gen.wrapping_add(1);
+                    let g = guard.park_gen;
+                    guard.phase = ReaderPhase::Parking(g);
+                    g
+                };
+                let pane_id = session.state.lock().unwrap().id;
+                let shutting_down = session.shutting_down.clone();
+                match idle_wake::park_idle(pane_id, stream, session, |s, sess| {
+                    respawn_from_idle(s, sess);
+                }) {
+                    Ok(cancel_handle) => {
+                        let cancel_now = {
+                            let mut guard = ctrl.state.lock().unwrap();
+                            match guard.phase {
+                                ReaderPhase::Parking(g) if g == park_gen => {
+                                    if guard.wake_requested || shutting_down.load(Ordering::SeqCst)
+                                    {
+                                        guard.phase = ReaderPhase::Waking;
+                                        Some(cancel_handle)
+                                    } else {
+                                        guard.phase = ReaderPhase::Idle(cancel_handle);
+                                        None
+                                    }
+                                }
+                                _ => {
+                                    // `on_wake` already ran and transitioned `phase`.
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(cancel) = cancel_now {
+                            cancel.cancel();
+                        }
+                        // Dedicated OS reader thread exits cleanly until woken.
+                        return;
+                    }
+                    Err((returned_stream, returned_session)) => {
+                        stream = returned_stream;
+                        session = returned_session;
+                        let mut guard = ctrl.state.lock().unwrap();
+                        if matches!(guard.phase, ReaderPhase::Parking(g) if g == park_gen) {
+                            guard.phase = ReaderPhase::Active(None);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Ok(idle_wake::ReadOrIdle::Bytes(n)) => {
+                hydrate_reclaimed_ring(&session.state);
+                if let Some(tr0) = tr0 {
+                    tr_read_t += tr0.elapsed();
+                    tr_reads += 1;
+                    tr_bytes += n as u64;
+                }
+                let raw = &buf[..n];
+                let locality = session.state.lock().unwrap().facts.locality();
+                let before = session.facts_reader.before_read(locality);
+                session.graphics.set_locality(before.media_locality_hint());
+                let controller = {
+                    let st = session.state.lock().unwrap();
+                    let controller = st.subscriptions.controller_epoch();
+                    session
+                        .clipboard
+                        .set_controller(controller, st.subscriptions.clipboard_allowed());
+                    controller
+                };
+                let extracted = {
+                    let mut media_locality =
+                        || session.facts_reader.indirect_media_locality(&before);
+                    graphics_reader::extract(
+                        raw,
+                        &mut session.resume,
+                        &mut session.clipboard,
+                        &mut session.glyph,
+                        &mut session.graphics,
+                        &mut media_locality,
+                        &mut session.discovery,
+                    )
+                };
+                let mut observation = session.facts_reader.parse(extracted.output());
+                let has_mark = observation.has_prompt_mark();
+                let prompt_foreground = {
+                    let probe = std::cell::OnceCell::new();
+                    let foreground_running = &session.foreground_running;
+                    move || *probe.get_or_init(|| has_mark && foreground_running())
+                };
+
+                let tr1 = trace.then(std::time::Instant::now);
+                let metadata_change = observation.take_metadata().map(|metadata| {
+                    let mut st = session.state.lock().unwrap();
+                    let change = st.with_facts(|facts, emit| facts.apply_output(metadata, emit));
+                    (change, st.id, st.alive)
+                });
+                if let Some(tr1) = tr1 {
+                    tr_disp_t += tr1.elapsed();
+                }
+                graphics_reader::consume(
+                    extracted,
+                    &session.state,
+                    &session.gate,
+                    &session.writer,
+                    controller,
+                    &mut session.graphics,
+                );
+                graphics_reader::finish_program_output(&session.state, &prompt_foreground);
+                if let Some((change, pane, alive)) = metadata_change {
+                    change.publish(pane, alive, session.shutting_down.load(Ordering::SeqCst));
+                }
+                let observation =
+                    session
+                        .facts_reader
+                        .observe(observation, &prompt_foreground, before);
+                let mut st = session.state.lock().unwrap();
+                let PaneState {
+                    facts,
+                    subscriptions,
+                    graphics: graphics_state,
+                    ..
+                } = &mut *st;
+                let change = facts.apply_output(observation, &mut |msg| {
+                    if matches!(msg, DaemonMsg::ProgramNote(_)) {
+                        let len = subscriptions::gated_len(&msg);
+                        subscriptions.broadcast(msg, len, &session.gate, graphics_state);
+                    } else {
+                        subscriptions.notify(msg, graphics_state);
+                    }
+                });
+                session.graphics.set_local(st.facts.remote().is_none());
+                let pane = st.id;
+                let alive = st.alive;
+                drop(st);
+                change.publish(pane, alive, session.shutting_down.load(Ordering::SeqCst));
+                let da1_owed =
+                    detached_device_attribute_queries(&mut session.state.lock().unwrap());
+                answer_device_attributes(&session.writer, da1_owed);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    session.death.report(&session.state, &session.shutting_down);
+    if let Some(ctrl) = &session.ctrl {
+        let mut guard = ctrl.state.lock().unwrap();
+        guard.phase = ReaderPhase::Dead;
+        ctrl.dead_cv.notify_all();
+    }
+}
+
+impl DaemonPane {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn spawn_reader(
         state: Arc<Mutex<PaneState>>,
         shutting_down: Arc<AtomicBool>,
@@ -1033,209 +1695,92 @@ impl DaemonPane {
         probes: ForegroundProbes,
         death: Arc<DeathReporter>,
     ) -> JoinHandle<()> {
-        let ReaderEnds { mut reader, writer } = ends;
-        let (eviction_tx, eviction_rx) = std::sync::mpsc::sync_channel(1);
-        let owner = {
-            let mut state = state.lock().unwrap();
-            state.graphics.as_mut().map(|graphics| {
-                graphics.set_wake(eviction_tx);
-                graphics.work_owner()
-            })
+        let ReaderEnds { reader, writer } = ends;
+        Self::spawn_managed_reader(
+            state,
+            shutting_down,
+            gate,
+            idle_wake::PaneStream::Generic(reader),
+            writer,
+            foreground_running,
+            probes,
+            death,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_managed_reader(
+        state: Arc<Mutex<PaneState>>,
+        shutting_down: Arc<AtomicBool>,
+        gate: Arc<OutputGate>,
+        stream: idle_wake::PaneStream,
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        foreground_running: impl Fn() -> bool + Send + 'static,
+        probes: ForegroundProbes,
+        death: Arc<DeathReporter>,
+        ctrl: Option<Arc<ReaderControl>>,
+    ) -> JoinHandle<()> {
+        let pane_id = state.lock().unwrap().id;
+        let owner = Self::register_graphics_timeline(pane_id, &state, &gate);
+        let starts_local = state.lock().unwrap().facts.remote().is_none();
+        let graphics = owner.map_or_else(
+            || GraphicsSniffer::new_local(starts_local),
+            |owner| GraphicsSniffer::new_budgeted(starts_local, owner),
+        );
+        let session = ReaderSession {
+            state,
+            shutting_down,
+            gate,
+            writer,
+            foreground_running: Box::new(foreground_running),
+            death,
+            facts_reader: FactReader::new(probes),
+            clipboard: ClipboardSniffer::default(),
+            glyph: GlyphSniffer::new(),
+            graphics,
+            discovery: crate::core::xtgettcap::Sniffer::default(),
+            resume: crate::daemon::resume::ResumeSniffer::new(),
+            ctrl,
         };
-        let weak_state = Arc::downgrade(&state);
-        let eviction_gate = gate.clone();
-        std::thread::Builder::new()
-            .name("lyrel-graphics-timeline".into())
-            .spawn(move || {
-                let mut delay = None;
-                loop {
-                    let received = match delay {
-                        Some(delay) => eviction_rx.recv_timeout(delay),
-                        None => eviction_rx
-                            .recv()
-                            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-                    };
-                    if matches!(
-                        received,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-                    ) {
-                        break;
-                    }
-                    let Some(state) = weak_state.upgrade() else {
-                        break;
-                    };
-                    let mut state = state.lock().unwrap();
-                    let effects = state
-                        .graphics
-                        .as_mut()
-                        .map(|graphics| {
-                            let mut effects = graphics.drain_evictions();
-                            effects.extend(graphics.advance_playback());
-                            effects
-                        })
-                        .unwrap_or_default();
-                    publish_graphics_effects(&mut state, effects, &eviction_gate);
-                    delay = state
-                        .graphics
-                        .as_ref()
-                        .and_then(GraphicsState::playback_delay);
-                }
-            })
-            .expect("spawn graphics eviction publisher");
         std::thread::Builder::new()
             .name("lyrel-daemon-pane-reader".to_string())
-            .spawn(move || {
-                crate::core::threads::promote_to_user_interactive();
-                let mut facts_reader = FactReader::new(probes);
-                let mut clipboard = ClipboardSniffer::default();
-                // Glyph Protocol framing runs before kitty graphics: accepted
-                // `r`/`c` bodies are re-emitted in place, rejected/malformed
-                // ones are stripped, and `q` becomes a controller-bound
-                // request the daemon answers. The same `ApcTokenizer` framing
-                // owns both lifted prefixes.
-                let mut glyph = GlyphSniffer::new();
-                // Kitty graphics interception (issue #213): lifts image
-                // sequences out of the stream *before* the ring/subscriber see
-                // them, so the base64 pixels never enter replay and the client's
-                // VT parser never chews through them. Zero-copy on the common
-                // no-graphics chunk — see [`GraphicsSniffer::sniff`].
-                //
-                // File/shm transfer (`t=s`/`t=f`/`t=t`) is honored only while the
-                // pane is *local*: the object/path names resolve on this host, and
-                // reading them can't leak across an SSH tunnel. A pane that starts
-                // local can `ssh` out mid-session, so the flag is refreshed from
-                // the same remote-context poll below. Seed it from the pane's
-                // current context so the first probe answers correctly.
-                let starts_local = state.lock().unwrap().facts.remote().is_none();
-                let mut graphics = owner.map_or_else(|| GraphicsSniffer::new_local(starts_local), |owner| GraphicsSniffer::new_budgeted(starts_local, owner));
-                let mut discovery = crate::core::xtgettcap::Sniffer::default();
-                let mut buf = [0u8; 65536];
-
-                let trace = std::env::var("LYREL_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
-                let mut tr_last = std::time::Instant::now();
-                let mut tr_bytes: u64 = 0;
-                let mut tr_reads: u32 = 0;
-                let mut tr_read_t = std::time::Duration::ZERO;
-                let mut tr_disp_t = std::time::Duration::ZERO;
-
-                loop {
-                    if trace && tr_last.elapsed() >= std::time::Duration::from_secs(1) {
-                        // Not `eprintln!`: a daemon can be running without any
-                        // standard error at all (see `daemon::server`), and a
-                        // failed write there would panic the reader thread.
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[trace daemon] {:.1} MB/s | {} reads ({} B/read) | pty wait {:?} dispatch {:?}",
-                            tr_bytes as f64 / tr_last.elapsed().as_secs_f64() / 1e6,
-                            tr_reads,
-                            if tr_reads > 0 { tr_bytes / tr_reads as u64 } else { 0 },
-                            tr_read_t,
-                            tr_disp_t,
-                        );
-                        tr_last = std::time::Instant::now();
-                        tr_bytes = 0;
-                        tr_reads = 0;
-                        tr_read_t = std::time::Duration::ZERO;
-                        tr_disp_t = std::time::Duration::ZERO;
-                    }
-                    gate.wait_below_high_water();
-                    let tr0 = trace.then(std::time::Instant::now);
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if let Some(tr0) = tr0 {
-                                tr_read_t += tr0.elapsed();
-                                tr_reads += 1;
-                                tr_bytes += n as u64;
-                            }
-                            let raw = &buf[..n];
-                            // Resolve locality before parsing: the first APC can name host media.
-                            let locality = state.lock().unwrap().facts.locality();
-                            let before = facts_reader.before_read(locality);
-                            graphics.set_local(before.media_local());
-                            let controller = {
-                                let st = state.lock().unwrap();
-                                let controller = st.subscriptions.controller_epoch();
-                                clipboard.set_controller(controller, st.subscriptions.clipboard_allowed());
-                                controller
-                            };
-                            let extracted = {
-                                let mut media_locality = || facts_reader.indirect_media_locality(&before);
-                                graphics_reader::extract(raw, &mut clipboard, &mut glyph, &mut graphics, &mut media_locality, &mut discovery)
-                            };
-                            // Parse once from the stripped slices, without joining ordinary
-                            // output. Only cheap OSC metadata precedes the readiness marker;
-                            // shell/agent scope and foreground probes follow publication.
-                            let mut observation = facts_reader.parse(extracted.output());
-                            // The foreground probe is evaluated lazily, after
-                            // the read's bytes reach consumers: a blocking
-                            // probe must not hold publication hostage, and
-                            // most reads carry no prompt mark at all.
-                            let has_mark = observation.has_prompt_mark();
-                            let prompt_foreground = {
-                                let probe = std::cell::OnceCell::new();
-                                let foreground_running = &foreground_running;
-                                move || {
-                                    *probe.get_or_init(|| has_mark && foreground_running())
-                                }
-                            };
-
-                            let tr1 = trace.then(std::time::Instant::now);
-                            // Plain output adds no pre-publication facts lock or apply.
-                            let metadata_change = observation.take_metadata().map(|metadata| {
-                                let mut st = state.lock().unwrap();
-                                let change = st.with_facts(|facts, emit| facts.apply_output(metadata, emit));
-                                (change, st.id, st.alive)
-                            });
-                            if let Some(tr1) = tr1 {
-                                tr_disp_t += tr1.elapsed();
-                            }
-                            graphics_reader::consume(
-                                extracted,
-                                &state,
-                                &gate,
-                                &writer,
-                                controller,
-                                &mut graphics,
-                            );
-                            // With every byte of this read already fanned
-                            // out, the staged prompt marks may resolve their
-                            // locality — the probe can block, so it runs only
-                            // now, never before publication.
-                            graphics_reader::finish_program_output(&state, &prompt_foreground);
-                            if let Some((change, pane, alive)) = metadata_change {
-                                change.publish(pane, alive, shutting_down.load(Ordering::SeqCst));
-                            }
-                            let observation =
-                                facts_reader.observe(observation, &prompt_foreground, before);
-                            let mut st = state.lock().unwrap();
-                            let PaneState {
-                                facts, subscriptions, graphics: graphics_state, ..
-                            } = &mut *st;
-                            let change = facts.apply_output(observation, &mut |msg| {
-                                if matches!(msg, DaemonMsg::ProgramNote(_)) {
-                                    let len = subscriptions::gated_len(&msg);
-                                    subscriptions.broadcast(msg, len, &gate, graphics_state);
-                                } else {
-                                    subscriptions.notify(msg, graphics_state);
-                                }
-                            });
-                            graphics.set_local(st.facts.remote().is_none());
-                            let pane = st.id;
-                            let alive = st.alive;
-                            drop(st);
-                            change.publish(pane, alive, shutting_down.load(Ordering::SeqCst));
-                            let da1_owed = detached_device_attribute_queries(&mut state.lock().unwrap());
-                            answer_device_attributes(&writer, da1_owed);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-
-                death.report(&state, &shutting_down);
-            })
+            .spawn(move || run_reader_session(stream, session))
             .expect("spawn daemon pane reader thread")
+    }
+
+    /// Whether this pane has released its dedicated reader thread to the shared
+    /// idle wake mechanism. Answering this never wakes the pane.
+    pub fn is_idle_reclaimed(&self) -> bool {
+        matches!(
+            self.reader_ctrl.state.lock().unwrap().phase,
+            ReaderPhase::Idle(_)
+        )
+    }
+
+    /// Wake an idle-reclaimed pane so its dedicated reader thread resumes.
+    pub(crate) fn wake_idle(&self) {
+        let cancel = {
+            let mut guard = self.reader_ctrl.state.lock().unwrap();
+            match std::mem::replace(&mut guard.phase, ReaderPhase::Waking) {
+                ReaderPhase::Idle(cancel) => {
+                    guard.wake_requested = true;
+                    Some(cancel)
+                }
+                ReaderPhase::Parking(g) => {
+                    guard.wake_requested = true;
+                    guard.phase = ReaderPhase::Parking(g);
+                    None
+                }
+                other => {
+                    guard.phase = other;
+                    None
+                }
+            }
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
     }
 
     pub fn attach(&self, subscriber: Sender<DaemonMsg>) -> u64 {
@@ -1292,24 +1837,49 @@ impl DaemonPane {
         glyph_render: bool,
         program_status: bool,
     ) -> u64 {
-        // Asked before the state lock, not under it: the probe takes the pty
-        // master's lock, and every other caller that holds both takes them in
-        // this order.
-        let foreground_command = self.backend.foreground_command_running();
-        let mut st = self.state.lock().unwrap();
-        let epoch = attach_subscriber_with_features(
-            &mut st,
+        self.attach_with_features(
             subscriber,
-            &self.gate,
-            foreground_command,
             AttachFeatures {
                 allow_remote_clipboard_write,
                 pane_colors,
                 glyph_state,
                 glyph_render,
                 program_status,
+                viewport_attach: false,
+                multi_client: false,
             },
+        )
+    }
+
+    pub fn attach_with_features(
+        &self,
+        subscriber: Sender<DaemonMsg>,
+        features: AttachFeatures,
+    ) -> u64 {
+        self.attach_with_conn(subscriber, None, features).0
+    }
+
+    pub fn attach_with_conn(
+        &self,
+        subscriber: Sender<DaemonMsg>,
+        owned_gate: Option<Arc<OutputGate>>,
+        features: AttachFeatures,
+    ) -> (u64, u64) {
+        hydrate_reclaimed_ring(&self.state);
+        // Asked before the state lock, not under it: the probe takes the pty
+        // master's lock, and every other caller that holds both takes them in
+        // this order.
+        let foreground_command = self.backend.foreground_command_running();
+        let mut st = self.state.lock().unwrap();
+        let epoch = attach_subscriber_with_features_and_gate(
+            &mut st,
+            subscriber,
+            &self.gate,
+            owned_gate,
+            foreground_command,
+            features,
         );
+        let conn_id = st.subscriptions.last_conn_id();
         st.glyph_queries.clear();
         let nudge = redraw_nudge(
             &mut st,
@@ -1320,7 +1890,43 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        epoch
+        (epoch, conn_id)
+    }
+
+    /// Serve one newest-first history page to the active controller if it
+    /// controls `epoch` and opted into viewport-first attach.
+    pub fn send_history_page(&self, epoch: u64, before_seq: u64, max_bytes: u32) -> bool {
+        hydrate_reclaimed_ring(&self.state);
+        let st = self.state.lock().unwrap();
+        if !st.subscriptions.controls(epoch) {
+            return false;
+        }
+        let page = st
+            .ring
+            .history_page(before_seq, max_bytes as usize, &st.modes);
+        st.subscriptions
+            .send_controller_history_page(epoch, page, &self.gate)
+    }
+
+    /// Serve one newest-first history page to an observer that opted into
+    /// viewport-first attach.
+    pub fn send_observer_history_page(
+        &self,
+        observer_id: u64,
+        before_seq: u64,
+        max_bytes: u32,
+    ) -> bool {
+        hydrate_reclaimed_ring(&self.state);
+        let mut st = self.state.lock().unwrap();
+        let page = st
+            .ring
+            .history_page(before_seq, max_bytes as usize, &st.modes);
+        let PaneState {
+            subscriptions,
+            graphics,
+            ..
+        } = &mut *st;
+        subscriptions.send_observer_history_page(observer_id, page, graphics)
     }
 
     /// Whether a program other than the shell is in the foreground, for
@@ -1397,10 +2003,21 @@ impl DaemonPane {
         gate: Arc<OutputGate>,
         features: ObserveFeatures,
     ) -> u64 {
+        self.observe_with_conn(observer, gate, features).0
+    }
+
+    pub fn observe_with_conn(
+        &self,
+        observer: Sender<DaemonMsg>,
+        gate: Arc<OutputGate>,
+        features: ObserveFeatures,
+    ) -> (u64, u64) {
+        hydrate_reclaimed_ring(&self.state);
         let foreground_command = self.backend.foreground_command_running();
         let mut st = self.state.lock().unwrap();
         let id =
             observe_subscriber_with_features(&mut st, observer, gate, foreground_command, features);
+        let conn_id = st.subscriptions.last_conn_id();
         let nudge = redraw_nudge(
             &mut st,
             self.runs_foreground_program(foreground_command),
@@ -1410,7 +2027,57 @@ impl DaemonPane {
         if let Some(transient) = nudge {
             self.nudge_redraw(transient);
         }
-        id
+        (id, conn_id)
+    }
+
+    /// Snapshot of sequence bounds, control status, and current PTY size for
+    /// issuing batched attach tickets (#569).
+    pub fn attach_ticket_info(&self) -> (u64, u64, bool, WinSize) {
+        let st = self.state.lock().unwrap();
+        (
+            st.ring.current_seq(),
+            st.ring.oldest_seq(),
+            st.subscriptions.controller_epoch().is_some(),
+            st.ring.size(),
+        )
+    }
+
+    pub fn role_of_conn(&self, conn_id: u64) -> Option<SessionRole> {
+        self.state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .role_of_conn(conn_id)
+    }
+
+    pub fn take_control_by_conn(&self, conn_id: u64, allow_clipboard: bool) -> Option<u64> {
+        let mut st = self.state.lock().unwrap();
+        st.glyph_queries.clear();
+        let PaneState {
+            subscriptions,
+            graphics,
+            ..
+        } = &mut *st;
+        subscriptions.take_control_by_conn(conn_id, allow_clipboard, &self.gate, graphics)
+    }
+
+    pub fn detach_conn(&self, conn_id: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let was_controller = matches!(
+            st.subscriptions.role_of_conn(conn_id),
+            Some(SessionRole::Controller(_))
+        );
+        if was_controller {
+            st.glyph_queries.clear();
+        }
+        let PaneState {
+            subscriptions,
+            graphics,
+            alive,
+            ..
+        } = &mut *st;
+        subscriptions.detach_conn(conn_id, &self.gate, graphics);
+        !*alive && subscriptions.controller_epoch().is_none()
     }
 
     /// A message for one observer alone, such as a refusal of what it sent.
@@ -1537,6 +2204,7 @@ impl DaemonPane {
         if bytes.is_empty() {
             return;
         }
+        self.wake_idle();
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();
@@ -1590,6 +2258,7 @@ impl DaemonPane {
 
     /// Resize the shared pane state before applying the new PTY geometry.
     pub fn resize(&self, size: WinSize) {
+        self.wake_idle();
         resize_state(&mut self.state.lock().unwrap(), size, &self.gate);
         self.backend.resize(size);
     }
@@ -1597,6 +2266,8 @@ impl DaemonPane {
     /// A controller command, not PTY input. All consumers see the same clear
     /// and graphics removals under the output lock; the shell redraw follows.
     pub fn clear_presentation(&self, history: bool) {
+        self.wake_idle();
+        hydrate_reclaimed_ring(&self.state);
         let mut st = self.state.lock().unwrap();
         st.subscriptions.admission().cancel();
         let Some(graphics) = st.graphics.as_mut() else {
@@ -1660,19 +2331,45 @@ impl DaemonPane {
         self.state.lock().unwrap().ring.appended_mark()
     }
 
+    pub(crate) fn note_scrollback_saved(&self, mark: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.last_saved_mark.is_none_or(|prev| mark >= prev) {
+            st.last_saved_mark = Some(mark);
+        }
+    }
+
+    pub(crate) fn is_cleanly_reclaimed(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.ring.is_reclaimed() && st.last_saved_mark == Some(st.ring.appended_mark())
+    }
+
     pub fn scrollback_snapshot(
         &self,
     ) -> (Vec<crate::daemon::scrollback::Segment>, Option<String>, u64) {
-        let st = self.state.lock().unwrap();
-        let mut segments = st.ring.persistence_snapshot();
-        if !has_restorable_output(&segments) {
+        let (reclaimed, id, title, mark, mut segments) = {
+            let st = self.state.lock().unwrap();
+            let reclaimed = st.ring.is_reclaimed();
+            let segments = if reclaimed {
+                Vec::new()
+            } else {
+                st.ring.persistence_snapshot()
+            };
+            (
+                reclaimed,
+                st.id,
+                st.facts.osc_title().map(str::to_owned),
+                st.ring.appended_mark(),
+                segments,
+            )
+        };
+        if reclaimed {
+            if let Some((loaded, _)) = crate::daemon::scrollback::load(id) {
+                segments = loaded;
+            }
+        } else if !has_restorable_output(&segments) {
             segments.clear();
         }
-        (
-            segments,
-            st.facts.osc_title().map(str::to_owned),
-            st.ring.appended_mark(),
-        )
+        (segments, title, mark)
     }
 
     pub fn kill(&self) {
@@ -1681,6 +2378,7 @@ impl DaemonPane {
 
     fn hangup(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.wake_idle();
         {
             let mut state = self.state.lock().unwrap();
             let PaneState {
@@ -1701,7 +2399,25 @@ impl Drop for DaemonPane {
         }
         self.hangup();
         self.backend.reap(self.id);
-        if let Some(handle) = self.reader.lock().unwrap().take() {
+        let handle = {
+            let mut guard = self.reader_ctrl.state.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match &mut guard.phase {
+                    ReaderPhase::Active(slot) => break slot.take(),
+                    ReaderPhase::Dead => break None,
+                    ReaderPhase::Idle(_) | ReaderPhase::Parking(_) | ReaderPhase::Waking => {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break None;
+                        }
+                        let (next, _) = self.reader_ctrl.dead_cv.wait_timeout(guard, rem).unwrap();
+                        guard = next;
+                    }
+                }
+            }
+        };
+        if let Some(handle) = handle {
             join_bounded(handle, Duration::from_secs(2));
         }
         self.backend.remove_integration();
@@ -1712,6 +2428,87 @@ impl Drop for DaemonPane {
         // the other side is the same pane and still owns its file.
         crate::daemon::history::retire(self.id);
     }
+}
+
+/// Reclaim releasable terminal state for an idle pane without losing dirty
+/// output or violating the image disk-persistence boundary.
+///
+/// Disk I/O (`save_fn`) always runs outside the `PaneState` mutex. If saving
+/// fails (e.g. disk full), dirty ring bytes stay resident in memory and
+/// `last_saved_mark` is not advanced. Live images in `GraphicsState` are never
+/// discarded or persisted to disk.
+fn reclaim_idle_terminal_state_with<F>(
+    state: &Mutex<PaneState>,
+    mut save_fn: F,
+) -> std::io::Result<usize>
+where
+    F: FnMut(u64, &[crate::daemon::scrollback::Segment], Option<&str>) -> std::io::Result<()>,
+{
+    let pending_save = {
+        let mut st = state.lock().unwrap();
+        if !st.alive {
+            return Ok(0);
+        }
+        if let Some(graphics) = st.graphics.as_mut() {
+            graphics.reclaim_idle();
+        }
+        if st.ring.is_reclaimed() {
+            return Ok(0);
+        }
+        let mark = st.ring.appended_mark();
+        let dirty = st.ring.resident_bytes() > 0 && st.last_saved_mark != Some(mark);
+        if dirty {
+            let mut segments = st.ring.persistence_snapshot();
+            if !has_restorable_output(&segments) {
+                segments.clear();
+            }
+            Some((
+                st.id,
+                segments,
+                st.facts.osc_title().map(str::to_owned),
+                mark,
+            ))
+        } else {
+            let freed = st.ring.reclaim_to_disk();
+            return Ok(freed);
+        }
+    };
+
+    if let Some((pane_id, segments, title, mark)) = pending_save {
+        save_fn(pane_id, &segments, title.as_deref())?;
+        let mut st = state.lock().unwrap();
+        if st.last_saved_mark.is_none_or(|prev| mark >= prev) {
+            st.last_saved_mark = Some(mark);
+        }
+        // Only reclaim if no new output arrived while the save was in flight.
+        if st.alive && !st.ring.is_reclaimed() && st.ring.appended_mark() == mark {
+            return Ok(st.ring.reclaim_to_disk());
+        }
+    }
+    Ok(0)
+}
+
+/// Rehydrate a reclaimed ring from disk before replaying or appending new output.
+fn hydrate_reclaimed_ring_with<L>(state: &Mutex<PaneState>, mut load_fn: L)
+where
+    L: FnMut(u64) -> Option<(Vec<crate::daemon::scrollback::Segment>, Option<String>)>,
+{
+    let pane_id = {
+        let st = state.lock().unwrap();
+        if !st.ring.is_reclaimed() {
+            return;
+        }
+        st.id
+    };
+    let loaded = load_fn(pane_id).map(|(segs, _)| segs).unwrap_or_default();
+    let mut st = state.lock().unwrap();
+    if st.ring.is_reclaimed() {
+        st.ring.restore_from_disk(loaded);
+    }
+}
+
+fn hydrate_reclaimed_ring(state: &Mutex<PaneState>) {
+    hydrate_reclaimed_ring_with(state, crate::daemon::scrollback::load);
 }
 
 /// Everything the pane remembers about a chunk of output: the bytes
@@ -1925,14 +2722,35 @@ fn attach_subscriber_with_permissions(
             glyph_state: false,
             glyph_render: false,
             program_status: false,
+            viewport_attach: false,
+            multi_client: false,
         },
     )
 }
 
+#[cfg(test)]
 fn attach_subscriber_with_features(
     st: &mut PaneState,
     subscriber: impl Into<Arc<Sender<DaemonMsg>>>,
     gate: &OutputGate,
+    foreground_command: bool,
+    features: AttachFeatures,
+) -> u64 {
+    attach_subscriber_with_features_and_gate(
+        st,
+        subscriber,
+        gate,
+        None,
+        foreground_command,
+        features,
+    )
+}
+
+fn attach_subscriber_with_features_and_gate(
+    st: &mut PaneState,
+    subscriber: impl Into<Arc<Sender<DaemonMsg>>>,
+    gate: &OutputGate,
+    owned_gate: Option<Arc<OutputGate>>,
     foreground_command: bool,
     features: AttachFeatures,
 ) -> u64 {
@@ -1943,6 +2761,7 @@ fn attach_subscriber_with_features(
         ControllerAttach {
             subscriber: subscriber.into(),
             gate,
+            owned_gate,
             allow_clipboard: features.allow_remote_clipboard_write,
         },
         SubscriberCaps {
@@ -1952,6 +2771,9 @@ fn attach_subscriber_with_features(
             glyph_render: features.glyph_render,
             program: features.program_status,
             replay_end: false,
+            viewport_attach: features.viewport_attach,
+            multi_client: features.multi_client,
+            since_seq: None,
         },
     )
 }
@@ -1993,9 +2815,12 @@ fn observe_subscriber_with_features(
             foreground: foreground_command,
             colors: features.pane_colors,
             glyphs: features.glyph_state,
-            glyph_render: false,
+            glyph_render: features.glyph_render,
             program: features.program_status,
             replay_end: features.replay_end,
+            viewport_attach: features.viewport_attach,
+            multi_client: features.multi_client,
+            since_seq: features.since_seq,
         },
     )
 }
@@ -2019,6 +2844,7 @@ mod tests {
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(std::io::sink())));
         let run = |chunks: &[&[u8]]| {
+            let mut resume = crate::daemon::resume::ResumeSniffer::new();
             let mut clipboard = ClipboardSniffer::default();
             clipboard.set_controller(Some(1), true);
             let mut glyph = GlyphSniffer::new();
@@ -2034,6 +2860,7 @@ mod tests {
             for chunk in chunks {
                 let extracted = graphics_reader::extract(
                     chunk,
+                    &mut resume,
                     &mut clipboard,
                     &mut glyph,
                     &mut graphics,
@@ -2196,6 +3023,31 @@ mod tests {
                  the user asked to have back stays where they can see it"
             );
         }
+    }
+
+    #[test]
+    fn native_ssh_restore_preamble_keeps_visual_separator_without_conpty_scroll_away() {
+        let raw =
+            String::from_utf8(restore_preamble_for(Some("this shell is new"), false)).unwrap();
+        assert!(
+            raw.contains("\x1b[2m── this shell is new ──\x1b[0m"),
+            "restored history must be visually separated from the new shell: {raw:?}"
+        );
+        assert!(
+            !raw.contains("\x1b[2J"),
+            "native SSH reaches a remote PTY rather than local ConPTY, so it must not scroll the restored screen away: {raw:?}"
+        );
+
+        let conpty =
+            String::from_utf8(restore_preamble_for(Some("this shell is new"), true)).unwrap();
+        assert!(
+            conpty.contains("\x1b[2m── this shell is new ──\x1b[0m"),
+            "ConPTY restore still renders the visual separator: {conpty:?}"
+        );
+        assert!(
+            conpty.ends_with("\x1b[2J\x1b[H"),
+            "ConPTY restore still scrolls the viewport into history after the separator: {conpty:?}"
+        );
     }
 
     #[test]
@@ -2863,5 +3715,578 @@ mod tests {
             String::from_utf8_lossy(&seen_after_restore)
         );
         let _ = (seen_during_pip,);
+    }
+
+    #[test]
+    fn idle_reclamation_disk_full_retains_dirty_ring_cleanly() {
+        let state = Mutex::new(test_state(true));
+        {
+            let mut st = state.lock().unwrap();
+            st.id = 42;
+            record_output(&mut st, b"important unsaved output\r\n");
+        }
+        let err = reclaim_idle_terminal_state_with(&state, |_, _, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "simulated ENOSPC",
+            ))
+        })
+        .expect_err("disk-full save must surface error");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        let st = state.lock().unwrap();
+        assert!(
+            !st.ring.is_reclaimed(),
+            "failed save must not mark ring reclaimed"
+        );
+        assert_eq!(
+            st.ring.resident_bytes(),
+            b"important unsaved output\r\n".len(),
+            "dirty ring bytes must remain resident in memory"
+        );
+        assert_eq!(
+            st.last_saved_mark, None,
+            "last_saved_mark must not advance on failed save"
+        );
+    }
+
+    #[test]
+    fn idle_reclamation_saves_frees_and_rehydrates_seamlessly() {
+        let state = Mutex::new(test_state(true));
+        {
+            let mut st = state.lock().unwrap();
+            st.id = 77;
+            record_output(&mut st, b"before idle\r\n");
+        }
+        let saved: Mutex<Option<Vec<crate::daemon::scrollback::Segment>>> = Mutex::new(None);
+        let freed = reclaim_idle_terminal_state_with(&state, |_id, segs, _title| {
+            *saved.lock().unwrap() = Some(segs.to_vec());
+            Ok(())
+        })
+        .expect("save should succeed");
+        assert_eq!(freed, b"before idle\r\n".len());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.ring.is_reclaimed());
+            assert_eq!(st.ring.resident_bytes(), 0);
+            assert_eq!(st.last_saved_mark, Some(b"before idle\r\n".len() as u64));
+        }
+
+        // Rehydrate on wake and verify full continuity.
+        hydrate_reclaimed_ring_with(&state, |_| {
+            saved.lock().unwrap().clone().map(|segs| (segs, None))
+        });
+        {
+            let mut st = state.lock().unwrap();
+            assert!(!st.ring.is_reclaimed());
+            assert_eq!(st.ring.resident_bytes(), b"before idle\r\n".len());
+            record_output(&mut st, b"after wake\r\n");
+            let snap = st.ring.persistence_snapshot();
+            let combined: Vec<u8> = snap.into_iter().flat_map(|s| s.bytes).collect();
+            assert_eq!(combined, b"before idle\r\nafter wake\r\n");
+        }
+    }
+
+    #[test]
+    fn idle_reclamation_preserves_live_images_without_disk_persistence() {
+        let state = Arc::new(Mutex::new(test_state(true)));
+        state.lock().unwrap().id = 99;
+        let gate = OutputGate::new();
+        let writer = null_writer();
+        let mut resume = crate::daemon::resume::ResumeSniffer::new();
+        let mut clipboard = ClipboardSniffer::default();
+        let mut glyph = GlyphSniffer::new();
+        let mut graphics = GraphicsSniffer::new_local(true);
+        let mut discovery = crate::core::xtgettcap::Sniffer::default();
+        // 1x1 RGBA Kitty direct transmit + placement (`a=T`) followed by text.
+        let chunk = b"\x1b_Ga=T,i=9,p=1,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\text beside image\r\n";
+        let extracted = graphics_reader::extract(
+            chunk,
+            &mut resume,
+            &mut clipboard,
+            &mut glyph,
+            &mut graphics,
+            &mut || crate::core::kitty_graphics::MediaLocality::Verified,
+            &mut discovery,
+        );
+        graphics_reader::consume(extracted, &state, &gate, &writer, None, &mut graphics);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .graphics
+                .as_ref()
+                .unwrap()
+                .has_live_images(),
+            "pane should have a live Kitty image before idle reclamation"
+        );
+
+        let persisted_bytes: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        reclaim_idle_terminal_state_with(&state, |_id, segs, _title| {
+            let mut buf = persisted_bytes.lock().unwrap();
+            for seg in segs {
+                buf.extend_from_slice(&seg.bytes);
+            }
+            Ok(())
+        })
+        .expect("idle reclamation should succeed");
+
+        // Live images remain in memory and are NEVER written to disk.
+        let st = state.lock().unwrap();
+        let graphics_state = st.graphics.as_ref().unwrap();
+        assert!(
+            graphics_state.has_live_images(),
+            "live images must remain resident after idle reclamation"
+        );
+        let replay = graphics_state.replay();
+        assert!(
+            replay.iter().any(|(effects, _)| {
+                effects
+                    .iter()
+                    .any(|e| matches!(e, GraphicsEffect::Frame(_) | GraphicsEffect::Update(_)))
+            }),
+            "live image resource must still be replayable"
+        );
+        assert!(
+            !persisted_bytes
+                .lock()
+                .unwrap()
+                .windows(3)
+                .any(|w| w == b"\x1b_G"),
+            "persisted scrollback must never contain Kitty image payloads"
+        );
+        assert!(
+            persisted_bytes
+                .lock()
+                .unwrap()
+                .ends_with(b"text beside image\r\n"),
+            "normal text scrollback must still be persisted"
+        );
+    }
+
+    static IDLE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn real_pty_idle_reclamation_preserves_pid_answers_metadata_and_wakes_gap_free() {
+        let _env_guard = IDLE_ENV_LOCK.lock().unwrap();
+        let _dir = tempfile::tempdir().expect("isolated working dir");
+        struct ForgetScrollback(u64);
+        impl Drop for ForgetScrollback {
+            fn drop(&mut self) {
+                crate::daemon::scrollback::forget(self.0);
+            }
+        }
+        let _forget = ForgetScrollback(56801);
+        // Use a short idle timeout so the real PTY enters idle reclamation quickly.
+        let prev = std::env::var_os("LYREL_IDLE_RECLAIM_MS");
+        unsafe {
+            std::env::set_var("LYREL_IDLE_RECLAIM_MS", "150");
+        }
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("LYREL_IDLE_RECLAIM_MS", v) },
+                    None => unsafe { std::env::remove_var("LYREL_IDLE_RECLAIM_MS") },
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev);
+
+        let shell = if cfg!(windows) {
+            ShellSpec {
+                program: "cmd.exe".into(),
+                args: vec!["/Q".into()],
+                args_are_lyrel_defaults: false,
+            }
+        } else {
+            ShellSpec {
+                program: "/bin/sh".into(),
+                args: Vec::new(),
+                args_are_lyrel_defaults: false,
+            }
+        };
+        let pane = DaemonPane::spawn(
+            56801,
+            PaneSpawnSpec {
+                cwd: Some(_dir.path().to_path_buf()),
+                size: ws(80, 24),
+                shell: Some(shell),
+            },
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .expect("spawn real PTY pane");
+
+        let pid_before = pane.backend.local_shell_pid().expect("shell pid");
+        let (tx, rx) = mpsc::channel();
+        let _epoch = pane.attach(tx);
+        pane.write_input(b"echo BEFORE_IDLE_568\r\n");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(DaemonMsg::Output(bytes)) = rx.recv_timeout(Duration::from_millis(50)) {
+                seen.extend_from_slice(&bytes);
+                if seen.windows(15).any(|w| w == b"BEFORE_IDLE_568") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            seen.windows(15).any(|w| w == b"BEFORE_IDLE_568"),
+            "initial output should arrive before idle; saw {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+
+        // Wait for the pane to release its dedicated reader thread to the shared wake mechanism.
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pane.is_idle_reclaimed() && std::time::Instant::now() < idle_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            pane.is_idle_reclaimed(),
+            "idle pane must release its dedicated reader thread"
+        );
+        assert!(pane.alive(), "idle reclamation must keep the process alive");
+        assert_eq!(
+            pane.backend.local_shell_pid(),
+            Some(pid_before),
+            "process identity must remain unchanged while idle"
+        );
+
+        // Polling status, ports, title, cwd, program/agent metadata must NEVER wake the idle pane.
+        let info = pane.info();
+        assert!(info.alive);
+        let procs = pane.procs();
+        assert!(procs.context.is_some());
+        let _ = pane.agent_state();
+        let _ = pane.remote_context();
+        let _ = pane.scrollback_mark();
+        assert!(
+            pane.is_idle_reclaimed(),
+            "metadata polling must NEVER wake an idle pane"
+        );
+
+        // User input wakes the pane with the exact same PID and continuous output.
+        pane.write_input(b"echo AFTER_WAKE_568\r\n");
+        let wake_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut after_seen = Vec::new();
+        while std::time::Instant::now() < wake_deadline {
+            if let Ok(DaemonMsg::Output(bytes)) = rx.recv_timeout(Duration::from_millis(50)) {
+                after_seen.extend_from_slice(&bytes);
+                if after_seen.windows(14).any(|w| w == b"AFTER_WAKE_568") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            after_seen.windows(14).any(|w| w == b"AFTER_WAKE_568"),
+            "input must wake reclaimed pane with continuous output; saw {:?}",
+            String::from_utf8_lossy(&after_seen)
+        );
+        assert_eq!(
+            pane.backend.local_shell_pid(),
+            Some(pid_before),
+            "woken pane must retain the exact same process identity"
+        );
+
+        // Now verify spontaneous OUTPUT wake (no user input after going idle):
+        // start a delayed echo so the pane goes idle first, then wakes on output alone.
+        let delayed_cmd: &[u8] = if cfg!(windows) {
+            b"ping -n 2 127.0.0.1 >nul && echo OUTPUT_WAKE_568\r\n"
+        } else {
+            b"(sleep 0.4; echo OUTPUT_WAKE_568) &\r\n"
+        };
+        pane.write_input(delayed_cmd);
+        let idle_again_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !pane.is_idle_reclaimed() && std::time::Instant::now() < idle_again_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pane.is_idle_reclaimed(),
+            "pane should re-enter idle reclamation before delayed output arrives"
+        );
+
+        let output_wake_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut output_wake_seen = Vec::new();
+        while std::time::Instant::now() < output_wake_deadline {
+            if let Ok(DaemonMsg::Output(bytes)) = rx.recv_timeout(Duration::from_millis(50)) {
+                output_wake_seen.extend_from_slice(&bytes);
+                if output_wake_seen
+                    .windows(15)
+                    .any(|w| w == b"OUTPUT_WAKE_568")
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            output_wake_seen
+                .windows(15)
+                .any(|w| w == b"OUTPUT_WAKE_568"),
+            "new output must wake reclaimed pane automatically; saw {:?}",
+            String::from_utf8_lossy(&output_wake_seen)
+        );
+        assert_eq!(
+            pane.backend.local_shell_pid(),
+            Some(pid_before),
+            "output-woken pane must retain the exact same process identity"
+        );
+        pane.kill();
+    }
+
+    #[test]
+    fn ssh_stream_idle_reclamation_wakes_on_output_without_dropping_bytes() {
+        let _env_guard = IDLE_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("LYREL_IDLE_RECLAIM_MS");
+        unsafe {
+            std::env::set_var("LYREL_IDLE_RECLAIM_MS", "80");
+        }
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("LYREL_IDLE_RECLAIM_MS", v) },
+                    None => unsafe { std::env::remove_var("LYREL_IDLE_RECLAIM_MS") },
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev);
+
+        let bridge = crate::daemon::ssh::session::make_bridge();
+        let state = Arc::new(Mutex::new(test_state(true)));
+        state.lock().unwrap().id = 56802;
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(OutputGate::new());
+        let ctrl = ReaderControl::new();
+        let (tx, rx) = mpsc::channel();
+        attach_subscriber(&mut state.lock().unwrap(), tx);
+        drain(&rx);
+
+        let handle = DaemonPane::spawn_managed_reader(
+            state.clone(),
+            shutting_down.clone(),
+            gate,
+            idle_wake::PaneStream::Ssh(bridge.reader),
+            null_writer(),
+            || false,
+            ForegroundProbes {
+                group: Box::new(|| None),
+                remote: Box::new(|| None),
+                agent: Box::new(|| facts::AgentProbe::Unavailable),
+                cwd: Box::new(|| None),
+                local_group: crate::daemon::procinfo::foreground_group_is_local,
+            },
+            Arc::new(DeathReporter::new(|| {})),
+            Some(ctrl.clone()),
+        );
+        ctrl.state.lock().unwrap().phase = ReaderPhase::Active(Some(handle));
+
+        // Wait for the SSH stream reader to park on the shared Tokio runtime.
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !matches!(ctrl.state.lock().unwrap().phase, ReaderPhase::Idle(_))
+            && std::time::Instant::now() < idle_deadline
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            matches!(ctrl.state.lock().unwrap().phase, ReaderPhase::Idle(_)),
+            "idle SSH pane must park on shared Tokio wake task"
+        );
+
+        // Send output over the SSH channel — must wake and deliver every byte gap-free.
+        bridge
+            .data_tx
+            .blocking_send(b"SSH_WAKE_CHUNK_1|".to_vec())
+            .expect("send chunk 1");
+        bridge
+            .data_tx
+            .blocking_send(b"SSH_WAKE_CHUNK_2".to_vec())
+            .expect("send chunk 2");
+        drop(bridge.data_tx);
+
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(DaemonMsg::Output(bytes)) => received.extend_from_slice(&bytes),
+                Ok(DaemonMsg::Exited { .. }) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            received, b"SSH_WAKE_CHUNK_1|SSH_WAKE_CHUNK_2",
+            "SSH output wake must deliver every byte in order with zero gaps"
+        );
+        shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    fn current_process_thread_count() -> usize {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        let pid = std::process::id();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut count = 0usize;
+        if unsafe { Thread32First(snap, &mut entry) } != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    count += 1;
+                }
+                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        count
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "recorded benchmark for #568; run explicitly with --ignored --nocapture"]
+    fn benchmark_idle_reclamation_threads_memory_and_wake_latency() {
+        let _env_guard = IDLE_ENV_LOCK.lock().unwrap();
+        let _dir = tempfile::tempdir().expect("isolated working dir");
+        let prev = std::env::var_os("LYREL_IDLE_RECLAIM_MS");
+        unsafe {
+            std::env::set_var("LYREL_IDLE_RECLAIM_MS", "200");
+        }
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("LYREL_IDLE_RECLAIM_MS", v) },
+                    None => unsafe { std::env::remove_var("LYREL_IDLE_RECLAIM_MS") },
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev);
+
+        const PANE_COUNT: usize = 8;
+        let mut panes = Vec::with_capacity(PANE_COUNT);
+        let mut rxs = Vec::with_capacity(PANE_COUNT);
+        for i in 0..PANE_COUNT {
+            let id = 56900 + i as u64;
+            let pane = DaemonPane::spawn(
+                id,
+                PaneSpawnSpec {
+                    cwd: Some(_dir.path().to_path_buf()),
+                    size: ws(80, 24),
+                    shell: Some(ShellSpec {
+                        program: "cmd.exe".into(),
+                        args: vec!["/Q".into()],
+                        args_are_lyrel_defaults: false,
+                    }),
+                },
+                None,
+                None,
+                None,
+                false,
+                || {},
+            )
+            .expect("spawn benchmark pane");
+            let (tx, rx) = mpsc::channel();
+            let _ = pane.attach(tx);
+            // Emit ~16 KiB of output per pane so ring reclamation is measurable.
+            pane.write_input(b"for /L %i in (1,1,200) do @echo BENCH_LINE_%i_01234567890123456789012345678901234567890123456789\r\n");
+            panes.push(pane);
+            rxs.push(rx);
+        }
+
+        // Wait for output to finish on all panes while active.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        for (idx, rx) in rxs.iter().enumerate() {
+            let mut seen = Vec::new();
+            while std::time::Instant::now() < deadline {
+                if let Ok(DaemonMsg::Output(b)) = rx.recv_timeout(Duration::from_millis(50)) {
+                    seen.extend_from_slice(&b);
+                    if seen.windows(14).any(|w| w == b"BENCH_LINE_200") {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                seen.windows(14).any(|w| w == b"BENCH_LINE_200"),
+                "pane {idx} did not finish active output"
+            );
+        }
+
+        let threads_active = current_process_thread_count();
+        let ring_bytes_active: usize = panes
+            .iter()
+            .map(|p| p.state.lock().unwrap().ring.resident_bytes())
+            .sum();
+
+        // Wait for all panes to enter idle reclamation.
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !panes.iter().all(|p| p.is_idle_reclaimed())
+            && std::time::Instant::now() < idle_deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            panes.iter().all(|p| p.is_idle_reclaimed()),
+            "all benchmark panes must enter idle reclamation"
+        );
+        // Allow OS thread teardown to settle.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let threads_idle = current_process_thread_count();
+        let ring_bytes_idle: usize = panes
+            .iter()
+            .map(|p| p.state.lock().unwrap().ring.resident_bytes())
+            .sum();
+
+        // Measure input-wake latency across all 8 panes.
+        let mut wake_latencies_ms = Vec::with_capacity(PANE_COUNT);
+        for (pane, rx) in panes.iter().zip(rxs.iter()) {
+            let t0 = std::time::Instant::now();
+            pane.write_input(b"echo WAKE_PING\r\n");
+            let mut seen = Vec::new();
+            let wdl = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < wdl {
+                if let Ok(DaemonMsg::Output(b)) = rx.recv_timeout(Duration::from_millis(10)) {
+                    seen.extend_from_slice(&b);
+                    if seen.windows(9).any(|w| w == b"WAKE_PING") {
+                        break;
+                    }
+                }
+            }
+            wake_latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        for pane in &panes {
+            let id = pane.id;
+            pane.kill();
+            crate::daemon::scrollback::forget(id);
+        }
+
+        let avg_wake_ms = wake_latencies_ms.iter().sum::<f64>() / wake_latencies_ms.len() as f64;
+        eprintln!(
+            "[bench #568 Windows x86_64 ConPTY, {PANE_COUNT} panes] \
+             threads: active={threads_active} -> idle={threads_idle} (delta=-{}); \
+             resident_ring_bytes: active={ring_bytes_active} -> idle={ring_bytes_idle}; \
+             wake_latency_ms: avg={avg_wake_ms:.2}ms samples={wake_latencies_ms:.2?}",
+            threads_active.saturating_sub(threads_idle),
+        );
+        assert!(
+            threads_idle < threads_active,
+            "idle reclamation must reduce OS thread count ({threads_active} -> {threads_idle})"
+        );
+        assert_eq!(ring_bytes_idle, 0, "idle panes must reclaim ring bytes");
     }
 }

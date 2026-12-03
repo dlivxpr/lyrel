@@ -1,13 +1,14 @@
 //! GUI session setup and grant routing; no offer wait owns a pane lock.
 use super::*;
-use crate::daemon::pane::GraphicsAdmissionBroker;
 use crate::daemon::pane::subscriptions::OutputGate;
+use crate::daemon::pane::{GraphicsAdmissionBroker, SessionRole};
 use std::sync::mpsc::{Sender, sync_channel};
 use std::thread::JoinHandle;
 
 enum Attached {
     Controller(u64),
     Observer(u64),
+    MultiClient(u64),
 }
 
 /// Everything a graphics session negotiates before its streams start: the
@@ -22,6 +23,9 @@ pub(super) struct SessionParams {
     pub glyph_state: bool,
     pub glyph_render: bool,
     pub program_status: bool,
+    pub viewport_attach: bool,
+    pub multi_client: bool,
+    pub since_seq: Option<u64>,
 }
 
 struct Session {
@@ -44,6 +48,9 @@ impl Drop for Session {
                 self.pane.detach(epoch);
             }
             Some(Attached::Observer(id)) => self.pane.unobserve(id),
+            Some(Attached::MultiClient(conn_id)) => {
+                self.pane.detach_conn(conn_id);
+            }
             None => {}
         }
         self.sender = None;
@@ -71,7 +78,7 @@ pub(super) fn run(
     let (tx, output) = mpsc::channel();
     let sender = Arc::new(tx);
     broker.register(endpoint, &sender);
-    let gate = if params.observer {
+    let gate = if params.observer || params.multi_client {
         Arc::new(OutputGate::new())
     } else {
         pane.gate()
@@ -138,21 +145,32 @@ pub(super) fn run(
                     let _ = session.sender.as_ref().unwrap().send(ready);
                 }
                 if params.observer {
-                    pane.observe_admitted_with_features(
+                    pane.observe_admitted_with_conn(
                         session.sender.as_ref().unwrap().clone(),
                         gate.clone(),
                         admission,
                         crate::daemon::pane::ObserveFeatures {
                             pane_colors: params.pane_colors,
                             glyph_state: params.glyph_state,
+                            glyph_render: params.glyph_render,
                             program_status: params.program_status,
+                            viewport_attach: params.viewport_attach,
+                            multi_client: params.multi_client,
+                            since_seq: params.since_seq,
                             ..Default::default()
                         },
                     )?
-                    .map(Attached::Observer)
+                    .map(|(id, conn_id)| {
+                        if params.multi_client {
+                            Attached::MultiClient(conn_id)
+                        } else {
+                            Attached::Observer(id)
+                        }
+                    })
                 } else {
-                    pane.attach_admitted_with_colors_glyphs_and_program(
+                    pane.attach_admitted_with_conn(
                         session.sender.as_ref().unwrap().clone(),
+                        params.multi_client.then(|| gate.clone()),
                         admission,
                         crate::daemon::pane::AttachFeatures {
                             allow_remote_clipboard_write: params.allow_clipboard,
@@ -160,9 +178,17 @@ pub(super) fn run(
                             glyph_state: params.glyph_state,
                             glyph_render: params.glyph_render,
                             program_status: params.program_status,
+                            viewport_attach: params.viewport_attach,
+                            multi_client: params.multi_client,
                         },
                     )?
-                    .map(Attached::Controller)
+                    .map(|(epoch, conn_id)| {
+                        if params.multi_client {
+                            Attached::MultiClient(conn_id)
+                        } else {
+                            Attached::Controller(epoch)
+                        }
+                    })
                 }
             } else {
                 None
@@ -199,6 +225,14 @@ pub(super) fn run(
         match session.attached.as_ref().unwrap() {
             Attached::Observer(id) => match message {
                 ClientMsg::Detach => break,
+                ClientMsg::HistoryPageRequest {
+                    before_seq,
+                    max_bytes,
+                } => {
+                    if !pane.send_observer_history_page(*id, before_seq, max_bytes) {
+                        break;
+                    }
+                }
                 ClientMsg::Input(_)
                 | ClientMsg::Resize(_)
                 | ClientMsg::ClearPresentation { .. }
@@ -213,6 +247,76 @@ pub(super) fn run(
                 }
                 _ => {}
             },
+            Attached::MultiClient(conn_id) => {
+                if let ClientMsg::TakeControl {
+                    allow_remote_clipboard_write,
+                } = message
+                {
+                    if pane
+                        .take_control_by_conn(*conn_id, allow_remote_clipboard_write)
+                        .is_none()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                match pane.role_of_conn(*conn_id) {
+                    Some(SessionRole::Observer(obs_id)) => match message {
+                        ClientMsg::Detach => break,
+                        ClientMsg::HistoryPageRequest {
+                            before_seq,
+                            max_bytes,
+                        } => {
+                            if !pane.send_observer_history_page(obs_id, before_seq, max_bytes) {
+                                break;
+                            }
+                        }
+                        ClientMsg::Input(_)
+                        | ClientMsg::Resize(_)
+                        | ClientMsg::ClearPresentation { .. }
+                            if !pane.tell_observer(
+                                obs_id,
+                                DaemonMsg::Error(
+                                    "this connection is a read-only observer; take control to write"
+                                        .into(),
+                                ),
+                            ) =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Some(SessionRole::Controller(epoch)) => match message {
+                        ClientMsg::Input(bytes) => pane.write_input(&bytes),
+                        ClientMsg::Resize(size) => pane.resize(size),
+                        ClientMsg::ClearPresentation { history } => {
+                            pane.clear_presentation(history)
+                        }
+                        ClientMsg::GlyphQueryResult { token, cp, system } => {
+                            pane.answer_glyph_query(epoch, token, cp, system)
+                        }
+                        ClientMsg::HistoryPageRequest {
+                            before_seq,
+                            max_bytes,
+                        } => {
+                            pane.send_history_page(epoch, before_seq, max_bytes);
+                        }
+                        ClientMsg::AuthResponse {
+                            request_id,
+                            response,
+                        } => pane.deliver_auth_response(request_id, response),
+                        ClientMsg::Detach => break,
+                        ClientMsg::Kill { pane_id } => {
+                            kill_pane(&registry, pane_id);
+                            if pane_id == pane.id {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    None => break,
+                }
+            }
             Attached::Controller(epoch) => {
                 if !pane.controls(*epoch) {
                     break;
@@ -223,6 +327,12 @@ pub(super) fn run(
                     ClientMsg::ClearPresentation { history } => pane.clear_presentation(history),
                     ClientMsg::GlyphQueryResult { token, cp, system } => {
                         pane.answer_glyph_query(*epoch, token, cp, system)
+                    }
+                    ClientMsg::HistoryPageRequest {
+                        before_seq,
+                        max_bytes,
+                    } => {
+                        pane.send_history_page(*epoch, before_seq, max_bytes);
                     }
                     ClientMsg::AuthResponse {
                         request_id,

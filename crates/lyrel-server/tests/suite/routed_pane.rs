@@ -31,6 +31,7 @@ fn plain_shell() -> ShellSpec {
 
 fn hub(dir: &Path, name: &str) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
     let path = dir.join(name);
+    let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     let thread = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -271,5 +272,208 @@ fn a_routed_kill_reaches_the_pane_it_names() {
     drop(list);
     let _ = hub_thread.join();
 
+    shutdown(dir.path(), &config);
+}
+
+#[test]
+fn a_routed_pane_wake_restores_saved_history_screen_with_visual_separator() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = dir.path().join("remote-config");
+    std::fs::create_dir_all(&config).unwrap();
+
+    // 1. Spawn a routed pane on the remote daemon and emit a marker.
+    let (mut sock, hub_thread) = routed(dir.path(), "pane-1.sock", &config);
+    ClientMsg::Spawn {
+        cwd: Some(dir.path().to_path_buf()),
+        size: win(),
+        shell: Some(plain_shell()),
+        owner: None,
+        workspace: None,
+        restore: None,
+        allow_remote_clipboard_write: false,
+        await_claim: false,
+    }
+    .encode(&mut sock)
+    .unwrap();
+    let original_id = match DaemonMsg::read(&mut sock).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned through the router, got {other:?}"),
+    };
+    ClientMsg::Input(b"echo rou''ted-history-kept\n".to_vec())
+        .encode(&mut sock)
+        .unwrap();
+    read_until(&mut sock, "routed-history-kept");
+    ClientMsg::Detach.encode(&mut sock).unwrap();
+    drop(sock);
+    let _ = hub_thread.join();
+
+    // 2. Shut down the remote daemon cleanly so it persists the pane's scrollback
+    //    snapshot, then wake via routed `Spawn { restore: Some(...) }`.
+    shutdown(dir.path(), &config);
+
+    let (mut wake, hub_thread) = routed(dir.path(), "pane-wake.sock", &config);
+    ClientMsg::Spawn {
+        cwd: Some(dir.path().to_path_buf()),
+        size: win(),
+        shell: Some(plain_shell()),
+        owner: None,
+        workspace: None,
+        restore: Some(lyrel_core::daemon::protocol::RestoreFrom {
+            pane_id: original_id,
+            banner: Some("restored remote shell".into()),
+        }),
+        allow_remote_clipboard_write: false,
+        await_claim: false,
+    }
+    .encode(&mut wake)
+    .unwrap();
+    let woken_id = match DaemonMsg::read(&mut wake).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned on routed wake, got {other:?}"),
+    };
+    assert!(woken_id > 0);
+
+    ClientMsg::Input(b"echo rou''ted-live-after\n".to_vec())
+        .encode(&mut wake)
+        .unwrap();
+    let stream = read_until(&mut wake, "routed-live-after");
+    let old_pos = stream
+        .find("routed-history-kept")
+        .expect("routed wake must restore saved history screen");
+    let sep_pos = stream
+        .find("── restored remote shell ──")
+        .expect("routed wake must visually separate restored history from live shell");
+    let new_pos = stream
+        .find("routed-live-after")
+        .expect("new live shell output must appear");
+    assert!(
+        old_pos < sep_pos && sep_pos < new_pos,
+        "expected history < separator < live output, got: {stream:?}"
+    );
+    drop(wake);
+    let _ = hub_thread.join();
+
+    shutdown(dir.path(), &config);
+}
+
+#[test]
+fn routed_pane_transports_kitty_file_image_with_verified_content_digest() {
+    use lyrel_core::core::kitty_graphics::GraphicsUpdate;
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let bits = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            out.push(DIGITS[((bits >> 18) & 63) as usize] as char);
+            out.push(DIGITS[((bits >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                DIGITS[((bits >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                DIGITS[(bits & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = dir.path().join("remote-config");
+    std::fs::create_dir_all(&config).unwrap();
+
+    let remote_file = dir.path().join("routed-kitty-image.rgba");
+    let rgba: [u8; 16] = [
+        12, 34, 56, 255, 78, 90, 12, 255, 200, 100, 50, 255, 10, 20, 30, 255,
+    ];
+    std::fs::write(&remote_file, rgba).unwrap();
+
+    let (mut sock, hub_thread) = routed(dir.path(), "pane-kitty.sock", &config);
+    ClientMsg::GraphicsCapacity {
+        encoded_bytes: 64 << 20,
+        decoded_bytes: 128 << 20,
+        offers: true,
+    }
+    .encode(&mut sock)
+    .unwrap();
+    ClientMsg::Spawn {
+        cwd: Some(dir.path().to_path_buf()),
+        size: win(),
+        shell: Some(plain_shell()),
+        owner: None,
+        workspace: None,
+        restore: None,
+        allow_remote_clipboard_write: false,
+        await_claim: false,
+    }
+    .encode(&mut sock)
+    .unwrap();
+    let _pane_id = match DaemonMsg::read(&mut sock).unwrap() {
+        DaemonMsg::Spawned { pane_id } => pane_id,
+        other => panic!("expected Spawned through the router, got {other:?}"),
+    };
+
+    let encoded_path = base64_encode(remote_file.to_string_lossy().as_bytes());
+    let shell_cmd = format!(
+        "printf '\\033_Ga=T,i=91,p=91,t=f,f=32,s=2,v=2,S=16,q=2;{encoded_path}\\033\\\\ROUTED_KITTY_DONE\\n'\n"
+    );
+    ClientMsg::Input(shell_cmd.into_bytes())
+        .encode(&mut sock)
+        .unwrap();
+
+    let deadline = Instant::now() + OUTPUT_TIMEOUT;
+    let mut seen_text = String::new();
+    let mut received_pixels: Option<Vec<u8>> = None;
+    sock.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    while Instant::now() < deadline {
+        match DaemonMsg::read(&mut sock) {
+            Ok(DaemonMsg::GraphicsOffer { token, .. }) => {
+                ClientMsg::GraphicsGrant {
+                    token,
+                    accepted: true,
+                }
+                .encode(&mut sock)
+                .unwrap();
+            }
+            Ok(DaemonMsg::Graphics(frame)) => {
+                if let GraphicsUpdate::Resource { image, .. } =
+                    GraphicsUpdate::decode_frame_owned(frame.into_vec())
+                        .expect("valid routed graphics frame")
+                {
+                    received_pixels = Some(image.to_rgba8().expect("decoded RGBA8 pixels"));
+                }
+            }
+            Ok(DaemonMsg::Output(bytes)) | Ok(DaemonMsg::Snapshot(bytes)) => {
+                seen_text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("routed stream died waiting for Kitty t=f image: {e}"),
+        }
+        if received_pixels.is_some() && seen_text.contains("ROUTED_KITTY_DONE") {
+            break;
+        }
+    }
+    assert_eq!(
+        received_pixels.as_deref(),
+        Some(rgba.as_slice()),
+        "routed daemon must read t=f in its namespace and transmit exact pixels"
+    );
+    assert!(remote_file.exists(), "t=f must not delete regular files");
+
+    ClientMsg::Detach.encode(&mut sock).unwrap();
+    drop(sock);
+    let _ = hub_thread.join();
     shutdown(dir.path(), &config);
 }

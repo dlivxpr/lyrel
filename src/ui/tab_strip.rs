@@ -1,3 +1,4 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
@@ -20,9 +21,9 @@ use crate::ui::window_chrome::{
 };
 use lyrel_ui_base::actions::{
     CloseActiveTab, CloseOtherTabs, CloseTabsToTheRight, CopyAgentSessionId, CopyWorkingDirectory,
-    ForkAgentSession, HibernateTab, MarkTabUnread, NewWorktreeTab, RenameTab, SelectWorkspace1,
-    SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5, SelectWorkspace6,
-    SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitDown, SplitRight,
+    ForkAgentSession, HibernateTab, MarkTabUnread, MuteTab, NewWorktreeTab, RenameTab,
+    SelectWorkspace1, SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5,
+    SelectWorkspace6, SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitDown, SplitRight,
 };
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
@@ -1274,8 +1275,15 @@ impl LyrelApp {
         )
     }
 
+    /// Whether blocked/waiting tab indicators are currently allowed to animate.
+    /// Requires both `Config::animate_blocked_tabs` and motion not being reduced.
+    pub(crate) fn should_animate_blocked_tabs(cx: &App) -> bool {
+        cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion()
+    }
+
     /// A row's trailing status mark: a 5px dot in the state's colour, hollow
-    /// while the agent waits on the user, blinking while it works — or the
+    /// while the agent waits on the user (pulsing when `animate_blocked_tabs`
+    /// is enabled and motion is not reduced), blinking while it works — or the
     /// unread count in a small pill once there is something to read. `None`
     /// for a row with nothing to report.
     pub(crate) fn row_status_dot(
@@ -1283,11 +1291,18 @@ impl LyrelApp {
         status: Option<crate::core::cli_agent::AgentStatus>,
         unread: usize,
         surface: gpui_kit::Hsla,
+        cx: &App,
     ) -> Option<gpui_kit::AnyElement> {
         let rgb = status.and_then(|s| s.dot_rgb())?;
         let hollow = status == Some(crate::core::cli_agent::AgentStatus::Waiting);
-        let faded =
-            status == Some(crate::core::cli_agent::AgentStatus::Working) && !self.working_dot_on;
+        let animate_blocked = Self::should_animate_blocked_tabs(cx);
+        let faded = match status {
+            Some(crate::core::cli_agent::AgentStatus::Working) => !self.working_dot_on,
+            Some(crate::core::cli_agent::AgentStatus::Waiting) => {
+                animate_blocked && !self.working_dot_on
+            }
+            _ => false,
+        };
         let ink: gpui_kit::Hsla = gpui_kit::rgb(rgb).into();
         let fill = match faded {
             true => surface.blend(ink.opacity(0.4)),
@@ -1365,6 +1380,45 @@ impl LyrelApp {
             .text_color(cx.theme().muted_foreground)
             .child(Icon::new(IconName::Moon).size(px(11.)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .into_any_element()
+    }
+
+    pub(crate) fn mute_mark(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &App,
+    ) -> gpui_kit::AnyElement {
+        let tip = chord_tooltip(t(L10nKey::TabTooltipMuted), "MuteTab", cx);
+        div()
+            .id(id)
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .text_color(cx.theme().muted_foreground)
+            .child(gpui_kit::svg().path("icons/bell-off.svg").size(px(11.)))
+            .tooltip(move |window, cx| tip(window, cx).into())
+            .into_any_element()
+    }
+
+    pub(crate) fn manual_unread_mark(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        cx: &App,
+    ) -> gpui_kit::AnyElement {
+        let tip = chord_tooltip(t(L10nKey::TabTooltipManualUnread), "MarkTabUnread", cx);
+        div()
+            .id(id)
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(ROW_STATUS_SLOT))
+            .child(div().size(px(6.)).rounded_full().bg(cx.theme().primary))
+            .tooltip(move |window, cx| tip(window, cx).into())
             .into_any_element()
     }
 
@@ -1599,13 +1653,27 @@ impl LyrelApp {
         );
 
         let tab = this.tabs.get(index);
-        if tab.is_some_and(|t| t.agent(cx).is_some()) {
-            let done = tab.and_then(|t| t.agent_status(cx))
-                == Some(crate::core::cli_agent::AgentStatus::Done);
+        if let Some(tab) = tab {
+            let mute_label = if tab.is_muted() {
+                t(L10nKey::TabContextUnmuteTab)
+            } else {
+                t(L10nKey::TabContextMuteTab)
+            };
+            menu = menu.item(
+                PopupMenuItem::new(mute_label)
+                    .action(Box::new(MuteTab))
+                    .on_click({
+                        let app = app.clone();
+                        move |_, _window, cx| {
+                            let _ = app.update(cx, |this, cx| this.toggle_mute_tab(index, cx));
+                        }
+                    }),
+            );
+        }
+        if tab.is_some() {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::TabContextMarkUnread))
                     .action(Box::new(MarkTabUnread))
-                    .disabled(!done)
                     .on_click({
                         let app = app.clone();
                         move |_, _window, cx| {
@@ -1710,6 +1778,131 @@ impl LyrelApp {
                 },
             );
         }
+        // Read again: the submenu above needed `cx` mutably.
+        let this = entity.read(cx);
+
+        // Move Tab to New Window & Move Tab to Previous/Next/Specific Workspace (#554).
+        let new_window_eligibility =
+            crate::ui::tab_transfer::tab_new_window_eligibility(this, index, cx);
+        let prev_ws = crate::ui::tab_transfer::adjacent_workspace(this.workspace, false, cx);
+        let next_ws = crate::ui::tab_transfer::adjacent_workspace(this.workspace, true, cx);
+        let prev_eligibility = match (this.tabs.get(index), prev_ws) {
+            (Some(tab), Some(target)) => {
+                crate::ui::tab_transfer::tab_workspace_eligibility(tab, this.workspace, target, cx)
+            }
+            _ => Err(crate::ui::tab_transfer::TabTransferIneligible::NoOtherWorkspace),
+        };
+        let next_eligibility = match (this.tabs.get(index), next_ws) {
+            (Some(tab), Some(target)) => {
+                crate::ui::tab_transfer::tab_workspace_eligibility(tab, this.workspace, target, cx)
+            }
+            _ => Err(crate::ui::tab_transfer::TabTransferIneligible::NoOtherWorkspace),
+        };
+        let workspace_options = this
+            .tabs
+            .get(index)
+            .map(|tab| crate::ui::tab_transfer::workspace_move_options(tab, this.workspace, cx))
+            .unwrap_or_default();
+
+        let new_window_label = match new_window_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToNewWindow).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToNewWindow),
+                reason.reason()
+            ),
+        };
+        menu = menu.separator().item(
+            PopupMenuItem::new(new_window_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToNewWindow))
+                .disabled(new_window_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.move_tab_to_new_window(index, window, cx);
+                        });
+                    }
+                }),
+        );
+
+        let prev_label = match prev_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToPreviousWorkspace).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToPreviousWorkspace),
+                reason.reason()
+            ),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(prev_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToPreviousWorkspace))
+                .disabled(prev_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        if let Some(target) = prev_ws {
+                            let _ = app.update(cx, |this, cx| {
+                                this.move_tab_to_workspace(index, target, window, cx);
+                            });
+                        }
+                    }
+                }),
+        );
+
+        let next_label = match next_eligibility {
+            Ok(_) => t(L10nKey::CmdMoveTabToNextWorkspace).to_string(),
+            Err(reason) => format!(
+                "{} — {}",
+                t(L10nKey::CmdMoveTabToNextWorkspace),
+                reason.reason()
+            ),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(next_label)
+                .action(Box::new(lyrel_ui_base::actions::MoveTabToNextWorkspace))
+                .disabled(next_eligibility.is_err())
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        if let Some(target) = next_ws {
+                            let _ = app.update(cx, |this, cx| {
+                                this.move_tab_to_workspace(index, target, window, cx);
+                            });
+                        }
+                    }
+                }),
+        );
+
+        if !workspace_options.is_empty() {
+            let app = app.clone();
+            menu = menu.submenu(
+                t(L10nKey::TabContextMoveToWorkspace),
+                window,
+                cx,
+                move |mut sub, _window, _cx| {
+                    for opt in &workspace_options {
+                        let label = match opt.eligibility {
+                            Ok(()) => opt.label.clone(),
+                            Err(reason) => format!("{} — {}", opt.label, reason.reason()),
+                        };
+                        let target = opt.workspace;
+                        let app = app.clone();
+                        sub = sub.item(
+                            PopupMenuItem::new(label)
+                                .disabled(opt.eligibility.is_err())
+                                .on_click(move |_, window, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.move_tab_to_workspace(index, target, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    sub
+                },
+            );
+        }
+
         // Read again: the submenu above needed `cx` mutably.
         let this = entity.read(cx);
 

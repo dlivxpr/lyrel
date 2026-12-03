@@ -10,7 +10,8 @@ use tokio::task::JoinHandle;
 
 use crate::core::session::WorkspaceId;
 use crate::daemon::protocol::{
-    ForwardStatus, LoopbackForward, ManagedForward, NativeSshSpec, SshForwardKind, SshForwardRule,
+    ForwardState, ForwardStatus, LoopbackForward, ManagedForward, NativeSshSpec, SshForwardKind,
+    SshForwardRule,
 };
 
 use super::session::SshConnection;
@@ -195,73 +196,95 @@ enum ForwardCancel {
         conn: Weak<SshConnection>,
         bind_host: String,
         bind_port: u16,
+        watcher: JoinHandle<()>,
     },
     None,
 }
 
-/// A forward's status, shared with the task that serves it.
-///
-/// The status used to be a plain field written once when the forward was set
-/// up and never again, so a forward whose accept loop had already exited went
-/// on reporting `Listening` for as long as the pane stayed open — which is
-/// forever, because a pane is deliberately not closed when its SSH connection
-/// dies. The task that discovers the truth is the one that has to be able to
-/// record it.
-type SharedStatus = Arc<Mutex<ForwardStatus>>;
+/// A forward's live lifecycle state, shared with the accept loop or carrier
+/// watcher that owns the underlying listener.
+type SharedState = Arc<Mutex<ForwardState>>;
 
 /// Why a forward's accept loop stopped.
 enum LoopExit {
     /// `accept()` failed over and over: the listening socket is no longer
     /// usable, so nothing can even reach the forward any more.
     ListenerLost,
-    /// The SSH transport went away under it. The port may still be bound —
-    /// a connection to it is accepted and then dropped — but there is nothing
-    /// on the far side of it.
+    /// The SSH transport went away unexpectedly. The local listener is dropped
+    /// so its port is released and the forward waits to recover on reconnect.
     ConnectionLost,
 }
 
-/// The status a forward is left in once its loop has exited.
-///
-/// `ForwardStatus::Error` rather than a `Stopped` variant of its own, on
-/// purpose: `ForwardStatus` is serialised across the protocol to remote
-/// `lyrel-server` builds, and a variant an older remote has never heard of is a
-/// deserialisation failure rather than an unknown status. `Error` already
-/// draws as a danger badge with its message beside it.
-fn loop_exit_status(exit: LoopExit) -> ForwardStatus {
-    ForwardStatus::Error(
-        match exit {
-            LoopExit::ListenerLost => "stopped: the listening socket closed",
-            LoopExit::ConnectionLost => "stopped: the SSH connection went away",
-        }
-        .to_string(),
-    )
-}
-
-/// The reason a just-started forward is not listening, if it is not.
-///
-/// Only ever a bind failure at this point: everything else that can stop a
-/// forward happens later, in the accept loop.
-fn bind_error(status: &SharedStatus) -> Option<String> {
-    match &*status.lock().unwrap() {
-        ForwardStatus::Error(e) => Some(e.clone()),
-        ForwardStatus::Listening => None,
+fn loop_exit_state(exit: LoopExit) -> ForwardState {
+    match exit {
+        LoopExit::ListenerLost => ForwardState::Ended {
+            reason: "stopped: the listening socket closed".to_string(),
+        },
+        LoopExit::ConnectionLost => ForwardState::WaitingToReconnect,
     }
 }
 
-/// A forward that never got as far as a listening socket. It has no task, so
-/// nothing will ever move it off this status.
-fn bind_failed(rule: &SshForwardRule, e: io::Error) -> SharedStatus {
-    Arc::new(Mutex::new(ForwardStatus::Error(format!(
-        "bind {}:{} failed: {e}",
-        rule.bind_host, rule.bind_port
-    ))))
+/// Project structured [`ForwardState`] onto the legacy two-variant
+/// [`ForwardStatus`] so older peers still decode frames cleanly.
+fn status_from_state(state: &ForwardState) -> ForwardStatus {
+    match state {
+        ForwardState::Active => ForwardStatus::Listening,
+        ForwardState::WaitingToReconnect => {
+            ForwardStatus::Error("waiting to reconnect".to_string())
+        }
+        ForwardState::PortConflict {
+            requested_port,
+            reason,
+        } => ForwardStatus::Error(format!("port {requested_port} is occupied: {reason}")),
+        ForwardState::Disabled => ForwardStatus::Error("disabled".to_string()),
+        ForwardState::Ended { reason } => ForwardStatus::Error(if reason.is_empty() {
+            "ended".to_string()
+        } else {
+            reason.clone()
+        }),
+    }
 }
 
-/// What a switched-off forward reports. An `Error` for the same reason as
-/// `loop_exit_status`, so an older peer reading it draws a stopped forward
-/// with a word of explanation; a current one reads `enabled` instead.
-fn disabled_status() -> SharedStatus {
-    Arc::new(Mutex::new(ForwardStatus::Error("disabled".to_string())))
+fn bind_error(state: &SharedState) -> Option<String> {
+    match &*state.lock().unwrap() {
+        ForwardState::Active => None,
+        other => match status_from_state(other) {
+            ForwardStatus::Error(e) => Some(e),
+            ForwardStatus::Listening => None,
+        },
+    }
+}
+
+fn disabled_state() -> SharedState {
+    Arc::new(Mutex::new(ForwardState::Disabled))
+}
+
+async fn wait_for_dead(dead_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *dead_rx.borrow() {
+        return;
+    }
+    loop {
+        match dead_rx.changed().await {
+            Ok(()) if *dead_rx.borrow() => return,
+            Ok(()) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+enum StartOutcome {
+    Active {
+        bound_port: u16,
+        state: SharedState,
+        cancel: ForwardCancel,
+    },
+    PortConflict {
+        requested_port: u16,
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 /// Whether two forwards would want the same listening socket: the same port,
@@ -272,24 +295,63 @@ fn same_socket(a: SshForwardKind, a_port: u16, b: SshForwardKind, b_port: u16) -
     a_port != 0 && a_port == b_port && far(a) == far(b)
 }
 
-struct ForwardEntry {
+/// Record 1: the forward's rule definition and persistence/ownership intent.
+struct ForwardRuleRecord {
     id: u64,
     kind: SshForwardKind,
     bind_host: String,
-    bind_port: u16,
-    /// The port the rule asked for, which `bind_port` is not when that was 0
+    /// The port the rule asked for, which `bound_port` is not when that was 0
     /// and the OS picked one. Switching the forward back on asks again for
     /// this, not for whatever it happened to get last time.
     requested_port: u16,
+    /// The last successfully bound port so reconnect recovery tries the
+    /// original port first (even if the rule initially requested 0).
+    original_port: u16,
     target_host: String,
     target_port: u16,
     description: Option<String>,
-    status: SharedStatus,
-    cancel: ForwardCancel,
     auto_local: bool,
     /// Switched off: the entry, and the rule in it, stay listed, but nothing
     /// is bound and `cancel` is `None`.
     enabled: bool,
+    /// `true` for explicitly saved host profile rules; `false` for temporary
+    /// session forwards.
+    saved: bool,
+}
+
+/// Record 2: the SSH carrier backing (or that last backed) this forward.
+#[derive(Clone)]
+struct ForwardCarrier {
+    host_key: ConnectionKey,
+    generation: u64,
+    conn: Weak<SshConnection>,
+}
+
+impl ForwardCarrier {
+    fn new(conn: &Arc<SshConnection>) -> Self {
+        Self {
+            host_key: conn.key().clone(),
+            generation: conn.generation(),
+            conn: Arc::downgrade(conn),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.conn.upgrade().is_some_and(|c| c.is_alive())
+    }
+}
+
+/// Record 3: the live listener runtime and its real observed state.
+struct ForwardListener {
+    bound_port: u16,
+    state: SharedState,
+    cancel: ForwardCancel,
+}
+
+struct ForwardEntry {
+    rule: ForwardRuleRecord,
+    carrier: Option<ForwardCarrier>,
+    listener: ForwardListener,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -299,31 +361,65 @@ pub enum ForwardOwner {
 }
 
 impl ForwardEntry {
+    /// Observe the real current state: if the listener still says `Active` but
+    /// its carrier has already died, transition immediately to
+    /// `WaitingToReconnect` so a caller never sees stale `Listening`.
+    fn live_state(&self) -> ForwardState {
+        let mut st = self.listener.state.lock().unwrap();
+        if *st == ForwardState::Active && self.carrier.as_ref().is_some_and(|c| !c.is_alive()) {
+            *st = ForwardState::WaitingToReconnect;
+        }
+        st.clone()
+    }
+
     fn to_managed(&self, pane_id: u64) -> ManagedForward {
+        let state = self.live_state();
+        let status = status_from_state(&state);
         ManagedForward {
-            id: self.id,
+            id: self.rule.id,
             pane_id,
-            kind: self.kind,
-            bind_host: self.bind_host.clone(),
-            bind_port: self.bind_port,
-            target_host: self.target_host.clone(),
-            target_port: self.target_port,
-            description: self.description.clone(),
-            status: self.status.lock().unwrap().clone(),
-            enabled: self.enabled,
+            kind: self.rule.kind,
+            bind_host: self.rule.bind_host.clone(),
+            bind_port: self.listener.bound_port,
+            target_host: self.rule.target_host.clone(),
+            target_port: self.rule.target_port,
+            description: self.rule.description.clone(),
+            status,
+            enabled: self.rule.enabled,
+            state: Some(state),
+            saved: self.rule.saved,
         }
     }
 
     fn rule(&self) -> SshForwardRule {
         SshForwardRule {
-            kind: self.kind,
-            bind_host: self.bind_host.clone(),
-            bind_port: self.requested_port,
-            target_host: self.target_host.clone(),
-            target_port: self.target_port,
-            description: self.description.clone(),
-            enabled: self.enabled,
+            kind: self.rule.kind,
+            bind_host: self.rule.bind_host.clone(),
+            bind_port: self.rule.requested_port,
+            target_host: self.rule.target_host.clone(),
+            target_port: self.rule.target_port,
+            description: self.rule.description.clone(),
+            enabled: self.rule.enabled,
+            saved: self.rule.saved,
         }
+    }
+
+    fn recovery_port(&self) -> u16 {
+        if self.rule.original_port != 0 {
+            self.rule.original_port
+        } else {
+            self.rule.requested_port
+        }
+    }
+
+    fn matches_saved_rule(&self, rule: &SshForwardRule) -> bool {
+        self.rule.saved == rule.saved
+            && self.rule.kind == rule.kind
+            && self.rule.bind_host == rule.bind_host
+            && self.rule.requested_port == rule.bind_port
+            && self.rule.target_host == rule.target_host
+            && self.rule.target_port == rule.target_port
+            && self.rule.description == rule.description
     }
 }
 
@@ -403,14 +499,14 @@ impl SshForwardRegistry {
         &self,
         workspace: WorkspaceId,
         view_pane: u64,
-        conn: Arc<SshConnection>,
+        conn: Option<Arc<SshConnection>>,
         forward_id: u64,
         enabled: bool,
     ) -> Result<Vec<ManagedForward>, String> {
         self.set_enabled_owned(
             &ForwardOwner::Workspace(workspace),
             view_pane,
-            Some(conn),
+            conn,
             forward_id,
             enabled,
         )
@@ -422,6 +518,210 @@ impl SshForwardRegistry {
             .await;
     }
 
+    /// Deliberately disconnect `host_key`: cancel all active listeners for that
+    /// host and end temporary forwards so they never return on the next
+    /// connection. Saved rules stop listening without entering
+    /// `WaitingToReconnect`; on the next connection, only saved and enabled
+    /// rules auto-start.
+    pub async fn disconnect_host(&self, host_key: &ConnectionKey) {
+        let mut to_cancel = Vec::new();
+        {
+            let mut owners = self.owners.lock().unwrap();
+            for entries in owners.values_mut() {
+                let mut i = 0;
+                while i < entries.len() {
+                    let belongs = entries[i]
+                        .carrier
+                        .as_ref()
+                        .is_some_and(|c| &c.host_key == host_key);
+                    if !belongs {
+                        i += 1;
+                        continue;
+                    }
+                    if !entries[i].rule.saved {
+                        let entry = entries.remove(i);
+                        *entry.listener.state.lock().unwrap() = ForwardState::Ended {
+                            reason: "disconnected".to_string(),
+                        };
+                        to_cancel.push(entry.listener.cancel);
+                    } else {
+                        let entry = &mut entries[i];
+                        let cancel =
+                            std::mem::replace(&mut entry.listener.cancel, ForwardCancel::None);
+                        to_cancel.push(cancel);
+                        *entry.listener.state.lock().unwrap() = if entry.rule.enabled {
+                            ForwardState::Ended {
+                                reason: "disconnected".to_string(),
+                            }
+                        } else {
+                            ForwardState::Disabled
+                        };
+                        if let Some(carrier) = entry.carrier.as_mut() {
+                            carrier.conn = Weak::new();
+                            carrier.generation = 0;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            owners.retain(|_, entries| !entries.is_empty());
+        }
+        for cancel in to_cancel {
+            Self::cancel(cancel).await;
+        }
+    }
+
+    /// Apply saved rules for `owner` when a connection opens. Only rules with
+    /// `enabled == true` are bound; disabled rules are registered off without
+    /// binding any port. Existing recovered entries matching a rule are reused
+    /// instead of duplicated.
+    pub async fn apply_saved_rules(
+        &self,
+        owner: &ForwardOwner,
+        view_pane: u64,
+        conn: &Arc<SshConnection>,
+        rules: &[SshForwardRule],
+    ) {
+        for rule in rules {
+            let existing = {
+                let owners = self.owners.lock().unwrap();
+                owners.get(owner).and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| e.matches_saved_rule(rule))
+                        .map(|e| (e.rule.id, e.live_state()))
+                })
+            };
+            match existing {
+                Some((id, state)) => {
+                    if rule.enabled {
+                        if !matches!(state, ForwardState::Active) {
+                            let _ = self
+                                .set_enabled_owned(owner, view_pane, Some(conn.clone()), id, true)
+                                .await;
+                        }
+                    } else if !matches!(state, ForwardState::Disabled) {
+                        let _ = self
+                            .set_enabled_owned(owner, view_pane, None, id, false)
+                            .await;
+                    }
+                }
+                None => {
+                    self.establish_owned(owner, view_pane, conn.clone(), rule)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Recover every forward waiting to reconnect on `host_key` onto the newly
+    /// established `conn` (a fresh carrier generation).
+    ///
+    /// Each forward attempts to bind its original port first. If that port is
+    /// occupied, the forward transitions to [`ForwardState::PortConflict`] so
+    /// the user is prompted to choose a new port instead of silently moving or
+    /// claiming `Listening`.
+    pub async fn recover_host(&self, host_key: &ConnectionKey, conn: &Arc<SshConnection>) {
+        struct PendingRecovery {
+            owner: ForwardOwner,
+            id: u64,
+            rule: SshForwardRule,
+            old_cancel: ForwardCancel,
+        }
+
+        let new_gen = conn.generation();
+        let mut pending = Vec::new();
+        {
+            let mut owners = self.owners.lock().unwrap();
+            for (owner, entries) in owners.iter_mut() {
+                for entry in entries.iter_mut() {
+                    let on_host = entry
+                        .carrier
+                        .as_ref()
+                        .is_some_and(|c| &c.host_key == host_key && c.generation != new_gen);
+                    if !on_host || !entry.rule.enabled {
+                        continue;
+                    }
+                    let state = entry.live_state();
+                    if !matches!(state, ForwardState::WaitingToReconnect) {
+                        continue;
+                    }
+                    let old_cancel =
+                        std::mem::replace(&mut entry.listener.cancel, ForwardCancel::None);
+                    let mut rule = entry.rule();
+                    rule.bind_port = entry.recovery_port();
+                    rule.enabled = true;
+                    pending.push(PendingRecovery {
+                        owner: owner.clone(),
+                        id: entry.rule.id,
+                        rule,
+                        old_cancel,
+                    });
+                }
+            }
+        }
+
+        for item in pending {
+            // Release any old listener socket before trying to rebind the
+            // original port on the new carrier.
+            Self::cancel(item.old_cancel).await;
+            let outcome = self.start_checked(conn, &item.rule).await;
+            let leftover = {
+                let mut owners = self.owners.lock().unwrap();
+                match Self::entry_mut(&mut owners, &item.owner, item.id) {
+                    Ok(entry) if entry.rule.enabled => match outcome {
+                        StartOutcome::Active {
+                            bound_port,
+                            state,
+                            cancel,
+                        } => {
+                            entry.carrier = Some(ForwardCarrier::new(conn));
+                            entry.rule.original_port = bound_port;
+                            entry.listener.bound_port = bound_port;
+                            entry.listener.state = state;
+                            Some(std::mem::replace(&mut entry.listener.cancel, cancel))
+                        }
+                        StartOutcome::PortConflict {
+                            requested_port,
+                            reason,
+                        } => {
+                            entry.carrier = Some(ForwardCarrier::new(conn));
+                            entry.listener.bound_port = requested_port;
+                            entry.listener.state =
+                                Arc::new(Mutex::new(ForwardState::PortConflict {
+                                    requested_port,
+                                    reason,
+                                }));
+                            Some(std::mem::replace(
+                                &mut entry.listener.cancel,
+                                ForwardCancel::None,
+                            ))
+                        }
+                        StartOutcome::Failed { reason } => {
+                            let next = if !conn.is_alive() {
+                                ForwardState::WaitingToReconnect
+                            } else {
+                                ForwardState::Ended { reason }
+                            };
+                            entry.listener.state = Arc::new(Mutex::new(next));
+                            Some(std::mem::replace(
+                                &mut entry.listener.cancel,
+                                ForwardCancel::None,
+                            ))
+                        }
+                    },
+                    _ => match outcome {
+                        StartOutcome::Active { cancel, .. } => Some(cancel),
+                        _ => None,
+                    },
+                }
+            };
+            if let Some(cancel) = leftover {
+                Self::cancel(cancel).await;
+            }
+        }
+    }
+
     async fn establish_owned(
         &self,
         owner: &ForwardOwner,
@@ -430,24 +730,47 @@ impl SshForwardRegistry {
         rule: &SshForwardRule,
     ) -> ManagedForward {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (bind_port, status, cancel) = if rule.enabled {
-            self.start(&conn, rule).await
+        let (bound_port, state, cancel) = if rule.enabled {
+            match self.start_checked(&conn, rule).await {
+                StartOutcome::Active {
+                    bound_port,
+                    state,
+                    cancel,
+                } => (bound_port, state, cancel),
+                StartOutcome::PortConflict { reason, .. } | StartOutcome::Failed { reason } => (
+                    rule.bind_port,
+                    Arc::new(Mutex::new(ForwardState::Ended { reason })),
+                    ForwardCancel::None,
+                ),
+            }
         } else {
-            (rule.bind_port, disabled_status(), ForwardCancel::None)
+            (rule.bind_port, disabled_state(), ForwardCancel::None)
+        };
+        let original_port = if matches!(*state.lock().unwrap(), ForwardState::Active) {
+            bound_port
+        } else {
+            rule.bind_port
         };
         let entry = ForwardEntry {
-            id,
-            kind: rule.kind,
-            bind_host: rule.bind_host.clone(),
-            bind_port,
-            requested_port: rule.bind_port,
-            target_host: rule.target_host.clone(),
-            target_port: rule.target_port,
-            description: rule.description.clone(),
-            status,
-            cancel,
-            auto_local: false,
-            enabled: rule.enabled,
+            rule: ForwardRuleRecord {
+                id,
+                kind: rule.kind,
+                bind_host: rule.bind_host.clone(),
+                requested_port: rule.bind_port,
+                original_port,
+                target_host: rule.target_host.clone(),
+                target_port: rule.target_port,
+                description: rule.description.clone(),
+                auto_local: false,
+                enabled: rule.enabled,
+                saved: rule.saved,
+            },
+            carrier: Some(ForwardCarrier::new(&conn)),
+            listener: ForwardListener {
+                bound_port,
+                state,
+                cancel,
+            },
         };
         let managed = entry.to_managed(view_pane);
         self.owners
@@ -480,12 +803,15 @@ impl SshForwardRegistry {
         let removed = {
             let mut owners = self.owners.lock().unwrap();
             owners.get_mut(owner).and_then(|entries| {
-                let pos = entries.iter().position(|e| e.id == forward_id)?;
+                let pos = entries.iter().position(|e| e.rule.id == forward_id)?;
                 Some(entries.remove(pos))
             })
         };
         if let Some(entry) = removed {
-            Self::cancel(entry.cancel).await;
+            *entry.listener.state.lock().unwrap() = ForwardState::Ended {
+                reason: "closed".to_string(),
+            };
+            Self::cancel(entry.listener.cancel).await;
         }
         self.list_owned(owner, view_pane)
     }
@@ -510,9 +836,10 @@ impl SshForwardRegistry {
             let cancel = {
                 let mut owners = self.owners.lock().unwrap();
                 let entry = Self::entry_mut(&mut owners, owner, forward_id)?;
-                entry.enabled = false;
-                entry.status = disabled_status();
-                std::mem::replace(&mut entry.cancel, ForwardCancel::None)
+                entry.rule.enabled = false;
+                *entry.listener.state.lock().unwrap() = ForwardState::Disabled;
+                entry.listener.state = disabled_state();
+                std::mem::replace(&mut entry.listener.cancel, ForwardCancel::None)
             };
             Self::cancel(cancel).await;
             return Ok(self.list_owned(owner, view_pane));
@@ -524,12 +851,23 @@ impl SshForwardRegistry {
         let Some(conn) = conn else {
             return Err("the SSH connection is gone — reconnect and try again".to_string());
         };
-        let (bound, status, cancel) = self.start(&conn, &rule).await;
-        if let Some(e) = bind_error(&status) {
+        let (bound, state, cancel) = match self.start_checked(&conn, &rule).await {
+            StartOutcome::Active {
+                bound_port,
+                state,
+                cancel,
+            } => (bound_port, state, cancel),
+            StartOutcome::PortConflict { reason, .. } | StartOutcome::Failed { reason } => {
+                return Err(reason);
+            }
+        };
+        if let Some(e) = bind_error(&state) {
             Self::cancel(cancel).await;
             return Err(e);
         }
-        if let Some(cancel) = self.finish_enable(owner, forward_id, bound, status, cancel) {
+        if let Some(cancel) =
+            self.finish_enable(owner, forward_id, Some(&conn), bound, state, cancel)
+        {
             // Removed while it was being started: nobody wants what was bound.
             Self::cancel(cancel).await;
         }
@@ -543,12 +881,12 @@ impl SshForwardRegistry {
     ) -> Result<&'a mut ForwardEntry, String> {
         owners
             .get_mut(owner)
-            .and_then(|entries| entries.iter_mut().find(|e| e.id == forward_id))
+            .and_then(|entries| entries.iter_mut().find(|e| e.rule.id == forward_id))
             .ok_or_else(|| format!("no forward {forward_id}"))
     }
 
     /// The rule to start for switching `forward_id` on, `None` when it is on
-    /// already, or why it may not be switched on.
+    /// already and active, or why it may not be switched on.
     fn enable_plan(
         &self,
         owner: &ForwardOwner,
@@ -556,7 +894,7 @@ impl SshForwardRegistry {
     ) -> Result<Option<SshForwardRule>, String> {
         let mut owners = self.owners.lock().unwrap();
         let entry = Self::entry_mut(&mut owners, owner, forward_id)?;
-        if entry.enabled {
+        if entry.rule.enabled && matches!(entry.live_state(), ForwardState::Active) {
             return Ok(None);
         }
         let rule = SshForwardRule {
@@ -564,14 +902,22 @@ impl SshForwardRegistry {
             ..entry.rule()
         };
         let holder = owners.get(owner).into_iter().flatten().find(|e| {
-            e.id != forward_id
-                && e.enabled
-                && same_socket(e.kind, e.bind_port, rule.kind, rule.bind_port)
+            e.rule.id != forward_id
+                && e.rule.enabled
+                && same_socket(
+                    e.rule.kind,
+                    e.listener.bound_port,
+                    rule.kind,
+                    rule.bind_port,
+                )
         });
         if let Some(h) = holder {
-            let what = match h.kind {
+            let what = match h.rule.kind {
                 SshForwardKind::Dynamic => "a SOCKS forward".to_string(),
-                _ => format!("the forward to {}:{}", h.target_host, h.target_port),
+                _ => format!(
+                    "the forward to {}:{}",
+                    h.rule.target_host, h.rule.target_port
+                ),
             };
             return Err(format!(
                 "port {} is already used by {what}; switch that one off first",
@@ -587,27 +933,32 @@ impl SshForwardRegistry {
         &self,
         owner: &ForwardOwner,
         forward_id: u64,
+        conn: Option<&Arc<SshConnection>>,
         bound: u16,
-        status: SharedStatus,
+        state: SharedState,
         cancel: ForwardCancel,
     ) -> Option<ForwardCancel> {
         let mut owners = self.owners.lock().unwrap();
         let Ok(entry) = Self::entry_mut(&mut owners, owner, forward_id) else {
             return Some(cancel);
         };
-        entry.enabled = true;
-        entry.bind_port = bound;
-        entry.status = status;
+        entry.rule.enabled = true;
+        entry.rule.original_port = bound;
+        if let Some(conn) = conn {
+            entry.carrier = Some(ForwardCarrier::new(conn));
+        }
+        entry.listener.bound_port = bound;
+        entry.listener.state = state;
         // Anything already in the slot is a second switch-on that raced this
         // one; it is replaced, and has to be stopped rather than leaked.
-        Some(std::mem::replace(&mut entry.cancel, cancel))
+        Some(std::mem::replace(&mut entry.listener.cancel, cancel))
     }
 
-    async fn start(
+    async fn start_checked(
         &self,
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
-    ) -> (u16, SharedStatus, ForwardCancel) {
+    ) -> StartOutcome {
         match rule.kind {
             SshForwardKind::Local => self.start_local(conn, rule).await,
             SshForwardKind::Dynamic => self.start_dynamic(conn, rule).await,
@@ -618,7 +969,10 @@ impl SshForwardRegistry {
     async fn teardown_owned(&self, owner: &ForwardOwner) {
         let entries = self.owners.lock().unwrap().remove(owner);
         for entry in entries.into_iter().flatten() {
-            Self::cancel(entry.cancel).await;
+            *entry.listener.state.lock().unwrap() = ForwardState::Ended {
+                reason: "closed".to_string(),
+            };
+            Self::cancel(entry.listener.cancel).await;
         }
     }
 
@@ -632,7 +986,10 @@ impl SshForwardRegistry {
                 conn,
                 bind_host,
                 bind_port,
+                watcher,
             } => {
+                watcher.abort();
+                let _ = watcher.await;
                 if let Some(conn) = conn.upgrade() {
                     conn.cancel_remote_forward(&bind_host, bind_port).await;
                 }
@@ -641,15 +998,19 @@ impl SshForwardRegistry {
         }
     }
 
-    async fn start_local(
-        &self,
-        conn: &Arc<SshConnection>,
-        rule: &SshForwardRule,
-    ) -> (u16, SharedStatus, ForwardCancel) {
+    async fn start_local(&self, conn: &Arc<SshConnection>, rule: &SshForwardRule) -> StartOutcome {
         let listener = match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await {
             Ok(l) => l,
             Err(e) => {
-                return (rule.bind_port, bind_failed(rule, e), ForwardCancel::None);
+                let reason = format!("bind {}:{} failed: {e}", rule.bind_host, rule.bind_port);
+                return if e.kind() == io::ErrorKind::AddrInUse && rule.bind_port != 0 {
+                    StartOutcome::PortConflict {
+                        requested_port: rule.bind_port,
+                        reason,
+                    }
+                } else {
+                    StartOutcome::Failed { reason }
+                };
             }
         };
         let bound = listener
@@ -657,15 +1018,19 @@ impl SshForwardRegistry {
             .map(|a| a.port())
             .unwrap_or(rule.bind_port);
         let conn = conn.clone();
+        let mut dead_rx = conn.subscribe_dead();
         let target_host = rule.target_host.clone();
         let target_port = rule.target_port;
-        let status: SharedStatus = Arc::new(Mutex::new(ForwardStatus::Listening));
-        let task_status = status.clone();
+        let state: SharedState = Arc::new(Mutex::new(ForwardState::Active));
+        let task_state = state.clone();
         let handle = tokio::spawn(async move {
             let exit = loop {
-                let sock = match accept_retrying(&listener).await {
-                    Some((sock, _peer)) => sock,
-                    None => break LoopExit::ListenerLost,
+                let sock = tokio::select! {
+                    _ = wait_for_dead(&mut dead_rx) => break LoopExit::ConnectionLost,
+                    accepted = accept_retrying(&listener) => match accepted {
+                        Some((sock, _peer)) => sock,
+                        None => break LoopExit::ListenerLost,
+                    },
                 };
                 if !conn.is_alive() {
                     break LoopExit::ConnectionLost;
@@ -683,20 +1048,35 @@ impl SshForwardRegistry {
                     }
                 });
             };
-            *task_status.lock().unwrap() = loop_exit_status(exit);
+            let mut st = task_state.lock().unwrap();
+            if *st == ForwardState::Active {
+                *st = loop_exit_state(exit);
+            }
         });
-        (bound, status, ForwardCancel::Task(handle))
+        StartOutcome::Active {
+            bound_port: bound,
+            state,
+            cancel: ForwardCancel::Task(handle),
+        }
     }
 
     async fn start_dynamic(
         &self,
         conn: &Arc<SshConnection>,
         rule: &SshForwardRule,
-    ) -> (u16, SharedStatus, ForwardCancel) {
+    ) -> StartOutcome {
         let listener = match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await {
             Ok(l) => l,
             Err(e) => {
-                return (rule.bind_port, bind_failed(rule, e), ForwardCancel::None);
+                let reason = format!("bind {}:{} failed: {e}", rule.bind_host, rule.bind_port);
+                return if e.kind() == io::ErrorKind::AddrInUse && rule.bind_port != 0 {
+                    StartOutcome::PortConflict {
+                        requested_port: rule.bind_port,
+                        reason,
+                    }
+                } else {
+                    StartOutcome::Failed { reason }
+                };
             }
         };
         let bound = listener
@@ -704,13 +1084,17 @@ impl SshForwardRegistry {
             .map(|a| a.port())
             .unwrap_or(rule.bind_port);
         let conn = conn.clone();
-        let status: SharedStatus = Arc::new(Mutex::new(ForwardStatus::Listening));
-        let task_status = status.clone();
+        let mut dead_rx = conn.subscribe_dead();
+        let state: SharedState = Arc::new(Mutex::new(ForwardState::Active));
+        let task_state = state.clone();
         let handle = tokio::spawn(async move {
             let exit = loop {
-                let sock = match accept_retrying(&listener).await {
-                    Some((sock, _peer)) => sock,
-                    None => break LoopExit::ListenerLost,
+                let sock = tokio::select! {
+                    _ = wait_for_dead(&mut dead_rx) => break LoopExit::ConnectionLost,
+                    accepted = accept_retrying(&listener) => match accepted {
+                        Some((sock, _peer)) => sock,
+                        None => break LoopExit::ListenerLost,
+                    },
                 };
                 if !conn.is_alive() {
                     break LoopExit::ConnectionLost;
@@ -739,20 +1123,23 @@ impl SshForwardRegistry {
                     }
                 });
             };
-            *task_status.lock().unwrap() = loop_exit_status(exit);
+            let mut st = task_state.lock().unwrap();
+            if *st == ForwardState::Active {
+                *st = loop_exit_state(exit);
+            }
         });
-        (bound, status, ForwardCancel::Task(handle))
+        StartOutcome::Active {
+            bound_port: bound,
+            state,
+            cancel: ForwardCancel::Task(handle),
+        }
     }
 
-    /// Unlike the two above, a remote forward has no accept loop of its own to
-    /// notice a dead transport: the far end opens the channels and russh hands
-    /// them to the connection's handler. Its status stays whatever the
-    /// `tcpip-forward` request answered.
-    async fn start_remote(
-        &self,
-        conn: &Arc<SshConnection>,
-        rule: &SshForwardRule,
-    ) -> (u16, SharedStatus, ForwardCancel) {
+    /// A remote forward has no local accept loop, so it spawns a lightweight
+    /// carrier watcher on `conn.subscribe_dead()`. The moment the SSH link
+    /// drops, the forward leaves `Active` and enters `WaitingToReconnect`
+    /// instead of showing stale `Listening`.
+    async fn start_remote(&self, conn: &Arc<SshConnection>, rule: &SshForwardRule) -> StartOutcome {
         match conn
             .add_remote_forward(
                 &rule.bind_host,
@@ -762,22 +1149,39 @@ impl SshForwardRegistry {
             )
             .await
         {
-            Ok(bound) => (
-                bound,
-                Arc::new(Mutex::new(ForwardStatus::Listening)),
-                ForwardCancel::Remote {
-                    conn: Arc::downgrade(conn),
-                    bind_host: rule.bind_host.clone(),
-                    bind_port: bound,
-                },
-            ),
-            Err(e) => (
-                rule.bind_port,
-                Arc::new(Mutex::new(ForwardStatus::Error(format!(
-                    "remote forward request denied: {e}"
-                )))),
-                ForwardCancel::None,
-            ),
+            Ok(bound) => {
+                let state: SharedState = Arc::new(Mutex::new(ForwardState::Active));
+                let watcher_state = state.clone();
+                let mut dead_rx = conn.subscribe_dead();
+                let watcher = tokio::spawn(async move {
+                    wait_for_dead(&mut dead_rx).await;
+                    let mut st = watcher_state.lock().unwrap();
+                    if *st == ForwardState::Active {
+                        *st = ForwardState::WaitingToReconnect;
+                    }
+                });
+                StartOutcome::Active {
+                    bound_port: bound,
+                    state,
+                    cancel: ForwardCancel::Remote {
+                        conn: Arc::downgrade(conn),
+                        bind_host: rule.bind_host.clone(),
+                        bind_port: bound,
+                        watcher,
+                    },
+                }
+            }
+            Err(e) => {
+                let reason = format!("remote forward request denied: {e}");
+                if rule.bind_port != 0 && conn.is_alive() {
+                    StartOutcome::PortConflict {
+                        requested_port: rule.bind_port,
+                        reason,
+                    }
+                } else {
+                    StartOutcome::Failed { reason }
+                }
+            }
         }
     }
 
@@ -832,38 +1236,55 @@ impl SshForwardRegistry {
             target_port: remote_port,
             description: Some(format!("localhost link → :{remote_port}")),
             enabled: true,
+            saved: false,
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (mut bind_port, mut status, mut cancel) = self.start_local(&conn, &rule).await;
-        // Taken here, or a privileged port this process may not bind. Neither
-        // is a reason to fail: 0 asks the OS for one that works, which is what
-        // this did before it tried for the matching number.
-        if let Some(e) = bind_error(&status) {
-            if rule.bind_port == 0 {
-                return Err(io::Error::other(e));
+        let (bind_port, state, cancel) = match self.start_local(&conn, &rule).await {
+            StartOutcome::Active {
+                bound_port,
+                state,
+                cancel,
+            } => (bound_port, state, cancel),
+            StartOutcome::PortConflict { reason, .. } | StartOutcome::Failed { reason } => {
+                if rule.bind_port == 0 {
+                    return Err(io::Error::other(reason));
+                }
+                log::debug!(
+                    "loopback forward could not keep :{remote_port} locally ({reason}); asking the OS for a port"
+                );
+                rule.bind_port = 0;
+                match self.start_local(&conn, &rule).await {
+                    StartOutcome::Active {
+                        bound_port,
+                        state,
+                        cancel,
+                    } => (bound_port, state, cancel),
+                    StartOutcome::PortConflict { reason, .. } | StartOutcome::Failed { reason } => {
+                        return Err(io::Error::other(reason));
+                    }
+                }
             }
-            log::debug!(
-                "loopback forward could not keep :{remote_port} locally ({e}); asking the OS for a port"
-            );
-            rule.bind_port = 0;
-            (bind_port, status, cancel) = self.start_local(&conn, &rule).await;
-            if let Some(e) = bind_error(&status) {
-                return Err(io::Error::other(e));
-            }
-        }
+        };
         let entry = ForwardEntry {
-            id,
-            kind: SshForwardKind::Local,
-            bind_host: rule.bind_host.clone(),
-            bind_port,
-            requested_port: rule.bind_port,
-            target_host: rule.target_host.clone(),
-            target_port: rule.target_port,
-            description: rule.description.clone(),
-            status,
-            cancel,
-            auto_local: true,
-            enabled: true,
+            rule: ForwardRuleRecord {
+                id,
+                kind: SshForwardKind::Local,
+                bind_host: rule.bind_host.clone(),
+                requested_port: rule.bind_port,
+                original_port: bind_port,
+                target_host: rule.target_host.clone(),
+                target_port: rule.target_port,
+                description: rule.description.clone(),
+                auto_local: true,
+                enabled: true,
+                saved: false,
+            },
+            carrier: Some(ForwardCarrier::new(&conn)),
+            listener: ForwardListener {
+                bound_port: bind_port,
+                state,
+                cancel,
+            },
         };
         self.owners
             .lock()
@@ -887,15 +1308,15 @@ impl SshForwardRegistry {
             .get(owner)?
             .iter()
             .find(|e| {
-                e.auto_local
-                    && e.kind == SshForwardKind::Local
-                    && e.target_host == remote_host
-                    && e.target_port == remote_port
+                e.rule.auto_local
+                    && e.rule.kind == SshForwardKind::Local
+                    && e.rule.target_host == remote_host
+                    && e.rule.target_port == remote_port
                     // Now that a dead loop says so, this stops handing out the
                     // port of a forward that no longer serves anything.
-                    && matches!(*e.status.lock().unwrap(), ForwardStatus::Listening)
+                    && e.live_state() == ForwardState::Active
             })
-            .map(|e| e.bind_port)
+            .map(|e| e.listener.bound_port)
     }
 }
 
@@ -940,7 +1361,7 @@ impl SshManager {
         &self,
         workspace: WorkspaceId,
         view_pane: u64,
-        conn: Arc<SshConnection>,
+        conn: Option<Arc<SshConnection>>,
         forward_id: u64,
         enabled: bool,
     ) -> Result<Vec<ManagedForward>, String> {
@@ -961,6 +1382,21 @@ impl SshManager {
     pub fn teardown_workspace_forwards(&self, workspace: WorkspaceId) {
         self.runtime
             .block_on(self.forwards.teardown_workspace(workspace));
+    }
+
+    /// Deliberately disconnect a host: end temporary forwards on that host so
+    /// they do not return on the next connection, and retire cached connections.
+    pub fn disconnect_host(&self, key: &ConnectionKey) {
+        let slot = self.conns.lock().unwrap().get(key).cloned();
+        if let Some(slot) = slot
+            && let Ok(mut pool) = slot.try_lock()
+        {
+            for conn in pool.live() {
+                conn.mark_dead();
+            }
+            pool.prune();
+        }
+        self.runtime.block_on(self.forwards.disconnect_host(key));
     }
 
     pub fn ensure_workspace_loopback(
@@ -1107,15 +1543,17 @@ mod tests {
 
     #[test]
     fn a_stopped_forward_says_why_it_stopped() {
-        let listener = loop_exit_status(LoopExit::ListenerLost);
-        let connection = loop_exit_status(LoopExit::ConnectionLost);
+        let listener = loop_exit_state(LoopExit::ListenerLost);
+        let connection = loop_exit_state(LoopExit::ConnectionLost);
         assert_ne!(
             listener, connection,
             "a socket that closed and a transport that died are different problems"
         );
-        for status in [&listener, &connection] {
+        assert_eq!(connection, ForwardState::WaitingToReconnect);
+        assert!(matches!(listener, ForwardState::Ended { .. }));
+        for state in [&listener, &connection] {
             assert!(
-                matches!(status, ForwardStatus::Error(_)),
+                matches!(status_from_state(state), ForwardStatus::Error(_)),
                 "an older remote has to be able to deserialise this, so no new variant"
             );
         }
@@ -1129,18 +1567,22 @@ mod tests {
         let reg = SshForwardRegistry::default();
         push_listener(&reg, ForwardOwner::Pane(7), 0).await;
         assert!(matches!(reg.list(7)[0].status, ForwardStatus::Listening));
+        assert_eq!(reg.list(7)[0].effective_state(), ForwardState::Active);
 
         // What the accept loop does on its way out. The entry is already in the
-        // registry by then, which is the whole reason the status is shared.
-        let status = reg.owners.lock().unwrap()[&ForwardOwner::Pane(7)][0]
-            .status
+        // registry by then, which is the whole reason the state is shared.
+        let state = reg.owners.lock().unwrap()[&ForwardOwner::Pane(7)][0]
+            .listener
+            .state
             .clone();
-        *status.lock().unwrap() = loop_exit_status(LoopExit::ConnectionLost);
+        *state.lock().unwrap() = loop_exit_state(LoopExit::ConnectionLost);
 
-        match &reg.list(7)[0].status {
+        let item = &reg.list(7)[0];
+        assert_eq!(item.effective_state(), ForwardState::WaitingToReconnect);
+        match &item.status {
             ForwardStatus::Error(msg) => assert!(
-                msg.contains("SSH connection"),
-                "the panel needs a reason, not just a red badge: {msg}"
+                msg.contains("waiting to reconnect"),
+                "legacy status carries the real reason: {msg}"
             ),
             other => panic!("a dead forward still reports {other:?}"),
         }
@@ -1152,18 +1594,25 @@ mod tests {
         let make = |id: u64, port: u16| {
             let task = tokio::spawn(async { std::future::pending::<()>().await });
             ForwardEntry {
-                id,
-                kind: SshForwardKind::Local,
-                bind_host: "127.0.0.1".into(),
-                bind_port: port,
-                requested_port: port,
-                target_host: "h".into(),
-                target_port: 80,
-                description: None,
-                status: Arc::new(Mutex::new(ForwardStatus::Listening)),
-                cancel: ForwardCancel::Task(task),
-                auto_local: false,
-                enabled: true,
+                rule: ForwardRuleRecord {
+                    id,
+                    kind: SshForwardKind::Local,
+                    bind_host: "127.0.0.1".into(),
+                    requested_port: port,
+                    original_port: port,
+                    target_host: "h".into(),
+                    target_port: 80,
+                    description: None,
+                    auto_local: false,
+                    enabled: true,
+                    saved: false,
+                },
+                carrier: None,
+                listener: ForwardListener {
+                    bound_port: port,
+                    state: Arc::new(Mutex::new(ForwardState::Active)),
+                    cancel: ForwardCancel::Task(task),
+                },
             }
         };
         {
@@ -1199,18 +1648,25 @@ mod tests {
                 }
             });
             ForwardEntry {
-                id,
-                kind: SshForwardKind::Local,
-                bind_host: "127.0.0.1".into(),
-                bind_port: port,
-                requested_port: port,
-                target_host: "h".into(),
-                target_port: 80,
-                description: None,
-                status: Arc::new(Mutex::new(ForwardStatus::Listening)),
-                cancel: ForwardCancel::Task(handle),
-                auto_local: false,
-                enabled: true,
+                rule: ForwardRuleRecord {
+                    id,
+                    kind: SshForwardKind::Local,
+                    bind_host: "127.0.0.1".into(),
+                    requested_port: port,
+                    original_port: port,
+                    target_host: "h".into(),
+                    target_port: 80,
+                    description: None,
+                    auto_local: false,
+                    enabled: true,
+                    saved: false,
+                },
+                carrier: None,
+                listener: ForwardListener {
+                    bound_port: port,
+                    state: Arc::new(Mutex::new(ForwardState::Active)),
+                    cancel: ForwardCancel::Task(handle),
+                },
             }
         }
 
@@ -1262,18 +1718,25 @@ mod tests {
             while listener.accept().await.is_ok() {}
         });
         let entry = ForwardEntry {
-            id,
-            kind: SshForwardKind::Local,
-            bind_host: "127.0.0.1".into(),
-            bind_port: port,
-            requested_port: port,
-            target_host: "127.0.0.1".into(),
-            target_port: 3000,
-            description: None,
-            status: Arc::new(Mutex::new(ForwardStatus::Listening)),
-            cancel: ForwardCancel::Task(handle),
-            auto_local: true,
-            enabled: true,
+            rule: ForwardRuleRecord {
+                id,
+                kind: SshForwardKind::Local,
+                bind_host: "127.0.0.1".into(),
+                requested_port: port,
+                original_port: port,
+                target_host: "127.0.0.1".into(),
+                target_port: 3000,
+                description: None,
+                auto_local: true,
+                enabled: true,
+                saved: false,
+            },
+            carrier: None,
+            listener: ForwardListener {
+                bound_port: port,
+                state: Arc::new(Mutex::new(ForwardState::Active)),
+                cancel: ForwardCancel::Task(handle),
+            },
         };
         reg.owners
             .lock()
@@ -1378,18 +1841,25 @@ mod tests {
             .entry(owner)
             .or_default()
             .push(ForwardEntry {
-                id,
-                kind,
-                bind_host: "127.0.0.1".into(),
-                bind_port: port,
-                requested_port: port,
-                target_host: "srv-b".into(),
-                target_port: 80,
-                description: None,
-                status: disabled_status(),
-                cancel: ForwardCancel::None,
-                auto_local: false,
-                enabled: false,
+                rule: ForwardRuleRecord {
+                    id,
+                    kind,
+                    bind_host: "127.0.0.1".into(),
+                    requested_port: port,
+                    original_port: port,
+                    target_host: "srv-b".into(),
+                    target_port: 80,
+                    description: None,
+                    auto_local: false,
+                    enabled: false,
+                    saved: false,
+                },
+                carrier: None,
+                listener: ForwardListener {
+                    bound_port: port,
+                    state: disabled_state(),
+                    cancel: ForwardCancel::None,
+                },
             });
     }
 
@@ -1491,7 +1961,8 @@ mod tests {
             .unwrap()
             .get_mut(&ForwardOwner::Pane(7))
             .unwrap()[0]
-            .bind_port = 41000;
+            .listener
+            .bound_port = 41000;
 
         let rule = reg
             .enable_plan(&ForwardOwner::Pane(7), 0)
@@ -1507,12 +1978,13 @@ mod tests {
             let _held = held;
             std::future::pending::<()>().await
         });
-        let status: SharedStatus = Arc::new(Mutex::new(ForwardStatus::Listening));
+        let state: SharedState = Arc::new(Mutex::new(ForwardState::Active));
         let leftover = reg.finish_enable(
             &ForwardOwner::Pane(7),
             0,
+            None,
             42000,
-            status,
+            state,
             ForwardCancel::Task(task),
         );
         assert!(matches!(leftover, Some(ForwardCancel::None)));
@@ -1520,6 +1992,7 @@ mod tests {
         assert!(now.enabled);
         assert_eq!(now.bind_port, 42000);
         assert_eq!(now.status, ForwardStatus::Listening);
+        assert_eq!(now.effective_state(), ForwardState::Active);
         assert!(
             reg.enable_plan(&ForwardOwner::Pane(7), 0)
                 .unwrap()
@@ -1529,5 +2002,564 @@ mod tests {
 
         reg.teardown_pane(7).await;
         assert_eq!(Arc::strong_count(&guard), 1, "the new listener is owned");
+    }
+
+    mod recovery_tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::server::{self, Auth, ChannelOpenHandle, Session};
+        use russh::{Channel, ChannelOpenFailure};
+
+        use crate::daemon::ssh::broker::PromptBroker;
+        use crate::daemon::ssh::handler::ClientHandler;
+
+        /// In-process SSH server supporting real `direct-tcpip` (local & dynamic
+        /// forwards) and real `tcpip-forward` / `forwarded-tcpip` (remote
+        /// forwards), plus abrupt server-side drop for unexpected disconnect tests.
+        struct ForwardTestSshd {
+            conn: Arc<SshConnection>,
+            server_task: JoinHandle<()>,
+            server_handle: Arc<Mutex<Option<russh::server::Handle>>>,
+            remote_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+        }
+
+        struct ForwardServerHandler {
+            server_handle: Arc<Mutex<Option<russh::server::Handle>>>,
+            remote_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+        }
+
+        impl server::Handler for ForwardServerHandler {
+            type Error = russh::Error;
+
+            async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+                *self.server_handle.lock().unwrap() = Some(session.handle());
+                Ok(())
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: Channel<server::Msg>,
+                host_to_connect: &str,
+                port_to_connect: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                reply: ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                match TcpStream::connect((host_to_connect, port_to_connect as u16)).await {
+                    Ok(sock) => {
+                        reply.accept().await;
+                        tokio::spawn(async move {
+                            let _ = bridge(channel.into_stream(), sock).await;
+                        });
+                    }
+                    Err(_) => {
+                        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    }
+                }
+                Ok(())
+            }
+
+            async fn tcpip_forward(
+                &mut self,
+                address: &str,
+                port: &mut u32,
+                session: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                let bind_addr = if address.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    address
+                };
+                let Ok(listener) = TcpListener::bind((bind_addr, *port as u16)).await else {
+                    return Ok(false);
+                };
+                let bound = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                *port = u32::from(bound);
+                let handle = session.handle();
+                let addr_owned = bind_addr.to_string();
+                let task = tokio::spawn(async move {
+                    while let Ok((sock, peer)) = listener.accept().await {
+                        let handle = handle.clone();
+                        let addr = addr_owned.clone();
+                        tokio::spawn(async move {
+                            if let Ok(ch) = handle
+                                .channel_open_forwarded_tcpip(
+                                    addr,
+                                    u32::from(bound),
+                                    peer.ip().to_string(),
+                                    u32::from(peer.port()),
+                                )
+                                .await
+                            {
+                                let _ = bridge(sock, ch.into_stream()).await;
+                            }
+                        });
+                    }
+                });
+                self.remote_tasks.lock().unwrap().push(task);
+                Ok(true)
+            }
+
+            async fn cancel_tcpip_forward(
+                &mut self,
+                _address: &str,
+                _port: u32,
+                _session: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                for task in self.remote_tasks.lock().unwrap().drain(..) {
+                    task.abort();
+                }
+                Ok(true)
+            }
+        }
+
+        impl ForwardTestSshd {
+            async fn connect(host_key: ConnectionKey) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut config = server::Config {
+                    inactivity_timeout: None,
+                    ..Default::default()
+                };
+                config
+                    .keys
+                    .push(PrivateKey::from(Ed25519Keypair::from_seed(&[11; 32])));
+                let remote_tasks = Arc::new(Mutex::new(Vec::new()));
+                let server_handle = Arc::new(Mutex::new(None));
+                let srv_tasks = Arc::clone(&remote_tasks);
+                let srv_handle = Arc::clone(&server_handle);
+                let server_task = tokio::spawn(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let handler = ForwardServerHandler {
+                        server_handle: srv_handle,
+                        remote_tasks: srv_tasks,
+                    };
+                    let running = server::run_stream(Arc::new(config), socket, handler)
+                        .await
+                        .unwrap();
+                    let _ = running.await;
+                });
+
+                let remote_forwards = RemoteForwardTable::default();
+                let (dead_tx, _) = tokio::sync::watch::channel(false);
+                let handler = ClientHandler {
+                    host: "127.0.0.1".into(),
+                    port: addr.port(),
+                    verify_host_keys: false,
+                    skip_banner: true,
+                    known_hosts_path: None,
+                    broker: PromptBroker::new(Box::new(|_| true)),
+                    remote_forwards: remote_forwards.clone(),
+                    dead_tx: Some(dead_tx.clone()),
+                };
+                let mut handle = russh::client::connect(
+                    Arc::new(russh::client::Config::default()),
+                    addr,
+                    handler,
+                )
+                .await
+                .unwrap();
+                assert!(handle.authenticate_none("tester").await.unwrap().success());
+                let conn =
+                    SshConnection::new_with_dead_tx(handle, host_key, remote_forwards, dead_tx);
+                Self {
+                    conn,
+                    server_task,
+                    server_handle,
+                    remote_tasks,
+                }
+            }
+
+            /// Simulate an unexpected network drop by disconnecting the server
+            /// session and closing its remote-forward listeners.
+            async fn drop_abruptly(self) {
+                for task in self.remote_tasks.lock().unwrap().drain(..) {
+                    task.abort();
+                    let _ = task.await;
+                }
+                let srv = self.server_handle.lock().unwrap().take();
+                if let Some(handle) = srv {
+                    let _ = handle
+                        .disconnect(
+                            russh::Disconnect::ConnectionLost,
+                            "link dropped".into(),
+                            String::new(),
+                        )
+                        .await;
+                }
+                self.server_task.abort();
+                let _ = self.server_task.await;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.conn.is_alive() {
+                    assert!(Instant::now() < deadline, "connection did not notice drop");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+
+        async fn spawn_echo_server() -> (u16, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            (port, handle)
+        }
+
+        async fn echo_roundtrip(port: u16, payload: &[u8]) {
+            let mut sock = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect to forwarded port");
+            sock.write_all(payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+        }
+
+        async fn socks5_echo_roundtrip(socks_port: u16, target_port: u16, payload: &[u8]) {
+            let mut sock = TcpStream::connect(("127.0.0.1", socks_port))
+                .await
+                .expect("connect to SOCKS5 forward");
+            sock.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut method = [0u8; 2];
+            sock.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [0x05, 0x00]);
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&target_port.to_be_bytes());
+            sock.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            sock.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00, "SOCKS5 connect succeeded");
+            sock.write_all(payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+        }
+
+        async fn wait_state(
+            reg: &SshForwardRegistry,
+            ws: WorkspaceId,
+            id: u64,
+            expected: ForwardState,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let list = reg.list_workspace(ws, 1);
+                if let Some(f) = list.iter().find(|f| f.id == id)
+                    && f.effective_state() == expected
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for forward {id} to reach {expected:?}; got {:?}",
+                    reg.list_workspace(ws, 1)
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn local_dynamic_and_remote_forwards_reflect_real_state_and_recover_with_traffic() {
+            let (echo_port, echo_task) = spawn_echo_server().await;
+            let host_key = ConnectionKey("tester@example-recover:22".into());
+            let ws = WorkspaceId::new();
+            let reg = SshForwardRegistry::default();
+
+            let sshd1 = ForwardTestSshd::connect(host_key.clone()).await;
+
+            let local = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Local,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_port,
+                        description: Some("local".into()),
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+            let dynamic = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Dynamic,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: String::new(),
+                        target_port: 0,
+                        description: Some("socks".into()),
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+            let remote = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Remote,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_port,
+                        description: Some("remote".into()),
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+
+            assert_eq!(local.effective_state(), ForwardState::Active);
+            assert_eq!(dynamic.effective_state(), ForwardState::Active);
+            assert_eq!(remote.effective_state(), ForwardState::Active);
+
+            // Prove data flows over all three before the drop.
+            echo_roundtrip(local.bind_port, b"before-local").await;
+            socks5_echo_roundtrip(dynamic.bind_port, echo_port, b"before-socks").await;
+            echo_roundtrip(remote.bind_port, b"before-remote").await;
+
+            // Unexpected network drop: ALL THREE (including idle local/dynamic
+            // and remote!) must leave Listening and enter WaitingToReconnect.
+            sshd1.drop_abruptly().await;
+            wait_state(&reg, ws, local.id, ForwardState::WaitingToReconnect).await;
+            wait_state(&reg, ws, dynamic.id, ForwardState::WaitingToReconnect).await;
+            wait_state(&reg, ws, remote.id, ForwardState::WaitingToReconnect).await;
+
+            for fwd in reg.list_workspace(ws, 1) {
+                assert_ne!(
+                    fwd.status,
+                    ForwardStatus::Listening,
+                    "forward {:?} must not report stale Listening after drop",
+                    fwd.kind
+                );
+            }
+
+            // Reconnect to the same host -> all three recover on their ORIGINAL ports.
+            let sshd2 = ForwardTestSshd::connect(host_key.clone()).await;
+            reg.recover_host(&host_key, &sshd2.conn).await;
+
+            let recovered = reg.list_workspace(ws, 1);
+            assert_eq!(recovered.len(), 3);
+            let r_local = recovered.iter().find(|f| f.id == local.id).unwrap();
+            let r_dynamic = recovered.iter().find(|f| f.id == dynamic.id).unwrap();
+            let r_remote = recovered.iter().find(|f| f.id == remote.id).unwrap();
+            assert_eq!(r_local.effective_state(), ForwardState::Active);
+            assert_eq!(r_local.bind_port, local.bind_port);
+            assert_eq!(r_dynamic.effective_state(), ForwardState::Active);
+            assert_eq!(r_dynamic.bind_port, dynamic.bind_port);
+            assert_eq!(r_remote.effective_state(), ForwardState::Active);
+            assert_eq!(r_remote.bind_port, remote.bind_port);
+
+            // Verify recovery by sending and receiving data over a NEW connection after reconnect.
+            echo_roundtrip(r_local.bind_port, b"after-local").await;
+            socks5_echo_roundtrip(r_dynamic.bind_port, echo_port, b"after-socks").await;
+            echo_roundtrip(r_remote.bind_port, b"after-remote").await;
+
+            reg.teardown_workspace(ws).await;
+            sshd2.drop_abruptly().await;
+            echo_task.abort();
+        }
+
+        #[tokio::test]
+        async fn occupied_original_port_on_reconnect_reports_port_conflict() {
+            let (echo_port, echo_task) = spawn_echo_server().await;
+            let host_key = ConnectionKey("tester@example-conflict:22".into());
+            let ws = WorkspaceId::new();
+            let reg = SshForwardRegistry::default();
+
+            let sshd1 = ForwardTestSshd::connect(host_key.clone()).await;
+            let local = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Local,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_port,
+                        description: None,
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+            let orig_port = local.bind_port;
+
+            sshd1.drop_abruptly().await;
+            wait_state(&reg, ws, local.id, ForwardState::WaitingToReconnect).await;
+
+            // Another process occupies the original port while disconnected.
+            let squatter = TcpListener::bind(("127.0.0.1", orig_port))
+                .await
+                .expect("original port was released while waiting to reconnect");
+
+            // Reconnect -> recovery must report PortConflict on the original port.
+            let sshd2 = ForwardTestSshd::connect(host_key.clone()).await;
+            reg.recover_host(&host_key, &sshd2.conn).await;
+
+            let list = reg.list_workspace(ws, 1);
+            assert_eq!(list.len(), 1);
+            match list[0].effective_state() {
+                ForwardState::PortConflict { requested_port, .. } => {
+                    assert_eq!(requested_port, orig_port);
+                }
+                other => panic!("expected PortConflict on {orig_port}, got {other:?}"),
+            }
+
+            drop(squatter);
+            reg.teardown_workspace(ws).await;
+            sshd2.drop_abruptly().await;
+            echo_task.abort();
+        }
+
+        #[tokio::test]
+        async fn manual_close_and_deliberate_disconnect_end_temporary_forwards_and_respect_saved_rules()
+         {
+            let (echo_port, echo_task) = spawn_echo_server().await;
+            let host_key = ConnectionKey("tester@example-disconnect:22".into());
+            let ws = WorkspaceId::new();
+            let reg = SshForwardRegistry::default();
+
+            let sshd1 = ForwardTestSshd::connect(host_key.clone()).await;
+            // Two temporary forwards + two saved rules (one enabled, one disabled).
+            let temp_manual = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Local,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_port,
+                        description: Some("temp-manual".into()),
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+            let _temp_disconnect = reg
+                .establish_workspace(
+                    ws,
+                    1,
+                    sshd1.conn.clone(),
+                    &SshForwardRule {
+                        kind: SshForwardKind::Local,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: 0,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_port,
+                        description: Some("temp-disconnect".into()),
+                        enabled: true,
+                        saved: false,
+                    },
+                )
+                .await;
+
+            let saved_rules = vec![
+                SshForwardRule {
+                    kind: SshForwardKind::Local,
+                    bind_host: "127.0.0.1".into(),
+                    bind_port: 0,
+                    target_host: "127.0.0.1".into(),
+                    target_port: echo_port,
+                    description: Some("saved-on".into()),
+                    enabled: true,
+                    saved: true,
+                },
+                SshForwardRule {
+                    kind: SshForwardKind::Local,
+                    bind_host: "127.0.0.1".into(),
+                    bind_port: 0,
+                    target_host: "127.0.0.1".into(),
+                    target_port: echo_port,
+                    description: Some("saved-off".into()),
+                    enabled: false,
+                    saved: true,
+                },
+            ];
+            reg.apply_saved_rules(&ForwardOwner::Workspace(ws), 1, &sshd1.conn, &saved_rules)
+                .await;
+
+            // Manually close the first temporary forward.
+            reg.remove_workspace(ws, 1, temp_manual.id).await;
+
+            // Deliberately disconnect the host.
+            reg.disconnect_host(&host_key).await;
+            let after_disc = reg.list_workspace(ws, 1);
+            assert!(
+                after_disc.iter().all(|f| f.saved),
+                "all temporary forwards must end and be removed on deliberate disconnect: {after_disc:?}"
+            );
+            assert!(
+                after_disc
+                    .iter()
+                    .all(|f| f.effective_state() != ForwardState::WaitingToReconnect),
+                "deliberate disconnect must not leave forwards in WaitingToReconnect: {after_disc:?}"
+            );
+
+            // Subsequent connection: temporary forwards do NOT return; only saved+enabled
+            // rules auto-start, and saved+disabled rules stay off.
+            let sshd2 = ForwardTestSshd::connect(host_key.clone()).await;
+            reg.recover_host(&host_key, &sshd2.conn).await;
+            reg.apply_saved_rules(&ForwardOwner::Workspace(ws), 1, &sshd2.conn, &saved_rules)
+                .await;
+
+            let next = reg.list_workspace(ws, 1);
+            assert_eq!(next.len(), 2, "only the two saved rules exist: {next:?}");
+            let saved_on = next
+                .iter()
+                .find(|f| f.description.as_deref() == Some("saved-on"))
+                .unwrap();
+            let saved_off = next
+                .iter()
+                .find(|f| f.description.as_deref() == Some("saved-off"))
+                .unwrap();
+            assert_eq!(saved_on.effective_state(), ForwardState::Active);
+            assert!(saved_on.enabled);
+            echo_roundtrip(saved_on.bind_port, b"saved-on-ok").await;
+
+            assert_eq!(saved_off.effective_state(), ForwardState::Disabled);
+            assert!(!saved_off.enabled);
+
+            reg.teardown_workspace(ws).await;
+            sshd1.drop_abruptly().await;
+            sshd2.drop_abruptly().await;
+            echo_task.abort();
+        }
     }
 }

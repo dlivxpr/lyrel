@@ -296,6 +296,7 @@ impl FakeSshd {
 
         let spec = spec_for(addr.port());
         let remote_forwards = RemoteForwardTable::default();
+        let (dead_tx, _) = tokio::sync::watch::channel(false);
         let handler = ClientHandler {
             host: spec.host.clone(),
             port: spec.port,
@@ -304,6 +305,7 @@ impl FakeSshd {
             known_hosts_path: None,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: remote_forwards.clone(),
+            dead_tx: Some(dead_tx.clone()),
         };
         let mut handle =
             russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)
@@ -314,7 +316,12 @@ impl FakeSshd {
             .await
             .expect("auth round trip");
         assert!(auth.success(), "the fake accepts everyone");
-        let conn = SshConnection::new(handle, ConnectionKey::from_spec(&spec), remote_forwards);
+        let conn = SshConnection::new_with_dead_tx(
+            handle,
+            ConnectionKey::from_spec(&spec),
+            remote_forwards,
+            dead_tx,
+        );
         FakeSshd { conn, counts }
     }
 
@@ -501,6 +508,7 @@ impl PasswordFake {
             known_hosts_path: None,
             broker: PromptBroker::new(Box::new(|_| true)),
             remote_forwards: RemoteForwardTable::default(),
+            dead_tx: None,
         };
         let handle =
             russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)

@@ -32,6 +32,7 @@ pub(super) fn handshake<R: Read>(
         feature::READ_LINK.to_string(),
         feature::FILE_RANGE.to_string(),
         feature::FILE_WRITE.to_string(),
+        feature::BULK_TRANSFER.to_string(),
         feature::HOST_COPY.to_string(),
         // The request is part of this server's control surface; a Host that
         // cannot answer refuses per request with `Unsupported`. Advertising
@@ -53,6 +54,8 @@ pub(super) fn handshake<R: Read>(
         feature::OPENCODE_STATISTICS.to_string(),
         feature::PREVIEW_HTML.to_string(),
         feature::GUI_OPEN_REMOTE.to_string(),
+        feature::BROWSER_HANDOFF.to_string(),
+        feature::MACHINE_LINK.to_string(),
     ];
     if host.id().is_local() {
         features.push(feature::HOST_METRICS.to_string());
@@ -81,9 +84,11 @@ pub(super) fn handshake<R: Read>(
         features.push(feature::PANE_PROCS.to_string());
         features.push(feature::PANE_END_PROCESS.to_string());
         features.push(feature::AGENT_STATE_AGE.to_string());
+        features.push(feature::MULTI_CLIENT.to_string());
     }
     if services.machine.is_some() {
         features.push(feature::MACHINE_TREE.to_string());
+        features.push(feature::TAB_TRANSFER.to_string());
     }
     // A sleeping tab is a mark in the tree *and* stopped panes; a peer that can
     // do only half of that would leave a tab asleep with its shells running,
@@ -93,6 +98,8 @@ pub(super) fn handshake<R: Read>(
         // The same pair for the same reason: a closed tab is an entry in the
         // tree *and* screens kept by whoever stops the panes.
         features.push(feature::CLOSED_TABS.to_string());
+        features.push(feature::WORKSPACE_STOP.to_string());
+        features.push(feature::UNDO_CLOSE.to_string());
     }
     // The pane daemon's features ride along, same as `protocol_version` above:
     // a pane connection answers exactly one message, so a client that wanted
@@ -104,7 +111,7 @@ pub(super) fn handshake<R: Read>(
     // a name, never for the exact list.
     features.extend(crate::daemon::protocol::DaemonVersion::current().features);
 
-    sink.send(&ControlServerMsg::HelloOk(ControlHelloOk {
+    sink.send_sync(&ControlServerMsg::HelloOk(ControlHelloOk {
         control_version: CONTROL_VERSION,
         protocol_version: crate::daemon::protocol::PROTOCOL_VERSION,
         build: env!("CARGO_PKG_VERSION").to_string(),
@@ -116,6 +123,7 @@ pub(super) fn handshake<R: Read>(
         agent_environment: host.agent_environment().ok(),
         features,
         instance: crate::daemon::control::server_instance().to_string(),
+        started_at: Some(crate::daemon::control::server_started_epoch_secs()),
     }))?;
 
     if hello.control_version != CONTROL_VERSION {

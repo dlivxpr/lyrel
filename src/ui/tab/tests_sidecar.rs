@@ -677,7 +677,8 @@ fn native_pip_geometry_survives_primary_updates_without_changing_remote_geometry
         assert!(app.apply_layout_delta(
             &LayoutDelta::TabRestructured {
                 tab: Box::new(primary),
-                pane: None
+                pane: None,
+                focus: false,
             },
             window,
             cx

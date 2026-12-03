@@ -713,3 +713,290 @@ fn a_colour_snapshot_is_replayed_without_its_original_ring_bytes() {
         Some([0x10, 0x11, 0x12])
     );
 }
+
+#[test]
+fn viewport_attach_subscriber_receives_checkpoint_and_sequenced_output_while_legacy_observer_keeps_snapshot()
+ {
+    let mut st = test_state(true);
+    let mut initial = Vec::new();
+    for i in 0..2000 {
+        initial.extend_from_slice(format!("history-line-{i:04}\r\n").as_bytes());
+    }
+    record_output(&mut st, &initial);
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel();
+    let ctrl_gate = OutputGate::new();
+    let epoch = super::super::attach_subscriber_with_features(
+        &mut st,
+        ctrl_tx,
+        &ctrl_gate,
+        false,
+        super::super::AttachFeatures {
+            viewport_attach: true,
+            ..Default::default()
+        },
+    );
+
+    let (obs_tx, obs_rx) = mpsc::channel();
+    let obs_gate = Arc::new(OutputGate::new());
+    observe_subscriber(&mut st, obs_tx, obs_gate, false, false);
+
+    let ctrl_msgs = drain(&ctrl_rx);
+    let cp = ctrl_msgs
+        .iter()
+        .find_map(|m| match m {
+            DaemonMsg::ViewportCheckpoint(cp) => Some(cp.clone()),
+            _ => None,
+        })
+        .expect("viewport-attach controller receives ViewportCheckpoint");
+    assert!(cp.has_history);
+    assert_eq!(cp.checkpoint_seq, initial.len() as u64);
+    assert!(cp.byte_len() < initial.len());
+    assert!(
+        !ctrl_msgs
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::Snapshot(_))),
+        "viewport-attach controller does not receive legacy Snapshot"
+    );
+
+    let obs_msgs = drain(&obs_rx);
+    assert!(
+        obs_msgs.iter().any(|m| matches!(m, DaemonMsg::Snapshot(_))),
+        "legacy observer still receives full Snapshot"
+    );
+    assert!(
+        !obs_msgs
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::ViewportCheckpoint(_))),
+        "legacy observer never receives ViewportCheckpoint"
+    );
+
+    // Live output fans out as OutputSeq to controller and Output to legacy observer.
+    let live = b"live-after-checkpoint\r\n";
+    record_output(&mut st, live);
+    fan_out_output(&mut st, live, Vec::new(), &ctrl_gate);
+
+    let ctrl_live = drain(&ctrl_rx);
+    assert!(matches!(
+        ctrl_live.as_slice(),
+        [DaemonMsg::OutputSeq { seq, bytes }]
+            if *seq == (initial.len() + live.len()) as u64 && bytes == live
+    ));
+    let obs_live = drain(&obs_rx);
+    assert!(matches!(
+        obs_live.as_slice(),
+        [DaemonMsg::Output(bytes)] if bytes == live
+    ));
+
+    // History page request serves older pages newest-first and charges gate.
+    let before_gate = ctrl_gate.queued_bytes();
+    let page = st.ring.history_page(cp.viewport_start_seq, 8192, &st.modes);
+    assert!(
+        st.subscriptions
+            .send_controller_history_page(epoch, page.clone(), &ctrl_gate)
+    );
+    assert_eq!(
+        ctrl_gate.queued_bytes(),
+        before_gate + super::gated_len(&DaemonMsg::HistoryPage(page.clone())) as i64
+    );
+    let page_msgs = drain(&ctrl_rx);
+    assert_eq!(page_msgs, vec![DaemonMsg::HistoryPage(page)]);
+}
+
+#[test]
+fn controller_disconnect_never_auto_promotes_observers_and_takeover_transfers_control() {
+    let mut st = test_state(true);
+    let default_gate = OutputGate::new();
+
+    // Controller A attaches with multi_client.
+    let (a_tx, a_rx) = mpsc::channel();
+    let a_gate = Arc::new(OutputGate::new());
+    let epoch_a = super::super::attach_subscriber_with_features_and_gate(
+        &mut st,
+        a_tx,
+        &default_gate,
+        Some(a_gate),
+        false,
+        super::super::AttachFeatures {
+            viewport_attach: true,
+            multi_client: true,
+            ..Default::default()
+        },
+    );
+    let conn_a = st.subscriptions.last_conn_id();
+    let a_init = drain(&a_rx);
+    assert!(a_init.contains(&DaemonMsg::ControlRole {
+        controlling: true,
+        epoch: epoch_a,
+    }));
+
+    // Observers B and C attach read-only.
+    let (b_tx, b_rx) = mpsc::channel();
+    let b_gate = Arc::new(OutputGate::new());
+    super::super::observe_subscriber_with_features(
+        &mut st,
+        b_tx,
+        b_gate,
+        false,
+        ObserveFeatures {
+            viewport_attach: true,
+            multi_client: true,
+            ..Default::default()
+        },
+    );
+    let conn_b = st.subscriptions.last_conn_id();
+    assert!(drain(&b_rx).contains(&DaemonMsg::ControlRole {
+        controlling: false,
+        epoch: epoch_a,
+    }));
+
+    let (c_tx, c_rx) = mpsc::channel();
+    let c_gate = Arc::new(OutputGate::new());
+    super::super::observe_subscriber_with_features(
+        &mut st,
+        c_tx,
+        c_gate,
+        false,
+        ObserveFeatures {
+            viewport_attach: true,
+            multi_client: true,
+            ..Default::default()
+        },
+    );
+    let conn_c = st.subscriptions.last_conn_id();
+    drain(&c_rx);
+
+    // Controller A disconnects: B and C MUST stay read-only (never auto-promote).
+    st.subscriptions
+        .detach_conn(conn_a, &default_gate, &mut st.graphics);
+    assert_eq!(st.subscriptions.controller_epoch(), None);
+    assert!(matches!(
+        st.subscriptions.role_of_conn(conn_b),
+        Some(super::SessionRole::Observer(_))
+    ));
+    assert!(matches!(
+        st.subscriptions.role_of_conn(conn_c),
+        Some(super::SessionRole::Observer(_))
+    ));
+    assert!(drain(&b_rx).is_empty());
+    assert!(drain(&c_rx).is_empty());
+
+    // B explicitly takes control.
+    let epoch_b = st
+        .subscriptions
+        .take_control_by_conn(conn_b, false, &default_gate, &mut st.graphics)
+        .expect("B promotes");
+    assert_eq!(
+        st.subscriptions.role_of_conn(conn_b),
+        Some(super::SessionRole::Controller(epoch_b))
+    );
+    assert!(matches!(
+        st.subscriptions.role_of_conn(conn_c),
+        Some(super::SessionRole::Observer(_))
+    ));
+    assert_eq!(
+        drain(&b_rx),
+        vec![DaemonMsg::ControlRole {
+            controlling: true,
+            epoch: epoch_b,
+        }]
+    );
+
+    // C explicitly takes control while B is still connected -> B is demoted in-place.
+    let epoch_c = st
+        .subscriptions
+        .take_control_by_conn(conn_c, true, &default_gate, &mut st.graphics)
+        .expect("C promotes");
+    assert_eq!(
+        st.subscriptions.role_of_conn(conn_c),
+        Some(super::SessionRole::Controller(epoch_c))
+    );
+    assert!(matches!(
+        st.subscriptions.role_of_conn(conn_b),
+        Some(super::SessionRole::Observer(_))
+    ));
+    assert_eq!(
+        drain(&b_rx),
+        vec![DaemonMsg::ControlRole {
+            controlling: false,
+            epoch: epoch_c,
+        }]
+    );
+    assert_eq!(
+        drain(&c_rx),
+        vec![DaemonMsg::ControlRole {
+            controlling: true,
+            epoch: epoch_c,
+        }]
+    );
+}
+
+#[test]
+fn observe_since_sends_catch_up_when_in_ring_and_checkpoint_when_expired() {
+    let mut st = test_state(true);
+    st.ring.set_capacity(64 * 1024);
+    record_output(&mut st, b"before-disconnect\r\n");
+    let seq_at_disconnect = st.ring.current_seq();
+    record_output(&mut st, b"missed-during-short-drop\r\n");
+    let head = st.ring.current_seq();
+
+    // Short disconnect: ObserveSince receives CatchUp with exact missed bytes.
+    let (obs_tx, obs_rx) = mpsc::channel();
+    super::super::observe_subscriber_with_features(
+        &mut st,
+        obs_tx,
+        Arc::new(OutputGate::new()),
+        false,
+        ObserveFeatures {
+            viewport_attach: true,
+            multi_client: true,
+            since_seq: Some(seq_at_disconnect),
+            ..Default::default()
+        },
+    );
+    let msgs = drain(&obs_rx);
+    let cu = msgs
+        .iter()
+        .find_map(|m| match m {
+            DaemonMsg::CatchUp(cu) => Some(cu.clone()),
+            _ => None,
+        })
+        .expect("short disconnect delivers CatchUp");
+    assert_eq!(cu.from_seq, seq_at_disconnect);
+    assert_eq!(cu.to_seq, head);
+    let bytes: Vec<u8> = cu.segments.into_iter().flat_map(|s| s.bytes).collect();
+    assert_eq!(bytes, b"missed-during-short-drop\r\n");
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::ViewportCheckpoint(_))),
+        "CatchUp must not also send ViewportCheckpoint"
+    );
+
+    // Overflow the 64 KiB ring so `seq_at_disconnect` expires.
+    record_output(&mut st, &vec![b'Z'; 80 * 1024]);
+    let (obs2_tx, obs2_rx) = mpsc::channel();
+    super::super::observe_subscriber_with_features(
+        &mut st,
+        obs2_tx,
+        Arc::new(OutputGate::new()),
+        false,
+        ObserveFeatures {
+            viewport_attach: true,
+            multi_client: true,
+            since_seq: Some(seq_at_disconnect),
+            ..Default::default()
+        },
+    );
+    let msgs2 = drain(&obs2_rx);
+    assert!(
+        msgs2
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::ViewportCheckpoint(_))),
+        "expired gap must fall back to full ViewportCheckpoint resync"
+    );
+    assert!(
+        !msgs2.iter().any(|m| matches!(m, DaemonMsg::CatchUp(_))),
+        "expired gap must not send CatchUp"
+    );
+}

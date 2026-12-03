@@ -51,8 +51,16 @@ pub(super) fn pane_split(
             shell: None,
         },
         first: false,
+        focus: args.focus,
     })?;
-    report(format!("%{new}"), json!({ "pane": new }))
+    report(
+        format!("%{new}"),
+        json!({
+            "pane": new,
+            "pane_id": format!("%{new}"),
+            "focus": args.focus,
+        }),
+    )
 }
 
 pub(super) fn hang_up_removed_panes(

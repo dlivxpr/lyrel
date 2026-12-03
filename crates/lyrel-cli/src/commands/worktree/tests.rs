@@ -119,6 +119,7 @@ fn worktree_with_machine_flag_operates_via_remote_control_host() {
             agent_environment: Some(lyrel_protocol::host::local_agent_environment()),
             features: vec![feature::CONTROL.into()],
             instance: "remote-test".into(),
+            started_at: None,
         })
         .encode(&mut w)
         .unwrap();

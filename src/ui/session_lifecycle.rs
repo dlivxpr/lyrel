@@ -156,6 +156,20 @@ impl SessionRestore {
             None => Err(Box::new(snapshot)),
         }
     }
+
+    pub(crate) fn reopen_pane(
+        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        owner: WorkspaceId,
+        font_size: f32,
+        pane_snapshot: &SessionPane,
+        window: &mut Window,
+        cx: &mut Context<LyrelApp>,
+    ) -> Option<PaneSlot> {
+        let restore = Self::new(workspace, owner, font_size);
+        let mut presentation = lyrel_core::core::machine::TabPresentation::default();
+        let pane = restore.pane(pane_snapshot, false, window, cx, &mut presentation)?;
+        pane.first_leaf()
+    }
 }
 
 pub(crate) fn record_window(owner: WorkspaceId, tabs: &TabSet, window: WindowState, cx: &mut App) {
@@ -457,14 +471,24 @@ impl SessionRestore {
                     leaf_shares_the_window_daemon(workspace.is_some(), ssh_spec.is_some());
                 if let Some(spec) = ssh_spec {
                     // This id belongs to the desktop daemon even when the
-                    // window's workbench is on another machine.
-                    let predecessor =
-                        pane_id.filter(|id| !waking && pane_free_for(alive, *id, owner));
+                    // window's workbench is on another machine. When waking a
+                    // hibernated tab, keep the verified local snapshot identity
+                    // (same_daemon) so `SpawnNativeSsh` restores its saved
+                    // screen while `skip_attach` prevents reattaching to a
+                    // retiring shell.
+                    let predecessor = pane_id.filter(|id| {
+                        if waking {
+                            same_daemon && pane_free_for(alive, *id, owner)
+                        } else {
+                            pane_free_for(alive, *id, owner)
+                        }
+                    });
                     let view = LyrelApp::recover_terminal_native(
                         font_size,
                         owner,
                         cwd.clone(),
                         predecessor,
+                        waking,
                         Box::new(spec.without_secrets()),
                         window,
                         cx,
@@ -485,7 +509,8 @@ impl SessionRestore {
                         cwd.clone(),
                         restore,
                         shell.clone(),
-                    ),
+                    )
+                    .skip_attach(waking),
                     window,
                     cx,
                 );

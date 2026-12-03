@@ -67,10 +67,23 @@ impl TerminalView {
                 cx.notify();
             }
             PaneEvent::ClipboardStore(_, text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if super::clipboard::allows_remote_clipboard_write(
+                    self.workspace.as_ref(),
+                    self.ssh_spec.as_deref(),
+                ) && text.len() <= lyrel_core::core::clipboard::MAX_CLIPBOARD_BYTES
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             }
             PaneEvent::ClipboardLoad(_, fmt) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                let allow_remote_read = cx.global::<Config>().allow_remote_clipboard_read;
+                if super::clipboard::allows_remote_clipboard_read(
+                    self.workspace.as_ref(),
+                    self.ssh_spec.as_deref(),
+                    allow_remote_read,
+                ) && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && text.len() <= lyrel_core::core::clipboard::MAX_CLIPBOARD_BYTES
+                {
                     self.terminal.write(fmt(&text).into_bytes());
                 }
             }
@@ -156,10 +169,11 @@ impl TerminalView {
                 cx.notify();
             }
         }
-        let notify_allowed = cx
-            .global::<Config>()
-            .notify_on_command_finish
-            .allows(window.is_window_active());
+        let notify_allowed = !self.is_tab_muted(window, cx)
+            && cx
+                .global::<Config>()
+                .notify_on_command_finish
+                .allows(window.is_window_active());
         // Ahead of the exit check: what a program said just before its shell
         // exited is still shown. The hook-duplicate suppression inside is a
         // property of the rich session itself, not of this timing gate.

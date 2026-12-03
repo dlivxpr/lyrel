@@ -124,6 +124,14 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     let search = Some(crate::ui::search::KEY_CONTEXT);
     bindings.push(load_binding("tab", SearchNextTab, search, cx));
     bindings.push(load_binding("shift-tab", SearchPrevTab, search, cx));
+    if cx
+        .try_global::<Config>()
+        .is_some_and(|cfg| cfg.picker_ctrl_jk_navigation)
+    {
+        use gpui_kit::base::actions::{SelectDown, SelectUp};
+        bindings.push(KeyBinding::new("ctrl-j", SelectDown, Some("PopupMenu")));
+        bindings.push(KeyBinding::new("ctrl-k", SelectUp, Some("PopupMenu")));
+    }
     // Editor multi-cursor chords rank after the workspace's pane bindings.
     // Scope them to the actual EditorMode: ordinary fields and terminal panes
     // must keep their own commands rather than consume a no-op cursor action.
@@ -466,7 +474,9 @@ pub fn rebind(cx: &mut App) {
 /// own `save()`, which fires on a sidebar drag — so it compares the triple
 /// before and after and only rebinds when one of these actually moved;
 /// otherwise each save would rebuild the keymap for nothing (#548).
-pub(crate) fn keybinding_config(cx: &App) -> (Vec<(String, KeybindingOverride)>, String, String) {
+pub(crate) fn keybinding_config(
+    cx: &App,
+) -> (Vec<(String, KeybindingOverride)>, String, String, bool) {
     let cfg = cx.global::<Config>();
     let mut overrides: Vec<(String, KeybindingOverride)> = cfg
         .keybindings
@@ -476,7 +486,12 @@ pub(crate) fn keybinding_config(cx: &App) -> (Vec<(String, KeybindingOverride)>,
     // A HashMap's order is not stable across reloads, and a reordered map is
     // not a changed binding set.
     overrides.sort();
-    (overrides, cfg.keybinding_preset.clone(), cfg.prefix.clone())
+    (
+        overrides,
+        cfg.keybinding_preset.clone(),
+        cfg.prefix.clone(),
+        cfg.picker_ctrl_jk_navigation,
+    )
 }
 
 const INSERT_NEWLINE_DEFAULT: &str = "shift-enter";
@@ -729,7 +744,10 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("CloseOtherTabs", ""),
         ("CloseTabsToTheRight", ""),
         ("CopyWorkingDirectory", ""),
+        ("GoToDirectory", ""),
+        ("InsertPathOrFile", ""),
         ("MarkTabUnread", ""),
+        ("MuteTab", ""),
         ("HibernateTab", ""),
         ("ForkAgentSession", ""),
         ("ForkAgentSessionRight", ""),
@@ -755,6 +773,8 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             "SplitDown",
             per_platform("secondary-shift-d", "secondary-alt-shift-d"),
         ),
+        ("SplitBestFit", ""),
+        ("RevealPaneHeader", ""),
         (
             "FocusNextPane",
             per_platform("secondary-]", "secondary-shift-]"),
@@ -776,6 +796,8 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
             "FocusPaneDown",
             per_platform("secondary-alt-down", "alt-down"),
         ),
+        ("NavigateFocusBack", ""),
+        ("NavigateFocusForward", ""),
         ("ResizePaneLeft", ""),
         ("ResizePaneRight", ""),
         ("ResizePaneUp", ""),
@@ -783,6 +805,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("SwapPaneNext", ""),
         ("SwapPanePrev", ""),
         ("MovePaneToTab", ""),
+        ("NewPipPane", ""),
         ("TogglePanePip", ""),
         ("RestorePanePip", ""),
         ("ParkPane", ""),
@@ -790,6 +813,14 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("OpenScrollbackInEditor", ""),
         ("ClearPaneScreen", ""),
         ("RestartPaneShell", ""),
+        (
+            "JumpToPreviousPrompt",
+            per_platform("secondary-up", "ctrl-shift-up"),
+        ),
+        (
+            "JumpToNextPrompt",
+            per_platform("secondary-down", "ctrl-shift-down"),
+        ),
         // Ctrl+Tab opens the most-recently-used switcher (a quick tap lands
         // on the tab you were just in); these step to the neighbouring tab
         // in strip order with no popup (#867). ⌘⇧] / ⌘⇧[ is iTerm2's and
@@ -815,6 +846,9 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         // swap pair above. No chord ships free enough to spend on both.
         ("MoveTabLeft", ""),
         ("MoveTabRight", ""),
+        ("MoveTabToNewWindow", ""),
+        ("MoveTabToPreviousWorkspace", ""),
+        ("MoveTabToNextWorkspace", ""),
         ("ActivateTab1", per_platform("secondary-1", "alt-1")),
         ("ActivateTab2", per_platform("secondary-2", "alt-2")),
         ("ActivateTab3", per_platform("secondary-3", "alt-3")),
@@ -1141,10 +1175,19 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             CommandGroup::TabsPanes,
             t(L10nKey::CmdCopyWorkingDirectory).to_string(),
         ),
+        "GoToDirectory" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdGoToDirectory).to_string(),
+        ),
+        "InsertPathOrFile" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdInsertPathOrFile).to_string(),
+        ),
         "MarkTabUnread" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdMarkTabAsUnread).to_string(),
         ),
+        "MuteTab" => (CommandGroup::TabsPanes, t(L10nKey::CmdMuteTab).to_string()),
         "HibernateTab" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdHibernateTab).to_string(),
@@ -1161,11 +1204,20 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             CommandGroup::TabsPanes,
             t(L10nKey::CmdSplitDown).to_string(),
         ),
+        "SplitBestFit" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdSplitBestFit).to_string(),
+        ),
+        "RevealPaneHeader" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdRevealPaneHeader).to_string(),
+        ),
         "ToggleMaximizePane" => (CommandGroup::TabsPanes, t(L10nKey::CmdZoomPane).to_string()),
         "MovePaneToTab" => (
             CommandGroup::TabsPanes,
             t(L10nKey::PaneMoveToTab).to_string(),
         ),
+        "NewPipPane" => (CommandGroup::TabsPanes, t(L10nKey::PaneNewPip).to_string()),
         "TogglePanePip" => (
             CommandGroup::TabsPanes,
             t(L10nKey::PaneTogglePip).to_string(),
@@ -1191,6 +1243,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
             CommandGroup::Terminal,
             t(L10nKey::PaneRestartShell).to_string(),
         ),
+        "JumpToPreviousPrompt" => (
+            CommandGroup::Terminal,
+            t(L10nKey::CmdJumpToPreviousPrompt).to_string(),
+        ),
+        "JumpToNextPrompt" => (
+            CommandGroup::Terminal,
+            t(L10nKey::CmdJumpToNextPrompt).to_string(),
+        ),
         "FocusNextPane" => (CommandGroup::TabsPanes, t(L10nKey::CmdNextPane).to_string()),
         "FocusPrevPane" => (
             CommandGroup::TabsPanes,
@@ -1211,6 +1271,14 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "FocusPaneDown" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdFocusPaneDown).to_string(),
+        ),
+        "NavigateFocusBack" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdNavigateFocusBack).to_string(),
+        ),
+        "NavigateFocusForward" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdNavigateFocusForward).to_string(),
         ),
         "ResizePaneLeft" => (
             CommandGroup::TabsPanes,
@@ -1264,6 +1332,18 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "MoveTabRight" => (
             CommandGroup::TabsPanes,
             t(L10nKey::CmdMoveTabRight).to_string(),
+        ),
+        "MoveTabToNewWindow" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToNewWindow).to_string(),
+        ),
+        "MoveTabToPreviousWorkspace" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToPreviousWorkspace).to_string(),
+        ),
+        "MoveTabToNextWorkspace" => (
+            CommandGroup::TabsPanes,
+            t(L10nKey::CmdMoveTabToNextWorkspace).to_string(),
         ),
         "NewWorkspace" => (
             CommandGroup::Workspaces,
@@ -2107,7 +2187,7 @@ fn keystroke_is_valid(s: &str) -> bool {
 
 const DOCUMENT_NAVIGATION_KEY_CONTEXT: &str = "Terminal || Input || DocumentStrip";
 
-fn action_context(action: &str) -> Option<&'static str> {
+pub(crate) fn action_context(action: &str) -> Option<&'static str> {
     match action {
         "FindInTerminal" | "ClearScrollback" | "InsertNewline" | "CopyText" | "PasteText"
         | "ToggleComposer" => Some("Terminal"),
@@ -2115,7 +2195,9 @@ fn action_context(action: &str) -> Option<&'static str> {
         // `alt_screen` is declared by the pane whenever a full-screen program
         // owns the grid, so this binding is simply absent there and Ctrl+V
         // carries on to the PTY as SYN (#677).
-        "AlternatePaste" => Some("Terminal && !alt_screen"),
+        "AlternatePaste" | "JumpToPreviousPrompt" | "JumpToNextPrompt" => {
+            Some("Terminal && !alt_screen")
+        }
         "ScmCommit" | "ScmCommitAmend" => Some("ScmCommit"),
         "EditorGoToSymbol"
         | "EditorNavigateBack"
@@ -2132,6 +2214,234 @@ fn action_context(action: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn action_context_label(action: &str) -> String {
+    action_context(action)
+        .map(str::to_string)
+        .unwrap_or_else(|| t(L10nKey::ShortcutContextGlobal).to_string())
+}
+
+pub(crate) fn is_rebindable_action(action: &str) -> bool {
+    default_bindings().iter().any(|(a, _)| *a == action)
+}
+
+fn is_function_key(key: &str) -> bool {
+    let Some(num) = key.strip_prefix('f') else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn normalize_chord_token(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut expanded = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '⌘' => expanded.push_str("cmd-"),
+            '⌃' => expanded.push_str("ctrl-"),
+            '⌥' => expanded.push_str("alt-"),
+            '⇧' => expanded.push_str("shift-"),
+            other => expanded.push(other),
+        }
+    }
+    // Split on `+` or `-` separators while preserving a trailing `+` or `-` key
+    // (e.g. `cmd++` or `ctrl--` or `secondary-+`).
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = expanded.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '+' || ch == '-') && !current.is_empty() {
+            parts.push(std::mem::take(&mut current));
+            // If the very next char is the end of the string, or another separator
+            // immediately followed by end of string, that trailing char is the key.
+            if i + 1 == chars.len() - 1 && (chars[i + 1] == '+' || chars[i + 1] == '-') {
+                parts.push(chars[i + 1].to_string());
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += 1;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let key_raw = parts.pop()?;
+    let mut out: Vec<String> = Vec::with_capacity(parts.len() + 1);
+    for part in parts {
+        let m = match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" => "cmd",
+            "ctrl" | "control" => "ctrl",
+            "alt" | "opt" | "option" => "alt",
+            "shift" => "shift",
+            "secondary" => "secondary",
+            "fn" | "function" => "fn",
+            _ => return None,
+        };
+        out.push(m.to_string());
+    }
+    let key = match key_raw.to_ascii_lowercase().as_str() {
+        "return" | "↵" => "enter".to_string(),
+        "esc" | "⎋" => "escape".to_string(),
+        "del" => "delete".to_string(),
+        "bs" | "⌫" => "backspace".to_string(),
+        "⇥" => "tab".to_string(),
+        "pgup" => "pageup".to_string(),
+        "pgdn" | "pgdown" => "pagedown".to_string(),
+        "↑" => "up".to_string(),
+        "↓" => "down".to_string(),
+        "←" => "left".to_string(),
+        "→" => "right".to_string(),
+        other => other.to_string(),
+    };
+    out.push(key);
+    Some(out.join("-"))
+}
+
+/// Parses a Shortcuts search query as a key combination (e.g. `cmd+k`,
+/// `ctrl+shift+t`, `secondary-enter`, `⌘K`, `ctrl+b x`, `f11`).
+///
+/// Plain words without modifiers (such as `"tab"` or `"split"`) return `None`
+/// so action-name search keeps working as expected.
+pub(crate) fn parse_key_search_query(query: &str, os: gpui_kit::OperatingSystem) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized = Vec::new();
+    let mut has_combo_signal = false;
+    for token in trimmed.split_whitespace() {
+        let norm = normalize_chord_token(token)?;
+        let ks = Keystroke::parse_with_os(&norm, os).ok()?;
+        if ks.modifiers.modified() || is_function_key(&ks.key) {
+            has_combo_signal = true;
+        }
+        normalized.push(norm);
+    }
+    if !has_combo_signal || normalized.is_empty() {
+        return None;
+    }
+    Some(normalized.join(" "))
+}
+
+fn parse_chord_sequence(spec: &str, os: gpui_kit::OperatingSystem) -> Option<Vec<Keystroke>> {
+    let mut seq = Vec::new();
+    for tok in spec.split_whitespace() {
+        seq.push(Keystroke::parse_with_os(tok, os).ok()?);
+    }
+    (!seq.is_empty()).then_some(seq)
+}
+
+fn sequences_equal(a: &[Keystroke], b: &[Keystroke]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.key == y.key && x.modifiers == y.modifiers)
+}
+
+pub(crate) fn keystrokes_match(a: &str, b: &str, os: gpui_kit::OperatingSystem) -> bool {
+    if same_chord(a, b) {
+        return true;
+    }
+    let variants_a = [Some(a.to_string()), folded_spec(a)];
+    let variants_b = [Some(b.to_string()), folded_spec(b)];
+    for va in variants_a.into_iter().flatten() {
+        let Some(sa) = parse_chord_sequence(&va, os) else {
+            continue;
+        };
+        for vb in variants_b.iter().flatten() {
+            let Some(sb) = parse_chord_sequence(vb, os) else {
+                continue;
+            };
+            if sequences_equal(&sa, &sb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyLookupMatch {
+    pub(crate) action: String,
+    pub(crate) spec: String,
+    pub(crate) context: Option<&'static str>,
+    pub(crate) winning: bool,
+}
+
+fn context_specificity(context: Option<&str>) -> u8 {
+    match context {
+        None => 0,
+        Some(c) if c.contains("&&") => 3,
+        Some(c) if c.contains("||") => 1,
+        Some(_) => 2,
+    }
+}
+
+/// If `query` parses as a key combination, returns the normalized key spec and
+/// every bound command matching it, ordered by effective precedence (highest
+/// first) with the winning binding marked `winning = true`.
+pub(crate) fn lookup_bindings_by_key(
+    query: &str,
+    cx: &App,
+) -> Option<(String, Vec<KeyLookupMatch>)> {
+    let os = cx.platform_info().os;
+    let normalized = parse_key_search_query(query, os)?;
+
+    // Mirror `action_bindings` installation order: extra defaults first, then
+    // `effective_bindings` (shipped defaults, then user-configured overrides).
+    // Later entries have higher precedence within the same context.
+    let installed: Vec<(String, String)> = extra_bindings(cx)
+        .into_iter()
+        .chain(effective_bindings(cx))
+        .collect();
+
+    let mut best_per_action: std::collections::HashMap<String, (usize, String)> =
+        std::collections::HashMap::new();
+    for (order, (action, spec)) in installed.into_iter().enumerate() {
+        if spec.is_empty() || !keystrokes_match(&spec, &normalized, os) {
+            continue;
+        }
+        best_per_action.insert(action, (order, spec));
+    }
+
+    let mut ranked: Vec<(u8, usize, KeyLookupMatch)> = best_per_action
+        .into_iter()
+        .map(|(action, (order, spec))| {
+            let context = action_context(&action);
+            let spec_rank = context_specificity(context);
+            (
+                spec_rank,
+                order,
+                KeyLookupMatch {
+                    action,
+                    spec,
+                    context,
+                    winning: false,
+                },
+            )
+        })
+        .collect();
+
+    // Higher context specificity wins; within the same specificity, later
+    // installation order (e.g. user override over shipped default) wins.
+    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+
+    let mut matches: Vec<KeyLookupMatch> = ranked.into_iter().map(|(_, _, m)| m).collect();
+    if let Some(first) = matches.first_mut() {
+        first.winning = true;
+    }
+    Some((normalized, matches))
 }
 
 fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
@@ -2153,7 +2463,10 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "CloseOtherTabs" => load_binding(keystroke, CloseOtherTabs, None, cx),
         "CloseTabsToTheRight" => load_binding(keystroke, CloseTabsToTheRight, None, cx),
         "CopyWorkingDirectory" => load_binding(keystroke, CopyWorkingDirectory, None, cx),
+        "GoToDirectory" => load_binding(keystroke, GoToDirectory, None, cx),
+        "InsertPathOrFile" => load_binding(keystroke, InsertPathOrFile, None, cx),
         "MarkTabUnread" => load_binding(keystroke, MarkTabUnread, None, cx),
+        "MuteTab" => load_binding(keystroke, MuteTab, None, cx),
         "HibernateTab" => load_binding(keystroke, HibernateTab, None, cx),
         "ForkAgentSession" => load_binding(keystroke, ForkAgentSession, None, cx),
         "ForkAgentSessionRight" => load_binding(keystroke, ForkAgentSessionRight, None, cx),
@@ -2167,7 +2480,10 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         }
         "SplitRight" => load_binding(keystroke, SplitRight, None, cx),
         "SplitDown" => load_binding(keystroke, SplitDown, None, cx),
+        "SplitBestFit" => load_binding(keystroke, SplitBestFit, None, cx),
+        "RevealPaneHeader" => load_binding(keystroke, RevealPaneHeader, None, cx),
         "MovePaneToTab" => load_binding(keystroke, MovePaneToTab, None, cx),
+        "NewPipPane" => load_binding(keystroke, NewPipPane, None, cx),
         "TogglePanePip" => load_binding(keystroke, TogglePanePip, None, cx),
         "RestorePanePip" => load_binding(keystroke, RestorePanePip, None, cx),
         "ParkPane" => load_binding(keystroke, ParkPane, None, cx),
@@ -2175,12 +2491,18 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "OpenScrollbackInEditor" => load_binding(keystroke, OpenScrollbackInEditor, None, cx),
         "ClearPaneScreen" => load_binding(keystroke, ClearPaneScreen, None, cx),
         "RestartPaneShell" => load_binding(keystroke, RestartPaneShell, None, cx),
+        "JumpToPreviousPrompt" => {
+            load_binding(keystroke, JumpToPreviousPrompt, action_context(action), cx)
+        }
+        "JumpToNextPrompt" => load_binding(keystroke, JumpToNextPrompt, action_context(action), cx),
         "FocusNextPane" => load_binding(keystroke, FocusNextPane, None, cx),
         "FocusPrevPane" => load_binding(keystroke, FocusPrevPane, None, cx),
         "FocusPaneLeft" => load_binding(keystroke, FocusPaneLeft, None, cx),
         "FocusPaneRight" => load_binding(keystroke, FocusPaneRight, None, cx),
         "FocusPaneUp" => load_binding(keystroke, FocusPaneUp, None, cx),
         "FocusPaneDown" => load_binding(keystroke, FocusPaneDown, None, cx),
+        "NavigateFocusBack" => load_binding(keystroke, NavigateFocusBack, None, cx),
+        "NavigateFocusForward" => load_binding(keystroke, NavigateFocusForward, None, cx),
         "ResizePaneLeft" => load_binding(keystroke, ResizePaneLeft, None, cx),
         "ResizePaneRight" => load_binding(keystroke, ResizePaneRight, None, cx),
         "ResizePaneUp" => load_binding(keystroke, ResizePaneUp, None, cx),
@@ -2196,6 +2518,11 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "SelectPrevTab" => load_binding(keystroke, SelectPrevTab, None, cx),
         "MoveTabLeft" => load_binding(keystroke, MoveTabLeft, None, cx),
         "MoveTabRight" => load_binding(keystroke, MoveTabRight, None, cx),
+        "MoveTabToNewWindow" => load_binding(keystroke, MoveTabToNewWindow, None, cx),
+        "MoveTabToPreviousWorkspace" => {
+            load_binding(keystroke, MoveTabToPreviousWorkspace, None, cx)
+        }
+        "MoveTabToNextWorkspace" => load_binding(keystroke, MoveTabToNextWorkspace, None, cx),
         "ActivateTab1" => load_binding(keystroke, ActivateTab1, None, cx),
         "ActivateTab2" => load_binding(keystroke, ActivateTab2, None, cx),
         "ActivateTab3" => load_binding(keystroke, ActivateTab3, None, cx),
@@ -3956,6 +4283,60 @@ mod gpui_tests {
                 Some(&ToggleSwitcher::name_for_type()),
                 "a terminal still opens the switcher"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn popup_menu_ctrl_jk_bindings_follow_picker_ctrl_jk_navigation(cx: &mut TestAppContext) {
+        use gpui_kit::Action as _;
+        use gpui_kit::KeyContext;
+        use gpui_kit::base::actions::{SelectDown, SelectUp};
+
+        cx.update(|cx| {
+            cx.set_global(Config::default());
+            init(cx);
+
+            let popup_ctx = vec![KeyContext::parse("PopupMenu").unwrap()];
+            let term_ctx = vec![KeyContext::parse("Terminal").unwrap()];
+            let ctrl_j = [Keystroke::parse("ctrl-j").unwrap()];
+            let ctrl_k = [Keystroke::parse("ctrl-k").unwrap()];
+
+            let actions_for =
+                |cx: &App, ks: &[Keystroke], ctx: &[KeyContext]| -> Vec<&'static str> {
+                    cx.key_bindings()
+                        .borrow()
+                        .bindings_for_input(ks, ctx)
+                        .0
+                        .into_iter()
+                        .map(|b| b.action().name())
+                        .collect()
+                };
+
+            // Default OFF: PopupMenu has no Ctrl+J / Ctrl+K selection bindings.
+            assert!(!actions_for(cx, &ctrl_j, &popup_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &popup_ctx).contains(&SelectUp::name_for_type()));
+
+            // Enabled ON + rebind: PopupMenu gets SelectDown / SelectUp; Terminal stays untouched.
+            let before = keybinding_config(cx);
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = true;
+            assert_ne!(keybinding_config(cx), before);
+            rebind(cx);
+            assert_eq!(
+                actions_for(cx, &ctrl_j, &popup_ctx).first(),
+                Some(&SelectDown::name_for_type())
+            );
+            assert_eq!(
+                actions_for(cx, &ctrl_k, &popup_ctx).first(),
+                Some(&SelectUp::name_for_type())
+            );
+            assert!(!actions_for(cx, &ctrl_j, &term_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &term_ctx).contains(&SelectUp::name_for_type()));
+
+            // Toggled back OFF + rebind: PopupMenu drops SelectDown / SelectUp.
+            cx.global_mut::<Config>().picker_ctrl_jk_navigation = false;
+            rebind(cx);
+            assert!(!actions_for(cx, &ctrl_j, &popup_ctx).contains(&SelectDown::name_for_type()));
+            assert!(!actions_for(cx, &ctrl_k, &popup_ctx).contains(&SelectUp::name_for_type()));
         });
     }
 }

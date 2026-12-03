@@ -26,7 +26,10 @@ pub enum CommandKind {
     CloseWindow,
     SplitRight,
     SplitDown,
+    SplitBestFit,
+    RevealPaneHeader,
     MovePaneToTab,
+    NewPipPane,
     TogglePanePip,
     RestorePanePip,
     ParkPane,
@@ -34,6 +37,8 @@ pub enum CommandKind {
     OpenScrollbackInEditor,
     ClearPaneScreen,
     RestartPaneShell,
+    JumpToPreviousPrompt,
+    JumpToNextPrompt,
     ClosePane,
     RenameTab,
     NewWorktreeTab,
@@ -42,7 +47,10 @@ pub enum CommandKind {
     CloseOtherTabs,
     CloseTabsToTheRight,
     CopyWorkingDirectory,
+    GoToDirectory,
+    InsertPathOrFile,
     MarkTabUnread,
+    MuteTab,
     HibernateTab,
     ForkAgentSession,
     CopyAgentSessionId,
@@ -56,6 +64,8 @@ pub enum CommandKind {
     FocusPaneRight,
     FocusPaneUp,
     FocusPaneDown,
+    NavigateFocusBack,
+    NavigateFocusForward,
     ResizePaneLeft,
     ResizePaneRight,
     ResizePaneUp,
@@ -67,6 +77,9 @@ pub enum CommandKind {
     FocusTerminalTabNavigation,
     MoveTabLeft,
     MoveTabRight,
+    MoveTabToNewWindow,
+    MoveTabToPreviousWorkspace,
+    MoveTabToNextWorkspace,
     ToggleMaximizePane,
     ToggleFullscreen,
     ToggleLeftPanel,
@@ -227,7 +240,10 @@ impl CommandKind {
             CloseWindow => "close-window",
             SplitRight => "split-right",
             SplitDown => "split-down",
+            SplitBestFit => "split-best-fit",
+            RevealPaneHeader => "reveal-pane-header",
             MovePaneToTab => "move-pane-to-tab",
+            NewPipPane => "new-pip-pane",
             TogglePanePip => "toggle-pane-pip",
             RestorePanePip => "restore-pane-pip",
             ParkPane => "park-pane",
@@ -235,6 +251,8 @@ impl CommandKind {
             OpenScrollbackInEditor => "open-scrollback-in-editor",
             ClearPaneScreen => "clear-pane-screen",
             RestartPaneShell => "restart-pane-shell",
+            JumpToPreviousPrompt => "jump-to-previous-prompt",
+            JumpToNextPrompt => "jump-to-next-prompt",
             ClosePane => "close-pane",
             RenameTab => "rename-tab",
             NewWorktreeTab => "new-worktree-tab",
@@ -243,7 +261,10 @@ impl CommandKind {
             CloseOtherTabs => "close-other-tabs",
             CloseTabsToTheRight => "close-tabs-right",
             CopyWorkingDirectory => "copy-cwd",
+            GoToDirectory => "go-to-directory",
+            InsertPathOrFile => "insert-path-or-file",
             MarkTabUnread => "mark-tab-unread",
+            MuteTab => "mute-tab",
             HibernateTab => "hibernate-tab",
             ForkAgentSession => "fork-agent-session",
             CopyAgentSessionId => "copy-agent-session-id",
@@ -256,6 +277,8 @@ impl CommandKind {
             FocusPaneRight => "focus-pane-right",
             FocusPaneUp => "focus-pane-up",
             FocusPaneDown => "focus-pane-down",
+            NavigateFocusBack => "navigate-focus-back",
+            NavigateFocusForward => "navigate-focus-forward",
             ResizePaneLeft => "resize-pane-left",
             ResizePaneRight => "resize-pane-right",
             ResizePaneUp => "resize-pane-up",
@@ -267,6 +290,9 @@ impl CommandKind {
             FocusTerminalTabNavigation => "focus-terminal-tabs",
             MoveTabLeft => "move-tab-left",
             MoveTabRight => "move-tab-right",
+            MoveTabToNewWindow => "move-tab-to-new-window",
+            MoveTabToPreviousWorkspace => "move-tab-to-previous-workspace",
+            MoveTabToNextWorkspace => "move-tab-to-next-workspace",
             ToggleMaximizePane => "zoom-pane",
             ToggleFullscreen => "full-screen",
             ToggleLeftPanel => "left-sidebar",
@@ -367,26 +393,12 @@ impl CommandKind {
         })
     }
 
-    pub(crate) fn key_spec(&self, cx: &App) -> Option<String> {
+    /// The keymap action name that owns this command's configurable shortcut,
+    /// when this row corresponds to a rebindable action in `ui::keymap`.
+    pub(crate) fn keymap_action(&self) -> Option<&'static str> {
         use CommandKind::*;
-        let inline =
-            |spec: &str| -> Option<String> { cfg!(target_os = "macos").then(|| spec.to_string()) };
-        match self {
-            CopyText => return inline("secondary-c"),
-            CutText => return inline("secondary-x"),
-            PasteText => return inline("secondary-v"),
-            SelectAllText => return inline("secondary-a"),
-            // A fixed `CodeEditor` binding, not one of the keymap's slots.
-            EditorJoinLines => return inline("ctrl-j"),
-            LaunchAgent(agent) => {
-                return crate::ui::keymap::effective_key(
-                    crate::ui::agent_launch::launch_action_name(*agent),
-                    cx,
-                );
-            }
-            _ => {}
-        }
         let action = match self {
+            LaunchAgent(agent) => crate::ui::agent_launch::launch_action_name(*agent),
             NewTab => "NewTab",
             NewWorkspace => "NewWorkspace",
             RenameWorkspace => "RenameWorkspace",
@@ -396,7 +408,10 @@ impl CommandKind {
             CloseWindow => "CloseWindow",
             SplitRight => "SplitRight",
             SplitDown => "SplitDown",
+            SplitBestFit => "SplitBestFit",
+            RevealPaneHeader => "RevealPaneHeader",
             MovePaneToTab => "MovePaneToTab",
+            NewPipPane => "NewPipPane",
             TogglePanePip => "TogglePanePip",
             RestorePanePip => "RestorePanePip",
             ParkPane => "ParkPane",
@@ -404,13 +419,18 @@ impl CommandKind {
             OpenScrollbackInEditor => "OpenScrollbackInEditor",
             ClearPaneScreen => "ClearPaneScreen",
             RestartPaneShell => "RestartPaneShell",
+            JumpToPreviousPrompt => "JumpToPreviousPrompt",
+            JumpToNextPrompt => "JumpToNextPrompt",
             ClosePane => "CloseActiveTab",
             RenameTab => "RenameTab",
             NewWorktreeTab => "NewWorktreeTab",
             CloseOtherTabs => "CloseOtherTabs",
             CloseTabsToTheRight => "CloseTabsToTheRight",
             CopyWorkingDirectory => "CopyWorkingDirectory",
+            GoToDirectory => "GoToDirectory",
+            InsertPathOrFile => "InsertPathOrFile",
             MarkTabUnread => "MarkTabUnread",
+            MuteTab => "MuteTab",
             HibernateTab => "HibernateTab",
             ForkAgentSession => "ForkAgentSession",
             CopyAgentSessionId => "CopyAgentSessionId",
@@ -423,6 +443,8 @@ impl CommandKind {
             FocusPaneRight => "FocusPaneRight",
             FocusPaneUp => "FocusPaneUp",
             FocusPaneDown => "FocusPaneDown",
+            NavigateFocusBack => "NavigateFocusBack",
+            NavigateFocusForward => "NavigateFocusForward",
             ResizePaneLeft => "ResizePaneLeft",
             ResizePaneRight => "ResizePaneRight",
             ResizePaneUp => "ResizePaneUp",
@@ -436,6 +458,9 @@ impl CommandKind {
             FocusTerminalTabNavigation => "FocusTerminalTabNavigation",
             MoveTabLeft => "MoveTabLeft",
             MoveTabRight => "MoveTabRight",
+            MoveTabToNewWindow => "MoveTabToNewWindow",
+            MoveTabToPreviousWorkspace => "MoveTabToPreviousWorkspace",
+            MoveTabToNextWorkspace => "MoveTabToNextWorkspace",
             ToggleMaximizePane => "ToggleMaximizePane",
             ToggleFullscreen => "ToggleFullscreen",
             ToggleLeftPanel => "ToggleLeftPanel",
@@ -481,7 +506,6 @@ impl CommandKind {
             EditorTransformLowercase => "EditorTransformLowercase",
             EditorTransformTitleCase => "EditorTransformTitleCase",
             EditorTrimTrailingWhitespace => "EditorTrimTrailingWhitespace",
-            EditorJoinLines => "EditorJoinLines",
             EditorRemoveSurroundingBrackets => "EditorRemoveSurroundingBrackets",
             EditorGoToSymbol => "EditorGoToSymbol",
             EditorToggleWorkspaceLsp => "EditorToggleWorkspaceLsp",
@@ -506,10 +530,11 @@ impl CommandKind {
             OpenBranchPicker => "ScmCheckoutBranch",
             ToggleDiffViewMode => "ToggleDiffViewMode",
             QuickOpenFile => "QuickOpenFile",
-            CopyText
-            | CutText
-            | PasteText
+            CopyText => "CopyText",
+            PasteText => "PasteText",
+            CutText
             | SelectAllText
+            | EditorJoinLines
             | SendSelectionToAgent
             | SendGitDiffToAgent
             | NewGroup
@@ -534,9 +559,25 @@ impl CommandKind {
             | OpenShell(_)
             | SaveSshSessionAsHost
             | QuickConnect(_)
-            | SaveQuickConnect(_)
-            | LaunchAgent(_) => return None,
+            | SaveQuickConnect(_) => return None,
         };
+        crate::ui::keymap::is_rebindable_action(action).then_some(action)
+    }
+
+    pub(crate) fn key_spec(&self, cx: &App) -> Option<String> {
+        use CommandKind::*;
+        let inline =
+            |spec: &str| -> Option<String> { cfg!(target_os = "macos").then(|| spec.to_string()) };
+        match self {
+            CopyText if cfg!(target_os = "macos") => return inline("secondary-c"),
+            CutText => return inline("secondary-x"),
+            PasteText if cfg!(target_os = "macos") => return inline("secondary-v"),
+            SelectAllText => return inline("secondary-a"),
+            // A fixed `CodeEditor` binding, not one of the keymap's slots.
+            EditorJoinLines => return inline("ctrl-j"),
+            _ => {}
+        }
+        let action = self.keymap_action()?;
         crate::ui::keymap::effective_key(action, cx)
     }
 }
@@ -699,6 +740,8 @@ impl Item {
             Item::localized(L10nKey::CmdRenameTab, RenameTab),
             Item::localized(L10nKey::CmdSplitRight, SplitRight),
             Item::localized(L10nKey::CmdSplitDown, SplitDown),
+            Item::localized(L10nKey::CmdSplitBestFit, SplitBestFit),
+            Item::localized(L10nKey::CmdRevealPaneHeader, RevealPaneHeader),
             Item::localized(L10nKey::CmdZoomPane, ToggleMaximizePane),
             Item::localized(L10nKey::PaneMoveToTab, MovePaneToTab),
             Item::localized(L10nKey::CmdNextPane, NextPane),
@@ -707,6 +750,8 @@ impl Item {
             Item::localized(L10nKey::CmdFocusPaneRight, FocusPaneRight),
             Item::localized(L10nKey::CmdFocusPaneUp, FocusPaneUp),
             Item::localized(L10nKey::CmdFocusPaneDown, FocusPaneDown),
+            Item::localized(L10nKey::CmdNavigateFocusBack, NavigateFocusBack),
+            Item::localized(L10nKey::CmdNavigateFocusForward, NavigateFocusForward),
             Item::localized(L10nKey::CmdResizePaneLeft, ResizePaneLeft),
             Item::localized(L10nKey::CmdResizePaneRight, ResizePaneRight),
             Item::localized(L10nKey::CmdResizePaneUp, ResizePaneUp),
@@ -718,12 +763,23 @@ impl Item {
             Item::localized(L10nKey::CmdFocusTerminalTabs, FocusTerminalTabNavigation),
             Item::localized(L10nKey::CmdMoveTabLeft, MoveTabLeft),
             Item::localized(L10nKey::CmdMoveTabRight, MoveTabRight),
+            Item::localized(L10nKey::CmdMoveTabToNewWindow, MoveTabToNewWindow),
+            Item::localized(
+                L10nKey::CmdMoveTabToPreviousWorkspace,
+                MoveTabToPreviousWorkspace,
+            ),
+            Item::localized(L10nKey::CmdMoveTabToNextWorkspace, MoveTabToNextWorkspace),
             Item::localized(L10nKey::CmdCopyWorkingDirectory, CopyWorkingDirectory),
+            Item::localized(L10nKey::CmdGoToDirectory, GoToDirectory)
+                .with_subtitle(t(L10nKey::CmdGoToDirectorySubtitle)),
+            Item::localized(L10nKey::CmdInsertPathOrFile, InsertPathOrFile)
+                .with_subtitle(t(L10nKey::CmdInsertPathOrFileSubtitle)),
             Item::localized(L10nKey::CmdCopySessionId, CopyAgentSessionId)
                 .with_subtitle(t(L10nKey::CmdCopySessionIdSubtitle)),
             Item::localized(L10nKey::CmdForkSession, ForkAgentSession)
                 .with_subtitle(t(L10nKey::CmdForkSessionSubtitle)),
             Item::localized(L10nKey::CmdMarkTabAsUnread, MarkTabUnread),
+            Item::localized(L10nKey::CmdMuteTab, MuteTab),
             Item::localized(L10nKey::CmdHibernateTab, HibernateTab)
                 .with_subtitle(t(L10nKey::CmdHibernateTabSubtitle)),
             Item::localized(L10nKey::CmdClosePaneTab, ClosePane),
@@ -831,6 +887,7 @@ impl Item {
         ];
 
         let terminal = [
+            Item::localized(L10nKey::PaneNewPip, NewPipPane),
             Item::localized(L10nKey::PaneTogglePip, TogglePanePip),
             Item::localized(L10nKey::PaneRestorePip, RestorePanePip),
             Item::localized(L10nKey::PanePark, ParkPane),
@@ -839,6 +896,8 @@ impl Item {
             Item::localized(L10nKey::PaneClearScreen, ClearPaneScreen),
             Item::localized(L10nKey::PaneOpenScrollback, OpenScrollbackInEditor),
             Item::localized(L10nKey::PaneRestartShell, RestartPaneShell),
+            Item::localized(L10nKey::CmdJumpToPreviousPrompt, JumpToPreviousPrompt),
+            Item::localized(L10nKey::CmdJumpToNextPrompt, JumpToNextPrompt),
             Item::localized(L10nKey::CmdFindInTerminal, FindInTerminal),
             Item::localized(L10nKey::CmdToggleComposer, ToggleComposer),
             Item::localized(L10nKey::CmdFindNext, FindNext),

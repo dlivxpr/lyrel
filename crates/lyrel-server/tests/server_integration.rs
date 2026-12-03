@@ -25,14 +25,20 @@ mod daemon_stop;
 mod handoff;
 #[path = "suite/host_metrics.rs"]
 mod host_metrics;
+#[path = "suite/joint_handoffs.rs"]
+mod joint_handoffs;
 #[path = "suite/machine_tree.rs"]
 mod machine_tree;
+#[path = "suite/multi_client.rs"]
+mod multi_client;
 #[path = "suite/native_ssh_capabilities.rs"]
 pub mod native_ssh_capabilities;
 #[path = "suite/pane_history.rs"]
 mod pane_history;
 #[path = "suite/pane_send_input.rs"]
 mod pane_send_input;
+#[path = "suite/program_resume.rs"]
+mod program_resume;
 #[path = "suite/program_status.rs"]
 mod program_status;
 #[cfg(unix)]
@@ -50,3 +56,7 @@ mod routed_pane;
 mod scrollback_restore;
 #[path = "suite/stdio_conformance.rs"]
 mod stdio_conformance;
+#[path = "suite/undo_close.rs"]
+mod undo_close;
+#[path = "suite/viewport_attach.rs"]
+mod viewport_attach;

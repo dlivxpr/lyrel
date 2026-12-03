@@ -176,10 +176,41 @@ pub(super) fn spawn_exit_monitor(
     shutting_down: Arc<AtomicBool>,
     death: Arc<DeathReporter>,
 ) {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWaitEx,
+        WT_EXECUTELONGFUNCTION, WT_EXECUTEONLYONCE, WaitForSingleObject,
     };
+
+    struct ExitWaitContext {
+        process_handle: isize,
+        wait_handle: Mutex<isize>,
+        master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+        state: Arc<Mutex<PaneState>>,
+        shutting_down: Arc<AtomicBool>,
+        death: Arc<DeathReporter>,
+    }
+
+    unsafe extern "system" fn on_process_exit(param: *mut c_void, _timed_out: bool) {
+        let ctx = unsafe { Box::from_raw(param as *mut ExitWaitContext) };
+        let wait_handle = *ctx.wait_handle.lock().unwrap();
+        if wait_handle != 0 {
+            unsafe {
+                UnregisterWaitEx(wait_handle as HANDLE, std::ptr::null_mut());
+            }
+        }
+        unsafe {
+            CloseHandle(ctx.process_handle as HANDLE);
+        }
+        drain_then_report(
+            ctx.master,
+            ctx.state,
+            ctx.shutting_down,
+            ctx.death,
+            EXIT_DRAIN_WINDOW,
+        );
+    }
 
     let Some(pid) = shell_pid else { return };
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
@@ -195,16 +226,57 @@ pub(super) fn spawn_exit_monitor(
             .expect("spawn daemon pane exit fallback thread");
         return;
     }
-    let handle = handle as isize;
+
+    let ctx = Box::new(ExitWaitContext {
+        process_handle: handle as isize,
+        wait_handle: Mutex::new(0),
+        master: master.clone(),
+        state: state.clone(),
+        shutting_down: shutting_down.clone(),
+        death: death.clone(),
+    });
+    let ctx_ptr = Box::into_raw(ctx);
+    let mut wait_handle: HANDLE = std::ptr::null_mut();
+    // Hold the wait_handle mutex across RegisterWaitForSingleObject so an
+    // immediate callback on another thread observes the populated wait_handle.
+    let registered = unsafe {
+        let mut guard = (*ctx_ptr).wait_handle.lock().unwrap();
+        let ok = RegisterWaitForSingleObject(
+            &mut wait_handle,
+            handle,
+            Some(on_process_exit),
+            ctx_ptr.cast(),
+            INFINITE,
+            WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION,
+        ) != 0;
+        if ok {
+            *guard = wait_handle as isize;
+        }
+        ok
+    };
+    if registered {
+        return;
+    }
+
+    // Fallback if thread-pool registration fails: drop the leaked context and
+    // watch on a dedicated thread as before.
+    let ctx = unsafe { Box::from_raw(ctx_ptr) };
+    let handle = ctx.process_handle;
     std::thread::Builder::new()
         .name("lyrel-daemon-pane-exit-monitor".to_string())
         .spawn(move || {
-            let handle = handle as windows_sys::Win32::Foundation::HANDLE;
+            let handle = handle as HANDLE;
             unsafe {
                 WaitForSingleObject(handle, INFINITE);
                 CloseHandle(handle);
             }
-            drain_then_report(master, state, shutting_down, death, EXIT_DRAIN_WINDOW);
+            drain_then_report(
+                ctx.master,
+                ctx.state,
+                ctx.shutting_down,
+                ctx.death,
+                EXIT_DRAIN_WINDOW,
+            );
         })
         .expect("spawn daemon pane exit monitor thread");
 }

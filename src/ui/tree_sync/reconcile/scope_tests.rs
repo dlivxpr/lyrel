@@ -101,6 +101,7 @@ fn an_additive_diff_never_closes_tabs_the_window_has_not_seen() {
             at: Some(2),
             pane: seed(9),
             tab: Some(fresh),
+            focus: true,
         }],
         "appended after the tabs it has not seen; nothing closed or moved"
     );

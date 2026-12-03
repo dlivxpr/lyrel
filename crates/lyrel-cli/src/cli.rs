@@ -167,6 +167,56 @@ pub enum Command {
 
     #[command(subcommand, about = "The lyrel-server process on this machine")]
     Server(ServerCmd),
+
+    #[command(
+        subcommand,
+        about = "Install, inspect, show, or remove the embedded Lyrel usage guide"
+    )]
+    Skill(SkillCmd),
+
+    #[command(
+        about = "Copy files bidirectionally between this machine and remote machines via the daemon/Host",
+        long_about = "Copy one or more files between local paths and `<machine>:<path>` endpoints.\n\n\
+                      Preflight validates every source and destination before the first write: if any\n\
+                      target conflicts (for example, a directory of the same name), no target is\n\
+                      modified and `lyrel cp` exits non-zero naming the conflicting path.\n\n\
+                      Each file is staged in a temporary file and atomically replaced on commit.\n\
+                      On interruption or disconnect, per-file outcomes (`completed`, `failed`,\n\
+                      `not_started`, `result_unknown`) are reported. When a commit acknowledgement\n\
+                      is lost (`result_unknown`), `lyrel cp` verifies the destination after reconnect\n\
+                      before deciding whether to retransmit."
+    )]
+    Cp(CpArgs),
+
+    #[command(
+        subcommand,
+        about = "Open or share forwarded and listening ports, or hand off HTTP(S) URLs to the desktop browser"
+    )]
+    Forward(ForwardCmd),
+}
+
+#[derive(Debug, Args)]
+pub struct CpArgs {
+    #[arg(
+        short = 'n',
+        long,
+        help = "Fail preflight if any destination file already exists instead of replacing it"
+    )]
+    pub no_clobber: bool,
+
+    #[arg(
+        long,
+        help = "When a commit acknowledgement is lost (`result_unknown`), verify after reconnect without automatically retransmitting"
+    )]
+    pub no_retry_unknown: bool,
+
+    #[arg(
+        required = true,
+        num_args = 2..,
+        value_name = "PATH",
+        help = "One or more source paths followed by the destination path (`<path>` or `<machine>:<path>`)"
+    )]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -184,6 +234,27 @@ pub struct RunArgs {
                 filed into; defaults to $LYREL_WS inside a lyrel shell"
     )]
     pub ws: Option<String>,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        help = "Move keyboard focus to the new pane in an attached GUI (default: false)"
+    )]
+    pub focus: bool,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help = "Wait for the command to exit and pass through its exit code; pass --wait=false \
+                to return the pane ID immediately while the command keeps running"
+    )]
+    pub wait: bool,
 
     #[arg(
         last = true,
@@ -269,6 +340,16 @@ pub struct SplitArgs {
         help = "Share kept by the existing pane"
     )]
     pub ratio: f32,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        help = "Move keyboard focus to the new pane in an attached GUI (default: false)"
+    )]
+    pub focus: bool,
 }
 
 #[derive(Debug, Args)]
@@ -523,7 +604,7 @@ pub enum WsCmd {
         name: String,
     },
 
-    #[command(about = "End the shells, keep the layout (not implemented yet)")]
+    #[command(about = "End the shells in a workspace, keeping its layout")]
     Stop {
         #[arg(value_name = "WORKSPACE")]
         ws: String,
@@ -580,6 +661,16 @@ pub enum TabCmd {
                     the one the pane was spawned for"
         )]
         pane: Option<String>,
+
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            default_value_t = false,
+            action = clap::ArgAction::Set,
+            help = "Move keyboard focus to the new tab in an attached GUI (default: false)"
+        )]
+        focus: bool,
     },
 
     #[command(about = "Close a tab and every pane in it")]
@@ -736,13 +827,13 @@ pub enum MachineCmd {
     #[command(about = "This machine and every linked remote")]
     Ls,
 
-    #[command(about = "Open a link to a machine from an SSH profile (not implemented yet)")]
+    #[command(about = "Open a link to a machine from an SSH profile")]
     Connect {
         #[arg(value_name = "PROFILE")]
         profile: String,
     },
 
-    #[command(about = "Drop the link; the remote server keeps running (not implemented yet)")]
+    #[command(about = "Drop the link; the remote server keeps running")]
     Disconnect {
         #[arg(value_name = "MACHINE")]
         machine: String,
@@ -768,6 +859,176 @@ pub enum ServerCmd {
 
     #[command(about = "Tail the server log")]
     Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SkillAgent {
+    Omp,
+    Kimi,
+    Pi,
+    Opencode,
+    Hermes,
+    Antigravity,
+}
+
+impl SkillAgent {
+    pub fn into_hook_agent(self) -> lyrel_protocol::core::agent_hooks::HookAgent {
+        use lyrel_protocol::core::agent_hooks::HookAgent;
+        match self {
+            SkillAgent::Omp => HookAgent::OhMyPi,
+            SkillAgent::Kimi => HookAgent::Kimi,
+            SkillAgent::Pi => HookAgent::Pi,
+            SkillAgent::Opencode => HookAgent::OpenCode,
+            SkillAgent::Hermes => HookAgent::Hermes,
+            SkillAgent::Antigravity => HookAgent::Antigravity,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    #[command(about = "Install or update the embedded Lyrel usage guide on the selected host")]
+    Setup(SkillSetupArgs),
+
+    #[command(about = "Show the installation path and status of the Lyrel usage guide")]
+    Status(SkillStatusArgs),
+
+    #[command(about = "Print the Lyrel usage guide embedded in this binary")]
+    Show(SkillShowArgs),
+
+    #[command(
+        about = "Remove the Lyrel-managed usage guide copy without touching foreign or user-modified files"
+    )]
+    Remove(SkillRemoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SkillTargetArgs {
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "project",
+        help = "Target a supported agent's dedicated skills directory instead of ~/.agents/skills/lyrel"
+    )]
+    pub agent: Option<SkillAgent>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        default_missing_value = ".",
+        conflicts_with = "agent",
+        help = "Explicitly target a project's .agents/skills/lyrel directory (defaults to current directory when no DIR is given)"
+    )]
+    pub project: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillSetupArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(long, help = "Preview planned changes without writing anything")]
+    pub dry_run: bool,
+
+    #[arg(long, help = "Overwrite user-modified Lyrel-managed files")]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillStatusArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(
+        long,
+        conflicts_with = "agent",
+        help = "Inspect the default shared location and all six supported agents' dedicated directories"
+    )]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillShowArgs {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Show a specific embedded file (default: SKILL.md; e.g. references/commands.md, references/delegation.md)"
+    )]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillRemoveArgs {
+    #[command(flatten)]
+    pub target: SkillTargetArgs,
+
+    #[arg(long, help = "Preview planned removals without deleting anything")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ForwardCmd {
+    #[command(
+        about = "Open a listening port or HTTP(S) URL in the desktop system browser (or print its URL with --url-only)"
+    )]
+    Open(ForwardOpenArgs),
+
+    #[command(
+        about = "Ensure a port forward is reachable and print its URL without opening a browser"
+    )]
+    Share(ForwardShareArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ForwardOpenArgs {
+    #[arg(
+        value_name = "PORT_OR_URL",
+        help = "Port number (e.g. 3000) or http(s) URL. When omitted, inspects listening ports in the target pane."
+    )]
+    pub target: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "%PANE",
+        help = "Pane whose Host and listening ports are used; defaults to $LYREL_PANE inside a lyrel shell"
+    )]
+    pub pane: Option<String>,
+
+    #[arg(
+        long,
+        help = "Print the resolved URL without opening a browser (headless / script mode)"
+    )]
+    pub url_only: bool,
+
+    #[arg(
+        long,
+        value_name = "CLIENT",
+        help = "Desktop client hostname or token to open the browser on when multiple clients are attached"
+    )]
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ForwardShareArgs {
+    #[arg(
+        value_name = "PORT_OR_URL",
+        help = "Port number (e.g. 3000) or localhost URL. When omitted, inspects listening ports in the target pane."
+    )]
+    pub target: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "%PANE",
+        help = "Pane whose Host and listening ports are used; defaults to $LYREL_PANE inside a lyrel shell"
+    )]
+    pub pane: Option<String>,
+
+    #[arg(
+        long,
+        help = "Print only the bare URL (headless / script mode; share never opens a browser)"
+    )]
+    pub url_only: bool,
 }
 
 #[cfg(test)]
@@ -993,12 +1254,12 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "new", "api", "--cwd", "C:\\proj"]).command,
-            Some(Command::Tab(TabCmd::New { ws: Some(w), cwd: Some(c), pane: None }))
+            Some(Command::Tab(TabCmd::New { ws: Some(w), cwd: Some(c), pane: None, focus: false }))
                 if w == "api" && c == "C:\\proj"
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "new", "--pane", "%37"]).command,
-            Some(Command::Tab(TabCmd::New { ws: None, cwd: None, pane: Some(p) })) if p == "%37"
+            Some(Command::Tab(TabCmd::New { ws: None, cwd: None, pane: Some(p), focus: false })) if p == "%37"
         ));
         assert!(matches!(
             parse(&["lyrel", "tab", "close", "@7"]).command,

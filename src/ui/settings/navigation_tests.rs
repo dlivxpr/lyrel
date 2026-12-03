@@ -195,3 +195,44 @@ fn deferred_workbench_navigation_cannot_target_a_replacement_session(cx: &mut Te
         assert!(app.active_settings().unwrap().navigation.section() == SettingsSection::General);
     });
 }
+
+#[gpui_kit::test]
+fn external_link_policy_persists_and_resets_via_settings(cx: &mut TestAppContext) {
+    use lyrel_core::core::config::ExternalLinkPolicy;
+    use lyrel_ui_base::config::Config;
+
+    let _cfg_lock = Config::lock_config_file();
+    let (app, mut vcx) = harness(cx);
+
+    app.update_in(&mut vcx, |app, window, cx| {
+        assert_eq!(
+            cx.global::<Config>().external_link_policy,
+            ExternalLinkPolicy::AskFirst
+        );
+        app.set_external_link_policy(ExternalLinkPolicy::Never, cx);
+        assert_eq!(
+            cx.global::<Config>().external_link_policy,
+            ExternalLinkPolicy::Never
+        );
+        assert_eq!(
+            Config::load().external_link_policy,
+            ExternalLinkPolicy::Never
+        );
+
+        app.set_external_link_policy(ExternalLinkPolicy::Always, cx);
+        assert_eq!(
+            Config::load().external_link_policy,
+            ExternalLinkPolicy::Always
+        );
+
+        app.reset_settings_value(L10nKey::SettingsExternalLinkPolicy, window, cx);
+        assert_eq!(
+            cx.global::<Config>().external_link_policy,
+            ExternalLinkPolicy::AskFirst
+        );
+        assert_eq!(
+            Config::load().external_link_policy,
+            ExternalLinkPolicy::AskFirst
+        );
+    });
+}

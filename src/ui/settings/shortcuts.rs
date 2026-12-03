@@ -4,10 +4,13 @@
 
 use super::kit::{BtnKind, Tk, fs};
 use super::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::ActiveTheme as _;
 
 mod editor;
+pub(crate) use editor::ShortcutChange;
 pub(super) use editor::ShortcutEditor;
-use editor::{Capture, Commit, ShortcutChange};
+pub(in crate::ui) use editor::{Capture, Commit, ShortcutRecorder};
 
 #[cfg(test)]
 mod tests;
@@ -119,6 +122,71 @@ impl SettingsWindow {
             })
             .into_any_element();
 
+        let mut groups = vec![intro];
+        if let Some((normalized, matches)) = crate::ui::keymap::lookup_bindings_by_key(&query, cx) {
+            let keys_display = crate::ui::keymap::key_chords(&normalized)
+                .into_iter()
+                .map(|chord| chord.concat())
+                .collect::<Vec<_>>()
+                .join(&format!(" {} ", t(L10nKey::SettingsKeyThen)));
+            if matches.is_empty() {
+                groups.push(
+                    div()
+                        .text_color(tk.k35)
+                        .child(t_fmt(
+                            L10nKey::SettingsKeyLookupNoMatches,
+                            &[("keys", &keys_display)],
+                        ))
+                        .into_any_element(),
+                );
+            } else {
+                let effective_map: std::collections::HashMap<String, Vec<String>> =
+                    effective.into_iter().collect();
+                let mut section = v_flex()
+                    .id("kb-key-lookup-results")
+                    .test_support()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .pb(px(6.))
+                            .text_size(fs(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tk.heading)
+                            .child(t_fmt(
+                                L10nKey::SettingsKeyLookupHeading,
+                                &[("keys", &keys_display)],
+                            )),
+                    );
+                for entry in matches {
+                    let (_, label) = crate::ui::keymap::action_entry(&entry.action);
+                    let mut keys = effective_map
+                        .get(&entry.action)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !keys
+                        .iter()
+                        .any(|k| crate::ui::keymap::same_chord(k, &entry.spec))
+                    {
+                        keys.push(entry.spec.clone());
+                    }
+                    let context_label = crate::ui::keymap::action_context_label(&entry.action);
+                    section = section.child(self.render_shortcut_row(
+                        entry.action,
+                        keys,
+                        label,
+                        &recording,
+                        &conflict,
+                        &overridden,
+                        Some((context_label, entry.winning)),
+                        &tk,
+                        cx,
+                    ));
+                }
+                groups.push(section.into_any_element());
+            }
+            return Self::settings_page(groups);
+        }
+
         // The rows, in the palette's groups.
         let mut grouped: Vec<(
             crate::ui::search::CommandGroup,
@@ -144,7 +212,6 @@ impl SettingsWindow {
                 .unwrap_or(usize::MAX)
         });
 
-        let mut groups = vec![intro];
         let none = grouped.is_empty();
         for (group, rows) in grouped {
             let mut section = v_flex().child(
@@ -156,191 +223,17 @@ impl SettingsWindow {
                     .child(group.title()),
             );
             for (action, keys, label) in rows {
-                let is_recording = recording.as_ref().is_some_and(|(a, _)| *a == action);
-                let conflict_here = conflict.as_ref().filter(|(a, _, _)| *a == action);
-                let shown: Vec<String> = match (&recording, conflict_here) {
-                    (Some((a, chords)), _) if *a == action => vec![chords.join(" ")]
-                        .into_iter()
-                        .filter(|c| !c.is_empty())
-                        .collect(),
-                    (_, Some((_, spec, _))) => vec![spec.clone()],
-                    _ => keys,
-                };
-                // "New Tab, ⌘T": the action and what it is bound to, the way
-                // the row reads — a screen reader says ⌘ as "command".
-                let a11y_keys = match shown.is_empty() {
-                    true => "—".to_string(),
-                    false => shown
-                        .iter()
-                        .map(|spec| crate::ui::keymap::key_tokens(spec).join(""))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                };
-                let a11y_name = format!("{label}, {a11y_keys}");
-                let modified = overridden.contains(&action) && !is_recording;
-                let ring = if is_recording {
-                    vec![kit::ring(tk.fg, 1., true)]
-                } else if conflict_here.is_some() {
-                    vec![kit::ring(tk.warn, 1., true)]
-                } else {
-                    Vec::new()
-                };
-                let hover_ring = if is_recording || conflict_here.is_some() {
-                    vec![kit::ring(tk.fg, 1., true)]
-                } else {
-                    vec![kit::ring(tk.k15, 0.5, true)]
-                };
-                let record_action = action.clone();
-                let keys_button = h_flex()
-                    .id(SharedString::from(format!("kb-{action}")))
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(a11y_name)
-                    .h(px(26.))
-                    .min_w(px(72.))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .gap(px(5.))
-                    .items_center()
-                    .justify_end()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(is_recording, |b| b.bg(tk.page))
-                    .shadow(ring)
-                    .hover(move |b| b.shadow(hover_ring.clone()))
-                    .when(is_recording && shown.is_empty(), |b| {
-                        b.child(
-                            div()
-                                .pr(px(2.))
-                                .text_size(fs(12.))
-                                .text_color(tk.k45)
-                                .child(t(L10nKey::SettingsPressKeysShort)),
-                        )
-                    })
-                    .children(shown.iter().enumerate().map(|(n, spec)| {
-                        h_flex()
-                            .gap(px(5.))
-                            .items_center()
-                            .when(n > 0, |d| {
-                                d.child(div().text_size(fs(11.)).text_color(tk.k4).child("/"))
-                            })
-                            .child(Self::keycap_row(spec, &tk))
-                    }))
-                    .when(!is_recording && shown.is_empty(), |b| {
-                        b.child(
-                            div()
-                                .pr(px(4.))
-                                .text_size(fs(12.))
-                                .text_color(tk.k3)
-                                .child("—"),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let already = this
-                            .active_settings()
-                            .and_then(|s| s.shortcuts.recording())
-                            .is_some_and(|(action, _)| action == record_action);
-                        if already {
-                            if let Some(s) = this.active_settings_mut() {
-                                s.shortcuts.cancel_recording();
-                            }
-                            cx.notify();
-                        } else {
-                            this.start_recording_key(record_action.clone(), window, cx)
-                        }
-                    }));
-                let reset_action = action.clone();
-                let row = h_flex()
-                    .h(px(34.))
-                    .px(px(8.))
-                    .gap(px(16.))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(7.))
-                    .when(conflict_here.is_none(), |r| r.hover(move |s| s.bg(tk.k04)))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(div().min_w_0().truncate().child(label))
-                            .when(modified, |r| {
-                                r.child(
-                                    div()
-                                        .id(SharedString::from(format!("reset-{action}")))
-                                        .flex_shrink_0()
-                                        .text_size(fs(11.5))
-                                        .text_color(tk.k4)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.text_color(tk.fg))
-                                        .child(t(L10nKey::Reset))
-                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                            this.reset_keybinding(reset_action.clone(), cx)
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(keys_button);
-                let conflict_line = conflict_here.map(|(_, spec, other)| {
-                    let keys = crate::ui::keymap::key_chords(spec)
-                        .into_iter()
-                        .map(|chord| chord.concat())
-                        .collect::<Vec<_>>()
-                        .join(&format!(" {} ", t(L10nKey::SettingsKeyThen)));
-                    let other = crate::ui::keymap::action_entry(other)
-                        .1
-                        .trim_end_matches('…')
-                        .to_string();
-                    h_flex()
-                        .px(px(8.))
-                        .pt(px(2.))
-                        .pb(px(10.))
-                        .gap(px(8.))
-                        .items_center()
-                        .text_size(fs(12.))
-                        .text_color(tk.k6)
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(tk.warn),
-                        )
-                        .child(div().flex_1().min_w_0().child(t_fmt(
-                            L10nKey::SettingsShortcutConflict,
-                            &[("keys", &keys), ("action", &other)],
-                        )))
-                        .child(
-                            kit::button(
-                                "kb-conflict-replace",
-                                t(L10nKey::SettingsReplace),
-                                BtnKind::Primary,
-                            )
-                            .text_size(fs(12.))
-                            .on_click(cx.listener(
-                                |this, _, _w, cx| this.resolve_keybinding_conflict(true, cx),
-                            )),
-                        )
-                        .child(
-                            kit::button(
-                                "kb-conflict-cancel",
-                                t(L10nKey::Cancel),
-                                BtnKind::Secondary,
-                            )
-                            .text_size(fs(12.))
-                            .on_click(cx.listener(
-                                |this, _, _w, cx| this.resolve_keybinding_conflict(false, cx),
-                            )),
-                        )
-                });
-                section = section.child(
-                    v_flex()
-                        .mx(px(-8.))
-                        .rounded(px(7.))
-                        .when(conflict_line.is_some(), |d| d.bg(tk.k04))
-                        .child(row)
-                        .children(conflict_line),
-                );
+                section = section.child(self.render_shortcut_row(
+                    action,
+                    keys,
+                    label,
+                    &recording,
+                    &conflict,
+                    &overridden,
+                    None,
+                    &tk,
+                    cx,
+                ));
             }
             groups.push(section.into_any_element());
         }
@@ -353,6 +246,253 @@ impl SettingsWindow {
             );
         }
         Self::settings_page(groups)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_shortcut_row(
+        &self,
+        action: String,
+        keys: Vec<String>,
+        label: String,
+        recording: &Option<(String, Vec<String>)>,
+        conflict: &Option<(String, String, String)>,
+        overridden: &std::collections::HashSet<String>,
+        lookup_meta: Option<(String, bool)>,
+        tk: &Tk,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tk = *tk;
+        let is_recording = recording.as_ref().is_some_and(|(a, _)| *a == action);
+        let conflict_here = conflict.as_ref().filter(|(a, _, _)| *a == action);
+        let shown: Vec<String> = match (recording, conflict_here) {
+            (Some((a, chords)), _) if *a == action => vec![chords.join(" ")]
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect(),
+            (_, Some((_, spec, _))) => vec![spec.clone()],
+            _ => keys,
+        };
+        // "New Tab, ⌘T": the action and what it is bound to, the way
+        // the row reads — a screen reader says ⌘ as "command".
+        let a11y_keys = match shown.is_empty() {
+            true => "—".to_string(),
+            false => shown
+                .iter()
+                .map(|spec| crate::ui::keymap::key_tokens(spec).join(""))
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        let a11y_name = format!("{label}, {a11y_keys}");
+        let modified = overridden.contains(&action) && !is_recording;
+        let is_winner = lookup_meta.as_ref().is_some_and(|(_, winning)| *winning);
+        let ring = if is_recording {
+            vec![kit::ring(tk.fg, 1., true)]
+        } else if conflict_here.is_some() {
+            vec![kit::ring(tk.warn, 1., true)]
+        } else {
+            Vec::new()
+        };
+        let hover_ring = if is_recording || conflict_here.is_some() {
+            vec![kit::ring(tk.fg, 1., true)]
+        } else {
+            vec![kit::ring(tk.k15, 0.5, true)]
+        };
+        let record_action = action.clone();
+        let keys_button = h_flex()
+            .id(SharedString::from(format!("kb-{action}")))
+            .role(gpui_kit::Role::Button)
+            .aria_label(a11y_name)
+            .h(px(26.))
+            .min_w(px(72.))
+            .pl(px(8.))
+            .pr(px(4.))
+            .gap(px(5.))
+            .items_center()
+            .justify_end()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(is_recording, |b| b.bg(tk.page))
+            .shadow(ring)
+            .hover(move |b| b.shadow(hover_ring.clone()))
+            .when(is_recording && shown.is_empty(), |b| {
+                b.child(
+                    div()
+                        .pr(px(2.))
+                        .text_size(fs(12.))
+                        .text_color(tk.k45)
+                        .child(t(L10nKey::SettingsPressKeysShort)),
+                )
+            })
+            .children(shown.iter().enumerate().map(|(n, spec)| {
+                h_flex()
+                    .gap(px(5.))
+                    .items_center()
+                    .when(n > 0, |d| {
+                        d.child(div().text_size(fs(11.)).text_color(tk.k4).child("/"))
+                    })
+                    .child(Self::keycap_row(spec, &tk))
+            }))
+            .when(!is_recording && shown.is_empty(), |b| {
+                b.child(
+                    div()
+                        .pr(px(4.))
+                        .text_size(fs(12.))
+                        .text_color(tk.k3)
+                        .child("—"),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let already = this
+                    .active_settings()
+                    .and_then(|s| s.shortcuts.recording())
+                    .is_some_and(|(action, _)| action == record_action);
+                if already {
+                    if let Some(s) = this.active_settings_mut() {
+                        s.shortcuts.cancel_recording();
+                    }
+                    cx.notify();
+                } else {
+                    this.start_recording_key(record_action.clone(), window, cx)
+                }
+            }));
+        let reset_action = action.clone();
+        let winner_id = SharedString::from(format!("kb-key-winner-{action}"));
+        let row_id = SharedString::from(format!("kb-key-row-{action}"));
+        let (primary_bg, primary_fg) = {
+            let theme = cx.theme();
+            (theme.primary, theme.primary_foreground)
+        };
+        let row = h_flex()
+            .h(px(34.))
+            .px(px(8.))
+            .gap(px(16.))
+            .items_center()
+            .justify_between()
+            .rounded(px(7.))
+            .when(conflict_here.is_none() && !is_winner, |r| {
+                r.hover(move |s| s.bg(tk.k04))
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_winner, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(label),
+                    )
+                    .when_some(lookup_meta.as_ref(), |r, (context_label, winning)| {
+                        r.when(*winning, |r| {
+                            r.child(
+                                div()
+                                    .id(winner_id.clone())
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(primary_bg)
+                                    .text_size(fs(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(primary_fg)
+                                    .child(t(L10nKey::SettingsKeyLookupWinner)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(tk.k06)
+                                .text_size(fs(11.))
+                                .text_color(tk.k5)
+                                .child(context_label.clone()),
+                        )
+                    })
+                    .when(modified, |r| {
+                        r.child(
+                            div()
+                                .id(SharedString::from(format!("reset-{action}")))
+                                .flex_shrink_0()
+                                .text_size(fs(11.5))
+                                .text_color(tk.k4)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(tk.fg))
+                                .child(t(L10nKey::Reset))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.reset_keybinding(reset_action.clone(), cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(keys_button);
+        let conflict_line = conflict_here.map(|(_, spec, other)| {
+            let keys = crate::ui::keymap::key_chords(spec)
+                .into_iter()
+                .map(|chord| chord.concat())
+                .collect::<Vec<_>>()
+                .join(&format!(" {} ", t(L10nKey::SettingsKeyThen)));
+            let other = crate::ui::keymap::action_entry(other)
+                .1
+                .trim_end_matches('…')
+                .to_string();
+            h_flex()
+                .px(px(8.))
+                .pt(px(2.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .text_size(fs(12.))
+                .text_color(tk.k6)
+                .child(
+                    div()
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(tk.warn),
+                )
+                .child(div().flex_1().min_w_0().child(t_fmt(
+                    L10nKey::SettingsShortcutConflict,
+                    &[("keys", &keys), ("action", &other)],
+                )))
+                .child(
+                    kit::button(
+                        "kb-conflict-replace",
+                        t(L10nKey::SettingsReplace),
+                        BtnKind::Primary,
+                    )
+                    .text_size(fs(12.))
+                    .on_click(
+                        cx.listener(|this, _, _w, cx| this.resolve_keybinding_conflict(true, cx)),
+                    ),
+                )
+                .child(
+                    kit::button("kb-conflict-cancel", t(L10nKey::Cancel), BtnKind::Secondary)
+                        .text_size(fs(12.))
+                        .on_click(cx.listener(|this, _, _w, cx| {
+                            this.resolve_keybinding_conflict(false, cx)
+                        })),
+                )
+        });
+        let wrapper = v_flex()
+            .mx(px(-8.))
+            .rounded(px(7.))
+            .when(conflict_line.is_some(), |d| d.bg(tk.k04))
+            .when(is_winner && conflict_line.is_none(), |d| {
+                d.bg(tk.k06).shadow(vec![kit::ring(primary_bg, 1., true)])
+            })
+            .child(row)
+            .children(conflict_line);
+        if lookup_meta.is_some() {
+            wrapper.id(row_id).test_support().into_any_element()
+        } else {
+            wrapper.into_any_element()
+        }
     }
 }
 

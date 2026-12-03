@@ -103,8 +103,13 @@ fn echoed_resize_defers_the_grid_reflow_to_the_daemons_size_frame() {
     ));
     assert_eq!(
         term.term.lock().columns(),
-        80,
-        "the grid keeps the old geometry until the daemon's echo arrives"
+        120,
+        "local resize reflow updates the grid immediately before the echo arrives (#553)"
+    );
+    assert_eq!(
+        term.confirmed_size(),
+        TermSize::new(80, 24),
+        "confirmed PTY size remains 80x24 until the daemon's echo arrives"
     );
 
     // Old-width bytes still in flight ahead of the echo: a CUP to column
@@ -225,8 +230,12 @@ fn an_echoed_resize_whose_echo_never_came_is_asked_for_again() {
     );
     assert_eq!(
         term.term.lock().columns(),
-        80,
-        "the retry still waits for the echo rather than reflowing early"
+        120,
+        "the local grid keeps the locally reflowed geometry while retrying confirmation"
+    );
+    assert!(
+        term.is_resize_pending(),
+        "the retry still tracks that PTY size confirmation has not arrived"
     );
 
     // Once the echo lands the size is settled, however old the request.
@@ -239,6 +248,17 @@ fn an_echoed_resize_whose_echo_never_came_is_asked_for_again() {
     .encode(&mut daemon_side)
     .unwrap();
     daemon_side.flush().unwrap();
+    // Wait until the reader thread actually consumes `DaemonMsg::Size(120x30)`
+    // and settles `is_resize_pending()`: with #553 local reflow, the local grid
+    // is already 120x30 before the echo arrives.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while term.is_resize_pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        !term.is_resize_pending(),
+        "DaemonMsg::Size(120x30) must settle pending resize confirmation"
+    );
     wait_for_columns(&term, 120);
     assert_eq!(term.term.lock().screen_lines(), 30);
     outlive_the_echo_grace(&mut term);

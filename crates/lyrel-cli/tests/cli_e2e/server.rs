@@ -186,3 +186,44 @@ pub(super) fn events_stream_reports_a_workspace_creation(daemon: &Daemon) {
         "no event line arrived within {SETTLE_WITHIN:?}; saw {seen:?}"
     );
 }
+
+pub(super) fn doctor_reports_build_uptime_protocol_and_capabilities(daemon: &Daemon) {
+    let report = daemon.run_json(&["doctor"]);
+    assert_eq!(
+        report["cli_build"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "doctor --json must report the CLI build: {report}"
+    );
+    assert_eq!(report["server"]["reachable"], serde_json::json!(true));
+    assert_eq!(report["server"]["dialect_ok"], serde_json::json!(true));
+    assert_eq!(
+        report["server"]["build"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "doctor --json must report the live daemon build: {report}"
+    );
+    assert!(
+        report["server"]["uptime_secs"].as_u64().is_some(),
+        "doctor --json must report live server uptime: {report}"
+    );
+    let caps = report["server"]["capabilities"]
+        .as_array()
+        .expect("capabilities array");
+    assert!(
+        caps.iter().any(|c| c.as_str() == Some("control")),
+        "capabilities must include control: {report}"
+    );
+    assert_eq!(
+        report["server"]["incompatibilities"],
+        serde_json::json!([]),
+        "current-build daemon must have no incompatibilities: {report}"
+    );
+    assert_eq!(
+        report["server"]["restart_command"],
+        serde_json::json!("lyrel server restart")
+    );
+
+    let human = daemon.run_ok(&["doctor"]);
+    assert!(human.contains("cli build"), "{human}");
+    assert!(human.contains("capabilities"), "{human}");
+    assert!(human.contains("restart server"), "{human}");
+}

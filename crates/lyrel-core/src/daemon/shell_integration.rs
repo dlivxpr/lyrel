@@ -8,6 +8,9 @@ const ZSH_INTEGRATION: &str = concat!(
 # --- lyrel shell integration (zsh) ---
 if [[ -o interactive ]] && [[ -z "$LYREL_SHELL_INTEGRATION" ]]; then
   export LYREL_SHELL_INTEGRATION=1
+  if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then
+    export BROWSER="$LYREL_BROWSER_HELPER"
+  fi
   __lyrel_scope_version='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -174,6 +177,9 @@ const FISH_INTEGRATION: &str = concat!(
 # it installs once for a fresh top-level shell while an inherited `1` still blocks it.
 if status is-interactive; and test -z "$LYREL_SHELL_INTEGRATION"
   set -gx LYREL_SHELL_INTEGRATION 1
+  if test -z "$BROWSER"; and test -n "$LYREL_BROWSER_HELPER"
+    set -gx BROWSER "$LYREL_BROWSER_HELPER"
+  end
   set -g __lyrel_scope_version '"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -247,6 +253,9 @@ const BASH_INTEGRATION: &str = concat!(
 # --- lyrel shell integration (bash) ---
 if [[ $- == *i* ]] && [[ -z "$LYREL_SHELL_INTEGRATION" ]]; then
   export LYREL_SHELL_INTEGRATION=1
+  if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then
+    export BROWSER="$LYREL_BROWSER_HELPER"
+  fi
   __lyrel_scope_version='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -525,6 +534,9 @@ const POWERSHELL_INTEGRATION_PREFIX: &str = concat!(
 # --- lyrel shell integration (PowerShell) ---
 if (-not $env:LYREL_SHELL_INTEGRATION) {
   $env:LYREL_SHELL_INTEGRATION = '1'
+  if (-not $env:BROWSER -and $env:LYREL_BROWSER_HELPER) {
+    $env:BROWSER = $env:LYREL_BROWSER_HELPER
+  }
   $global:__LyrelScopeVersion='"#,
     env!("CARGO_PKG_VERSION"),
     r#"'
@@ -679,6 +691,9 @@ const NUSHELL_INTEGRATION: &str = concat!(
 __LYREL_SOURCE_USER_CONFIG__
 if (($env.LYREL_SHELL_INTEGRATION? | default "") == "") {
   $env.LYREL_SHELL_INTEGRATION = "1"
+  if (($env.BROWSER? | default "") == "") and (($env.LYREL_BROWSER_HELPER? | default "") != "") {
+    $env.BROWSER = $env.LYREL_BROWSER_HELPER
+  }
 
   # lyrel restores the user's own config.nu at this placeholder — `source` is
   # evaluated at parse time, so the wrapper can only name a file that provably
@@ -931,7 +946,7 @@ fn setup_powershell() -> Option<Injection> {
             "-NoLogo".to_string(),
             "-NoExit".to_string(),
             "-EncodedCommand".to_string(),
-            powershell_encoded_command(POWERSHELL_INTEGRATION),
+            powershell_encoded_command(&remote::compact_powershell(POWERSHELL_INTEGRATION)),
         ],
         replaces_argv: false,
         dir: None,
@@ -1742,7 +1757,7 @@ pub mod remote {
     /// one on the command line — and the commentary is half of it. The script
     /// has no here-strings and no string that breaks onto a line starting
     /// with `#`, so such a line is always a comment.
-    fn compact_powershell(script: &str) -> String {
+    pub(super) fn compact_powershell(script: &str) -> String {
         let mut out = String::with_capacity(script.len());
         for line in script.lines().map(str::trim) {
             if !line.is_empty() && !line.starts_with('#') {
@@ -3945,7 +3960,15 @@ builtin printf '\e]777;version;%s.%s\a' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1
                 .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'='),
             "encoded command must be pure base64"
         );
-        assert_eq!(decode_utf16le_base64(b64), POWERSHELL_INTEGRATION);
+        assert_eq!(
+            decode_utf16le_base64(b64),
+            remote::compact_powershell(POWERSHELL_INTEGRATION)
+        );
+        assert!(
+            b64.len() < 30_000,
+            "encoded PowerShell command ({} chars) must stay well below Win32 CreateProcessW's 32767-char limit",
+            b64.len()
+        );
         assert!(inj.env.is_empty());
         assert!(inj.dir.is_none());
         assert!(!inj.replaces_argv);
@@ -4357,5 +4380,35 @@ builtin printf '\e]777;version;%s.%s\a' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1
             "`cd` must move the pane's reported cwd; got:\n{text}"
         );
     }
+    #[test]
+    fn shell_integrations_set_browser_fallback_only_when_unset() {
+        for (shell, body) in [("zsh", ZSH_INTEGRATION), ("bash", BASH_INTEGRATION)] {
+            assert!(
+                body.contains(
+                    r#"if [[ -z "${BROWSER:-}" ]] && [[ -n "${LYREL_BROWSER_HELPER:-}" ]]; then"#
+                ),
+                "{shell} must guard BROWSER fallback on unset/empty BROWSER"
+            );
+            assert!(
+                body.contains(r#"export BROWSER="$LYREL_BROWSER_HELPER""#),
+                "{shell} must export BROWSER from LYREL_BROWSER_HELPER"
+            );
+        }
+        assert!(
+            FISH_INTEGRATION
+                .contains(r#"if test -z "$BROWSER"; and test -n "$LYREL_BROWSER_HELPER""#),
+            "fish must guard BROWSER fallback on unset/empty BROWSER"
+        );
+        assert!(
+            POWERSHELL_INTEGRATION
+                .contains("if (-not $env:BROWSER -and $env:LYREL_BROWSER_HELPER)"),
+            "PowerShell must guard BROWSER fallback on unset/empty BROWSER"
+        );
+        assert!(
+            NUSHELL_INTEGRATION.contains(r#"if (($env.BROWSER? | default "") == "") and (($env.LYREL_BROWSER_HELPER? | default "") != "")"#),
+            "Nushell must guard BROWSER fallback on unset/empty BROWSER"
+        );
+    }
+
     include!("shell_integration/agent_scope_tests.rs");
 }

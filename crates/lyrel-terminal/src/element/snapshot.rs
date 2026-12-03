@@ -11,7 +11,7 @@ use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::selection::SelectionRange;
 
-use super::colors::{dim_cell, dim_fg, resolve, to_hsla};
+use super::colors::{dim_cell, dim_fg, resolve, resolve_text_color, to_hsla};
 use super::decorations::{cursor_style_from_shape, link_underline_color};
 use super::{
     GridCursor, GridSnapshot, PaintColors, RenderCell, SnapshotUnavailable, TerminalElement,
@@ -133,7 +133,13 @@ fn render_style(
     colors: &PaintColors,
 ) -> RenderCell {
     let flags = style.flags;
-    let (mut foreground, _) = resolve(style.fg, palette, colors.fg_rgb, colors.bg_rgb);
+    let (mut foreground, _) = resolve_text_color(
+        style.fg,
+        palette,
+        colors.fg_rgb,
+        colors.bg_rgb,
+        colors.force_theme_palette,
+    );
     let (background, background_default) = resolve(style.bg, palette, colors.fg_rgb, colors.bg_rgb);
     let (foreground, background, draw_bg) = if flags.contains(StyleFlags::INVERSE) {
         (background, foreground, true)
@@ -163,9 +169,18 @@ fn render_style(
         } else {
             UnderlineKind::None
         },
-        underline_color: style
-            .underline_color
-            .map(|color| to_hsla(resolve(color, palette, colors.fg_rgb, colors.bg_rgb).0)),
+        underline_color: style.underline_color.map(|color| {
+            to_hsla(
+                resolve_text_color(
+                    color,
+                    palette,
+                    colors.fg_rgb,
+                    colors.bg_rgb,
+                    colors.force_theme_palette,
+                )
+                .0,
+            )
+        }),
         ..RenderCell::default()
     };
     if flags.contains(StyleFlags::DIM) {
@@ -266,6 +281,10 @@ impl TerminalElement {
         let selection_is_lines;
         let mut placeholders = Vec::new();
         let prompt_shape = self.prompt_cursor_shape(cx);
+        let (force_cursor_style, configured_cursor_style) = cx
+            .try_global::<Config>()
+            .map(|c| (c.terminal_force_cursor_style, c.cursor_style))
+            .unwrap_or((false, lyrel_core::core::config::CursorStyle::Block));
         {
             let palette = crate::palette::effective(
                 &self.view.read(cx).terminal.palette,
@@ -480,6 +499,7 @@ impl TerminalElement {
             }
             drop(presentation);
 
+            let alt_screen = term.mode().contains(Mode::ALT_SCREEN);
             let row = cursor_row;
             let col = cur.pos.col.0;
             if reading.is_none() && row >= 0 && (row as usize) < rows && col < cols {
@@ -496,9 +516,13 @@ impl TerminalElement {
                     hidden: cursor_hidden,
                     // Checked under the grid lock: `on_alt_screen` would take
                     // it a second time.
-                    style: prompt_shape
-                        .filter(|_| !term.mode().contains(Mode::ALT_SCREEN))
-                        .unwrap_or_else(|| cursor_style_from_shape(cur.content)),
+                    style: prompt_shape.filter(|_| !alt_screen).unwrap_or_else(|| {
+                        if force_cursor_style {
+                            configured_cursor_style
+                        } else {
+                            cursor_style_from_shape(cur.content)
+                        }
+                    }),
                 });
             }
             // Reading rows and their graphics leases were captured together.
@@ -545,6 +569,8 @@ impl TerminalElement {
                 display_offset,
                 history_size,
                 scroll_shift: 0.,
+                anchor_shift: gpui_kit::px(0.),
+                alt_screen,
                 held: false,
                 images,
             })

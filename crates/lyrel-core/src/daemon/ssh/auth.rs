@@ -959,6 +959,169 @@ where
     }
 }
 
+/// Read-only public metadata for one key loaded in the local SSH Agent (#567).
+///
+/// Never carries private key material and is only queried when the user
+/// explicitly authorizes local SSH Agent status inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshAgentKeyInfo {
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub comment: String,
+}
+
+/// Live status of the local SSH Agent socket / named pipe (#567).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshAgentStatus {
+    Unavailable {
+        endpoint: String,
+        reason: String,
+    },
+    Connected {
+        endpoint: String,
+        keys: Vec<SshAgentKeyInfo>,
+    },
+}
+
+impl SshAgentStatus {
+    /// Compact non-secret summary suitable for redacted Debug Info.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Connected { endpoint, keys } => {
+                format!("connected ({endpoint}, {} key(s) loaded)", keys.len())
+            }
+            Self::Unavailable { endpoint, reason } => {
+                if endpoint.is_empty() {
+                    format!("unavailable ({reason})")
+                } else {
+                    format!("unavailable ({endpoint}: {reason})")
+                }
+            }
+        }
+    }
+}
+
+/// Resolve the local SSH Agent endpoint (`SSH_AUTH_SOCK` on Unix, or
+/// `SSH_AUTH_SOCK` falling back to the OpenSSH Windows named pipe).
+pub fn default_ssh_agent_endpoint() -> Option<String> {
+    #[cfg(unix)]
+    {
+        std::env::var("SSH_AUTH_SOCK")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
+    #[cfg(windows)]
+    {
+        Some(
+            std::env::var("SSH_AUTH_SOCK")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".to_string()),
+        )
+    }
+}
+
+fn identity_to_key_info(identity: &AgentIdentity) -> SshAgentKeyInfo {
+    match identity {
+        AgentIdentity::PublicKey { key, comment } => SshAgentKeyInfo {
+            algorithm: key.algorithm().as_str().to_string(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            comment: comment.clone(),
+        },
+        AgentIdentity::Certificate {
+            certificate,
+            comment,
+        } => SshAgentKeyInfo {
+            algorithm: certificate.algorithm().as_str().to_string(),
+            fingerprint: certificate
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string(),
+            comment: comment.clone(),
+        },
+    }
+}
+
+async fn read_agent_keys<S>(mut agent: AgentClient<S>, endpoint: String) -> SshAgentStatus
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    match agent.request_identities().await {
+        Ok(identities) => {
+            let keys = identities.iter().map(identity_to_key_info).collect();
+            SshAgentStatus::Connected { endpoint, keys }
+        }
+        Err(e) => SshAgentStatus::Unavailable {
+            endpoint,
+            reason: format!("failed to list keys: {e}"),
+        },
+    }
+}
+
+/// Probe the local SSH Agent for loaded public keys (read-only).
+pub async fn probe_ssh_agent_status() -> SshAgentStatus {
+    probe_ssh_agent_status_at(default_ssh_agent_endpoint()).await
+}
+
+/// Probe a specific SSH Agent endpoint (socket path on Unix, named pipe on Windows).
+pub async fn probe_ssh_agent_status_at(endpoint: Option<String>) -> SshAgentStatus {
+    let Some(endpoint) = endpoint.filter(|s| !s.trim().is_empty()) else {
+        return SshAgentStatus::Unavailable {
+            endpoint: String::new(),
+            reason: "SSH_AUTH_SOCK is not set".to_string(),
+        };
+    };
+
+    #[cfg(unix)]
+    {
+        match AgentClient::connect_uds(&endpoint).await {
+            Ok(agent) => read_agent_keys(agent, endpoint).await,
+            Err(e) => SshAgentStatus::Unavailable {
+                endpoint,
+                reason: e.to_string(),
+            },
+        }
+    }
+    #[cfg(windows)]
+    {
+        match AgentClient::connect_named_pipe(&endpoint).await {
+            Ok(agent) => read_agent_keys(agent, endpoint).await,
+            Err(e) => SshAgentStatus::Unavailable {
+                endpoint,
+                reason: e.to_string(),
+            },
+        }
+    }
+}
+
+/// Blocking wrapper for background thread pools (e.g. GPUI `background_executor`).
+/// Enforces a 2-second timeout so a wedged agent pipe never stalls the caller.
+pub fn probe_ssh_agent_status_blocking() -> SshAgentStatus {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            return SshAgentStatus::Unavailable {
+                endpoint: default_ssh_agent_endpoint().unwrap_or_default(),
+                reason: format!("runtime init failed: {e}"),
+            };
+        }
+    };
+    rt.block_on(async {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), probe_ssh_agent_status())
+            .await
+        {
+            Ok(status) => status,
+            Err(_) => SshAgentStatus::Unavailable {
+                endpoint: default_ssh_agent_endpoint().unwrap_or_default(),
+                reason: "SSH agent timed out after 2s".to_string(),
+            },
+        }
+    })
+}
+
 async fn try_password(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
@@ -1772,6 +1935,35 @@ mod tests {
         assert_eq!(
             round.reason(SshAuthMode::Auto, true),
             "public-key auth error with /home/me/.ssh/id_ed25519: connection lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_ssh_agent_status_reports_unavailable_for_missing_endpoint() {
+        let missing = probe_ssh_agent_status_at(None).await;
+        assert!(matches!(missing, SshAgentStatus::Unavailable { .. }));
+        assert!(missing.summary().contains("unavailable"));
+
+        let bogus = probe_ssh_agent_status_at(Some(
+            r"\\.\pipe\lyrel-nonexistent-ssh-agent-test-pipe".to_string(),
+        ))
+        .await;
+        assert!(matches!(bogus, SshAgentStatus::Unavailable { .. }));
+    }
+
+    #[test]
+    fn ssh_agent_status_summary_formats_connected_count() {
+        let status = SshAgentStatus::Connected {
+            endpoint: "/tmp/agent.sock".to_string(),
+            keys: vec![SshAgentKeyInfo {
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint: "SHA256:abc123".to_string(),
+                comment: "dev@laptop".to_string(),
+            }],
+        };
+        assert_eq!(
+            status.summary(),
+            "connected (/tmp/agent.sock, 1 key(s) loaded)"
         );
     }
 }

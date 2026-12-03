@@ -63,6 +63,7 @@ pub(super) fn repeated_pane_pressure_preserves_detached_history_and_closes_only_
                         at: None,
                         pane: PaneSeed::bare(pane),
                         tab: None,
+                        focus: false,
                     })
                     .unwrap();
                 session.detach().unwrap();
@@ -218,6 +219,7 @@ pub(super) fn parked_shells_keep_cli_identity_input_capture_and_close_scope(daem
             at: None,
             pane: seed(a),
             tab: None,
+            focus: false,
         })
         .unwrap();
     client
@@ -228,6 +230,7 @@ pub(super) fn parked_shells_keep_cli_identity_input_capture_and_close_scope(daem
             ratio: 0.5,
             new: seed(b),
             first: false,
+            focus: false,
         })
         .unwrap();
     let a_addr = format!("%{a}");

@@ -1675,6 +1675,7 @@ impl LyrelApp {
                     0.
                 };
                 let zoomed = self.tab_is_zoomed(i);
+                let is_muted = tab.is_muted();
                 let zoom_extra = if zoomed {
                     row_metrics::ZOOM + row_metrics::GAP
                 } else {
@@ -1687,21 +1688,36 @@ impl LyrelApp {
                 } else {
                     zoom_extra
                 };
+                let zoom_extra = if is_muted {
+                    zoom_extra + row_metrics::ZOOM + row_metrics::GAP
+                } else {
+                    zoom_extra
+                };
                 // Status rides at the row's trailing end, where the badge
                 // would be; the badge wins while the modifier is held.
                 let status_dot = match badges_mounted && badge_pos < 9 {
                     true => None,
-                    false => self.row_status_dot(agent_status, agent_unread, rail_fill),
+                    false => self.row_status_dot(agent_status, agent_unread, rail_fill, cx),
                 };
                 let status_extra = match status_dot.is_some() {
                     true => row_metrics::STATUS + row_metrics::GAP,
                     false => 0.,
                 };
+                let show_manual_unread = tab.is_manual_unread()
+                    && !(is_active && window.is_window_active())
+                    && !(badges_mounted && badge_pos < 9);
+                let manual_unread_extra = match show_manual_unread {
+                    true => row_metrics::STATUS + row_metrics::GAP,
+                    false => 0.,
+                };
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
-                let label_avail =
-                    (row_metrics::text_budget(width) - badge_extra - zoom_extra - status_extra)
-                        .max(48.);
+                let label_avail = (row_metrics::text_budget(width)
+                    - badge_extra
+                    - zoom_extra
+                    - status_extra
+                    - manual_unread_extra)
+                    .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
                 let title_font = if is_active { &title_font_active } else { &font };
@@ -2242,7 +2258,13 @@ impl LyrelApp {
                     .when(asleep, |row| {
                         row.child(self.sleep_mark(("sidebar-asleep", i), cx))
                     })
+                    .when(is_muted, |row| {
+                        row.child(self.mute_mark(("sidebar-muted", i), cx))
+                    })
                     .child(label_region)
+                    .when(show_manual_unread, |row| {
+                        row.child(self.manual_unread_mark(("sidebar-manual-unread", i), cx))
+                    })
                     .children(status_dot)
                     .when(badges_mounted && badge_pos < 9, |row| {
                         row.child(

@@ -13,6 +13,7 @@ pub(crate) struct PendingTerminalRequest {
     restore_pane: Option<u64>,
     shell: Option<ShellSpec>,
     attach_only: bool,
+    skip_attach: bool,
     attach_spec: Option<Box<crate::daemon::protocol::NativeSshSpec>>,
 }
 
@@ -34,8 +35,14 @@ impl PendingTerminalRequest {
             restore_pane,
             shell,
             attach_only: false,
+            skip_attach: false,
             attach_spec: None,
         }
+    }
+
+    pub(crate) fn skip_attach(mut self, skip: bool) -> Self {
+        self.skip_attach = skip;
+        self
     }
 
     /// An existing attachment, never replaced by a fresh shell.
@@ -54,6 +61,7 @@ impl PendingTerminalRequest {
             restore_pane,
             shell: None,
             attach_only: true,
+            skip_attach: false,
             attach_spec: spec,
         }
     }
@@ -163,6 +171,7 @@ impl LyrelApp {
             restore_pane,
             shell,
             attach_only,
+            skip_attach,
             attach_spec,
         } = request;
         let pending = cx.new(|cx| {
@@ -178,7 +187,7 @@ impl LyrelApp {
             if attach_only {
                 pending.with_attach_only(attach_spec)
             } else {
-                pending
+                pending.skip_attach(skip_attach)
             }
         });
         Self::watch_pending(&pending, window, cx);
@@ -534,7 +543,7 @@ impl LyrelApp {
             .on_focus_in(handle, cx, move |_window, cx| {
                 if let Some(app) = app.upgrade() {
                     app.update(cx, |app, cx| {
-                        app.remember_focused_leaf(leaf);
+                        app.remember_focused_leaf(leaf, cx);
                         cx.notify();
                     });
                 }
@@ -571,6 +580,7 @@ impl LyrelApp {
         owner: WorkspaceId,
         remote_start_dir: Option<std::path::PathBuf>,
         predecessor: Option<u64>,
+        skip_attach: bool,
         spec: Box<crate::daemon::protocol::NativeSshSpec>,
         window: &mut Window,
         cx: &mut Context<LyrelApp>,
@@ -584,6 +594,7 @@ impl LyrelApp {
                 cx,
             )
             .recover_native(predecessor)
+            .skip_attach(skip_attach)
         });
         Self::watch_pending(&pending, window, cx);
         PaneSlot::Connecting(pending)

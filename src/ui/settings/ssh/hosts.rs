@@ -23,8 +23,126 @@ impl SettingsWindow {
     pub(crate) fn render_settings_ssh(&self, cx: &mut Context<Self>) -> AnyElement {
         Self::settings_page([
             self.render_hosts_group(cx),
+            self.render_ssh_agent_group(cx),
             self.render_ssh_connection_rows(cx),
         ])
+    }
+
+    fn render_ssh_agent_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        use lyrel_core::daemon::ssh::SshAgentStatus;
+
+        let tk = Tk::of(cx);
+        let authorized = cx.global::<Config>().ssh_agent_status_authorized;
+        let state = self
+            .active_settings()
+            .map(|s| s.ssh.agent_status.clone())
+            .unwrap_or(SshAgentViewState::Idle);
+
+        let authorize_switch = self.settings_switch(
+            "ssh-agent-status-authorize",
+            authorized,
+            cx,
+            |this, on, _, cx| this.set_ssh_agent_status_authorized(on, cx),
+        );
+
+        let (status_desc, keys_list) = if !authorized {
+            (t(L10nKey::SettingsSshAgentNotAuthorized).to_string(), None)
+        } else {
+            match &state {
+                SshAgentViewState::Idle | SshAgentViewState::Loading => {
+                    (t(L10nKey::SettingsSshAgentLoading).to_string(), None)
+                }
+                SshAgentViewState::Ready(SshAgentStatus::Unavailable { endpoint, reason }) => {
+                    let detail = if endpoint.is_empty() {
+                        reason.clone()
+                    } else {
+                        format!("{endpoint}: {reason}")
+                    };
+                    (
+                        t_fmt(L10nKey::SettingsSshAgentUnavailable, &[("reason", &detail)]),
+                        None,
+                    )
+                }
+                SshAgentViewState::Ready(SshAgentStatus::Connected { endpoint, keys }) => {
+                    let summary = if keys.is_empty() {
+                        t_fmt(
+                            L10nKey::SettingsSshAgentConnectedEmpty,
+                            &[("endpoint", endpoint)],
+                        )
+                    } else {
+                        t_fmt(
+                            L10nKey::SettingsSshAgentConnectedCount,
+                            &[("endpoint", endpoint), ("count", &keys.len().to_string())],
+                        )
+                    };
+                    (summary, (!keys.is_empty()).then(|| keys.clone()))
+                }
+            }
+        };
+
+        let refresh_btn = if authorized {
+            kit::button(
+                "ssh-agent-refresh",
+                t(L10nKey::SettingsSshAgentRefresh),
+                BtnKind::Secondary,
+            )
+            .disabled(matches!(state, SshAgentViewState::Loading))
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_ssh_agent_status(cx)))
+            .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let mut rows = vec![
+            self.settings_row(
+                t(L10nKey::SettingsSshAgentAuthorize),
+                t(L10nKey::SettingsSshAgentAuthorizeDesc),
+                authorize_switch,
+                cx,
+            )
+            .into_any_element(),
+            self.settings_row(
+                t(L10nKey::SettingsSshAgentStatusLabel),
+                status_desc,
+                refresh_btn,
+                cx,
+            )
+            .into_any_element(),
+        ];
+
+        if let Some(keys) = keys_list {
+            let list = v_flex()
+                .id("ssh-agent-key-list")
+                .test_support()
+                .gap(px(4.))
+                .px(px(14.))
+                .py(px(8.))
+                .children(keys.into_iter().enumerate().map(|(idx, key)| {
+                    let comment = if key.comment.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", key.comment)
+                    };
+                    div()
+                        .id(("ssh-agent-key", idx))
+                        .text_size(fs(11.5))
+                        .line_height(px(16.))
+                        .text_color(tk.k45)
+                        .child(format!(
+                            "{} · {}{}",
+                            key.algorithm, key.fingerprint, comment
+                        ))
+                }))
+                .into_any_element();
+            rows.push(list);
+        }
+
+        self.settings_group(
+            Some(t(L10nKey::SettingsSshAgentTitle)),
+            Some(t(L10nKey::SettingsSshAgentIntro).to_string()),
+            rows,
+            cx,
+        )
     }
 
     /// The settings that are rows: they are what search finds on this page.

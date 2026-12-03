@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 
 impl SettingsWindow {
     /// Every family the settings font menus offer, with the configured ones
@@ -36,6 +37,41 @@ impl SettingsWindow {
             self.build_shell_inputs(&mut subs, window, cx);
         let link_file_command_input = self.build_link_file_command_input(&mut subs, window, cx);
         let http_proxy_input = self.build_http_proxy_input(&mut subs, window, cx);
+        let initial_edge_color = cx
+            .global::<Config>()
+            .active_pane_edge_color
+            .as_deref()
+            .and_then(lyrel_core::core::config::parse_hex_rgb)
+            .map(|(r, g, b)| {
+                gpui_kit::Hsla::from(gpui_kit::Rgba {
+                    r: f32::from(r) / 255.,
+                    g: f32::from(g) / 255.,
+                    b: f32::from(b) / 255.,
+                    a: 1.,
+                })
+            })
+            .unwrap_or_else(|| cx.theme().drag_border);
+        let active_pane_edge_color_picker = cx.new(|cx| {
+            gpui_kit::component::color_picker::ColorPickerState::new(window, cx)
+                .default_value(initial_edge_color)
+        });
+        subs.push(cx.subscribe_in(
+            &active_pane_edge_color_picker,
+            window,
+            |this, _picker, ev: &gpui_kit::component::color_picker::ColorPickerEvent, _w, cx| {
+                if let gpui_kit::component::color_picker::ColorPickerEvent::Change(Some(value)) = ev
+                {
+                    let rgba = gpui_kit::Rgba::from(*value);
+                    let hex = format!(
+                        "#{:02x}{:02x}{:02x}",
+                        (rgba.r.clamp(0., 1.) * 255.).round() as u8,
+                        (rgba.g.clamp(0., 1.) * 255.).round() as u8,
+                        (rgba.b.clamp(0., 1.) * 255.).round() as u8,
+                    );
+                    this.set_active_pane_edge_color(Some(hex), cx);
+                }
+            },
+        ));
         let initial_host = self.workspace.initial_host;
         let skills = self.build_skills_state(initial_host, &mut subs, window, cx);
         // One query box for whichever popover is open — a theme list or a
@@ -130,6 +166,7 @@ impl SettingsWindow {
             wd_path_input,
             link_file_command_input,
             http_proxy_input,
+            active_pane_edge_color_picker,
             theme: sections::theme_edit::ThemeEditing::default(),
             editor: sections::editor::EditorSettingsState::new(initial_host),
             preset_preview: None,
@@ -156,6 +193,7 @@ impl SettingsWindow {
                 cx,
             ),
             sessions,
+            diagnostic_preview: None,
             _subs: subs,
         });
         let search_focus = self
@@ -205,6 +243,14 @@ impl SettingsWindow {
         self.skills_section_changed(target, cx);
         if target == SettingsSection::Statistics {
             self.load_statistics(cx);
+        }
+        if target == SettingsSection::Ssh
+            && cx.global::<Config>().ssh_agent_status_authorized
+            && self
+                .active_settings()
+                .is_some_and(|s| matches!(s.ssh.agent_status, ssh::SshAgentViewState::Idle))
+        {
+            self.refresh_ssh_agent_status(cx);
         }
         cx.notify();
     }

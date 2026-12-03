@@ -324,6 +324,7 @@ fn create_tab(control: &ControlClient, workspace: WorkspaceId, pane: u64) -> Tab
             at: None,
             pane: PaneSeed::bare(pane),
             tab: None,
+            focus: true,
         })
         .expect("create tab")
     {
@@ -399,6 +400,7 @@ fn the_tree_is_built_by_operations_and_lives_in_the_servers_file() {
             at: None,
             pane: seed(1, "/home/me/proj"),
             tab: None,
+            focus: true,
         })
         .expect("create tab")
     {
@@ -414,6 +416,7 @@ fn the_tree_is_built_by_operations_and_lives_in_the_servers_file() {
             ratio: 0.3,
             new: seed(2, "/home/me/proj/sub"),
             first: false,
+            focus: true,
         })
         .expect("split");
 
@@ -465,6 +468,7 @@ fn a_new_server_process_reports_the_old_panes_dead_and_accepts_their_successors(
                 at: None,
                 pane: seed(7, "/home/me/proj"),
                 tab: None,
+                focus: true,
             })
             .unwrap();
         first.control.close();
@@ -560,6 +564,7 @@ fn an_operation_from_one_client_reaches_the_other_as_a_delta() {
             at: None,
             pane: seed(3, "/srv"),
             tab: None,
+            focus: true,
         })
         .unwrap()
     {

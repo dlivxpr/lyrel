@@ -30,7 +30,7 @@ impl GraphicsState {
 
     fn wake_playback(&self) {
         if let Some(wake) = &self.wake {
-            let _ = wake.try_send(());
+            wake.notify();
         }
     }
 

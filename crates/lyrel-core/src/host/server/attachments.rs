@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::machine::{self, Attachment, MachineStore};
 use crate::daemon::control::{
-    ControlEvent, ControlHello, ControlServerMsg, LinkShutdown, WorkspaceId,
+    BrowserClientInfo, BrowserOpenOutcome, ControlEvent, ControlHello, ControlServerMsg,
+    LinkShutdown, WorkspaceId,
 };
 
 use super::output::Sink;
@@ -18,6 +19,8 @@ pub struct AttachRegistry {
     /// from `guis`: the desktop's remote link wants previews but must not
     /// make a remote `GuiOpen` believe this machine runs a GUI.
     previews: Mutex<Vec<PreviewLive>>,
+    /// Control links capable of opening URLs in their desktop's OS browser (#573).
+    browser_clients: Mutex<Vec<BrowserClientLive>>,
     handover: Mutex<()>,
 }
 
@@ -46,6 +49,14 @@ struct GuiLive {
 struct PreviewLive {
     conn: u64,
     html: bool,
+}
+
+#[derive(Clone)]
+struct BrowserClientLive {
+    conn: u64,
+    token: String,
+    hostname: String,
+    sink: Arc<Sink>,
 }
 
 impl AttachRegistry {
@@ -94,6 +105,140 @@ impl AttachRegistry {
             .retain(|preview| preview.conn != conn);
     }
 
+    fn register_browser_client(&self, conn: u64, token: String, hostname: String, sink: Arc<Sink>) {
+        let mut clients = self
+            .browser_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clients.retain(|client| client.conn != conn);
+        clients.push(BrowserClientLive {
+            conn,
+            token,
+            hostname,
+            sink,
+        });
+    }
+
+    fn unregister_browser_client(&self, conn: u64) {
+        self.browser_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|client| client.conn != conn);
+    }
+
+    /// Routes one remote browser hand-off request (#573) to the right attached
+    /// desktop client.
+    ///
+    /// - When `client` is explicitly specified, matches by exact `token` first
+    ///   and then by case-insensitive `hostname` (returning `Ambiguous` if
+    ///   multiple attached desktops share the same hostname).
+    /// - When `client` is omitted, prefers the live holder of `workspace` if it
+    ///   negotiated `browser_handoff`. Otherwise, delivers when exactly one
+    ///   desktop client is connected, or returns `Ambiguous` when multiple
+    ///   desktop clients are attached so the caller can prompt the user.
+    fn browser_open(
+        &self,
+        workspace: &str,
+        pane: u64,
+        url: &str,
+        client_selector: Option<&str>,
+    ) -> BrowserOpenOutcome {
+        let clients: Vec<BrowserClientLive> = self
+            .browser_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if clients.is_empty() {
+            return BrowserOpenOutcome::NoClient;
+        }
+
+        let target =
+            if let Some(raw_selector) = client_selector.map(str::trim).filter(|s| !s.is_empty()) {
+                let by_token: Vec<_> = clients
+                    .iter()
+                    .filter(|c| c.token == raw_selector)
+                    .cloned()
+                    .collect();
+                if by_token.len() == 1 {
+                    by_token.into_iter().next()
+                } else if by_token.len() > 1 {
+                    return BrowserOpenOutcome::Ambiguous {
+                        clients: by_token
+                            .into_iter()
+                            .map(|c| BrowserClientInfo {
+                                token: c.token,
+                                hostname: c.hostname,
+                            })
+                            .collect(),
+                    };
+                } else {
+                    let by_host: Vec<_> = clients
+                        .iter()
+                        .filter(|c| c.hostname.eq_ignore_ascii_case(raw_selector))
+                        .cloned()
+                        .collect();
+                    match by_host.len() {
+                        0 => return BrowserOpenOutcome::NoClient,
+                        1 => by_host.into_iter().next(),
+                        _ => {
+                            return BrowserOpenOutcome::Ambiguous {
+                                clients: by_host
+                                    .into_iter()
+                                    .map(|c| BrowserClientInfo {
+                                        token: c.token,
+                                        hostname: c.hostname,
+                                    })
+                                    .collect(),
+                            };
+                        }
+                    }
+                }
+            } else {
+                let holder_conn = self
+                    .locked()
+                    .iter()
+                    .find(|live| live.workspace == workspace)
+                    .map(|live| live.conn);
+                if let Some(conn) = holder_conn
+                    && let Some(holder) = clients.iter().find(|c| c.conn == conn)
+                {
+                    Some(holder.clone())
+                } else if clients.len() == 1 {
+                    clients.into_iter().next()
+                } else {
+                    return BrowserOpenOutcome::Ambiguous {
+                        clients: clients
+                            .into_iter()
+                            .map(|c| BrowserClientInfo {
+                                token: c.token,
+                                hostname: c.hostname,
+                            })
+                            .collect(),
+                    };
+                }
+            };
+
+        let Some(chosen) = target else {
+            return BrowserOpenOutcome::NoClient;
+        };
+        let event = ControlServerMsg::Event(ControlEvent::BrowserOpen {
+            workspace: workspace.to_string(),
+            pane,
+            url: url.to_string(),
+        });
+        if chosen.sink.send_sync(&event).is_ok() {
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: chosen.token,
+                    hostname: chosen.hostname,
+                },
+            }
+        } else {
+            self.unregister_browser_client(chosen.conn);
+            BrowserOpenOutcome::NoClient
+        }
+    }
+
     /// Hands one agent-requested preview to the one control link that both
     /// holds the owning workspace and said it consumes previews (#393). The
     /// workspace's current `Live.conn` is the authority: an unclaimed
@@ -136,7 +281,7 @@ impl AttachRegistry {
             scratch: scratch.to_string(),
             file: file.map(str::to_string),
         });
-        if sink.send(&event).is_ok() {
+        if sink.send_sync(&event).is_ok() {
             true
         } else {
             self.unregister_preview(conn);
@@ -168,7 +313,7 @@ impl AttachRegistry {
                 workspace,
                 machine: machine.clone(),
             });
-            if sink.send(&event).is_ok() {
+            if sink.send_sync(&event).is_ok() {
                 return true;
             }
             self.unregister_gui(conn);
@@ -296,6 +441,29 @@ impl ConnectionIdentity {
         self.registry.unregister_preview(self.id);
     }
 
+    pub(super) fn register_browser_client(&self) {
+        self.registry.register_browser_client(
+            self.id,
+            self.holder.token.clone(),
+            self.holder.hostname.clone(),
+            Arc::clone(&self.holder.sink),
+        );
+    }
+
+    pub(super) fn unregister_browser_client(&self) {
+        self.registry.unregister_browser_client(self.id);
+    }
+
+    pub(super) fn browser_open(
+        &self,
+        workspace: &str,
+        pane: u64,
+        url: &str,
+        client: Option<&str>,
+    ) -> BrowserOpenOutcome {
+        self.registry.browser_open(workspace, pane, url, client)
+    }
+
     pub(super) fn preview_open(
         &self,
         workspace: &str,
@@ -353,7 +521,7 @@ impl ConnectionIdentity {
                 workspace: workspace.to_string(),
                 by: self.holder.hostname.clone(),
             };
-            if let Err(e) = evicted.sink.send(&ControlServerMsg::Event(notice)) {
+            if let Err(e) = evicted.sink.send_sync(&ControlServerMsg::Event(notice)) {
                 log::debug!("could not tell the displaced session about {workspace}: {e}");
             }
             if evicted.dedicated {
@@ -599,6 +767,108 @@ mod gui_registry_tests {
                 workspace: Some(remote_ws),
                 machine: Some("me@build-box:22".into()),
             }),
+        );
+    }
+
+    #[test]
+    fn browser_open_routes_by_workspace_holder_and_flags_ambiguous_desktops() {
+        let registry = AttachRegistry::default();
+        assert_eq!(
+            registry.browser_open("ws-1", 5, "https://example.com", None),
+            BrowserOpenOutcome::NoClient
+        );
+
+        let bytes_a = Arc::new(Mutex::new(Vec::new()));
+        let sink_a = Arc::new(Sink::new(SharedWriter(Arc::clone(&bytes_a))));
+        registry.register_browser_client(1, "tok-a".into(), "macbook".into(), Arc::clone(&sink_a));
+
+        // Single connected client receives even when workspace is unclaimed.
+        assert_eq!(
+            registry.browser_open("ws-1", 5, "https://example.com/1", None),
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: "tok-a".into(),
+                    hostname: "macbook".into(),
+                }
+            }
+        );
+        let frame_a = std::mem::take(&mut *bytes_a.lock().unwrap());
+        assert_eq!(
+            ControlServerMsg::read(&mut Cursor::new(frame_a)).unwrap(),
+            ControlServerMsg::Event(ControlEvent::BrowserOpen {
+                workspace: "ws-1".into(),
+                pane: 5,
+                url: "https://example.com/1".into(),
+            })
+        );
+
+        // Second desktop connects: unclaimed workspace is now ambiguous.
+        let bytes_b = Arc::new(Mutex::new(Vec::new()));
+        let sink_b = Arc::new(Sink::new(SharedWriter(Arc::clone(&bytes_b))));
+        registry.register_browser_client(2, "tok-b".into(), "thinkpad".into(), Arc::clone(&sink_b));
+
+        assert_eq!(
+            registry.browser_open("ws-1", 5, "https://example.com/2", None),
+            BrowserOpenOutcome::Ambiguous {
+                clients: vec![
+                    BrowserClientInfo {
+                        token: "tok-a".into(),
+                        hostname: "macbook".into(),
+                    },
+                    BrowserClientInfo {
+                        token: "tok-b".into(),
+                        hostname: "thinkpad".into(),
+                    },
+                ]
+            }
+        );
+        assert!(
+            bytes_a.lock().unwrap().is_empty() && bytes_b.lock().unwrap().is_empty(),
+            "ambiguous browser hand-off must not deliver to any client"
+        );
+
+        // Explicit --client selects ThinkPad unambiguously.
+        assert_eq!(
+            registry.browser_open("ws-1", 5, "https://example.com/3", Some("thinkpad")),
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: "tok-b".into(),
+                    hostname: "thinkpad".into(),
+                }
+            }
+        );
+        let frame_b = std::mem::take(&mut *bytes_b.lock().unwrap());
+        assert_eq!(
+            ControlServerMsg::read(&mut Cursor::new(frame_b)).unwrap(),
+            ControlServerMsg::Event(ControlEvent::BrowserOpen {
+                workspace: "ws-1".into(),
+                pane: 5,
+                url: "https://example.com/3".into(),
+            })
+        );
+
+        // When desktop A holds ws-1, ws-1 routes to A without ambiguity.
+        struct NoopShutdown;
+        impl LinkShutdown for NoopShutdown {
+            fn shutdown_link(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let holder_a = Holder {
+            token: "tok-a".into(),
+            hostname: "macbook".into(),
+            sink: Arc::clone(&sink_a),
+            shutdown: Arc::new(NoopShutdown),
+        };
+        registry.claim("ws-1", 1, &holder_a, false);
+        assert_eq!(
+            registry.browser_open("ws-1", 5, "https://example.com/4", None),
+            BrowserOpenOutcome::Delivered {
+                client: BrowserClientInfo {
+                    token: "tok-a".into(),
+                    hostname: "macbook".into(),
+                }
+            }
         );
     }
 }

@@ -15,7 +15,7 @@ use super::view::TerminalView;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
 
-mod colors;
+pub(crate) mod colors;
 mod decorations;
 mod osc8_underline;
 mod snapshot;
@@ -31,6 +31,7 @@ use decorations::{
 };
 use text::paint_glyphs;
 
+pub use colors::map_text_color_to_palette;
 pub use snapshot::GridPaint;
 
 const DIM_OPACITY: f32 = 0.66;
@@ -57,7 +58,7 @@ pub struct RenderCell {
     pub marks: Option<Box<[char]>>,
     pub fg: Hsla,
     pub bg: Hsla,
-    draw_bg: bool,
+    pub(crate) draw_bg: bool,
     bold: bool,
     italic: bool,
     strikeout: bool,
@@ -143,6 +144,9 @@ pub struct PaintColors {
     /// Whether faint text on a light cell is held at the text floor (see
     /// `dim_fg`). Mirrors `theme_legible_palette`.
     legible_dim: bool,
+    /// Opt-in: map hardcoded truecolor and 256-color text to the active theme
+    /// palette during terminal cell presentation only.
+    pub force_theme_palette: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -198,6 +202,37 @@ pub fn is_blank(cell: &RenderCell) -> bool {
     (cell.c == '\0' || cell.c == ' ') && cell.marks.is_none()
 }
 
+/// Counts trailing blank rows below the lowest occupied row (or cursor row) so
+/// bottom-anchored viewports can push short output flush to the bottom edge.
+fn bottom_anchor_empty_rows(
+    buf: &[RenderCell],
+    rows: usize,
+    cols: usize,
+    cursor_row: Option<usize>,
+) -> usize {
+    if rows == 0 || cols == 0 {
+        return 0;
+    }
+    let mut last_used = cursor_row.map(|r| r.min(rows - 1));
+    for row in (0..rows).rev() {
+        if let Some(lu) = last_used
+            && row <= lu
+        {
+            break;
+        }
+        let start = row * cols;
+        let end = (start + cols).min(buf.len());
+        if start < end && buf[start..end].iter().any(|c| !is_blank(c) || c.draw_bg) {
+            last_used = Some(row);
+            break;
+        }
+    }
+    match last_used {
+        Some(last) => rows.saturating_sub(last + 1),
+        None => 0,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct GridCursor {
     row: usize,
@@ -234,6 +269,8 @@ pub struct GridSnapshot {
     history_size: usize,
     pub images: super::images::CommittedImages,
     scroll_shift: f32,
+    anchor_shift: Pixels,
+    alt_screen: bool,
     pub held: bool,
 }
 
@@ -592,9 +629,30 @@ impl Element for TerminalElement {
             geom.cols = previous_geom.cols;
         }
         if held {
-            geom.origin.y = bounds.origin.y + prepaint.line_height * snap.scroll_shift;
+            geom.origin.y =
+                bounds.origin.y + prepaint.line_height * snap.scroll_shift + snap.anchor_shift;
         } else {
             snap.scroll_shift = frac - input_shift as f32;
+            let anchor_bottom = cx.try_global::<Config>().is_some_and(|c| {
+                c.terminal_anchor == lyrel_core::core::config::TerminalAnchor::Bottom
+            });
+            let reading_active = self.view.read(cx).selection_scroll.reading.is_some();
+            let anchor_shift =
+                if anchor_bottom && !snap.alt_screen && snap.display_offset == 0 && !reading_active
+                {
+                    let slack = self.view.read(cx).grid_slack.max(px(0.));
+                    let empty_below = bottom_anchor_empty_rows(
+                        &buf,
+                        geom.rows,
+                        geom.cols,
+                        snap.cursor.map(|c| c.row),
+                    );
+                    slack + prepaint.line_height * (empty_below as f32)
+                } else {
+                    px(0.)
+                };
+            snap.anchor_shift = anchor_shift;
+            geom.origin.y += anchor_shift;
         }
         snap.held = held;
         let cursor = snap.cursor;
@@ -959,5 +1017,18 @@ mod tests {
         assert_eq!(drag_overshoot(px(200.), bounds, px(10.)), 0.);
         assert_eq!(drag_overshoot(px(80.), bounds, px(10.)), 2.);
         assert_eq!(drag_overshoot(px(230.), bounds, px(10.)), -3.);
+    }
+
+    #[test]
+    fn bottom_anchor_empty_rows_counts_trailing_blank_lines() {
+        let mut buf = vec![RenderCell::default(); 6 * 4];
+        buf[0].c = '$';
+        buf[4].c = 'o';
+        assert_eq!(bottom_anchor_empty_rows(&buf, 6, 4, Some(1)), 4);
+        assert_eq!(bottom_anchor_empty_rows(&buf, 6, 4, Some(3)), 2);
+        assert_eq!(bottom_anchor_empty_rows(&buf, 6, 4, Some(5)), 0);
+        // Occupied content below cursor still counts.
+        buf[4 * 4].c = 'z';
+        assert_eq!(bottom_anchor_empty_rows(&buf, 6, 4, Some(1)), 1);
     }
 }

@@ -194,6 +194,7 @@ fn worktree_new(
             shell: None,
         },
         tab: None,
+        focus: false,
     })? {
         ReplyOk::TabTree(tab) => *tab,
         other => bail!("the server answered TabCreate with {other:?}"),

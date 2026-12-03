@@ -5,13 +5,16 @@ use crate::core::clipboard::{
     Event as ClipboardEvent, Segment as ClipboardSegment, Sniffed as ClipboardSniffed,
 };
 use crate::core::glyph_protocol::{GlyphSegment, GlyphSniffed, GlyphSniffer};
-use crate::core::kitty_graphics::{Action, Control, Image, Segment, Sniffed, response};
+use crate::core::kitty_graphics::{
+    Action, Control, Image, MediaLocality, Segment, Sniffed, response,
+};
 
 pub(super) enum Part {
     Graphics(Segment),
     Clipboard(ClipboardEvent),
     Glyph(GlyphPart),
     Capability(Vec<u8>),
+    Resume(Vec<u8>),
 }
 
 /// One daemon-framed Glyph Protocol body, applied in stream order.
@@ -47,13 +50,49 @@ impl Extracted<'_> {
 
 pub(super) fn extract<'a>(
     raw: &'a [u8],
+    resume: &mut crate::daemon::resume::ResumeSniffer,
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
     discovery: &mut crate::core::xtgettcap::Sniffer,
 ) -> Extracted<'a> {
     graphics.begin_read();
+    use crate::daemon::resume::{ResumeSegment, ResumeSniffed};
+    match resume.sniff(raw) {
+        ResumeSniffed::Plain(bytes) => {
+            extract_after_resume(bytes, clipboard, glyph, graphics, locality, discovery)
+        }
+        ResumeSniffed::Segments(segments) => {
+            let mut parts = Vec::new();
+            for segment in segments {
+                match segment {
+                    ResumeSegment::Report(payload) => parts.push(Part::Resume(payload)),
+                    ResumeSegment::Output(bytes) => {
+                        match extract_after_resume(
+                            &bytes, clipboard, glyph, graphics, locality, discovery,
+                        ) {
+                            Extracted::Plain(_) => {
+                                parts.push(Part::Graphics(Segment::Output(bytes)))
+                            }
+                            Extracted::Parts(extracted) => parts.extend(extracted),
+                        }
+                    }
+                }
+            }
+            Extracted::Parts(parts)
+        }
+    }
+}
+
+fn extract_after_resume<'a>(
+    raw: &'a [u8],
+    clipboard: &mut ClipboardSniffer,
+    glyph: &mut GlyphSniffer,
+    graphics: &mut GraphicsSniffer,
+    locality: &mut impl FnMut() -> MediaLocality,
+    discovery: &mut crate::core::xtgettcap::Sniffer,
+) -> Extracted<'a> {
     use crate::core::xtgettcap::{Segment as DiscoverySegment, Sniffed as DiscoverySniffed};
     match discovery.sniff(raw) {
         DiscoverySniffed::Plain(bytes) => {
@@ -84,7 +123,7 @@ fn extract_terminal<'a>(
     clipboard: &mut ClipboardSniffer,
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) -> Extracted<'a> {
     match clipboard.sniff(raw) {
         ClipboardSniffed::Plain(bytes) => glyph_then_graphics(bytes, glyph, graphics, locality),
@@ -110,7 +149,7 @@ fn glyph_then_graphics<'a>(
     bytes: &'a [u8],
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) -> Extracted<'a> {
     match glyph.sniff(bytes) {
         GlyphSniffed::Plain(bytes) => match graphics.sniff_part(bytes, locality) {
@@ -152,7 +191,7 @@ fn append_glyph_parts(
     bytes: &[u8],
     glyph: &mut GlyphSniffer,
     graphics: &mut GraphicsSniffer,
-    locality: &mut impl FnMut() -> Option<bool>,
+    locality: &mut impl FnMut() -> MediaLocality,
 ) {
     match glyph.sniff(bytes) {
         GlyphSniffed::Plain(run) => match graphics.sniff_part(run, locality) {
@@ -677,12 +716,66 @@ pub(super) fn consume(
                     | Part::Clipboard(ClipboardEvent::Reply(bytes)) => {
                         write_graphics_reply(writer, &bytes)
                     }
+                    Part::Graphics(Segment::IndirectRefused {
+                        medium,
+                        reason,
+                        reply,
+                    }) => {
+                        if let Some(bytes) = reply {
+                            write_graphics_reply(writer, &bytes);
+                        }
+                        if let Some(body) = reason.refusal_reason() {
+                            let mut st = state.lock().unwrap();
+                            let pane_id = st.id;
+                            log::warn!(
+                                "pane {pane_id} refused Kitty indirect image ({medium:?}): {body}"
+                            );
+                            let note_id = uuid::Uuid::from_u64_pair(
+                                0x4b49_5454_5952_4546_u64 ^ pane_id,
+                                reason as u64,
+                            );
+                            let msg =
+                                DaemonMsg::ProgramNote(crate::daemon::protocol::ProgramNote {
+                                    id: note_id,
+                                    title: Some("Kitty image not loaded".to_string()),
+                                    body: body.to_string(),
+                                });
+                            let len = crate::daemon::pane::subscriptions::gated_len(&msg);
+                            let PaneState {
+                                subscriptions,
+                                graphics,
+                                ..
+                            } = &mut *st;
+                            subscriptions.broadcast(msg, len, gate, graphics);
+                        }
+                    }
                     Part::Glyph(GlyphPart::Command {
                         body,
                         aborted,
                         exhausted,
                     }) => {
                         glyph_reader::consume(state, gate, writer, &body, aborted, exhausted);
+                    }
+                    Part::Clipboard(ClipboardEvent::Read(read)) => {
+                        if read.protocol == crate::core::clipboard::ClipboardProtocol::Osc5522 {
+                            write_graphics_reply(
+                                writer,
+                                &crate::core::clipboard::response_for(
+                                    "read",
+                                    read.id.as_deref(),
+                                    "ENOSYS",
+                                ),
+                            );
+                        }
+                    }
+                    Part::Clipboard(
+                        ClipboardEvent::ReadDenied { .. } | ClipboardEvent::WriteDenied { .. },
+                    ) => {
+                        // Already stripped from terminal output so unauthorized
+                        // OSC 52 reads/writes never reach the client.
+                    }
+                    Part::Resume(payload) => {
+                        handle_resume_report(state, &payload);
                     }
                     Part::Clipboard(ClipboardEvent::Write(write)) => {
                         let mut state = state.lock().unwrap();
@@ -704,6 +797,94 @@ pub(super) fn consume(
                     }
                 }
             }
+        }
+    }
+}
+
+fn handle_resume_report(state: &Arc<Mutex<PaneState>>, payload: &[u8]) {
+    use crate::core::program_resume::{
+        StoreDecision, authorize_accept, authorize_store, executable_basename, parse_osc_7577,
+        redact_argv, redact_diagnostic_text,
+    };
+
+    let (pane_id, token, last_ts, is_local, shell_pid) = {
+        let st = state.lock().unwrap();
+        let Some(token) = st.resume_token.clone() else {
+            return;
+        };
+        (
+            st.id,
+            token,
+            st.last_resume_ts,
+            st.facts.remote().is_none(),
+            st.shell_pid,
+        )
+    };
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let raw = match parse_osc_7577(payload) {
+        Ok(raw) => raw,
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} rejected OSC 7577 report: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+            return;
+        }
+    };
+
+    let reported_ts = raw.ts;
+    let accepted = match authorize_accept(&raw, &token, now_secs, last_ts, |pid| {
+        shell_pid.is_some_and(|root| crate::daemon::procinfo::tree_contains_pid(root, pid))
+    }) {
+        Ok(accepted) => accepted,
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} failed OSC 7577 accept authorization: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+            return;
+        }
+    };
+
+    match authorize_store(accepted, crate::daemon::resume::local_host_id(), is_local) {
+        Ok(StoreDecision::Clear) => {
+            crate::daemon::resume::forget(pane_id);
+            let mut st = state.lock().unwrap();
+            st.last_resume_ts = Some(reported_ts);
+            st.resume_diagnostic.has_record = false;
+            st.resume_diagnostic.program = None;
+            st.resume_diagnostic.cwd = None;
+            st.resume_diagnostic.redacted_argv.clear();
+            st.resume_diagnostic.last_rejection = None;
+        }
+        Ok(StoreDecision::Store(record)) => {
+            let program = record.argv.first().map(|p| executable_basename(p));
+            let redacted = redact_argv(&record.argv, &[], Some(&token));
+            let cwd = record.cwd.clone();
+            if let Err(err) = crate::daemon::resume::save(pane_id, &record) {
+                let msg = redact_diagnostic_text(
+                    &format!("failed to persist resume record: {err}"),
+                    Some(&token),
+                );
+                log::warn!("pane {pane_id} {msg}");
+                state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
+                return;
+            }
+            let mut st = state.lock().unwrap();
+            st.last_resume_ts = Some(reported_ts);
+            st.resume_diagnostic.has_record = true;
+            st.resume_diagnostic.program = program;
+            st.resume_diagnostic.cwd = cwd;
+            st.resume_diagnostic.redacted_argv = redacted;
+            st.resume_diagnostic.last_rejection = None;
+        }
+        Err(reason) => {
+            let msg = redact_diagnostic_text(&reason.to_string(), Some(&token));
+            log::warn!("pane {pane_id} failed OSC 7577 store authorization: {msg}");
+            state.lock().unwrap().resume_diagnostic.last_rejection = Some(msg);
         }
     }
 }

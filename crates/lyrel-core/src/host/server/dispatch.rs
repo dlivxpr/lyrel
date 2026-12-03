@@ -32,20 +32,23 @@ pub(super) fn read_loop<R: Read>(r: &mut R, conn: &Arc<Conn>) -> io::Result<()> 
 fn submit(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
     conn.requests.register(req_id);
 
+    let is_bulk = req.is_bulk();
     let job_conn = Arc::clone(conn);
-    let queued = conn
-        .pool
-        .submit(move || run_job(&job_conn, req_id, req, blob));
+    let pool = if is_bulk { &conn.bulk_pool } else { &conn.pool };
+    let queued = pool.submit(move || run_job(&job_conn, req_id, req, blob));
     if !queued {
+        let message = if is_bulk {
+            "the bulk transfer queue is full; retry after in-flight transfers drain"
+        } else {
+            "the control server has more requests queued than it will hold"
+        };
         conn.requests.finish(
             &conn.sink,
             &conn.watches,
             req_id,
-            ControlReply::Err(WireError::new(
-                WireErrorKind::Other,
-                "the control server has more requests queued than it will hold",
-            )),
+            ControlReply::Err(WireError::new(WireErrorKind::Other, message)),
             Vec::new(),
+            false,
             false,
         );
     }
@@ -58,6 +61,7 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
     }
 
     let wants_blob = req.returns_blob();
+    let is_bulk = req.is_bulk();
     let (reply, out_blob) = match run_request(conn, req_id, req, blob) {
         Ok((ok, bytes)) => (ControlReply::Ok(ok), bytes),
         Err(e) => (ControlReply::Err(WireError::from_io(&e)), Vec::new()),
@@ -69,6 +73,7 @@ fn run_job(conn: &Arc<Conn>, req_id: u64, req: ControlRequest, blob: Vec<u8>) {
         reply,
         out_blob,
         wants_blob,
+        is_bulk,
     );
 }
 
@@ -181,6 +186,28 @@ fn run_request(
             let reader = h.open_read(&path)?;
             let (session, meta) = conn.read_sessions.open(reader)?;
             (ReplyOk::ReadOpened { session, meta }, Vec::new())
+        }
+        ControlRequest::OpenReadValidated {
+            path,
+            if_none_match,
+        } => {
+            let path = p(&path);
+            match h.open_read_validated(&path, if_none_match.as_deref())? {
+                crate::host::ValidatedRead::NotModified { meta, etag } => {
+                    (ReplyOk::ReadNotModified { meta, etag }, Vec::new())
+                }
+                crate::host::ValidatedRead::Modified { reader, etag } => {
+                    let (session, meta) = conn.read_sessions.open(reader)?;
+                    (
+                        ReplyOk::ReadValidatedOpened {
+                            session,
+                            meta,
+                            etag,
+                        },
+                        Vec::new(),
+                    )
+                }
+            }
         }
         ControlRequest::ReadChunk { session, max_bytes } => {
             let (meta, bytes) = conn.read_sessions.read(session, max_bytes)?;
@@ -480,6 +507,39 @@ fn run_request(
             );
             (ReplyOk::Bool(delivered), Vec::new())
         }
+        ControlRequest::BrowserOpen { pane, url, client } => {
+            let tree = conn.machine()?.machine();
+            let workspace = tree
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.tabs.iter().any(|tab| tab.root.contains(pane)))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("no pane %{pane} on this machine"),
+                    )
+                })?;
+            let live_panes = conn.panes.as_ref().map(|directory| directory.panes());
+            if let Some(panes) = &live_panes
+                && !panes.iter().any(|info| info.pane_id == pane && info.alive)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("pane %{pane} is not running on this machine"),
+                ));
+            }
+            let url = url.trim();
+            if !lyrel_protocol::core::web::is_preview_address(url) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "browser hand-off requires an absolute http(s) URL",
+                ));
+            }
+            let outcome =
+                conn.identity
+                    .browser_open(&workspace.id.to_string(), pane, url, client.as_deref());
+            (ReplyOk::BrowserOpen(outcome), Vec::new())
+        }
 
         ControlRequest::MachineGet => (
             ReplyOk::MachineTree(Box::new(machine_with_live_panes(conn)?)),
@@ -534,6 +594,43 @@ fn run_request(
                 .remove_workspace(store, workspace, conn.machine_origin)?;
             (ReplyOk::Panes(panes), Vec::new())
         }
+        ControlRequest::WorkspaceStop { workspace } => {
+            let Some(directory) = conn.panes.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot stop a workspace",
+                ));
+            };
+            let machine = conn.machine()?;
+            let tabs = machine.workspace_active_tabs(workspace)?;
+            // Phase 1: save terminal history for every live pane in the
+            // workspace before marking tabs hibernated or stopping processes.
+            for (_tab, panes) in &tabs {
+                for pane in panes {
+                    directory.save_pane_scrollback(*pane).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("failed to save terminal history for pane {pane}: {err}"),
+                        )
+                    })?;
+                }
+            }
+            // Phase 2: mark each tab hibernated (keeping the workspace and tab
+            // layout intact) and stop its panes.
+            let mut stopped = Vec::new();
+            for (tab, saved_panes) in &tabs {
+                let committed =
+                    machine.tab_set_hibernated(workspace, *tab, true, conn.machine_origin)?;
+                for pane in &committed {
+                    if !saved_panes.contains(pane) {
+                        let _ = directory.save_pane_scrollback(*pane);
+                    }
+                    directory.stop_hibernated_pane(*pane);
+                    stopped.push(*pane);
+                }
+            }
+            (ReplyOk::Panes(stopped), Vec::new())
+        }
         ControlRequest::WorkspaceTouch { workspace } => {
             conn.machine()?
                 .workspace_touch(workspace, conn.machine_origin)?;
@@ -549,12 +646,14 @@ fn run_request(
             at,
             pane,
             tab,
+            focus,
         } => (
-            ReplyOk::TabTree(Box::new(conn.machine()?.tab_create(
+            ReplyOk::TabTree(Box::new(conn.machine()?.tab_create_with_focus(
                 workspace,
                 at.map(clamp_usize),
                 pane,
                 tab,
+                focus,
                 conn.machine_origin,
             )?)),
             Vec::new(),
@@ -596,13 +695,75 @@ fn run_request(
             }
             (ReplyOk::Panes(closed.stopped), Vec::new())
         }
-        ControlRequest::TabReopen { workspace, tab } => {
-            let (reopened, dropped) = conn.machine()?.tab_reopen(
+        ControlRequest::TabClosePending {
+            workspace,
+            tab,
+            panes,
+        } => {
+            let Some(directory) = conn.panes.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot retain a pending-close tab",
+                ));
+            };
+            let (entry, strays) = conn.machine()?.tab_close_pending(
                 workspace,
                 tab,
+                &panes,
                 crate::core::machine::unix_now(),
+                std::time::Instant::now(),
                 conn.machine_origin,
             )?;
+            for pane in strays {
+                directory.close_pane(pane);
+            }
+            (ReplyOk::PendingClose(Box::new(entry)), Vec::new())
+        }
+        ControlRequest::PaneClosePending { workspace, pane } => {
+            if conn.panes.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this peer serves no panes, so it cannot retain a pending-close pane",
+                ));
+            }
+            let entry = conn.machine()?.pane_close_pending(
+                workspace,
+                pane,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+                conn.machine_origin,
+            )?;
+            (ReplyOk::PendingClose(Box::new(entry)), Vec::new())
+        }
+        ControlRequest::PendingCloseList { workspace } => {
+            let (entries, expired) = conn.machine()?.pending_close_list(
+                workspace,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+            )?;
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            (ReplyOk::PendingCloses(entries), Vec::new())
+        }
+        ControlRequest::UndoClose { workspace, id } => {
+            let (undone, expired) = conn.machine()?.undo_close(
+                workspace,
+                id,
+                crate::core::machine::unix_now(),
+                std::time::Instant::now(),
+                conn.machine_origin,
+            )?;
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            (ReplyOk::UndoneClose(undone.map(Box::new)), Vec::new())
+        }
+        ControlRequest::TabReopen { workspace, tab } => {
+            let now_unix = crate::core::machine::unix_now();
+            let expired = conn
+                .machine()?
+                .expire_pending_closes(now_unix, std::time::Instant::now());
+            finalize_expired_pending_closes(conn.panes.as_deref(), &expired);
+            let (reopened, dropped) =
+                conn.machine()?
+                    .tab_reopen(workspace, tab, now_unix, conn.machine_origin)?;
             if let Some(directory) = conn.panes.as_ref() {
                 for pane in &dropped {
                     directory.close_pane(*pane);
@@ -645,6 +806,16 @@ fn run_request(
                 .tab_move(workspace, tab, clamp_usize(to), conn.machine_origin)?;
             (ReplyOk::Unit, Vec::new())
         }
+        ControlRequest::TabMoveToWorkspace { from, to, tab, at } => {
+            conn.machine()?.tab_move_to_workspace(
+                from,
+                to,
+                tab,
+                at.map(clamp_usize),
+                conn.machine_origin,
+            )?;
+            (ReplyOk::Unit, Vec::new())
+        }
         ControlRequest::TabSetGroup {
             workspace,
             tab,
@@ -671,22 +842,38 @@ fn run_request(
                     "this peer serves no panes, so it cannot put a tab to sleep",
                 ));
             };
-            let panes = conn.machine()?.tab_set_hibernated(
-                workspace,
-                tab,
-                hibernated,
-                conn.machine_origin,
-            )?;
-            // After the mark, not before: a pane stopped under a tab the tree
-            // does not yet call asleep is, to anyone reading the tree in
-            // between, a pane that died — and a restore reading it that way
-            // would spawn it straight back.
+            let machine = conn.machine()?;
             if hibernated {
-                for pane in &panes {
-                    directory.hibernate_pane(*pane);
+                let (panes, already_hibernated) = machine.tab_hibernation_panes(workspace, tab)?;
+                if already_hibernated {
+                    return Ok((ReplyOk::Panes(panes), Vec::new()));
                 }
+                // Phase 1: save terminal history for every pane in the tab
+                // before marking the tab asleep or stopping any process.
+                for pane in &panes {
+                    directory.save_pane_scrollback(*pane).map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!("failed to save terminal history for pane {pane}: {err}"),
+                        )
+                    })?;
+                }
+                // Phase 2: mark the tab asleep first (so a reader in between
+                // never mistakes stopped panes for dead ones), then stop them.
+                let committed =
+                    machine.tab_set_hibernated(workspace, tab, true, conn.machine_origin)?;
+                for pane in &committed {
+                    if !panes.contains(pane) {
+                        let _ = directory.save_pane_scrollback(*pane);
+                    }
+                    directory.stop_hibernated_pane(*pane);
+                }
+                (ReplyOk::Panes(committed), Vec::new())
+            } else {
+                let panes =
+                    machine.tab_set_hibernated(workspace, tab, false, conn.machine_origin)?;
+                (ReplyOk::Panes(panes), Vec::new())
             }
-            (ReplyOk::Panes(panes), Vec::new())
         }
         ControlRequest::PaneSplit {
             workspace,
@@ -695,6 +882,7 @@ fn run_request(
             ratio,
             new,
             first,
+            focus,
         } => {
             conn.machine()?.pane_split(
                 workspace,
@@ -704,6 +892,7 @@ fn run_request(
                     ratio,
                     new,
                     first,
+                    focus,
                 },
                 conn.machine_origin,
             )?;
@@ -845,8 +1034,25 @@ fn run_request(
                 Vec::new(),
             )
         }
+        ControlRequest::RequestAttachTickets { pane_ids } => {
+            let panes = conn.panes.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "this server serves no panes")
+            })?;
+            (
+                ReplyOk::AttachTickets(panes.issue_attach_tickets(&pane_ids)),
+                Vec::new(),
+            )
+        }
         ControlRequest::Routes => (
             ReplyOk::Routes(crate::daemon::ssh::SshManager::global().routes()),
+            Vec::new(),
+        ),
+        ControlRequest::MachineConnect { profile } => (
+            ReplyOk::Route(crate::daemon::ssh::SshManager::global().connect_profile(&profile)?),
+            Vec::new(),
+        ),
+        ControlRequest::MachineDisconnect { machine } => (
+            ReplyOk::Route(crate::daemon::ssh::SshManager::global().disconnect_machine(&machine)?),
             Vec::new(),
         ),
         ControlRequest::Status => (
@@ -1051,6 +1257,21 @@ fn preview_scratch_dir() -> String {
 
 fn paths(v: &[String]) -> Vec<PathBuf> {
     v.iter().map(PathBuf::from).collect()
+}
+
+fn finalize_expired_pending_closes(
+    directory: Option<&dyn super::PaneDirectory>,
+    expired: &machine::PendingCloseExpired,
+) {
+    let Some(directory) = directory else {
+        return;
+    };
+    for pane in &expired.hibernated {
+        directory.hibernate_pane(*pane);
+    }
+    for pane in &expired.killed {
+        directory.close_pane(*pane);
+    }
 }
 
 fn clamp_usize(v: u64) -> usize {

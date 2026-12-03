@@ -182,6 +182,10 @@ impl Tab {
         cx: &App,
     ) -> Option<PaneSlot> {
         let target = self.command_target(window, cx)?;
+        if self.take_pending_pip(target.entity_id()) {
+            return Some(target);
+        }
+        self.clear_pending_pip();
         let restoring = self
             .pip_slot(cx)
             .is_some_and(|pip| pip.entity_id() == target.entity_id());
@@ -204,6 +208,15 @@ impl Tab {
         window: &Window,
         cx: &App,
     ) -> Option<PaneSlot> {
+        if let Some(pending) = self.pending_pip.take()
+            && let Some(slot) = self
+                .pane
+                .leaves()
+                .into_iter()
+                .find(|slot| slot.entity_id() == pending)
+        {
+            return Some(slot);
+        }
         let pip = self.pip_slot(cx)?;
         let fallback = self
             .pane
@@ -226,6 +239,7 @@ impl Tab {
         workspace: WorkspaceId,
         cx: &App,
     ) -> Option<Option<PaneSlot>> {
+        self.take_pending_pip(target);
         let fallback = self
             .pane
             .leaves()
