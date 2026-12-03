@@ -541,7 +541,23 @@ impl LyrelApp {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.parked_deck
                     .update(cx, |deck, cx| deck.focus(None, window, cx));
-            }))
+            }));
+        let entry = div()
+            .relative()
+            .w(px(width))
+            .h(gpui_kit::rems(2.))
+            .child(
+                gpui_kit::canvas(
+                    {
+                        let cell = self.pane_ghost.park_entry_bounds_cell();
+                        move |bounds, _window, _cx| cell.set(Some(bounds))
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(entry)
             .into_any_element();
         Some((entry, width))
     }
@@ -713,6 +729,7 @@ impl LyrelApp {
                     .overflow_hidden()
                     .child(main_layout)
                     .when_some(detach_caret, |this, caret| this.child(caret))
+                    .children(self.render_pane_ghost_layer(window, cx))
                     .when_some(settings_overlay, |this, overlay| this.child(overlay))
                     .when_some(self.render_worktree_prompt_overlay(cx), |this, el| {
                         this.child(el)

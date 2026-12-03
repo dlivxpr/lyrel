@@ -45,6 +45,7 @@ pub(crate) mod notification_history;
 pub(crate) mod palette;
 pub mod pane;
 pub mod pane_drag;
+pub(crate) mod pane_ghost;
 pub(crate) mod pane_liveness;
 pub(crate) mod pane_sidecar;
 pub mod panel_github;

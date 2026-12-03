@@ -392,6 +392,7 @@ pub struct LyrelApp {
     /// Where the active tab's panes were last drawn, which is the frame of
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) pane_ghost: crate::ui::pane_ghost::PaneGhostState,
     pub(crate) file_search: Entity<InputState>,
     _file_search_sub: Subscription,
     pub(crate) settings: Option<Entity<SettingsWindow>>,
@@ -2596,7 +2597,13 @@ impl LyrelApp {
         menu
     }
 
-    fn toggle_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidate = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.command_target(window, cx))
+            .map(|slot| slot.entity_id());
+        let from = candidate.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(target) = self
             .tabs
             .active_mut()
@@ -2606,12 +2613,19 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(target.entity_id(), from, window, cx);
         self.focus_leaf(&target, window, cx);
         self.save_session(cx);
         cx.notify();
     }
 
     pub(crate) fn restore_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidate = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.pip_slot(cx))
+            .map(|slot| slot.entity_id());
+        let from = candidate.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(pip) = self
             .tabs
             .active_mut()
@@ -2621,6 +2635,7 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(pip.entity_id(), from, window, cx);
         self.focus_leaf(&pip, window, cx);
         self.save_session(cx);
         cx.notify();
@@ -2643,6 +2658,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.pane_spatial_bounds(target, window, cx);
         let Some(fallback) = self
             .tabs
             .active_mut()
@@ -2652,6 +2668,7 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(target, from, window, cx);
         self.sync_parked_deck(window, cx);
         if let Some(slot) = fallback {
             self.focus_leaf(&slot, window, cx);
@@ -2670,6 +2687,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.pane_spatial_bounds(target, window, cx);
         let Some(slot) = self
             .tabs
             .active_mut()
@@ -2684,6 +2702,7 @@ impl LyrelApp {
         if self.document_layout(cx) == lyrel_core::core::config::DocumentLayout::Fill {
             self.set_document_layout(lyrel_core::core::config::DocumentLayout::Dock, cx);
         }
+        self.finish_pane_ghost(target, from, window, cx);
         self.sync_parked_deck(window, cx);
         self.focus_leaf(&slot, window, cx);
         self.save_session(cx);
@@ -2715,7 +2734,7 @@ impl LyrelApp {
         });
     }
 
-    fn parked_pane_title(view: &TerminalView, cwd: &str) -> String {
+    pub(crate) fn parked_pane_title(view: &TerminalView, cwd: &str) -> String {
         use lyrel_core::core::program_status::plain_program_text;
         use lyrel_core::core::tab_view::{
             is_shell_program_title, strip_host_prefix, strip_status_mark,
@@ -3903,7 +3922,7 @@ impl LyrelApp {
     /// Both ends of the drop are named by pane rather than by position, so a
     /// pane that closed between the frame that offered the landing and this one
     /// leaves the drop with nothing to land against, and it is refused.
-    fn drop_pane(
+    pub(crate) fn drop_pane(
         &mut self,
         from: gpui_kit::EntityId,
         zone: crate::ui::pane_drag::DropZone<gpui_kit::EntityId>,
@@ -3917,6 +3936,7 @@ impl LyrelApp {
             return;
         };
         self.maximized = None;
+        self.begin_drop_landing_pulse(moved.entity_id(), window, cx);
         self.focus_leaf(&moved, window, cx);
         self.save_session(cx);
         cx.notify();
@@ -4272,8 +4292,15 @@ impl LyrelApp {
     /// with focus off the panes — a palette just closed, the tab strip — takes
     /// the pane the tab remembers, the one switching back to it would focus,
     /// and not whichever leaf the layout happens to list first.
-    fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restoring = self.maximized.is_some();
+        let pane_before = self.maximized.as_ref().map(Entity::entity_id).or_else(|| {
+            self.tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.command_target(window, cx))
+                .map(|slot| slot.entity_id())
+        });
+        let from = pane_before.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(target) = self
             .tabs
             .active_mut()
@@ -4281,6 +4308,8 @@ impl LyrelApp {
         else {
             return;
         };
+        let pane_after = pane_before.unwrap_or_else(|| target.entity_id());
+        self.finish_pane_ghost(pane_after, from, window, cx);
         if restoring {
             self.focus_active(window, cx);
         } else {

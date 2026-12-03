@@ -527,6 +527,7 @@ impl LyrelApp {
             sidebar_groups: Default::default(),
             sidebar_motion: RefCell::new(Default::default()),
             pane_area: Rc::new(Cell::new(None)),
+            pane_ghost: Default::default(),
             file_search,
             _file_search_sub: file_search_sub,
             settings: None,
