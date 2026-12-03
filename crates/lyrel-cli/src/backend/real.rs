@@ -231,6 +231,20 @@ impl Backend for RealBackend {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Option<u16>> {
+        if let Some(RouteTarget::Ssh(spec)) = self.route()? {
+            // A managed pane runs a regular PTY on the remote daemon. Resolve
+            // its workspace there, then bind the forward on the local router.
+            let machine = match self.control(ControlRequest::MachineGet)? {
+                ReplyOk::MachineTree(machine) => machine,
+                other => bail!("the server answered MachineGet with {other:?}"),
+            };
+            let workspace = crate::resolve::workspace_of_pane(&machine, pane)?.id;
+            let forward = PaneClient::local()
+                .ensure_workspace_loopback_forward(workspace, spec, pane, remote_host, remote_port)
+                .context("establishing a loopback forward on the local server")?;
+            return Ok(Some(forward.local_port));
+        }
+
         match self
             .pane_client()?
             .ensure_loopback_forward(pane, remote_host, remote_port)

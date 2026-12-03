@@ -13,16 +13,16 @@ use lyrel_protocol::daemon::protocol::{
 };
 use uuid::Uuid;
 
-use super::{ConnectionKey, PromptBroker, SshManager};
+use super::{ConnectionKey, ConnectionUse, PromptBroker, SshManager};
 
 impl SshManager {
-    /// Open (or reuse) a cached SSH connection for `spec` without interactive
-    /// prompts, returning the route's live descriptor.
+    /// Open or reuse an SSH connection without interactive prompts and retain
+    /// it so CLI commands can route over it after this request returns.
     pub fn connect_host(&self, spec: &NativeSshSpec) -> io::Result<RouteInfo> {
         let broker = PromptBroker::new(Box::new(|_| false));
         let (conn, _reused) = self
             .runtime
-            .block_on(self.open_connection(spec, &broker))
+            .block_on(self.open_connection_for(spec, &broker, ConnectionUse::Retain))
             .map_err(|err| io::Error::other(format!("{err:#}")))?;
         Ok(RouteInfo {
             key: conn.key().as_str().to_string(),
@@ -403,6 +403,7 @@ mod tests {
         assert!(connected.connected, "expected live route: {connected:?}");
         assert_eq!(connected.key, key.as_str());
         assert_eq!(connected.kind, "ssh");
+        drop(fake);
         assert!(
             mgr.routes()
                 .iter()

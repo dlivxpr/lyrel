@@ -109,10 +109,8 @@ pub trait Backend {
     /// remote machine (`-m <machine> new --open`).
     fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool>;
 
-    /// Ensure a temporary loopback forward on `pane` when the pane is a native
-    /// SSH session. Returns `Ok(Some(local_port))` when a loopback forward was
-    /// established, or `Ok(None)` when the pane does not use native SSH
-    /// loopback forwarding.
+    /// Ensure a temporary loopback forward for a native SSH pane or a managed
+    /// SSH workspace. Returns the local port, or `None` when no tunnel is needed.
     fn ensure_loopback_forward(
         &mut self,
         pane: u64,

@@ -70,11 +70,12 @@ impl ConnectionKey {
 /// Usually one. A second appears when the first is at the server's session
 /// limit: sshd allows ten sessions per connection by default and each remote
 /// pane is one of them, so a workspace with more panes than that spans several
-/// connections. Weak, like the single connection this used to be — a link
-/// lives as long as something is using it, not as long as the cache.
+/// connections. Ordinary routes are weak and live as long as a consumer uses
+/// them. An explicit `machine connect` retains one until disconnect.
 #[derive(Default)]
 struct ConnPool {
     conns: Vec<Weak<SshConnection>>,
+    retained: Option<Arc<SshConnection>>,
 }
 
 impl ConnPool {
@@ -102,10 +103,20 @@ impl ConnPool {
     fn prune(&mut self) {
         self.conns
             .retain(|weak| weak.upgrade().is_some_and(|conn| conn.is_alive()));
+        if self.retained.as_ref().is_some_and(|conn| !conn.is_alive()) {
+            self.retained = None;
+        }
     }
 }
 
 type ConnSlot = Arc<tokio::sync::Mutex<ConnPool>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionUse {
+    Probe,
+    Reuse,
+    Retain,
+}
 
 /// How many times one open goes back to the cache after a connection turned
 /// out to be full. Each refusal takes that connection out of rotation for a
@@ -261,7 +272,7 @@ impl SshManager {
         let started = std::time::Instant::now();
 
         let outcome = self.runtime.block_on(async {
-            let dial = self.open_connection_reusing(spec, &broker, false);
+            let dial = self.open_connection_for(spec, &broker, ConnectionUse::Probe);
             match tokio::time::timeout(budget, dial).await {
                 Ok(result) => result.map_err(|e| format!("{e}")),
                 Err(_) => Err("connection timed out".to_string()),
@@ -681,37 +692,32 @@ impl SshManager {
         spec: &'a NativeSshSpec,
         broker: &'a Arc<PromptBroker>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<(Arc<SshConnection>, bool)>> + Send + 'a>> {
-        self.open_connection_reusing(spec, broker, true)
+        self.open_connection_for(spec, broker, ConnectionUse::Reuse)
     }
 
-    /// `reuse` is what separates opening a session from testing one. A session
-    /// is glad to ride an existing connection; a test that did would report on
-    /// the credentials that connection was made with, not the ones in the form
-    /// — a password typed wrong would come back green. So a test dials its own
-    /// and leaves the cache to the sessions.
-    ///
-    /// It leaves the cache's *lock* alone too. The slot is held for the whole
-    /// handshake, so a test that took it would stall every Connect to the same
-    /// host behind a connection it is not going to leave them — and, waiting
-    /// its turn behind a session already dialling, would spend its own budget
-    /// on the queue and come back "connection timed out" about a host that
-    /// answers fine.
-    fn open_connection_reusing<'a>(
+    /// A probe dials separately so it tests the supplied credentials without
+    /// waiting on or populating the pool. Ordinary sessions only borrow the
+    /// pool's connections. Explicit machine links retain one in the pool.
+    fn open_connection_for<'a>(
         &'a self,
         spec: &'a NativeSshSpec,
         broker: &'a Arc<PromptBroker>,
-        reuse: bool,
+        usage: ConnectionUse,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<(Arc<SshConnection>, bool)>> + Send + 'a>> {
         Box::pin(async move {
             let key = ConnectionKey::from_spec(spec);
-            let mut guard = match reuse {
-                true => {
+            let mut guard = match usage {
+                ConnectionUse::Probe => None,
+                ConnectionUse::Reuse | ConnectionUse::Retain => {
                     let slot: ConnSlot = {
                         let mut map = self.conns.lock().unwrap();
                         map.entry(key.clone()).or_default().clone()
                     };
-                    let guard = slot.lock_owned().await;
+                    let mut guard = slot.lock_owned().await;
                     if let Some(conn) = guard.usable() {
+                        if usage == ConnectionUse::Retain {
+                            guard.retained = Some(Arc::clone(&conn));
+                        }
                         return Ok((conn, true));
                     }
                     if guard.any_live() {
@@ -722,7 +728,6 @@ impl SshManager {
                     }
                     Some(guard)
                 }
-                false => None,
             };
 
             let has_proxy_command =
@@ -784,11 +789,14 @@ impl SshManager {
                 SshConnection::new_with_dead_tx(handle, key.clone(), remote_forwards, dead_tx);
             if let Some(guard) = guard.as_mut() {
                 guard.add(&conn);
+                if usage == ConnectionUse::Retain {
+                    guard.retained = Some(Arc::clone(&conn));
+                }
             }
             // Drop the connection-slot lock before recovering waiting forwards
             // (which may bind local sockets or send remote tcpip-forward RPCs).
             drop(guard);
-            if reuse {
+            if usage != ConnectionUse::Probe {
                 self.forwards.recover_host(&key, &conn).await;
             }
             Ok((conn, false))

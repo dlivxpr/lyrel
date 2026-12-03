@@ -1388,9 +1388,8 @@ impl SshManager {
     /// they do not return on the next connection, and retire cached connections.
     pub fn disconnect_host(&self, key: &ConnectionKey) {
         let slot = self.conns.lock().unwrap().get(key).cloned();
-        if let Some(slot) = slot
-            && let Ok(mut pool) = slot.try_lock()
-        {
+        if let Some(slot) = slot {
+            let mut pool = self.runtime.block_on(slot.lock());
             for conn in pool.live() {
                 conn.mark_dead();
             }
