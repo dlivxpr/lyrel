@@ -3967,6 +3967,7 @@ impl LyrelApp {
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.visual_tab_order(cx);
         if let Some(next) = self.tabs.next_in(&order, forward) {
+            self.sidebar_motion.borrow_mut().mark_keyboard_tab_switch();
             self.activate(next, window, cx);
         }
     }
@@ -3998,6 +3999,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_motion.borrow_mut().mark_keyboard_tab_switch();
         self.activate_tab(index, false, window, cx);
         if !self.sidebar_nav_focus.is_focused(window) {
             window.focus(&self.sidebar_nav_focus, cx);
