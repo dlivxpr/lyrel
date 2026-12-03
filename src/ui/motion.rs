@@ -33,7 +33,6 @@ pub(crate) const AGENT_WAKE_MS: u64 = 240;
 pub(crate) const RATIO_CYCLE_MS: u64 = 220;
 
 /// Side-panel row title -> document header bridge duration on first open.
-#[allow(dead_code)]
 pub(crate) const BRIDGE_MS: u64 = 220;
 
 /// Settings theme-editor card disclosure and chart interpolation duration.

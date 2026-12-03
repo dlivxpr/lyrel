@@ -98,6 +98,7 @@ pub(crate) mod tab_transfer;
 mod tab_transfer_tests;
 pub mod theme;
 pub(crate) mod theme_transition;
+pub(crate) mod title_bridge;
 pub mod tray;
 pub(crate) mod tree_disclosure;
 pub mod tree_sync;

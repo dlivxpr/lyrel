@@ -394,6 +394,7 @@ pub struct LyrelApp {
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) pane_ghost: crate::ui::pane_ghost::PaneGhostState,
+    pub(crate) title_bridge: crate::ui::title_bridge::TitleBridgeState,
     pub(crate) file_search: Entity<InputState>,
     _file_search_sub: Subscription,
     pub(crate) settings: Option<Entity<SettingsWindow>>,

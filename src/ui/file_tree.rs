@@ -449,6 +449,11 @@ pub(crate) struct FileTree {
     editor: Option<gpui_kit::WeakEntity<lyrel_workbench_editor::code_editor::EditorPanelState>>,
     /// Active and recent streaming remote uploads/downloads with progress & cancel UI.
     transfers: transfers::FileTransferTray,
+    /// Per-render sequence & prepainted bounds for side-panel title bridge (#583).
+    bridge_render_seq: u64,
+    bridge_row_bounds:
+        Rc<RefCell<std::collections::HashMap<PathBuf, (u64, gpui_kit::Bounds<gpui_kit::Pixels>)>>>,
+    bridge_viewport_bounds: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     #[cfg(test)]
     reveal_hook: Option<Rc<dyn Fn(&Path)>>,
     #[cfg(test)]
@@ -564,6 +569,9 @@ impl FileTree {
             view: FileTreeView::default(),
             editor: None,
             transfers: transfers::FileTransferTray::default(),
+            bridge_render_seq: 0,
+            bridge_row_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            bridge_viewport_bounds: Rc::new(std::cell::Cell::new(None)),
             #[cfg(test)]
             reveal_hook: None,
             #[cfg(test)]
@@ -584,6 +592,19 @@ impl FileTree {
             return dir.clone();
         }
         crate::ui::sftp::local_download_dir()
+    }
+
+    pub(crate) fn visible_row_bounds(
+        &self,
+        path: &Path,
+    ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        let rows = self.bridge_row_bounds.borrow();
+        let &(seq, bounds) = rows.get(path)?;
+        if seq != self.bridge_render_seq {
+            return None;
+        }
+        let viewport = self.bridge_viewport_bounds.get()?;
+        crate::ui::title_bridge::bounds_visible_in_viewport(bounds, viewport).then_some(bounds)
     }
 
     /// The editor entity, injected at bootstrap, for the row dirty dots.
@@ -2094,6 +2115,7 @@ impl FileTree {
 
 impl gpui_kit::Render for FileTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bridge_render_seq = self.bridge_render_seq.wrapping_add(1);
         // Expand first: newly opened ancestors belong to this frame's
         // projection. The reveal has to open its ancestors here rather than
         // where it was asked for: the roots above may only have just landed,
@@ -2346,11 +2368,25 @@ impl gpui_kit::Render for FileTree {
                     },
                 ))
             });
-        let tree_body = lyrel_ui_base::scrollbar::with_vertical_scrollbar(
-            "right-panel-tree-scrollbar",
-            column,
-            &self.list,
-        );
+        let viewport_cell = self.bridge_viewport_bounds.clone();
+        let tree_body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .relative()
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _window, _cx| viewport_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(lyrel_ui_base::scrollbar::with_vertical_scrollbar(
+                "right-panel-tree-scrollbar",
+                column,
+                &self.list,
+            ));
         let tray = self.transfers.render(window, cx);
         v_flex()
             .flex_1()
@@ -2535,7 +2571,23 @@ impl FileTree {
             .aria_selected(selected)
             .when(is_dir, |r| r.aria_expanded(row.expanded))
             .items_center()
+            .relative()
             .gap(px(TREE_GAP))
+            .when(!is_dir, |d| {
+                let rows = self.bridge_row_bounds.clone();
+                let seq = self.bridge_render_seq;
+                let row_path = path.clone();
+                d.child(
+                    gpui_kit::canvas(
+                        move |bounds, _window, _cx| {
+                            rows.borrow_mut().insert(row_path.clone(), (seq, bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .h(px(TREE_ROW_H))
             .pl(px(ROW_INSET + row.depth as f32 * INDENT))
             .pr(px(ROW_INSET))
