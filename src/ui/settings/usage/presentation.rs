@@ -1015,15 +1015,15 @@ impl UsagePage {
                 )
                 .on_click(cx.listener(|p, _, w, cx| p.submit(w, cx))),
             );
-        dialog::card("usage-form", t(title).trim_end_matches('…'), 540., cx)
+        let card = dialog::card("usage-form", t(title).trim_end_matches('…'), 540., cx)
             .w(gpui_kit::rems(34.))
             .max_w_full()
             .max_h_full()
             .child(dialog::header(t(title).trim_end_matches('…'), cx))
             .child(form)
             .child(footer)
-            .focus_trap("usage-form-trap", &self.form_focus)
-            .into_any_element()
+            .focus_trap("usage-form-trap", &self.form_focus);
+        dialog::enter("usage-form-entrance", card, cx).into_any_element()
     }
 
     pub(super) fn render_overlay(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {

@@ -547,7 +547,7 @@ pub(crate) fn render_remote_directory_overlay<V: 'static>(
         .justify_center()
         .p_3()
         .bg(crate::ui::theme::overlay_background(cx))
-        .child(card)
+        .child(crate::ui::dialog::enter(id("dialog-entrance"), card, cx))
         .into_any_element()
 }
 

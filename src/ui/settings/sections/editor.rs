@@ -1288,7 +1288,7 @@ impl SettingsWindow {
                     this.cancel_editor_server_dialog(window, cx);
                 }),
             )
-            .child(card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+            .child(dialog::enter("editor-lsp-server-dialog-entrance", card, cx));
 
         Some(scrim.into_any_element())
     }

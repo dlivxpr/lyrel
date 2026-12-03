@@ -573,7 +573,7 @@ impl LyrelApp {
                 .items_center()
                 .justify_start()
                 .pt(px(crate::ui::switcher::CARD_TOP))
-                .child(card)
+                .child(dialog::enter("worktree-prompt-card-entrance", card, cx))
                 .into_any_element(),
         )
     }

@@ -87,11 +87,9 @@ pub(crate) const KEYBOARD_SCALE: f32 = 0.7;
 pub(crate) const FLOAT_OFFSET: f32 = 0.5;
 
 /// Horizontal directional bias (in `rem`) for pointer-triggered Search Everywhere.
-#[allow(dead_code)]
 pub(crate) const ANCHOR_BIAS_X: f32 = 0.75;
 
 /// Horizontal slide travel (in `rem`) for detail drills and switcher paging.
-#[allow(dead_code)]
 pub(crate) const DETAIL_SLIDE: f32 = 0.625;
 
 /// Vertical lift (in `rem`) for incoming stacked document surfaces.
@@ -105,7 +103,6 @@ pub(crate) const CONTEXT_NUDGE: f32 = 0.25;
 
 /// Resolves a `rem`-proportional spatial offset into logical [`Pixels`] using
 /// the window's active root `rem` size (`ui_font_size`).
-#[allow(dead_code)]
 pub(crate) fn rem_px(rems: f32, window: &Window) -> Pixels {
     window.rem_size() * rems
 }
