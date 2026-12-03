@@ -1205,15 +1205,31 @@ mod gpui_tests {
                 window.render_frame(cx);
             });
             vcx.background_executor.run_until_parked();
-            let loading = app.read_with(vcx, |app, _| {
-                app.github
+            let ready = app.read_with(vcx, |app, cx| {
+                let scm = cx.try_global::<crate::ui::scm::data::ScmData>();
+                !app.github
                     .remotes
                     .values()
                     .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+                    && app.github.remotes.iter().all(|(repo, r)| {
+                        matches!(
+                            r,
+                            crate::ui::github::RemoteLookup::Ready { epoch, .. }
+                                if scm.is_none_or(|s| *epoch == s.epoch(repo.host, &repo.root))
+                        )
+                    })
             });
-            if !loading {
+            if ready {
                 vcx.update(|window, cx| window.render_frame(cx));
-                return;
+                let still_ready = app.read_with(vcx, |app, _| {
+                    !app.github
+                        .remotes
+                        .values()
+                        .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+                });
+                if still_ready {
+                    return;
+                }
             }
             assert!(
                 std::time::Instant::now() < deadline,

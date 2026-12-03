@@ -617,31 +617,49 @@ fn github_list_bridges_closed_to_open_skips_in_place_and_handles_scrolled_out_fa
         "GitHub body opacity ({mid_op}) fades across 45%–100%"
     );
 
+    let wait_github_remotes = |vcx: &mut VisualTestContext| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            vcx.update(|window, cx| {
+                let _ = window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+            vcx.background_executor.run_until_parked();
+            let ready = app.read_with(vcx, |app, cx| {
+                let scm = cx.try_global::<crate::ui::scm::data::ScmData>();
+                !app.github.remotes.is_empty()
+                    && app.github.remotes.iter().all(|(repo, r)| {
+                        matches!(
+                            r,
+                            crate::ui::github::RemoteLookup::Ready { epoch, .. }
+                                if scm.is_none_or(|s| *epoch == s.epoch(repo.host, &repo.root))
+                        )
+                    })
+            });
+            if ready {
+                vcx.update(|window, cx| window.render_frame(cx));
+                let still_ready = app.read_with(vcx, |app, _| {
+                    !app.github
+                        .remotes
+                        .values()
+                        .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+                });
+                if still_ready {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GitHub remotes reload did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
     // Settle open.
     vcx.executor().advance_clock(Duration::from_millis(240));
     vcx.run_until_parked();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        vcx.update(|window, cx| {
-            let _ = window.simulate_next_frame(cx);
-            window.render_frame(cx);
-        });
-        vcx.background_executor.run_until_parked();
-        let ready = app.read_with(&vcx, |app, _| {
-            !app.github
-                .remotes
-                .values()
-                .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
-        });
-        if ready {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "GitHub remotes reload did not settle after bridge open"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_github_remotes(&mut vcx);
     assert_settled_zero_frames(&mut vcx, "GitHub open bridge settled");
 
     // Click issue #2 while already open -> in-place update, NO title bridge!
@@ -669,6 +687,7 @@ fn github_list_bridges_closed_to_open_skips_in_place_and_handles_scrolled_out_fa
     );
     vcx.executor().advance_clock(Duration::from_millis(320));
     vcx.run_until_parked();
+    wait_github_remotes(&mut vcx);
     assert_settled_zero_frames(&mut vcx, "GitHub reverse close settled");
 
     // Re-open issue #1, settle, then scroll list far down so row #1 is scrolled out of viewport.
@@ -676,6 +695,7 @@ fn github_list_bridges_closed_to_open_skips_in_place_and_handles_scrolled_out_fa
         window.click("panel-github-item-1", cx);
     });
     vcx.executor().advance_clock(Duration::from_millis(320));
+    wait_github_remotes(&mut vcx);
     settle(&mut vcx);
 
     app.update_in(&mut vcx, |app, _, cx| {

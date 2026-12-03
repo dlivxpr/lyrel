@@ -76,6 +76,7 @@ pub(crate) type Connector = Arc<dyn Fn() -> Connection + Send + Sync>;
 pub(crate) enum RemoteLookup {
     Loading {
         request: u64,
+        previous: Option<Arc<Vec<GitHubRemote>>>,
     },
     Ready {
         epoch: u64,
@@ -400,9 +401,18 @@ impl LyrelApp {
                 epoch: read_epoch,
                 list,
             }) if *read_epoch == epoch => list.clone(),
-            Some(RemoteLookup::Loading { .. }) => return GhTarget::Pending,
-            _ => {
-                self.github_load_remotes(host, repo, epoch, cx);
+            Some(RemoteLookup::Loading {
+                previous: Some(list),
+                ..
+            }) => list.clone(),
+            Some(RemoteLookup::Loading { previous: None, .. }) => return GhTarget::Pending,
+            Some(RemoteLookup::Ready { list, .. }) => {
+                let prev = list.clone();
+                self.github_load_remotes(host.clone(), repo.clone(), epoch, Some(prev.clone()), cx);
+                prev
+            }
+            None => {
+                self.github_load_remotes(host, repo, epoch, None, cx);
                 return GhTarget::Pending;
             }
         };
@@ -426,13 +436,18 @@ impl LyrelApp {
         host: SharedHost,
         repo: RepoKey,
         epoch: u64,
+        previous: Option<Arc<Vec<GitHubRemote>>>,
         cx: &mut Context<Self>,
     ) {
         self.github.remote_request += 1;
         let request = self.github.remote_request;
-        self.github
-            .remotes
-            .insert(repo.clone(), RemoteLookup::Loading { request });
+        self.github.remotes.insert(
+            repo.clone(),
+            RemoteLookup::Loading {
+                request,
+                previous: previous.clone(),
+            },
+        );
         let root = repo.root.clone();
         lyrel_ui_base::host_ops::HostOps::run(
             host,
@@ -440,7 +455,7 @@ impl LyrelApp {
             move |h| lyrel_core::core::git::git(h, &root, &["remote", "-v"]),
             move |this, out, cx| {
                 if !matches!(this.github.remotes.get(&repo),
-                    Some(RemoteLookup::Loading { request: current }) if *current == request)
+                    Some(RemoteLookup::Loading { request: current, .. }) if *current == request)
                 {
                     return;
                 }
@@ -449,7 +464,17 @@ impl LyrelApp {
                     .epoch(repo.host, &repo.root)
                     != epoch
                 {
-                    this.github.remotes.remove(&repo);
+                    if let Some(prev) = previous {
+                        this.github.remotes.insert(
+                            repo,
+                            RemoteLookup::Ready {
+                                epoch: epoch.wrapping_sub(1),
+                                list: prev,
+                            },
+                        );
+                    } else {
+                        this.github.remotes.remove(&repo);
+                    }
                     cx.notify();
                     return;
                 }
