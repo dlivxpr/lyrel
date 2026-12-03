@@ -140,6 +140,379 @@ fn toast_entrance_settles_and_reduce_keeps_the_pill_static(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn connection_notice_exit_fades_downward_retriggers_mid_exit_and_honors_reduce(
+    cx: &mut TestAppContext,
+) {
+    let (app, mut vcx, mut streams) = test_window::harness_with_tabs(cx, 2);
+    set_motion(&mut vcx, MotionPreference::Allow);
+    // Switch to tab 0, give it an SSH spec, and drop its link so the notice appears.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(0, window, cx);
+    });
+    vcx.run_until_parked();
+    give_pane_an_ssh_spec(&app, &mut vcx);
+    drop_ssh_link(&mut streams[0]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        vcx.run_until_parked();
+        let up = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("ssh-strip-reason").is_some()
+        });
+        if up {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the SSH notice never appeared after the link dropped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("ssh-strip-reason").visible());
+    });
+
+    // Resolving/dismissing the notice (switching to connected tab 1) plays a
+    // 150ms downward fade-out without blocking keyboard input to tab 1.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(1, window, cx);
+    });
+    vcx.run_until_parked();
+    let exit_y_start = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ssh-strip-reason").is_none(),
+            "live notice pill should be gone once resolved"
+        );
+        let exiting = window.find("ssh-status-strip-exiting");
+        assert!(exiting.visible(), "exiting notice should be mounted");
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "notice exit should animate under Normal motion"
+        );
+        exiting.bounds().origin.y
+    });
+
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(60));
+    vcx.run_until_parked();
+    let exit_y_mid = vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        window.find("ssh-status-strip-exiting").bounds().origin.y
+    });
+    assert!(
+        exit_y_mid > exit_y_start,
+        "exiting notice must move downward (+FLOAT_OFFSET): start={exit_y_start:?}, mid={exit_y_mid:?}"
+    );
+
+    // Keystrokes pass straight through while the notice is exiting.
+    vcx.simulate_keystrokes("x");
+    vcx.run_until_parked();
+    assert_eq!(
+        pane_input(&mut streams[1]).as_deref(),
+        Some(&b"x"[..]),
+        "exiting notice must not block keyboard input to the live terminal"
+    );
+
+    // After NOTICE_EXIT_MS (150ms), the exiting notice unmounts with 0 trailing frames.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(120));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ssh-status-strip-exiting").is_none(),
+            "exiting notice must unmount after NOTICE_EXIT_MS"
+        );
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "unmounted notice must request 0 trailing frames"
+        );
+    });
+
+    // Mid-exit re-trigger: return to tab 0, settle, leave to start exit, then
+    // return to tab 0 mid-exit — exiting pill clears and live pill re-enters cleanly.
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(0, window, cx);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("ssh-strip-reason").visible());
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(1, window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ssh-status-strip-exiting").is_some());
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    vcx.run_until_parked();
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(0, window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ssh-status-strip-exiting").is_none(),
+            "mid-exit re-trigger must cancel the exiting pill immediately"
+        );
+        assert!(
+            window.try_find("ssh-strip-reason").is_some(),
+            "mid-exit re-trigger must mount the live pill immediately"
+        );
+    });
+
+    // Snappy (0.5x = 75ms) unmounts before Normal's 150ms base duration.
+    set_motion(&mut vcx, MotionPreference::Snappy);
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(1, window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ssh-status-strip-exiting").is_some());
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(90));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ssh-status-strip-exiting").is_none(),
+            "Snappy notice exit (75ms) must unmount by 90ms"
+        );
+        assert_eq!(window.simulate_next_frame(cx), 0);
+    });
+
+    // Reduce / Off unmounts in 0 frames.
+    set_motion(&mut vcx, MotionPreference::Reduce);
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(0, window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let _ = window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("ssh-strip-reason").visible());
+    });
+    app.update_in(&mut vcx, |app, window, cx| {
+        app.activate(1, window, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ssh-status-strip-exiting").is_none(),
+            "Reduce must not mount an exiting notice pill"
+        );
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Reduce notice dismissal must complete in 0 animation frames"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn pending_pane_handoff_focuses_immediately_passes_keystrokes_mid_fade_and_honors_reduce(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::pane::PaneSlot;
+    use lyrel_ui_base::actions::SplitRight;
+
+    let (app, mut vcx, _stream) = test_window::harness_with_pane(cx);
+    set_motion(&mut vcx, MotionPreference::Allow);
+
+    // Helper: split right to create a focused PendingPane, then deliver a test shell.
+    let spawn_and_land = |app: &gpui_kit::Entity<crate::ui::app::LyrelApp>,
+                          vcx: &mut gpui_kit::VisualTestContext,
+                          pane_id: u64| {
+        app.update_in(vcx, |app, window, cx| {
+            app.focus_active(window, cx);
+        });
+        vcx.dispatch_action(SplitRight);
+        vcx.run_until_parked();
+
+        let (pending, daemon) = app.update_in(vcx, |app, window, cx| {
+            let pending = app.tabs[app.tabs.active_index()]
+                .pane
+                .leaves()
+                .into_iter()
+                .find_map(|slot| match slot {
+                    PaneSlot::Connecting(p) => Some(p),
+                    PaneSlot::Ready(_) => None,
+                })
+                .expect("SplitRight must create a PendingPane");
+            window.focus(&pending.read(cx).focus_handle(cx), cx);
+            let (parts, daemon) =
+                lyrel_terminal::view::quiet_test_shell_parts(pane_id, Some(app.workspace));
+            pending.update(cx, |p, cx| p.deliver_test_shell(parts, window, cx));
+            (pending, daemon)
+        });
+        let _ = pending;
+        vcx.run_until_parked();
+
+        let ready = app.update_in(vcx, |app, _, cx| {
+            app.tabs[app.tabs.active_index()]
+                .pane
+                .terminals()
+                .into_iter()
+                .find(|t| t.read(cx).pane_id == pane_id)
+                .expect("land_pane must mount the live TerminalView immediately")
+        });
+        (ready, daemon)
+    };
+
+    // Normal motion (160ms): live terminal mounts & focuses on frame 1 while the
+    // non-intercepting loading overlay fades out over PENDING_FADE_MS.
+    let (ready_1, mut daemon_1) = spawn_and_land(&app, &mut vcx, 42);
+    let overlay_1 = (
+        "pending-pane-handoff",
+        ready_1.entity_id().as_u64() as usize,
+    );
+    let focus_1 = ready_1.read_with(&vcx, |v, cx| v.focus_handle(cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.focused(cx),
+            Some(focus_1.clone()),
+            "live terminal must be focused immediately on frame 1"
+        );
+        assert!(
+            window.find(overlay_1).visible(),
+            "fading loading overlay must be mounted on frame 1 under Normal motion"
+        );
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "pending handoff fade must animate under Normal motion"
+        );
+    });
+
+    // Mid-fade (60ms < 160ms): overlay is still fading, yet keystrokes pass
+    // straight through to ClientMsg::Input immediately.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(60));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(overlay_1).is_some(),
+            "loading overlay should still be fading at 60ms"
+        );
+    });
+    vcx.simulate_keystrokes("z");
+    vcx.run_until_parked();
+    assert_eq!(
+        pane_input(&mut daemon_1).as_deref(),
+        Some(&b"z"[..]),
+        "keystrokes typed mid-fade must reach the daemon PTY stream immediately"
+    );
+
+    // Settled (> 160ms): overlay unmounts cleanly with 0 trailing frames.
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(140));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(overlay_1).is_none(),
+            "loading overlay must unmount after PENDING_FADE_MS"
+        );
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "unmounted loading overlay must request 0 trailing frames"
+        );
+    });
+
+    // Snappy (0.5x = 80ms) settles before Normal's 160ms base duration.
+    set_motion(&mut vcx, MotionPreference::Snappy);
+    let (ready_2, _daemon_2) = spawn_and_land(&app, &mut vcx, 43);
+    let overlay_2 = (
+        "pending-pane-handoff",
+        ready_2.entity_id().as_u64() as usize,
+    );
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(overlay_2).visible());
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(95));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(overlay_2).is_none(),
+            "Snappy handoff (80ms) must unmount by 95ms"
+        );
+        assert_eq!(window.simulate_next_frame(cx), 0);
+    });
+
+    // Reduce / Off: live terminal focuses immediately, no overlay is mounted, 0 frames.
+    set_motion(&mut vcx, MotionPreference::Reduce);
+    let (ready_3, mut daemon_3) = spawn_and_land(&app, &mut vcx, 44);
+    let overlay_3 = (
+        "pending-pane-handoff",
+        ready_3.entity_id().as_u64() as usize,
+    );
+    let focus_3 = ready_3.read_with(&vcx, |v, cx| v.focus_handle(cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        // Drain any one-shot mount/preference callback without advancing the clock.
+        let _ = window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(window.focused(cx), Some(focus_3));
+        assert!(
+            window.try_find(overlay_3).is_none(),
+            "Reduce must not mount a fading handoff overlay"
+        );
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Reduce pending handoff must complete in 0 animation frames"
+        );
+    });
+    vcx.simulate_keystrokes("k");
+    vcx.run_until_parked();
+    assert_eq!(
+        pane_input(&mut daemon_3).as_deref(),
+        Some(&b"k"[..]),
+        "keystrokes reach the live terminal immediately under Reduce"
+    );
+}
+
+#[gpui_kit::test]
 fn picker_entrance_settles_and_fast_dismiss_returns_the_keyboard(cx: &mut TestAppContext) {
     let (app, mut vcx, mut streams) = test_window::harness_with_tabs(cx, 1);
     let daemon = &mut streams[0];

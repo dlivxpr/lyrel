@@ -135,6 +135,8 @@ pub(crate) struct PaneChrome {
     pub revealed_header: Option<gpui_kit::EntityId>,
     /// Pane whose temporarily revealed header should receive focus this frame.
     pub focus_revealed_header: Option<gpui_kit::EntityId>,
+    /// Active `PendingPane -> TerminalView` loading cover fade-outs.
+    pub pending_handoffs: Rc<std::cell::RefCell<crate::ui::pending_pane::PendingHandoffs>>,
 }
 
 /// Floating indicator + explicit takeover action shown on a pane when this
@@ -1255,6 +1257,15 @@ impl Pane<PaneSlot> {
                             d.when(dim < 1., |d| d.opacity(dim)).child(p.clone())
                         }
                     })
+                    .when_some(
+                        v.terminal().and_then(|_| {
+                            chrome
+                                .pending_handoffs
+                                .borrow_mut()
+                                .render_overlay(id, window, cx)
+                        }),
+                        |d, overlay| d.child(overlay),
+                    )
                     .when(grip, |d| {
                         d.child(crate::ui::pane_drag::handle(v, chrome, window, cx))
                     })

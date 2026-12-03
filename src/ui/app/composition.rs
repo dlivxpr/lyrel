@@ -72,17 +72,40 @@ impl LyrelApp {
         )
     }
 
-    fn render_remote_input_notice(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        if self.tabs.is_empty() {
-            return None;
-        }
-        let notice = self.remote_status(cx)?.input_notice()?;
+    fn render_remote_input_notice(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let live = (!self.tabs.is_empty())
+            .then(|| self.remote_status(cx).and_then(|s| s.input_notice()))
+            .flatten()
+            .map(|notice| {
+                let accent = cx.theme().warning;
+                let snapshot = crate::ui::notice::NoticeExitSnapshot {
+                    accent,
+                    headline: notice.to_string(),
+                    detail: None,
+                };
+                let build_live = move |entrance_gen: u64, cx: &mut Context<Self>| {
+                    crate::ui::notice::pill(
+                        ("remote-input-notice", entrance_gen as usize),
+                        accent,
+                        cx,
+                    )
+                    .child(notice)
+                    .into_any_element()
+                };
+                (snapshot, build_live)
+            });
         // The pill only. `body_area` anchors it, together with whatever else
         // is floating down there — see `ui::notice`.
-        Some(
-            crate::ui::notice::pill("remote-input-notice", cx.theme().warning, cx)
-                .child(notice)
-                .into_any_element(),
+        self.remote_input_notice.render(
+            "remote-input-notice-exit",
+            "remote-input-notice-exiting",
+            live,
+            window,
+            cx,
         )
     }
 }
@@ -141,11 +164,11 @@ impl LyrelApp {
         );
         let sidebar = (self.sidebar_open(cx) || left_slide.is_some())
             .then(|| self.tab_sidebar(window, cx).into_any_element());
-        let ssh_status = self
+        let ssh_leaf = self
             .tabs
             .get(self.tabs.active_index())
-            .and_then(|t| t.pane.focused_or_first(window, cx))
-            .and_then(|leaf| self.render_ssh_status_strip(&leaf, cx));
+            .and_then(|t| t.pane.focused_or_first(window, cx));
+        let ssh_status = self.render_ssh_status_strip(ssh_leaf.as_ref(), window, cx);
         let body = match self.tabs.get(self.tabs.active_index()) {
             None => self.render_home(cx).into_any_element(),
             Some(active_tab) => {
@@ -182,6 +205,7 @@ impl LyrelApp {
                                 fill_padding_with_program_colors,
                                 revealed_header: self.revealed_pane_header,
                                 focus_revealed_header: self.pending_focus_pane_header,
+                                pending_handoffs: self.pending_handoffs.clone(),
                             },
                             window,
                             cx,
@@ -204,6 +228,7 @@ impl LyrelApp {
                             fill_padding_with_program_colors,
                             revealed_header: self.revealed_pane_header,
                             focus_revealed_header: self.pending_focus_pane_header,
+                            pending_handoffs: self.pending_handoffs.clone(),
                         };
                         let panes = active_tab.render_panes(&chrome, window, cx);
                         let all_parked = active_tab.pip_slot(cx).is_none()
@@ -278,7 +303,7 @@ impl LyrelApp {
             // the one carrying buttons.
             .when_some(
                 crate::ui::notice::anchor(
-                    [self.render_remote_input_notice(cx), ssh_status]
+                    [self.render_remote_input_notice(window, cx), ssh_status]
                         .into_iter()
                         .flatten()
                         .collect(),
