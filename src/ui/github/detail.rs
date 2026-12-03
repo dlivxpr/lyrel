@@ -149,6 +149,13 @@ impl LyrelApp {
             scroller,
             &scroll,
         );
+        let body_opacity = self.title_bridge_body_opacity(crate::ui::tab::OverlayTop::Github, cx);
+        let content = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(body_opacity < 1.0, |d| d.opacity(body_opacity))
+            .child(content);
 
         let shell = v_flex()
             .id("github-detail-document")
@@ -374,25 +381,43 @@ impl LyrelApp {
                     ),
             )
             .child(
-                div()
-                    .flex_none()
-                    .text_size(rems(META_MONO))
-                    .font_family(mono)
-                    .text_color(muted)
-                    .child(format!("#{number}")),
+                h_flex()
+                    .id("github-detail-title")
+                    .test_support()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .when(
+                        self.title_bridge_hides_header(crate::ui::tab::OverlayTop::Github, cx),
+                        |d| d.opacity(0.0),
+                    )
+                    .child(
+                        self.title_bridge
+                            .header_title_probe(crate::ui::tab::OverlayTop::Github),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(rems(META_MONO))
+                            .font_family(mono)
+                            .text_color(muted)
+                            .child(format!("#{number}")),
+                    )
+                    .when_some(title, |bar, title| {
+                        bar.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(TEXT))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                    })
+                    .when(!has_title, |bar| bar.child(div().flex_1().min_w_0())),
             )
-            .when_some(title, |bar, title| {
-                bar.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(rems(TEXT))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(title),
-                )
-            })
-            .when(!has_title, |bar| bar.child(div().flex_1().min_w_0()))
             .child(self.github_refresh_tile("github-detail-refresh", Some(repo.clone()), cx))
             .child(
                 github_tile(

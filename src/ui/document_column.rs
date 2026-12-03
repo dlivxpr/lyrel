@@ -907,6 +907,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn reveal_browser_detail(&mut self, id: String, cx: &mut Context<Self>) {
+        self.title_bridge.clear_origin();
         if let Some(tab) = self.tabs.active_mut() {
             tab.reveal_browser_detail(id);
             self.hide_inactive_browser_surfaces(cx);
@@ -920,6 +921,7 @@ impl LyrelApp {
             .active_mut()
             .is_some_and(|tab| tab.dismiss_browser_detail())
         {
+            self.maybe_begin_close_title_bridge(OverlayTop::Browser, cx);
             self.hide_inactive_browser_surfaces(cx);
             self.focus_content(self.document_front(), window, cx);
             cx.notify();
@@ -939,6 +941,7 @@ impl LyrelApp {
             }
         }
         if was_visible {
+            self.maybe_begin_close_title_bridge(OverlayTop::Browser, cx);
             self.hide_inactive_browser_surfaces(cx);
             self.focus_content(self.document_front(), window, cx);
         }

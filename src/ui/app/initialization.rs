@@ -532,6 +532,7 @@ impl LyrelApp {
             remote_input_notice: Default::default(),
             ssh_status_notice: Default::default(),
             pending_handoffs: Default::default(),
+            title_bridge: Default::default(),
             file_search,
             _file_search_sub: file_search_sub,
             settings: None,

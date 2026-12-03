@@ -123,16 +123,27 @@ impl LyrelApp {
                 .text_color(cx.theme().muted_foreground)
                 .child(self.render_document_status(cx))
         });
-        let editor_col = v_flex()
+        let body_opacity = if self.drawio_document_active(cx) {
+            1.0
+        } else {
+            self.title_bridge_body_opacity(crate::ui::tab::OverlayTop::Code, cx)
+        };
+        let editor_body_region = v_flex()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .child(header)
+            .min_h_0()
+            .when(body_opacity < 1.0, |d| d.opacity(body_opacity))
             .when_some(conflict_banner, |this, b| this.child(b))
             .children(bar)
             .child(self.render_editor_groups(breadcrumbs, body, window, cx))
             .children(self.render_editor_problems(window, cx))
             .when_some(document_status, |column, status| column.child(status));
+        let editor_col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(header)
+            .child(editor_body_region);
 
         // The panel's own paint is the same either way; only the box is not.
         // Filling the workspace means stopping the window's translucency and
@@ -652,9 +663,19 @@ impl LyrelApp {
             (None, true) => format!("{name}, {}", t(L10nKey::SettingsUnsaved)),
             (None, false) => name.to_string(),
         };
+        let hide_for_bridge =
+            active && self.title_bridge_hides_header(crate::ui::tab::OverlayTop::Code, cx);
         div()
             .id(("editor-file-tab", id.as_u64()))
             .test_support()
+            .relative()
+            .when(active, |d| {
+                d.child(
+                    self.title_bridge
+                        .header_title_probe(crate::ui::tab::OverlayTop::Code),
+                )
+            })
+            .when(hide_for_bridge, |d| d.opacity(0.0))
             .role(gpui_kit::Role::Tab)
             .aria_label(accessible_name)
             .aria_selected(active)

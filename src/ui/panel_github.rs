@@ -47,6 +47,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.title_bridge.begin_github_panel_render();
         let target = self.github_target(window, cx);
         // No trailing tile: on macOS that would add a "GitHub" heading row no
         // other tab has, just to hold ↻. Refresh sits with the repository's
@@ -160,13 +161,22 @@ impl LyrelApp {
         v_flex()
             .flex_1()
             .min_h_0()
+            .relative()
+            .child(self.title_bridge.github_shell_viewport_probe())
             .child(title)
             .children(pinned)
-            .child(lyrel_ui_base::scrollbar::with_vertical_scrollbar(
-                "panel-github-scrollbar",
-                scroller,
-                scroll,
-            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.title_bridge.github_list_viewport_probe())
+                    .child(lyrel_ui_base::scrollbar::with_vertical_scrollbar(
+                        "panel-github-scrollbar",
+                        scroller,
+                        scroll,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -362,8 +372,15 @@ impl LyrelApp {
                     .font_family(mono.clone())
                     .child(branch.to_string()),
             );
+        let item_state = item.state;
+        let row_title = item.title.clone();
         let row = h_flex()
             .id("panel-github-branch-pull")
+            .relative()
+            .child(
+                self.title_bridge
+                    .github_row_probe(slug.clone(), number, true),
+            )
             .items_center()
             .gap(px(8.))
             .h(px(ROW_H))
@@ -377,7 +394,25 @@ impl LyrelApp {
                 gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
+                let was_closed = this.document_front().is_none();
+                let row_bounds = this.title_bridge.visible_github_row_bounds(&slug, number);
                 this.github_open_detail(slug.clone(), number, window, cx);
+                this.begin_side_panel_open_bridge(
+                    crate::ui::tab::OverlayTop::Github,
+                    crate::ui::title_bridge::BridgeSource::Github {
+                        slug: slug.clone(),
+                        number,
+                    },
+                    crate::ui::title_bridge::BridgeIcon::Github {
+                        state: item_state,
+                        is_pr: true,
+                    },
+                    row_title.clone(),
+                    row_bounds,
+                    was_closed,
+                    window,
+                    cx,
+                );
             }))
             .child(div().flex_none().child(state_glyph(item.state, true, cx)))
             .child(
@@ -678,9 +713,17 @@ impl LyrelApp {
                         .child(age)
                 }))
         });
+        let item_state = item.state;
+        let is_pr = item.is_pr;
+        let row_title = item.title.clone();
         h_flex()
             .id(SharedString::from(format!("panel-github-item-{number}")))
             .test_support()
+            .relative()
+            .child(
+                self.title_bridge
+                    .github_row_probe(slug.clone(), number, false),
+            )
             .role(gpui_kit::Role::ListBoxOption)
             .aria_label(format!("#{number} {}", item.title))
             .aria_selected(selected)
@@ -709,11 +752,29 @@ impl LyrelApp {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
+                let was_closed = this.document_front().is_none();
+                let row_bounds = this.title_bridge.visible_github_row_bounds(&slug, number);
                 let query = this.github_query(&slug);
                 if let Some(cache) = this.github.lists.get_mut(&query) {
                     cache.selected = Some(number);
                 }
                 this.github_open_detail(slug.clone(), number, window, cx);
+                this.begin_side_panel_open_bridge(
+                    crate::ui::tab::OverlayTop::Github,
+                    crate::ui::title_bridge::BridgeSource::Github {
+                        slug: slug.clone(),
+                        number,
+                    },
+                    crate::ui::title_bridge::BridgeIcon::Github {
+                        state: item_state,
+                        is_pr,
+                    },
+                    row_title.clone(),
+                    row_bounds,
+                    was_closed,
+                    window,
+                    cx,
+                );
             }))
             .child(stack_glyph(
                 number,

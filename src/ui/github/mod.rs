@@ -901,6 +901,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.title_bridge.clear_origin();
         self.github.open = Some((slug.clone(), number));
         // The status bar and the header's refresh tile name the checkout the
         // item was opened from. The target is cache-warm — the panel resolved
@@ -942,6 +943,7 @@ impl LyrelApp {
             .is_some();
         self.github.open = None;
         if had_surface {
+            self.maybe_begin_close_title_bridge(crate::ui::tab::OverlayTop::Github, cx);
             if self.document_front().is_some() {
                 self.focus_previous_content(window, cx);
             } else if self.right_panel_open(cx) {

@@ -1759,6 +1759,7 @@ impl LyrelApp {
             window,
             cx,
         );
+        self.title_bridge.begin_browser_panel_render();
         let layout = self.tool_layout();
         let len = layout.web_tabs.len();
         // Clamp a selection left over from a longer list.
@@ -1841,10 +1842,13 @@ impl LyrelApp {
             let tab_id = tab.id.clone();
             let close_id = tab.id.clone();
             let a11y = format!("{label} — {url}");
+            let row_label = label.clone();
             list = list.child(
                 h_flex()
                     .id(row_id)
                     .test_support()
+                    .relative()
+                    .child(self.title_bridge.browser_row_probe(tab.id.clone()))
                     .w_full()
                     // Two text lines with a pixel of breathing room: one row
                     // reads as one page, not two stacked rows.
@@ -1867,8 +1871,22 @@ impl LyrelApp {
                         }
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        let was_closed = this.document_front().is_none();
+                        let row_bounds = this.title_bridge.visible_browser_row_bounds(&tab_id);
                         this.right_panel.browser_list_selected = Some(ix);
                         this.reveal_browser_page(&tab_id, window, cx);
+                        this.begin_side_panel_open_bridge(
+                            crate::ui::tab::OverlayTop::Browser,
+                            crate::ui::title_bridge::BridgeSource::Browser {
+                                tab_id: tab_id.clone(),
+                            },
+                            crate::ui::title_bridge::BridgeIcon::Browser,
+                            row_label.clone(),
+                            row_bounds,
+                            was_closed,
+                            window,
+                            cx,
+                        );
                     }))
                     .child(
                         v_flex()
@@ -2992,11 +3010,18 @@ impl LyrelApp {
             .flex_1()
             .min_h_0()
             .child(title)
-            .child(with_vertical_scrollbar(
-                "right-panel-body-scrollbar",
-                body,
-                &self.right_panel.scroll,
-            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.title_bridge.browser_viewport_probe())
+                    .child(with_vertical_scrollbar(
+                        "right-panel-body-scrollbar",
+                        body,
+                        &self.right_panel.scroll,
+                    )),
+            )
             .into_any_element()
     }
 

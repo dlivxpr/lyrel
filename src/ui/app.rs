@@ -397,6 +397,7 @@ pub struct LyrelApp {
     pub(crate) remote_input_notice: crate::ui::notice::NoticeSlot,
     pub(crate) ssh_status_notice: crate::ui::notice::NoticeSlot,
     pub(crate) pending_handoffs: Rc<RefCell<crate::ui::pending_pane::PendingHandoffs>>,
+    pub(crate) title_bridge: crate::ui::title_bridge::TitleBridgeState,
     pub(crate) file_search: Entity<InputState>,
     _file_search_sub: Subscription,
     pub(crate) settings: Option<Entity<SettingsWindow>>,

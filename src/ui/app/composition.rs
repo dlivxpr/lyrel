@@ -165,6 +165,8 @@ impl LyrelApp {
             cx,
         );
         let doc_seam_px = self.sample_document_boundary_width(doc_slide, window, cx);
+        self.title_bridge_note_slide_offset(doc_slide, doc_seam_px, window, cx);
+        self.advance_title_bridge(window, cx);
         let sidebar = (self.sidebar_open(cx) || left_slide.is_some())
             .then(|| self.tab_sidebar(window, cx).into_any_element());
         let ssh_leaf = self
@@ -864,6 +866,9 @@ impl LyrelApp {
                     .child(main_layout)
                     .when_some(detach_caret, |this, caret| this.child(caret))
                     .children(self.render_pane_ghost_layer(window, cx))
+                    .when_some(self.render_title_bridge_layer(window, cx), |this, el| {
+                        this.child(el)
+                    })
                     .when_some(settings_overlay, |this, overlay| this.child(overlay))
                     .when_some(self.render_worktree_prompt_overlay(cx), |this, el| {
                         this.child(el)
