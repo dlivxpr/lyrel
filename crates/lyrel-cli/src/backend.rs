@@ -117,6 +117,9 @@ pub trait Backend {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Option<u16>>;
+
+    /// Close forwards owned by a removed workspace on the local SSH router.
+    fn teardown_workspace_forwards(&mut self, workspace: WorkspaceId) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -446,6 +449,10 @@ pub mod mock {
             self.loopback_forward_calls
                 .push((pane, remote_host.to_string(), remote_port));
             Ok(self.loopback_forward_port)
+        }
+
+        fn teardown_workspace_forwards(&mut self, _workspace: WorkspaceId) -> Result<()> {
+            Ok(())
         }
     }
 }

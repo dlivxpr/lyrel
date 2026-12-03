@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, FEATURE_OBSERVER_REPLAY_END, LoopbackForward,
-    LoopbackForwardRequest, NativeSshSpec, PaneInfo, PaneProcs, ShellSpec, WinSize, WorkspaceOp,
-    WorkspaceRequest, is_error_kind, peek_frame_kind, take_frame,
+    LoopbackForwardRequest, PaneInfo, PaneProcs, ShellSpec, WinSize, WorkspaceRequest,
+    is_error_kind, peek_frame_kind, take_frame,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -184,32 +184,14 @@ impl PaneClient {
         }
     }
 
-    /// Bind a managed workspace's loopback forward on the SSH router, where
-    /// this client must connect, using the workspace's existing SSH link.
-    pub fn ensure_workspace_loopback_forward(
-        &self,
-        workspace: crate::core::session::WorkspaceId,
-        spec: Box<NativeSshSpec>,
-        pane_id: u64,
-        remote_host: &str,
-        remote_port: u16,
-    ) -> io::Result<LoopbackForward> {
+    /// Submit an operation to the local SSH router for a managed workspace.
+    pub fn on_workspace(&self, request: WorkspaceRequest) -> io::Result<DaemonMsg> {
         let mut stream = self.open()?;
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        ClientMsg::OnWorkspace(Box::new(WorkspaceRequest {
-            workspace,
-            spec,
-            view_pane: pane_id,
-            op: WorkspaceOp::EnsureLoopback {
-                remote_host: remote_host.to_string(),
-                remote_port,
-            },
-        }))
-        .encode(&mut stream)?;
+        ClientMsg::OnWorkspace(Box::new(request)).encode(&mut stream)?;
         match DaemonMsg::read(&mut stream)? {
-            DaemonMsg::LoopbackForward(forward) => Ok(forward),
             DaemonMsg::Error(message) => Err(io::Error::other(message)),
-            other => Err(unexpected_reply("OnWorkspace(EnsureLoopback)", &other)),
+            reply => Ok(reply),
         }
     }
 

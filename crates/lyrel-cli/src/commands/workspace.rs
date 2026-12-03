@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use lyrel_protocol::core::machine::{PaneSeed, Workspace};
 use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk, feature};
 use serde_json::{Value, json};
@@ -110,7 +110,9 @@ fn ws_rm(ws: &str, backend: &mut dyn Backend) -> Result<Outcome> {
     let machine = fetch_machine(backend)?;
     let id = resolve::workspace(&machine, &address::parse_workspace(ws))?.id;
     let reply = backend.control(ControlRequest::WorkspaceRemove { workspace: id })?;
+    let forwards = backend.teardown_workspace_forwards(id);
     hang_up_removed_panes("WorkspaceRemove", reply, backend)?;
+    forwards.context("workspace removed but its SSH forwards could not be closed")?;
     report("", json!({ "removed": id.to_string() }))
 }
 

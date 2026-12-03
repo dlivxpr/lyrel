@@ -97,6 +97,8 @@ createServer((req, res) => res.end(`ssh ${req.url}`))
     }
 
     let ws = cli(&["-m", machine, "new", fixture.remote_home()]);
+    let workspace = ws["id"].as_str().unwrap();
+    fixture.track_workspace(workspace.parse().unwrap());
     let pane = ws["pane"].as_u64().unwrap();
     fixture.track_pane(pane);
     let path = "/callback?fixture=578";
@@ -114,7 +116,6 @@ createServer((req, res) => res.end(`ssh ${req.url}`))
             &url,
         ])
     });
-    cli(&["-m", machine, "ws", "rm", ws["id"].as_str().unwrap()]);
     for result in [&share, &open] {
         let local = result["local_port"].as_u64().unwrap().try_into().unwrap();
         assert_eq!(result["forwarded"], true, "{result}");
@@ -131,6 +132,13 @@ createServer((req, res) => res.end(`ssh ${req.url}`))
         );
     }
     assert_eq!(share["local_port"], open["local_port"]);
+    cli(&["-m", machine, "ws", "rm", workspace]);
+    let local = share["local_port"].as_u64().unwrap().try_into().unwrap();
+    assert_eq!(
+        TcpStream::connect(("127.0.0.1", local)).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "removing the workspace must release the local listener"
+    );
     let disconnected = cli(&["machine", "disconnect", machine]);
     assert_eq!(disconnected["connected"], false);
 }

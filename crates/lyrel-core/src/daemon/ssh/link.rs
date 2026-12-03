@@ -52,7 +52,7 @@ impl SshManager {
         match matches.as_slice() {
             [one] => {
                 let key = ConnectionKey(one.key.clone());
-                self.disconnect_host(&key);
+                self.disconnect_host(&key)?;
                 Ok(RouteInfo {
                     key: one.key.clone(),
                     kind: one.kind.clone(),
@@ -386,7 +386,7 @@ mod tests {
         mgr.handle().block_on(async {
             slot.lock().await.add(&fake.conn);
         });
-        mgr.conns.lock().unwrap().insert(key.clone(), slot);
+        mgr.conns.lock().unwrap().insert(key.clone(), slot.clone());
 
         // `connect_host` reuses the live link and reports it connected.
         let mut profile = SshProfile::new("loopback-fixture");
@@ -410,6 +410,13 @@ mod tests {
                 .any(|r| r.key == connected.key && r.connected),
             "routes must list the connected machine"
         );
+
+        let dialing = slot.try_lock().unwrap();
+        assert_eq!(
+            mgr.disconnect_machine(&connected.key).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(dialing);
 
         let disconnected = mgr
             .disconnect_machine(&connected.key)
