@@ -1338,10 +1338,10 @@ impl LyrelApp {
                 ),
                 false => slot
                     .when_some(
-                        wake_ripple.filter(|_| !cx.reduce_motion()),
+                        wake_ripple.filter(|_| !crate::ui::motion::is_reduced(cx)),
                         |slot, (tab_id, generation)| {
                             use gpui_kit::{Animation, AnimationExt as _};
-                            let wake_duration = crate::ui::motion::duration_ms(
+                            let wake_duration = crate::ui::motion::animation_duration_ms(
                                 crate::ui::motion::AGENT_WAKE_MS,
                                 cx,
                             );

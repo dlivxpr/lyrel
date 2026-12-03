@@ -194,7 +194,13 @@ impl Host for RemotePosixTestHost {
 }
 
 fn settle(vcx: &mut VisualTestContext) {
-    for _ in 0..4 {
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.render_frame(cx));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    for _ in 0..2 {
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.simulate_next_frame(cx);

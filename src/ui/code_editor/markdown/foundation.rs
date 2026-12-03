@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 
 pub(super) fn settle(context: &mut VisualTestContext) {
     context.run_until_parked();
+    context.update(|window, cx| window.render_frame(cx));
+    context.executor().advance_clock(Duration::from_millis(
+        crate::ui::motion::PANEL_SLIDE_MS + 40,
+    ));
+    context.run_until_parked();
     // Test windows have no platform frame loop; run the SDK's actual frame callbacks.
     context.update(|window, cx| {
         window.simulate_next_frame(cx);

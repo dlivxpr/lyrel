@@ -18,9 +18,6 @@ use gpui_kit::{AnyElement, App, Context, TestSupportExt as _, Window, div, prelu
 
 use crate::ui::app::LyrelApp;
 pub(crate) use crate::ui::motion::PANEL_SLIDE_MS;
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use crate::ui::motion::settle;
 
 /// Which panel boundary a slide belongs to. The two flanking panels animate
 /// independently: a toggle on one is never blocked by the other's slide.
@@ -121,7 +118,7 @@ impl LyrelApp {
     /// Cancel slides whose settled state no longer matches their direction
     /// (for example after a narrow-window fallback or reduced-motion change).
     pub(crate) fn reconcile_panel_slides(&mut self, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             self.panel_slides.active = [None, None];
             self.surface_coordinator
                 .uncover(crate::ui::surface_coordinator::CoverSource::SidePanelTransition);
@@ -154,7 +151,7 @@ impl LyrelApp {
         opening: bool,
         cx: &mut Context<Self>,
     ) {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             return;
         }
         let slot = boundary.slot();

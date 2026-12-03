@@ -334,62 +334,6 @@ where
         .into_any_element()
 }
 
-/// One cell of a [`switch_track`]: its glyph, raised when it is what is on
-/// screen, and the tooltip and a11y label that name it — a divider down a frame
-/// cannot say "side by side" on its own.
-#[allow(dead_code)]
-pub(crate) fn switch_cell<H>(
-    id: impl Into<gpui_kit::ElementId>,
-    glyph: gpui_kit::AnyElement,
-    live: bool,
-    tip: L10nKey,
-    on_pick: H,
-    cx: &gpui_kit::App,
-) -> gpui_kit::AnyElement
-where
-    H: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-{
-    let theme = cx.theme();
-    let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().window;
-    let dark = theme.mode.is_dark();
-    div()
-        .id(id)
-        .test_support()
-        .when(cfg!(test), |cell| {
-            cell.debug_selector(move || t(tip).into())
-        })
-        // The glyph has no text for assistive technology to read. Use the
-        // tooltip's localized name and expose the raised cell as a pressed
-        // button; GPUI also routes accessible clicks to the on_click handler.
-        .role(gpui_kit::Role::Button)
-        .aria_label(t(tip))
-        .aria_toggled(if live {
-            gpui_kit::Toggled::True
-        } else {
-            gpui_kit::Toggled::False
-        })
-        .w(px(SWITCH_CELL_W))
-        .h(px(SWITCH_CELL_H))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(SWITCH_CELL_RADIUS))
-        .cursor_pointer()
-        .when(live, |cell| {
-            cell.bg(match dark {
-                true => gpui_kit::rgb(sf.selected).into(),
-                false => theme.background,
-            })
-            .shadow_xs()
-        })
-        .child(glyph)
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(t(tip)).build(window, cx)
-        })
-        .on_click(on_pick)
-        .into_any_element()
-}
-
 /// One document boundary slide in flight (open/close, `Dock <-> Fill`, or
 /// double-click / named ratio cycling).
 #[derive(Clone, Copy, Debug)]
@@ -730,7 +674,7 @@ impl LyrelApp {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             return element;
         }
         let Some(stack) = self.document_stack_motion() else {
@@ -742,7 +686,7 @@ impl LyrelApp {
             } if active_surface == surface => {
                 let lift = crate::ui::motion::rem_px(crate::ui::motion::STACK_LIFT, window);
                 let duration =
-                    crate::ui::motion::duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
+                    crate::ui::motion::animation_duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
                 div()
                     .id("document-stack-cover")
                     .test_support()
@@ -762,7 +706,7 @@ impl LyrelApp {
             StackMotionKind::Recede if self.document_front() == Some(surface) => {
                 let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
                 let duration =
-                    crate::ui::motion::duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
+                    crate::ui::motion::animation_duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
                 let veil = div()
                     .id("document-stack-recede")
                     .test_support()

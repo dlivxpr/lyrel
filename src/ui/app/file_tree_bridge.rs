@@ -49,12 +49,14 @@ impl LyrelApp {
                     .unwrap_or_else(|| path.display().to_string());
                 self.open_file_in_editor(path, window, cx);
                 self.begin_side_panel_open_bridge(
-                    crate::ui::tab::OverlayTop::Code,
-                    crate::ui::title_bridge::BridgeSource::File(path.clone()),
-                    crate::ui::title_bridge::file_bridge_icon(path),
-                    label,
-                    row_bounds,
-                    was_closed,
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Code,
+                        source: crate::ui::title_bridge::BridgeSource::File(path.clone()),
+                        icon: crate::ui::title_bridge::file_bridge_icon(path),
+                        label,
+                        from: row_bounds,
+                        was_closed,
+                    },
                     window,
                     cx,
                 );

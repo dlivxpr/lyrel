@@ -1918,14 +1918,17 @@ impl Render for SearchView {
                     ),
             )
             .children(self.render_shortcut_recorder(cx))
-            .child(self.render_footer(cx))
+            .child(self.render_footer(cx));
+        let card = if crate::ui::motion::is_reduced(cx) {
+            card.into_any_element()
+        } else {
             // Entrance on open only: the overlay unmounts when dismissed, so
             // the one-shot replays each time the picker appears. Pointer opens
             // from the top-bar search button bias toward the trigger corner
             // (`-ANCHOR_BIAS_X, -FLOAT_OFFSET`), whereas keyboard shortcuts
             // drop straight vertically (`-FLOAT_OFFSET`). Under Off/Reduce
             // the card renders at its final state and schedules no frames.
-            .with_animation("search-card-entrance", crate::ui::motion::entrance(cx), {
+            card.with_animation("search-card-entrance", crate::ui::motion::entrance(cx), {
                 let drop = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
                 let bias_x = match self.trigger {
                     SearchTrigger::TopBarPointer => {
@@ -1941,7 +1944,9 @@ impl Render for SearchView {
                         .top(drop * (delta - 1.0))
                         .left(bias_x * (delta - 1.0))
                 }
-            });
+            })
+            .into_any_element()
+        };
 
         div()
             .absolute()

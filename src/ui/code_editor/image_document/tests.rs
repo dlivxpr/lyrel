@@ -29,6 +29,15 @@ fn settle(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn settle_slide(cx: &mut VisualTestContext) {
+    settle(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    settle(cx);
+}
+
 fn until(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(45);
     while !ready(cx) {
@@ -79,6 +88,7 @@ fn open(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, path: &Path) -> Buff
                 .is_some_and(|file| file.path.as_path() == path)
         })
     });
+    settle_slide(cx);
     active_id(app, cx)
 }
 

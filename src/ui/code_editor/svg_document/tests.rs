@@ -21,6 +21,12 @@ const ORIGINAL: &[u8] = b"\xef\xbb\xbf<svg xmlns=\"http://www.w3.org/2000/svg\" 
 
 fn settle(cx: &mut VisualTestContext) {
     cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    cx.run_until_parked();
     cx.update(|window, cx| {
         window.simulate_next_frame(cx);
         window.render_frame(cx);

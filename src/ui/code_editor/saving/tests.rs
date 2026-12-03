@@ -18,6 +18,20 @@ fn settle(vcx: &mut VisualTestContext) {
     vcx.run_until_parked();
 }
 
+fn settle_slide(vcx: &mut VisualTestContext) {
+    settle(vcx);
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
+    vcx.run_until_parked();
+}
+
 fn wait_until(vcx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -240,7 +254,7 @@ fn global_status_navigates_and_saves_the_displayed_document(cx: &mut TestAppCont
     let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
     vcx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
     vcx.dispatch_action(EditorNewFile);
-    settle(&mut vcx);
+    settle_slide(&mut vcx);
     vcx.update(|window, cx| window.input("one\ntwo\nthree", cx));
     settle(&mut vcx);
     vcx.update(|window, cx| window.click("status-cursor", cx));
@@ -271,7 +285,7 @@ fn global_status_navigates_and_saves_the_displayed_document(cx: &mut TestAppCont
     }));
     for _ in 0..2 {
         vcx.dispatch_action(ToggleDocumentFill);
-        settle(&mut vcx);
+        settle_slide(&mut vcx);
         vcx.update(|window, cx| {
             let cursor = window.find("status-cursor").bounds();
             let local = window.find("code-status-bar").bounds();

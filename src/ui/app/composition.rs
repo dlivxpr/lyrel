@@ -92,9 +92,8 @@ impl LyrelApp {
                         ("remote-input-notice", entrance_gen as usize),
                         accent,
                         cx,
+                        |pill| pill.child(notice),
                     )
-                    .child(notice)
-                    .into_any_element()
                 };
                 (snapshot, build_live)
             });

@@ -29,12 +29,9 @@ use gpui_kit::{
 use lyrel_core::core::machine::TabId;
 
 use crate::ui::app::LyrelApp;
-use crate::ui::motion::{PANE_GHOST_MS, TRANSITION_MS};
+use crate::ui::motion::{PANE_GHOST_MS, TRANSITION_MS, bounds_approx_eq};
 use crate::ui::pane::PaneSlot;
 use crate::ui::tab::Tab;
-
-/// Minimum spatial delta (in pixels) required to trigger a Ghost Frame flight.
-const MIN_TRAVEL_PX: f32 = 1.0;
 
 #[derive(Clone, Debug)]
 struct ActiveGhost {
@@ -78,13 +75,6 @@ impl PaneGhostState {
     fn clear_pulse(&mut self) {
         self.drop_pulse = None;
     }
-}
-
-fn bounds_approx_eq(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
-    (a.origin.x - b.origin.x).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.origin.y - b.origin.y).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.size.width - b.size.width).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.size.height - b.size.height).abs().as_f32() < MIN_TRAVEL_PX
 }
 
 impl LyrelApp {
@@ -199,7 +189,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         let duration = crate::ui::motion::duration_ms(PANE_GHOST_MS, cx);
-        if cx.reduce_motion() || duration.is_zero() {
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
             self.pane_ghost.clear_ghost();
             return;
         }
@@ -269,7 +259,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         let duration = crate::ui::motion::duration_ms(TRANSITION_MS, cx);
-        if cx.reduce_motion() || duration.is_zero() {
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
             self.pane_ghost.clear_pulse();
             return;
         }
@@ -313,7 +303,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             self.pane_ghost.clear_ghost();
             self.pane_ghost.clear_pulse();
             return Vec::new();

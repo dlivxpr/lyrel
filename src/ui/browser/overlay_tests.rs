@@ -265,7 +265,7 @@ fn filled_browser_keeps_toasts_outside_its_native_viewport(cx: &mut TestAppConte
     vcx.update(|window, cx| crate::ui::theme::apply_theme(Some(window), cx));
     let tab = open_page(&app, &mut vcx, "https://example.test/table");
     app.update_in(&mut vcx, |app, _, cx| app.toggle_document_fill(cx));
-    frame(&mut vcx);
+    finish_tab_switch(&mut vcx);
     let previous_right =
         vcx.update(|window, _| window.find("browser-surface-anchor").bounds().right());
     vcx.update(|window, cx| window.notify_app(Notification::new().message("Saved"), cx));

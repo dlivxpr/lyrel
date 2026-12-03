@@ -150,7 +150,14 @@ fn stacked_pull_keyboard_keeps_identity_across_regroup_refresh_and_removal(
         cx.opened_url().as_deref(),
         Some("https://github.com/acme/widgets/pull/2")
     );
+    vcx.update(|window, cx| window.render_frame(cx));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    vcx.run_until_parked();
     vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
         window.render_frame(cx);
         assert_eq!(window.find("panel-github-item-2").selected(), Some(true));
         window.press("up", cx);

@@ -16,10 +16,23 @@
 use gpui_kit::base::{
     ReduceMotionPreference, Transition, apply_system_reduce_motion, set_reduce_motion_preference,
 };
-use gpui_kit::{Animation, App, Pixels, SpringConfig, Window};
+use gpui_kit::{Animation, App, Bounds, Pixels, SpringConfig, Window};
 use lyrel_core::core::config::MotionPreference;
 use lyrel_ui_base::config::Config;
 use std::time::Duration;
+
+/// Minimum spatial delta (in pixels) required to trigger a spatial flight
+/// (Ghost Frame or Title Bridge).
+const MIN_TRAVEL_PX: f32 = 1.0;
+
+/// Returns `true` when two rectangles are within [`MIN_TRAVEL_PX`] along
+/// position and size, meaning no meaningful spatial travel is needed.
+pub(crate) fn bounds_approx_eq(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    (a.origin.x - b.origin.x).abs().as_f32() < MIN_TRAVEL_PX
+        && (a.origin.y - b.origin.y).abs().as_f32() < MIN_TRAVEL_PX
+        && (a.size.width - b.size.width).abs().as_f32() < MIN_TRAVEL_PX
+        && (a.size.height - b.size.height).abs().as_f32() < MIN_TRAVEL_PX
+}
 
 // --- Shared base durations (milliseconds) ----------------------------------
 
@@ -36,7 +49,6 @@ pub(crate) const RATIO_CYCLE_MS: u64 = 220;
 pub(crate) const BRIDGE_MS: u64 = 220;
 
 /// Settings theme-editor card disclosure and chart interpolation duration.
-#[allow(dead_code)]
 pub(crate) const CARD_EXPAND_MS: u64 = 200;
 
 /// Entrance timing for transient floating feedback — toast pills, held-hint
@@ -47,22 +59,18 @@ pub(crate) const TRANSIENT_MS: u64 = 190;
 pub(crate) const PANE_GHOST_MS: u64 = 180;
 
 /// Adaptive tree disclosure duration for `<= 20` visible child rows.
-#[allow(dead_code)]
 pub(crate) const DISCLOSURE_MS: u64 = 160;
 
 /// Adaptive tree disclosure duration for `> 20` visible child rows.
-#[allow(dead_code)]
 pub(crate) const DISCLOSURE_LARGE_MS: u64 = 90;
 
 /// Pending Pane -> live terminal handoff overlay fade-off duration.
-#[allow(dead_code)]
 pub(crate) const PENDING_FADE_MS: u64 = 160;
 
 /// Document stack depth (`Code / GitHub / Diff`) cover/recede duration.
 pub(crate) const STACK_COVER_MS: u64 = 160;
 
 /// Floating connection notice dismiss fade-out duration.
-#[allow(dead_code)]
 pub(crate) const NOTICE_EXIT_MS: u64 = 150;
 
 /// Shared micro-transition duration (home fade-in, selection pills, switches,
@@ -93,7 +101,6 @@ pub(crate) const STACK_LIFT: f32 = 0.375;
 
 /// Vertical refresh nudge (in `rem`) when the side-panel context pane shifts
 /// across repositories or hosts.
-#[allow(dead_code)]
 pub(crate) const CONTEXT_NUDGE: f32 = 0.25;
 
 /// Resolves a `rem`-proportional spatial offset into logical [`Pixels`] using
@@ -116,16 +123,7 @@ pub(crate) fn settle(delta: f32) -> f32 {
     (1.0 - remaining) / (1.0 - (1.0 + STIFFNESS) * (-STIFFNESS).exp())
 }
 
-/// Standard quintic ease-out (`1 - (1 - t)^5`) for floating entrances, glides,
-/// and selection pills.
-#[allow(dead_code)]
-pub(crate) fn ease_out_quint(delta: f32) -> f32 {
-    let inv = 1.0 - delta.clamp(0.0, 1.0);
-    1.0 - inv * inv * inv * inv * inv
-}
-
 /// Standard cubic ease-out (`1 - (1 - t)^3`) for tree and group disclosures.
-#[allow(dead_code)]
 pub(crate) fn ease_out_cubic(delta: f32) -> f32 {
     let inv = 1.0 - delta.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
@@ -138,13 +136,24 @@ pub(crate) fn ease_out_cubic(delta: f32) -> f32 {
 /// hold again) reverses from the sampled value instead of restarting.
 pub(crate) const HINT_FADE: SpringConfig = SpringConfig::new(400., 40., 1.);
 
+/// Returns `true` when reduced motion is active — either on the framework
+/// channel (`App::reduce_motion`) or in [`Config::motion_preference`] (even
+/// before [`apply`] has synchronized the framework flag).
+pub(crate) fn is_reduced(cx: &App) -> bool {
+    cx.reduce_motion()
+        || matches!(
+            cx.try_global::<Config>().map(|cfg| cfg.motion_preference),
+            Some(MotionPreference::Reduce)
+        )
+}
+
 /// Returns the active motion duration multiplier:
 /// - `0.0` when reduced motion is active (`Off` or OS reduced motion under `Follow system`)
 /// - `0.5` for `Snappy`
 /// - `0.75` for `Fast`
 /// - `1.0` for `Allow` (`Normal`) or `System` when OS motion is enabled
 pub(crate) fn speed_scale(cx: &App) -> f32 {
-    if cx.reduce_motion() {
+    if is_reduced(cx) {
         return 0.0;
     }
     match cx
@@ -171,22 +180,18 @@ pub(crate) fn duration_ms(base_ms: u64, cx: &App) -> Duration {
     }
 }
 
+/// Scales a base millisecond duration for `gpui_kit::Animation::new(...)`.
+/// Always returns at least `1ms` so `gpui-fast` never divides by zero (`NaN`)
+/// if `Config::motion_preference` is `Reduce` before [`apply`] has run.
+/// Callers of `.with_animation(...)` must also gate on `!is_reduced(cx)`.
+pub(crate) fn animation_duration_ms(base_ms: u64, cx: &App) -> Duration {
+    duration_ms(base_ms, cx).max(Duration::from_millis(1))
+}
+
 /// Scales a [`Duration`] by [`speed_scale`], preserving the `1ms` floor when
 /// motion is enabled.
 pub(crate) fn duration(base: Duration, cx: &App) -> Duration {
     duration_ms(base.as_millis() as u64, cx)
-}
-
-/// Scales a base duration in seconds by [`speed_scale`]. Returns `0.0` when
-/// reduced motion is active.
-#[allow(dead_code)]
-pub(crate) fn duration_secs(base_secs: f32, cx: &App) -> f32 {
-    let scale = speed_scale(cx);
-    if scale <= 0.0 || base_secs <= 0.0 {
-        0.0
-    } else {
-        (base_secs * scale).max(0.001)
-    }
 }
 
 /// Time-scales a critically damped [`SpringConfig`] by speed scale `s`:
@@ -212,17 +217,17 @@ pub(crate) fn transition(base_ms: u64, cx: &App) -> Transition {
 }
 
 /// Builds a `gpui_kit::base::Transition` scaled by [`speed_scale`] on
-/// [`ease_out_quint`].
+/// [`gpui_kit::ease_out_quint`].
 pub(crate) fn transition_quint(base_ms: u64, cx: &App) -> Transition {
     Transition::new(duration_ms(base_ms, cx)).ease(gpui_kit::ease_out_quint())
 }
 
 /// One-shot entrance animation shared by transient feedback surfaces (notices,
 /// Search Everywhere, Workspace Switcher, modal dialogs).
-/// `with_animation` consults `App::reduce_motion`: under `Off`/reduced motion
-/// the element renders at the end state and schedules no frames.
+/// Callers must skip `.with_animation(...)` when [`is_reduced`] is `true` so
+/// reduced motion settles in `0` frames even before [`apply`] runs.
 pub(crate) fn entrance(cx: &App) -> Animation {
-    Animation::new(duration_ms(TRANSIENT_MS, cx)).with_easing(gpui_kit::ease_out_quint())
+    Animation::new(animation_duration_ms(TRANSIENT_MS, cx)).with_easing(gpui_kit::ease_out_quint())
 }
 
 // --- Framework reduced-motion channel mapping ------------------------------

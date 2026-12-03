@@ -297,73 +297,71 @@ impl LyrelApp {
                 detail: reason.clone(),
             };
             let build_live = move |entrance_gen: u64, cx: &mut Context<Self>| {
-                let bar = crate::ui::notice::pill(
+                crate::ui::notice::pill(
                     ("ssh-status-strip", entrance_gen as usize),
                     danger,
                     cx,
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(foreground)
-                        .child(headline),
-                )
-                .children(reason.map(|reason| {
-                    // The reason is whatever ssh said, and it runs past 360px more
-                    // often than not — a truncated "…" was the only account of a
-                    // rejected key the pane had left, its own output having
-                    // scrolled away. Hovering gives the whole sentence back.
-                    let full = reason.clone();
-                    div()
-                        .id("ssh-strip-reason")
-                        .test_support()
-                        .max_w(px(360.))
-                        .truncate()
-                        .text_color(danger)
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(full.clone())
-                                .build(window, cx)
-                        })
-                        .child(reason)
-                }))
-                // The chord was spelled "⌘⇧R" here. That is one platform's
-                // rendering of one default: off macOS it names a modifier the
-                // keyboard does not have, and either way it kept saying ⌘⇧R after
-                // the user had rebound Reconnect to something else. Ask the keymap,
-                // and say nothing at all when the action carries no binding.
-                .children(
-                    crate::ui::home::key_hint("RestartSshSession", cx)
-                        .map(|keys| div().child(format!("· {keys}"))),
-                )
-                .child(
-                    // The strip's one action, as v4's primary: inverted neutral on
-                    // the popover fill the pill floats on. The red is the edge
-                    // and the reason; the button does not repeat it.
-                    Button::new("ssh-reconnect")
-                        .label(lyrel_ui_base::i18n::t(
-                            lyrel_ui_base::i18n::L10nKey::Reconnect,
-                        ))
-                        .custom(crate::ui::theme::inverted_button(theme_popover, cx))
-                        .small()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.restart_ssh_session(window, cx)),
-                        ),
-                )
-                .children(profile.map(|id| {
-                    Button::new("ssh-edit-profile")
-                        .label(lyrel_ui_base::i18n::t(
-                            lyrel_ui_base::i18n::L10nKey::SshEditProfile,
-                        ))
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_ssh_profile_in_settings(id, window, cx)
+                    |pill| {
+                        pill.child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(foreground)
+                                .child(headline),
+                        )
+                        .children(reason.map(|reason| {
+                            // The reason is whatever ssh said, and it runs past 360px more
+                            // often than not — a truncated "…" was the only account of a
+                            // rejected key the pane had left, its own output having
+                            // scrolled away. Hovering gives the whole sentence back.
+                            let full = reason.clone();
+                            div()
+                                .id("ssh-strip-reason")
+                                .test_support()
+                                .max_w(px(360.))
+                                .truncate()
+                                .text_color(danger)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(full.clone())
+                                        .build(window, cx)
+                                })
+                                .child(reason)
                         }))
-                }));
-                // The bar only. `body_area` anchors it, together with whatever else is
-                // floating down there — this used to place itself at `bottom_4` and so
-                // did the remote input notice, on the same container.
-                bar.into_any_element()
+                        // The chord was spelled "⌘⇧R" here. That is one platform's
+                        // rendering of one default: off macOS it names a modifier the
+                        // keyboard does not have, and either way it kept saying ⌘⇧R after
+                        // the user had rebound Reconnect to something else. Ask the keymap,
+                        // and say nothing at all when the action carries no binding.
+                        .children(
+                            crate::ui::home::key_hint("RestartSshSession", cx)
+                                .map(|keys| div().child(format!("· {keys}"))),
+                        )
+                        .child(
+                            // The strip's one action, as v4's primary: inverted neutral on
+                            // the popover fill the pill floats on. The red is the edge
+                            // and the reason; the button does not repeat it.
+                            Button::new("ssh-reconnect")
+                                .label(lyrel_ui_base::i18n::t(
+                                    lyrel_ui_base::i18n::L10nKey::Reconnect,
+                                ))
+                                .custom(crate::ui::theme::inverted_button(theme_popover, cx))
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.restart_ssh_session(window, cx)
+                                })),
+                        )
+                        .children(profile.map(|id| {
+                            Button::new("ssh-edit-profile")
+                                .label(lyrel_ui_base::i18n::t(
+                                    lyrel_ui_base::i18n::L10nKey::SshEditProfile,
+                                ))
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_ssh_profile_in_settings(id, window, cx)
+                                }))
+                        }))
+                    },
+                )
             };
             Some((snapshot, build_live))
         });

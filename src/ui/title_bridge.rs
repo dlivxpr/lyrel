@@ -42,7 +42,7 @@ use crate::ui::app::LyrelApp;
 use crate::ui::document_column::{
     DocumentBoundarySlide, HEADER_CELL_H, HEADER_CELL_MAX_W, HEADER_CELL_RADIUS, HEADER_CELL_TEXT,
 };
-use crate::ui::motion::BRIDGE_MS;
+use crate::ui::motion::{BRIDGE_MS, bounds_approx_eq};
 use crate::ui::panel_github::state_glyph;
 use crate::ui::tab::{OverlayTop, Tab};
 use crate::ui::window_chrome::{CONTENT_INSET, TITLE_BAR_HEIGHT};
@@ -50,8 +50,26 @@ use crate::ui::window_chrome::{CONTENT_INSET, TITLE_BAR_HEIGHT};
 /// Start of the document body opacity fade-in window (`45%–100%`).
 pub(crate) const BODY_FADE_START: f32 = 0.45;
 
-/// Minimum spatial delta (in pixels) required to trigger a title bridge flight.
-const MIN_TRAVEL_PX: f32 = 1.0;
+/// Metadata describing an open title bridge triggered from a side-panel row.
+pub(crate) struct TitleBridgeSpec {
+    pub(crate) surface: OverlayTop,
+    pub(crate) source: BridgeSource,
+    pub(crate) icon: BridgeIcon,
+    pub(crate) label: String,
+    pub(crate) from: Option<Bounds<Pixels>>,
+    pub(crate) was_closed: bool,
+}
+
+struct TitleBridgeLaunch {
+    tab_id: TabId,
+    surface: OverlayTop,
+    direction: BridgeDirection,
+    from: Bounds<Pixels>,
+    to: Bounds<Pixels>,
+    icon: BridgeIcon,
+    label: String,
+    duration: Duration,
+}
 
 /// Which side-panel row originated the active document surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,13 +331,6 @@ pub(crate) fn body_fade_opacity(progress: f32) -> f32 {
     ((progress - BODY_FADE_START) / (1.0 - BODY_FADE_START)).clamp(0.0, 1.0)
 }
 
-fn bounds_approx_eq(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
-    (a.origin.x - b.origin.x).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.origin.y - b.origin.y).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.size.width - b.size.width).abs().as_f32() < MIN_TRAVEL_PX
-        && (a.size.height - b.size.height).abs().as_f32() < MIN_TRAVEL_PX
-}
-
 fn lerp_bounds(from: Bounds<Pixels>, to: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
     let t = t.clamp(0.0, 1.0);
     let lerp = |a: Pixels, b: Pixels| px(a.as_f32() + (b.as_f32() - a.as_f32()) * t);
@@ -383,26 +394,28 @@ impl LyrelApp {
         Bounds::new(point(px(x), px(y)), size(px(w), px(HEADER_CELL_H)))
     }
 
-    /// Starts an **Open** title bridge if and only if `was_closed` is `true`
-    /// (document area transitioned closed → open) and `from` bounds are known.
-    /// When the document area was already open (`!was_closed`), updates only
+    /// Starts an **Open** title bridge if and only if `spec.was_closed` is `true`
+    /// (document area transitioned closed → open) and `spec.from` bounds are known.
+    /// When the document area was already open (`!spec.was_closed`), updates only
     /// the remembered origin so the header and body update cleanly in place
     /// with zero cross-column title flight.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_side_panel_open_bridge(
         &mut self,
-        surface: OverlayTop,
-        source: BridgeSource,
-        icon: BridgeIcon,
-        label: String,
-        from: Option<Bounds<Pixels>>,
-        was_closed: bool,
+        spec: TitleBridgeSpec,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(tab_id) = self.tabs.get(self.tabs.active_index()).map(Tab::id) else {
             return;
         };
+        let TitleBridgeSpec {
+            surface,
+            source,
+            icon,
+            label,
+            from,
+            was_closed,
+        } = spec;
         self.title_bridge.origin = Some(BridgeOrigin {
             tab_id,
             surface,
@@ -416,7 +429,7 @@ impl LyrelApp {
             return;
         }
         let duration = crate::ui::motion::duration_ms(BRIDGE_MS, cx);
-        if cx.reduce_motion() || duration.is_zero() {
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
             self.title_bridge.clear_active();
             return;
         }
@@ -429,14 +442,16 @@ impl LyrelApp {
         self.title_bridge.header_bounds.set(None);
         let to = self.estimated_document_header_bounds(from, window, cx);
         self.launch_title_bridge(
-            tab_id,
-            surface,
-            BridgeDirection::Open,
-            from,
-            to,
-            icon,
-            label,
-            duration,
+            TitleBridgeLaunch {
+                tab_id,
+                surface,
+                direction: BridgeDirection::Open,
+                from,
+                to,
+                icon,
+                label,
+                duration,
+            },
             cx,
         );
     }
@@ -457,7 +472,7 @@ impl LyrelApp {
         }
         let origin = self.title_bridge.origin.take();
         let duration = crate::ui::motion::duration_ms(BRIDGE_MS, cx);
-        if cx.reduce_motion() || duration.is_zero() {
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
             self.title_bridge.clear_active();
             return;
         }
@@ -488,14 +503,16 @@ impl LyrelApp {
             return;
         }
         self.launch_title_bridge(
-            tab_id,
-            closed_surface,
-            BridgeDirection::Close,
-            from,
-            to,
-            origin.icon,
-            origin.label,
-            duration,
+            TitleBridgeLaunch {
+                tab_id,
+                surface: closed_surface,
+                direction: BridgeDirection::Close,
+                from,
+                to,
+                icon: origin.icon,
+                label: origin.label,
+                duration,
+            },
             cx,
         );
     }
@@ -531,29 +548,18 @@ impl LyrelApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn launch_title_bridge(
-        &mut self,
-        tab_id: TabId,
-        surface: OverlayTop,
-        direction: BridgeDirection,
-        from: Bounds<Pixels>,
-        to: Bounds<Pixels>,
-        icon: BridgeIcon,
-        label: String,
-        duration: Duration,
-        cx: &mut Context<Self>,
-    ) {
+    fn launch_title_bridge(&mut self, launch: TitleBridgeLaunch, cx: &mut Context<Self>) {
         self.title_bridge.generation = self.title_bridge.generation.wrapping_add(1);
         let generation = self.title_bridge.generation;
+        let duration = launch.duration;
         self.title_bridge.active = Some(ActiveTitleBridge {
-            tab_id,
-            surface,
-            direction,
-            from,
-            to,
-            icon,
-            label,
+            tab_id: launch.tab_id,
+            surface: launch.surface,
+            direction: launch.direction,
+            from: launch.from,
+            to: launch.to,
+            icon: launch.icon,
+            label: launch.label,
             generation,
             seeded: false,
             progress: 0.0,
@@ -579,7 +585,7 @@ impl LyrelApp {
     /// document surfaces render, keeping the flying capsule and the `45%–100%`
     /// body opacity fade synchronized with zero 1-frame lag.
     pub(crate) fn advance_title_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             self.title_bridge.clear_active();
             return;
         }
@@ -630,7 +636,7 @@ impl LyrelApp {
     /// bridge (`0.0` before `45%`, fading smoothly to `1.0` across `45%–100%`).
     /// Always `1.0` when settled, when switching in-place, or under `Off`.
     pub(crate) fn title_bridge_body_opacity(&self, surface: OverlayTop, cx: &App) -> f32 {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             return 1.0;
         }
         match self.title_bridge.active.as_ref() {
@@ -647,7 +653,7 @@ impl LyrelApp {
     /// header so the real header title can stay hidden until handoff (avoiding
     /// a duplicate title while keeping its layout & prepaint probe intact).
     pub(crate) fn title_bridge_hides_header(&self, surface: OverlayTop, cx: &App) -> bool {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             return false;
         }
         self.title_bridge.active.as_ref().is_some_and(|bridge| {
@@ -662,7 +668,7 @@ impl LyrelApp {
         _window: &mut Window,
         cx: &App,
     ) -> Option<AnyElement> {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             return None;
         }
         let bridge = self.title_bridge.active.as_ref()?;

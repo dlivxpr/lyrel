@@ -12,8 +12,8 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnimationElement, AnimationExt as _, App, Div, ElementId, Hsla, MouseButton, SharedString,
-    Stateful, div, prelude::*, px, rems,
+    AnimationExt as _, AnyElement, App, Div, ElementId, Hsla, MouseButton, SharedString, Stateful,
+    div, prelude::*, px, rems,
 };
 
 use crate::ui::right_panel::{HEADING, TEXT};
@@ -71,11 +71,15 @@ pub(crate) fn enter<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
     card: E,
     cx: &App,
-) -> AnimationElement<E> {
+) -> AnyElement {
+    if crate::ui::motion::is_reduced(cx) {
+        return card.into_any_element();
+    }
     card.with_animation(id, crate::ui::motion::entrance(cx), |card, delta| {
         card.opacity(delta)
             .top(rems(crate::ui::motion::FLOAT_OFFSET * (delta - 1.0)))
     })
+    .into_any_element()
 }
 
 /// The title row: the title at body size in medium, and the `esc` cap on the

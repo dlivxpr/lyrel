@@ -292,7 +292,7 @@ impl LyrelApp {
                 .child(text)
         });
 
-        v_flex()
+        let page = v_flex()
             .id("home-page")
             .test_support()
             .track_focus(&self.home_focus)
@@ -311,16 +311,20 @@ impl LyrelApp {
             .child(logo)
             .children(failure)
             .children(status)
-            .child(list)
-            .with_animation(
-                "home-fade-in",
-                Animation::new(crate::ui::motion::duration_ms(
-                    crate::ui::motion::TRANSITION_MS,
-                    cx,
-                ))
-                .with_easing(gpui_kit::ease_out_quint()),
-                |page, delta| page.opacity(delta),
-            )
+            .child(list);
+        if crate::ui::motion::is_reduced(cx) {
+            return page.into_any_element();
+        }
+        page.with_animation(
+            "home-fade-in",
+            Animation::new(crate::ui::motion::animation_duration_ms(
+                crate::ui::motion::TRANSITION_MS,
+                cx,
+            ))
+            .with_easing(gpui_kit::ease_out_quint()),
+            |page, delta| page.opacity(delta),
+        )
+        .into_any_element()
     }
 
     fn render_remote_status_strip(

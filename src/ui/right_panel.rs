@@ -1659,6 +1659,7 @@ impl LyrelApp {
     ) -> AnyElement {
         let width = self.right_panel_px(window, cx);
         let header = self.tool_host(window, cx);
+        let header = self.with_context_nudge(header, window, cx);
 
         // The layout's selection is what renders: the mirror fields were
         // reconciled into it at the render choke point above, so a tool
@@ -1675,7 +1676,13 @@ impl LyrelApp {
             RightPanelTab::Monitor => self.render_panel_monitor(window, cx),
             RightPanelTab::Browser => self.render_browser_page_list(window, cx),
         };
-        let body = self.with_context_nudge(body, window, cx);
+        let body = v_flex()
+            .id("right-panel-context-body")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .into_any_element();
         let body = self.with_tool_page_entrance(body, cx);
         let (backing, handle) = self.right_panel_resize(window, cx);
 
@@ -1876,14 +1883,16 @@ impl LyrelApp {
                         this.right_panel.browser_list_selected = Some(ix);
                         this.reveal_browser_page(&tab_id, window, cx);
                         this.begin_side_panel_open_bridge(
-                            crate::ui::tab::OverlayTop::Browser,
-                            crate::ui::title_bridge::BridgeSource::Browser {
-                                tab_id: tab_id.clone(),
+                            crate::ui::title_bridge::TitleBridgeSpec {
+                                surface: crate::ui::tab::OverlayTop::Browser,
+                                source: crate::ui::title_bridge::BridgeSource::Browser {
+                                    tab_id: tab_id.clone(),
+                                },
+                                icon: crate::ui::title_bridge::BridgeIcon::Browser,
+                                label: row_label.clone(),
+                                from: row_bounds,
+                                was_closed,
                             },
-                            crate::ui::title_bridge::BridgeIcon::Browser,
-                            row_label.clone(),
-                            row_bounds,
-                            was_closed,
                             window,
                             cx,
                         );
@@ -2024,37 +2033,36 @@ impl LyrelApp {
         Some((host, root))
     }
 
-    /// Subtle `140ms` (`0.25rem`) vertical refresh nudge beneath the tool strip
-    /// when the context pane shifts to a different repository root or host.
+    /// Subtle `140ms` (`0.25rem`) vertical refresh nudge on the side-panel
+    /// context header when the context pane shifts to a different repository
+    /// root or host. Keeps the scrollable panel body below completely steady.
     /// Same-repository switches leave `active == false` and schedule 0 frames.
     fn with_context_nudge(
         &self,
-        body: AnyElement,
+        header: AnyElement,
         window: &Window,
         cx: &gpui_kit::App,
     ) -> AnyElement {
         let ContextNudgeMotion {
             generation, active, ..
         } = self.right_panel.context_nudge;
-        let inner = v_flex()
-            .id("right-panel-context-body")
+        let inner = div()
+            .id("right-panel-context-header")
             .test_support()
             .relative()
-            .flex_1()
-            .min_h_0()
-            .child(body);
-        if !active {
-            return inner.into_any_element();
+            .w_full()
+            .child(header);
+        if !active || crate::ui::motion::is_reduced(cx) {
+            return div().flex_none().child(inner).into_any_element();
         }
         let nudge_px = crate::ui::motion::rem_px(crate::ui::motion::CONTEXT_NUDGE, window).as_f32();
-        v_flex()
-            .flex_1()
-            .min_h_0()
+        div()
+            .flex_none()
             .overflow_hidden()
             .child(
                 inner.with_animation(
                     ("right-panel-context-nudge", generation),
-                    gpui_kit::Animation::new(crate::ui::motion::duration_ms(
+                    gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
                         crate::ui::motion::TRANSITION_MS,
                         cx,
                     ))
@@ -2072,7 +2080,7 @@ impl LyrelApp {
             generation,
             direction,
         } = self.right_panel.tool_switch;
-        if direction == 0. {
+        if direction == 0. || crate::ui::motion::is_reduced(cx) {
             return body;
         }
         v_flex()
@@ -2087,7 +2095,7 @@ impl LyrelApp {
                     .child(body)
                     .with_animation(
                         ("tool-page-enter", generation),
-                        gpui_kit::Animation::new(crate::ui::motion::duration_ms(
+                        gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
                             TOOL_SWITCH_ENTER_MS,
                             cx,
                         ))
@@ -2613,20 +2621,25 @@ impl LyrelApp {
                 ToolTabVisual::Float(offset) => {
                     gpui_kit::deferred(el.relative().left(offset)).into_any_element()
                 }
-                ToolTabVisual::Slide(flip) => el
-                    .with_animation(
-                        gpui_kit::SharedString::from(format!(
-                            "tool-tab-slide-{}-{}",
-                            animation_id, generation
-                        )),
-                        Animation::new(crate::ui::motion::duration_ms(
-                            crate::ui::tab_strip::REORDER_SLIDE_MS,
-                            cx,
-                        ))
-                        .with_easing(ease_out_quint()),
-                        move |el, delta| el.left(px(flip.as_f32() * (1. - delta))),
-                    )
-                    .into_any_element(),
+                ToolTabVisual::Slide(flip) => {
+                    if crate::ui::motion::is_reduced(cx) {
+                        el.into_any_element()
+                    } else {
+                        el.with_animation(
+                            gpui_kit::SharedString::from(format!(
+                                "tool-tab-slide-{}-{}",
+                                animation_id, generation
+                            )),
+                            Animation::new(crate::ui::motion::animation_duration_ms(
+                                crate::ui::tab_strip::REORDER_SLIDE_MS,
+                                cx,
+                            ))
+                            .with_easing(ease_out_quint()),
+                            move |el, delta| el.left(px(flip.as_f32() * (1. - delta))),
+                        )
+                        .into_any_element()
+                    }
+                }
             }
         });
         let strip = NavTabs::new("tool-tabs")
@@ -5889,7 +5902,8 @@ mod motion_tests {
         vcx.dispatch_action(ShowRightPanelInfo);
         settle_frames(&mut vcx);
 
-        let resting_y = tab_bounds(&mut vcx, "right-panel-context-body").origin.y;
+        let resting_y = tab_bounds(&mut vcx, "right-panel-context-header").origin.y;
+        let body_resting_y = tab_bounds(&mut vcx, "right-panel-context-body").origin.y;
 
         // 1. Switching to pane_a2 (same HostId::LOCAL, same repo root "/repo-a") produces ZERO animation.
         app.update_in(&mut vcx, |_, window, cx| {
@@ -5897,9 +5911,9 @@ mod motion_tests {
         });
         let _ = render_and_step(&mut vcx);
         assert_eq!(
-            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y,
             resting_y,
-            "same-repo switch must not offset the context body on frame 0"
+            "same-repo switch must not offset the context header on frame 0"
         );
         vcx.executor().advance_clock(Duration::from_millis(25));
         let same_repo_frames = render_and_step(&mut vcx);
@@ -5908,12 +5922,12 @@ mod motion_tests {
             "switching panes within the same repo root must produce 0 animation frames"
         );
         assert_eq!(
-            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y,
             resting_y,
-            "same-repo switch must not offset the context body"
+            "same-repo switch must not offset the context header"
         );
 
-        // 2. Switching to pane_b (different repo root "/repo-b") triggers a 140ms 0.25rem vertical nudge.
+        // 2. Switching to pane_b (different repo root "/repo-b") triggers a 140ms 0.25rem vertical nudge on the header only.
         app.update_in(&mut vcx, |_, window, cx| {
             pane_b.read(cx).focus_handle.clone().focus(window, cx);
         });
@@ -5923,10 +5937,15 @@ mod motion_tests {
             cross_repo_frames > 0,
             "cross-repo context shift must animate the context header nudge"
         );
-        let nudged_y = tab_bounds(&mut vcx, "right-panel-context-body").origin.y;
+        let nudged_y = tab_bounds(&mut vcx, "right-panel-context-header").origin.y;
         assert!(
             nudged_y > resting_y + px(0.2),
-            "context body should be vertically nudged during cross-repo shift: nudged={nudged_y:?}, resting={resting_y:?}"
+            "context header should be vertically nudged during cross-repo shift: nudged={nudged_y:?}, resting={resting_y:?}"
+        );
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            body_resting_y,
+            "scrollable panel body must remain steady during context header nudge"
         );
         // Terminal focus must remain on pane_b.
         app.update_in(&mut vcx, |_, window, cx| {
@@ -5940,14 +5959,14 @@ mod motion_tests {
         let _ = render_and_step(&mut vcx);
         assert_eq!(render_and_step(&mut vcx), 0, "nudge must settle cleanly");
         assert!(
-            (tab_bounds(&mut vcx, "right-panel-context-body").origin.y - resting_y)
+            (tab_bounds(&mut vcx, "right-panel-context-header").origin.y - resting_y)
                 .as_f32()
                 .abs()
                 < 0.5,
-            "context body must return to resting_y after settle"
+            "context header must return to resting_y after settle"
         );
 
-        // 3. Switching to pane_remote (same path "/repo-b", different HostId) also triggers the nudge.
+        // 3. Switching to pane_remote (same path "/repo-b", different HostId) also triggers the header nudge.
         app.update_in(&mut vcx, |_, window, cx| {
             pane_remote.read(cx).focus_handle.clone().focus(window, cx);
         });
@@ -5957,8 +5976,13 @@ mod motion_tests {
             "cross-host context shift must animate the context header nudge"
         );
         assert!(
-            tab_bounds(&mut vcx, "right-panel-context-body").origin.y > resting_y + px(0.2),
-            "cross-host switch should vertically nudge the context body"
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y > resting_y + px(0.2),
+            "cross-host switch should vertically nudge the context header"
+        );
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            body_resting_y,
+            "scrollable panel body must remain steady during cross-host header nudge"
         );
         settle_frames(&mut vcx);
 
@@ -5982,11 +6006,11 @@ mod motion_tests {
         });
         let _ = render_and_step(&mut vcx);
         assert!(
-            (tab_bounds(&mut vcx, "right-panel-context-body").origin.y - resting_y)
+            (tab_bounds(&mut vcx, "right-panel-context-header").origin.y - resting_y)
                 .as_f32()
                 .abs()
                 < 0.5,
-            "Off mode must keep context body at resting_y immediately"
+            "Off mode must keep context header at resting_y immediately"
         );
         vcx.executor().advance_clock(Duration::from_millis(25));
         assert_eq!(

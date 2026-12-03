@@ -2255,7 +2255,7 @@ impl LyrelApp {
             .relative()
             .w_full()
             .child(page_body);
-        let page_content = if page_generation > 0 {
+        let page_content = if page_generation > 0 && !crate::ui::motion::is_reduced(cx) {
             let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
             let sign = match page_direction {
                 PageDirection::Forward => 1.0,
@@ -2289,12 +2289,17 @@ impl LyrelApp {
                     sw.hover_card = *hovered;
                 }
             }))
-            .child(page_content)
-            .with_animation(
+            .child(page_content);
+        let card = if crate::ui::motion::is_reduced(cx) {
+            card.into_any_element()
+        } else {
+            card.with_animation(
                 "switcher-card-entrance",
                 crate::ui::motion::entrance(cx),
                 move |card, delta| card.opacity(delta).top(drop * (delta - 1.0)),
-            );
+            )
+            .into_any_element()
+        };
         Some(
             div()
                 .absolute()

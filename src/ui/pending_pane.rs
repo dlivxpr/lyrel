@@ -67,7 +67,7 @@ impl PendingHandoffs {
         cx: &mut Context<V>,
     ) {
         let duration = crate::ui::motion::duration_ms(crate::ui::motion::PENDING_FADE_MS, cx);
-        if cx.reduce_motion() || duration.is_zero() {
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
             self.entries.remove(&pane);
             return;
         }
@@ -94,7 +94,7 @@ impl PendingHandoffs {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             self.entries.clear();
             return None;
         }
@@ -463,25 +463,31 @@ impl Render for PendingPane {
             PendingState::Connecting => {
                 let label: SharedString =
                     t_fmt(L10nKey::PendingConnecting, &[("machine", &self.machine)]).into();
+                let spinner = Icon::new(IconName::LoaderCircle)
+                    .size(px(18.))
+                    .text_color(dim);
+                let spinner = if crate::ui::motion::is_reduced(cx) {
+                    spinner.into_any_element()
+                } else {
+                    spinner
+                        .with_animation(
+                            ("pending-pane-spin", pane_entity),
+                            Animation::new(crate::ui::motion::animation_duration_ms(900, cx))
+                                .repeat(),
+                            |icon, delta| {
+                                icon.transform(gpui_kit::Transformation::rotate(
+                                    gpui_kit::percentage(delta),
+                                ))
+                            },
+                        )
+                        .into_any_element()
+                };
                 v_flex()
                     .id(("pending-pane-connecting", pane_entity))
                     .test_support()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        Icon::new(IconName::LoaderCircle)
-                            .size(px(18.))
-                            .text_color(dim)
-                            .with_animation(
-                                ("pending-pane-spin", pane_entity),
-                                Animation::new(Duration::from_millis(900)).repeat(),
-                                |icon, delta| {
-                                    icon.transform(gpui_kit::Transformation::rotate(
-                                        gpui_kit::percentage(delta),
-                                    ))
-                                },
-                            ),
-                    )
+                    .child(spinner)
                     .child(
                         div()
                             .id(("pending-pane-connecting-label", pane_entity))

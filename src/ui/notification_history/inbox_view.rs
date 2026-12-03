@@ -212,6 +212,9 @@ impl InboxView {
         let Some(direction) = self.drill else {
             return content.into_any_element();
         };
+        if crate::ui::motion::is_reduced(cx) {
+            return content.into_any_element();
+        }
         let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
         let start_x = match direction {
             DrillDirection::Forward => slide,

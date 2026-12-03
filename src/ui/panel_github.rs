@@ -398,18 +398,20 @@ impl LyrelApp {
                 let row_bounds = this.title_bridge.visible_github_row_bounds(&slug, number);
                 this.github_open_detail(slug.clone(), number, window, cx);
                 this.begin_side_panel_open_bridge(
-                    crate::ui::tab::OverlayTop::Github,
-                    crate::ui::title_bridge::BridgeSource::Github {
-                        slug: slug.clone(),
-                        number,
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Github,
+                        source: crate::ui::title_bridge::BridgeSource::Github {
+                            slug: slug.clone(),
+                            number,
+                        },
+                        icon: crate::ui::title_bridge::BridgeIcon::Github {
+                            state: item_state,
+                            is_pr: true,
+                        },
+                        label: row_title.clone(),
+                        from: row_bounds,
+                        was_closed,
                     },
-                    crate::ui::title_bridge::BridgeIcon::Github {
-                        state: item_state,
-                        is_pr: true,
-                    },
-                    row_title.clone(),
-                    row_bounds,
-                    was_closed,
                     window,
                     cx,
                 );
@@ -760,18 +762,20 @@ impl LyrelApp {
                 }
                 this.github_open_detail(slug.clone(), number, window, cx);
                 this.begin_side_panel_open_bridge(
-                    crate::ui::tab::OverlayTop::Github,
-                    crate::ui::title_bridge::BridgeSource::Github {
-                        slug: slug.clone(),
-                        number,
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Github,
+                        source: crate::ui::title_bridge::BridgeSource::Github {
+                            slug: slug.clone(),
+                            number,
+                        },
+                        icon: crate::ui::title_bridge::BridgeIcon::Github {
+                            state: item_state,
+                            is_pr,
+                        },
+                        label: row_title.clone(),
+                        from: row_bounds,
+                        was_closed,
                     },
-                    crate::ui::title_bridge::BridgeIcon::Github {
-                        state: item_state,
-                        is_pr,
-                    },
-                    row_title.clone(),
-                    row_bounds,
-                    was_closed,
                     window,
                     cx,
                 );
@@ -1204,6 +1208,17 @@ mod gpui_tests {
             app.update_in(vcx, |_, _, cx| cx.notify());
             vcx.background_executor.run_until_parked();
             if app.update_in(vcx, |app, _, _| until(app)) {
+                vcx.update(|window, cx| window.render_frame(cx));
+                vcx.executor()
+                    .advance_clock(std::time::Duration::from_millis(
+                        crate::ui::panel_slide::PANEL_SLIDE_MS + 40,
+                    ));
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.render_frame(cx);
+                });
+                vcx.run_until_parked();
                 return;
             }
             assert!(

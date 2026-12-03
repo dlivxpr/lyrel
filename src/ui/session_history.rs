@@ -3799,8 +3799,16 @@ mod tests {
     fn settle(vcx: &mut gpui_kit::VisualTestContext) {
         vcx.run_until_parked();
         vcx.update(|window, cx| window.render_frame(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::ui::panel_slide::PANEL_SLIDE_MS + 40,
+            ));
         vcx.run_until_parked();
-        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        vcx.run_until_parked();
     }
 
     /// Whether an observed element id painted visible in the window's last

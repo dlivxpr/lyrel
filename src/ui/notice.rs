@@ -19,8 +19,8 @@ use std::time::Duration;
 use gpui_kit::base::{MotionStatus, Transition};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnimationElement, AnimationExt as _, AnyElement, App, Context, Div, ElementId, FontWeight,
-    Hsla, Pixels, TestSupportExt as _, Window, div, prelude::*, px,
+    AnimationExt as _, AnyElement, App, Context, Div, ElementId, FontWeight, Hsla, Pixels,
+    TestSupportExt as _, Window, div, prelude::*, px,
 };
 use lyrel_core::core::config::NotificationPosition;
 
@@ -84,7 +84,7 @@ impl NoticeSlot {
 
         if let Some(snapshot) = self.last_active.take() {
             let duration = crate::ui::motion::duration_ms(crate::ui::motion::NOTICE_EXIT_MS, cx);
-            if cx.reduce_motion() || duration.is_zero() {
+            if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
                 self.exiting = None;
                 return None;
             }
@@ -101,7 +101,7 @@ impl NoticeSlot {
             .detach();
         }
 
-        if cx.reduce_motion() {
+        if crate::ui::motion::is_reduced(cx) {
             self.exiting = None;
             return None;
         }
@@ -211,35 +211,42 @@ pub(crate) fn pill(
     entrance_id: impl Into<ElementId>,
     accent: Hsla,
     cx: &App,
-) -> AnimationElement<Div> {
+    build: impl FnOnce(Div) -> Div,
+) -> AnyElement {
     let theme = cx.theme();
-    h_flex()
-        .occlude()
-        .items_center()
-        .gap(px(8.))
-        .min_h(px(PILL_H))
-        .pl(px(12.))
-        .pr(px(14.))
-        .py(px(6.))
-        .map(|panel| crate::ui::theme::floating_surface(panel, cx))
-        // Off the right panel's ramp on purpose: these float over the
-        // terminal, not inside a panel, and are sized against the terminal's
-        // own text.
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(div().flex_none().size(px(DOT)).rounded_full().bg(accent))
-        .with_animation(
-            entrance_id,
-            crate::ui::motion::entrance(cx),
-            |pill, delta| {
-                // Short translation plus fade: a negative margin-bottom dips
-                // the pill below its settled slot in the bottom-anchored
-                // stack, and it rises into place as the margin releases.
-                pill.opacity(delta).mb(gpui_kit::rems(
-                    -crate::ui::motion::FLOAT_OFFSET * (1.0 - delta),
-                ))
-            },
-        )
+    let pill = build(
+        h_flex()
+            .occlude()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(PILL_H))
+            .pl(px(12.))
+            .pr(px(14.))
+            .py(px(6.))
+            .map(|panel| crate::ui::theme::floating_surface(panel, cx))
+            // Off the right panel's ramp on purpose: these float over the
+            // terminal, not inside a panel, and are sized against the terminal's
+            // own text.
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().flex_none().size(px(DOT)).rounded_full().bg(accent)),
+    );
+    if crate::ui::motion::is_reduced(cx) {
+        return pill.into_any_element();
+    }
+    pill.with_animation(
+        entrance_id,
+        crate::ui::motion::entrance(cx),
+        |pill, delta| {
+            // Short translation plus fade: a negative margin-bottom dips
+            // the pill below its settled slot in the bottom-anchored
+            // stack, and it rises into place as the margin releases.
+            pill.opacity(delta).mb(gpui_kit::rems(
+                -crate::ui::motion::FLOAT_OFFSET * (1.0 - delta),
+            ))
+        },
+    )
+    .into_any_element()
 }
 
 /// A one-line pill's floor. A longer reason still wraps it taller; this only

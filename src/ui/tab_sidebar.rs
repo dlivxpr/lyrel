@@ -1968,7 +1968,7 @@ impl LyrelApp {
                     .sidebar_motion
                     .borrow_mut()
                     .agent_wake
-                    .active_generation(tab_id, agent_status, now, cx.reduce_motion())
+                    .active_generation(tab_id, agent_status, now, crate::ui::motion::is_reduced(cx))
                     .map(|generation| (tab_id, generation));
                 let status_dot = match badges_mounted && badge_pos < 9 {
                     true => None,
@@ -2696,10 +2696,13 @@ impl LyrelApp {
                     .into_any_element(),
                     Some(p) => {
                         let offset = p.offsets[slot].as_f32();
-                        div()
+                        let row = div()
                             .child(rows[slot].take().expect("each slot emitted once"))
-                            .relative()
-                            .with_animation(
+                            .relative();
+                        if crate::ui::motion::is_reduced(cx) {
+                            row.into_any_element()
+                        } else {
+                            row.with_animation(
                                 (
                                     SharedString::from(format!(
                                         "row-slide-{}-{}",
@@ -2707,7 +2710,7 @@ impl LyrelApp {
                                     )),
                                     slot,
                                 ),
-                                Animation::new(crate::ui::motion::duration_ms(
+                                Animation::new(crate::ui::motion::animation_duration_ms(
                                     REORDER_SLIDE_MS,
                                     cx,
                                 ))
@@ -2715,6 +2718,7 @@ impl LyrelApp {
                                 move |el, delta| el.top(px(offset * (1. - delta))),
                             )
                             .into_any_element()
+                        }
                     }
                     None => rows[slot]
                         .take()
@@ -3346,20 +3350,27 @@ impl LyrelApp {
                 }
                 (Some(p), Some(slot)) => {
                     let offset = p.offsets[slot].as_f32();
-                    block
-                        .with_animation(
-                            (
-                                SharedString::from(format!(
-                                    "group-slide-{}-{}",
-                                    group_identity, p.generation
-                                )),
-                                slot,
-                            ),
-                            Animation::new(crate::ui::motion::duration_ms(REORDER_SLIDE_MS, cx))
+                    if crate::ui::motion::is_reduced(cx) {
+                        block.into_any_element()
+                    } else {
+                        block
+                            .with_animation(
+                                (
+                                    SharedString::from(format!(
+                                        "group-slide-{}-{}",
+                                        group_identity, p.generation
+                                    )),
+                                    slot,
+                                ),
+                                Animation::new(crate::ui::motion::animation_duration_ms(
+                                    REORDER_SLIDE_MS,
+                                    cx,
+                                ))
                                 .with_easing(ease_out_quint()),
-                            move |el, delta| el.top(px(offset * (1. - delta))),
-                        )
-                        .into_any_element()
+                                move |el, delta| el.top(px(offset * (1. - delta))),
+                            )
+                            .into_any_element()
+                    }
                 }
                 _ => block.into_any_element(),
             });
