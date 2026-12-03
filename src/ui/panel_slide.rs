@@ -1,22 +1,26 @@
 //! Boundary slides for the two panels that flank the workbench.
 //!
 //! A toggle flips its boundary's settled state immediately — the terminal is
-//! laid out at its final width in the same frame, so the PTY hears exactly one
-//! resize per toggle. What animates is only the painted seam: the panel's
-//! edge-anchored clip interpolates from the old boundary to the new one over
-//! [`PANEL_SLIDE_MS`] on the shared non-overshooting [`settle`] curve (the
-//! pinned Diri behavior in #345). Repeated toggles mid-slide are dropped, not
-//! queued or reversed. Under reduced motion there is no slide at all: the
-//! settled layout is already the final layout, and the framework renders the
-//! animation's end state without scheduling frames.
+//! laid out at its final width in the same frame, so the PTY hears at most one
+//! resize per toggle. What animates is only the painted seam: each panel's
+//! edge-anchored clip width is driven by a framework keyed value transition
+//! (`gpui_kit::base::transition`) over [`PANEL_SLIDE_MS`] on the shared
+//! non-overshooting [`settle`] curve (scaled by the user's 5-tier motion
+//! preference). Toggling a boundary mid-flight reverses smoothly from its
+//! currently sampled width rather than dropping input or jumping to an
+//! endpoint. Under reduced motion there is no slide at all: the settled layout
+//! is already the final layout, and zero animation frames are scheduled.
 
-use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Context, TestSupportExt as _, Window, div,
-    prelude::*, px,
-};
+use std::time::Duration;
+
+use gpui_kit::base::Transition;
+use gpui_kit::{AnyElement, App, Context, TestSupportExt as _, Window, div, prelude::*, px};
 
 use crate::ui::app::LyrelApp;
-pub(crate) use crate::ui::motion::{PANEL_SLIDE_MS, settle};
+pub(crate) use crate::ui::motion::PANEL_SLIDE_MS;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use crate::ui::motion::settle;
 
 /// Which panel boundary a slide belongs to. The two flanking panels animate
 /// independently: a toggle on one is never blocked by the other's slide.
@@ -45,20 +49,6 @@ pub(crate) struct PanelSlide {
     generation: u64,
 }
 
-/// The seam width at `delta` for a slide toward a settled width of `full`.
-fn seam_at(opening: bool, full: f32, delta: f32) -> f32 {
-    let seam = if opening {
-        full * delta
-    } else {
-        full * (1.0 - delta)
-    };
-    seam.max(0.0)
-}
-
-fn slide_animation(cx: &App) -> Animation {
-    Animation::new(crate::ui::motion::duration_ms(PANEL_SLIDE_MS, cx)).with_easing(settle)
-}
-
 /// The settled boundary mounted beside a sliding neighbour: identical geometry
 /// to the ordinary flex sibling, but absolutely anchored so the pinned content
 /// keeps the width the PTY was told.
@@ -84,11 +74,43 @@ fn settled_right_panel_mount(width: f32, panel: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
+fn render_sliding_sidebar(seam_px: f32, sidebar: AnyElement) -> AnyElement {
+    div()
+        .id("left-panel-slide")
+        .test_support()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .overflow_hidden()
+        .w(px(seam_px))
+        .child(sidebar)
+        .into_any_element()
+}
+
+fn render_sliding_right_panel(seam_px: f32, panel: AnyElement) -> AnyElement {
+    div()
+        .id("right-panel-slide")
+        .test_support()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .overflow_hidden()
+        .w(px(seam_px))
+        .child(panel)
+        .into_any_element()
+}
+
 #[derive(Default)]
 pub(crate) struct PanelSlides {
     active: [Option<PanelSlide>; 2],
     // An older slide's timer must not clear its replacement.
     generations: [u64; 2],
+    // Tracks whether each boundary's keyed transition has been initialized at
+    // least once, so a toggle issued before the first render still starts from
+    // the pre-toggle width instead of adopting the post-toggle target.
+    seeded: [bool; 2],
 }
 
 impl LyrelApp {
@@ -96,17 +118,15 @@ impl LyrelApp {
         self.panel_slides.active[boundary.slot()]
     }
 
-    /// The toggle guard: while a boundary's seam is still travelling, further
-    /// toggles of that boundary are dropped rather than queued or reversed.
-    pub(crate) fn panel_slide_active(&self, boundary: PanelBoundary) -> bool {
-        self.panel_slide(boundary).is_some()
-    }
-
-    /// Cancel slides whose settled state no longer matches their direction.
-    /// Visibility can also change through direct commands (opening a tool
-    /// flips the panel open without a toggle); those snaps must not leave a
-    /// contradictory slide painting underneath.
+    /// Cancel slides whose settled state no longer matches their direction
+    /// (for example after a narrow-window fallback or reduced-motion change).
     pub(crate) fn reconcile_panel_slides(&mut self, cx: &mut Context<Self>) {
+        if cx.reduce_motion() {
+            self.panel_slides.active = [None, None];
+            self.surface_coordinator
+                .uncover(crate::ui::surface_coordinator::CoverSource::SidePanelTransition);
+            return;
+        }
         for boundary in [PanelBoundary::Left, PanelBoundary::Right] {
             let Some(slide) = self.panel_slide(boundary) else {
                 continue;
@@ -125,9 +145,9 @@ impl LyrelApp {
         }
     }
 
-    /// Begin the visual slide for a boundary whose settled state just flipped.
-    /// Reduced motion takes no slide: the settled layout is final immediately,
-    /// and `with_animation` renders the end state without scheduling frames.
+    /// Begin or reverse the visual slide for a boundary whose settled state
+    /// just flipped. Reduced motion takes no slide: the settled layout is
+    /// final immediately and schedules zero frames.
     pub(crate) fn begin_panel_slide(
         &mut self,
         boundary: PanelBoundary,
@@ -175,7 +195,7 @@ impl LyrelApp {
     }
 
     /// The settled width of the left boundary: what its seam settles at.
-    pub(crate) fn sidebar_final_px(&self, window: &Window, cx: &gpui_kit::App) -> f32 {
+    pub(crate) fn sidebar_final_px(&self, window: &Window, cx: &App) -> f32 {
         if self.sidebar_open(cx) {
             self.sidebar_px(window, cx)
         } else {
@@ -184,7 +204,7 @@ impl LyrelApp {
     }
 
     /// The settled width of the right boundary: what its seam settles at.
-    pub(crate) fn right_panel_final_px(&self, window: &Window, cx: &gpui_kit::App) -> f32 {
+    pub(crate) fn right_panel_final_px(&self, window: &Window, cx: &App) -> f32 {
         if self.right_panel_open(cx) {
             self.right_panel_px(window, cx)
         } else {
@@ -192,72 +212,66 @@ impl LyrelApp {
         }
     }
 
-    /// The left sidebar, edge-anchored and clipped to the animated seam. The
-    /// sidebar itself always paints at its settled width; only the clip
-    /// travels, so its rows do not reflow mid-slide.
-    pub(crate) fn render_sliding_sidebar(
+    /// Sample the boundary's framework-owned keyed width transition on every
+    /// render. While settled (`slide.is_none()`), a zero-duration policy snaps
+    /// the stored state to the current settled width with zero scheduled
+    /// frames, keeping startup restore, daemon resync, divider drags, and
+    /// narrow-window fallbacks instantaneous. While a slide is in flight, the
+    /// scaled `settle` policy smoothly interpolates — and automatically
+    /// reverses from the currently sampled seam width when toggled mid-flight.
+    pub(crate) fn sample_panel_boundary_width(
         &mut self,
-        slide: PanelSlide,
-        sidebar: AnyElement,
+        boundary: PanelBoundary,
+        slide: Option<PanelSlide>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let full = self.sidebar_px(window, cx);
-        div()
-            .id("left-panel-slide")
-            .test_support()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .overflow_hidden()
-            .child(sidebar)
-            .with_animation(
-                ("left-panel-slide-motion", slide.generation),
-                slide_animation(cx),
-                move |el, delta| el.w(px(seam_at(slide.opening, full, delta))),
-            )
-            .into_any_element()
-    }
-
-    /// The right panel, edge-anchored and clipped to the animated seam. The
-    /// panel always paints at its settled width; only the clip travels.
-    pub(crate) fn render_sliding_right_panel(
-        &mut self,
-        slide: PanelSlide,
-        panel: AnyElement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let full = self.right_panel_px(window, cx);
-        div()
-            .id("right-panel-slide")
-            .test_support()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .right_0()
-            .overflow_hidden()
-            .child(panel)
-            .with_animation(
-                ("right-panel-slide-motion", slide.generation),
-                slide_animation(cx),
-                move |el, delta| el.w(px(seam_at(slide.opening, full, delta))),
-            )
-            .into_any_element()
+    ) -> f32 {
+        let slot = boundary.slot();
+        let id = match boundary {
+            PanelBoundary::Left => "left-panel-boundary-width",
+            PanelBoundary::Right => "right-panel-boundary-width",
+        };
+        let target = match boundary {
+            PanelBoundary::Left => self.sidebar_final_px(window, cx),
+            PanelBoundary::Right => self.right_panel_final_px(window, cx),
+        };
+        if !self.panel_slides.seeded[slot] {
+            self.panel_slides.seeded[slot] = true;
+            if let Some(slide) = slide {
+                let full = match boundary {
+                    PanelBoundary::Left => self.sidebar_px(window, cx),
+                    PanelBoundary::Right => self.right_panel_px(window, cx),
+                };
+                let start = if slide.opening { 0.0 } else { full };
+                let _ = gpui_kit::base::transition(
+                    id,
+                    start,
+                    Transition::new(Duration::ZERO),
+                    window,
+                    cx,
+                );
+            }
+        }
+        let policy = if slide.is_some() {
+            crate::ui::motion::transition(PANEL_SLIDE_MS, cx)
+        } else {
+            Transition::new(Duration::ZERO)
+        };
+        gpui_kit::base::transition(id, target, policy, window, cx).max(0.0)
     }
 
     /// Mount the left boundary while the workbench is in the in-flight layout:
     /// the animated clip while its own slide runs, otherwise its settled width.
     pub(crate) fn render_left_boundary(
-        &mut self,
+        &self,
         slide: Option<PanelSlide>,
+        seam_px: f32,
         sidebar: AnyElement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &App,
     ) -> AnyElement {
         match slide {
-            Some(slide) => self.render_sliding_sidebar(slide, sidebar, window, cx),
+            Some(_) => render_sliding_sidebar(seam_px, sidebar),
             None => settled_sidebar_mount(self.sidebar_final_px(window, cx), sidebar),
         }
     }
@@ -266,15 +280,20 @@ impl LyrelApp {
     /// layout: the animated clip while its own slide runs, otherwise its
     /// settled width.
     pub(crate) fn render_right_boundary(
-        &mut self,
+        &self,
         slide: Option<PanelSlide>,
+        seam_px: f32,
         panel: AnyElement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &App,
     ) -> AnyElement {
         match slide {
-            Some(slide) => self.render_sliding_right_panel(slide, panel, window, cx),
+            Some(_) => render_sliding_right_panel(seam_px, panel),
             None => settled_right_panel_mount(self.right_panel_final_px(window, cx), panel),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "panel_slide_tests.rs"]
+mod tests;

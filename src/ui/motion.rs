@@ -217,7 +217,6 @@ pub(crate) fn spring(base: SpringConfig, cx: &App) -> SpringConfig {
 
 /// Builds a `gpui_kit::base::Transition` scaled by [`speed_scale`] on the
 /// non-overshooting [`settle`] curve.
-#[allow(dead_code)]
 pub(crate) fn transition(base_ms: u64, cx: &App) -> Transition {
     Transition::new(duration_ms(base_ms, cx)).ease(settle)
 }

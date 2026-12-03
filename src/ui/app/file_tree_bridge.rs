@@ -321,9 +321,6 @@ impl LyrelApp {
                 .file_tree
                 .update(cx, |tree, cx| tree.reveal_path(path, cx))
         {
-            if !self.right_panel_open(cx) {
-                self.toggle_right_panel(cx);
-            }
             self.set_right_panel_tab(lyrel_core::core::config::RightPanelTab::Files, window, cx);
             return;
         }

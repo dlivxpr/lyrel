@@ -1217,11 +1217,6 @@ impl LyrelApp {
     }
 
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        // A toggle mid-slide is dropped, not queued or reversed: the seam is
-        // still travelling to the state the first toggle already requested.
-        if self.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Right) {
-            return;
-        }
         let toolbar = cx.global::<Config>().toolbar;
         let mut layout = self.tool_layout();
         let has_visible_open = layout.open
@@ -1407,12 +1402,16 @@ impl LyrelApp {
             // abandoned mid-flight.
             self.leave_right_panel_navigation(window, cx);
         }
+        let was_open = self.right_panel_open(cx);
         let mut layout = self.tool_layout();
         if layout.active != tab {
             self.sftp_retire_revalidation();
         }
         layout.show(tab);
         self.store_tool_layout(&layout, cx);
+        if !was_open && self.right_panel_open(cx) {
+            self.begin_panel_slide(crate::ui::panel_slide::PanelBoundary::Right, true, cx);
+        }
     }
 
     /// Raises one of the workspace's pages in the Browser tool: the tool
@@ -1436,6 +1435,7 @@ impl LyrelApp {
         if self.right_panel_nav_wait.get() != 0 {
             self.leave_right_panel_navigation(window, cx);
         }
+        let was_open = self.right_panel_open(cx);
         let tool_in_front = self.tool_layout().active != RightPanelTab::Browser;
         let mut layout = self.tool_layout();
         if !layout.web_tabs.iter().any(|tab| tab.id == id) {
@@ -1447,6 +1447,9 @@ impl LyrelApp {
         layout.show(RightPanelTab::Browser);
         self.store_tool_layout(&layout, cx);
         self.reveal_browser_detail(id.to_string(), cx);
+        if !was_open && self.right_panel_open(cx) {
+            self.begin_panel_slide(crate::ui::panel_slide::PanelBoundary::Right, true, cx);
+        }
     }
 
     /// Close `tab` in the Side Panel header. Ordinary switches
@@ -1549,11 +1552,11 @@ impl LyrelApp {
         }
     }
 
-    pub(crate) fn render_right_panel(
+    fn sync_right_panel_render_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> bool {
         self.fold_mirror_into_tool_layout();
         let panel_open = self.right_panel_open(cx);
         if panel_open {
@@ -1577,6 +1580,15 @@ impl LyrelApp {
         {
             self.sftp_close_browser(cx);
         }
+        panel_open
+    }
+
+    pub(crate) fn render_right_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel_open = self.sync_right_panel_render_state(window, cx);
         if !panel_open {
             // Losing the last terminal tab also unmounts the panel, without a
             // tool layout write or another paint from the native page.
@@ -1643,6 +1655,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let _ = self.sync_right_panel_render_state(window, cx);
         self.render_right_panel_mount(window, cx)
     }
 

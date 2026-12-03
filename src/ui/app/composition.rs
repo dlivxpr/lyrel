@@ -127,6 +127,18 @@ impl LyrelApp {
         let left_slide = self.panel_slide(crate::ui::panel_slide::PanelBoundary::Left);
         let right_slide = self.panel_slide(crate::ui::panel_slide::PanelBoundary::Right);
         let boundary_sliding = left_slide.is_some() || right_slide.is_some();
+        let left_seam_px = self.sample_panel_boundary_width(
+            crate::ui::panel_slide::PanelBoundary::Left,
+            left_slide,
+            window,
+            cx,
+        );
+        let right_seam_px = self.sample_panel_boundary_width(
+            crate::ui::panel_slide::PanelBoundary::Right,
+            right_slide,
+            window,
+            cx,
+        );
         let sidebar = (self.sidebar_open(cx) || left_slide.is_some())
             .then(|| self.tab_sidebar(window, cx).into_any_element());
         let ssh_status = self
@@ -418,10 +430,22 @@ impl LyrelApp {
                 .relative()
                 .child(content)
                 .when_some(sidebar, |this, sidebar| {
-                    this.child(self.render_left_boundary(left_slide, sidebar, window, cx))
+                    this.child(self.render_left_boundary(
+                        left_slide,
+                        left_seam_px,
+                        sidebar,
+                        window,
+                        cx,
+                    ))
                 })
                 .when_some(right_panel, |this, panel| {
-                    this.child(self.render_right_boundary(right_slide, panel, window, cx))
+                    this.child(self.render_right_boundary(
+                        right_slide,
+                        right_seam_px,
+                        panel,
+                        window,
+                        cx,
+                    ))
                 })
         } else {
             div()

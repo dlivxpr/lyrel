@@ -1875,11 +1875,6 @@ impl LyrelApp {
     }
 
     pub(crate) fn toggle_left_panel(&mut self, cx: &mut Context<Self>) {
-        // A toggle mid-slide is dropped, not queued or reversed: the seam is
-        // still travelling to the state the first toggle already requested.
-        if self.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Left) {
-            return;
-        }
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let collapsed = self.sidebar_collapsed;
         self.update_config(cx, |cfg| cfg.sidebar_collapsed = collapsed);
