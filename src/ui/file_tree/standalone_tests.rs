@@ -1257,3 +1257,174 @@ fn remote_file_tree_exposes_upload_actions_and_streams_uploads_with_cancel(
         "same-host remote copy must not read bytes through client"
     );
 }
+
+#[gpui_kit::test]
+fn adaptive_tree_disclosure_animates_reverses_steps_down_and_respects_off(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use lyrel_core::core::config::MotionPreference;
+    use lyrel_ui_base::config::Config;
+
+    let dir = temp();
+    let small = dir.path().join("small");
+    let large = dir.path().join("large");
+    std::fs::create_dir(&small).unwrap();
+    std::fs::create_dir(&large).unwrap();
+    for i in 0..4 {
+        std::fs::write(small.join(format!("s{i}.txt")), "s").unwrap();
+    }
+    for i in 0..25 {
+        std::fs::write(large.join(format!("l{i:02}.txt")), "l").unwrap();
+    }
+
+    let host = local_host();
+    let (tree, mut vcx) = setup(cx, host.clone());
+    vcx.update(|_, cx| {
+        cx.global_mut::<Config>().motion_preference = MotionPreference::Allow;
+        crate::ui::motion::apply(cx);
+    });
+    let root = spelled(&std::fs::canonicalize(dir.path()).unwrap());
+    let small_path = root.join("small");
+    let large_path = root.join("large");
+    present(&tree, &mut vcx, &host, std::slice::from_ref(&root), "");
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| {
+            // Preload root, small, and large so expand tests measure disclosure
+            // timing directly without disk I/O latency.
+            tree.request_loads(
+                &host,
+                std::slice::from_ref(&root),
+                &HashSet::from([small_path.clone(), large_path.clone()]),
+                cx,
+            );
+        });
+    });
+    wait_until(&mut vcx, "listings loaded", |vcx| {
+        vcx.update(|_, cx| {
+            let t = tree.read(cx);
+            t.children.get(host.id(), &root).is_some()
+                && t.children.get(host.id(), &small_path).is_some()
+                && t.children.get(host.id(), &large_path).is_some()
+        })
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+
+    let small_subtree = format!("tree-subtree-{}", small_path.display());
+    let large_subtree = format!("tree-subtree-{}", large_path.display());
+
+    // 1. Expand small folder (4 rows <= 20 -> 160ms): animates smoothly, intermediate height at 40ms.
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.toggle_expand(&small_path, cx));
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "expanding small folder must schedule animation frames"
+        );
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(40));
+    let mid_h = vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        f32::from(window.find(small_subtree.clone()).bounds().size.height)
+    });
+    let full_small_h = 4.0 * TREE_ROW_H;
+    assert!(
+        mid_h > 1.0 && mid_h < full_small_h - 1.0,
+        "small folder clip height at 40ms should be intermediate ({mid_h} vs {full_small_h})"
+    );
+
+    // 2. Mid-flight reversal: collapse at 40ms -> reverses cleanly and settles with 0 idle frames.
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.toggle_expand(&small_path, cx));
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "reversed folder collapse must settle with 0 idle frames"
+        );
+        assert!(
+            window.try_find(small_subtree.clone()).is_none(),
+            "settled collapsed folder must drop its temporary disclosure clip"
+        );
+    });
+
+    // 3. Expand small folder again: still animating at 100ms, settled by 180ms with zero clip wrapper.
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.toggle_expand(&small_path, cx));
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "<= 20 rows (160ms) must still animate at 100ms"
+        );
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(80));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(window.simulate_next_frame(cx), 0);
+        assert!(
+            window.try_find(small_subtree.clone()).is_none(),
+            "settled expanded file tree folder must unmount temporary clip wrapper"
+        );
+    });
+
+    // 4. Expand large folder (25 rows > 20 -> 90ms adaptive step-down): settled by 100ms.
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.toggle_expand(&large_path, cx));
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "> 20 rows (90ms adaptive step-down) must already be settled at 100ms"
+        );
+        assert!(window.try_find(large_subtree).is_none());
+    });
+
+    // 5. Under Off (Reduce), toggling settles in 0 frames immediately.
+    vcx.update(|_, cx| {
+        cx.global_mut::<Config>().motion_preference = MotionPreference::Reduce;
+        crate::ui::motion::apply(cx);
+    });
+    vcx.update(|_, cx| {
+        tree.update(cx, |tree, cx| tree.toggle_expand(&small_path, cx));
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Off must schedule 0 frames on file tree disclosure"
+        );
+    });
+}

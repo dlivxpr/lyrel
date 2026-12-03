@@ -69,6 +69,12 @@ const INDENT: f32 = 16.0;
 /// bottom edge.
 const TREE_PAD_BOTTOM: f32 = 16.;
 
+/// Maximum child rows rendered inside one temporary animated disclosure clip
+/// so huge directories never construct thousands of unvirtualized elements
+/// during the 90ms clip. Once settled, `ListState` splices in all virtualized
+/// rows seamlessly.
+const MAX_ANIMATED_DISCLOSURE_ROWS: usize = 64;
+
 /// How tall a tree row is.
 const TREE_ROW_H: f32 = 26.;
 
@@ -424,6 +430,14 @@ pub(crate) struct FileTree {
     roots: Vec<PathBuf>,
     expanded: HashSet<PathBuf>,
     selected: selection::TreeSelection,
+    /// Bumped on tab switches and root changes so newly seeded trees start
+    /// settled without animating against stale disclosure keys.
+    disclosure_epoch: u64,
+    /// Snapshot of `expanded` from the previous non-searching render pass so
+    /// any expand/collapse mutation automatically enters adaptive disclosure.
+    prev_expanded: HashSet<PathBuf>,
+    /// Directories whose disclosure transition is currently in flight.
+    active_disclosures: HashSet<PathBuf>,
     /// The row a reveal asked for, and how many renders it has left to be
     /// found in. Owned here, not by the right panel: the list and the rows
     /// both belong to the tree.
@@ -543,6 +557,9 @@ impl FileTree {
             roots: Vec::new(),
             expanded: HashSet::new(),
             selected: selection::TreeSelection::default(),
+            disclosure_epoch: 0,
+            prev_expanded: HashSet::new(),
+            active_disclosures: HashSet::new(),
             reveal: None,
             view: FileTreeView::default(),
             editor: None,
@@ -606,6 +623,9 @@ impl FileTree {
         }
         self.roots = roots;
         self.selected.clear();
+        self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
+        self.active_disclosures.clear();
+        self.prev_expanded = self.expanded.clone();
         if let Some((path, _)) = self.reveal.clone() {
             let path = self.project_spelling(self.view.host, &self.roots, &path);
             if self.roots.iter().any(|r| path.starts_with(r)) {
@@ -642,6 +662,9 @@ impl FileTree {
                 self.selected = selection::TreeSelection::default();
             }
         }
+        self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
+        self.active_disclosures.clear();
+        self.prev_expanded = self.expanded.clone();
         self.invalidate_rows();
     }
 
@@ -736,6 +759,11 @@ impl FileTree {
         let mut opened = false;
         for a in dir.ancestors().take_while(|a| a.starts_with(&root)) {
             opened |= self.expanded.insert(a.to_path_buf());
+        }
+        if opened {
+            // Programmatic reveal jumps straight to the target row so
+            // `scroll_to_reveal_item` can locate deep descendants immediately.
+            self.prev_expanded = self.expanded.clone();
         }
         opened
     }
@@ -2089,8 +2117,70 @@ impl gpui_kit::Render for FileTree {
             self.request_loads(host, &roots, &expanded, cx);
         }
         let logical = self.logical_rows(host_id, &roots, &expanded, searching);
+        let mut disclosure_map = std::collections::HashMap::new();
+        if searching {
+            self.active_disclosures.clear();
+            self.prev_expanded = expanded.clone();
+        } else {
+            let prev_expanded = std::mem::replace(&mut self.prev_expanded, expanded.clone());
+            for dir in expanded.symmetric_difference(&prev_expanded) {
+                self.active_disclosures.insert(dir.clone());
+            }
+            if !self.active_disclosures.is_empty() {
+                let dir_depths: std::collections::HashMap<PathBuf, usize> = logical
+                    .iter()
+                    .filter(|r| r.note.is_none() && r.entry.is_dir && !r.is_root)
+                    .map(|r| (r.entry.path.clone(), r.depth))
+                    .collect();
+                let candidates: Vec<PathBuf> = self.active_disclosures.iter().cloned().collect();
+                for dir in candidates {
+                    let Some(&depth) = dir_depths.get(&dir) else {
+                        self.active_disclosures.remove(&dir);
+                        continue;
+                    };
+                    let was_expanded = prev_expanded.contains(&dir);
+                    let is_expanded = expanded.contains(&dir);
+                    let mut child_rows = Vec::new();
+                    self.flatten_dir(host_id, &dir, depth + 1, &expanded, &mut child_rows);
+                    let total_rows = child_rows.len();
+                    let disclosure_id = SharedString::from(format!(
+                        "file-tree-disclosure-{}-{:?}-{}",
+                        self.disclosure_epoch,
+                        host_id,
+                        dir.display()
+                    ));
+                    let state = crate::ui::tree_disclosure::sample_from(
+                        disclosure_id,
+                        was_expanded,
+                        is_expanded,
+                        total_rows,
+                        window,
+                        cx,
+                    );
+                    if state.animating {
+                        child_rows.truncate(MAX_ANIMATED_DISCLOSURE_ROWS);
+                        disclosure_map.insert(
+                            dir,
+                            viewport::DirDisclosure {
+                                state,
+                                rows: child_rows,
+                            },
+                        );
+                    } else {
+                        self.active_disclosures.remove(&dir);
+                    }
+                }
+            }
+        }
         let contents = Rc::clone(&self.view.contents);
-        let rows = self.sync_tree_layout(Rc::clone(&logical), contents, searching, cx);
+        let rows = self.sync_tree_layout(
+            Rc::clone(&logical),
+            contents,
+            searching,
+            &disclosure_map,
+            cx,
+        );
+        let disclosures = Rc::new(disclosure_map);
         if self.list.is_scrollbar_dragging() {
             self.reveal = None;
         }
@@ -2121,9 +2211,47 @@ impl gpui_kit::Render for FileTree {
                     PresentedRow::Tree(n) => {
                         let row = &logical[*n];
                         let deco = row_decoration(&this.view.decor, &row.entry);
+                        let progress = if row.is_root {
+                            1.0
+                        } else if let Some(disc) = disclosures.get(&row.entry.path) {
+                            disc.state.progress
+                        } else if row.expanded {
+                            1.0
+                        } else {
+                            0.0
+                        };
                         v_flex()
-                            .children(this.render_tree_row(row, deco, window, cx))
+                            .children(this.render_tree_row(row, deco, progress, window, cx))
                             .into_any_element()
+                    }
+                    PresentedRow::Disclosure { dir, .. } => {
+                        if let Some(disc) = disclosures.get(dir) {
+                            let mut sub = v_flex();
+                            for child_row in &disc.rows {
+                                let deco = row_decoration(&this.view.decor, &child_row.entry);
+                                let progress = if child_row.is_root {
+                                    1.0
+                                } else if let Some(nested) = disclosures.get(&child_row.entry.path)
+                                {
+                                    nested.state.progress
+                                } else if child_row.expanded {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                sub = sub.children(
+                                    this.render_tree_row(child_row, deco, progress, window, cx),
+                                );
+                            }
+                            let natural_h = disc.rows.len() as f32 * TREE_ROW_H;
+                            let subtree_id =
+                                SharedString::from(format!("tree-subtree-{}", dir.display()));
+                            crate::ui::tree_disclosure::wrap_children(
+                                subtree_id, disc.state, natural_h, sub,
+                            )
+                        } else {
+                            div().into_any_element()
+                        }
                     }
                     PresentedRow::Names(found) => search_section_heading(
                         t(L10nKey::PanelFilesNameMatches),
@@ -2255,6 +2383,7 @@ impl FileTree {
         &self,
         row: &TreeRow,
         deco: RowDeco,
+        chevron_progress: f32,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -2382,14 +2511,8 @@ impl FileTree {
                 .into_any_element()
         };
 
-        let chevron = is_dir.then(|| {
-            Icon::new(match row.expanded || row.is_root {
-                true => IconName::ChevronDown,
-                false => IconName::ChevronRight,
-            })
-            .size(px(CHEVRON_W))
-            .text_color(muted)
-        });
+        let chevron = is_dir
+            .then(|| crate::ui::tree_disclosure::chevron(chevron_progress, px(CHEVRON_W), muted));
         let row_el = h_flex()
             .id(SharedString::from(format!("tree-{}", path.display())))
             .map(|row| {
@@ -3951,6 +4074,21 @@ mod render_idle_gpui_tests {
             });
             if quiet {
                 vcx.background_executor.run_until_parked();
+                let animating = app.read_with(vcx, |app, cx| {
+                    let tree = app.file_tree.read(cx);
+                    !tree.active_disclosures.is_empty() || tree.expanded != tree.prev_expanded
+                });
+                if animating {
+                    use gpui_kit::test::TestWindowExt as _;
+                    vcx.update(|window, cx| window.render_frame(cx));
+                    vcx.executor()
+                        .advance_clock(std::time::Duration::from_millis(200));
+                    vcx.update(|window, cx| {
+                        window.simulate_next_frame(cx);
+                        window.render_frame(cx);
+                    });
+                    vcx.background_executor.run_until_parked();
+                }
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

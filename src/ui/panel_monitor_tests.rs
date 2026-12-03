@@ -227,9 +227,14 @@ fn settle(vcx: &mut VisualTestContext) {
     vcx.run_until_parked();
     vcx.update(|window, cx| window.render_frame(cx));
     vcx.run_until_parked();
-    // The poll lands after the frame that armed it; one more frame paints
-    // the landed snapshot before assertions read the tree.
-    vcx.update(|window, cx| window.render_frame(cx));
+    // The poll lands after the frame that armed it; advance virtual clock
+    // past the 160ms tree disclosure transition so expanded children are
+    // fully revealed and collapsed subtrees unmounted before assertions.
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
     vcx.run_until_parked();
 }
 
@@ -1452,4 +1457,173 @@ fn host_process_confirmation_rejects_a_stale_birth_stamp(cx: &mut TestAppContext
         server.samples.recv_timeout(Duration::from_millis(100)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
+}
+
+#[gpui_kit::test]
+fn adaptive_tree_disclosure_animates_reverses_steps_down_and_respects_off(cx: &mut TestAppContext) {
+    use lyrel_core::core::config::MotionPreference;
+    use lyrel_ui_base::config::Config;
+
+    let set_motion = |vcx: &mut VisualTestContext, pref: MotionPreference| {
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = pref;
+            crate::ui::motion::apply(cx);
+        });
+        vcx.run_until_parked();
+    };
+
+    // Build a tree with two shell roots:
+    // - pid 100 ("small-sh") with 4 direct children (<= 20 -> 160ms base)
+    // - pid 200 ("large-sh") with 25 direct children (> 20 -> 90ms base)
+    let mut procs = vec![entry(100, "small-sh", 0, 1000, 50_000_000, 1_000_000_000)];
+    for i in 0..4u32 {
+        procs.push(entry(
+            110 + i,
+            &format!("worker-{i}"),
+            1,
+            1010 + u64::from(i),
+            10_000_000,
+            100_000_000,
+        ));
+    }
+    procs.push(entry(200, "large-sh", 0, 2000, 60_000_000, 1_000_000_000));
+    for i in 0..25u32 {
+        procs.push(entry(
+            210 + i,
+            &format!("job-{i}"),
+            1,
+            2010 + u64::from(i),
+            10_000_000,
+            100_000_000,
+        ));
+    }
+    let fixture = Fixture::default();
+    fixture.procs.lock().unwrap().insert(
+        1,
+        Some(PaneProcs {
+            procs,
+            context: Some(PaneContext {
+                local_pty: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(900.)));
+    set_motion(&mut vcx, MotionPreference::Allow);
+    install_monitor_host(&app, &mut vcx, &fixture);
+    open_monitor(&app, &mut vcx);
+
+    let small_chevron = format!("{}-chevron", row_id(1, 100, 1000));
+    let small_subtree = "monitor-subtree-1-100-s1000";
+    let large_chevron = format!("{}-chevron", row_id(1, 200, 2000));
+    let large_subtree = "monitor-subtree-1-200-s2000";
+
+    // 1. Expand small root (<= 20 rows -> 160ms): animates smoothly, intermediate height at 40ms.
+    vcx.update(|window, cx| window.click(small_chevron.clone(), cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "small monitor subtree must schedule animation frames on expand"
+        );
+    });
+    vcx.executor().advance_clock(Duration::from_millis(40));
+    let mid_h = vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        f32::from(window.find(small_subtree).bounds().size.height)
+    });
+    let full_small_h = 4.0 * crate::ui::right_panel::PROC_ROW_H;
+    assert!(
+        mid_h > 1.0 && mid_h < full_small_h - 1.0,
+        "small subtree height at 40ms should be strictly intermediate (got {mid_h}, full {full_small_h})"
+    );
+
+    // 2. Mid-flight reversal: collapse again at 40ms -> reverses smoothly from sampled height and settles to 0 frames.
+    vcx.update(|window, cx| window.click(small_chevron.clone(), cx));
+    let rev_h = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "mid-flight reversal must remain animated"
+        );
+        f32::from(window.find(small_subtree).bounds().size.height)
+    });
+    assert!(
+        (rev_h - mid_h).abs() < 4.0,
+        "reversal should start near sampled height ({rev_h} vs {mid_h})"
+    );
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "reversed collapse must settle with 0 idle frames"
+        );
+        assert!(
+            window.try_find(small_subtree).is_none(),
+            "collapsed subtree must unmount once settled"
+        );
+    });
+
+    // 3. Re-expand small root (<= 20 rows): still animating at 100ms, settled by 170ms.
+    vcx.update(|window, cx| window.click(small_chevron.clone(), cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+    });
+    vcx.executor().advance_clock(Duration::from_millis(100));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "<= 20 rows (160ms) must still be animating at 100ms"
+        );
+    });
+    vcx.executor().advance_clock(Duration::from_millis(80));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "<= 20 rows must settle by 180ms with 0 idle frames"
+        );
+    });
+
+    // 4. Expand large root (> 20 rows -> 90ms adaptive step-down): already settled at 100ms.
+    vcx.update(|window, cx| window.click(large_chevron.clone(), cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.simulate_next_frame(cx) > 0);
+    });
+    vcx.executor().advance_clock(Duration::from_millis(100));
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "> 20 rows (90ms adaptive step-down) must already be settled at 100ms"
+        );
+        assert!(window.try_find(large_subtree).is_some());
+    });
+
+    // 5. Under Off (Reduce), toggling settles in 0 animation frames immediately.
+    set_motion(&mut vcx, MotionPreference::Reduce);
+    vcx.update(|window, cx| window.click(small_chevron.clone(), cx));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Off must schedule 0 frames on monitor disclosure collapse"
+        );
+        assert!(window.try_find(small_subtree).is_none());
+    });
 }
