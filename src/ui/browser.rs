@@ -5332,7 +5332,7 @@ impl LyrelApp {
                 div()
                     .occlude()
                     .flex_shrink_0()
-                    .child(self.document_layout_switch(chrome, cx)),
+                    .child(self.document_layout_switch(chrome, window, cx)),
             )
             .child(
                 div().occlude().flex_shrink_0().child(

@@ -557,7 +557,7 @@ impl LyrelApp {
                     })),
                 )
             }))
-            .child(self.document_layout_switch(chrome, cx))
+            .child(self.document_layout_switch(chrome, window, cx))
             .child(
                 div().occlude().flex_none().ml(px(4.)).child(
                     crate::ui::window_chrome::chrome_tile_sized(

@@ -331,6 +331,7 @@ pub struct LyrelApp {
     /// flips the settled state immediately and parks the visual seam's journey
     /// here; see `crate::ui::panel_slide`.
     pub(crate) panel_slides: crate::ui::panel_slide::PanelSlides,
+    pub(crate) document_motion: crate::ui::document_column::DocumentMotion,
     pub(crate) sidebar_scroll: gpui_kit::ScrollHandle,
     /// The sidebar row or group header brought into view the next time it is
     /// drawn. Read by the row/header, not by `activate`: a new tab has no row

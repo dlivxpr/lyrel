@@ -41,8 +41,8 @@ use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
 use crate::ui::diff_probe::{DiffProbeKey, ProbeCompletion, ProbeRequest};
 use crate::ui::diff_rows::{DiffSelection, Side, SplitCell, SplitRow, UnifiedRow, expand_tabs};
 use crate::ui::document_column::{
-    DocumentChrome, glyph_content, glyph_split, glyph_unified, switch_cell, switch_ink,
-    switch_track,
+    DocumentChrome, glyph_content, glyph_split, glyph_unified, switch_cell_sliding, switch_ink,
+    switch_track, switch_track_sliding,
 };
 use crate::ui::right_panel::{HEADING, META, META_MONO, TEXT, TEXT_MONO, git_badge, info_chip};
 use crate::ui::scm::path::relative_time;
@@ -304,6 +304,41 @@ impl LyrelApp {
             .as_ref()?;
         (overlay.cwd == cwd && overlay.host_id == host && overlay.source == *source)
             .then_some(overlay.focus.as_deref())?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mount_test_diff_overlay(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.diff_overlay = Some(DiffOverlayState {
+                host_id: lyrel_ui_base::host_ops::HostId::LOCAL,
+                cwd: PathBuf::from("/repo"),
+                source: DiffSource::Head,
+                focus_handle: cx.focus_handle(),
+                load: DiffLoad::Ready(Arc::new(DiffSnapshot::default())),
+                loading: false,
+                expanded: HashMap::new(),
+                focus: None,
+                preview: None,
+                preview_loading: None,
+                selection: None,
+                selecting: false,
+                content: HashMap::new(),
+                content_epoch: 0,
+                content_host: None,
+                list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(256.))
+                    .with_uniform_item_height(DIFF_LINE_H),
+                rows: Rc::new(Vec::new()),
+                rows_key: None,
+                review: CodeReview::default(),
+                highlight_cache: Rc::new(std::cell::RefCell::new(
+                    crate::ui::diff_highlight::DiffHighlightCache::default(),
+                )),
+                measurement: None,
+                epoch: None,
+            });
+            tab.reveal_diff();
+            cx.notify();
+        }
     }
 
     pub(crate) fn close_diff_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1062,13 +1097,13 @@ impl LyrelApp {
                 div()
                     .occlude()
                     .flex_shrink_0()
-                    .child(self.diff_view_switch(cx)),
+                    .child(self.diff_view_switch(window, cx)),
             )
             // Where the panel sits, answered by the same two cells the code panel
             // offers. This used to be a right-click menu only, so the one surface
             // whose whole point is showing half a screen of context had no way to
             // ask for the screen.
-            .child(self.document_layout_switch(chrome, cx))
+            .child(self.document_layout_switch(chrome, window, cx))
             .child(
                 div().occlude().flex_shrink_0().child(
                     crate::ui::window_chrome::chrome_tile_sized(
@@ -1098,15 +1133,20 @@ impl LyrelApp {
     ///
     /// The tooltip still carries the words: a divider down a frame is not
     /// self-explanatory, and neither is a set of rules across one.
-    fn diff_view_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_view_switch(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let current = view_mode(cx);
+        let active_index = match current {
+            DiffViewMode::Split => 0,
+            DiffViewMode::Unified => 1,
+            DiffViewMode::Content => 2,
+        };
         let cell = |i: usize,
                     mode: DiffViewMode,
                     glyph: fn(gpui_kit::Hsla) -> AnyElement,
                     tip: L10nKey| {
             let live = mode == current;
             let ink = switch_ink(live, cx);
-            switch_cell(
+            switch_cell_sliding(
                 ("diff-overlay-view-cell", i),
                 glyph(ink),
                 live,
@@ -1114,11 +1154,11 @@ impl LyrelApp {
                 cx.listener(move |this, _, _window, cx| {
                     this.update_config(cx, |cfg| cfg.diff_view = mode);
                 }),
-                cx,
             )
         };
-        switch_track(
+        switch_track_sliding(
             "diff-overlay-view",
+            active_index,
             vec![
                 cell(0, DiffViewMode::Split, glyph_split, L10nKey::DiffViewSplit),
                 cell(
@@ -1134,6 +1174,7 @@ impl LyrelApp {
                     L10nKey::DiffViewContent,
                 ),
             ],
+            window,
             cx,
         )
     }
@@ -4483,6 +4524,9 @@ mod overlay_gpui_tests {
             };
             snapshot.clone()
         });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.render_frame(cx);
         });
@@ -4514,6 +4558,9 @@ mod overlay_gpui_tests {
                 "docking does not reload the patch"
             );
         });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.render_frame(cx);
         });
@@ -5380,7 +5427,8 @@ mod content_view_tests {
     ) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            vcx.executor().advance_clock(Duration::from_millis(300));
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
             vcx.run_until_parked();
             frame(app, vcx);
             if app.update_in(vcx, |app, _, _| done(app)) {
