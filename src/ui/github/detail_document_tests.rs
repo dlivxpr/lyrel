@@ -73,9 +73,8 @@ fn enter_opens_the_detail_document_and_escape_returns_to_the_list(cx: &mut TestA
             crate::ui::motion::PANEL_SLIDE_MS + 40,
         ));
     vcx.run_until_parked();
-    vcx.update(|window, cx| {
-        window.simulate_next_frame(cx);
-        window.render_frame(cx);
+    wait_for_remotes_idle(&app, &mut vcx);
+    vcx.update(|window, _| {
         assert!(window.find("github-detail-document").visible());
         assert_eq!(window.find("github-detail-document").focused(), Some(true));
         assert!(window.find("github-detail-header").visible());
@@ -157,9 +156,8 @@ fn clicking_a_row_opens_the_detail_over_a_file_and_close_restores_it(cx: &mut Te
             crate::ui::motion::PANEL_SLIDE_MS + 40,
         ));
     vcx.run_until_parked();
-    vcx.update(|window, cx| {
-        window.simulate_next_frame(cx);
-        window.render_frame(cx);
+    wait_for_remotes_idle(&app, &mut vcx);
+    vcx.update(|window, _| {
         assert!(window.find("github-detail-document").visible());
         assert!(
             window.try_find("code-status-bar").is_none(),
@@ -188,7 +186,7 @@ fn clicking_a_row_opens_the_detail_over_a_file_and_close_restores_it(cx: &mut Te
 
 #[gpui_kit::test]
 fn the_detail_document_docks_and_fills_like_other_documents(cx: &mut TestAppContext) {
-    let (_checkout, root, _app, mut vcx, _pane) = detail_doc_panel(cx, Kind::Issues);
+    let (_checkout, root, app, mut vcx, _pane) = detail_doc_panel(cx, Kind::Issues);
     vcx.update(|window, cx| {
         window.render_frame(cx);
         window.click("panel-github-item-7", cx);
@@ -200,10 +198,7 @@ fn the_detail_document_docks_and_fills_like_other_documents(cx: &mut TestAppCont
                 crate::ui::motion::PANEL_SLIDE_MS + 40,
             ));
         vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.render_frame(cx);
-        });
+        wait_for_remotes_idle(&app, vcx);
     };
     advance_slide(&mut vcx);
     // Docked beside the terminal, the document takes the column's width.

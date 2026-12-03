@@ -620,6 +620,28 @@ fn github_list_bridges_closed_to_open_skips_in_place_and_handles_scrolled_out_fa
     // Settle open.
     vcx.executor().advance_clock(Duration::from_millis(240));
     vcx.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        vcx.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        vcx.background_executor.run_until_parked();
+        let ready = app.read_with(&vcx, |app, _| {
+            !app.github
+                .remotes
+                .values()
+                .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "GitHub remotes reload did not settle after bridge open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_settled_zero_frames(&mut vcx, "GitHub open bridge settled");
 
     // Click issue #2 while already open -> in-place update, NO title bridge!

@@ -1197,6 +1197,32 @@ mod gpui_tests {
         assert!(out.status.success(), "git {args:?} failed");
     }
 
+    fn wait_for_remotes_idle(app: &Entity<LyrelApp>, vcx: &mut VisualTestContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            vcx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+            vcx.background_executor.run_until_parked();
+            let loading = app.read_with(vcx, |app, _| {
+                app.github
+                    .remotes
+                    .values()
+                    .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+            });
+            if !loading {
+                vcx.update(|window, cx| window.render_frame(cx));
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GitHub remotes reload did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn settle(
         app: &Entity<LyrelApp>,
         vcx: &mut VisualTestContext,
@@ -1214,11 +1240,7 @@ mod gpui_tests {
                         crate::ui::panel_slide::PANEL_SLIDE_MS + 40,
                     ));
                 vcx.run_until_parked();
-                vcx.update(|window, cx| {
-                    window.simulate_next_frame(cx);
-                    window.render_frame(cx);
-                });
-                vcx.run_until_parked();
+                wait_for_remotes_idle(app, vcx);
                 return;
             }
             assert!(
