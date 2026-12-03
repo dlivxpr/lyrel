@@ -12,10 +12,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyWindowHandle, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, IntoElement, ParentElement as _, Render, ScrollHandle, ScrollStrategy,
-    Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window,
-    div, prelude::*, rems, uniform_list,
+    Anchor, AnimationExt as _, AnyWindowHandle, App, AppContext as _, ClipboardItem, Context,
+    Entity, EventEmitter, FocusHandle, IntoElement, ParentElement as _, Render, ScrollHandle,
+    ScrollStrategy, Styled as _, Subscription, TestSupportExt as _, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::*, rems, uniform_list,
 };
 use lyrel_ui_base::i18n::{L10nKey, t};
 
@@ -87,6 +87,7 @@ impl Render for NotificationBell {
                     // acknowledgements.
                     this.view.update(cx, |view, cx| {
                         view.detail = None;
+                        view.drill = None;
                         cx.notify();
                     });
                 }
@@ -119,11 +120,22 @@ enum InboxFilter {
     Unread,
 }
 
+/// Direction of the `List <-> Detail` horizontal drill inside the stationary popover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrillDirection {
+    /// `List -> Detail`: enters from `+DETAIL_SLIDE` (right to left).
+    Forward,
+    /// `Detail -> List`: enters from `-DETAIL_SLIDE` (left to right).
+    Back,
+}
+
 struct InboxView {
     inbox: Entity<Inbox>,
     scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     detail: Option<Record>,
+    drill: Option<DrillDirection>,
+    drill_generation: usize,
     focus: FocusHandle,
     keyboard_row: usize,
     filter: InboxFilter,
@@ -145,6 +157,7 @@ impl InboxView {
                     .any(|record| record.id() == detail.id())
             }) {
                 this.detail = None;
+                this.drill = None;
             }
             cx.notify();
         });
@@ -160,6 +173,8 @@ impl InboxView {
             scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             detail: None,
+            drill: None,
+            drill_generation: 0,
             focus: cx.focus_handle().tab_stop(true),
             keyboard_row: 0,
             filter: InboxFilter::All,
@@ -188,6 +203,30 @@ impl InboxView {
         }
     }
 
+    fn wrap_drill(
+        &self,
+        content: impl IntoElement,
+        window: &Window,
+        cx: &App,
+    ) -> gpui_kit::AnyElement {
+        let Some(direction) = self.drill else {
+            return content.into_any_element();
+        };
+        let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
+        let start_x = match direction {
+            DrillDirection::Forward => slide,
+            DrillDirection::Back => -slide,
+        };
+        div()
+            .overflow_hidden()
+            .child(div().relative().child(content).with_animation(
+                ("notification-inbox-drill", self.drill_generation),
+                crate::ui::motion::entrance(cx),
+                move |el, delta| el.left(start_x * (1.0 - delta)).opacity(delta),
+            ))
+            .into_any_element()
+    }
+
     fn render_detail(&self, window: &Window, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let record = self.detail.as_ref().expect("detail is open");
         let message: gpui_kit::SharedString = record.message().to_owned().into();
@@ -195,7 +234,7 @@ impl InboxView {
         let width =
             (window.viewport_size().width - window.rem_size() * 2.).min(window.rem_size() * 38.);
         let height = (window.viewport_size().height * 0.65).min(window.rem_size() * 28.);
-        v_flex()
+        let content = v_flex()
             .id("notification-detail")
             .test_support()
             .w(width)
@@ -214,6 +253,8 @@ impl InboxView {
                             .label(t(L10nKey::NotificationBack))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.detail = None;
+                                this.drill = Some(DrillDirection::Back);
+                                this.drill_generation = this.drill_generation.wrapping_add(1);
                                 cx.notify();
                             })),
                     )
@@ -274,8 +315,8 @@ impl InboxView {
                             ),
                     )
                     .child(Scrollbar::vertical(&self.detail_scroll).viewport_from_layout()),
-            )
-            .into_any_element()
+            );
+        self.wrap_drill(content, window, cx)
     }
 }
 
@@ -302,7 +343,7 @@ impl Render for InboxView {
         let width =
             (window.viewport_size().width - window.rem_size() * 2.).min(window.rem_size() * 30.);
         let height = (window.viewport_size().height * 0.65).min(window.rem_size() * 28.);
-        v_flex()
+        let content = v_flex()
             .id("notification-inbox")
             .test_support()
             .w(width)
@@ -476,8 +517,8 @@ impl Render for InboxView {
                         )
                         .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
                 )
-            })
-            .into_any_element()
+            });
+        self.wrap_drill(content, window, cx)
     }
 }
 
@@ -653,6 +694,10 @@ fn render_record(
                                     .records()
                                     .find(|record| record.id() == detail_id)
                                     .cloned();
+                                if this.detail.is_some() {
+                                    this.drill = Some(DrillDirection::Forward);
+                                    this.drill_generation = this.drill_generation.wrapping_add(1);
+                                }
                                 this.detail_scroll.set_offset(gpui_kit::Point::default());
                                 window.focus(&this.focus, cx);
                                 cx.notify();

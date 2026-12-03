@@ -166,6 +166,7 @@ pub(crate) fn render(
             fill_padding_with_program_colors: chrome.fill_padding_with_program_colors,
             revealed_header: chrome.revealed_header,
             focus_revealed_header: chrome.focus_revealed_header,
+            pending_handoffs: chrome.pending_handoffs.clone(),
         },
     }
     .into_any_element()
@@ -372,6 +373,7 @@ fn render_in_viewport(
         fill_padding_with_program_colors: chrome.fill_padding_with_program_colors,
         revealed_header: chrome.revealed_header,
         focus_revealed_header: chrome.focus_revealed_header,
+        pending_handoffs: chrome.pending_handoffs.clone(),
     };
     let clearance = (rem * 2.)
         .min(viewport.size.width.as_f32() / 4.)

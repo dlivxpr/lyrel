@@ -14,12 +14,184 @@
 //! anchor is a column: a second notice stacks above the first instead of
 //! landing on it.
 
+use std::time::Duration;
+
+use gpui_kit::base::{MotionStatus, Transition};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnimationElement, AnimationExt as _, AnyElement, App, Div, Hsla, TestSupportExt as _, div,
-    prelude::*, px,
+    AnimationElement, AnimationExt as _, AnyElement, App, Context, Div, ElementId, FontWeight,
+    Hsla, Pixels, TestSupportExt as _, Window, div, prelude::*, px,
 };
 use lyrel_core::core::config::NotificationPosition;
+
+/// Retained visual snapshot of a floating connection notice used only during
+/// its `NOTICE_EXIT_MS` downward fade-out after dismissal or resolution.
+#[derive(Clone, Debug)]
+pub(crate) struct NoticeExitSnapshot {
+    pub(crate) accent: Hsla,
+    pub(crate) headline: String,
+    pub(crate) detail: Option<String>,
+}
+
+struct ExitingNotice {
+    snapshot: NoticeExitSnapshot,
+    generation: u64,
+    seeded: bool,
+}
+
+/// Lifecycle state for one floating connection notice pill slot, coordinating
+/// its `TRANSIENT_MS` rise-and-fade entrance with a non-blocking
+/// `NOTICE_EXIT_MS` downward fade-out before unmounting.
+#[derive(Default)]
+pub(crate) struct NoticeSlot {
+    last_active: Option<NoticeExitSnapshot>,
+    exiting: Option<ExitingNotice>,
+    exit_generation: u64,
+    entrance_generation: u64,
+}
+
+impl NoticeSlot {
+    /// Resolves this notice slot for the current frame.
+    ///
+    /// - When `live` is `Some((snapshot, build_live))`, any in-flight exit is
+    ///   cancelled immediately and the live interactive pill is rendered (with
+    ///   a fresh entrance key whenever the slot transitions from absent/exiting
+    ///   to live).
+    /// - When `live` is `None` after previously being live, starts a
+    ///   `NOTICE_EXIT_MS` downward (`FLOAT_OFFSET`) fade-out unless reduced
+    ///   motion is active (`0` frames).
+    /// - Exiting pills never occlude or capture pointer/keyboard events and
+    ///   unmount cleanly with `0` trailing frames once settled.
+    pub(crate) fn render<V: 'static>(
+        &mut self,
+        exit_transition_id: &'static str,
+        exiting_element_id: &'static str,
+        live: Option<(
+            NoticeExitSnapshot,
+            impl FnOnce(u64, &mut Context<V>) -> AnyElement,
+        )>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Option<AnyElement> {
+        if let Some((snapshot, build_live)) = live {
+            if self.last_active.is_none() {
+                self.entrance_generation = self.entrance_generation.wrapping_add(1);
+            }
+            self.exiting = None;
+            self.last_active = Some(snapshot);
+            return Some(build_live(self.entrance_generation, cx));
+        }
+
+        if let Some(snapshot) = self.last_active.take() {
+            let duration = crate::ui::motion::duration_ms(crate::ui::motion::NOTICE_EXIT_MS, cx);
+            if cx.reduce_motion() || duration.is_zero() {
+                self.exiting = None;
+                return None;
+            }
+            self.exit_generation = self.exit_generation.wrapping_add(1);
+            self.exiting = Some(ExitingNotice {
+                snapshot,
+                generation: self.exit_generation,
+                seeded: false,
+            });
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+
+        if cx.reduce_motion() {
+            self.exiting = None;
+            return None;
+        }
+
+        let exiting = self.exiting.as_mut()?;
+        let id = (exiting.generation as usize, exit_transition_id);
+        if !exiting.seeded {
+            exiting.seeded = true;
+            let _ = gpui_kit::base::transition(
+                id,
+                0.0_f32,
+                Transition::new(Duration::ZERO),
+                window,
+                cx,
+            );
+        }
+        let motion_val = gpui_kit::base::transition_with_status(
+            id,
+            1.0_f32,
+            crate::ui::motion::transition_quint(crate::ui::motion::NOTICE_EXIT_MS, cx),
+            window,
+            cx,
+        );
+        if motion_val.status == MotionStatus::Finished {
+            self.exiting = None;
+            return None;
+        }
+
+        let progress = motion_val.value.clamp(0.0, 1.0);
+        let opacity = (1.0 - progress).clamp(0.0, 1.0);
+        let drop_px = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window) * progress;
+        Some(exiting_pill(
+            exiting_element_id,
+            &exiting.snapshot,
+            opacity,
+            drop_px,
+            cx,
+        ))
+    }
+}
+
+/// Non-interactive, non-occluding visual clone of a dismissed notice pill
+/// fading out downward over `NOTICE_EXIT_MS`.
+fn exiting_pill(
+    element_id: &'static str,
+    snapshot: &NoticeExitSnapshot,
+    opacity: f32,
+    drop_px: Pixels,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .id(element_id)
+        .test_support()
+        .relative()
+        .top(drop_px)
+        .opacity(opacity)
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(PILL_H))
+        .pl(px(12.))
+        .pr(px(14.))
+        .py(px(6.))
+        .map(|panel| crate::ui::theme::floating_surface(panel, cx))
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(
+            div()
+                .flex_none()
+                .size(px(DOT))
+                .rounded_full()
+                .bg(snapshot.accent),
+        )
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(snapshot.headline.clone()),
+        )
+        .when_some(snapshot.detail.clone(), |pill, detail| {
+            pill.child(
+                div()
+                    .max_w(px(360.))
+                    .truncate()
+                    .text_color(snapshot.accent)
+                    .child(detail),
+            )
+        })
+        .into_any_element()
+}
 
 /// Chrome for one floating notice. `accent` is the leading dot, and is the
 /// only thing that says how bad this one is; the rest of the pill is the same
@@ -35,7 +207,11 @@ use lyrel_core::core::config::NotificationPosition;
 /// must be unique per pill instance: two stacked notices share the anchor,
 /// and animation state is keyed by element id. Under Reduce the pill renders
 /// at its final state and schedules no frames.
-pub(crate) fn pill(entrance_id: &'static str, accent: Hsla, cx: &App) -> AnimationElement<Div> {
+pub(crate) fn pill(
+    entrance_id: impl Into<ElementId>,
+    accent: Hsla,
+    cx: &App,
+) -> AnimationElement<Div> {
     let theme = cx.theme();
     h_flex()
         .occlude()

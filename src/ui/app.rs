@@ -394,6 +394,9 @@ pub struct LyrelApp {
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) pane_ghost: crate::ui::pane_ghost::PaneGhostState,
+    pub(crate) remote_input_notice: crate::ui::notice::NoticeSlot,
+    pub(crate) ssh_status_notice: crate::ui::notice::NoticeSlot,
+    pub(crate) pending_handoffs: Rc<RefCell<crate::ui::pending_pane::PendingHandoffs>>,
     pub(crate) file_search: Entity<InputState>,
     _file_search_sub: Subscription,
     pub(crate) settings: Option<Entity<SettingsWindow>>,
@@ -2066,6 +2069,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         use crate::ui::pending_pane::PendingLaunch;
+        let machine = pending.read(cx).title();
         let installation = pending.update(cx, |pending, cx| {
             pending.take_installation(&self.tabs, self.workspace, window, cx)
         });
@@ -2134,6 +2138,9 @@ impl LyrelApp {
             window,
             cx,
         );
+        self.pending_handoffs
+            .borrow_mut()
+            .begin(view.entity_id(), machine, cx);
         self.save_session(cx);
         cx.notify();
     }
