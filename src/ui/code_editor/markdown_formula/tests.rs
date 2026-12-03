@@ -13,6 +13,14 @@ fn settle(context: &mut VisualTestContext) {
         window.simulate_next_frame(cx);
         window.render_frame(cx);
     });
+    context.executor().advance_clock(Duration::from_millis(
+        crate::ui::motion::PANEL_SLIDE_MS + 40,
+    ));
+    context.run_until_parked();
+    context.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    });
     context.run_until_parked();
 }
 fn until(context: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
