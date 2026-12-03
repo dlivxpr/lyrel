@@ -520,6 +520,7 @@ fn context_copy_and_delete_preserve_the_set_and_deduplicate_descendants(cx: &mut
                 .is_some()
         })
     });
+    settle(&app, &mut vcx, root.path());
     click(&mut vcx, &child, primary());
     click(&mut vcx, &sibling, primary());
     assert_eq!(

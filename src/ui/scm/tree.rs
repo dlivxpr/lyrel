@@ -10,9 +10,12 @@
 
 use std::collections::BTreeMap;
 
-/// One line of the tree view.
+/// One node of the recursive changed-file tree.
+///
+/// Keeping children attached to their compacted directory lets the panel clip
+/// and animate directory disclosures smoothly without rebuilding the tree.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) enum TreeRow {
+pub(crate) enum TreeNode {
     /// A directory, possibly several compacted into one: `src/ui/scm` when
     /// `src` and `ui` hold nothing but the next directory down. `key` is the
     /// full repo-relative path, which is what the fold state is keyed by;
@@ -24,10 +27,26 @@ pub(crate) enum TreeRow {
         /// Every file underneath, at any depth — what a folded row still
         /// owes the reader.
         files: usize,
-        collapsed: bool,
+        children: Vec<TreeNode>,
     },
     /// A file, by its position in the paths the tree was built from.
     File { index: usize, depth: usize },
+}
+
+#[cfg(test)]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum TreeRow {
+    Dir {
+        key: String,
+        label: String,
+        depth: usize,
+        files: usize,
+        collapsed: bool,
+    },
+    File {
+        index: usize,
+        depth: usize,
+    },
 }
 
 #[derive(Default)]
@@ -42,19 +61,10 @@ impl Node<'_> {
     }
 }
 
-/// Group `paths` by directory, directories before files at every level and
-/// each run in byte order — the order git itself lists paths in.
-///
-/// A directory whose only content is one more directory is folded into it,
-/// the way VS Code's compact folders do: an agent's change three levels down
-/// `crates/lyrel-core/src` should cost one row to reach, not three.
-///
-/// `collapsed` is asked once per directory row with its full path. A folded
-/// directory still gets its own row; only what is under it is left out.
-pub(crate) fn tree_rows<'a>(
-    paths: impl IntoIterator<Item = &'a str>,
-    collapsed: impl Fn(&str) -> bool,
-) -> Vec<TreeRow> {
+/// Group `paths` by directory into a compacted recursive tree, directories
+/// before files at every level and each run in byte order — the order git
+/// itself lists paths in.
+pub(crate) fn tree_nodes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<TreeNode> {
     let mut root = Node::default();
     for (index, path) in paths.into_iter().enumerate() {
         // An untracked directory arrives as `dir/`. It is a leaf here, the
@@ -70,18 +80,11 @@ pub(crate) fn tree_rows<'a>(
         }
         node.files.push((name, index));
     }
-    let mut rows = Vec::new();
-    emit(&root, "", 0, &collapsed, &mut rows);
-    rows
+    emit_nodes(&root, "", 0)
 }
 
-fn emit(
-    node: &Node<'_>,
-    prefix: &str,
-    depth: usize,
-    collapsed: &impl Fn(&str) -> bool,
-    rows: &mut Vec<TreeRow>,
-) {
+fn emit_nodes(node: &Node<'_>, prefix: &str, depth: usize) -> Vec<TreeNode> {
+    let mut out = Vec::new();
     for (name, child) in &node.dirs {
         let mut label = (*name).to_string();
         let mut child = child;
@@ -95,25 +98,80 @@ fn emit(
             "" => label.clone(),
             _ => format!("{prefix}/{label}"),
         };
-        let folded = collapsed(&key);
-        rows.push(TreeRow::Dir {
-            key: key.clone(),
+        let children = emit_nodes(child, &key, depth + 1);
+        out.push(TreeNode::Dir {
+            key,
             label,
             depth,
             files: child.file_count(),
-            collapsed: folded,
+            children,
         });
-        if !folded {
-            emit(child, &key, depth + 1, collapsed, rows);
-        }
     }
     let mut files = node.files.clone();
     files.sort_by(|a, b| a.0.cmp(b.0));
-    rows.extend(
+    out.extend(
         files
             .into_iter()
-            .map(|(_, index)| TreeRow::File { index, depth }),
+            .map(|(_, index)| TreeNode::File { index, depth }),
     );
+    out
+}
+
+/// Counts visible rows represented by `nodes` given `is_folded`.
+pub(crate) fn visible_node_rows(nodes: &[TreeNode], is_folded: &impl Fn(&str) -> bool) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            TreeNode::File { .. } => 1,
+            TreeNode::Dir { key, children, .. } => {
+                1 + if is_folded(key) {
+                    0
+                } else {
+                    visible_node_rows(children, is_folded)
+                }
+            }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+pub(crate) fn tree_rows<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    collapsed: impl Fn(&str) -> bool,
+) -> Vec<TreeRow> {
+    fn flatten(nodes: &[TreeNode], collapsed: &impl Fn(&str) -> bool, rows: &mut Vec<TreeRow>) {
+        for node in nodes {
+            match node {
+                TreeNode::Dir {
+                    key,
+                    label,
+                    depth,
+                    files,
+                    children,
+                } => {
+                    let folded = collapsed(key);
+                    rows.push(TreeRow::Dir {
+                        key: key.clone(),
+                        label: label.clone(),
+                        depth: *depth,
+                        files: *files,
+                        collapsed: folded,
+                    });
+                    if !folded {
+                        flatten(children, collapsed, rows);
+                    }
+                }
+                TreeNode::File { index, depth } => rows.push(TreeRow::File {
+                    index: *index,
+                    depth: *depth,
+                }),
+            }
+        }
+    }
+    let nodes = tree_nodes(paths);
+    let mut rows = Vec::new();
+    flatten(&nodes, &collapsed, &mut rows);
+    rows
 }
 
 /// The filter box's text, normalised once: lowercased, trimmed, and `None`

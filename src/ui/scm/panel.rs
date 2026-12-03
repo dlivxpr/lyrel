@@ -37,7 +37,9 @@ use crate::ui::scm::diff::DiffSource;
 use crate::ui::scm::path::split_display_path;
 use crate::ui::scm::state::{BranchInput, RepoKey, ScmGroup};
 use crate::ui::scm::status::{status_color, status_glyph};
-use crate::ui::scm::tree::{TreeRow, normalize_query, path_matches, tree_rows};
+use crate::ui::scm::tree::{
+    TreeNode, normalize_query, path_matches, tree_nodes, visible_node_rows,
+};
 use crate::ui::window_chrome::{CONTENT_INSET, TILE_GLYPH_XS, TILE_SIZE_XS};
 use crate::ui::worktree_picker::worktree_submenu;
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
@@ -271,7 +273,7 @@ impl LyrelApp {
                         .child(self.scm_filter_row(window, cx))
                         .into_any_element(),
                 );
-                self.scm_groups(&repo, &status, cx)
+                self.scm_groups(&repo, &status, window, cx)
             }
         };
         let history = self.render_graph_section(&repo, window, cx);
@@ -1115,6 +1117,7 @@ impl LyrelApp {
         &mut self,
         repo: &RepoKey,
         status: &Arc<WorkingTreeStatus>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Groups are told apart by the pause between them, not by a rule:
@@ -1125,6 +1128,7 @@ impl LyrelApp {
         let tree = cx
             .global::<lyrel_ui_base::config::Config>()
             .scm_changes_tree;
+        let row_h = f32::from(window.rem_size()) * (ROW_H / 16.);
         let mut matched = 0;
         let mut list = v_flex()
             .px(px(CONTENT_INSET))
@@ -1150,46 +1154,66 @@ impl LyrelApp {
             }
             matched += entries.len();
             let collapsed = self.scm.group_collapsed(group, entries.len());
-            let mut block = v_flex()
-                .gap(px(1.))
-                .child(self.scm_group_header(repo, group, &entries, collapsed, cx));
-            if !collapsed {
-                let shown = entries.len().min(MAX_RENDERED_FILES);
-                if tree {
-                    // A filter opens every directory: a match folded away
-                    // under a closed row is a match the filter failed to show.
-                    let filtering = query.is_some();
-                    let folded = &self.scm.folded_dirs;
-                    let rows = tree_rows(entries[..shown].iter().map(|e| e.path.as_str()), |key| {
-                        !filtering && folded.contains(&(group, key.to_string()))
-                    });
-                    for row in rows {
-                        block = block.child(match row {
-                            TreeRow::Dir {
-                                key,
-                                label,
-                                depth,
-                                files,
-                                collapsed,
-                            } => self.scm_dir_row(
-                                group, key, label, depth, files, collapsed, !filtering, cx,
-                            ),
-                            TreeRow::File { index, depth } => {
-                                self.scm_file_row(repo, group, entries[index], Some(depth), cx)
-                            }
-                        });
+            let shown = entries.len().min(MAX_RENDERED_FILES);
+            let has_more = entries.len() > shown;
+            let filtering = query.is_some();
+            let nodes = tree.then(|| tree_nodes(entries[..shown].iter().map(|e| e.path.as_str())));
+            let visible_child_rows = if let Some(nodes) = &nodes {
+                visible_node_rows(nodes, &|key| {
+                    !filtering && self.scm.folded_dirs.contains(&(group, key.to_string()))
+                }) + usize::from(has_more)
+            } else {
+                shown + usize::from(has_more)
+            };
+            let disclosure_id = SharedString::from(format!(
+                "scm-group-disclosure-{:?}-{}-{group:?}",
+                repo.host,
+                repo.root.display()
+            ));
+            let group_state = crate::ui::tree_disclosure::sample(
+                disclosure_id,
+                !collapsed,
+                visible_child_rows,
+                window,
+                cx,
+            );
+            let mut block = v_flex().gap(px(1.)).child(self.scm_group_header(
+                repo,
+                group,
+                &entries,
+                collapsed,
+                group_state.progress,
+                cx,
+            ));
+            if group_state.show_children {
+                let mut children_col = v_flex().gap(px(1.));
+                if let Some(nodes) = &nodes {
+                    for node in nodes {
+                        children_col = children_col.child(self.scm_render_tree_node(
+                            repo, group, &entries, node, filtering, row_h, window, cx,
+                        ));
                     }
                 } else {
                     for entry in entries.iter().take(shown) {
-                        block = block.child(self.scm_file_row(repo, group, entry, None, cx));
+                        children_col =
+                            children_col.child(self.scm_file_row(repo, group, entry, None, cx));
                     }
                 }
-                if entries.len() > shown {
-                    block = block.child(self.scm_note(
+                if has_more {
+                    children_col = children_col.child(self.scm_note(
                         t_plural(L10nKey::PanelMoreChangedFiles, entries.len() - shown, &[]),
                         cx,
                     ));
                 }
+                let natural_h =
+                    visible_child_rows as f32 * row_h + visible_child_rows.saturating_sub(1) as f32;
+                let subtree_id = SharedString::from(format!("scm-group-subtree-{group:?}"));
+                block = block.child(crate::ui::tree_disclosure::wrap_children(
+                    subtree_id,
+                    group_state,
+                    natural_h,
+                    children_col,
+                ));
             }
             list = list.child(block);
         }
@@ -1267,6 +1291,98 @@ impl LyrelApp {
         normalize_query(&self.scm.filter.as_ref()?.read(cx).value())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scm_render_tree_node(
+        &self,
+        repo: &RepoKey,
+        group: ScmGroup,
+        entries: &[&StatusEntry],
+        node: &TreeNode,
+        filtering: bool,
+        row_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            TreeNode::File { index, depth } => {
+                self.scm_file_row(repo, group, entries[*index], Some(*depth), cx)
+            }
+            TreeNode::Dir {
+                key,
+                label,
+                depth,
+                files,
+                children,
+            } => {
+                let folded = !filtering && self.scm.folded_dirs.contains(&(group, key.clone()));
+                if filtering {
+                    let mut col = v_flex().gap(px(1.)).child(self.scm_dir_row(
+                        group,
+                        key.clone(),
+                        label.clone(),
+                        *depth,
+                        *files,
+                        false,
+                        false,
+                        1.0,
+                        cx,
+                    ));
+                    for child in children {
+                        col = col.child(self.scm_render_tree_node(
+                            repo, group, entries, child, filtering, row_h, window, cx,
+                        ));
+                    }
+                    return col.into_any_element();
+                }
+                let child_rows = visible_node_rows(children, &|k| {
+                    self.scm.folded_dirs.contains(&(group, k.to_string()))
+                });
+                let disclosure_id = SharedString::from(format!(
+                    "scm-dir-disclosure-{:?}-{}-{group:?}-{key}",
+                    repo.host,
+                    repo.root.display()
+                ));
+                let dir_state = crate::ui::tree_disclosure::sample(
+                    disclosure_id,
+                    !folded,
+                    child_rows,
+                    window,
+                    cx,
+                );
+                let row_el = self.scm_dir_row(
+                    group,
+                    key.clone(),
+                    label.clone(),
+                    *depth,
+                    *files,
+                    folded,
+                    true,
+                    dir_state.progress,
+                    cx,
+                );
+                if !dir_state.show_children {
+                    return row_el;
+                }
+                let mut sub = v_flex().gap(px(1.));
+                for child in children {
+                    sub = sub.child(self.scm_render_tree_node(
+                        repo, group, entries, child, filtering, row_h, window, cx,
+                    ));
+                }
+                let natural_h = child_rows as f32 * row_h + child_rows.saturating_sub(1) as f32;
+                let subtree_id = SharedString::from(format!("scm-dir-subtree-{group:?}-{key}"));
+                let wrapped = crate::ui::tree_disclosure::wrap_children(
+                    subtree_id, dir_state, natural_h, sub,
+                );
+                v_flex()
+                    .gap(px(1.))
+                    .child(row_el)
+                    .child(wrapped)
+                    .into_any_element()
+            }
+        }
+    }
+
     /// A directory in the tree view: a chevron in the status letters'
     /// column, the (possibly compacted) name, and how many changed files
     /// are under it.
@@ -1280,6 +1396,7 @@ impl LyrelApp {
         files: usize,
         collapsed: bool,
         foldable: bool,
+        chevron_progress: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().sidebar;
@@ -1322,15 +1439,11 @@ impl LyrelApp {
                     .w(px(BADGE_W))
                     .flex()
                     .justify_center()
-                    .text_color(muted)
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall(),
-                    ),
+                    .child(crate::ui::tree_disclosure::chevron(
+                        chevron_progress,
+                        px(12.),
+                        muted,
+                    )),
             )
             .child(
                 div()
@@ -1372,6 +1485,7 @@ impl LyrelApp {
         group: ScmGroup,
         entries: &[&StatusEntry],
         collapsed: bool,
+        chevron_progress: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = entries.len();
@@ -1408,15 +1522,11 @@ impl LyrelApp {
                     .w(px(GROUP_CHEVRON))
                     .flex()
                     .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(px(GROUP_CHEVRON)),
-                    ),
+                    .child(crate::ui::tree_disclosure::chevron(
+                        chevron_progress,
+                        px(GROUP_CHEVRON),
+                        cx.theme().muted_foreground,
+                    )),
             )
             // Sentence case, medium, muted: a band label over the rows rather
             // than a heading competing with them.
@@ -3591,11 +3701,21 @@ mod render_idle_gpui_tests {
         assert!(drawn(&mut vcx, "scm-dir-Untracked-docs"));
         assert!(drawn(&mut vcx, a));
 
-        // Folding the directory keeps its row and hides what is under it.
-        app.update_in(&mut vcx, |app, _window, cx| {
-            app.scm.toggle_dir(ScmGroup::Untracked, "src/ui".into());
-            cx.notify();
-        });
+        // Folding the directory keeps its row and hides what is under it once
+        // the adaptive disclosure collapse settles.
+        {
+            use gpui_kit::test::TestWindowExt as _;
+            app.update_in(&mut vcx, |app, _window, cx| {
+                app.scm.toggle_dir(ScmGroup::Untracked, "src/ui".into());
+                cx.notify();
+            });
+            vcx.update(|window, cx| window.render_frame(cx));
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            vcx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+        }
         assert!(drawn(&mut vcx, src_ui));
         assert!(!drawn(&mut vcx, a));
         assert!(drawn(&mut vcx, readme));
@@ -3662,6 +3782,120 @@ mod render_idle_gpui_tests {
                 "native-SSH SftpHost must be registered in HostRegistry for ScmData probes"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn adaptive_tree_disclosure_for_git_groups_and_dirs(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_core::core::config::MotionPreference;
+        use lyrel_ui_base::config::Config;
+
+        let _guard = serial();
+        let root = scratch("scm-adaptive-disclosure");
+        git(&root, &["init", "--quiet"]);
+        std::fs::create_dir_all(root.join("small")).unwrap();
+        std::fs::create_dir_all(root.join("large")).unwrap();
+        for i in 0..4 {
+            std::fs::write(root.join(format!("small/s{i}.rs")), "s\n").unwrap();
+        }
+        git(&root, &["add", "small"]);
+        for i in 0..25 {
+            std::fs::write(root.join(format!("large/l{i:02}.rs")), "l\n").unwrap();
+        }
+
+        let (app, mut vcx, _pane) = scm_panel_on(cx, &root, |app, cx| {
+            app.scm.pane_repo().is_some_and(|r| {
+                crate::ui::scm::data::status_of(cx, r.host, &r.root)
+                    .is_some_and(|s| s.entries.len() == 29)
+            })
+        });
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = MotionPreference::Allow;
+            crate::ui::motion::apply(cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+
+        // 1. Staged group (4 files <= 20 -> 160ms): collapse animates and is still running at 40ms.
+        app.update_in(&mut vcx, |app, _window, cx| {
+            app.scm_toggle_group(ScmGroup::Staged, 4, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "collapsing Staged group must schedule animation frames"
+            );
+        });
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        let mid_h = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            f32::from(window.find("scm-group-subtree-Staged").bounds().size.height)
+        });
+        assert!(
+            mid_h > 1.0,
+            "collapsing Staged group still has visible height at 40ms"
+        );
+
+        // Mid-flight reversal back to expanded:
+        app.update_in(&mut vcx, |app, _window, cx| {
+            app.scm_toggle_group(ScmGroup::Staged, 4, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "reversed Staged group must settle with 0 idle frames"
+            );
+        });
+
+        // 2. Untracked group (25 files > 20 -> 90ms adaptive step-down): settles by 100ms.
+        app.update_in(&mut vcx, |app, _window, cx| {
+            app.scm_toggle_group(ScmGroup::Untracked, 25, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(100));
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "> 20 rows Untracked group (90ms) must settle by 100ms"
+            );
+        });
+
+        // 3. Under Off (Reduce), toggling settles in 0 frames immediately.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = MotionPreference::Reduce;
+            crate::ui::motion::apply(cx);
+        });
+        app.update_in(&mut vcx, |app, _window, cx| {
+            app.scm_toggle_group(ScmGroup::Staged, 4, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off must schedule 0 frames on Git group disclosure"
+            );
+            assert!(window.try_find("scm-group-subtree-Staged").is_none());
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
