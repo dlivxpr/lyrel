@@ -27,7 +27,6 @@ use std::time::Duration;
 pub(crate) const PANEL_SLIDE_MS: u64 = 260;
 
 /// One-shot `Working -> Waiting` coding-agent wake ripple duration.
-#[allow(dead_code)]
 pub(crate) const AGENT_WAKE_MS: u64 = 240;
 
 /// Document divider double-click width ratio cycling (`1/3 -> 1/2 -> 2/3`).
@@ -79,7 +78,6 @@ pub(crate) const GLIDE_MS: u64 = 110;
 
 /// Multiplier applied to selection pill durations when triggered by keyboard
 /// navigation so rapid key repeats stay tight.
-#[allow(dead_code)]
 pub(crate) const KEYBOARD_SCALE: f32 = 0.7;
 
 // --- Shared `rem`-based spatial offsets ------------------------------------
