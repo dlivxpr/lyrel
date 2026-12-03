@@ -1064,7 +1064,7 @@ impl LyrelApp {
                 Some(block) => (Self::worktree_pick_block_text(block), false),
             },
         };
-        crate::ui::dialog::card("worktree-removal-card", title, REMOVAL_CARD_W, cx)
+        let card = crate::ui::dialog::card("worktree-removal-card", title, REMOVAL_CARD_W, cx)
             .test_support()
             .child(crate::ui::dialog::header(title, cx))
             .child(
@@ -1131,7 +1131,8 @@ impl LyrelApp {
                             })),
                     ),
             )
-            .track_focus(&removal.focus)
+            .track_focus(&removal.focus);
+        crate::ui::dialog::enter("worktree-removal-card-entrance", card, cx)
     }
 
     /// The user-facing sentence for a removal block.
@@ -1211,6 +1212,13 @@ mod tests {
     fn settle(vcx: &mut VisualTestContext) {
         vcx.run_until_parked();
         vcx.update(|window, cx| window.render_frame(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
         vcx.run_until_parked();
     }
 

@@ -2201,7 +2201,11 @@ impl SettingsWindow {
                         },
                     ))
                 })
-                .child(card)
+                .child(crate::ui::dialog::enter(
+                    "sessions-delete-dialog-entrance",
+                    card,
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

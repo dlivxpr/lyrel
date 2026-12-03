@@ -421,7 +421,13 @@ impl LyrelApp {
                     }
                     ChromeCommand::ToggleSearch => match this.search.is_open() {
                         true => this.close_search(window, cx),
-                        false => this.open_search(SearchTab::All, "", window, cx),
+                        false => this.open_search_with_trigger(
+                            SearchTab::All,
+                            "",
+                            crate::ui::search::SearchTrigger::TopBarPointer,
+                            window,
+                            cx,
+                        ),
                     },
                     ChromeCommand::Split(axis) => this.split(axis, window, cx),
                     ChromeCommand::ToggleRightPanel => {

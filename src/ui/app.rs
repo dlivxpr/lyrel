@@ -5463,15 +5463,38 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_search_with_trigger(
+            tab,
+            query,
+            crate::ui::search::SearchTrigger::Keyboard,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_search_with_trigger(
+        &mut self,
+        tab: SearchTab,
+        query: &str,
+        trigger: crate::ui::search::SearchTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_worktree_removal(window, cx);
         if self.worktree_removal.is_some() {
             // Keep the confirmation visible while Git is removing a checkout.
             return;
         }
         let catalog = self.search_input(window, cx);
-        let view = self
-            .search
-            .open(catalog, tab, query, Self::on_search_event, window, cx);
+        let view = self.search.open(
+            catalog,
+            tab,
+            query,
+            trigger,
+            Self::on_search_event,
+            window,
+            cx,
+        );
         if tab.in_editor_row() {
             let tabs = self.editor_search_tabs(cx);
             view.update(cx, |view, cx| view.set_editor_tabs(tabs, cx));
