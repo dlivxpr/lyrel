@@ -31,7 +31,6 @@ pub(crate) const PANEL_SLIDE_MS: u64 = 260;
 pub(crate) const AGENT_WAKE_MS: u64 = 240;
 
 /// Document divider double-click width ratio cycling (`1/3 -> 1/2 -> 2/3`).
-#[allow(dead_code)]
 pub(crate) const RATIO_CYCLE_MS: u64 = 220;
 
 /// Side-panel row title -> document header bridge duration on first open.
@@ -63,7 +62,6 @@ pub(crate) const DISCLOSURE_LARGE_MS: u64 = 90;
 pub(crate) const PENDING_FADE_MS: u64 = 160;
 
 /// Document stack depth (`Code / GitHub / Diff`) cover/recede duration.
-#[allow(dead_code)]
 pub(crate) const STACK_COVER_MS: u64 = 160;
 
 /// Floating connection notice dismiss fade-out duration.
@@ -93,11 +91,9 @@ pub(crate) const FLOAT_OFFSET: f32 = 0.5;
 pub(crate) const ANCHOR_BIAS_X: f32 = 0.75;
 
 /// Horizontal slide travel (in `rem`) for detail drills and switcher paging.
-#[allow(dead_code)]
 pub(crate) const DETAIL_SLIDE: f32 = 0.625;
 
 /// Vertical lift (in `rem`) for incoming stacked document surfaces.
-#[allow(dead_code)]
 pub(crate) const STACK_LIFT: f32 = 0.375;
 
 /// Vertical refresh nudge (in `rem`) when the side-panel context pane shifts
@@ -107,7 +103,6 @@ pub(crate) const CONTEXT_NUDGE: f32 = 0.25;
 
 /// Resolves a `rem`-proportional spatial offset into logical [`Pixels`] using
 /// the window's active root `rem` size (`ui_font_size`).
-#[allow(dead_code)]
 pub(crate) fn rem_px(rems: f32, window: &Window) -> Pixels {
     window.rem_size() * rems
 }

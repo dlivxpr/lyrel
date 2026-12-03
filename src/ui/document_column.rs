@@ -17,20 +17,27 @@
 //! document falls back to it for that frame without touching what the user
 //! saved.
 
-use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::Transition;
 use gpui_kit::component::{ActiveTheme as _, InteractiveElementExt as _, h_flex, v_flex};
-use gpui_kit::{AnyElement, Context, FontWeight, Window, div, prelude::*, px, rems};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, App, Context, FontWeight, TestSupportExt as _,
+    Window, div, prelude::*, px, rems,
+};
 use std::cell::Cell as StdCell;
 use std::rc::Rc;
+use std::time::Duration;
 
+use crate::core::machine::TabId;
 use crate::ui::app::{DOCUMENT_MIN_W, LyrelApp, TERMINAL_MIN_W, document_column_px};
 use crate::ui::right_panel::RESIZE_HANDLE_WIDTH;
+use crate::ui::surface_coordinator::CoverSource;
 use crate::ui::tab::OverlayTop;
 use lyrel_core::core::config::{
     DOCUMENT_RATIO_MAX, DOCUMENT_RATIO_MIN, DOCUMENT_RATIO_STOPS, DocumentLayout,
 };
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_ui_base::native_surface::NativeSurfaceCoverGuard;
 
 /// Which wrapper a document surface is being asked to paint itself in.
 ///
@@ -226,9 +233,111 @@ pub(crate) fn switch_track(
         .into_any_element()
 }
 
+/// The sunken track with a gliding raised thumb behind fixed-width
+/// [`switch_cell_sliding`] cells (`Dock / Fill` and `Split / Unified`).
+///
+/// The thumb position is driven by a keyed `gpui_kit::base::transition` over
+/// [`crate::ui::motion::TRANSITION_MS`] (`140ms` base `ease_out_quint`, scaled
+/// by the 5-tier motion preference, `0`-frame settlement under `Off`).
+pub(crate) fn switch_track_sliding(
+    id: &'static str,
+    active_index: usize,
+    cells: Vec<gpui_kit::AnyElement>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().window;
+    let target_x = SWITCH_EDGE + active_index as f32 * (SWITCH_CELL_W + SWITCH_GAP);
+    let thumb_id = format!("{id}-thumb");
+    let thumb_x = gpui_kit::base::transition(
+        gpui_kit::ElementId::from(thumb_id.clone()),
+        target_x,
+        crate::ui::motion::transition_quint(crate::ui::motion::TRANSITION_MS, cx),
+        window,
+        cx,
+    );
+    let thumb_bg = match cx.theme().mode.is_dark() {
+        true => gpui_kit::rgb(sf.selected).into(),
+        false => cx.theme().background,
+    };
+    let thumb = div()
+        .id(gpui_kit::ElementId::from(thumb_id.clone()))
+        .test_support()
+        .when(cfg!(test), move |el| {
+            let sel = thumb_id.clone();
+            el.debug_selector(move || sel.clone())
+        })
+        .absolute()
+        .top(px(SWITCH_EDGE))
+        .left(px(thumb_x))
+        .w(px(SWITCH_CELL_W))
+        .h(px(SWITCH_CELL_H))
+        .rounded(px(SWITCH_CELL_RADIUS))
+        .bg(thumb_bg)
+        .shadow_xs();
+    h_flex()
+        .id(id)
+        .test_support()
+        .when(cfg!(test), |track| track.debug_selector(move || id.into()))
+        .relative()
+        .occlude()
+        .flex_none()
+        .ml(px(SWITCH_LEAD))
+        .p(px(SWITCH_EDGE))
+        .gap(px(SWITCH_GAP))
+        .rounded(px(SWITCH_TRACK_RADIUS))
+        .bg(gpui_kit::rgb(sf.hover))
+        .child(thumb)
+        .children(cells)
+        .into_any_element()
+}
+
+/// One cell of a [`switch_track_sliding`]: identical geometry, tooltip, and
+/// accessibility semantics to [`switch_cell`], without painting a static raised
+/// background so the shared sliding thumb provides the raised plate underneath.
+pub(crate) fn switch_cell_sliding<H>(
+    id: impl Into<gpui_kit::ElementId>,
+    glyph: gpui_kit::AnyElement,
+    live: bool,
+    tip: L10nKey,
+    on_pick: H,
+) -> gpui_kit::AnyElement
+where
+    H: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+{
+    div()
+        .id(id)
+        .test_support()
+        .when(cfg!(test), |cell| {
+            cell.debug_selector(move || t(tip).into())
+        })
+        .relative()
+        .role(gpui_kit::Role::Button)
+        .aria_label(t(tip))
+        .aria_toggled(if live {
+            gpui_kit::Toggled::True
+        } else {
+            gpui_kit::Toggled::False
+        })
+        .w(px(SWITCH_CELL_W))
+        .h(px(SWITCH_CELL_H))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(SWITCH_CELL_RADIUS))
+        .cursor_pointer()
+        .child(glyph)
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(t(tip)).build(window, cx)
+        })
+        .on_click(on_pick)
+        .into_any_element()
+}
+
 /// One cell of a [`switch_track`]: its glyph, raised when it is what is on
 /// screen, and the tooltip and a11y label that name it — a divider down a frame
 /// cannot say "side by side" on its own.
+#[allow(dead_code)]
 pub(crate) fn switch_cell<H>(
     id: impl Into<gpui_kit::ElementId>,
     glyph: gpui_kit::AnyElement,
@@ -281,7 +390,407 @@ where
         .into_any_element()
 }
 
+/// One document boundary slide in flight (open/close, `Dock <-> Fill`, or
+/// double-click / named ratio cycling).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentBoundarySlide {
+    pub(crate) duration_ms: u64,
+    pub(crate) generation: u64,
+    pub(crate) anchor_left: bool,
+    body_width: Option<f32>,
+}
+
+/// Which stack-depth animation is playing across `Code / GitHub / Diff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StackMotionKind {
+    /// A higher-priority surface mounted over an already open document:
+    /// subtle upward lift (`STACK_LIFT`) + fade over `STACK_COVER_MS`.
+    Cover { surface: OverlayTop },
+    /// The top surface closed to reveal an underlying open document:
+    /// outgoing surface veil recedes horizontally (`DETAIL_SLIDE`) + fade.
+    Recede,
+}
+
+/// One in-flight document stack depth transition.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentStackMotion {
+    pub(crate) kind: StackMotionKind,
+    pub(crate) generation: u64,
+}
+
+/// Window-scoped continuity motion state for the document area:
+/// - reversible keyed boundary slides (`open/close`, `Dock <-> Fill`, ratio cycling)
+/// - `Code / GitHub / Diff` stack depth cover/recede
+/// - native WebView cover guard (pairs with `CoverSource::DocumentTransition`)
+#[derive(Default)]
+pub(crate) struct DocumentMotion {
+    slide: Option<DocumentBoundarySlide>,
+    slide_generation: u64,
+    stack: Option<DocumentStackMotion>,
+    stack_generation: u64,
+    seeded: bool,
+    last_tab_id: Option<TabId>,
+    last_front: Option<OverlayTop>,
+    last_settled_width: f32,
+    last_body_width: Option<f32>,
+    native_cover: Option<NativeSurfaceCoverGuard>,
+}
+
 impl LyrelApp {
+    pub(crate) fn document_boundary_slide(&self) -> Option<DocumentBoundarySlide> {
+        self.document_motion.slide
+    }
+
+    pub(crate) fn document_stack_motion(&self) -> Option<DocumentStackMotion> {
+        self.document_motion.stack
+    }
+
+    /// The settled visual width of the document area within `body`:
+    /// - `0` when closed (`document_front().is_none()`)
+    /// - `w` when docked (`document_dock_px == Some(w)`)
+    /// - `body` when filled (either explicit `Fill` or narrow-window fallback)
+    pub(crate) fn document_settled_width_px(&self, window: &Window, cx: &App) -> f32 {
+        if self.document_front().is_none() {
+            0.0
+        } else {
+            self.document_dock_px(window, cx)
+                .unwrap_or_else(|| self.document_body_px(window, cx).max(0.0))
+        }
+    }
+
+    /// Cancel any active document boundary slide and release its WebView covers.
+    pub(crate) fn cancel_document_boundary_slide(&mut self, cx: &mut Context<Self>) {
+        if self.document_motion.slide.take().is_some() {
+            self.surface_coordinator
+                .uncover(CoverSource::DocumentTransition);
+            self.sync_browser_surfaces(cx);
+        }
+        if let Some(guard) = self.document_motion.native_cover.take() {
+            guard.release(cx);
+        }
+    }
+
+    /// Begin or reverse a document boundary slide from a user layout/ratio
+    /// command (`Dock <-> Fill` or ratio cycling).
+    pub(crate) fn begin_document_boundary_slide(
+        &mut self,
+        duration_ms: u64,
+        anchor_left: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() {
+            self.cancel_document_boundary_slide(cx);
+            return;
+        }
+        let generation = self.document_motion.slide_generation + 1;
+        self.document_motion.slide_generation = generation;
+        self.document_motion.slide = Some(DocumentBoundarySlide {
+            duration_ms,
+            generation,
+            anchor_left,
+            body_width: None,
+        });
+        self.set_surface_cover(CoverSource::DocumentTransition, true, cx);
+        self.spawn_document_slide_cleanup(generation, duration_ms, cx);
+    }
+
+    fn begin_document_boundary_slide_in_render(
+        &mut self,
+        duration_ms: u64,
+        anchor_left: bool,
+        body_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() {
+            return;
+        }
+        let generation = self.document_motion.slide_generation + 1;
+        self.document_motion.slide_generation = generation;
+        self.document_motion.slide = Some(DocumentBoundarySlide {
+            duration_ms,
+            generation,
+            anchor_left,
+            body_width: Some(body_width),
+        });
+        self.surface_coordinator
+            .cover(CoverSource::DocumentTransition);
+        self.sync_browser_surfaces(cx);
+        if self.document_motion.native_cover.is_none() {
+            self.document_motion.native_cover =
+                Some(lyrel_ui_base::native_surface::cover(window, cx));
+        }
+        self.spawn_document_slide_cleanup(generation, duration_ms, cx);
+    }
+
+    fn spawn_document_slide_cleanup(
+        &mut self,
+        generation: u64,
+        base_duration_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let slide_duration = crate::ui::motion::duration_ms(base_duration_ms, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(slide_duration).await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .document_motion
+                    .slide
+                    .is_some_and(|slide| slide.generation == generation)
+                {
+                    app.document_motion.slide = None;
+                    app.set_surface_cover(CoverSource::DocumentTransition, false, cx);
+                    if let Some(guard) = app.document_motion.native_cover.take() {
+                        guard.release(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn begin_document_stack_motion(&mut self, kind: StackMotionKind, cx: &mut Context<Self>) {
+        if cx.reduce_motion() {
+            self.document_motion.stack = None;
+            return;
+        }
+        let generation = self.document_motion.stack_generation + 1;
+        self.document_motion.stack_generation = generation;
+        self.document_motion.stack = Some(DocumentStackMotion { kind, generation });
+        let duration = crate::ui::motion::duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .document_motion
+                    .stack
+                    .is_some_and(|stack| stack.generation == generation)
+                {
+                    app.document_motion.stack = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Observe document surface open/close, stack changes, tab switches,
+    /// divider drags, window resizes, and reduced-motion changes once per
+    /// render pass before layout.
+    pub(crate) fn observe_document_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.tabs.get(self.tabs.active_index()).map(|t| t.id());
+        let front = self.document_front();
+        let body_width = self.document_body_px(window, cx).max(0.0);
+        let settled_w = self.document_settled_width_px(window, cx);
+
+        if cx.reduce_motion() {
+            self.cancel_document_boundary_slide(cx);
+            self.document_motion.stack = None;
+            self.document_motion.last_tab_id = tab_id;
+            self.document_motion.last_front = front;
+            self.document_motion.last_settled_width = settled_w;
+            self.document_motion.last_body_width = Some(body_width);
+            return;
+        }
+
+        if self.document_dragging.get() {
+            self.cancel_document_boundary_slide(cx);
+            self.document_motion.last_tab_id = tab_id;
+            self.document_motion.last_front = front;
+            self.document_motion.last_settled_width = settled_w;
+            self.document_motion.last_body_width = Some(body_width);
+            return;
+        }
+
+        if self.document_motion.last_tab_id != tab_id {
+            self.cancel_document_boundary_slide(cx);
+            self.document_motion.stack = None;
+            self.document_motion.seeded = false;
+            self.document_motion.last_tab_id = tab_id;
+            self.document_motion.last_front = front;
+            self.document_motion.last_settled_width = settled_w;
+            self.document_motion.last_body_width = Some(body_width);
+            return;
+        }
+
+        // Window resize (including narrow-window automatic Fill fallback) snaps
+        // immediately instead of animating stale geometry.
+        let body_resized = self
+            .document_motion
+            .last_body_width
+            .is_some_and(|prev| (prev - body_width).abs() > 0.5);
+        if body_resized {
+            if let Some(slide) = self.document_motion.slide
+                && slide
+                    .body_width
+                    .is_none_or(|w| (w - body_width).abs() > 0.5)
+            {
+                self.cancel_document_boundary_slide(cx);
+            }
+            self.document_motion.last_body_width = Some(body_width);
+        }
+
+        let prev_front = self.document_motion.last_front;
+        match (prev_front, front) {
+            (None, Some(_)) | (Some(_), None) => {
+                // Closing or opening the document column: slide the seam.
+                self.document_motion.stack = None;
+                self.begin_document_boundary_slide_in_render(
+                    crate::ui::motion::PANEL_SLIDE_MS,
+                    true,
+                    body_width,
+                    window,
+                    cx,
+                );
+            }
+            (Some(old), Some(new)) if old != new => {
+                let is_stackable = |s: OverlayTop| {
+                    matches!(s, OverlayTop::Code | OverlayTop::Github | OverlayTop::Diff)
+                };
+                if is_stackable(old) && is_stackable(new) {
+                    let old_still_open = self
+                        .tabs
+                        .get(self.tabs.active_index())
+                        .is_some_and(|tab| tab.is_document_surface_open(old));
+                    if old_still_open {
+                        // Never apply opacity/lift to a live native draw.io WebView.
+                        if !(new == OverlayTop::Code && self.drawio_document_active(cx)) {
+                            self.begin_document_stack_motion(
+                                StackMotionKind::Cover { surface: new },
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.begin_document_stack_motion(StackMotionKind::Recede, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(slide) = self.document_motion.slide.as_mut() {
+            let freshly_armed = slide.body_width.is_none();
+            slide.body_width.get_or_insert(body_width);
+            if freshly_armed && (settled_w - self.document_motion.last_settled_width).abs() < 0.5 {
+                // Narrow-window fallback kept Fill both before and after the
+                // command: nothing moved, so cancel instead of holding a cover.
+                self.cancel_document_boundary_slide(cx);
+            } else if self.document_motion.native_cover.is_none() {
+                self.document_motion.native_cover =
+                    Some(lyrel_ui_base::native_surface::cover(window, cx));
+            }
+        }
+
+        self.document_motion.last_front = front;
+        self.document_motion.last_settled_width = settled_w;
+        self.document_motion.last_body_width = Some(body_width);
+    }
+
+    /// Sample the keyed `gpui_kit::base::transition` for the document seam
+    /// width on every render. While settled (`slide.is_none()`), a zero-duration
+    /// policy snaps instantaneously with zero scheduled frames (keeping pointer
+    /// drags, narrow-window fallback, and tab switches at `0ms`). While a slide
+    /// is active, the scaled `settle` policy smoothly interpolates and
+    /// automatically reverses mid-flight from the currently sampled seam width.
+    pub(crate) fn sample_document_boundary_width(
+        &mut self,
+        slide: Option<DocumentBoundarySlide>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        const ID: &str = "document-boundary-width";
+        let target = self.document_settled_width_px(window, cx);
+        if !self.document_motion.seeded {
+            self.document_motion.seeded = true;
+            if slide.is_some() {
+                let start = self.document_motion.last_settled_width;
+                let _ = gpui_kit::base::transition(
+                    ID,
+                    start,
+                    Transition::new(Duration::ZERO),
+                    window,
+                    cx,
+                );
+            }
+        }
+        let policy = match slide {
+            Some(active) => crate::ui::motion::transition(active.duration_ms, cx),
+            None => Transition::new(Duration::ZERO),
+        };
+        gpui_kit::base::transition(ID, target, policy, window, cx).max(0.0)
+    }
+
+    /// Apply any active `Code / GitHub / Diff` stack depth animation around the
+    /// rendered document surface without disturbing underlying state or focus.
+    pub(crate) fn wrap_document_stack_surface(
+        &self,
+        surface: OverlayTop,
+        element: AnyElement,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        if cx.reduce_motion() {
+            return element;
+        }
+        let Some(stack) = self.document_stack_motion() else {
+            return element;
+        };
+        match stack.kind {
+            StackMotionKind::Cover {
+                surface: active_surface,
+            } if active_surface == surface => {
+                let lift = crate::ui::motion::rem_px(crate::ui::motion::STACK_LIFT, window);
+                let duration =
+                    crate::ui::motion::duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
+                div()
+                    .id("document-stack-cover")
+                    .test_support()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "document-stack-cover".into())
+                    })
+                    .size_full()
+                    .relative()
+                    .child(element)
+                    .with_animation(
+                        ("document-stack-cover-anim", stack.generation),
+                        Animation::new(duration).with_easing(gpui_kit::ease_out_quint()),
+                        move |el, delta| el.opacity(delta).mt(lift * (1.0 - delta)),
+                    )
+                    .into_any_element()
+            }
+            StackMotionKind::Recede if self.document_front() == Some(surface) => {
+                let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
+                let duration =
+                    crate::ui::motion::duration_ms(crate::ui::motion::STACK_COVER_MS, cx);
+                let veil = div()
+                    .id("document-stack-recede")
+                    .test_support()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "document-stack-recede".into())
+                    })
+                    .absolute()
+                    .inset_0()
+                    .bg(crate::ui::theme::workspace_surface_color(cx))
+                    .border_l_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .with_animation(
+                        ("document-stack-recede-anim", stack.generation),
+                        Animation::new(duration).with_easing(gpui_kit::ease_out_quint()),
+                        move |el, delta| el.opacity(1.0 - delta).ml(slide * delta),
+                    );
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(element)
+                    .child(veil)
+                    .into_any_element()
+            }
+            _ => element,
+        }
+    }
+
     /// A filled document's lead: the terminal it covers, by name, and a way
     /// back that keeps the file or diff open beside it. Both surfaces use this
     /// button so returning to the terminal never depends on which document is
@@ -495,9 +1004,24 @@ impl LyrelApp {
     /// the surface is filling the window: asking for a third of the width is
     /// asking for a column.
     pub(crate) fn set_document_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let prev_ratio = self.document_ratio.get();
+        let was_dock = self.document_layout(cx) == DocumentLayout::Dock;
         self.document_ratio.set(ratio);
         self.update_config(cx, |cfg| cfg.document_ratio = ratio);
-        self.set_document_layout(DocumentLayout::Dock, cx);
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.choose_document_layout(DocumentLayout::Dock);
+        }
+        if self.document_front().is_some()
+            && (!was_dock || (prev_ratio - ratio).abs() > f32::EPSILON)
+        {
+            let duration_ms = if was_dock {
+                crate::ui::motion::RATIO_CYCLE_MS
+            } else {
+                crate::ui::motion::PANEL_SLIDE_MS
+            };
+            self.begin_document_boundary_slide(duration_ms, false, cx);
+        }
+        cx.notify();
     }
 
     /// Third → half → two thirds → third, the double-click on the divider.
@@ -519,8 +1043,12 @@ impl LyrelApp {
     /// The narrow-window fallback does not come through here either — it is
     /// derived at render time and stored nowhere.
     pub(crate) fn set_document_layout(&mut self, layout: DocumentLayout, cx: &mut Context<Self>) {
+        let prev = self.document_layout(cx);
         if let Some(tab) = self.tabs.active_mut() {
             tab.choose_document_layout(layout);
+        }
+        if prev != layout && self.document_front().is_some() {
+            self.begin_document_boundary_slide(crate::ui::motion::PANEL_SLIDE_MS, false, cx);
         }
         cx.notify();
     }
@@ -539,30 +1067,36 @@ impl LyrelApp {
     pub(crate) fn document_layout_switch(
         &self,
         chrome: DocumentChrome,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = layout_switch_cell(chrome);
+        let active_index = match current {
+            DocumentLayout::Dock => 0,
+            DocumentLayout::Fill => 1,
+        };
         let cell = |i: usize,
                     layout: DocumentLayout,
                     glyph: fn(gpui_kit::Hsla) -> AnyElement,
                     tip: L10nKey| {
             let live = layout == current;
             let ink = switch_ink(live, cx);
-            switch_cell(
+            switch_cell_sliding(
                 ("document-layout", i),
                 glyph(ink),
                 live,
                 tip,
                 cx.listener(move |this, _, _, cx| this.set_document_layout(layout, cx)),
-                cx,
             )
         };
-        switch_track(
+        switch_track_sliding(
             "document-layout-switch",
+            active_index,
             vec![
                 cell(0, DocumentLayout::Dock, glyph_dock, L10nKey::DocumentDock),
                 cell(1, DocumentLayout::Fill, glyph_fill, L10nKey::DocumentFill),
             ],
+            window,
             cx,
         )
     }
@@ -577,12 +1111,14 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let body = self.document_body_px(window, cx);
-        let surface = match self.document_front()? {
+        let front = self.document_front()?;
+        let surface = match front {
             OverlayTop::Code => self.render_code_overlay(chrome, window, cx),
             OverlayTop::Diff => self.render_diff_overlay(chrome, width, window, cx),
             OverlayTop::Github => self.render_github_detail_document(chrome, window, cx),
             OverlayTop::Browser => self.render_browser_document(chrome, window, cx),
         }?;
+        let surface = self.wrap_document_stack_surface(front, surface, window, cx);
         let (backing, handle) = self.document_resize(body, cx);
         Some(
             v_flex()
@@ -701,13 +1237,14 @@ impl LyrelApp {
                     .when(active, |d| d.bg(cx.theme().drag_border))
                     .group_hover("document-resize", |s| s.bg(cx.theme().drag_border)),
             )
-            .on_mouse_down(MouseButton::Left, {
-                let dragging = self.document_dragging.clone();
-                move |_ev, window, _cx| {
-                    dragging.set(true);
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.cancel_document_boundary_slide(cx);
+                    this.document_dragging.set(true);
                     window.refresh();
-                }
-            })
+                }),
+            )
             // A double-click lands a mouse-down first, which arms the drag; the
             // mouse-up disarms it without having moved, so the cycle below is
             // the only thing that ends up happening.
@@ -715,6 +1252,7 @@ impl LyrelApp {
                 this.document_dragging.set(false);
                 this.cycle_document_ratio(cx);
             }))
+            .test_support()
             .into_any_element();
 
         (backing, handle)
@@ -966,6 +1504,10 @@ mod gpui_tests {
             editor.read_with(&vcx, |editor, _| editor.value().to_string()),
             "geometry190"
         );
+        // Settle the opening boundary slide before clicking header controls.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
         vcx.simulate_keystrokes("end");
         vcx.simulate_keystrokes("x");
         vcx.run_until_parked();
@@ -1271,3 +1813,7 @@ mod gpui_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "document_motion_tests.rs"]
+mod motion_tests;

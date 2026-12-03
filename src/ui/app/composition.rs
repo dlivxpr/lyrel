@@ -121,11 +121,13 @@ impl LyrelApp {
         // when the panel is shut so a change that lands hidden stays landed.
         self.observe_sidebar_motion(cx);
         self.reconcile_panel_slides(cx);
+        self.observe_document_motion(window, cx);
         if cx.reduce_motion() {
             self.mod_hint_fade_generation = None;
         }
         let left_slide = self.panel_slide(crate::ui::panel_slide::PanelBoundary::Left);
         let right_slide = self.panel_slide(crate::ui::panel_slide::PanelBoundary::Right);
+        let doc_slide = self.document_boundary_slide();
         let boundary_sliding = left_slide.is_some() || right_slide.is_some();
         let left_seam_px = self.sample_panel_boundary_width(
             crate::ui::panel_slide::PanelBoundary::Left,
@@ -139,6 +141,7 @@ impl LyrelApp {
             window,
             cx,
         );
+        let doc_seam_px = self.sample_document_boundary_width(doc_slide, window, cx);
         let sidebar = (self.sidebar_open(cx) || left_slide.is_some())
             .then(|| self.tab_sidebar(window, cx).into_any_element());
         let ssh_status = self
@@ -296,10 +299,16 @@ impl LyrelApp {
         let document_dock_px = self.document_dock_px(window, cx);
         let document_chrome = crate::ui::document_column::DocumentChrome::Dock;
         let (overlays, document_column) = match document_dock_px {
-            Some(w) => (
-                Vec::new(),
-                self.render_document_column(w, document_chrome, window, cx),
-            ),
+            Some(w) => {
+                let render_w = match doc_slide {
+                    Some(active) if !active.anchor_left => doc_seam_px.max(1.),
+                    _ => w,
+                };
+                (
+                    Vec::new(),
+                    self.render_document_column(render_w, document_chrome, window, cx),
+                )
+            }
             None if self.active_browser_detail().is_some() => (
                 self.render_browser_document(
                     crate::ui::document_column::DocumentChrome::Fill,
@@ -350,7 +359,9 @@ impl LyrelApp {
                 }
                 (
                     pair.into_iter()
-                        .filter_map(|(_, el)| el)
+                        .filter_map(|(surface, el)| {
+                            el.map(|el| self.wrap_document_stack_surface(surface, el, window, cx))
+                        })
                         .collect::<Vec<gpui_kit::AnyElement>>(),
                     None,
                 )
@@ -396,6 +407,12 @@ impl LyrelApp {
             },
         )
         .render(window, cx);
+        let body_width = self.document_body_px(window, cx).max(0.);
+        let (terminal_overlays, slide_overlays) = if doc_slide.is_some() {
+            (Vec::new(), overlays)
+        } else {
+            (overlays, Vec::new())
+        };
         let terminal_column = div()
             .flex_1()
             .min_w_0()
@@ -403,8 +420,96 @@ impl LyrelApp {
             .flex_col()
             .relative()
             .child(body_area)
-            .children(overlays)
+            .children(terminal_overlays)
             .child(div().absolute().inset_0().child(self.parked_deck.clone()));
+        let workspace_body = if let Some(active_doc_slide) = doc_slide {
+            // While a document boundary slide is in flight, lay out the
+            // terminal at its final width on frame 1 (at most 1 PTY resize)
+            // and glide only the right-anchored visual seam clip.
+            let settled_dock_w = document_dock_px.unwrap_or(0.);
+            let anchor_left = active_doc_slide.anchor_left;
+            let inner_doc = if let Some(column) = document_column {
+                if anchor_left {
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(settled_dock_w))
+                            .child(column)
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(div().size_full().child(column).into_any_element())
+                }
+            } else if !slide_overlays.is_empty() {
+                if anchor_left {
+                    Some(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(body_width))
+                            .children(slide_overlays)
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        div()
+                            .size_full()
+                            .relative()
+                            .children(slide_overlays)
+                            .into_any_element(),
+                    )
+                }
+            } else {
+                None
+            };
+            let seam_clip = div()
+                .id("document-boundary-slide")
+                .test_support()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "document-boundary-slide".into())
+                })
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .overflow_hidden()
+                .w(px(doc_seam_px))
+                .bg(crate::ui::theme::workspace_surface_color(cx))
+                .when(doc_seam_px > 0.5 && doc_seam_px < body_width - 0.5, |el| {
+                    el.border_l_1().border_color(cx.theme().sidebar_border)
+                })
+                .children(inner_doc);
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .relative()
+                .flex()
+                .flex_row()
+                .child(terminal_column)
+                .when(settled_dock_w > 0., |this| {
+                    this.child(div().flex_none().w(px(settled_dock_w)).h_full())
+                })
+                .child(seam_clip)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_row()
+                .child(terminal_column)
+                .when_some(document_column, |this, column| this.child(column))
+                .into_any_element()
+        };
         let bottom_row = if boundary_sliding {
             // A boundary slide pins the content at its final width — the width
             // the PTY was told on the toggle frame — and paints each panel as
@@ -421,8 +526,7 @@ impl LyrelApp {
                 .w(px(content_w))
                 .flex()
                 .flex_row()
-                .child(terminal_column)
-                .when_some(document_column, |this, column| this.child(column));
+                .child(workspace_body);
             div()
                 .flex_1()
                 .min_h_0()
@@ -455,8 +559,7 @@ impl LyrelApp {
                 .flex()
                 .flex_row()
                 .when_some(sidebar, |this, sidebar| this.child(sidebar))
-                .child(terminal_column)
-                .when_some(document_column, |this, column| this.child(column))
+                .child(workspace_body)
                 .when_some(right_panel, |this, panel| this.child(panel))
         };
         div()

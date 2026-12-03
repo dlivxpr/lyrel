@@ -343,6 +343,7 @@ pub struct DrawioView {
     _watchdog: Option<Task<()>>,
     surface_pending: bool,
     surface_attempted: bool,
+    window_id: Option<gpui_kit::WindowId>,
     bounds: Option<Bounds<Pixels>>,
     last_paint: Instant,
     surface_visible: bool,
@@ -399,6 +400,7 @@ impl DrawioView {
             _watchdog: Some(watchdog),
             surface_pending: false,
             surface_attempted: false,
+            window_id: None,
             bounds: None,
             last_paint: Instant::now(),
             surface_visible: false,
@@ -706,7 +708,11 @@ impl DrawioView {
 
     fn poll_visibility(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(surface) = &mut self.surface {
-            let visible = self.last_paint.elapsed() < VISIBLE_GRACE
+            let covered = self
+                .window_id
+                .is_some_and(|id| lyrel_ui_base::native_surface::is_covered(id, cx));
+            let visible = !covered
+                && self.last_paint.elapsed() < VISIBLE_GRACE
                 && self.bounds.is_some_and(|bounds| {
                     f32::from(bounds.size.width) > 1. && f32::from(bounds.size.height) > 1.
                 });
@@ -728,6 +734,9 @@ impl DrawioView {
 
     fn prepared(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
         self.last_paint = Instant::now();
+        let window_id = window.window_handle().window_id();
+        self.window_id = Some(window_id);
+        let covered = lyrel_ui_base::native_surface::is_covered(window_id, cx);
         let changed = self.bounds.is_none_or(|old| {
             f32::from(old.origin.x - bounds.origin.x).abs() > 0.5
                 || f32::from(old.origin.y - bounds.origin.y).abs() > 0.5
@@ -737,6 +746,13 @@ impl DrawioView {
         self.bounds = Some(bounds);
         let scale = window.scale_factor();
         if let Some(surface) = &mut self.surface {
+            if covered {
+                if self.surface_visible {
+                    self.surface_visible = false;
+                    surface.set_visible(false);
+                }
+                return;
+            }
             if changed {
                 surface.set_bounds(bounds, scale);
             }

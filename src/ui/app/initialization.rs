@@ -510,6 +510,7 @@ impl LyrelApp {
             session_history_focus: cx.focus_handle().tab_stop(true),
             sidebar_collapsed,
             panel_slides: Default::default(),
+            document_motion: Default::default(),
             sidebar_scroll: gpui_kit::ScrollHandle::new(),
             sidebar_reveal: Rc::new(RefCell::new(None)),
             sidebar_nav_focus: cx.focus_handle().tab_stop(true),

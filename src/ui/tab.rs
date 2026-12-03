@@ -406,6 +406,17 @@ impl Tab {
         self.document_layout = Some(layout);
     }
 
+    /// Whether a specific document surface is currently open on this tab,
+    /// regardless of whether another surface is stacked above it.
+    pub(crate) fn is_document_surface_open(&self, surface: OverlayTop) -> bool {
+        match surface {
+            OverlayTop::Code => self.code.as_ref().is_some_and(|code| code.visible),
+            OverlayTop::Github => self.github_detail.is_some(),
+            OverlayTop::Diff => self.diff_overlay.is_some(),
+            OverlayTop::Browser => self.browser_detail.is_some(),
+        }
+    }
+
     /// Which document surface leads, if any.
     ///
     /// `overlay_top` remembers the surface raised most recently. When that
