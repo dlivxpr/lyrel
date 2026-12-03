@@ -51,7 +51,7 @@ struct Gesture {
     dragged: bool,
 }
 
-fn resolve(intent: PipGeometry, viewport: Bounds<Pixels>, rem: f32) -> Bounds<Pixels> {
+pub(crate) fn resolve(intent: PipGeometry, viewport: Bounds<Pixels>, rem: f32) -> Bounds<Pixels> {
     // Reserve the entire shadow and the handle inside the content viewport.
     let inset = (rem * 2.)
         .min(viewport.size.width.as_f32() / 4.)

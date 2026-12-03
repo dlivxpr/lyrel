@@ -47,7 +47,6 @@ pub(crate) const CARD_EXPAND_MS: u64 = 200;
 pub(crate) const TRANSIENT_MS: u64 = 190;
 
 /// Four-state terminal pane Ghost Frame travel duration.
-#[allow(dead_code)]
 pub(crate) const PANE_GHOST_MS: u64 = 180;
 
 /// Adaptive tree disclosure duration for `<= 20` visible child rows.
