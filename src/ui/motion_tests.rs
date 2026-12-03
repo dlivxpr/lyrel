@@ -461,12 +461,54 @@ fn motion_preference_round_trips_through_settings_and_reload(cx: &mut TestAppCon
     });
 
     choose_motion(&mut vcx, 2);
-    vcx.update(|_, cx| {
+    vcx.update(|window, cx| {
+        assert_eq!(
+            cx.global::<Config>().motion_preference,
+            MotionPreference::Snappy
+        );
+        assert!(!cx.reduce_motion(), "Snappy releases reduced motion");
+        assert_eq!(crate::ui::motion::speed_scale(cx), 0.5);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("motion-preference-trigger").label(),
+            Some(t(L10nKey::SettingsMotionSnappy))
+        );
+    });
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["motion_preference"], "snappy");
+
+    choose_motion(&mut vcx, 3);
+    vcx.update(|window, cx| {
+        assert_eq!(
+            cx.global::<Config>().motion_preference,
+            MotionPreference::Fast
+        );
+        assert!(!cx.reduce_motion(), "Fast releases reduced motion");
+        assert_eq!(crate::ui::motion::speed_scale(cx), 0.75);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("motion-preference-trigger").label(),
+            Some(t(L10nKey::SettingsMotionFast))
+        );
+    });
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["motion_preference"], "fast");
+
+    choose_motion(&mut vcx, 4);
+    vcx.update(|window, cx| {
         assert_eq!(
             cx.global::<Config>().motion_preference,
             MotionPreference::Allow
         );
         assert!(!cx.reduce_motion(), "Allow releases reduced motion");
+        assert_eq!(crate::ui::motion::speed_scale(cx), 1.0);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("motion-preference-trigger").label(),
+            Some(t(L10nKey::SettingsMotionAllow))
+        );
     });
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
@@ -536,18 +578,25 @@ fn window_activation_keeps_an_explicit_override(cx: &mut TestAppContext) {
         );
     });
 
-    settings.update_in(&mut vcx, |settings, _, cx| {
-        settings.set_motion_preference(MotionPreference::Allow, cx);
-    });
-    vcx.deactivate_window();
-    vcx.update(|window, _| window.activate_window());
-    vcx.run_until_parked();
-    vcx.update(|_, cx| {
-        assert!(
-            !cx.reduce_motion(),
-            "reactivation must not erase an explicit Allow"
-        );
-    });
+    for pref in [
+        MotionPreference::Snappy,
+        MotionPreference::Fast,
+        MotionPreference::Allow,
+    ] {
+        settings.update_in(&mut vcx, |settings, _, cx| {
+            settings.set_motion_preference(pref, cx);
+        });
+        vcx.deactivate_window();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(cx.global::<Config>().motion_preference, pref);
+            assert!(
+                !cx.reduce_motion(),
+                "reactivation must not erase an explicit {pref:?}"
+            );
+        });
+    }
 
     settings.update_in(&mut vcx, |settings, _, cx| {
         settings.set_motion_preference(MotionPreference::System, cx);
@@ -648,4 +697,199 @@ fn reduced_terminal_input_still_reaches_the_real_pane(cx: &mut TestAppContext) {
             Err(error) => panic!("pane socket failed: {error}"),
         }
     }
+}
+
+#[gpui_kit::test]
+fn speed_tiers_scale_panel_slide_progress_and_preserve_critical_spring_damping(
+    cx: &mut TestAppContext,
+) {
+    let (app, mut vcx, _streams) = test_window::harness_with_tabs(cx, 1);
+
+    // Verify critically damped spring scaling preserves zeta = 1 across tiers.
+    for (pref, expected_scale) in [
+        (MotionPreference::Snappy, 0.5f32),
+        (MotionPreference::Fast, 0.75f32),
+        (MotionPreference::Allow, 1.0f32),
+    ] {
+        set_motion(&mut vcx, pref);
+        vcx.update(|_, cx| {
+            assert_eq!(crate::ui::motion::speed_scale(cx), expected_scale);
+            let scaled = crate::ui::motion::spring(crate::ui::motion::HINT_FADE, cx);
+            let zeta = scaled.damping / (2.0 * (scaled.stiffness * scaled.mass).sqrt());
+            assert!(
+                (zeta - 1.0).abs() < 1e-4,
+                "spring damping ratio must stay critically damped for {pref:?}, got {zeta}"
+            );
+            assert!(
+                (scaled.stiffness
+                    - crate::ui::motion::HINT_FADE.stiffness / (expected_scale * expected_scale))
+                    .abs()
+                    < 1e-2
+            );
+            assert!(
+                (scaled.damping - crate::ui::motion::HINT_FADE.damping / expected_scale).abs()
+                    < 1e-2
+            );
+        });
+    }
+
+    // Measure intermediate left-sidebar open slide width at the exact same
+    // elapsed time (65ms) across Snappy (130ms), Fast (195ms), and Allow (260ms).
+    let sample_slide_width =
+        |vcx: &mut gpui_kit::VisualTestContext, pref: MotionPreference| -> f32 {
+            // Start from a settled closed sidebar.
+            set_motion(vcx, MotionPreference::Reduce);
+            app.update_in(vcx, |app, _window, cx| {
+                if app.sidebar_open(cx) {
+                    app.toggle_left_panel(cx);
+                }
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.render_frame(cx));
+
+            // Switch to target speed tier and open the sidebar.
+            set_motion(vcx, pref);
+            app.update_in(vcx, |app, _window, cx| {
+                app.toggle_left_panel(cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.render_frame(cx);
+                let _ = window.simulate_next_frame(cx);
+            });
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(65));
+            vcx.run_until_parked();
+            let mid_width = vcx.update(|window, cx| {
+                window.render_frame(cx);
+                f32::from(window.find("left-panel-slide").bounds().size.width)
+            });
+            // Settle cleanly before next tier.
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(400));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+            mid_width
+        };
+
+    let snappy_w = sample_slide_width(&mut vcx, MotionPreference::Snappy);
+    let fast_w = sample_slide_width(&mut vcx, MotionPreference::Fast);
+    let allow_w = sample_slide_width(&mut vcx, MotionPreference::Allow);
+
+    assert!(
+        allow_w > 0.0 && snappy_w > fast_w && fast_w > allow_w,
+        "expected Snappy ({snappy_w}) > Fast ({fast_w}) > Allow ({allow_w}) > 0 at 65ms"
+    );
+}
+
+#[gpui_kit::test]
+fn reduced_motion_keeps_working_waiting_dots_static_and_parked_deck_zero_frame(
+    cx: &mut TestAppContext,
+) {
+    use crate::core::cli_agent::{AgentSessionState, AgentStatus, CLIAgent};
+    use crate::daemon::protocol::DaemonMsg;
+
+    let (app, mut vcx, mut streams) = test_window::harness_with_tabs(cx, 1);
+    let daemon = &mut streams[0];
+    set_motion(&mut vcx, MotionPreference::Reduce);
+
+    DaemonMsg::Agent(Some(CLIAgent::OhMyPi))
+        .encode(daemon)
+        .unwrap();
+
+    // Working and Waiting coding-agent dots must not blink or schedule frames under Off.
+    for status in [AgentStatus::Working, AgentStatus::Waiting] {
+        app.update_in(&mut vcx, |_app, _window, cx| {
+            cx.global_mut::<Config>().animate_blocked_tabs = true;
+        });
+        let state = AgentSessionState {
+            status,
+            message: None,
+            session_id: Some("motion-test-sid".into()),
+            launch_argv: Some(vec!["omp".into()]),
+            rich: true,
+            cwd: None,
+            activity: 0,
+            turns: 0,
+            pending_requests: Vec::new(),
+            request_resume_status: Default::default(),
+            pending_stop: false,
+            readout: Default::default(),
+            since_ms: None,
+        };
+        DaemonMsg::AgentStatus(Some(Box::new(state)))
+            .encode(daemon)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.update_in(&mut vcx, |app, window, cx| {
+                if let Some(leaf) = app.tabs[app.tabs.active_index()].detail_pane(window, cx) {
+                    leaf.update(cx, |view, cx| {
+                        view.poll_agent_status(false, window, cx);
+                    });
+                }
+            });
+            vcx.run_until_parked();
+            let observed = app.read_with(&vcx, |app, cx| {
+                app.tabs[app.tabs.active_index()].agent_indicator_status(cx)
+            });
+            if observed == Some(status) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pane never observed {status:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(1200));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "{status:?} status dot must schedule 0 frames under Reduce"
+            );
+        });
+        app.read_with(&vcx, |app, _| {
+            assert!(
+                app.working_dot_on,
+                "{status:?} status dot must stay statically lit under Reduce"
+            );
+        });
+    }
+
+    // Parked pane deck fan opens immediately with 0 animation frames under Off.
+    app.update_in(&mut vcx, |app, window, cx| {
+        let deck = app.parked_deck.clone();
+        deck.update(cx, |deck, cx| {
+            deck.sync_cards(
+                vec![crate::ui::parked_deck::ParkedCard::new(
+                    42, "shell", "~", true,
+                )],
+                window,
+                cx,
+            );
+            deck.show_for_pointer(cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let _ = window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "parked pane deck must settle with 0 animation frames under Reduce"
+        );
+    });
 }

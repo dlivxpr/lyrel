@@ -1613,7 +1613,7 @@ impl LyrelApp {
             RightPanelTab::Monitor => self.render_panel_monitor(window, cx),
             RightPanelTab::Browser => self.render_browser_page_list(window, cx),
         };
-        let body = self.with_tool_page_entrance(body);
+        let body = self.with_tool_page_entrance(body, cx);
         let (backing, handle) = self.right_panel_resize(window, cx);
 
         v_flex()
@@ -1917,7 +1917,7 @@ impl LyrelApp {
 
     /// Offset only the incoming body, clipped to the panel's content band.
     /// The header, resize handle, transfer footer and PTY keep their geometry.
-    fn with_tool_page_entrance(&self, body: AnyElement) -> AnyElement {
+    fn with_tool_page_entrance(&self, body: AnyElement, cx: &gpui_kit::App) -> AnyElement {
         let ToolSwitchMotion {
             generation,
             direction,
@@ -1937,8 +1937,9 @@ impl LyrelApp {
                     .child(body)
                     .with_animation(
                         ("tool-page-enter", generation),
-                        gpui_kit::Animation::new(std::time::Duration::from_millis(
+                        gpui_kit::Animation::new(crate::ui::motion::duration_ms(
                             TOOL_SWITCH_ENTER_MS,
+                            cx,
                         ))
                         .with_easing(gpui_kit::ease_out_quint()),
                         move |page, delta| {
@@ -2334,8 +2335,9 @@ impl LyrelApp {
                             "tool-tab-slide-{}-{}",
                             animation_id, generation
                         )),
-                        Animation::new(std::time::Duration::from_millis(
+                        Animation::new(crate::ui::motion::duration_ms(
                             crate::ui::tab_strip::REORDER_SLIDE_MS,
+                            cx,
                         ))
                         .with_easing(ease_out_quint()),
                         move |el, delta| el.left(px(flip.as_f32() * (1. - delta))),

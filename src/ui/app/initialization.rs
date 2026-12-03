@@ -622,12 +622,14 @@ impl LyrelApp {
                             this.home_cursor_on = !this.home_cursor_on;
                             cx.notify();
                         }
-                        let working = this.tabs.iter().any(|tab| {
-                            tab.agent_status(cx)
-                                == Some(crate::core::cli_agent::AgentStatus::Working)
-                        });
+                        let allow_motion = !cx.reduce_motion();
+                        let working = allow_motion
+                            && this.tabs.iter().any(|tab| {
+                                tab.agent_status(cx)
+                                    == Some(crate::core::cli_agent::AgentStatus::Working)
+                            });
                         let animate_blocked =
-                            cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion();
+                            cx.global::<Config>().animate_blocked_tabs && allow_motion;
                         let blocked = animate_blocked
                             && this.tabs.iter().any(|tab| {
                                 tab.agent_indicator_status(cx)

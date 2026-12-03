@@ -140,20 +140,22 @@ struct Motion {
 }
 
 impl Motion {
-    fn sample(&self, now: Instant, reduced: bool) -> Pose {
-        if reduced {
+    fn sample(&self, now: Instant, scale: f32) -> Pose {
+        if scale <= 0.0 {
             return self.to;
         }
         let elapsed = now.duration_since(self.start).as_secs_f32();
         self.from.interpolate(
             self.to,
-            graphics::ease(elapsed / 0.220),
-            graphics::ease(elapsed / 0.260),
+            graphics::ease(elapsed / (0.220 * scale).max(0.001)),
+            graphics::ease(elapsed / (0.260 * scale).max(0.001)),
         )
     }
 
-    fn running(&self, now: Instant, reduced: bool) -> bool {
-        !reduced && self.from != self.to && now.duration_since(self.start).as_secs_f32() < 0.260
+    fn running(&self, now: Instant, scale: f32) -> bool {
+        scale > 0.0
+            && self.from != self.to
+            && now.duration_since(self.start).as_secs_f32() < (0.260 * scale).max(0.001)
     }
 }
 
@@ -246,7 +248,7 @@ impl ParkedDeck {
         self.tab = tab;
         self.cards.clear();
         self.clear_interaction();
-        self.refresh_coverage(Instant::now(), cx.reduce_motion(), cx);
+        self.refresh_coverage(Instant::now(), cx);
         cx.notify();
     }
 
@@ -325,7 +327,7 @@ impl ParkedDeck {
         if selection_removed || self.cards.is_empty() {
             self.dismiss(window, cx);
         } else {
-            self.update_targets(cx.reduce_motion(), self.focus.is_focused(window), cx);
+            self.update_targets(self.focus.is_focused(window), cx);
             cx.notify();
         }
         // 关闭的 pane 不能在下一次绘制前通过旧 frame 被点击。
@@ -359,7 +361,7 @@ impl ParkedDeck {
             self.overflow_open = false;
             self.keyboard = false;
         }
-        self.refresh_coverage(Instant::now(), cx.reduce_motion(), cx);
+        self.refresh_coverage(Instant::now(), cx);
         cx.notify();
     }
 
@@ -390,16 +392,17 @@ impl ParkedDeck {
                     || self.keyboard
                     || self.selected.is_some()
                     || self.overflow_open
-                    || self.aura(Instant::now(), cx.reduce_motion()) > 0.001))
+                    || self.aura(Instant::now(), crate::ui::motion::speed_scale(cx)) > 0.001))
     }
 
-    fn refresh_coverage(&mut self, now: Instant, reduced: bool, cx: &mut Context<Self>) {
+    fn refresh_coverage(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let scale = crate::ui::motion::speed_scale(cx);
         let fan = !self.cards.is_empty()
             && (self.pointer_fan
                 || self.keyboard
                 || self.selected.is_some()
                 || self.overflow_open
-                || self.aura(now, reduced) > 0.001);
+                || self.aura(now, scale) > 0.001);
         let drop_target = self.drop_target;
         if self.coverage != (fan, drop_target) {
             self.coverage = (fan, drop_target);
@@ -442,7 +445,7 @@ impl ParkedDeck {
             return;
         }
         self.pointer_fan = true;
-        self.update_targets(cx.reduce_motion(), false, cx);
+        self.update_targets(false, cx);
         cx.notify();
     }
 
@@ -460,7 +463,7 @@ impl ParkedDeck {
             return;
         }
         self.pointer_fan = false;
-        self.update_targets(cx.reduce_motion(), self.focus.is_focused(window), cx);
+        self.update_targets(self.focus.is_focused(window), cx);
         cx.notify();
     }
 
@@ -477,7 +480,7 @@ impl ParkedDeck {
         self.retain_trigger(trigger, window, cx);
         self.keyboard = true;
         self.focus.focus(window, cx);
-        self.update_targets(cx.reduce_motion(), true, cx);
+        self.update_targets(true, cx);
         cx.notify();
     }
 
@@ -495,7 +498,7 @@ impl ParkedDeck {
         self.active = Some(pane);
         self.selected = Some(pane);
         self.focus.focus(window, cx);
-        self.update_targets(cx.reduce_motion(), true, cx);
+        self.update_targets(true, cx);
         cx.notify();
     }
 
@@ -533,7 +536,7 @@ impl ParkedDeck {
                 trigger.focus(window, cx);
             }
         }
-        self.update_targets(cx.reduce_motion(), false, cx);
+        self.update_targets(false, cx);
         if was_open {
             cx.emit(ParkedDeckEvent::Dismiss);
         }
@@ -547,23 +550,27 @@ impl ParkedDeck {
         }
     }
 
-    fn aura(&self, now: Instant, reduced: bool) -> f32 {
-        if reduced {
+    fn aura(&self, now: Instant, scale: f32) -> f32 {
+        if scale <= 0.0 {
             self.aura_to
         } else {
             self.aura_from
                 + (self.aura_to - self.aura_from)
-                    * graphics::ease(now.duration_since(self.aura_start).as_secs_f32() / 0.180)
+                    * graphics::ease(
+                        now.duration_since(self.aura_start).as_secs_f32()
+                            / (0.180 * scale).max(0.001),
+                    )
         }
     }
 
-    fn update_targets(&mut self, reduced: bool, focused: bool, cx: &mut Context<Self>) {
+    fn update_targets(&mut self, focused: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let scale = crate::ui::motion::speed_scale(cx);
         let keyboard = self.keyboard && focused;
         let fan = self.pointer_fan || keyboard || self.selected.is_some();
         let aura_to = if fan { 1. } else { 0. };
         if self.aura_to != aura_to {
-            self.aura_from = self.aura(now, reduced);
+            self.aura_from = self.aura(now, scale);
             self.aura_to = aura_to;
             self.aura_start = now;
         }
@@ -601,13 +608,13 @@ impl ParkedDeck {
             };
             if card.motion.to != pose {
                 card.motion = Motion {
-                    from: card.motion.sample(now, reduced),
+                    from: card.motion.sample(now, scale),
                     to: pose,
                     start: now,
                 };
             }
         }
-        self.refresh_coverage(now, reduced, cx);
+        self.refresh_coverage(now, cx);
     }
 
     fn navigate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -627,7 +634,7 @@ impl ParkedDeck {
         self.hovered = None;
         self.keyboard = true;
         self.focus.focus(window, cx);
-        self.update_targets(cx.reduce_motion(), true, cx);
+        self.update_targets(true, cx);
         cx.notify();
     }
 
@@ -671,7 +678,7 @@ impl ParkedDeck {
             "tab" if self.selected.is_some() => {
                 // 翻面预览只有一个主操作，Tab 保持在它的 keyboard/AX owner；Escape 可退出。
                 self.keyboard = true;
-                self.update_targets(cx.reduce_motion(), true, cx);
+                self.update_targets(true, cx);
                 cx.notify();
             }
             _ => return,
@@ -699,7 +706,7 @@ impl ParkedDeck {
         self.hovered = hit;
         self.pointer_fan = fan;
         self.keyboard = false;
-        self.update_targets(cx.reduce_motion(), self.focus.is_focused(window), cx);
+        self.update_targets(self.focus.is_focused(window), cx);
         cx.notify();
     }
 
@@ -743,7 +750,7 @@ impl ParkedDeck {
         }
         self.hovered = None;
         self.pointer_fan = false;
-        self.update_targets(cx.reduce_motion(), self.focus.is_focused(window), cx);
+        self.update_targets(self.focus.is_focused(window), cx);
         cx.notify();
     }
 
@@ -756,7 +763,7 @@ impl ParkedDeck {
             .position(|card| Some(card.model.pane) == self.active)
             .unwrap_or(0);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
-        self.update_targets(cx.reduce_motion(), true, cx);
+        self.update_targets(true, cx);
         cx.notify();
     }
 
@@ -952,7 +959,7 @@ impl Render for ParkedDeck {
                 .into_any_element();
         }
         let now = Instant::now();
-        let reduced = cx.reduce_motion();
+        let scale = crate::ui::motion::speed_scale(cx);
         // At rest the deck paints nothing: the title-bar entry is the Park
         // affordance now. The fan renders only while it is open — the pointer
         // is on the entry or the cards, the keyboard owns it, a preview or
@@ -963,7 +970,7 @@ impl Render for ParkedDeck {
                 || self.keyboard
                 || self.selected.is_some()
                 || self.overflow_open
-                || self.aura(now, reduced) > 0.001);
+                || self.aura(now, scale) > 0.001);
         if !open && !self.drop_target {
             // Nothing paints at rest, but the deck can still own keyboard
             // focus — dismissing the overflow hands focus back to the deck
@@ -1027,14 +1034,14 @@ impl Render for ParkedDeck {
         if self.focus.is_focused(window) && window.last_input_was_keyboard() {
             self.keyboard = true;
         }
-        self.update_targets(cx.reduce_motion(), self.focus.is_focused(window), cx);
+        self.update_targets(self.focus.is_focused(window), cx);
         if self
             .cards
             .iter()
-            .any(|card| card.motion.running(now, reduced))
-            || (!reduced
+            .any(|card| card.motion.running(now, scale))
+            || (scale > 0.0
                 && self.aura_from != self.aura_to
-                && now.duration_since(self.aura_start).as_secs_f32() < 0.180)
+                && now.duration_since(self.aura_start).as_secs_f32() < (0.180 * scale).max(0.001))
         {
             window.request_animation_frame();
         }
@@ -1049,7 +1056,7 @@ impl Render for ParkedDeck {
                 .filter(|(ix, card)| *ix < capacity || self.selected == Some(card.model.pane))
                 .map(|(_, card)| FrameCard {
                     model: card.model.clone(),
-                    pose: card.motion.sample(now, reduced),
+                    pose: card.motion.sample(now, scale),
                     sprites: card.sprites.clone(),
                     selected: self.selected == Some(card.model.pane),
                     highlighted: target == Some(card.model.pane),
@@ -1063,7 +1070,7 @@ impl Render for ParkedDeck {
         let prepaint_weak = weak.clone();
         let error = self.paint_error.clone();
         let tokens = Tokens::from_theme(cx);
-        let aura = self.aura(now, reduced);
+        let aura = self.aura(now, scale);
         let has_cards = !park && !self.cards.is_empty() && !overflow;
         let measure = cx.weak_entity();
         let park_ink = self

@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, IconName, h_flex, v_flex};
 use gpui_kit::{
@@ -316,8 +314,11 @@ impl LyrelApp {
             .child(list)
             .with_animation(
                 "home-fade-in",
-                Animation::new(Duration::from_millis(crate::ui::tab_strip::TRANSITION_MS))
-                    .with_easing(gpui_kit::ease_out_quint()),
+                Animation::new(crate::ui::motion::duration_ms(
+                    crate::ui::motion::TRANSITION_MS,
+                    cx,
+                ))
+                .with_easing(gpui_kit::ease_out_quint()),
                 |page, delta| page.opacity(delta),
             )
     }

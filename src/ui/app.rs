@@ -3597,7 +3597,7 @@ impl LyrelApp {
                 gpui_kit::base::transition(
                     (glide, "pane-drop-preview"),
                     rect,
-                    crate::ui::pane_drag::glide_transition(),
+                    crate::ui::pane_drag::glide_transition(cx),
                     window,
                     cx,
                 )
@@ -3686,7 +3686,7 @@ impl LyrelApp {
                 gpui_kit::base::transition(
                     (glide, "tab-drop-preview"),
                     rect,
-                    crate::ui::pane_drag::glide_transition(),
+                    crate::ui::pane_drag::glide_transition(cx),
                     window,
                     cx,
                 )

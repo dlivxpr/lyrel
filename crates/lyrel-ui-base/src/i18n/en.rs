@@ -1080,11 +1080,13 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsMotionGroup => "Motion",
         L10nKey::SettingsMotionPreference => "Motion preference",
         L10nKey::SettingsMotionPreferenceDesc => {
-            "Follow the system setting, reduce Lyrel's animations, or allow its existing motion. Terminal programs are never changed."
+            "Follow the system setting, turn Lyrel's animations off, or tune their speed. Terminal programs are never changed."
         }
         L10nKey::SettingsMotionFollowSystem => "Follow system",
-        L10nKey::SettingsMotionReduce => "Reduce motion",
-        L10nKey::SettingsMotionAllow => "Allow motion",
+        L10nKey::SettingsMotionReduce => "Off",
+        L10nKey::SettingsMotionSnappy => "Snappy (0.5×)",
+        L10nKey::SettingsMotionFast => "Fast (0.75×)",
+        L10nKey::SettingsMotionAllow => "Normal (1.0×)",
         L10nKey::SettingsOpenThemesFolder => "Open themes folder",
         L10nKey::SettingsChangeThemeImage => "Change",
         L10nKey::SettingsChooseThemeImage => "Choose",

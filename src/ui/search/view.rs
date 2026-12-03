@@ -1732,16 +1732,14 @@ impl Render for SearchView {
             // Entrance on open only: the overlay unmounts when dismissed, so
             // the one-shot replays each time the picker appears. Under Reduce
             // the card renders at its final state and schedules no frames.
-            .with_animation(
-                "search-card-entrance",
-                crate::ui::motion::entrance(),
-                |card, delta| {
+            .with_animation("search-card-entrance", crate::ui::motion::entrance(cx), {
+                let drop = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                move |card, delta| {
                     // Start above the resting slot without adding height to
                     // the card or using up its bottom viewport margin.
-                    card.opacity(delta)
-                        .top(px(crate::ui::motion::PICKER_DROP_PX * (delta - 1.0)))
-                },
-            );
+                    card.opacity(delta).top(drop * (delta - 1.0))
+                }
+            });
 
         div()
             .absolute()

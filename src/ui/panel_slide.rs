@@ -10,29 +10,13 @@
 //! settled layout is already the final layout, and the framework renders the
 //! animation's end state without scheduling frames.
 
-use std::time::Duration;
-
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, TestSupportExt as _, Window, div,
+    Animation, AnimationExt as _, AnyElement, App, Context, TestSupportExt as _, Window, div,
     prelude::*, px,
 };
 
 use crate::ui::app::LyrelApp;
-
-/// How long a panel boundary takes to slide open or shut.
-pub(crate) const PANEL_SLIDE_MS: u64 = 260;
-
-/// The shared non-overshooting transition curve: the normalized step response
-/// of a critically damped spring (stiffness 7), divided through so it spans
-/// exactly 0..=1. It leaves fast and settles soft, and it never crosses its
-/// target — a boundary that overshot would drag its neighbour's layout back
-/// and forth instead of reading as elasticity on one panel.
-pub(crate) fn settle(delta: f32) -> f32 {
-    const STIFFNESS: f32 = 7.0;
-    let delta = delta.clamp(0.0, 1.0);
-    let remaining = (1.0 + STIFFNESS * delta) * (-STIFFNESS * delta).exp();
-    (1.0 - remaining) / (1.0 - (1.0 + STIFFNESS) * (-STIFFNESS).exp())
-}
+pub(crate) use crate::ui::motion::{PANEL_SLIDE_MS, settle};
 
 /// Which panel boundary a slide belongs to. The two flanking panels animate
 /// independently: a toggle on one is never blocked by the other's slide.
@@ -71,8 +55,8 @@ fn seam_at(opening: bool, full: f32, delta: f32) -> f32 {
     seam.max(0.0)
 }
 
-fn slide_animation() -> Animation {
-    Animation::new(Duration::from_millis(PANEL_SLIDE_MS)).with_easing(settle)
+fn slide_animation(cx: &App) -> Animation {
+    Animation::new(crate::ui::motion::duration_ms(PANEL_SLIDE_MS, cx)).with_easing(settle)
 }
 
 /// The settled boundary mounted beside a sliding neighbour: identical geometry
@@ -167,10 +151,9 @@ impl LyrelApp {
             true,
             cx,
         );
+        let slide_duration = crate::ui::motion::duration_ms(PANEL_SLIDE_MS, cx);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PANEL_SLIDE_MS))
-                .await;
+            cx.background_executor().timer(slide_duration).await;
             let _ = this.update(cx, |app, cx| {
                 if app
                     .panel_slide(boundary)
@@ -231,7 +214,7 @@ impl LyrelApp {
             .child(sidebar)
             .with_animation(
                 ("left-panel-slide-motion", slide.generation),
-                slide_animation(),
+                slide_animation(cx),
                 move |el, delta| el.w(px(seam_at(slide.opening, full, delta))),
             )
             .into_any_element()
@@ -258,7 +241,7 @@ impl LyrelApp {
             .child(panel)
             .with_animation(
                 ("right-panel-slide-motion", slide.generation),
-                slide_animation(),
+                slide_animation(cx),
                 move |el, delta| el.w(px(seam_at(slide.opening, full, delta))),
             )
             .into_any_element()

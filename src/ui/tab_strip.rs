@@ -1297,7 +1297,9 @@ impl LyrelApp {
         let hollow = status == Some(crate::core::cli_agent::AgentStatus::Waiting);
         let animate_blocked = Self::should_animate_blocked_tabs(cx);
         let faded = match status {
-            Some(crate::core::cli_agent::AgentStatus::Working) => !self.working_dot_on,
+            Some(crate::core::cli_agent::AgentStatus::Working) => {
+                !cx.reduce_motion() && !self.working_dot_on
+            }
             Some(crate::core::cli_agent::AgentStatus::Waiting) => {
                 animate_blocked && !self.working_dot_on
             }
@@ -2123,10 +2125,11 @@ fn avatar_disc(
                 .filter(|_| badge)
                 .and_then(|s| s.dot_rgb())
                 .map(|rgb| {
-                    // A working agent's dot blinks, so a column of tabs
-                    // says at a glance which ones are still going.
-                    let faded =
-                        status == Some(crate::core::cli_agent::AgentStatus::Working) && !blink_on;
+                    // A working agent's dot blinks unless motion is reduced, so
+                    // a column of tabs says at a glance which ones are still going.
+                    let faded = !cx.reduce_motion()
+                        && status == Some(crate::core::cli_agent::AgentStatus::Working)
+                        && !blink_on;
                     LyrelApp::status_dot(rgb, unread, size, cx.theme().background, hollow, faded)
                 });
             // Which agent this is, and what it wants, were carried entirely

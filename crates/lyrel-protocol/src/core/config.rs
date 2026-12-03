@@ -937,14 +937,18 @@ pub enum PaneHeaderVisibility {
 ///
 /// `System` is the missing-value default: the application reads the operating
 /// system's reduced-motion preference at startup and window reactivation. The
-/// other two are explicit overrides that survive system changes until the user
-/// switches back.
+/// remaining variants are explicit overrides that survive system changes until
+/// the user switches back: `Reduce` disables all motion (`0×`), while `Snappy`
+/// (`0.5×`), `Fast` (`0.75×`), and `Allow` (`1.0×`) enable motion at the
+/// corresponding duration scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MotionPreference {
     #[default]
     System,
     Reduce,
+    Snappy,
+    Fast,
     Allow,
 }
 
@@ -2742,20 +2746,24 @@ mod tests {
         for (mode, name) in [
             (MotionPreference::System, "system"),
             (MotionPreference::Reduce, "reduce"),
+            (MotionPreference::Snappy, "snappy"),
+            (MotionPreference::Fast, "fast"),
             (MotionPreference::Allow, "allow"),
         ] {
             let cfg = Config {
                 motion_preference: mode,
+                font_size: 18.0,
+                theme: "dark".to_string(),
                 ..Config::default()
             };
             let json = serde_json::to_value(&cfg).unwrap();
             assert_eq!(json["motion_preference"], name);
-            assert_eq!(
-                serde_json::from_value::<Config>(json)
-                    .unwrap()
-                    .motion_preference,
-                mode
-            );
+            assert_eq!(json["font_size"], 18.0);
+            assert_eq!(json["theme"], "dark");
+            let back: Config = serde_json::from_value(json).unwrap();
+            assert_eq!(back.motion_preference, mode);
+            assert_eq!(back.font_size, 18.0);
+            assert_eq!(back.theme, "dark");
         }
     }
 
@@ -2797,8 +2805,13 @@ mod tests {
         assert_eq!(config.font_size, 19.0);
         assert_eq!(config.theme, "dark");
 
-        let invalid: Config = serde_json::from_str(r#"{"motion_preference": "less"}"#).unwrap();
+        let invalid: Config = serde_json::from_str(
+            r#"{"motion_preference": "less", "font_size": 19.0, "theme": "dark"}"#,
+        )
+        .unwrap();
         assert_eq!(invalid.motion_preference, MotionPreference::System);
+        assert_eq!(invalid.font_size, 19.0);
+        assert_eq!(invalid.theme, "dark");
     }
 
     #[test]

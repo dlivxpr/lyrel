@@ -495,13 +495,17 @@ impl SettingsWindow {
         let motion_index = match motion_preference {
             MotionPreference::System => 0,
             MotionPreference::Reduce => 1,
-            MotionPreference::Allow => 2,
+            MotionPreference::Snappy => 2,
+            MotionPreference::Fast => 3,
+            MotionPreference::Allow => 4,
         };
         let motion_control = self.settings_choice(
             "motion-preference",
             &[
                 t(L10nKey::SettingsMotionFollowSystem),
                 t(L10nKey::SettingsMotionReduce),
+                t(L10nKey::SettingsMotionSnappy),
+                t(L10nKey::SettingsMotionFast),
                 t(L10nKey::SettingsMotionAllow),
             ],
             motion_index,
@@ -510,6 +514,8 @@ impl SettingsWindow {
                 let preference = match index {
                     0 => MotionPreference::System,
                     1 => MotionPreference::Reduce,
+                    2 => MotionPreference::Snappy,
+                    3 => MotionPreference::Fast,
                     _ => MotionPreference::Allow,
                 };
                 this.set_motion_preference(preference, cx);

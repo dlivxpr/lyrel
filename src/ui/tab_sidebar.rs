@@ -284,6 +284,7 @@ enum RowMotionKind {
 struct RowMotionEntry {
     kind: RowMotionKind,
     started: Instant,
+    duration: std::time::Duration,
     /// What was on screen when this motion began, so a reversal turns around
     /// where the row stands instead of jumping to an old endpoint.
     from: RowPresence,
@@ -291,10 +292,15 @@ struct RowMotionEntry {
 
 impl RowMotionEntry {
     fn duration(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(match self.kind {
+        self.duration
+    }
+
+    fn scaled_duration(kind: RowMotionKind, scale: f32) -> std::time::Duration {
+        let base_ms = match kind {
             RowMotionKind::Enter => ROW_ENTER_MS,
             RowMotionKind::Exit => ROW_EXIT_MS,
-        })
+        };
+        std::time::Duration::from_millis((base_ms as f32 * scale).round().max(1.0) as u64)
     }
 
     fn done(&self, now: Instant) -> bool {
@@ -360,7 +366,13 @@ impl SidebarRowMotion {
     /// and on the baseline observation: the change lands and nothing
     /// replays later. Most renders replay the same membership, which costs
     /// one compare, not a walk.
+    #[cfg(test)]
     fn observe(&mut self, current: &[TabId], animate: bool, now: Instant) {
+        self.observe_scaled(current, animate, now, 1.0);
+    }
+
+    fn observe_scaled(&mut self, current: &[TabId], animate: bool, now: Instant, scale: f32) {
+        let animate = animate && scale > 0.0;
         if !animate {
             self.entries.clear();
         }
@@ -387,6 +399,7 @@ impl SidebarRowMotion {
                 RowMotionEntry {
                     kind: RowMotionKind::Enter,
                     started: now,
+                    duration: RowMotionEntry::scaled_duration(RowMotionKind::Enter, scale),
                     from,
                 },
             );
@@ -408,6 +421,7 @@ impl SidebarRowMotion {
                 RowMotionEntry {
                     kind: RowMotionKind::Exit,
                     started: now,
+                    duration: RowMotionEntry::scaled_duration(RowMotionKind::Exit, scale),
                     from,
                 },
             );
@@ -513,6 +527,7 @@ struct DisclosureFrame {
 struct DisclosureMotion {
     expanded: bool,
     started: Instant,
+    duration: std::time::Duration,
     from: DisclosureFrame,
 }
 
@@ -521,6 +536,11 @@ impl DisclosureMotion {
         Self {
             expanded,
             started: now,
+            duration: std::time::Duration::from_millis(if expanded {
+                DISCLOSE_OPEN_MS
+            } else {
+                DISCLOSE_CLOSE_MS
+            }),
             from: Self::settled(expanded, count),
         }
     }
@@ -536,6 +556,7 @@ impl DisclosureMotion {
 
     /// `expanded` is whether the group draws its rows, `count` how many it
     /// has — data changes resize the gesture's rows without replaying it.
+    #[cfg(test)]
     fn update(
         &mut self,
         expanded: bool,
@@ -543,7 +564,17 @@ impl DisclosureMotion {
         now: Instant,
         reduce_motion: bool,
     ) -> DisclosureFrame {
-        if reduce_motion {
+        self.update_scaled(expanded, count, now, if reduce_motion { 0.0 } else { 1.0 })
+    }
+
+    fn update_scaled(
+        &mut self,
+        expanded: bool,
+        count: usize,
+        now: Instant,
+        scale: f32,
+    ) -> DisclosureFrame {
+        if scale <= 0.0 {
             self.expanded = expanded;
             self.from = Self::settled(expanded, count);
         } else if expanded != self.expanded {
@@ -552,6 +583,13 @@ impl DisclosureMotion {
             self.from.animating = true;
             self.expanded = expanded;
             self.started = now;
+            let base_ms = if expanded {
+                DISCLOSE_OPEN_MS
+            } else {
+                DISCLOSE_CLOSE_MS
+            };
+            self.duration =
+                std::time::Duration::from_millis((base_ms as f32 * scale).round().max(1.0) as u64);
         } else if self.from.rows.len() != count {
             // Data changes are not disclosure gestures: keep new and removed
             // rows current without replaying an arrival on every update.
@@ -568,13 +606,8 @@ impl DisclosureMotion {
         if !self.from.animating {
             return self.from.clone();
         }
-        let duration = if self.expanded {
-            DISCLOSE_OPEN_MS
-        } else {
-            DISCLOSE_CLOSE_MS
-        };
         let progress = (now.saturating_duration_since(self.started).as_secs_f32()
-            / std::time::Duration::from_millis(duration).as_secs_f32())
+            / self.duration.as_secs_f32())
         .clamp(0., 1.);
         let target = if self.expanded { 1. } else { 0. };
         let interpolate = |from: f32, t: f32| from + (target - from) * ease_out_cubic(t);
@@ -639,8 +672,8 @@ pub(crate) struct SidebarMotion {
 }
 
 impl SidebarMotion {
-    fn observe(&mut self, current: &[TabId], animate: bool, now: Instant) {
-        self.rows.observe(current, animate, now);
+    fn observe(&mut self, current: &[TabId], animate: bool, now: Instant, scale: f32) {
+        self.rows.observe_scaled(current, animate, now, scale);
         self.last_shown
             .retain(|id, _| current.contains(id) || self.rows.entries.contains_key(id));
     }
@@ -675,13 +708,13 @@ impl SidebarMotion {
         expanded: bool,
         count: usize,
         now: Instant,
-        reduce_motion: bool,
+        scale: f32,
     ) -> DisclosureFrame {
         self.disclosure_pass.insert(container, self.pass);
         self.disclosures
             .entry(container)
             .or_insert_with(|| DisclosureMotion::new(expanded, count, now))
-            .update(expanded, count, now, reduce_motion)
+            .update_scaled(expanded, count, now, scale)
     }
 }
 
@@ -692,11 +725,12 @@ impl LyrelApp {
     /// landing — nothing replays when the panel opens or motion returns.
     pub(crate) fn observe_sidebar_motion(&self, cx: &gpui_kit::App) {
         let now = cx.background_executor().now();
-        let animate = self.sidebar_open(cx) && !cx.reduce_motion();
+        let scale = crate::ui::motion::speed_scale(cx);
+        let animate = self.sidebar_open(cx) && scale > 0.0;
         let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id()).collect();
         self.sidebar_motion
             .borrow_mut()
-            .observe(&tab_ids, animate, now);
+            .observe(&tab_ids, animate, now, scale);
     }
 
     /// Keeps frames coming while a sidebar gesture owes one, on the same
@@ -1513,7 +1547,6 @@ impl LyrelApp {
         // lands in the same next-frame diff and no event path has to know
         // about motion. Here the frame just begins.
         let now = cx.background_executor().now();
-        let reduce_motion = cx.reduce_motion();
         self.sidebar_motion.borrow_mut().begin_frame(now);
 
         // A reveal whose row is not drawn this frame (folded away, or the tab
@@ -1570,7 +1603,7 @@ impl LyrelApp {
                 !folded,
                 row_count,
                 now,
-                reduce_motion,
+                crate::ui::motion::speed_scale(cx),
             );
             let rows_revealed =
                 disclosure_frame.reveal > 0. || disclosure_frame.rows.iter().any(|&o| o > 0.);
@@ -2290,9 +2323,12 @@ impl LyrelApp {
                                 // spring renders at its target with no frames.
                                 .with_spring(
                                     ("tab-badge-fade", badge_pos),
-                                    gpui_kit::SpringAnimation::new(crate::ui::motion::HINT_FADE)
-                                        .to(if show_badges { 1.0f32 } else { 0.0f32 })
-                                        .from(0.0f32),
+                                    gpui_kit::SpringAnimation::new(crate::ui::motion::spring(
+                                        crate::ui::motion::HINT_FADE,
+                                        cx,
+                                    ))
+                                    .to(if show_badges { 1.0f32 } else { 0.0f32 })
+                                    .from(0.0f32),
                                     |badge, opacity| badge.opacity(opacity),
                                 )
                                 .child(tab_badge_label(badge_pos)),
@@ -2421,8 +2457,11 @@ impl LyrelApp {
                                     )),
                                     slot,
                                 ),
-                                Animation::new(std::time::Duration::from_millis(REORDER_SLIDE_MS))
-                                    .with_easing(ease_out_quint()),
+                                Animation::new(crate::ui::motion::duration_ms(
+                                    REORDER_SLIDE_MS,
+                                    cx,
+                                ))
+                                .with_easing(ease_out_quint()),
                                 move |el, delta| el.top(px(offset * (1. - delta))),
                             )
                             .into_any_element()
@@ -2969,7 +3008,7 @@ impl LyrelApp {
                                 )),
                                 slot,
                             ),
-                            Animation::new(std::time::Duration::from_millis(REORDER_SLIDE_MS))
+                            Animation::new(crate::ui::motion::duration_ms(REORDER_SLIDE_MS, cx))
                                 .with_easing(ease_out_quint()),
                             move |el, delta| el.top(px(offset * (1. - delta))),
                         )
