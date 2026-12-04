@@ -246,7 +246,8 @@ impl SqliteService {
             ));
         }
         let operation = self.operation(view, &handle, cancel, QUERY_SECONDS)?;
-        let columns = browser::columns(&operation.connection, table).map_err(map_error)?;
+        let columns = browser::columns(&operation.connection, table)
+            .map_err(|error| map_view_error(view, &handle, cancel, error))?;
         drop(operation);
         handle
             .columns
@@ -261,7 +262,8 @@ impl SqliteService {
         browser::validate(query, &columns).map_err(map_error)?;
         let handle = self.live_view(view, cancel)?;
         let operation = self.operation(view, &handle, cancel, seconds(query))?;
-        let total = browser::count(&operation.connection, query).map_err(map_error)?;
+        let total = browser::count(&operation.connection, query)
+            .map_err(|error| map_view_error(view, &handle, cancel, error))?;
         Ok(total)
     }
 
@@ -275,7 +277,8 @@ impl SqliteService {
         browser::validate(query, &columns).map_err(map_error)?;
         let handle = self.live_view(view, cancel)?;
         let operation = self.operation(view, &handle, cancel, seconds(query))?;
-        let page = browser::page(&operation.connection, query).map_err(map_error)?;
+        let page = browser::page(&operation.connection, query)
+            .map_err(|error| map_view_error(view, &handle, cancel, error))?;
         Ok(page)
     }
 
@@ -317,7 +320,7 @@ impl SqliteService {
             cell.offset,
             cell.max_bytes,
         )
-        .map_err(map_error)?;
+        .map_err(|error| map_view_error(view, &handle, cancel, error))?;
         Ok(value)
     }
 
@@ -560,6 +563,32 @@ fn has_sidecar(path: &Path, suffix: &str) -> bool {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     std::fs::metadata(PathBuf::from(name)).is_ok()
+}
+
+fn map_view_error(
+    view: u64,
+    handle: &ViewHandle,
+    cancel: &SqliteCancel,
+    error: rusqlite::Error,
+) -> io::Error {
+    // Retiring a view sets `retired` before interrupting its connection. An
+    // uncancelled query interrupted by retirement failed because the view
+    // closed, not because the caller cancelled or timed out the query.
+    if !cancel.is_cancelled()
+        && handle.retired.load(Ordering::Acquire)
+        && matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::OperationInterrupted
+                        | rusqlite::ErrorCode::OperationAborted
+                )
+        )
+    {
+        return stale_view(view);
+    }
+    map_error(error)
 }
 
 fn map_error(error: rusqlite::Error) -> io::Error {

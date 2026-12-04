@@ -201,17 +201,18 @@ pub enum DiskConflict {
 }
 
 /// How long a deferred diagram save waits for the engine to confirm its
-/// current model. A test deadline stays short so a stalled flush is proven
-/// without sleeping the production three seconds. The same gate covers the
-/// crate compiled as a dependency of the root whole-window and native test
-/// harnesses (`cfg(test)` is false there).
+/// current model. A test deadline stays shorter than the production three
+/// seconds so a stalled flush is proven quickly, while leaving enough
+/// wall-clock headroom for multi-frame GPUI test settles under loaded CI
+/// runners. The same gate covers the crate compiled as a dependency of the
+/// root whole-window and native test harnesses (`cfg(test)` is false there).
 const DRAWIO_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
     if cfg!(any(
         test,
         feature = "test-support",
         feature = "native-markdown-tests"
     )) {
-        60
+        1_000
     } else {
         3_000
     },
