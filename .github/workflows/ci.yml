@@ -118,11 +118,31 @@ jobs:
           ' & pid_ps1=$!
           cargo fmt --check & pid_fmt=$!
           bash .github/scripts/check-host-boundary.sh & pid_host=$!
-          if grep -rnE '^\s*///\s*```' src crates >/dev/null 2>&1; then
-            echo "has_doctests=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_doctests=false" >> "$GITHUB_OUTPUT"
-          fi
+          has_doctests="$(node -e '
+            const fs = require("fs"), path = require("path");
+            const nonRust = new Set(["text","plain","ignore","json","toml","yaml","yml","sh","bash","shell","console","markdown","md","mermaid","html","css","xml","diff","sql","ini","csv"]);
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, ent.name);
+                if (ent.isDirectory()) { if (walk(p)) return true; }
+                else if (ent.name.endsWith(".rs")) {
+                  let inFence = false;
+                  for (const line of fs.readFileSync(p, "utf8").split(/\r?\n/)) {
+                    const m = line.match(/^\s*\/\/[\/!]\s*```(.*)$/);
+                    if (!m) continue;
+                    if (inFence) { inFence = false; continue; }
+                    inFence = true;
+                    const tokens = m[1].trim().split(/[\s,]+/).filter(Boolean).map(t => t.toLowerCase());
+                    const isRust = tokens.length === 0 || tokens.some(t => t === "rust" || t === "no_run" || t === "should_panic" || t === "compile_fail" || t.startsWith("edition"));
+                    if (isRust && !tokens.some(t => nonRust.has(t))) return true;
+                  }
+                }
+              }
+              return false;
+            }
+            console.log((walk("src") || walk("crates")) ? "true" : "false");
+          ')"
+          echo "has_doctests=${has_doctests}" >> "$GITHUB_OUTPUT"
           wait $pid_node $pid_sh $pid_ps1 $pid_fmt $pid_host
       - name: Validate workflow syntax
         if: steps.diff.outputs.workflow_changed == 'true'
@@ -362,15 +382,41 @@ jobs:
 
       # native_* 与 cli_e2e 都是 harness=false：进程 main 自己持有原生平台、驱动
       # 真实 daemon，不经过 libtest，所以既不进 nextest，也不做名称筛选。
+      # 沿用与 `Compile desktop tests and fixtures` 完全一致的包与 feature 参数，
+      # 保持 Cargo feature unification 指纹一致，直接复用已编译产物（0 秒重编）。
       - name: Test native Markdown
         if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_md == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
         timeout-minutes: 10
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked -p lyrel --features native-markdown-tests,test-support --target ${{ matrix.target }} --test native_markdown -- --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_markdown -- --nocapture
 
       - name: Test native terminal
         if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_term == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
         timeout-minutes: 10
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked -p lyrel --features native-markdown-tests,test-support --target ${{ matrix.target }} --test native_terminal -- --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_terminal -- --nocapture
 
       - name: Test CLI end-to-end harness
         if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' && steps.desktop_tests_compile.outcome == 'success' }}

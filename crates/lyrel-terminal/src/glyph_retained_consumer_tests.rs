@@ -866,7 +866,10 @@ fn glyph_state_outlives_the_replay_ring_for_a_fresh_production_consumer(cx: &mut
             fresh.read_with(cx, |view, _| {
                 view.cell_geom.is_some()
                     && glyph_presented_row(view, 2).chars().nth(4) == Some('\u{100000}')
-            })
+            }) && {
+                let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
+                !glyph_paths_in_cell(fresh_window, &fresh, cx, cell).is_empty()
+            }
         },
     );
     let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
@@ -1098,7 +1101,10 @@ fn glyph_state_survives_a_producer_that_truly_exits(cx: &mut TestAppContext) {
         fresh.read_with(cx, |view, _| {
             view.cell_geom.is_some()
                 && glyph_presented_row(view, 2).chars().nth(4) == Some('\u{100000}')
-        })
+        }) && {
+            let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
+            !glyph_paths_in_cell(fresh_window, &fresh, cx, cell).is_empty()
+        }
     });
     let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
     let recovered = glyph_paths_in_cell(fresh_window, &fresh, cx, cell);
