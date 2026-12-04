@@ -445,8 +445,8 @@ fn undo_close_split_pane_restores_same_pid_in_original_split_position() {
 #[test]
 fn pending_close_deadline_counts_across_disconnect_and_expiry_kills_and_keeps_history() {
     let instance = Instance::new();
-    // 3-second retention window for deterministic real-clock verification.
-    let _running = instance.start(Some(3_000));
+    // 800ms retention window for deterministic real-clock verification.
+    let _running = instance.start(Some(800));
     let client1 = instance.connect_control("client-1");
 
     let ReplyOk::WorkspaceTree(ws) = client1
@@ -486,9 +486,9 @@ fn pending_close_deadline_counts_across_disconnect_and_expiry_kills_and_keeps_hi
         })
         .unwrap();
 
-    // Disconnect client1 and wait ~1.2s (~40% of TTL).
+    // Disconnect client1 and wait ~300ms (~37% of TTL).
     drop(client1);
-    std::thread::sleep(Duration::from_millis(1_200));
+    std::thread::sleep(Duration::from_millis(300));
 
     // Reconnect client2: daemon kept counting while disconnected.
     let client2 = instance.connect_control("client-2");
@@ -500,14 +500,14 @@ fn pending_close_deadline_counts_across_disconnect_and_expiry_kills_and_keeps_hi
     };
     assert_eq!(mid_list.len(), 1);
     assert!(
-        mid_list[0].remaining_ms < 2_500 && mid_list[0].remaining_ms > 200,
+        mid_list[0].remaining_ms < 700 && mid_list[0].remaining_ms > 50,
         "expected daemon countdown to continue during disconnect, got {}ms",
         mid_list[0].remaining_ms
     );
 
-    // Disconnect client2 and wait past the 3s deadline.
+    // Disconnect client2 and wait past the 800ms deadline.
     drop(client2);
-    std::thread::sleep(Duration::from_millis(2_400));
+    std::thread::sleep(Duration::from_millis(650));
 
     // Reconnect client3 after expiry: no undo offered, process terminated,
     // and closed tab remains reopenable from 24-hour history with saved screen.

@@ -553,3 +553,33 @@ test('main pushes keep the standalone server evidence even for preflight-only ch
   assert.equal(result.production, true);
   assert.equal(result.tier, 'full');
 });
+
+test('PR package selection narrows leaf and mid-layer crates via reverse-dependency DAG', () => {
+  const { selectPackages } = require(script);
+
+  const rootOnly = selectPackages(['src/ui/settings/mod.rs'], { allowNarrow: true });
+  assert.equal(rootOnly.desktop_packages, '-p lyrel');
+  assert.equal(rootOnly.desktop_features, 'lyrel/native-markdown-tests,lyrel/test-support');
+  assert.equal(rootOnly.run_native_md, false);
+  assert.equal(rootOnly.run_native_term, false);
+  assert.equal(rootOnly.run_cli_e2e, false);
+
+  const termChange = selectPackages(['crates/lyrel-terminal/src/view.rs'], { allowNarrow: true });
+  assert.equal(termChange.desktop_packages, '-p lyrel-terminal -p lyrel');
+  assert.equal(termChange.run_native_term, true);
+  assert.equal(termChange.run_native_md, false);
+  assert.equal(termChange.run_cli_e2e, false);
+
+  const coreChange = selectPackages(['crates/lyrel-core/src/lib.rs'], { allowNarrow: true });
+  assert.equal(coreChange.desktop_packages, '--workspace');
+  assert.equal(coreChange.desktop_features, 'native-markdown-tests,test-support');
+  assert.equal(coreChange.run_native_md, true);
+  assert.equal(coreChange.run_native_term, true);
+  assert.equal(coreChange.run_cli_e2e, true);
+
+  const manifestChange = selectPackages(['Cargo.toml'], { allowNarrow: true });
+  assert.equal(manifestChange.desktop_packages, '--workspace');
+
+  const mainPush = selectPackages(['src/ui/settings/mod.rs'], { allowNarrow: false });
+  assert.equal(mainPush.desktop_packages, '--workspace');
+});

@@ -568,6 +568,12 @@ fn glyph_held_picture_survives_equal_area_resize_contention_and_ordered_size(
         "an equal-area resize must not repaint the captured registration"
     );
 
+    // Hold assertions above are complete; restore `sync_update_started` to
+    // `now` BEFORE sending Size so the reader wakes on Size and schedules
+    // the real 150ms safety timeout instead of sleeping 60s.
+    view.read_with(cx, |view, _| {
+        view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
+    });
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 96,
         rows: 20,

@@ -2411,6 +2411,13 @@ fn synchronized_resize_consumer(cx: &mut TestAppContext, finish_before_size: Opt
                 "pending resize must retain one coherent committed picture"
             );
         });
+    } else {
+        // Hold assertions above are complete; restore the start timestamp to
+        // `now` so the real 150ms synchronized-update safety timeout fires
+        // after the ordered Size instead of sleeping for 30s.
+        view.read_with(cx, |view, _| {
+            view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
+        });
     }
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 96,
@@ -2801,6 +2808,12 @@ fn synchronized_relink_first_hold_uses_new_empty_surface_geometry(cx: &mut TestA
             sync_presented_row(view, 0).trim().is_empty(),
             "no previous picture exists on the new link"
         );
+    });
+    // Hold assertions above are complete; restore `sync_update_started` to
+    // `now` so the real 150ms safety timeout releases the hold after Size
+    // instead of waiting 30s.
+    view.read_with(cx, |view, _| {
+        view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
     });
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 40,

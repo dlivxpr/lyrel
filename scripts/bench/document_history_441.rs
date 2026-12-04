@@ -14,34 +14,43 @@ pub struct Site {
 
 pub struct Fixture {
     pub original: Vec<u8>,
-    pub sites: [Site; STEPS],
+    pub sites: Vec<Site>,
 }
 
 impl Fixture {
+    #[allow(dead_code)]
     pub fn new() -> Self {
-        let mut original = Vec::with_capacity(SIZE);
+        Self::with_params(SIZE, STEPS)
+    }
+
+    pub fn with_params(size: usize, steps: usize) -> Self {
+        let mut original = Vec::with_capacity(size);
         original.extend_from_slice(BOM);
         original.extend_from_slice("A🎉Z\r\n".as_bytes());
         let mut cr_count = 1;
-        let sites = std::array::from_fn(|step| {
-            let disk = original.len();
-            let source = disk - BOM.len() - cr_count;
-            original.extend_from_slice(format!("a row {:03}", step + 1).as_bytes());
-            if step % 2 == 0 {
-                original.push(b'\r');
-                cr_count += 1;
-            }
-            original.push(b'\n');
-            Site { source, disk }
-        });
+        let sites: Vec<Site> = (0..steps)
+            .map(|step| {
+                let disk = original.len();
+                let source = disk - BOM.len() - cr_count;
+                original.extend_from_slice(format!("a row {:03}", step + 1).as_bytes());
+                if step % 2 == 0 {
+                    original.push(b'\r');
+                    cr_count += 1;
+                }
+                original.push(b'\n');
+                Site { source, disk }
+            })
+            .collect();
         original.push(b'\n');
         let filler =
             b"The workspace records a consistent sequence of edits across a long document.\r\n\n";
-        while original.len() + filler.len() < SIZE {
+        while original.len() + filler.len() < size {
             original.extend_from_slice(filler);
         }
         // End with an unterminated non-blank line.
-        original.resize(SIZE, b'z');
+        if original.len() < size {
+            original.resize(size, b'z');
+        }
         Self { original, sites }
     }
 
@@ -58,13 +67,13 @@ impl Fixture {
         let start = self.sites[0].disk;
         expected.splice(
             start..start,
-            std::iter::repeat_n(INPUT.as_bytes()[0], STEPS),
+            std::iter::repeat_n(INPUT.as_bytes()[0], self.sites.len()),
         );
         expected
     }
 
     pub fn ime(&self) -> Vec<u8> {
-        let mut expected = self.replacements(STEPS);
+        let mut expected = self.replacements(self.sites.len());
         let start = BOM.len() + 1;
         expected.splice(start..start + "🎉".len(), IME_COMMIT.bytes());
         expected

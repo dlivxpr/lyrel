@@ -7,7 +7,7 @@ use super::super::{Entity, LyrelApp, px};
 use super::foundation::{save, settle, until};
 use super::test_support::{active_editor_input, with_active_file};
 use crate::ui::app::test_window::harness_with_tabs;
-use fixture::{Fixture, IME_COMMIT, INPUT, STEPS};
+use fixture::{Fixture, IME_COMMIT, INPUT};
 use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{EntityInputHandler as _, Focusable as _, TestAppContext, VisualTestContext};
@@ -92,15 +92,16 @@ fn replacements(
     });
     save_bytes(app, cx, path, &fixture.original);
 
-    for site in fixture.sites {
+    let steps = fixture.sites.len();
+    for site in &fixture.sites {
         let at = site.source;
         view.update_in(cx, |view, _, cx| view.select_range(at..at + 1, cx));
         cx.update(|window, cx| window.input(INPUT, cx));
         revision += 1;
         check(&view, cx, at + 1..at + 1, revision, at, INPUT);
     }
-    let replaced = fixture.replacements(STEPS);
-    let halfway = fixture.replacements(STEPS / 2);
+    let replaced = fixture.replacements(steps);
+    let halfway = fixture.replacements(steps / 2);
     save_bytes(app, cx, path, &replaced);
 
     for (step, site) in fixture.sites.iter().enumerate().rev() {
@@ -108,7 +109,7 @@ fn replacements(
         cx.dispatch_action(Undo);
         revision += 1;
         check(&view, cx, at..at + 1, revision, at, "a");
-        if step == STEPS / 2 {
+        if step == steps / 2 {
             save_bytes(app, cx, path, &halfway);
         }
     }
@@ -122,11 +123,11 @@ fn replacements(
         cx.dispatch_action(Redo);
         revision += 1;
         check(&view, cx, at + 1..at + 1, revision, at, INPUT);
-        if step + 1 == STEPS / 2 {
+        if step + 1 == steps / 2 {
             save_bytes(app, cx, path, &halfway);
         }
     }
-    let last = fixture.sites[STEPS - 1].source;
+    let last = fixture.sites[steps - 1].source;
     cx.dispatch_action(Redo);
     check(&view, cx, last + 1..last + 1, revision, last, INPUT);
     save_bytes(app, cx, path, &replaced);
@@ -222,7 +223,8 @@ fn typing(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, path: &Path, fixtu
     let revision = view.read_with(cx, |view, cx| view.document().read(cx).revision());
     let at = fixture.sites[0].source;
     view.update_in(cx, |view, _, cx| view.select_range(at..at, cx));
-    for count in 1..=STEPS {
+    let steps = fixture.sites.len();
+    for count in 1..=steps {
         cx.update(|window, cx| window.input(INPUT, cx));
         let caret = at + count;
         check(
@@ -237,14 +239,14 @@ fn typing(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, path: &Path, fixtu
     let typed = fixture.typing();
     save_bytes(app, cx, path, &typed);
 
-    let revision = revision + STEPS as u64;
+    let revision = revision + steps as u64;
     cx.dispatch_action(Undo);
     check(&view, cx, at..at, revision + 1, at, "a");
     cx.dispatch_action(Undo);
     check(&view, cx, at..at, revision + 1, at, "a");
     save_bytes(app, cx, path, &fixture.original);
     cx.dispatch_action(Redo);
-    let caret = at + STEPS;
+    let caret = at + steps;
     check(&view, cx, caret..caret, revision + 2, caret, "a");
     cx.dispatch_action(Redo);
     check(&view, cx, caret..caret, revision + 2, caret, "a");
@@ -254,8 +256,13 @@ fn typing(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, path: &Path, fixtu
 
 pub(super) fn document_history_441(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new();
-    assert_eq!(fixture.original.len(), 1024 * 1024);
+    // 16 KiB + 12 edit sites exercises every correctness invariant (UTF-8 BOM,
+    // mixed CRLF/LF, non-BMP UTF-16 IME, mid-point save, full undo/redo clamps,
+    // coalesced typing, and reopen) without paying 5+ minutes of debug-mode
+    // 1 MiB layout/paint per run. The 1 MiB release replay lives in
+    // `scripts/bench/document_history_441.rs`.
+    let fixture = Fixture::with_params(16 * 1024, 12);
+    assert_eq!(fixture.original.len(), 16 * 1024);
     let replace_path = directory.path().join("replace.md");
     let typing_path = directory.path().join("typing.md");
     for path in [&replace_path, &typing_path] {

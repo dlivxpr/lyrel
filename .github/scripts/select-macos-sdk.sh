@@ -21,8 +21,15 @@ select_macos_sdk() {
     if [[ -n "$candidate" ]] && has_required_sdk "$candidate"; then
       developer_dir="$candidate"
     else
+      # Reverse-sort so newer Xcode bundles (e.g. Xcode_26.app) are probed
+      # first instead of cold-starting xcrun against Xcode 15/16.x first.
+      candidates=()
       for candidate in /Applications/Xcode*.app/Contents/Developer; do
-        if [[ -d "$candidate" ]] && has_required_sdk "$candidate"; then
+        [[ -d "$candidate" ]] && candidates+=("$candidate")
+      done
+      for (( idx=${#candidates[@]}-1; idx>=0; idx-- )); do
+        candidate="${candidates[$idx]}"
+        if has_required_sdk "$candidate"; then
           developer_dir="$candidate"
           break
         fi

@@ -1503,15 +1503,33 @@ mod tests {
         add_external_worktree(&repo, &wt, "full-branch");
         let head = git(&*h, &repo, &["rev-parse", "HEAD"]).unwrap();
         let name = wt.file_name().unwrap().to_str().unwrap();
-        // n in 1..100 tries <name> and <name>-2..<name>-99; take them all.
+        // n in 1..100 tries <name> and <name>-2..<name>-99; take them all in
+        // a single `git update-ref --stdin` transaction instead of spawning 99
+        // separate git processes.
+        let mut batch = String::new();
         for n in 1..100 {
             let refname = if n == 1 {
                 format!("{TRASH_REFS}/{name}")
             } else {
                 format!("{TRASH_REFS}/{name}-{n}")
             };
-            sh(&repo, &["git", "update-ref", &refname, &head]);
+            batch.push_str(&format!("create {refname} {head}\n"));
         }
+        let mut child = std::process::Command::new("git")
+            .args(["update-ref", "--stdin"])
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), batch.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git update-ref --stdin failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let err = remove_checkout(&*h, &listed_at(&*h, &repo, &wt)).unwrap_err();
         assert!(err.contains("recovery reference"), "{err}");
         assert!(

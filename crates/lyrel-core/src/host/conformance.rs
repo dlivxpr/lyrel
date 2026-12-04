@@ -1680,8 +1680,18 @@ pub fn sqlite_schema_pages_and_typed_values(h: &dyn Host, sb: &dyn Sandbox) {
     loop {
         match h.sqlite_page(opened.view, &query, &cancel) {
             Err(error) if is_stale_view(&error) => break,
+            // Over remote stdio, `sqlite_close` can race with an in-flight
+            // `sqlite_page` and interrupt it before the view table entry is
+            // gone; retry until the closed view reports stale.
+            Err(error)
+                if (error.kind() == io::ErrorKind::Interrupted
+                    || error.to_string().contains("interrupted"))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Ok(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Ok(_) => panic!("the closed read view still answered a page"),
             Err(error) => panic!("unexpected error after close: {error}"),
