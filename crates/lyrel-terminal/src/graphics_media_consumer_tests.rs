@@ -169,15 +169,18 @@ fn graphics_consumer_owned_media_large_regions_and_uniform_failures(cx: &mut Tes
             );
             view.read_with(cx, |view, _| view.terminal.write(request.into_bytes()));
             let marker = format!("KITTY_DONE_{serial};");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !view.read_with(cx, |view, _| view.title == marker) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "media refusal stalled terminal: serial={serial}, medium={medium}, name={name:?}, O={region_offset}, S={region_size}, q={quiet}; output={:?}",
-                    view.read_with(cx, |view, _| view.scrollback_text())
-                );
-                graphics_consumer_progress(cx);
-            }
+            graphics_wait_title(
+                &view,
+                cx,
+                &marker,
+                std::time::Duration::from_secs(30),
+                |cx| {
+                    format!(
+                        "media refusal stalled terminal: serial={serial}, medium={medium}, name={name:?}, O={region_offset}, S={region_size}, q={quiet}; output={:?}",
+                        view.read_with(cx, |view, _| view.scrollback_text())
+                    )
+                },
+            );
             let (text, _) = graphics_recovery_collect(observer, serial);
             if quiet != 2 {
                 let expected = hex(b"\x1b_Gi=146,p=9;EBADF:Failed to read image file\x1b\\");

@@ -568,6 +568,12 @@ fn glyph_held_picture_survives_equal_area_resize_contention_and_ordered_size(
         "an equal-area resize must not repaint the captured registration"
     );
 
+    // Hold assertions above are complete; restore `sync_update_started` to
+    // `now` BEFORE sending Size so the reader wakes on Size and schedules
+    // the real 150ms safety timeout instead of sleeping 60s.
+    view.read_with(cx, |view, _| {
+        view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
+    });
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 96,
         rows: 20,
@@ -860,7 +866,10 @@ fn glyph_state_outlives_the_replay_ring_for_a_fresh_production_consumer(cx: &mut
             fresh.read_with(cx, |view, _| {
                 view.cell_geom.is_some()
                     && glyph_presented_row(view, 2).chars().nth(4) == Some('\u{100000}')
-            })
+            }) && {
+                let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
+                !glyph_paths_in_cell(fresh_window, &fresh, cx, cell).is_empty()
+            }
         },
     );
     let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
@@ -1092,7 +1101,10 @@ fn glyph_state_survives_a_producer_that_truly_exits(cx: &mut TestAppContext) {
         fresh.read_with(cx, |view, _| {
             view.cell_geom.is_some()
                 && glyph_presented_row(view, 2).chars().nth(4) == Some('\u{100000}')
-        })
+        }) && {
+            let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
+            !glyph_paths_in_cell(fresh_window, &fresh, cx, cell).is_empty()
+        }
     });
     let cell = glyph_cell_bounds(fresh_window, &fresh, cx, 2, 4);
     let recovered = glyph_paths_in_cell(fresh_window, &fresh, cx, cell);

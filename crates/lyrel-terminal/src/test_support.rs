@@ -67,6 +67,15 @@ pub fn graphics_wait_fixture(
         }) {
             break;
         }
+        // Once the OSC 2 marker has arrived from the PTY and is queued in
+        // `pending_title`, advance the test virtual clock directly past
+        // `TITLE_SETTLE` (400ms) instead of sleeping 80 × 5ms in real time.
+        if view.read_with(cx, |view, _| view.pending_title() == Some(marker.as_str())) {
+            cx.executor()
+                .advance_clock(crate::view::notices::TITLE_SETTLE);
+            cx.run_until_parked();
+            continue;
+        }
         assert!(
             !view.read_with(cx, |view, _| view.terminal.child_exited()),
             "PTY sender exited before serial {serial}; Input bytes={input_bytes}; output={}",
@@ -90,6 +99,29 @@ pub fn graphics_wait_fixture(
         // The PTY acknowledgement is reader state. Production notifications
         // drive redraws, and paint assertions request frames separately.
         pump_graphics_consumer(cx);
+    }
+}
+
+/// Wait for `view.title == marker` while advancing the virtual clock past
+/// `TITLE_SETTLE` as soon as the OSC 2 title arrives in `pending_title`.
+#[track_caller]
+pub fn graphics_wait_title(
+    view: &Entity<TerminalView>,
+    cx: &mut TestAppContext,
+    marker: &str,
+    timeout: std::time::Duration,
+    mut diagnostics: impl FnMut(&mut TestAppContext) -> String,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !view.read_with(cx, |view, _| view.title == marker) {
+        if view.read_with(cx, |view, _| view.pending_title() == Some(marker)) {
+            cx.executor()
+                .advance_clock(crate::view::notices::TITLE_SETTLE);
+            cx.run_until_parked();
+            continue;
+        }
+        assert!(std::time::Instant::now() < deadline, "{}", diagnostics(cx));
+        graphics_consumer_progress(cx);
     }
 }
 
@@ -204,7 +236,7 @@ fn pump_graphics_consumer(cx: &mut TestAppContext) {
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(5));
     cx.run_until_parked();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
 pub fn graphics_recovery_wait(

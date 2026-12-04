@@ -1026,6 +1026,13 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The title waiting for the settle timer — `Some` between the OSC 2
+    /// arriving from the PTY and the virtual/wall-clock `TITLE_SETTLE` firing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_title(&self) -> Option<&str> {
+        self.pending_title.as_deref()
+    }
+
     /// Sets how opaque the pane wants this terminal painted; the pane leaf
     /// calls this every frame while rendering, and the terminal element
     /// blends its colours toward the window background during paint (see

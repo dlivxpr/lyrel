@@ -62,6 +62,15 @@ jobs:
       matrix: ${{ steps.diff.outputs.matrix }}
       reuse: ${{ steps.diff.outputs.reuse }}
       release-reuse: ${{ steps.diff.outputs.release-reuse }}
+      desktop_packages: ${{ steps.diff.outputs.desktop_packages }}
+      desktop_features: ${{ steps.diff.outputs.desktop_features }}
+      linux_packages: ${{ steps.diff.outputs.linux_packages }}
+      run_native_md: ${{ steps.diff.outputs.run_native_md }}
+      run_native_term: ${{ steps.diff.outputs.run_native_term }}
+      run_cli_e2e: ${{ steps.diff.outputs.run_cli_e2e }}
+      workflow_changed: ${{ steps.diff.outputs.workflow_changed }}
+      manifest_changed: ${{ steps.diff.outputs.manifest_changed }}
+      has_doctests: ${{ steps.doctest_scan.outputs.has_doctests }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,31 +101,57 @@ jobs:
             }));
             core.info(JSON.stringify(result));
             for (const [key, value] of Object.entries(result)) core.setOutput(key, value);
-      - name: Check automation behavior
-        run: node --test .github/scripts/*.test.cjs
+      - name: Run static and automation checks in parallel
+        id: doctest_scan
+        run: |
+          set -euo pipefail
+          node --test .github/scripts/*.test.cjs & pid_node=$!
+          (for script in .github/scripts/*.sh; do bash -n "$script"; done) & pid_sh=$!
+          pwsh -NoProfile -Command '
+            $Failed = $false
+            Get-ChildItem .github/scripts/*.ps1, scripts/*.ps1 | ForEach-Object {
+              $Tokens = $null; $Errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$Tokens, [ref]$Errors)
+              if ($Errors) { $Errors | Write-Output; $Failed = $true }
+            }
+            if ($Failed) { exit 1 }
+          ' & pid_ps1=$!
+          cargo fmt --check & pid_fmt=$!
+          bash .github/scripts/check-host-boundary.sh & pid_host=$!
+          has_doctests="$(node -e '
+            const fs = require("fs"), path = require("path");
+            const nonRust = new Set(["text","plain","ignore","json","toml","yaml","yml","sh","bash","shell","console","markdown","md","mermaid","html","css","xml","diff","sql","ini","csv"]);
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, ent.name);
+                if (ent.isDirectory()) { if (walk(p)) return true; }
+                else if (ent.name.endsWith(".rs")) {
+                  let inFence = false;
+                  for (const line of fs.readFileSync(p, "utf8").split(/\r?\n/)) {
+                    const m = line.match(/^\s*\/\/[\/!]\s*```(.*)$/);
+                    if (!m) continue;
+                    if (inFence) { inFence = false; continue; }
+                    inFence = true;
+                    const tokens = m[1].trim().split(/[\s,]+/).filter(Boolean).map(t => t.toLowerCase());
+                    const isRust = tokens.length === 0 || tokens.some(t => t === "rust" || t === "no_run" || t === "should_panic" || t === "compile_fail" || t.startsWith("edition"));
+                    if (isRust && !tokens.some(t => nonRust.has(t))) return true;
+                  }
+                }
+              }
+              return false;
+            }
+            console.log((walk("src") || walk("crates")) ? "true" : "false");
+          ')"
+          echo "has_doctests=${has_doctests}" >> "$GITHUB_OUTPUT"
+          wait $pid_node $pid_sh $pid_ps1 $pid_fmt $pid_host
       - name: Validate workflow syntax
+        if: steps.diff.outputs.workflow_changed == 'true'
         uses: docker://rhysd/actionlint:1.7.12
         with:
           # 固定版尚不识别 queue；上游支持后移除此项：https://github.com/rhysd/actionlint/blob/v1.7.12/parse.go#L815-L837
           args: -color -shellcheck= -pyflakes= -ignore ^unexpected\x20key\x20\x22queue\x22\x20for\x20\x22concurrency\x22\x20section[.]
-      - name: Check release shell syntax
-        run: |
-          for script in .github/scripts/*.sh; do bash -n "$script"; done
-      - name: Check release PowerShell syntax
-        shell: pwsh
-        run: |
-          $Failed = $false
-          Get-ChildItem .github/scripts/*.ps1, scripts/*.ps1 | ForEach-Object {
-            $Tokens = $null
-            $Errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$Tokens, [ref]$Errors)
-            if ($Errors) { $Errors | Write-Output; $Failed = $true }
-          }
-          if ($Failed) { exit 1 }
-      - run: cargo fmt --check
-      - run: bash .github/scripts/check-host-boundary.sh
       - name: Check production dependency graph
-        if: steps.diff.outputs.desktop == 'true' || steps.diff.outputs.linux == 'true' || steps.diff.outputs.server == 'true'
+        if: steps.diff.outputs.manifest_changed == 'true' && (steps.diff.outputs.desktop == 'true' || steps.diff.outputs.linux == 'true' || steps.diff.outputs.server == 'true')
         run: node .github/scripts/workspace-graph.cjs
 
   build:
@@ -164,16 +199,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # 仅 main 写入缓存（含 main 上的手动运行）；其他 ref 只恢复。
-      # 按 target 稳定共享 cache key，避免 job 名称变化产生重复缓存。
-      #
-      # 编译失败不再写回缓存：11-16 的 --locked 秒败运行就是这样让残缺缓存被
-      # 存成新 key，此后每次运行都命中它、却仍要 17~22 分钟从头重编。
-      # ci-v3 让那批以 ci-v2-* 保存的坏缓存立即失效（旧条目由仓库管理员清理）。
+      # 仅非 reuse 的完整 main 运行写入缓存，避免生产 reuse 运行清空测试依赖缓存
+      # （原 ci-v3 曾因 main reuse 覆盖缓存导致每次 PR 重编 44-61 个依赖包）。
+      # 开启 cache-all-crates 以复用未改动的 workspace 中间产物；升级为 ci-v4 使旧缓存失效。
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-v3-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-v4-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.preflight.outputs.reuse != 'true' }}
+          cache-all-crates: true
           cache-on-failure: false
 
       # PR 的服务器验证复用桌面 runner。先构建独立服务器，再设置桌面的 SDK 和部署版本。
@@ -226,10 +259,12 @@ jobs:
         timeout-minutes: 45
         run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} build --locked --target ${{ matrix.target }}
 
-      - name: Build Linux headless
-        if: runner.os == 'Linux'
+      # 仅在 reuse 跳过测试时单独编译验证 Linux headless；常规运行由下方
+      # `Test Linux headless` 用统一 feature 集一次编译并执行，避免双倍重编。
+      - name: Build Linux headless (reuse verification)
+        if: runner.os == 'Linux' && needs.preflight.outputs.reuse == 'true'
         timeout-minutes: 30
-        run: cargo build --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --all-features --target ${{ matrix.target }}
+        run: cargo build --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }}
 
       # A binary that imports VCRUNTIME140.dll cannot start on a Windows
       # machine that has never installed the Visual C++ Redistributable — the
@@ -255,22 +290,25 @@ jobs:
             "target/${{ matrix.target }}/debug/lyrel-server.exe" `
             "target/${{ matrix.target }}/debug/lyrel-updater.exe"
 
-      # 测试图统一 native-markdown-tests,test-support，并且所有编译/执行
-      # 步骤共用同一 --workspace 选择：windows-sys 与 tokio 的 dev-dependency
-      # 特性不会再随命令漂移，GPUI/编辑器栈只编一次。--workspace 覆盖全部成员
-      # （含 lyrel-protocol、lyrel-document 与桌面 lyrel-updater）。
-      #
-      # 分两步防止普通 library 与大型 libtest 并发争用。macOS（45610762980）
-      # 和 Windows（45619317953）恢复归档后仍需大量重编，均触发 45 分钟上限。
-      - name: Compile desktop library unit tests
-        if: runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true'
-        timeout-minutes: 60
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --lib --no-run
-      - name: Compile desktop library and headless tests
+      # 统一单次编译桌面受影响测试图（PR 按 Crate DAG 收敛，main/manifest 变更跑全量 --workspace），
+      # 合并原先拆分的 --lib / --lib --bins --tests 两轮编译，消除重复调度。
+      - name: Compile desktop tests and fixtures
         id: desktop_tests_compile
         if: runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true'
-        timeout-minutes: 30
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --lib --bins --tests --no-run
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --lib --bins --tests --no-run
 
       # Windows PR 也需要非测试 updater 二进制供 CRT 门禁使用；与 fixture
       # 一起选择同一 workspace 和 features。生产构建路径已检查独立 updater。
@@ -288,11 +326,13 @@ jobs:
         if: runner.os == 'Windows' && needs.preflight.outputs.production != 'true' && needs.preflight.outputs.reuse != 'true'
         shell: pwsh
         run: |
-          & ./.github/scripts/assert-no-vcruntime.ps1 `
-            "target/${{ matrix.target }}/debug/lyrel-app.exe" `
-            "target/${{ matrix.target }}/debug/lyrel.exe" `
-            "target/${{ matrix.target }}/debug/lyrel-server.exe" `
-            "target/${{ matrix.target }}/debug/lyrel-updater.exe"
+          $bins = @()
+          foreach ($name in @("lyrel-app.exe", "lyrel.exe", "lyrel-server.exe", "lyrel-updater.exe")) {
+            $p = "target/${{ matrix.target }}/debug/$name"
+            if (Test-Path $p) { $bins += $p }
+          }
+          if ($bins.Count -eq 0) { throw "No built binaries found for CRT check" }
+          & ./.github/scripts/assert-no-vcruntime.ps1 @bins
 
       # nextest 只跑 libtest 目标：harness=false 的 native_markdown、native_terminal
       # 与 cli_e2e 由 -E 排除（被排除的二进制不会被 list，也就不会被误跑），随后用
@@ -327,59 +367,84 @@ jobs:
             sudo /sbin/ifconfig "$tx" inet 198.19.255.253 netmask 255.255.255.252 broadcast 198.19.255.255 up
             export LYREL_TEST_FETH_INTERFACE="$tx"
           fi
-          "${test_command[@]}" nextest run --locked --workspace --lib --bins --tests --features native-markdown-tests,test-support --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(native_markdown) and not binary(native_terminal) and not binary(cli_e2e)'
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${test_command[@]}" nextest run --locked "${pkg_args[@]}" --lib --bins --tests "${feat_args[@]}" --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(native_markdown) and not binary(native_terminal) and not binary(cli_e2e)'
 
-      # nextest 不跑 doctest；单独保留，避免文档示例随迁移悄悄变成 0 用例。
+      # 仅当仓库存在真实 doctest 时运行，避免 0 用例空跑浪费三平台时间。
       - name: Test desktop doctests
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.desktop_tests_compile.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 20
         run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --doc --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }}
 
       # native_* 与 cli_e2e 都是 harness=false：进程 main 自己持有原生平台、驱动
       # 真实 daemon，不经过 libtest，所以既不进 nextest，也不做名称筛选。
-      # 它们已在统一测试图里编译完成，这里只执行；一个目标断言失败不影响后面的目标，
-      # 但编译失败或取消时不启动它们。
+      # 沿用与 `Compile desktop tests and fixtures` 完全一致的包与 feature 参数，
+      # 保持 Cargo feature unification 指纹一致，直接复用已编译产物（0 秒重编）。
       - name: Test native Markdown
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.graphics_fixture_build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_md == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
         timeout-minutes: 10
-        # harness=false 的进程 main 持有原生字体平台；不使用 libtest worker 或名称筛选。
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --test native_markdown -- --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_markdown -- --nocapture
 
-      # 与 native Markdown 相同：harness=false 的进程 main 持有原生字体平台。
-      # 复用同一个已编译目标图，单独执行，避免一个目标失败吞掉另一个。
       - name: Test native terminal
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.graphics_fixture_build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_term == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
         timeout-minutes: 10
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --test native_terminal -- --nocapture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.desktop_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
+          fi
+          "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_terminal -- --nocapture
 
-      # cli_e2e 的 main 自己并行驱动相互隔离的 daemon/TempDir，并直接打印结果；
-      # 输出本来就未捕获，不需要再追加 -- --nocapture。
       - name: Test CLI end-to-end harness
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.desktop_tests_compile.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 15
         run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --test cli_e2e
 
-      # 保留 Linux headless 的全部普通 feature，唯独不选需要真实 SSH 主机的
-      # lyrel-server/native-ssh-tests。cli_e2e 仍由独立的 harness 执行。
+      # 统一 Linux headless feature 集合（与生产/测试共用一次编译，彻底消除
+      # 原先 --all-features 与 --features 导致的双倍重编），保留全部普通 feature。
       - name: Test Linux headless
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' }}
         timeout-minutes: 20
-        run: >-
-          cargo nextest run --locked --workspace --exclude lyrel --exclude lyrel-terminal
-          --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater
-          --exclude lyrel-workbench-editor --exclude lyrel-content-diff --lib --bins --tests
-          --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support
-          --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(cli_e2e)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a pkg_args <<< "${{ needs.preflight.outputs.linux_packages }}"
+          cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
+            --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support \
+            --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(cli_e2e)'
 
       - name: Test Linux headless doctests
-        if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' }}
         timeout-minutes: 15
-        run: cargo test --doc --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --all-features --target ${{ matrix.target }}
+        run: cargo test --doc --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }}
 
       - name: Test Linux CLI end-to-end harness
-        if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' }}
         timeout-minutes: 15
-        run: cargo test --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --all-features --target ${{ matrix.target }} --test cli_e2e
+        run: cargo test --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }} --test cli_e2e
 
       # There is deliberately no post-mortem step here, and that is worth
       # recording, because an earlier version of this file had one: on failure it

@@ -758,7 +758,18 @@ fn negotiated_event_types_reach_the_production_input_route(cx: &mut TestAppConte
         {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if window
+            .update(cx, |view, _, _| {
+                view.pending_title() == Some("EVENT_TYPES_READY")
+            })
+            .unwrap()
+        {
+            cx.executor()
+                .advance_clock(lyrel_terminal::view::notices::TITLE_SETTLE);
+            cx.run_until_parked();
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     window
         .update(cx, |view, window, cx| {
@@ -813,7 +824,16 @@ fn keyboard_output_ready(
         if window.update(cx, |view, _, _| view.title == title).unwrap() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if window
+            .update(cx, |view, _, _| view.pending_title() == Some(title))
+            .unwrap()
+        {
+            cx.executor()
+                .advance_clock(lyrel_terminal::view::notices::TITLE_SETTLE);
+            cx.run_until_parked();
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     panic!("keyboard output did not reach {title}");
 }

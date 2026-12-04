@@ -308,6 +308,83 @@ function isServerInput(file) {
     file === '.github/scripts/build-macos-server.sh';
 }
 
+// Workspace reverse-dependency closure (sound over Rust's crate DAG).
+// Any file outside a single crate's `src/` or `tests/` falls back to full
+// `--workspace` so manifest/shared-input changes never skip downstream tests.
+const REVERSE_DEPS = {
+  'lyrel': ['lyrel'],
+  'lyrel-updater': ['lyrel-updater', 'lyrel'],
+  'lyrel-terminal': ['lyrel-terminal', 'lyrel'],
+  'lyrel-workbench-editor': ['lyrel-workbench-editor', 'lyrel'],
+  'lyrel-markdown-editor': ['lyrel-markdown-editor', 'lyrel-workbench-editor', 'lyrel'],
+  'lyrel-content-diff': ['lyrel-content-diff', 'lyrel'],
+  'lyrel-ui-base': ['lyrel-ui-base', 'lyrel-terminal', 'lyrel-workbench-editor', 'lyrel'],
+  'lyrel-document': ['lyrel-document', 'lyrel-markdown-editor', 'lyrel-workbench-editor', 'lyrel-content-diff', 'lyrel'],
+  'lyrel-insights': ['lyrel-insights', 'lyrel'],
+  'lyrel-cli': ['lyrel-cli'],
+  'lyrel-server': ['lyrel-server', 'lyrel-cli'],
+};
+const HEADLESS_CRATES = new Set([
+  'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
+  'lyrel-document', 'lyrel-insights', 'lyrel-test-support',
+]);
+const FULL_LINUX_EXCLUDE =
+  '--workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor ' +
+  '--exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff';
+
+function crateForFile(file) {
+  if (file.startsWith('src/') || file.startsWith('assets/icons/') ||
+      file.startsWith('assets/drawio/') || file.startsWith('assets/themes/')) {
+    return 'lyrel';
+  }
+  const m = /^crates\/([\w-]+)\/(?:src|tests)\//.exec(file);
+  if (m && Object.hasOwn(REVERSE_DEPS, m[1])) return m[1];
+  return null;
+}
+
+function selectPackages(files, { allowNarrow }) {
+  const full = {
+    desktop_packages: '--workspace',
+    desktop_features: 'native-markdown-tests,test-support',
+    linux_packages: FULL_LINUX_EXCLUDE,
+    run_native_md: true,
+    run_native_term: true,
+    run_cli_e2e: true,
+  };
+  if (!allowNarrow || !Array.isArray(files) || files.length === 0) return full;
+  const affected = new Set();
+  for (const file of files) {
+    if (isPreflightOnly(file) || releaseOnly.has(file)) continue;
+    const crate = crateForFile(file);
+    if (!crate) return full;
+    for (const dep of REVERSE_DEPS[crate]) affected.add(dep);
+  }
+  if (affected.size === 0) return full;
+  const desktopList = [...affected];
+  const linuxList = desktopList.filter(name => HEADLESS_CRATES.has(name));
+  const hasLyrel = affected.has('lyrel');
+  // Keep the exact same feature unification as `--workspace --features native-markdown-tests,test-support`
+  // when `lyrel` is selected so Swatinem/rust-cache hits 100% of compiled dependencies.
+  const desktop_features = hasLyrel
+    ? 'lyrel/native-markdown-tests,lyrel/test-support'
+    : '';
+  return {
+    desktop_packages: desktopList.map(name => `-p ${name}`).join(' '),
+    desktop_features,
+    linux_packages: linuxList.length ? linuxList.map(name => `-p ${name}`).join(' ') : FULL_LINUX_EXCLUDE,
+    run_native_md: hasLyrel && (
+      files.some(f => f.startsWith('src/ui/code_editor/') || f.startsWith('crates/lyrel-markdown-editor/') ||
+        f.startsWith('crates/lyrel-workbench-editor/') || f.startsWith('crates/lyrel-document/') ||
+        f.startsWith('crates/lyrel-ui-base/') || f.startsWith('src/ui/app/'))
+    ),
+    run_native_term: hasLyrel && (
+      files.some(f => f.startsWith('src/terminal') || f.startsWith('crates/lyrel-terminal/') ||
+        f.startsWith('crates/lyrel-ui-base/') || f.startsWith('src/ui/app/'))
+    ),
+    run_cli_e2e: affected.has('lyrel-cli') || affected.has('lyrel-server'),
+  };
+}
+
 function classify(files) {
   const scopes = { ...NONE };
   if (files.length === 0) return { ...FULL };
@@ -376,6 +453,8 @@ async function classifyEvent(env) {
   let heavy_key = '';
   let version_parent = '';
   let scopes;
+  let files = [];
+  let conservative = false;
   try {
     if (dispatch) {
       const after = checkoutSha(env);
@@ -392,13 +471,15 @@ async function classifyEvent(env) {
           'Retry failed PR CI jobs with node scripts/rerun-failed-ci.cjs <run-id>.');
       } else if (decision.packaging) {
         scopes = { ...FULL };
+        conservative = true;
       } else {
-        scopes = classify(changedFiles(env, event, after));
+        files = changedFiles(env, event, after);
+        scopes = classify(files);
         if (!scopes.server) tier = 'fast';
       }
     } else {
       if (decision.invalid) throw new Error('event contains an unknown label');
-      const files = changedFiles(env, event);
+      files = changedFiles(env, event);
       scopes = decision.skip ? { ...NONE } : classify(files);
       if (mainPush) version_parent = versionParent(event, files);
       if (pr && !decision.skip) {
@@ -411,15 +492,28 @@ async function classifyEvent(env) {
     console.error(`Conservative full validation: ${error.message}`);
     scopes = { ...FULL };
     tier = 'full';
+    conservative = true;
   }
   if (mainPush) scopes.server = true;
   // 快速层与手动 ci scope 都不产生需要上传的发行产物。
   if (tier !== 'full') scopes = { ...scopes, server: false, release: false };
   if (decision.packaging === false) scopes = { ...scopes, release: false };
+  const hasFullLabel = pr && Array.isArray(event?.pull_request?.labels) &&
+    event.pull_request.labels.some(label => label?.name === FULL_GATE_LABEL);
+  const pkgSelection = selectPackages(files, {
+    allowNarrow: pr && !decision.skip && !hasFullLabel && !conservative,
+  });
+  const workflow_changed = conservative || mainPush || files.length === 0 ||
+    files.some(file => file.startsWith('.github/workflows/'));
+  const manifest_changed = conservative || mainPush || files.length === 0 ||
+    files.some(file => CARGO_INPUT.test(file) || file === '.github/scripts/workspace-graph.cjs');
   return {
     ...scopes, tier, production, defer, heavy_key, version_parent,
     fail_fast: pr && !decision.skip && tier === 'fast',
     matrix: matrixFor(scopes, tier),
+    ...pkgSelection,
+    workflow_changed,
+    manifest_changed,
   };
 }
 
@@ -456,4 +550,4 @@ async function main(env = process.env) {
 
 if (require.main === module) main();
 
-module.exports = { FULL_GATE_LABEL, classify, gate, isPreflightOnly, matrixFor, resolveGate };
+module.exports = { FULL_GATE_LABEL, classify, gate, isPreflightOnly, matrixFor, resolveGate, selectPackages };

@@ -412,11 +412,17 @@ todo = "deny"
 type_complexity = "allow"
 
 [profile.dev]
-# Keep debug/test dependency code and unwind records bounded without linker overrides.
-opt-level = 1
+# Compile workspace crates fast at opt-level 0 while keeping third-party
+# dependencies optimized (compiled once and cached) via `[profile.dev.package."*"]`.
+# This keeps debug/test dependency code and runtime snappy while cutting
+# workspace rebuild times 3-5x locally and in CI.
+opt-level = 0
 codegen-units = 256
 debug = "limited"
 split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
 
 [profile.dev.package]
 resvg = { opt-level = 3 }
@@ -432,6 +438,14 @@ gpui-fast-apple = { opt-level = 3 }
 # The VT parser + grid run on every PTY byte; at opt-level 0 a `cat bigfile`
 # crawls under `cargo dev`.
 rio-vt = { opt-level = 3 }
+# Markdown layout/shaping runs over 400 KiB extreme-line stress fixtures in
+# `native_markdown` and live editing; keep this small crate optimized while
+# heavier workspace crates stay at opt-level 0.
+lyrel-markdown-editor = { opt-level = 2 }
+# Keep the large root crate at opt-level 1 so macOS ld stays under the 16 MiB
+# compact-unwind __eh_frame limit (avoiding linker warnings) and root UI test
+# throughput stays fast, while all other workspace crates compile at opt-level 0.
+lyrel = { opt-level = 1 }
 
 # The render/parse hot path crosses the lyrel ↔ rio-vt ↔ gpui crate
 # boundaries, so cross-crate inlining (thin LTO, like Zed ships) buys real

@@ -2411,6 +2411,13 @@ fn synchronized_resize_consumer(cx: &mut TestAppContext, finish_before_size: Opt
                 "pending resize must retain one coherent committed picture"
             );
         });
+    } else {
+        // Hold assertions above are complete; restore the start timestamp to
+        // `now` so the real 150ms synchronized-update safety timeout fires
+        // after the ordered Size instead of sleeping for 30s.
+        view.read_with(cx, |view, _| {
+            view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
+        });
     }
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 96,
@@ -2802,6 +2809,12 @@ fn synchronized_relink_first_hold_uses_new_empty_surface_geometry(cx: &mut TestA
             "no previous picture exists on the new link"
         );
     });
+    // Hold assertions above are complete; restore `sync_update_started` to
+    // `now` so the real 150ms safety timeout releases the hold after Size
+    // instead of waiting 30s.
+    view.read_with(cx, |view, _| {
+        view.terminal.term.lock().sync_update_started = Some(rio_vt::time::Instant::now());
+    });
     DaemonMsg::Size(lyrel_core::daemon::protocol::WinSize {
         cols: 40,
         rows: 12,
@@ -3167,7 +3180,9 @@ fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut Tes
     .encode(&mut sender)
     .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while view.read_with(cx, |view, _| view.terminal.term.lock().columns() != 40) {
+    while view.read_with(cx, |view, _| {
+        view.terminal.confirmed_size() != TermSize::new(40, 24)
+    }) {
         assert!(
             std::time::Instant::now() < deadline,
             "daemon Size echo was not parsed"

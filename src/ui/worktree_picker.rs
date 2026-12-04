@@ -2073,8 +2073,12 @@ mod tests {
                     .is_some_and(|button| button.visible())
             })
         });
+        settle(&mut vcx);
         vcx.update(|window, cx| window.click("scm-branch", cx));
         settle(&mut vcx);
+        wait_for(&mut vcx, "the Worktrees submenu entry", |vcx| {
+            vcx.update(|window, _| window.try_find_by_label(t(L10nKey::ScmWorktrees)).is_some())
+        });
         hover_menu_item(&mut vcx, t(L10nKey::ScmWorktrees));
         wait_for_checkout_rows(&mut vcx, &main_root, &wt_root);
         open_removal_entry(&mut vcx);
