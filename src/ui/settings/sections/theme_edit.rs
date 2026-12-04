@@ -15,6 +15,10 @@ pub(crate) struct ThemeEditing {
     /// `None` auto-classifies from background luminance; `Some(false)` forces
     /// Light; `Some(true)` forces Dark.
     import_classification: Option<bool>,
+    /// Last settled natural height of the theme editor disclosure card, used to
+    /// interpolate expand/collapse frame height smoothly without render-notify
+    /// writebacks.
+    editor_height: Cell<f32>,
 }
 
 struct ThemeEditor {
@@ -52,11 +56,21 @@ impl Default for ThemeEditing {
             draft: None,
             error: None,
             import_classification: None,
+            editor_height: Cell::new(560.),
         }
     }
 }
 
 impl ThemeEditing {
+    pub(super) fn editor_height(&self) -> f32 {
+        self.editor_height.get()
+    }
+
+    pub(super) fn set_editor_height(&self, height: f32) {
+        if height.is_finite() && height > 1. {
+            self.editor_height.set(height);
+        }
+    }
     /// Points whichever preset slot is live at `id`. Shared by the committed
     /// picks and the theme menu's live preview, which only differs in that it
     /// never persists.

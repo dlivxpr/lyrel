@@ -7,8 +7,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, Subscription,
-    Window, div, prelude::*, px,
+    AnimationExt as _, AnyElement, App, ClickEvent, Context, Entity, MouseButton, MouseDownEvent,
+    Subscription, Window, div, prelude::*, px,
 };
 
 use lyrel_core::core::machine::TabId;
@@ -328,6 +328,15 @@ pub(crate) enum Page {
     Create(CreateForm),
 }
 
+/// Direction of the horizontal inner-page slide within the stationary card shell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageDirection {
+    /// `List -> Create`: enters from the right (`+DETAIL_SLIDE`).
+    Forward,
+    /// `Create -> List`: enters from the left (`-DETAIL_SLIDE`).
+    Backward,
+}
+
 /// The "New Workspace" form: a name the user has to give, and a host picked
 /// from a combobox that folds however many machines are configured into one
 /// row.
@@ -357,6 +366,11 @@ impl CreateForm {
 pub(crate) struct Switcher {
     pub query: Entity<InputState>,
     page: Page,
+    /// Bumped on every `List <-> Create` transition while the switcher is open
+    /// so inner content slides horizontally without re-triggering the outer
+    /// card's entrance animation. `0` means initial open (no horizontal slide).
+    page_generation: u64,
+    page_direction: PageDirection,
     renaming: Option<(RenameTarget, Entity<InputState>)>,
     /// Panes the local daemon runs that no workspace holds (#596). Filled
     /// asynchronously after the panel opens; empty both while the listing is
@@ -546,6 +560,8 @@ impl LyrelApp {
         self.switcher = Some(Switcher {
             query,
             page: Page::List,
+            page_generation: 0,
+            page_direction: PageDirection::Forward,
             renaming: None,
             orphans: Vec::new(),
             orphan_failures: HashMap::new(),
@@ -1544,11 +1560,16 @@ impl LyrelApp {
     /// remote workspace's host when invoked from a remote window, or this
     /// computer locally.
     pub(crate) fn open_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.switcher.is_none() {
+        let was_closed = self.switcher.is_none();
+        if was_closed {
             self.open_switcher(window, cx);
         }
         let default_host = self.default_new_workspace_host(cx);
         self.switcher_to_form(default_host, window, cx);
+        if was_closed && let Some(sw) = self.switcher.as_mut() {
+            // Opening straight to the Create form uses only the outer card entrance.
+            sw.page_generation = 0;
+        }
     }
 
     fn switcher_to_form(
@@ -1588,6 +1609,10 @@ impl LyrelApp {
         );
         name.update(cx, |state, cx| state.focus(window, cx));
         if let Some(sw) = self.switcher.as_mut() {
+            if matches!(sw.page, Page::List) {
+                sw.page_generation = sw.page_generation.wrapping_add(1).max(1);
+                sw.page_direction = PageDirection::Forward;
+            }
             sw.page = Page::Create(CreateForm {
                 name,
                 host,
@@ -1604,6 +1629,10 @@ impl LyrelApp {
 
     fn switcher_back_to_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(sw) = self.switcher.as_mut() {
+            if matches!(sw.page, Page::Create(_)) {
+                sw.page_generation = sw.page_generation.wrapping_add(1).max(1);
+                sw.page_direction = PageDirection::Backward;
+            }
             sw.page = Page::List;
             let query = sw.query.clone();
             query.update(cx, |state, cx| state.focus(window, cx));
@@ -2205,9 +2234,71 @@ impl LyrelApp {
     ) -> Option<AnyElement> {
         let sw = self.switcher.as_ref()?;
         let scrim = lyrel_ui_base::presets::scrim_fill(cx);
-        let card = match &sw.page {
+        let viewport = window.viewport_size();
+        let card_w = match &sw.page {
+            Page::List => CARD_W
+                .min(viewport.width.as_f32() - 2. * CARD_MARGIN)
+                .max(320.),
+            Page::Create(_) => FORM_W
+                .min(viewport.width.as_f32() - 2. * CARD_MARGIN)
+                .max(320.),
+        };
+        let page_generation = sw.page_generation;
+        let page_direction = sw.page_direction;
+        let page_body = match &sw.page {
             Page::Create(form) => self.render_create_card(form, window, cx),
-            Page::List => self.render_list_card(window, cx),
+            Page::List => self.render_list_card(card_w, window, cx),
+        };
+        let page_shell = div()
+            .id("switcher-page-content")
+            .test_support()
+            .relative()
+            .w_full()
+            .child(page_body);
+        let page_content = if page_generation > 0 && !crate::ui::motion::is_reduced(cx) {
+            let slide = crate::ui::motion::rem_px(crate::ui::motion::DETAIL_SLIDE, window);
+            let sign = match page_direction {
+                PageDirection::Forward => 1.0,
+                PageDirection::Backward => -1.0,
+            };
+            page_shell
+                .with_animation(
+                    ("switcher-page-slide", page_generation),
+                    crate::ui::motion::entrance(cx),
+                    move |el, delta| el.opacity(delta).left(slide * sign * (1.0 - delta)),
+                )
+                .into_any_element()
+        } else {
+            page_shell.into_any_element()
+        };
+        let drop = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+        let card = v_flex()
+            .id("switcher-card")
+            .test_support()
+            .relative()
+            .occlude()
+            .w(px(card_w))
+            .map(|panel| crate::ui::theme::floating_surface(panel, cx))
+            .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
+            // Clicks anywhere inside the card — including while entering — must
+            // never bubble to the scrim and dismiss the overlay.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
+                if let Some(sw) = this.switcher.as_mut() {
+                    sw.hover_card = *hovered;
+                }
+            }))
+            .child(page_content);
+        let card = if crate::ui::motion::is_reduced(cx) {
+            card.into_any_element()
+        } else {
+            card.with_animation(
+                "switcher-card-entrance",
+                crate::ui::motion::entrance(cx),
+                move |card, delta| card.opacity(delta).top(drop * (delta - 1.0)),
+            )
+            .into_any_element()
         };
         Some(
             div()
@@ -2242,22 +2333,12 @@ impl LyrelApp {
                         this.close_switcher(window, cx)
                     }),
                 )
-                .child(
-                    div()
-                        .id("switcher-card")
-                        .occlude()
-                        .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
-                            if let Some(sw) = this.switcher.as_mut() {
-                                sw.hover_card = *hovered;
-                            }
-                        }))
-                        .child(card),
-                )
+                .child(card)
                 .into_any_element(),
         )
     }
 
-    fn render_list_card(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list_card(&self, card_w: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let sw = self.switcher.as_ref().expect("only rendered while up");
         let (sel, column) = (sw.left_sel, sw.column);
         let (left_scroll, right_scroll) = (sw.left_scroll.clone(), sw.right_scroll.clone());
@@ -2298,9 +2379,6 @@ impl LyrelApp {
         // pointer is unusable — but it still has to fit the window it floats
         // over. Below its natural size it takes what there is.
         let viewport = window.viewport_size();
-        let card_w = CARD_W
-            .min(viewport.width.as_f32() - 2. * CARD_MARGIN)
-            .max(320.);
         let body_h = BODY_H
             .min(viewport.height.as_f32() - CARD_TOP - CARD_CHROME_H - CARD_MARGIN)
             .max(120.);
@@ -2354,10 +2432,7 @@ impl LyrelApp {
             );
 
         v_flex()
-            .w(px(card_w))
-            .map(|panel| crate::ui::theme::floating_surface(panel, cx))
-            .rounded(px(CARD_RADIUS))
-            .overflow_hidden()
+            .w_full()
             .child(self.render_search(cx))
             .child(body)
             .children(self.render_banners(&layout, cx))
@@ -3287,10 +3362,7 @@ impl LyrelApp {
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
         let sf = rungs(cx);
         let (hover, picked_bg) = (gpui_kit::rgb(sf.hover), gpui_kit::rgb(sf.selected));
-        let viewport = window.viewport_size();
-        let card_w = FORM_W
-            .min(viewport.width.as_f32() - 2. * CARD_MARGIN)
-            .max(320.);
+        let _ = window;
 
         let chosen_label = form
             .chosen
@@ -3606,10 +3678,7 @@ impl LyrelApp {
             ));
 
         v_flex()
-            .w(px(card_w))
-            .map(|panel| crate::ui::theme::floating_surface(panel, cx))
-            .rounded(px(CARD_RADIUS))
-            .overflow_hidden()
+            .w_full()
             .child(header)
             .child(
                 v_flex()
@@ -5733,6 +5802,224 @@ mod key_tests {
         vcx.simulate_keystrokes("ctrl-j");
         vcx.run_until_parked();
         assert_eq!(left_sel(&app, &mut vcx), before_ime);
+    }
+
+    #[gpui_kit::test]
+    fn switcher_entrance_paging_mid_flight_click_escape_and_reduced_motion(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Focusable as _, point, px};
+        use lyrel_core::core::config::MotionPreference;
+        use lyrel_ui_base::config::Config;
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        let (app, mut vcx, mut daemon) = crate::ui::app::test_window::harness_with_pane(cx);
+        let pane_focus = app.update_in(&mut vcx, |app, window, cx| {
+            app.focus_active(window, cx);
+            app.tabs[app.tabs.active_index()]
+                .detail_pane(window, cx)
+                .expect("harness has one pane")
+                .read(cx)
+                .focus_handle(cx)
+        });
+        let set_motion = |vcx: &mut gpui_kit::VisualTestContext, pref: MotionPreference| {
+            vcx.update(|_, cx| {
+                cx.global_mut::<Config>().motion_preference = pref;
+                crate::ui::motion::apply(cx);
+            });
+            vcx.run_until_parked();
+        };
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        // 1. Opening the Workspace Switcher runs the 190ms (-0.5rem drop + fade) entrance.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_switcher(window, cx);
+        });
+        vcx.run_until_parked();
+        let start_top = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("switcher-card");
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "switcher entrance schedules animation frames under Allow"
+            );
+            card.bounds().top()
+        });
+
+        // 2. Clicking inside the moving card mid-entrance never triggers backdrop dismissal.
+        vcx.executor().advance_clock(Duration::from_millis(10));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click_at("switcher-card", point(px(24.), px(4.)), cx);
+            assert!(
+                window.try_find("switcher-card").is_some(),
+                "clicking inside an entering switcher card must not dismiss it"
+            );
+        });
+
+        // Settle the entrance and verify final resting position dropped in from above.
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let settled_top = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "settled switcher requests no animation frames"
+            );
+            window.find("switcher-card").bounds().top()
+        });
+        assert!(
+            start_top < settled_top,
+            "switcher card should enter from above ({start_top:?} < {settled_top:?})"
+        );
+
+        // 3. Paging List -> Create slides inner content from the right (+0.625rem) while outer card stays settled.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.switcher_to_form(None, window, cx);
+        });
+        vcx.run_until_parked();
+        let (card_top_on_create, create_start_left) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "List -> Create paging schedules horizontal slide frames"
+            );
+            (
+                window.find("switcher-card").bounds().top(),
+                window.find("switcher-page-content").bounds().left(),
+            )
+        });
+        assert_eq!(
+            card_top_on_create, settled_top,
+            "outer card shell stays vertically stationary during paging"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let create_settled_left = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("switcher-page-content").bounds().left()
+        });
+        assert!(
+            create_start_left > create_settled_left,
+            "List -> Create should slide from right (+DETAIL_SLIDE): {create_start_left:?} > {create_settled_left:?}"
+        );
+
+        // 4. Paging Create -> List slides inner content from the left (-0.625rem).
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.switcher_back_to_list(window, cx);
+        });
+        vcx.run_until_parked();
+        let list_start_left = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "Create -> List paging schedules horizontal slide frames"
+            );
+            window.find("switcher-page-content").bounds().left()
+        });
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let list_settled_left = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("switcher-page-content").bounds().left()
+        });
+        assert!(
+            list_start_left < list_settled_left,
+            "Create -> List should slide from left (-DETAIL_SLIDE): {list_start_left:?} < {list_settled_left:?}"
+        );
+
+        // 5. Escape mid-entrance unmounts immediately, restores pane focus, and next key reaches ClientMsg::Input.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_switcher(window, cx);
+            app.open_switcher(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("switcher-card").is_none(),
+                "Escape unmounts switcher immediately"
+            );
+            assert_eq!(
+                window.focused(cx),
+                Some(pane_focus.clone()),
+                "Escape immediately restores focus to the terminal pane"
+            );
+        });
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+        daemon
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut received = None;
+        loop {
+            match crate::daemon::protocol::ClientMsg::read(&mut daemon) {
+                Ok(crate::daemon::protocol::ClientMsg::Input(bytes)) => {
+                    received = Some(bytes);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => panic!("pane socket failed: {e}"),
+            }
+        }
+        assert_eq!(
+            received.as_deref(),
+            Some(&b"x"[..]),
+            "keystroke immediately after Escape reaches ClientMsg::Input"
+        );
+
+        // 6. Off / reduced motion settles entrance and paging in 0 animation frames.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_switcher(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.find("switcher-card");
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off opens switcher in 0 animation frames"
+            );
+        });
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.switcher_to_form(None, window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.find("switcher-page-content");
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off switches switcher pages in 0 animation frames"
+            );
+        });
     }
 }
 

@@ -510,6 +510,7 @@ impl LyrelApp {
             session_history_focus: cx.focus_handle().tab_stop(true),
             sidebar_collapsed,
             panel_slides: Default::default(),
+            document_motion: Default::default(),
             sidebar_scroll: gpui_kit::ScrollHandle::new(),
             sidebar_reveal: Rc::new(RefCell::new(None)),
             sidebar_nav_focus: cx.focus_handle().tab_stop(true),
@@ -527,6 +528,11 @@ impl LyrelApp {
             sidebar_groups: Default::default(),
             sidebar_motion: RefCell::new(Default::default()),
             pane_area: Rc::new(Cell::new(None)),
+            pane_ghost: Default::default(),
+            remote_input_notice: Default::default(),
+            ssh_status_notice: Default::default(),
+            pending_handoffs: Default::default(),
+            title_bridge: Default::default(),
             file_search,
             _file_search_sub: file_search_sub,
             settings: None,
@@ -622,12 +628,14 @@ impl LyrelApp {
                             this.home_cursor_on = !this.home_cursor_on;
                             cx.notify();
                         }
-                        let working = this.tabs.iter().any(|tab| {
-                            tab.agent_status(cx)
-                                == Some(crate::core::cli_agent::AgentStatus::Working)
-                        });
+                        let allow_motion = !cx.reduce_motion();
+                        let working = allow_motion
+                            && this.tabs.iter().any(|tab| {
+                                tab.agent_status(cx)
+                                    == Some(crate::core::cli_agent::AgentStatus::Working)
+                            });
                         let animate_blocked =
-                            cx.global::<Config>().animate_blocked_tabs && !cx.reduce_motion();
+                            cx.global::<Config>().animate_blocked_tabs && allow_motion;
                         let blocked = animate_blocked
                             && this.tabs.iter().any(|tab| {
                                 tab.agent_indicator_status(cx)

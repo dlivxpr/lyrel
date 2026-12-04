@@ -40,7 +40,27 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         match event {
-            FileTreeEvent::OpenFile { path } => self.open_file_in_editor(path, window, cx),
+            FileTreeEvent::OpenFile { path } => {
+                let was_closed = self.document_front().is_none();
+                let row_bounds = self.file_tree.read(cx).visible_row_bounds(path);
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.open_file_in_editor(path, window, cx);
+                self.begin_side_panel_open_bridge(
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Code,
+                        source: crate::ui::title_bridge::BridgeSource::File(path.clone()),
+                        icon: crate::ui::title_bridge::file_bridge_icon(path),
+                        label,
+                        from: row_bounds,
+                        was_closed,
+                    },
+                    window,
+                    cx,
+                );
+            }
             FileTreeEvent::OpenInBrowser { host, path } => {
                 self.open_html_preview(*host, path, cx);
             }
@@ -321,9 +341,6 @@ impl LyrelApp {
                 .file_tree
                 .update(cx, |tree, cx| tree.reveal_path(path, cx))
         {
-            if !self.right_panel_open(cx) {
-                self.toggle_right_panel(cx);
-            }
             self.set_right_panel_tab(lyrel_core::core::config::RightPanelTab::Files, window, cx);
             return;
         }

@@ -641,6 +641,20 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn settle_slide(cx: &mut VisualTestContext) {
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::ui::panel_slide::PANEL_SLIDE_MS + 40,
+            ));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+
     fn assert_global_controls_in_bounds(window: &gpui_kit::Window) {
         let bar = window.find("workbench-status").bounds();
         assert!(bar.right() <= window.viewport_size().width);
@@ -769,8 +783,10 @@ mod tests {
                 if filled {
                     vcx.dispatch_action(EditorNewFile);
                     vcx.dispatch_action(ToggleDocumentFill);
+                    settle_slide(&mut vcx);
+                } else {
+                    settle(&mut vcx);
                 }
-                settle(&mut vcx);
                 if !filled {
                     app.read_with(&vcx, |app, cx| {
                         let pane = app.tabs[app.tabs.active_index()].pane.terminals()[0].read(cx);

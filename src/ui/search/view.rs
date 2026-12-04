@@ -33,6 +33,16 @@ enum Scope {
     SessionActions,
 }
 
+/// How Search Everywhere was summoned: pointer clicks on the top-bar search
+/// button add a subtle directional bias from that trigger corner, while
+/// keyboard shortcuts drop straight vertically.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum SearchTrigger {
+    #[default]
+    Keyboard,
+    TopBarPointer,
+}
+
 pub(crate) struct SearchDelegate {
     catalog: Rc<Catalog>,
     scope: Scope,
@@ -41,6 +51,10 @@ pub(crate) struct SearchDelegate {
     query: String,
     sections: Vec<Section>,
     selected: Option<IndexPath>,
+    /// Incremented whenever the rendered row list is rebuilt (query change,
+    /// tab switch, or async catalog update) so the selection pill snaps
+    /// immediately to the new list's target instead of gliding from a stale row.
+    list_generation: u64,
 }
 
 impl SearchDelegate {
@@ -52,6 +66,7 @@ impl SearchDelegate {
             query: String::new(),
             sections: Vec::new(),
             selected: None,
+            list_generation: 0,
         };
         this.refresh(cx);
         this
@@ -63,6 +78,26 @@ impl SearchDelegate {
             Scope::Tab(tab) => self.catalog.sections(tab, &self.query, cx),
             Scope::Themes | Scope::SessionActions => plain(&self.themes, &self.query),
         };
+        self.list_generation = self.list_generation.wrapping_add(1);
+    }
+
+    /// Deterministic vertical offset of `target` inside the list's content
+    /// area (excluding the list's outer `LIST_TOP_PAD` and scroll offset).
+    fn row_content_top(&self, target: IndexPath) -> Option<f32> {
+        let mut y = 0.0_f32;
+        for (s, section) in self.sections.iter().enumerate() {
+            if section.title.is_some() {
+                y += HEADER_H;
+            }
+            if s == target.section {
+                if target.row < section.rows.len() {
+                    return Some(y + target.row as f32 * ROW_H);
+                }
+                return None;
+            }
+            y += section.rows.len() as f32 * ROW_H;
+        }
+        None
     }
 
     fn row_at(&self, ix: IndexPath) -> Option<&Row> {
@@ -436,6 +471,94 @@ struct PaletteShortcutRecorder {
     recorder: crate::ui::settings::shortcuts::ShortcutRecorder,
 }
 
+/// Pure-render state for the neutral `selected` result row pill.
+///
+/// Glides between rows in the same list (`GLIDE_MS = 110ms` base, `0.7×` on
+/// keyboard navigation) and snaps immediately on initial mount, list resets
+/// (query/tab/scope/catalog rebuilds), or off-screen jumps.
+struct SearchPillState {
+    last_selected: Option<IndexPath>,
+    last_content_top: Option<f32>,
+    last_list_generation: u64,
+    snap_generation: u64,
+    next_keyboard: bool,
+    active_duration_ms: u64,
+}
+
+impl Default for SearchPillState {
+    fn default() -> Self {
+        Self {
+            last_selected: None,
+            last_content_top: None,
+            last_list_generation: 0,
+            snap_generation: 0,
+            next_keyboard: false,
+            active_duration_ms: crate::ui::motion::GLIDE_MS,
+        }
+    }
+}
+
+impl SearchPillState {
+    fn force_snap(&mut self) {
+        self.snap_generation = self.snap_generation.wrapping_add(1);
+        self.last_selected = None;
+        self.last_content_top = None;
+    }
+
+    fn resolve(
+        &mut self,
+        selected: Option<IndexPath>,
+        content_top: Option<f32>,
+        list_generation: u64,
+        scroll_offset_y: f32,
+        viewport_h: f32,
+    ) -> Option<(u64, f32, u64)> {
+        let keyboard = std::mem::take(&mut self.next_keyboard);
+        let (Some(selected), Some(target_top)) = (selected, content_top) else {
+            self.last_selected = None;
+            self.last_content_top = None;
+            self.last_list_generation = list_generation;
+            return None;
+        };
+
+        let is_offscreen = |top: f32| -> bool {
+            if viewport_h <= 0.0 {
+                return false;
+            }
+            let vis_top = -scroll_offset_y;
+            let vis_bottom = vis_top + viewport_h;
+            top + ROW_H <= vis_top || top >= vis_bottom
+        };
+
+        let list_reset = list_generation != self.last_list_generation;
+        let prev_selected = self.last_selected;
+        let prev_top = self.last_content_top;
+
+        self.last_selected = Some(selected);
+        self.last_content_top = Some(target_top);
+        self.last_list_generation = list_generation;
+
+        let snap = list_reset
+            || prev_selected.is_none()
+            || prev_top.is_some_and(is_offscreen)
+            || is_offscreen(target_top);
+
+        if snap {
+            self.snap_generation = self.snap_generation.wrapping_add(1);
+            self.active_duration_ms = crate::ui::motion::GLIDE_MS;
+        } else if prev_selected != Some(selected) {
+            self.active_duration_ms = if keyboard {
+                (crate::ui::motion::GLIDE_MS as f32 * crate::ui::motion::KEYBOARD_SCALE).round()
+                    as u64
+            } else {
+                crate::ui::motion::GLIDE_MS
+            };
+        }
+
+        Some((self.snap_generation, target_top, self.active_duration_ms))
+    }
+}
+
 pub struct SearchView {
     list: Entity<ListState<SearchDelegate>>,
     // List 0.8.0 does not expose its input or a 40px search-row size.
@@ -444,6 +567,10 @@ pub struct SearchView {
     catalog: Rc<Catalog>,
     /// The tab showing — or, in the theme picker, the one Escape returns to.
     tab: SearchTab,
+    /// How this overlay was summoned (pointer top-bar button vs keyboard).
+    trigger: SearchTrigger,
+    /// Gliding selection pill state for the result list.
+    pill: SearchPillState,
     /// What was typed when a row's list (the theme picker, a session's
     /// actions) opened, put back when it closes.
     parked_query: Option<String>,
@@ -484,6 +611,7 @@ impl SearchView {
         catalog: Catalog,
         tab: SearchTab,
         query: &str,
+        trigger: SearchTrigger,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -503,6 +631,8 @@ impl SearchView {
             query_input,
             catalog,
             tab,
+            trigger,
+            pill: SearchPillState::default(),
             parked_query: None,
             previewing: None,
             sessions_landed: 0,
@@ -597,6 +727,7 @@ impl SearchView {
     ) {
         self._sub = cx.subscribe_in(&list, window, Self::on_list_event);
         self.list = list;
+        self.pill.force_snap();
         let query = self.list.read(cx).delegate().query.clone();
         self.set_query(&query, window, cx);
         self.focus(window, cx);
@@ -1139,6 +1270,9 @@ impl SearchView {
                 }
             }
             ListEvent::Select(ix) => {
+                // Re-render SearchView so the gliding selection pill tracks
+                // every selection change (keyboard, pointer, or list reset).
+                cx.notify();
                 if self
                     .shortcut_recorder
                     .as_ref()
@@ -1534,6 +1668,7 @@ const HEADER_H: f32 = 24.;
 /// How far the list sits in from the card's edges, and how far a row's text
 /// then sits in from its own fill — the switcher's `COLUMN_PAD` and
 /// `ROW_PAD`.
+const LIST_TOP_PAD: f32 = 6.;
 const LIST_PAD: f32 = 8.;
 const ROW_PAD: f32 = 10.;
 
@@ -1647,7 +1782,9 @@ impl Render for SearchView {
         let viewport = window.viewport_size();
         // The switcher's drop from the top on a full-size window; a short one
         // still brings the card up to keep its rows.
-        let top = (viewport.height.as_f32() * 0.16).clamp(16., crate::ui::switcher::CARD_TOP);
+        let top = (viewport.height.as_f32() * 0.16)
+            .round()
+            .clamp(16., crate::ui::switcher::CARD_TOP);
         // Reserve space for the tab row, the search row, the footer and the
         // card's margin, including when a split-screen window is shorter than
         // the full list.
@@ -1664,11 +1801,42 @@ impl Render for SearchView {
         self.query_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
         });
+        let pill_top = {
+            let list_state = self.list.read(cx);
+            let selected = list_state.selected_index();
+            let delegate = list_state.delegate();
+            let content_top = selected.and_then(|ix| delegate.row_content_top(ix));
+            let list_generation = delegate.list_generation;
+            let scroll = list_state.scroll_handle();
+            let scroll_offset_y = scroll.offset().y.as_f32();
+            let viewport_h = scroll.bounds().size.height.as_f32();
+            self.pill
+                .resolve(
+                    selected,
+                    content_top,
+                    list_generation,
+                    scroll_offset_y,
+                    viewport_h,
+                )
+                .map(|(snap_gen, target_top, duration_ms)| {
+                    let animated = gpui_kit::base::transition_with_status(
+                        format!("search-selection-pill-{snap_gen}"),
+                        target_top,
+                        crate::ui::motion::transition_quint(duration_ms, cx),
+                        window,
+                        cx,
+                    );
+                    LIST_TOP_PAD + animated.value + scroll_offset_y
+                })
+        };
         let card = v_flex()
             .id("search-card")
             .test_support()
             .relative()
             .occlude()
+            // Clicks anywhere inside the card — including while entering — must
+            // never bubble to the scrim and dismiss the overlay.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px((viewport.width.as_f32() - 32.).clamp(0., CARD_MAX_W)))
             .map(|panel| crate::ui::theme::floating_surface(panel, cx))
             .rounded(px(CARD_RADIUS))
@@ -1687,9 +1855,11 @@ impl Render for SearchView {
                     // out of the input. These handlers belong only to this row:
                     // the list's propagated Cancel must not loop back into them.
                     .on_action(cx.listener(|this, action: &SelectUp, window, cx| {
+                        this.pill.next_keyboard = true;
                         this.dispatch_list_action(action, window, cx);
                     }))
                     .on_action(cx.listener(|this, action: &SelectDown, window, cx| {
+                        this.pill.next_keyboard = true;
                         this.dispatch_list_action(action, window, cx);
                     }))
                     .on_action(cx.listener(|this, action: &Confirm, window, cx| {
@@ -1722,26 +1892,61 @@ impl Render for SearchView {
             )
             .when(tabs, |card| card.child(self.render_tabs(cx)))
             .child(
-                List::new(&self.list)
-                    .pt(px(6.))
-                    .pb(px(LIST_PAD))
-                    .max_h(list_max_h),
+                div()
+                    .relative()
+                    .overflow_hidden()
+                    .when_some(pill_top, |wrap, top| {
+                        let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().popover;
+                        wrap.child(
+                            div()
+                                .id("search-selection-pill")
+                                .test_support()
+                                .absolute()
+                                .left(px(LIST_PAD))
+                                .right(px(LIST_PAD))
+                                .top(px(top))
+                                .h(px(ROW_H))
+                                .rounded(px(ROW_RADIUS))
+                                .bg(gpui_kit::rgb(sf.selected)),
+                        )
+                    })
+                    .child(
+                        List::new(&self.list)
+                            .pt(px(LIST_TOP_PAD))
+                            .pb(px(LIST_PAD))
+                            .max_h(list_max_h),
+                    ),
             )
             .children(self.render_shortcut_recorder(cx))
-            .child(self.render_footer(cx))
+            .child(self.render_footer(cx));
+        let card = if crate::ui::motion::is_reduced(cx) {
+            card.into_any_element()
+        } else {
             // Entrance on open only: the overlay unmounts when dismissed, so
-            // the one-shot replays each time the picker appears. Under Reduce
+            // the one-shot replays each time the picker appears. Pointer opens
+            // from the top-bar search button bias toward the trigger corner
+            // (`-ANCHOR_BIAS_X, -FLOAT_OFFSET`), whereas keyboard shortcuts
+            // drop straight vertically (`-FLOAT_OFFSET`). Under Off/Reduce
             // the card renders at its final state and schedules no frames.
-            .with_animation(
-                "search-card-entrance",
-                crate::ui::motion::entrance(),
-                |card, delta| {
-                    // Start above the resting slot without adding height to
-                    // the card or using up its bottom viewport margin.
+            card.with_animation("search-card-entrance", crate::ui::motion::entrance(cx), {
+                let drop = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                let bias_x = match self.trigger {
+                    SearchTrigger::TopBarPointer => {
+                        crate::ui::motion::rem_px(crate::ui::motion::ANCHOR_BIAS_X, window)
+                    }
+                    SearchTrigger::Keyboard => px(0.),
+                };
+                move |card, delta| {
+                    // Start above (and optionally trigger-ward of) the resting
+                    // slot without adding height to the card or using up its
+                    // bottom viewport margin.
                     card.opacity(delta)
-                        .top(px(crate::ui::motion::PICKER_DROP_PX * (delta - 1.0)))
-                },
-            );
+                        .top(drop * (delta - 1.0))
+                        .left(bias_x * (delta - 1.0))
+                }
+            })
+            .into_any_element()
+        };
 
         div()
             .absolute()
@@ -1777,8 +1982,10 @@ impl Render for SearchView {
                         cx,
                     ) {
                         if step.is_down() {
+                            this.pill.next_keyboard = true;
                             this.dispatch_list_action(&SelectDown, window, cx);
                         } else {
+                            this.pill.next_keyboard = true;
                             this.dispatch_list_action(&SelectUp, window, cx);
                         }
                         cx.stop_propagation();
@@ -1845,7 +2052,7 @@ impl Selectable for SearchRow {
 impl RenderOnce for SearchRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().popover;
-        let (hover, picked) = (gpui_kit::rgb(sf.hover), gpui_kit::rgb(sf.selected));
+        let hover = gpui_kit::rgb(sf.hover);
         h_flex()
             .id(self.id)
             .role(gpui_kit::Role::ListBoxOption)
@@ -1861,7 +2068,8 @@ impl RenderOnce for SearchRow {
             .cursor_pointer()
             .text_size(rems(ROW_TEXT))
             .text_color(cx.theme().foreground)
-            .when(self.selected, |r| r.bg(picked))
+            // The selected highlight is painted by the gliding
+            // `search-selection-pill` behind the transparent list.
             .when(!self.selected, |r| r.hover(move |s| s.bg(hover)))
             .child(self.child)
     }
@@ -1890,6 +2098,15 @@ mod tests {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         app.update_in(&mut vcx, |app, window, cx| {
             app.open_search(SearchTab::Actions, "", window, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
         });
         for (font_size, scale, width, height) in [
             (14., 1., 900., 700.),
@@ -1934,6 +2151,15 @@ mod tests {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         app.update_in(&mut vcx, |app, window, cx| {
             app.open_search(SearchTab::Actions, "", window, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
         });
         vcx.run_until_parked();
         let view = open(&app, &mut vcx);
@@ -2367,6 +2593,15 @@ mod tests {
             app.open_search(SearchTab::Actions, "", window, cx)
         });
         vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+        vcx.run_until_parked();
         let view = open(&app, &mut vcx);
 
         vcx.simulate_input("split rightq");
@@ -2591,6 +2826,265 @@ mod tests {
                     .keybindings
                     .is_empty(),
                 "no keybindings modified when palette is closed"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn search_pointer_bias_vs_keyboard_drop_in_place_filter_pill_glide_ime_and_off(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::EntityInputHandler as _;
+        use lyrel_core::core::config::MotionPreference;
+        use lyrel_ui_base::config::Config;
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        let (app, mut vcx, mut daemon) = crate::ui::app::test_window::harness_with_pane(cx);
+        let pane_focus = app.update_in(&mut vcx, |app, window, cx| {
+            app.focus_active(window, cx);
+            app.tabs[app.tabs.active_index()]
+                .detail_pane(window, cx)
+                .expect("harness has one pane")
+                .read(cx)
+                .focus_handle(cx)
+        });
+        let set_motion = |vcx: &mut VisualTestContext, pref: MotionPreference| {
+            vcx.update(|_, cx| {
+                cx.global_mut::<Config>().motion_preference = pref;
+                crate::ui::motion::apply(cx);
+            });
+            vcx.run_until_parked();
+        };
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        // 1. Keyboard trigger drops straight vertically (left unchanged, top starts above resting).
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_search_with_trigger(
+                SearchTab::Actions,
+                "",
+                SearchTrigger::Keyboard,
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let (kb_start_left, kb_start_top) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("search-input").focused(),
+                Some(true),
+                "search input is focused on frame 1"
+            );
+            assert!(window.simulate_next_frame(cx) > 0);
+            let b = window.find("search-card").bounds();
+            (b.left(), b.top())
+        });
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let (kb_settled_left, kb_settled_top) = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            let b = window.find("search-card").bounds();
+            (b.left(), b.top())
+        });
+        assert!(
+            (kb_start_left - kb_settled_left).abs() <= px(0.5),
+            "keyboard trigger must drop straight vertically ({kb_start_left:?} vs {kb_settled_left:?})"
+        );
+        assert!(
+            kb_start_top < kb_settled_top,
+            "keyboard trigger drops from above ({kb_start_top:?} < {kb_settled_top:?})"
+        );
+
+        // 2. Pointer trigger from the top-bar search button biases toward the trigger corner (-0.75rem, -0.5rem).
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_search(window, cx);
+            app.open_search_with_trigger(
+                SearchTab::Actions,
+                "",
+                SearchTrigger::TopBarPointer,
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let (ptr_start_left, ptr_start_top) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+            let b = window.find("search-card").bounds();
+            (b.left(), b.top())
+        });
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let (ptr_settled_left, ptr_settled_top) = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            let b = window.find("search-card").bounds();
+            (b.left(), b.top())
+        });
+        assert!(
+            ptr_start_left < ptr_settled_left,
+            "pointer trigger biases left toward top-bar button ({ptr_start_left:?} < {ptr_settled_left:?})"
+        );
+        assert!(
+            ptr_start_top < ptr_settled_top,
+            "pointer trigger drops from above ({ptr_start_top:?} < {ptr_settled_top:?})"
+        );
+
+        // 3. Moving selection with Down glides the neutral selection pill smoothly (keyboard 0.7x = 77ms).
+        let pill_top_0 = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("search-selection-pill").bounds().top()
+        });
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(20));
+        vcx.run_until_parked();
+        let pill_top_mid = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "selection pill glides in flight at 20ms"
+            );
+            window.find("search-selection-pill").bounds().top()
+        });
+        vcx.executor().advance_clock(Duration::from_millis(120));
+        vcx.run_until_parked();
+        let pill_top_1 = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "selection pill settles cleanly"
+            );
+            window.find("search-selection-pill").bounds().top()
+        });
+        assert!(
+            pill_top_mid > pill_top_0 && pill_top_mid < pill_top_1,
+            "selection pill interpolates smoothly between rows ({pill_top_0:?} < {pill_top_mid:?} < {pill_top_1:?})"
+        );
+
+        // 4. Typing filters results in place without remounting the card or replaying its entrance.
+        vcx.simulate_input("split");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let b = window.find("search-card").bounds();
+            assert_eq!(
+                b.top(),
+                ptr_settled_top,
+                "filtering keeps card vertically stationary without re-running entrance"
+            );
+            assert_eq!(
+                b.left(),
+                ptr_settled_left,
+                "filtering keeps card horizontally stationary without re-running entrance"
+            );
+        });
+
+        // 5. Active CJK IME preedit composition in search-input is preserved across frames.
+        let view = open(&app, &mut vcx);
+        let input = view.read_with(&vcx, |view, _| view.query_input.clone());
+        input.update_in(&mut vcx, |state, window, cx| {
+            state.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+        assert!(
+            view.read_with(&vcx, |view, cx| view.is_composing(cx)),
+            "CJK IME preedit composition stays intact during rendering"
+        );
+        // Clear composition before testing Escape dismissal.
+        input.update_in(&mut vcx, |state, window, cx| {
+            state.unmark_text(window, cx);
+        });
+        vcx.run_until_parked();
+
+        // 6. Pressing Escape mid-entrance unmounts immediately, restores pane focus, and sends next key to ClientMsg::Input.
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.close_search(window, cx);
+            app.open_search_with_trigger(
+                SearchTab::Actions,
+                "",
+                SearchTrigger::TopBarPointer,
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("search-card").is_none());
+            assert_eq!(window.focused(cx), Some(pane_focus.clone()));
+        });
+        vcx.simulate_keystrokes("k");
+        vcx.run_until_parked();
+        daemon
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut received = None;
+        loop {
+            match crate::daemon::protocol::ClientMsg::read(&mut daemon) {
+                Ok(crate::daemon::protocol::ClientMsg::Input(bytes)) => {
+                    received = Some(bytes);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => panic!("pane socket failed: {e}"),
+            }
+        }
+        assert_eq!(received.as_deref(), Some(&b"k"[..]));
+
+        // 7. Under Off / reduced motion, pointer entrance and selection pill settle in 0 animation frames.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_search_with_trigger(
+                SearchTab::Actions,
+                "",
+                SearchTrigger::TopBarPointer,
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.find("search-card");
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off opens Search Everywhere in 0 frames"
+            );
+        });
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off moves Search Everywhere selection pill in 0 frames"
             );
         });
     }

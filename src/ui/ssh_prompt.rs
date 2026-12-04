@@ -1,3 +1,4 @@
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -811,6 +812,7 @@ impl LyrelApp {
         };
 
         let card = dialog::card("ssh-prompt-card", title.clone(), SHEET_W, cx)
+            .test_support()
             .track_focus(&self.ssh_prompt.focus_handle)
             .key_context("SshPrompt")
             // The changed-key sheet is the one card allowed a coloured edge:
@@ -1028,7 +1030,12 @@ impl LyrelApp {
             }
         };
 
-        card.child(body).child(footer).into_any_element()
+        dialog::enter(
+            "ssh-prompt-card-entrance",
+            card.child(body).child(footer),
+            cx,
+        )
+        .into_any_element()
     }
 
     fn render_ssh_input(&self, ix: usize, cx: &App) -> AnyElement {

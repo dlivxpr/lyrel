@@ -350,11 +350,23 @@ pub(crate) fn plan(theme: presets::Theme, material_active: bool, cx: &mut App) -
         StartFade,
     }
     let action = {
+        let fade_dur = |from: &presets::Theme, to: &presets::Theme, cx: &App| {
+            crate::ui::motion::duration(fade_duration(from, to), cx)
+        };
+        let planned_duration = match &cx.global::<ThemeTransition>().fade {
+            Some(fade) => Some(fade_dur(&fade.sample(now), &theme, cx)),
+            None => cx
+                .global::<ThemeTransition>()
+                .installed
+                .as_ref()
+                .filter(|installed| !same_mix_inputs(installed, &theme))
+                .map(|installed| fade_dur(installed, &theme, cx)),
+        };
         let state = cx.global_mut::<ThemeTransition>();
         match &state.fade {
             Some(fade) => {
                 let from = fade.sample(now);
-                let duration = fade_duration(&from, &theme);
+                let duration = planned_duration.expect("fade duration planned");
                 state.fade = Some(ThemeFade {
                     from,
                     to: theme.clone(),
@@ -374,7 +386,7 @@ pub(crate) fn plan(theme: presets::Theme, material_active: bool, cx: &mut App) -
                 Some(installed) if same_mix_inputs(installed, &theme) => Action::InstallNow,
                 Some(installed) => {
                     let from = installed.clone();
-                    let duration = fade_duration(&from, &theme);
+                    let duration = planned_duration.expect("fade duration planned");
                     state.fade = Some(ThemeFade {
                         from,
                         to: theme.clone(),

@@ -50,9 +50,23 @@ impl FileTree {
     }
 }
 
+/// Sampled in-flight disclosure for one directory in the file tree.
+pub(super) struct DirDisclosure {
+    pub(super) state: crate::ui::tree_disclosure::DisclosureState,
+    pub(super) rows: Vec<TreeRow>,
+}
+
 #[derive(PartialEq)]
 pub(super) enum PresentedRow {
     Tree(usize),
+    /// Temporary clipped subtree slot for an animating directory disclosure.
+    /// Removed on the frame it settles so the list returns to individual
+    /// virtualized `PresentedRow::Tree` items with zero residual clip.
+    Disclosure {
+        dir: PathBuf,
+        progress_bits: u32,
+        row_count: usize,
+    },
     Names(usize),
     Contents(crate::ui::panel_search::PanelSearchRow),
     Gap,
@@ -63,6 +77,7 @@ pub(super) struct TreeLayout {
     logical: Rc<Vec<TreeRow>>,
     contents: Rc<Vec<crate::ui::panel_search::PanelSearchRow>>,
     edit: Option<(TreeEditKind, PathBuf, gpui_kit::EntityId)>,
+    has_disclosures: bool,
     rows: Rc<Vec<PresentedRow>>,
 }
 
@@ -76,6 +91,7 @@ impl FileTree {
         logical: Rc<Vec<TreeRow>>,
         contents: Rc<Vec<crate::ui::panel_search::PanelSearchRow>>,
         searching: bool,
+        disclosures: &std::collections::HashMap<PathBuf, DirDisclosure>,
         cx: &App,
     ) -> Rc<Vec<PresentedRow>> {
         let edit = self.editing.as_ref().map(|edit| match edit {
@@ -89,7 +105,10 @@ impl FileTree {
                 (TreeEditKind::Rename, path.clone(), input.entity_id())
             }
         });
+        let has_disclosures = !disclosures.is_empty();
         if let Some(held) = &self.layout
+            && !has_disclosures
+            && !held.has_disclosures
             && Rc::ptr_eq(&held.logical, &logical)
             && Rc::ptr_eq(&held.contents, &contents)
             && held.edit == edit
@@ -105,7 +124,37 @@ impl FileTree {
         if logical.is_empty() && !searching {
             rows.push(PresentedRow::Blank);
         }
-        rows.extend((0..logical.len()).map(PresentedRow::Tree));
+        if has_disclosures && !searching {
+            let mut n = 0;
+            while n < logical.len() {
+                rows.push(PresentedRow::Tree(n));
+                let row = &logical[n];
+                if row.note.is_none()
+                    && row.entry.is_dir
+                    && !row.is_root
+                    && let Some(disc) = disclosures.get(&row.entry.path)
+                {
+                    if disc.state.show_children {
+                        rows.push(PresentedRow::Disclosure {
+                            dir: row.entry.path.clone(),
+                            progress_bits: disc.state.progress.to_bits(),
+                            row_count: disc.rows.len(),
+                        });
+                    }
+                    if row.expanded {
+                        let parent_depth = row.depth;
+                        n += 1;
+                        while n < logical.len() && logical[n].depth > parent_depth {
+                            n += 1;
+                        }
+                        continue;
+                    }
+                }
+                n += 1;
+            }
+        } else {
+            rows.extend((0..logical.len()).map(PresentedRow::Tree));
+        }
         if searching && !contents.is_empty() {
             rows.push(PresentedRow::Gap);
             rows.extend(contents.iter().cloned().map(PresentedRow::Contents));
@@ -195,6 +244,7 @@ impl FileTree {
             logical,
             contents,
             edit,
+            has_disclosures,
             rows: Rc::clone(&rows),
         });
         rows

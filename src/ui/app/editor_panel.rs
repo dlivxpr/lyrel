@@ -270,6 +270,7 @@ impl LyrelApp {
         let Some(tab) = self.tabs.get(self.tabs.active_index()).map(|tab| tab.id()) else {
             return;
         };
+        self.title_bridge.clear_origin();
         self.raise_code_overlay();
         let Some(group) = self.tab_code_mut_or_init().map(|code| code.group()) else {
             return;
@@ -384,6 +385,7 @@ impl LyrelApp {
         let Some(tab) = self.tabs.get(self.tabs.active_index()).map(|t| t.id()) else {
             return;
         };
+        self.title_bridge.clear_origin();
         self.raise_code_overlay();
         let id = self
             .editor
@@ -408,6 +410,7 @@ impl LyrelApp {
             editor.open_scrollback(text, host, window, cx)
         });
         self.watch_editor_buffer_focus(id, window, cx);
+        self.title_bridge.clear_origin();
         self.raise_code_overlay();
         self.editor_show_in_tab(tab, id, true, window, cx);
     }
@@ -455,6 +458,7 @@ impl LyrelApp {
                 editor.dismiss_bar(cx);
             });
             self.file_tree.update(cx, |tree, _| tree.cancel_edit());
+            self.maybe_begin_close_title_bridge(crate::ui::tab::OverlayTop::Code, cx);
             self.focus_active(window, cx);
             cx.notify();
             return;

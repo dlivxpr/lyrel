@@ -1277,3 +1277,164 @@ fn blocked_program_stays_in_pending_under_unread_and_resolves_without_disturbing
         assert!(window.try_find("notification-pending").is_none());
     });
 }
+
+#[gpui_kit::test]
+fn inbox_drill_slides_horizontally_scales_speed_and_honors_reduce(cx: &mut TestAppContext) {
+    let (_app, mut window) = harness(cx);
+    let _dir = isolated(&mut window);
+    let set_motion = |window: &mut VisualTestContext,
+                      pref: lyrel_core::core::config::MotionPreference| {
+        window.update(|_, cx| {
+            cx.global_mut::<lyrel_ui_base::config::Config>()
+                .motion_preference = pref;
+            crate::ui::motion::apply(cx);
+        });
+        window.run_until_parked();
+    };
+    set_motion(
+        &mut window,
+        lyrel_core::core::config::MotionPreference::Allow,
+    );
+
+    let id = uuid::Uuid::new_v4();
+    window.update(|_, cx| {
+        history(cx).clone().update(cx, |inbox, cx| {
+            inbox.append(Record {
+                id,
+                timestamp: 100,
+                severity: Severity::Info,
+                message: "Drill transition test notification".into(),
+                source: None,
+                unread: true,
+            });
+            cx.notify();
+        });
+    });
+    settle(&mut window);
+    window.update(|window, cx| window.click("status-notifications", cx));
+    settle(&mut window);
+
+    // List -> Detail slides from +DETAIL_SLIDE (right) to 0.
+    window.update(|window, cx| window.click(format!("notification-detail-{id}"), cx));
+    window.run_until_parked();
+    let detail_x_start = window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "List -> Detail should animate under Normal motion"
+        );
+        window.find("notification-detail").bounds().origin.x
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    window.run_until_parked();
+    let detail_x_settled = window.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "settled List -> Detail must request 0 trailing frames"
+        );
+        window.find("notification-detail").bounds().origin.x
+    });
+    assert!(
+        detail_x_start > detail_x_settled,
+        "List -> Detail must enter from the right (+DETAIL_SLIDE): start={detail_x_start:?}, settled={detail_x_settled:?}"
+    );
+
+    // Detail -> List (Back) slides from -DETAIL_SLIDE (left) to 0.
+    window.update(|window, cx| window.click("notification-detail-back", cx));
+    window.run_until_parked();
+    let list_x_start = window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "Detail -> List should animate under Normal motion"
+        );
+        window.find("notification-inbox").bounds().origin.x
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    window.run_until_parked();
+    let list_x_settled = window.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "settled Detail -> List must request 0 trailing frames"
+        );
+        window.find("notification-inbox").bounds().origin.x
+    });
+    assert!(
+        list_x_start < list_x_settled,
+        "Detail -> List must enter from the left (-DETAIL_SLIDE): start={list_x_start:?}, settled={list_x_settled:?}"
+    );
+
+    // Snappy (0.5x = 95ms) settles well before Normal's 190ms base duration.
+    set_motion(
+        &mut window,
+        lyrel_core::core::config::MotionPreference::Snappy,
+    );
+    window.update(|window, cx| window.click(format!("notification-detail-{id}"), cx));
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.simulate_next_frame(cx) > 0,
+            "Snappy drill should still animate initially"
+        );
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(110));
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Snappy drill (95ms) must settle by 110ms"
+        );
+    });
+
+    // Reduce / Off settles in 0 animation frames in both directions.
+    set_motion(
+        &mut window,
+        lyrel_core::core::config::MotionPreference::Reduce,
+    );
+    window.update(|window, cx| window.click("notification-detail-back", cx));
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "Detail -> List under Reduce must settle in 0 animation frames"
+        );
+        assert_eq!(
+            window.find("notification-inbox").bounds().origin.x,
+            list_x_settled,
+            "Detail -> List under Reduce renders immediately at settled position"
+        );
+    });
+    window.update(|window, cx| window.click(format!("notification-detail-{id}"), cx));
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "List -> Detail under Reduce must settle in 0 animation frames"
+        );
+        assert_eq!(
+            window.find("notification-detail").bounds().origin.x,
+            detail_x_settled,
+            "List -> Detail under Reduce renders immediately at settled position"
+        );
+    });
+}

@@ -1291,13 +1291,16 @@ impl LyrelApp {
         status: Option<crate::core::cli_agent::AgentStatus>,
         unread: usize,
         surface: gpui_kit::Hsla,
+        wake_ripple: Option<(lyrel_core::core::machine::TabId, u64)>,
         cx: &App,
     ) -> Option<gpui_kit::AnyElement> {
         let rgb = status.and_then(|s| s.dot_rgb())?;
         let hollow = status == Some(crate::core::cli_agent::AgentStatus::Waiting);
         let animate_blocked = Self::should_animate_blocked_tabs(cx);
         let faded = match status {
-            Some(crate::core::cli_agent::AgentStatus::Working) => !self.working_dot_on,
+            Some(crate::core::cli_agent::AgentStatus::Working) => {
+                !cx.reduce_motion() && !self.working_dot_on
+            }
             Some(crate::core::cli_agent::AgentStatus::Waiting) => {
                 animate_blocked && !self.working_dot_on
             }
@@ -1309,11 +1312,13 @@ impl LyrelApp {
             false => ink,
         };
         let slot = div()
+            .relative()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .min_w(px(ROW_STATUS_SLOT));
+            .min_w(px(ROW_STATUS_SLOT))
+            .h(px(ROW_STATUS_SLOT));
         Some(
             match unread > 0 {
                 true => slot.child(
@@ -1331,13 +1336,57 @@ impl LyrelApp {
                         .text_color(gpui_kit::white())
                         .child(unread.min(9).to_string()),
                 ),
-                false => slot.child(
-                    div()
-                        .size(px(ROW_STATUS_DOT))
-                        .rounded_full()
-                        .when(!hollow, |d| d.bg(fill))
-                        .when(hollow, |d| d.border_1().border_color(fill)),
-                ),
+                false => slot
+                    .when_some(
+                        wake_ripple.filter(|_| !crate::ui::motion::is_reduced(cx)),
+                        |slot, (tab_id, generation)| {
+                            use gpui_kit::{Animation, AnimationExt as _};
+                            let wake_duration = crate::ui::motion::animation_duration_ms(
+                                crate::ui::motion::AGENT_WAKE_MS,
+                                cx,
+                            );
+                            slot.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "sidebar-agent-wake-{tab_id}"
+                                            )))
+                                            .test_support()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(ink)
+                                            .bg(ink.opacity(0.18))
+                                            .with_animation(
+                                                SharedString::from(format!(
+                                                    "sidebar-agent-wake-anim-{tab_id}-{generation}"
+                                                )),
+                                                Animation::new(wake_duration)
+                                                    .with_easing(crate::ui::motion::settle),
+                                                move |el, delta| {
+                                                    let diameter = ROW_STATUS_DOT
+                                                        + (ROW_STATUS_SLOT - ROW_STATUS_DOT)
+                                                            * delta;
+                                                    el.size(px(diameter))
+                                                        .opacity((1.0 - delta).clamp(0.0, 1.0))
+                                                },
+                                            ),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .size(px(ROW_STATUS_DOT))
+                            .rounded_full()
+                            .when(!hollow, |d| d.bg(fill))
+                            .when(hollow, |d| d.border_1().border_color(fill)),
+                    ),
             }
             .into_any_element(),
         )
@@ -2123,10 +2172,11 @@ fn avatar_disc(
                 .filter(|_| badge)
                 .and_then(|s| s.dot_rgb())
                 .map(|rgb| {
-                    // A working agent's dot blinks, so a column of tabs
-                    // says at a glance which ones are still going.
-                    let faded =
-                        status == Some(crate::core::cli_agent::AgentStatus::Working) && !blink_on;
+                    // A working agent's dot blinks unless motion is reduced, so
+                    // a column of tabs says at a glance which ones are still going.
+                    let faded = !cx.reduce_motion()
+                        && status == Some(crate::core::cli_agent::AgentStatus::Working)
+                        && !blink_on;
                     LyrelApp::status_dot(rgb, unread, size, cx.theme().background, hollow, faded)
                 });
             // Which agent this is, and what it wants, were carried entirely

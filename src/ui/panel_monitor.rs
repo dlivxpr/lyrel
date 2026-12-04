@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Entity, EntityId, IntoElement, MouseButton, Subscription, Task, Window,
     div, prelude::*, px, rems,
@@ -224,6 +224,9 @@ pub(crate) struct MonitorState {
     selected: Option<ProcKey>,
     /// The pane `expanded`/`selected` belong to. A pane switch resets both.
     pane: Option<u64>,
+    /// Bumped on pane/owner changes so newly attached process trees start
+    /// settled without animating against stale disclosure keys.
+    disclosure_epoch: u64,
     _input_sub: Subscription,
 }
 
@@ -247,6 +250,7 @@ impl MonitorState {
             expanded: HashSet::new(),
             selected: None,
             pane: None,
+            disclosure_epoch: 0,
             _input_sub: sub,
         }
     }
@@ -259,6 +263,7 @@ impl MonitorState {
             self.pane = Some(pane);
             self.expanded.clear();
             self.selected = None;
+            self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
         }
     }
 
@@ -268,6 +273,7 @@ impl MonitorState {
     pub(crate) fn reset_branches(&mut self) {
         self.expanded.clear();
         self.selected = None;
+        self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
     }
 
     /// A fresh snapshot landed; only keys that name a process, not just a
@@ -437,6 +443,22 @@ fn visible_rows<'a>(
     }
     walk_filtered(roots, filter, &mut out);
     out
+}
+
+/// Counts visible rows under a parent process node given the current
+/// `expanded` set, independent of whether the parent itself is expanded or
+/// collapsing.
+fn count_visible_monitor_children(nodes: &[ProcNode], expanded: &HashSet<ProcKey>) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            1 + if !node.children.is_empty() && expanded.contains(&node.key) {
+                count_visible_monitor_children(&node.children, expanded)
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 /// How much the process answer can be trusted, shown as an explicit marker
@@ -807,20 +829,41 @@ impl LyrelApp {
                         Some(procs) => {
                             let mut tree = build_tree(&procs.procs);
                             sort_tree(&mut tree, self.monitor.sort, &self.right_panel.cpu);
-                            let rows = visible_rows(&tree, &self.monitor.expanded, &filter);
                             let mut list = v_flex().px(px(CONTENT_INSET)).pb(px(SECTION_GAP));
-                            if rows.is_empty() {
+                            if !filter.trim().is_empty() {
+                                let rows = visible_rows(&tree, &self.monitor.expanded, &filter);
+                                if rows.is_empty() {
+                                    list = list.child(self.panel_empty(
+                                        t(L10nKey::MonitorProcsEmpty),
+                                        Some(t(L10nKey::MonitorProcsEmptyHint)),
+                                        cx,
+                                    ));
+                                } else {
+                                    for row in rows {
+                                        let progress =
+                                            (!row.node.children.is_empty()).then_some(1.0_f32);
+                                        list = list.child(self.monitor_row(
+                                            pane_id,
+                                            row,
+                                            progress,
+                                            mono.clone(),
+                                            cx,
+                                        ));
+                                    }
+                                }
+                            } else if tree.is_empty() {
                                 list = list.child(self.panel_empty(
                                     t(L10nKey::MonitorProcsEmpty),
                                     Some(t(L10nKey::MonitorProcsEmptyHint)),
                                     cx,
                                 ));
                             } else {
-                                for row in rows {
-                                    list = list.child(self.monitor_row(
+                                for node in &tree {
+                                    list = list.child(self.render_monitor_node(
                                         pane_id,
-                                        row,
+                                        node,
                                         mono.clone(),
+                                        window,
                                         cx,
                                     ));
                                 }
@@ -1575,10 +1618,72 @@ impl LyrelApp {
             .into_any_element()
     }
 
+    fn render_monitor_node(
+        &self,
+        pane_id: u64,
+        node: &ProcNode,
+        mono: gpui_kit::SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if node.children.is_empty() {
+            return self.monitor_row(pane_id, VisibleRow { node, folded: None }, None, mono, cx);
+        }
+        let expanded = self.monitor.expanded.contains(&node.key);
+        let visible_child_rows =
+            count_visible_monitor_children(&node.children, &self.monitor.expanded);
+        let started_tag = node
+            .key
+            .started
+            .map(|s| format!("s{s}"))
+            .unwrap_or_else(|| "x".into());
+        let disclosure_id = gpui_kit::SharedString::from(format!(
+            "monitor-disclosure-{}-{pane_id}-{}-{started_tag}",
+            self.monitor.disclosure_epoch, node.key.pid
+        ));
+        let state = crate::ui::tree_disclosure::sample(
+            disclosure_id,
+            expanded,
+            visible_child_rows,
+            window,
+            cx,
+        );
+        let row_el = self.monitor_row(
+            pane_id,
+            VisibleRow {
+                node,
+                folded: (!expanded).then(|| node.descendants()),
+            },
+            Some(state.progress),
+            mono.clone(),
+            cx,
+        );
+        if !state.show_children {
+            return row_el;
+        }
+        let mut children = v_flex();
+        for child in &node.children {
+            children =
+                children.child(self.render_monitor_node(pane_id, child, mono.clone(), window, cx));
+        }
+        let subtree_id = gpui_kit::SharedString::from(format!(
+            "monitor-subtree-{pane_id}-{}-{started_tag}",
+            node.key.pid
+        ));
+        let wrapped = crate::ui::tree_disclosure::wrap_children(
+            subtree_id,
+            state,
+            visible_child_rows as f32 * PROC_ROW_H,
+            children,
+        );
+        v_flex().child(row_el).child(wrapped).into_any_element()
+    }
+
     fn monitor_row(
         &self,
         pane_id: u64,
         row: VisibleRow,
+        chevron_progress: Option<f32>,
         mono: gpui_kit::SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1599,14 +1704,8 @@ impl LyrelApp {
         ));
         let a11y = format!("{} {}", entry.name, entry.pid);
 
-        let chevron = has_children.then(|| {
-            Icon::new(match expanded {
-                true => IconName::ChevronDown,
-                false => IconName::ChevronRight,
-            })
-            .size(px(CHEVRON_SLOT))
-            .text_color(muted)
-        });
+        let chevron = chevron_progress
+            .map(|progress| crate::ui::tree_disclosure::chevron(progress, px(CHEVRON_SLOT), muted));
 
         use gpui_kit::component::menu::ContextMenuExt as _;
         let app = cx.entity().downgrade();

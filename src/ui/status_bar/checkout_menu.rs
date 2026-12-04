@@ -319,9 +319,6 @@ fn checkout_file_actions(
                         }
                         ViewFilesTarget::RemoteRepo(root) => {
                             let _ = app_for_view.update(cx, |app, cx| {
-                                if !app.right_panel_open(cx) {
-                                    app.toggle_right_panel(cx);
-                                }
                                 app.set_right_panel_tab(
                                     lyrel_core::core::config::RightPanelTab::Files,
                                     window,

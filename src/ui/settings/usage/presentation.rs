@@ -52,7 +52,14 @@ fn remaining_ratio(pool: &providers::Pool) -> Option<f64> {
     (remaining.is_finite() && remaining >= 0. && limit.is_finite() && limit > 0.)
         .then(|| (remaining / limit).clamp(0., 1.))
 }
-fn render_pool(pool: &providers::Pool, percentages: bool, cx: &gpui_kit::App) -> gpui_kit::Div {
+fn render_pool(
+    account_id: Uuid,
+    pool_idx: usize,
+    pool: &providers::Pool,
+    percentages: bool,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Div {
     let ratio = remaining_ratio(pool);
     let unit = if pool.unit == "requests" {
         t(L10nKey::UsageRequests)
@@ -95,6 +102,15 @@ fn render_pool(pool: &providers::Pool, percentages: bool, cx: &gpui_kit::App) ->
     // Only an upstream percentage or a real remaining/limit pair can draw a bar.
     // Original decimal strings remain the source of truth in the quota details.
     if let Some(ratio) = ratio {
+        let bar_id =
+            gpui_kit::SharedString::from(format!("usage-pool-bar-{account_id}-{pool_idx}"));
+        let animated = gpui_kit::base::transition(
+            bar_id.clone(),
+            ratio as f32,
+            crate::ui::motion::transition_quint(crate::ui::motion::CARD_EXPAND_MS, cx),
+            window,
+            cx,
+        );
         metric = metric.child(
             div()
                 .h(gpui_kit::rems(0.25))
@@ -103,8 +119,10 @@ fn render_pool(pool: &providers::Pool, percentages: bool, cx: &gpui_kit::App) ->
                 .bg(cx.theme().muted)
                 .child(
                     div()
+                        .id(bar_id)
+                        .test_support()
                         .h_full()
-                        .w(gpui_kit::relative(ratio as f32))
+                        .w(gpui_kit::relative(animated.clamp(0., 1.)))
                         .rounded_sm()
                         .bg(cx.theme().foreground),
                 ),
@@ -233,14 +251,18 @@ impl UsagePage {
         &self,
         provider: Provider,
         accounts: &[Account],
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let data = self.data.read(cx);
+        let (data_loading, data_has_error) = {
+            let data = self.data.read(cx);
+            (data.loading, data.error.is_some())
+        };
         let mut cards = v_flex().gap_2().w_full().min_w_0();
         let mut count = 0;
         for account in accounts.iter().filter(|a| a.provider == provider) {
             count += 1;
-            cards = cards.child(self.render_account(account, cx));
+            cards = cards.child(self.render_account(account, window, cx));
         }
         let mut section = v_flex()
             .id(format!("usage-provider-{provider:?}"))
@@ -297,7 +319,7 @@ impl UsagePage {
                             t(L10nKey::UsageAdd),
                             provider.label()
                         ))
-                        .disabled(self.submitting || data.loading || data.error.is_some())
+                        .disabled(self.submitting || data_loading || data_has_error)
                         .on_click(cx.listener(
                             move |page, _, window, cx| page.open_add(provider, window, cx),
                         )),
@@ -316,9 +338,9 @@ impl UsagePage {
                     .py_2()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t(if data.loading {
+                    .child(t(if data_loading {
                         L10nKey::UsageLoading
-                    } else if data.error.is_some() {
+                    } else if data_has_error {
                         L10nKey::UsageAccountsUnavailable
                     } else {
                         L10nKey::UsageProviderEmpty
@@ -329,7 +351,12 @@ impl UsagePage {
         }
         section.into_any_element()
     }
-    fn render_account(&self, account: &Account, cx: &Context<Self>) -> gpui_kit::AnyElement {
+    fn render_account(
+        &self,
+        account: &Account,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let id = account.id;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
@@ -544,8 +571,8 @@ impl UsagePage {
                     if report.expired == Some(true) {
                         row = row.child(t(L10nKey::UsageUnavailable));
                     }
-                    for pool in &report.pools {
-                        row = row.child(render_pool(pool, command_code, cx));
+                    for (pool_idx, pool) in report.pools.iter().enumerate() {
+                        row = row.child(render_pool(id, pool_idx, pool, command_code, window, cx));
                     }
                     if let Some(error) = report.enhancement {
                         row = row.child(div().text_color(danger).child(format!(
@@ -988,15 +1015,15 @@ impl UsagePage {
                 )
                 .on_click(cx.listener(|p, _, w, cx| p.submit(w, cx))),
             );
-        dialog::card("usage-form", t(title).trim_end_matches('…'), 540., cx)
+        let card = dialog::card("usage-form", t(title).trim_end_matches('…'), 540., cx)
             .w(gpui_kit::rems(34.))
             .max_w_full()
             .max_h_full()
             .child(dialog::header(t(title).trim_end_matches('…'), cx))
             .child(form)
             .child(footer)
-            .focus_trap("usage-form-trap", &self.form_focus)
-            .into_any_element()
+            .focus_trap("usage-form-trap", &self.form_focus);
+        dialog::enter("usage-form-entrance", card, cx).into_any_element()
     }
 
     pub(super) fn render_overlay(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
@@ -1025,10 +1052,13 @@ impl UsagePage {
     }
 }
 impl Render for UsagePage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let data = self.data.read(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (data_error, accounts) = {
+            let data = self.data.read(cx);
+            (data.error, data.stored.accounts.clone())
+        };
         let mut sections = v_flex().gap_5().min_w_0().pb_4();
-        if let Some(error) = data.error.or(if self.edit.is_none() {
+        if let Some(error) = data_error.or(if self.edit.is_none() {
             self.error
         } else {
             None
@@ -1077,7 +1107,7 @@ impl Render for UsagePage {
                         ),
                 );
             for &provider in providers {
-                group = group.child(self.render_provider(provider, &data.stored.accounts, cx));
+                group = group.child(self.render_provider(provider, &accounts, window, cx));
             }
             sections = sections.child(group);
         }

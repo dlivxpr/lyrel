@@ -333,7 +333,11 @@ impl SettingsWindow {
         )
     }
 
-    pub(crate) fn render_settings_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_settings_appearance(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use lyrel_core::core::config::{
             FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, UI_FONT_SIZE_MAX,
             UI_FONT_SIZE_MIN,
@@ -495,13 +499,17 @@ impl SettingsWindow {
         let motion_index = match motion_preference {
             MotionPreference::System => 0,
             MotionPreference::Reduce => 1,
-            MotionPreference::Allow => 2,
+            MotionPreference::Snappy => 2,
+            MotionPreference::Fast => 3,
+            MotionPreference::Allow => 4,
         };
         let motion_control = self.settings_choice(
             "motion-preference",
             &[
                 t(L10nKey::SettingsMotionFollowSystem),
                 t(L10nKey::SettingsMotionReduce),
+                t(L10nKey::SettingsMotionSnappy),
+                t(L10nKey::SettingsMotionFast),
                 t(L10nKey::SettingsMotionAllow),
             ],
             motion_index,
@@ -510,6 +518,8 @@ impl SettingsWindow {
                 let preference = match index {
                     0 => MotionPreference::System,
                     1 => MotionPreference::Reduce,
+                    2 => MotionPreference::Snappy,
+                    3 => MotionPreference::Fast,
                     _ => MotionPreference::Allow,
                 };
                 this.set_motion_preference(preference, cx);
@@ -517,7 +527,7 @@ impl SettingsWindow {
         );
 
         let mut groups = vec![self.render_theme_group(cx)];
-        groups.extend(self.render_theme_editor_group(cx));
+        groups.extend(self.render_theme_editor_group(window, cx));
         groups.push(
             self.settings_group(
                 Some(t(L10nKey::SettingsMotionGroup)),

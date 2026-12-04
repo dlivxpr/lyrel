@@ -308,7 +308,7 @@ impl Render for TextPrompt {
             .items_center()
             .justify_start()
             .pt(px(top))
-            .child(card)
+            .child(dialog::enter("prompt-card-entrance", card, cx))
     }
 }
 

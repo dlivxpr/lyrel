@@ -11,7 +11,10 @@
 
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::{App, Div, ElementId, Hsla, SharedString, Stateful, div, prelude::*, px, rems};
+use gpui_kit::{
+    AnimationExt as _, AnyElement, App, Div, ElementId, Hsla, MouseButton, SharedString, Stateful,
+    div, prelude::*, px, rems,
+};
 
 use crate::ui::right_panel::{HEADING, TEXT};
 use lyrel_ui_base::presets::Surface;
@@ -47,13 +50,36 @@ pub(crate) fn card(
 ) -> Stateful<Div> {
     v_flex()
         .id(id)
+        .relative()
         .role(gpui_kit::Role::Dialog)
         .aria_label(title)
         .occlude()
+        // Clicks anywhere inside a dialog card — including while its entrance
+        // transition is in flight — must never bubble to a dismissing scrim.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .w(px(width))
         .map(|panel| crate::ui::theme::floating_surface(panel, cx))
         .rounded(px(CARD_RADIUS))
         .overflow_hidden()
+}
+
+/// Applies the shared transient entrance (`TRANSIENT_MS = 190ms`, `-0.5rem`
+/// vertical drop + opacity fade, `ease_out_quint`, scaled by
+/// `motion::speed_scale`) to a unified modal dialog card. Under `Off` /
+/// reduced motion the card renders at its final state in 0 animation frames.
+pub(crate) fn enter<E: Styled + IntoElement + 'static>(
+    id: impl Into<ElementId>,
+    card: E,
+    cx: &App,
+) -> AnyElement {
+    if crate::ui::motion::is_reduced(cx) {
+        return card.into_any_element();
+    }
+    card.with_animation(id, crate::ui::motion::entrance(cx), |card, delta| {
+        card.opacity(delta)
+            .top(rems(crate::ui::motion::FLOAT_OFFSET * (delta - 1.0)))
+    })
+    .into_any_element()
 }
 
 /// The title row: the title at body size in medium, and the `esc` cap on the
@@ -214,4 +240,181 @@ pub(crate) fn chord(tokens: impl IntoIterator<Item = impl Into<SharedString>>, c
         .flex_shrink_0()
         .gap(px(3.))
         .children(tokens.into_iter().map(|t| keycap(t, cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Focusable as _, TestAppContext, point, px};
+    use lyrel_core::core::config::MotionPreference;
+    use lyrel_ui_base::config::Config;
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn set_motion(vcx: &mut gpui_kit::VisualTestContext, preference: MotionPreference) {
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = preference;
+            crate::ui::motion::apply(cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    fn open_sample_worktree_dialog(
+        app: &gpui_kit::Entity<crate::ui::app::LyrelApp>,
+        vcx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let host = lyrel_core::host::local::LocalHost::new();
+        let defaults = crate::core::worktree::WorktreeDefaults {
+            dir: PathBuf::from("worktrees"),
+            name: "feature".into(),
+            base: "main".into(),
+            has_setup: false,
+            setup_hint: None,
+        };
+        app.update_in(vcx, |app, window, cx| {
+            app.open_worktree_prompt(host, PathBuf::from("."), None, defaults, window, cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn modal_dialog_entrance_click_safety_escape_focus_speed_and_off_parity(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, mut daemon) = crate::ui::app::test_window::harness_with_pane(cx);
+        let pane_focus = app.update_in(&mut vcx, |app, window, cx| {
+            app.focus_active(window, cx);
+            app.tabs[app.tabs.active_index()]
+                .detail_pane(window, cx)
+                .expect("harness has one pane")
+                .read(cx)
+                .focus_handle(cx)
+        });
+
+        // 1. Under Allow, opening a unified dialog card animates in from above (-0.5rem).
+        set_motion(&mut vcx, MotionPreference::Allow);
+        open_sample_worktree_dialog(&app, &mut vcx);
+        let start_top = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let card = window.find("worktree-prompt-card");
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "dialog entrance schedules animation frames under Allow"
+            );
+            card.bounds().top()
+        });
+
+        // 2. Clicking inside the moving card mid-entrance never triggers backdrop dismissal.
+        vcx.executor().advance_clock(Duration::from_millis(10));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click_at("worktree-prompt-card", point(px(24.), px(8.)), cx);
+            assert!(
+                window.try_find("worktree-prompt-card").is_some(),
+                "clicking inside an entering dialog card must not dismiss it"
+            );
+        });
+
+        // Settle and verify card dropped down from above.
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+        let settled_top = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("worktree-prompt-card").bounds().top()
+        });
+        assert!(
+            start_top < settled_top,
+            "dialog card should enter from above ({start_top:?} < {settled_top:?})"
+        );
+
+        // 3. Pressing Escape mid-entrance unmounts immediately, restores pane focus,
+        // and delivers the very next keystroke directly to ClientMsg::Input.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        open_sample_worktree_dialog(&app, &mut vcx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("worktree-prompt-card").is_none(),
+                "Escape unmounts modal dialog immediately"
+            );
+            assert_eq!(
+                window.focused(cx),
+                Some(pane_focus.clone()),
+                "Escape immediately restores focus to the terminal pane"
+            );
+        });
+        vcx.simulate_keystrokes("z");
+        vcx.run_until_parked();
+        daemon
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut received = None;
+        loop {
+            match crate::daemon::protocol::ClientMsg::read(&mut daemon) {
+                Ok(crate::daemon::protocol::ClientMsg::Input(bytes)) => {
+                    received = Some(bytes);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) => panic!("pane socket failed: {e}"),
+            }
+        }
+        assert_eq!(
+            received.as_deref(),
+            Some(&b"z"[..]),
+            "keystroke immediately after dialog Escape reaches ClientMsg::Input"
+        );
+
+        // 4. Snappy (0.5x = 95ms) settles by 120ms, whereas Allow (190ms) would still be mid-flight.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        open_sample_worktree_dialog(&app, &mut vcx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(120));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Snappy (0.5x) dialog entrance settles by 120ms"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        // 5. Off / reduced motion renders the dialog at its final state in 0 animation frames.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        open_sample_worktree_dialog(&app, &mut vcx);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("worktree-prompt-card").visible());
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Off opens modal dialog in 0 animation frames"
+            );
+        });
+    }
 }

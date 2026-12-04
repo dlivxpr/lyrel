@@ -66,7 +66,7 @@ const SWAP_CORE: f32 = 0.34;
 /// `docs/research/diri-right-panel-motion.md`) uses 110 ms: long enough to
 /// read as the target moving, short enough that nobody waits on it. The
 /// terminal underneath never moves — the glide is paint, not layout.
-pub(crate) const GLIDE_MS: u64 = 110;
+pub(crate) use crate::ui::motion::GLIDE_MS;
 
 /// Where a dragged pane would land.
 ///
@@ -310,9 +310,8 @@ pub(crate) fn glide(state: &PaneDragState) -> Option<usize> {
 /// every transition in the app runs. The policy's default reduced-motion
 /// behavior is `Finish`, so with motion reduced the preview is drawn at its
 /// target on the very frame it changes — no glide, no waiting.
-pub(crate) fn glide_transition() -> gpui_kit::base::Transition {
-    gpui_kit::base::Transition::new(std::time::Duration::from_millis(GLIDE_MS))
-        .ease(gpui_kit::ease_out_quint())
+pub(crate) fn glide_transition(cx: &gpui_kit::App) -> gpui_kit::base::Transition {
+    crate::ui::motion::transition_quint(GLIDE_MS, cx)
 }
 
 /// Forgets last frame's landing, so a frame that offers none drops on nothing.

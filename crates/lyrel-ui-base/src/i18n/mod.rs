@@ -877,6 +877,8 @@ l10n_keys! {
     SettingsMotionPreferenceDesc,
     SettingsMotionFollowSystem,
     SettingsMotionReduce,
+    SettingsMotionSnappy,
+    SettingsMotionFast,
     SettingsMotionAllow,
     SettingsOpenThemesFolder,
     SettingsChangeThemeImage,

@@ -361,3 +361,680 @@ mod standalone_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use lyrel_core::core::config::MotionPreference;
+    use lyrel_ui_base::config::Config;
+    use std::time::Duration;
+
+    fn set_motion(vcx: &mut VisualTestContext, preference: MotionPreference) {
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = preference;
+            crate::ui::motion::apply(cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    fn settle_frames(vcx: &mut VisualTestContext, advance_ms: u64) -> usize {
+        if advance_ms > 0 {
+            vcx.executor()
+                .advance_clock(Duration::from_millis(advance_ms));
+            vcx.run_until_parked();
+        }
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+    }
+
+    /// Clicking a different Settings section glides the shared sidebar pill
+    /// (`140ms` base `ease_out_quint`, scaled by speed tier) while switching
+    /// the ready section body immediately on frame 0; `Off` settles in 0 frames.
+    #[gpui_kit::test]
+    fn settings_nav_pill_glides_while_section_body_switches_immediately(cx: &mut TestAppContext) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        // Initial render on General settles cleanly with the pill at General.
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        let initial_y =
+            vcx.update(|window, _| window.find("settings-nav-pill").bounds().origin.y.as_f32());
+
+        // Switch to Terminal via pointer: section body is immediately Terminal,
+        // while the pill begins gliding toward Terminal's row.
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.navigate_settings(SettingsSection::Terminal, None, window, cx);
+        });
+        let (frame0_y, frame0_scheduled, terminal_body_immediate) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let y = window.find("settings-nav-pill").bounds().origin.y.as_f32();
+            let scheduled = window.simulate_next_frame(cx);
+            let section = view
+                .read(cx)
+                .active_settings()
+                .unwrap()
+                .navigation
+                .section();
+            (y, scheduled, section == SettingsSection::Terminal)
+        });
+        assert!(
+            terminal_body_immediate,
+            "ready Settings section body must switch immediately on frame 0"
+        );
+        assert!(
+            frame0_scheduled > 0,
+            "sidebar pill must schedule animation frames under Normal motion"
+        );
+        assert!(
+            (frame0_y - initial_y).abs() < 1.0,
+            "frame 0 starts at the previous pill position"
+        );
+
+        // Mid-flight at 70ms (half of 140ms): strictly between start and target.
+        vcx.executor().advance_clock(Duration::from_millis(70));
+        vcx.run_until_parked();
+        let (mid_y, mid_scheduled) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let y = window.find("settings-nav-pill").bounds().origin.y.as_f32();
+            (y, window.simulate_next_frame(cx))
+        });
+        assert!(
+            mid_scheduled > 0,
+            "pill should still be in flight at 70ms under Normal (140ms)"
+        );
+        // Terminal is index 3 (General=0, Appearance=1, Toolbar=2, Terminal=3) -> +87px
+        let expected_target_y = initial_y + 3.0 * 29.0;
+        assert!(
+            mid_y > initial_y + 5.0 && mid_y < expected_target_y - 1.0,
+            "mid-flight pill y ({mid_y}) must lie between {initial_y} and {expected_target_y}"
+        );
+
+        // After 160ms total, pill settles at exact target with 0 trailing frames.
+        let trailing = settle_frames(&mut vcx, 120);
+        assert_eq!(trailing, 0, "settled pill must schedule 0 trailing frames");
+        let settled_y =
+            vcx.update(|window, _| window.find("settings-nav-pill").bounds().origin.y.as_f32());
+        assert!(
+            (settled_y - expected_target_y).abs() < 1.0,
+            "settled pill y ({settled_y}) must land on Terminal row ({expected_target_y})"
+        );
+
+        // Snappy (0.5x -> 70ms): settles by 80ms.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.navigate_settings(SettingsSection::General, None, window, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        assert_eq!(
+            settle_frames(&mut vcx, 80),
+            0,
+            "Snappy (0.5x) pill must settle within 80ms"
+        );
+
+        // Off (Reduce): settles in 0 animation frames immediately at destination.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.navigate_settings(SettingsSection::About, None, window, cx);
+        });
+        let off_y = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("settings-nav-pill").bounds().origin.y.as_f32()
+        });
+        let about_y = initial_y + 12.0 * 29.0;
+        assert!(
+            (off_y - about_y).abs() < 1.0,
+            "Off must place pill directly at About row ({about_y}), got {off_y}"
+        );
+        assert_eq!(
+            settle_frames(&mut vcx, 0),
+            0,
+            "Off must settle nav pill in 0 animation frames without advancing the clock"
+        );
+    }
+
+    /// Keyboard navigation accelerates the sidebar pill by `KEYBOARD_SCALE (0.7x)`
+    /// (~98ms under Normal vs 140ms pointer), and returning from search snaps
+    /// cleanly without flying in from the previous section.
+    #[gpui_kit::test]
+    fn settings_nav_pill_keyboard_acceleration_and_search_snap_guard(cx: &mut TestAppContext) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Allow);
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        let general_y =
+            vcx.update(|window, _| window.find("settings-nav-pill").bounds().origin.y.as_f32());
+
+        // Keyboard navigation from General -> Terminal (~98ms under Normal).
+        view.update_in(&mut vcx, |view, window, cx| {
+            if let Some(s) = view.active_settings_mut() {
+                s.navigation.mark_keyboard_navigation(true);
+            }
+            view.navigate_settings(SettingsSection::Terminal, None, window, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        // At 105ms, keyboard-scaled (98ms) transition has already settled (0 frames),
+        // whereas a 140ms pointer transition would still be running.
+        assert_eq!(
+            settle_frames(&mut vcx, 105),
+            0,
+            "keyboard nav pill (0.7x = 98ms) must settle by 105ms under Normal"
+        );
+
+        // Search hides the pill; navigating out of search snaps directly in 0 frames.
+        view.update_in(&mut vcx, |view, window, cx| {
+            let search = view.active_settings().unwrap().navigation.search().clone();
+            search.update(cx, |s, cx| s.set_value("font", window, cx));
+            view.autoselect_settings_search(cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-nav-pill").is_none(),
+                "nav pill must be hidden while searching"
+            );
+        });
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.navigate_settings(SettingsSection::About, None, window, cx);
+        });
+        let snapped_y = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("settings-nav-pill").bounds().origin.y.as_f32()
+        });
+        let about_y = general_y + 12.0 * 29.0;
+        assert!(
+            (snapped_y - about_y).abs() < 1.0,
+            "returning from hidden search state must snap pill directly to About ({about_y}), got {snapped_y}"
+        );
+        assert_eq!(
+            settle_frames(&mut vcx, 0),
+            0,
+            "snapped pill after search must schedule 0 animation frames without advancing the clock"
+        );
+    }
+
+    /// Expanding and collapsing the Appearance theme-editor card transitions its
+    /// disclosure frame (`200ms` base `ease_out_quint`), reverses smoothly
+    /// mid-flight, preserves draft/editor state, scales by speed tier, and
+    /// settles in 0 animation frames under `Off`.
+    #[gpui_kit::test]
+    fn theme_editor_card_disclosure_transitions_reverses_and_respects_motion_tiers(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        // Start on Appearance with built-in dark theme (editor collapsed).
+        let custom_id = vcx.update(|_, cx| {
+            let cfg = cx.global_mut::<Config>();
+            cfg.theme_follow_system = false;
+            cfg.theme_preset = "dark".to_string();
+            let base = lyrel_ui_base::presets::by_id(cx, "dark");
+            let id = lyrel_ui_base::presets::fork_to_file(&base).expect("fork custom theme");
+            lyrel_ui_base::presets::load_registry(cx);
+            id
+        });
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.open_settings_section(SettingsSection::Appearance, window, cx);
+        });
+        assert_eq!(settle_frames(&mut vcx, 200), 0);
+        vcx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("settings-theme-editor-disclosure")
+                    .is_none(),
+                "built-in theme must keep theme-editor disclosure unmounted"
+            );
+        });
+
+        // Expand by picking the custom editable theme (200ms Normal).
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, &custom_id, window, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "expanding theme-editor disclosure must animate under Normal"
+            );
+        });
+
+        // Mid-flight at 60ms: height is strictly between 0 and settled height.
+        vcx.executor().advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        let mid_expand_h = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+            window
+                .find("settings-theme-editor-disclosure")
+                .bounds()
+                .size
+                .height
+                .as_f32()
+        });
+        assert!(
+            mid_expand_h > 1.0,
+            "mid-flight expand height ({mid_expand_h}) must be > 0"
+        );
+
+        // Settle after 240ms total: 0 trailing frames, full settled height.
+        assert_eq!(settle_frames(&mut vcx, 200), 0);
+        let settled_h = vcx.update(|window, _| {
+            window
+                .find("settings-theme-editor-disclosure")
+                .bounds()
+                .size
+                .height
+                .as_f32()
+        });
+        assert!(
+            mid_expand_h < settled_h - 1.0,
+            "mid-flight expand height ({mid_expand_h}) must be strictly less than settled height ({settled_h})"
+        );
+
+        // Collapse by switching back to built-in dark theme, then reverse mid-flight.
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, "dark", window, cx);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        let mid_collapse_h = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+            window
+                .find("settings-theme-editor-disclosure")
+                .bounds()
+                .size
+                .height
+                .as_f32()
+        });
+        assert!(
+            mid_collapse_h > 1.0 && mid_collapse_h < settled_h - 1.0,
+            "mid-flight collapse height ({mid_collapse_h}) must lie strictly between 0 and {settled_h}"
+        );
+
+        // Reverse mid-flight back to custom theme: settles back to open with intact editor/draft.
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, &custom_id, window, cx);
+        });
+        assert_eq!(settle_frames(&mut vcx, 260), 0);
+        vcx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("settings-theme-editor-disclosure")
+                    .is_some()
+            );
+        });
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.set_active_theme_dark(false, window, cx);
+            assert!(
+                view.theme_draft_dirty(),
+                "theme editor draft state remains intact after mid-flight reversal"
+            );
+            view.cancel_theme_draft(window, cx);
+        });
+
+        // Finish a full collapse and verify it unmounts cleanly.
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, "dark", window, cx);
+        });
+        assert_eq!(settle_frames(&mut vcx, 260), 0);
+        vcx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("settings-theme-editor-disclosure")
+                    .is_none(),
+                "fully collapsed theme-editor disclosure must unmount"
+            );
+        });
+
+        // Snappy (0.5x -> 100ms): settles within 110ms.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, &custom_id, window, cx);
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        assert_eq!(
+            settle_frames(&mut vcx, 110),
+            0,
+            "Snappy (0.5x) theme-editor disclosure must settle within 110ms"
+        );
+
+        // Off (Reduce): settles in 0 animation frames without advancing the clock.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, "dark", window, cx);
+        });
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        vcx.update(|window, _| {
+            assert!(
+                window
+                    .try_find("settings-theme-editor-disclosure")
+                    .is_none()
+            );
+        });
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.pick_slot_theme(true, &custom_id, window, cx);
+        });
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        vcx.update(|window, _| {
+            let h = window
+                .find("settings-theme-editor-disclosure")
+                .bounds()
+                .size
+                .height
+                .as_f32();
+            assert!(
+                (h - settled_h).abs() < 2.0,
+                "Off must immediately expand to settled height ({settled_h}), got {h}"
+            );
+        });
+    }
+
+    /// Switching time ranges in Statistics smoothly interpolates token
+    /// composition bar widths in place (`200ms` base `CARD_EXPAND_MS`), scales
+    /// by speed tier, and settles in 0 animation frames under `Off`.
+    #[gpui_kit::test]
+    fn statistics_chart_bars_interpolate_across_range_changes_and_settle_under_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        // Seed two days of native usage with very different input/output ratios:
+        // Today: 90 input / 10 output (90% input)
+        // 3 days ago: 10 input / 90 output (combined LastSevenDays -> 50% input)
+        let temp = tempfile::tempdir().expect("scratch statistics dir");
+        std::fs::create_dir(temp.path().join("sessions")).unwrap();
+        let today_ts = chrono::Utc::now().to_rfc3339();
+        let earlier_ts = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        let sample = format!(
+            concat!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"motion-stats\",\"timestamp\":\"{earlier}\",\"cwd\":\"/work\"}}\n",
+                "{{\"type\":\"model_usage\",\"id\":\"c1\",\"timestamp\":\"{earlier}\",\"provider\":\"test\",\"model\":\"fixture\",\"usage\":{{\"input\":10,\"output\":90,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":100,\"cost\":{{\"total\":0.1}}}}}}\n",
+                "{{\"type\":\"model_usage\",\"id\":\"c2\",\"timestamp\":\"{today}\",\"provider\":\"test\",\"model\":\"fixture\",\"usage\":{{\"input\":90,\"output\":10,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":100,\"cost\":{{\"total\":0.9}}}}}}\n",
+            ),
+            earlier = earlier_ts,
+            today = today_ts,
+        );
+        std::fs::write(temp.path().join("sessions/native.jsonl"), sample).unwrap();
+        vcx.update(|_, cx| {
+            let cfg = cx.global_mut::<Config>();
+            cfg.agent_launch.insert(
+                "omp".into(),
+                format!(
+                    "OMP_PROFILE=default PI_CODING_AGENT_DIR='{}' omp",
+                    temp.path().display()
+                ),
+            );
+            cfg.agent_launch.insert(
+                "kimi".into(),
+                format!(
+                    "KIMI_CODE_HOME='{}' kimi",
+                    temp.path().join("kimi").display()
+                ),
+            );
+            cfg.agent_launch.insert(
+                "opencode".into(),
+                format!("'{}/missing/opencode'", temp.path().display()),
+            );
+            cfg.agent_launch.insert(
+                "pi".into(),
+                format!(
+                    "PI_CODING_AGENT_DIR='{}' pi --session-dir '{}'",
+                    temp.path().join("pi-agent").display(),
+                    temp.path().join("pi-sessions").display()
+                ),
+            );
+            cfg.agent_launch.insert(
+                "hermes".into(),
+                format!("HERMES_HOME='{}' hermes --safe-mode", temp.path().display()),
+            );
+        });
+
+        let wait_loaded = |vcx: &mut VisualTestContext, view: &Entity<SettingsWindow>| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                let waiting =
+                    vcx.update(|_, cx| view.read(cx).active_settings().unwrap().statistics.loading);
+                if !waiting {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "statistics load did not settle"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.open_settings_section(SettingsSection::Statistics, window, cx);
+            view.select_statistics_period(lyrel_insights::statistics::Period::Today, cx);
+        });
+        wait_loaded(&mut vcx, &view);
+        assert_eq!(settle_frames(&mut vcx, 260), 0);
+
+        let today_input_w = vcx.update(|window, _| {
+            window
+                .find("statistics-composition-segment-0")
+                .bounds()
+                .size
+                .width
+                .as_f32()
+        });
+        assert!(
+            today_input_w > 10.0,
+            "today input segment must have positive width"
+        );
+
+        // Switch range Today (90% input) -> LastSevenDays (50% input): animates over 200ms.
+        view.update_in(&mut vcx, |view, _, cx| {
+            view.select_statistics_period(lyrel_insights::statistics::Period::LastSevenDays, cx);
+        });
+        wait_loaded(&mut vcx, &view);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "changing Statistics range must animate composition bar under Normal"
+            );
+        });
+
+        vcx.executor().advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        let mid_w = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+            window
+                .find("statistics-composition-segment-0")
+                .bounds()
+                .size
+                .width
+                .as_f32()
+        });
+
+        assert_eq!(settle_frames(&mut vcx, 200), 0);
+        let week_input_w = vcx.update(|window, _| {
+            window
+                .find("statistics-composition-segment-0")
+                .bounds()
+                .size
+                .width
+                .as_f32()
+        });
+        assert!(
+            week_input_w < today_input_w - 5.0,
+            "LastSevenDays input width ({week_input_w}) should be smaller than Today ({today_input_w})"
+        );
+        assert!(
+            mid_w < today_input_w - 1.0 && mid_w > week_input_w + 1.0,
+            "mid-flight width ({mid_w}) must lie strictly between {today_input_w} and {week_input_w}"
+        );
+
+        // Snappy (0.5x -> 100ms): settles within 110ms.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        view.update_in(&mut vcx, |view, _, cx| {
+            view.select_statistics_period(lyrel_insights::statistics::Period::Today, cx);
+        });
+        wait_loaded(&mut vcx, &view);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        assert_eq!(
+            settle_frames(&mut vcx, 110),
+            0,
+            "Snappy (0.5x) Statistics bar transition must settle within 110ms"
+        );
+
+        // Off (Reduce): settles in 0 animation frames directly at new ratio.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        view.update_in(&mut vcx, |view, _, cx| {
+            view.select_statistics_period(lyrel_insights::statistics::Period::LastSevenDays, cx);
+        });
+        wait_loaded(&mut vcx, &view);
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        let off_w = vcx.update(|window, _| {
+            window
+                .find("statistics-composition-segment-0")
+                .bounds()
+                .size
+                .width
+                .as_f32()
+        });
+        assert!(
+            (off_w - week_input_w).abs() < 1.5,
+            "Off must land immediately on target width ({week_input_w}), got {off_w}"
+        );
+    }
+
+    /// Updating a Usage account's quota pool ratio smoothly interpolates its
+    /// progress bar width (`200ms` base `CARD_EXPAND_MS`), scales by speed tier,
+    /// and settles in 0 animation frames under `Off`.
+    #[gpui_kit::test]
+    fn usage_quota_progress_bar_interpolates_on_refresh_and_settles_under_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.open_settings_section(SettingsSection::Usage, window, cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            let loading = vcx.update(|_, cx| crate::ui::settings::usage::test_usage_loading(cx));
+            if !loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial usage load did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(settle_frames(&mut vcx, 200), 0);
+
+        // Seed 80% remaining quota and settle.
+        let account_id = vcx.update(|_, cx| {
+            crate::ui::settings::usage::seed_test_usage_pool_remaining(cx, None, "80", "100")
+        });
+        let bar_id = gpui_kit::SharedString::from(format!("usage-pool-bar-{account_id}-0"));
+        assert_eq!(settle_frames(&mut vcx, 260), 0);
+        let initial_w =
+            vcx.update(|window, _| window.find(bar_id.clone()).bounds().size.width.as_f32());
+        assert!(
+            initial_w > 20.0,
+            "initial 80% quota bar must have positive width"
+        );
+
+        // Refresh quota to 20% remaining: animates smoothly over 200ms.
+        vcx.update(|_, cx| {
+            crate::ui::settings::usage::seed_test_usage_pool_remaining(
+                cx,
+                Some(account_id),
+                "20",
+                "100",
+            );
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "updating Usage quota ratio must animate progress bar under Normal"
+            );
+        });
+
+        vcx.executor().advance_clock(Duration::from_millis(60));
+        vcx.run_until_parked();
+        let mid_w = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+            window.find(bar_id.clone()).bounds().size.width.as_f32()
+        });
+
+        assert_eq!(settle_frames(&mut vcx, 200), 0);
+        let low_w =
+            vcx.update(|window, _| window.find(bar_id.clone()).bounds().size.width.as_f32());
+        assert!(
+            low_w < initial_w * 0.5,
+            "20% bar ({low_w}) must be much narrower than 80% bar ({initial_w})"
+        );
+        assert!(
+            mid_w < initial_w - 2.0 && mid_w > low_w + 2.0,
+            "mid-flight quota width ({mid_w}) must lie strictly between {initial_w} and {low_w}"
+        );
+
+        // Snappy (0.5x -> 100ms): settles within 110ms.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        vcx.update(|_, cx| {
+            crate::ui::settings::usage::seed_test_usage_pool_remaining(
+                cx,
+                Some(account_id),
+                "80",
+                "100",
+            );
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        assert_eq!(
+            settle_frames(&mut vcx, 110),
+            0,
+            "Snappy (0.5x) Usage quota bar must settle within 110ms"
+        );
+
+        // Off (Reduce): settles in 0 animation frames immediately at 20% width.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        vcx.update(|_, cx| {
+            crate::ui::settings::usage::seed_test_usage_pool_remaining(
+                cx,
+                Some(account_id),
+                "20",
+                "100",
+            );
+        });
+        assert_eq!(settle_frames(&mut vcx, 0), 0);
+        let off_w =
+            vcx.update(|window, _| window.find(bar_id.clone()).bounds().size.width.as_f32());
+        assert!(
+            (off_w - low_w).abs() < 1.5,
+            "Off must land immediately on 20% quota width ({low_w}), got {off_w}"
+        );
+    }
+}

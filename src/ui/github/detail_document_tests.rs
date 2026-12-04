@@ -67,8 +67,14 @@ fn enter_opens_the_detail_document_and_escape_returns_to_the_list(cx: &mut TestA
     });
     // The explicit keyboard open lands in the document area, focus included,
     // while the list stays in the panel with its selection untouched.
-    vcx.update(|window, cx| {
-        window.render_frame(cx);
+    vcx.update(|window, cx| window.render_frame(cx));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    vcx.run_until_parked();
+    wait_for_remotes_idle(&app, &mut vcx);
+    vcx.update(|window, _| {
         assert!(window.find("github-detail-document").visible());
         assert_eq!(window.find("github-detail-document").focused(), Some(true));
         assert!(window.find("github-detail-header").visible());
@@ -144,6 +150,14 @@ fn clicking_a_row_opens_the_detail_over_a_file_and_close_restores_it(cx: &mut Te
         window.render_frame(cx);
         window.click("panel-github-item-7", cx);
         window.render_frame(cx);
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(
+            crate::ui::motion::PANEL_SLIDE_MS + 40,
+        ));
+    vcx.run_until_parked();
+    wait_for_remotes_idle(&app, &mut vcx);
+    vcx.update(|window, _| {
         assert!(window.find("github-detail-document").visible());
         assert!(
             window.try_find("code-status-bar").is_none(),
@@ -172,15 +186,30 @@ fn clicking_a_row_opens_the_detail_over_a_file_and_close_restores_it(cx: &mut Te
 
 #[gpui_kit::test]
 fn the_detail_document_docks_and_fills_like_other_documents(cx: &mut TestAppContext) {
-    let (_checkout, root, _app, mut vcx, _pane) = detail_doc_panel(cx, Kind::Issues);
+    let (_checkout, root, app, mut vcx, _pane) = detail_doc_panel(cx, Kind::Issues);
     vcx.update(|window, cx| {
         window.render_frame(cx);
         window.click("panel-github-item-7", cx);
         window.render_frame(cx);
-        // Docked beside the terminal, the document takes the column's width.
+    });
+    let advance_slide = |vcx: &mut VisualTestContext| {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::ui::motion::PANEL_SLIDE_MS + 40,
+            ));
+        vcx.run_until_parked();
+        wait_for_remotes_idle(&app, vcx);
+    };
+    advance_slide(&mut vcx);
+    // Docked beside the terminal, the document takes the column's width.
+    let docked = vcx.update(|window, cx| {
         let docked = window.find("github-detail-document").bounds();
         window.click(("document-layout", 1usize), cx);
         window.render_frame(cx);
+        docked
+    });
+    advance_slide(&mut vcx);
+    vcx.update(|window, cx| {
         let filled = window.find("github-detail-document").bounds();
         assert!(
             filled.size.width > docked.size.width,
@@ -188,6 +217,9 @@ fn the_detail_document_docks_and_fills_like_other_documents(cx: &mut TestAppCont
         );
         window.click(("document-layout", 0usize), cx);
         window.render_frame(cx);
+    });
+    advance_slide(&mut vcx);
+    vcx.update(|window, _| {
         let again = window.find("github-detail-document").bounds();
         assert_eq!(
             again.size.width, docked.size.width,

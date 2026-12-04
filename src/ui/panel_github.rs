@@ -47,6 +47,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.title_bridge.begin_github_panel_render();
         let target = self.github_target(window, cx);
         // No trailing tile: on macOS that would add a "GitHub" heading row no
         // other tab has, just to hold ↻. Refresh sits with the repository's
@@ -160,13 +161,22 @@ impl LyrelApp {
         v_flex()
             .flex_1()
             .min_h_0()
+            .relative()
+            .child(self.title_bridge.github_shell_viewport_probe())
             .child(title)
             .children(pinned)
-            .child(lyrel_ui_base::scrollbar::with_vertical_scrollbar(
-                "panel-github-scrollbar",
-                scroller,
-                scroll,
-            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.title_bridge.github_list_viewport_probe())
+                    .child(lyrel_ui_base::scrollbar::with_vertical_scrollbar(
+                        "panel-github-scrollbar",
+                        scroller,
+                        scroll,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -362,8 +372,15 @@ impl LyrelApp {
                     .font_family(mono.clone())
                     .child(branch.to_string()),
             );
+        let item_state = item.state;
+        let row_title = item.title.clone();
         let row = h_flex()
             .id("panel-github-branch-pull")
+            .relative()
+            .child(
+                self.title_bridge
+                    .github_row_probe(slug.clone(), number, true),
+            )
             .items_center()
             .gap(px(8.))
             .h(px(ROW_H))
@@ -377,7 +394,27 @@ impl LyrelApp {
                 gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
+                let was_closed = this.document_front().is_none();
+                let row_bounds = this.title_bridge.visible_github_row_bounds(&slug, number);
                 this.github_open_detail(slug.clone(), number, window, cx);
+                this.begin_side_panel_open_bridge(
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Github,
+                        source: crate::ui::title_bridge::BridgeSource::Github {
+                            slug: slug.clone(),
+                            number,
+                        },
+                        icon: crate::ui::title_bridge::BridgeIcon::Github {
+                            state: item_state,
+                            is_pr: true,
+                        },
+                        label: row_title.clone(),
+                        from: row_bounds,
+                        was_closed,
+                    },
+                    window,
+                    cx,
+                );
             }))
             .child(div().flex_none().child(state_glyph(item.state, true, cx)))
             .child(
@@ -678,9 +715,17 @@ impl LyrelApp {
                         .child(age)
                 }))
         });
+        let item_state = item.state;
+        let is_pr = item.is_pr;
+        let row_title = item.title.clone();
         h_flex()
             .id(SharedString::from(format!("panel-github-item-{number}")))
             .test_support()
+            .relative()
+            .child(
+                self.title_bridge
+                    .github_row_probe(slug.clone(), number, false),
+            )
             .role(gpui_kit::Role::ListBoxOption)
             .aria_label(format!("#{number} {}", item.title))
             .aria_selected(selected)
@@ -709,11 +754,31 @@ impl LyrelApp {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
+                let was_closed = this.document_front().is_none();
+                let row_bounds = this.title_bridge.visible_github_row_bounds(&slug, number);
                 let query = this.github_query(&slug);
                 if let Some(cache) = this.github.lists.get_mut(&query) {
                     cache.selected = Some(number);
                 }
                 this.github_open_detail(slug.clone(), number, window, cx);
+                this.begin_side_panel_open_bridge(
+                    crate::ui::title_bridge::TitleBridgeSpec {
+                        surface: crate::ui::tab::OverlayTop::Github,
+                        source: crate::ui::title_bridge::BridgeSource::Github {
+                            slug: slug.clone(),
+                            number,
+                        },
+                        icon: crate::ui::title_bridge::BridgeIcon::Github {
+                            state: item_state,
+                            is_pr,
+                        },
+                        label: row_title.clone(),
+                        from: row_bounds,
+                        was_closed,
+                    },
+                    window,
+                    cx,
+                );
             }))
             .child(stack_glyph(
                 number,
@@ -1132,6 +1197,48 @@ mod gpui_tests {
         assert!(out.status.success(), "git {args:?} failed");
     }
 
+    fn wait_for_remotes_idle(app: &Entity<LyrelApp>, vcx: &mut VisualTestContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            vcx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+            vcx.background_executor.run_until_parked();
+            let ready = app.read_with(vcx, |app, cx| {
+                let scm = cx.try_global::<crate::ui::scm::data::ScmData>();
+                !app.github
+                    .remotes
+                    .values()
+                    .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+                    && app.github.remotes.iter().all(|(repo, r)| {
+                        matches!(
+                            r,
+                            crate::ui::github::RemoteLookup::Ready { epoch, .. }
+                                if scm.is_none_or(|s| *epoch == s.epoch(repo.host, &repo.root))
+                        )
+                    })
+            });
+            if ready {
+                vcx.update(|window, cx| window.render_frame(cx));
+                let still_ready = app.read_with(vcx, |app, _| {
+                    !app.github
+                        .remotes
+                        .values()
+                        .any(|r| matches!(r, crate::ui::github::RemoteLookup::Loading { .. }))
+                });
+                if still_ready {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GitHub remotes reload did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn settle(
         app: &Entity<LyrelApp>,
         vcx: &mut VisualTestContext,
@@ -1143,6 +1250,13 @@ mod gpui_tests {
             app.update_in(vcx, |_, _, cx| cx.notify());
             vcx.background_executor.run_until_parked();
             if app.update_in(vcx, |app, _, _| until(app)) {
+                vcx.update(|window, cx| window.render_frame(cx));
+                vcx.executor()
+                    .advance_clock(std::time::Duration::from_millis(
+                        crate::ui::panel_slide::PANEL_SLIDE_MS + 40,
+                    ));
+                vcx.run_until_parked();
+                wait_for_remotes_idle(app, vcx);
                 return;
             }
             assert!(

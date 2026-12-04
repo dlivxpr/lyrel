@@ -331,6 +331,7 @@ pub struct LyrelApp {
     /// flips the settled state immediately and parks the visual seam's journey
     /// here; see `crate::ui::panel_slide`.
     pub(crate) panel_slides: crate::ui::panel_slide::PanelSlides,
+    pub(crate) document_motion: crate::ui::document_column::DocumentMotion,
     pub(crate) sidebar_scroll: gpui_kit::ScrollHandle,
     /// The sidebar row or group header brought into view the next time it is
     /// drawn. Read by the row/header, not by `activate`: a new tab has no row
@@ -392,6 +393,11 @@ pub struct LyrelApp {
     /// Where the active tab's panes were last drawn, which is the frame of
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) pane_ghost: crate::ui::pane_ghost::PaneGhostState,
+    pub(crate) remote_input_notice: crate::ui::notice::NoticeSlot,
+    pub(crate) ssh_status_notice: crate::ui::notice::NoticeSlot,
+    pub(crate) pending_handoffs: Rc<RefCell<crate::ui::pending_pane::PendingHandoffs>>,
+    pub(crate) title_bridge: crate::ui::title_bridge::TitleBridgeState,
     pub(crate) file_search: Entity<InputState>,
     _file_search_sub: Subscription,
     pub(crate) settings: Option<Entity<SettingsWindow>>,
@@ -1875,11 +1881,6 @@ impl LyrelApp {
     }
 
     pub(crate) fn toggle_left_panel(&mut self, cx: &mut Context<Self>) {
-        // A toggle mid-slide is dropped, not queued or reversed: the seam is
-        // still travelling to the state the first toggle already requested.
-        if self.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Left) {
-            return;
-        }
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let collapsed = self.sidebar_collapsed;
         self.update_config(cx, |cfg| cfg.sidebar_collapsed = collapsed);
@@ -2069,6 +2070,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         use crate::ui::pending_pane::PendingLaunch;
+        let machine = pending.read(cx).title();
         let installation = pending.update(cx, |pending, cx| {
             pending.take_installation(&self.tabs, self.workspace, window, cx)
         });
@@ -2137,6 +2139,9 @@ impl LyrelApp {
             window,
             cx,
         );
+        self.pending_handoffs
+            .borrow_mut()
+            .begin(view.entity_id(), machine, cx);
         self.save_session(cx);
         cx.notify();
     }
@@ -2601,7 +2606,13 @@ impl LyrelApp {
         menu
     }
 
-    fn toggle_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidate = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.command_target(window, cx))
+            .map(|slot| slot.entity_id());
+        let from = candidate.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(target) = self
             .tabs
             .active_mut()
@@ -2611,12 +2622,19 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(target.entity_id(), from, window, cx);
         self.focus_leaf(&target, window, cx);
         self.save_session(cx);
         cx.notify();
     }
 
     pub(crate) fn restore_pane_pip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let candidate = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.pip_slot(cx))
+            .map(|slot| slot.entity_id());
+        let from = candidate.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(pip) = self
             .tabs
             .active_mut()
@@ -2626,6 +2644,7 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(pip.entity_id(), from, window, cx);
         self.focus_leaf(&pip, window, cx);
         self.save_session(cx);
         cx.notify();
@@ -2648,6 +2667,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.pane_spatial_bounds(target, window, cx);
         let Some(fallback) = self
             .tabs
             .active_mut()
@@ -2657,6 +2677,7 @@ impl LyrelApp {
         };
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
+        self.finish_pane_ghost(target, from, window, cx);
         self.sync_parked_deck(window, cx);
         if let Some(slot) = fallback {
             self.focus_leaf(&slot, window, cx);
@@ -2675,6 +2696,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let from = self.pane_spatial_bounds(target, window, cx);
         let Some(slot) = self
             .tabs
             .active_mut()
@@ -2689,6 +2711,7 @@ impl LyrelApp {
         if self.document_layout(cx) == lyrel_core::core::config::DocumentLayout::Fill {
             self.set_document_layout(lyrel_core::core::config::DocumentLayout::Dock, cx);
         }
+        self.finish_pane_ghost(target, from, window, cx);
         self.sync_parked_deck(window, cx);
         self.focus_leaf(&slot, window, cx);
         self.save_session(cx);
@@ -2720,7 +2743,7 @@ impl LyrelApp {
         });
     }
 
-    fn parked_pane_title(view: &TerminalView, cwd: &str) -> String {
+    pub(crate) fn parked_pane_title(view: &TerminalView, cwd: &str) -> String {
         use lyrel_core::core::program_status::plain_program_text;
         use lyrel_core::core::tab_view::{
             is_shell_program_title, strip_host_prefix, strip_status_mark,
@@ -3597,7 +3620,7 @@ impl LyrelApp {
                 gpui_kit::base::transition(
                     (glide, "pane-drop-preview"),
                     rect,
-                    crate::ui::pane_drag::glide_transition(),
+                    crate::ui::pane_drag::glide_transition(cx),
                     window,
                     cx,
                 )
@@ -3686,7 +3709,7 @@ impl LyrelApp {
                 gpui_kit::base::transition(
                     (glide, "tab-drop-preview"),
                     rect,
-                    crate::ui::pane_drag::glide_transition(),
+                    crate::ui::pane_drag::glide_transition(cx),
                     window,
                     cx,
                 )
@@ -3908,7 +3931,7 @@ impl LyrelApp {
     /// Both ends of the drop are named by pane rather than by position, so a
     /// pane that closed between the frame that offered the landing and this one
     /// leaves the drop with nothing to land against, and it is refused.
-    fn drop_pane(
+    pub(crate) fn drop_pane(
         &mut self,
         from: gpui_kit::EntityId,
         zone: crate::ui::pane_drag::DropZone<gpui_kit::EntityId>,
@@ -3922,6 +3945,7 @@ impl LyrelApp {
             return;
         };
         self.maximized = None;
+        self.begin_drop_landing_pulse(moved.entity_id(), window, cx);
         self.focus_leaf(&moved, window, cx);
         self.save_session(cx);
         cx.notify();
@@ -3972,6 +3996,7 @@ impl LyrelApp {
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.visual_tab_order(cx);
         if let Some(next) = self.tabs.next_in(&order, forward) {
+            self.sidebar_motion.borrow_mut().mark_keyboard_tab_switch();
             self.activate(next, window, cx);
         }
     }
@@ -4003,6 +4028,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_motion.borrow_mut().mark_keyboard_tab_switch();
         self.activate_tab(index, false, window, cx);
         if !self.sidebar_nav_focus.is_focused(window) {
             window.focus(&self.sidebar_nav_focus, cx);
@@ -4275,8 +4301,15 @@ impl LyrelApp {
     /// with focus off the panes — a palette just closed, the tab strip — takes
     /// the pane the tab remembers, the one switching back to it would focus,
     /// and not whichever leaf the layout happens to list first.
-    fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restoring = self.maximized.is_some();
+        let pane_before = self.maximized.as_ref().map(Entity::entity_id).or_else(|| {
+            self.tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.command_target(window, cx))
+                .map(|slot| slot.entity_id())
+        });
+        let from = pane_before.and_then(|id| self.pane_spatial_bounds(id, window, cx));
         let Some(target) = self
             .tabs
             .active_mut()
@@ -4284,6 +4317,8 @@ impl LyrelApp {
         else {
             return;
         };
+        let pane_after = pane_before.unwrap_or_else(|| target.entity_id());
+        self.finish_pane_ghost(pane_after, from, window, cx);
         if restoring {
             self.focus_active(window, cx);
         } else {
@@ -5429,15 +5464,38 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_search_with_trigger(
+            tab,
+            query,
+            crate::ui::search::SearchTrigger::Keyboard,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_search_with_trigger(
+        &mut self,
+        tab: SearchTab,
+        query: &str,
+        trigger: crate::ui::search::SearchTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_worktree_removal(window, cx);
         if self.worktree_removal.is_some() {
             // Keep the confirmation visible while Git is removing a checkout.
             return;
         }
         let catalog = self.search_input(window, cx);
-        let view = self
-            .search
-            .open(catalog, tab, query, Self::on_search_event, window, cx);
+        let view = self.search.open(
+            catalog,
+            tab,
+            query,
+            trigger,
+            Self::on_search_event,
+            window,
+            cx,
+        );
         if tab.in_editor_row() {
             let tabs = self.editor_search_tabs(cx);
             view.update(cx, |view, cx| view.set_editor_tabs(tabs, cx));

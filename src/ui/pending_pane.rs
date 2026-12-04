@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
-use gpui_kit::base::TestTextExt as _;
+use gpui_kit::base::{MotionStatus, TestTextExt as _, Transition};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, EventEmitter, FocusHandle, Focusable, SharedString,
-    TestSupportExt as _, Window, div, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, Context, EntityId, EventEmitter, FocusHandle,
+    Focusable, SharedString, TestSupportExt as _, Window, div, prelude::*, px,
 };
 
 use crate::daemon::protocol::ShellSpec;
@@ -37,6 +38,119 @@ pub struct PendingSpawn {
 enum PendingState {
     Connecting,
     Failed(SharedString),
+}
+
+struct PendingHandoff {
+    machine: SharedString,
+    generation: u64,
+    seeded: bool,
+}
+
+/// Active `PendingPane -> TerminalView` loading cover fade-outs, keyed by the
+/// newly mounted live terminal's [`EntityId`].
+///
+/// The live terminal mounts and receives keyboard focus immediately on frame 1
+/// with zero glyph scaling or translation; this overlay fades out above it
+/// over [`crate::ui::motion::PENDING_FADE_MS`] without occluding or capturing
+/// pointer or keyboard events, then unmounts cleanly with zero trailing frames.
+#[derive(Default)]
+pub(crate) struct PendingHandoffs {
+    entries: HashMap<EntityId, PendingHandoff>,
+    generation: u64,
+}
+
+impl PendingHandoffs {
+    pub(crate) fn begin<V: 'static>(
+        &mut self,
+        pane: EntityId,
+        machine: SharedString,
+        cx: &mut Context<V>,
+    ) {
+        let duration = crate::ui::motion::duration_ms(crate::ui::motion::PENDING_FADE_MS, cx);
+        if crate::ui::motion::is_reduced(cx) || duration.is_zero() {
+            self.entries.remove(&pane);
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.entries.insert(
+            pane,
+            PendingHandoff {
+                machine,
+                generation,
+                seeded: false,
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_overlay(
+        &mut self,
+        pane: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if crate::ui::motion::is_reduced(cx) {
+            self.entries.clear();
+            return None;
+        }
+        let entry = self.entries.get_mut(&pane)?;
+        let id = (entry.generation as usize, "pending-pane-handoff");
+        if !entry.seeded {
+            entry.seeded = true;
+            let _ = gpui_kit::base::transition(
+                id,
+                0.0_f32,
+                Transition::new(Duration::ZERO),
+                window,
+                cx,
+            );
+        }
+        let motion_val = gpui_kit::base::transition_with_status(
+            id,
+            1.0_f32,
+            crate::ui::motion::transition_quint(crate::ui::motion::PENDING_FADE_MS, cx),
+            window,
+            cx,
+        );
+        if motion_val.status == MotionStatus::Finished {
+            self.entries.remove(&pane);
+            return None;
+        }
+
+        let opacity = (1.0 - motion_val.value.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let theme = cx.theme();
+        let (muted, dim) = (theme.muted_foreground, theme.muted_foreground.opacity(0.75));
+        let label: SharedString =
+            t_fmt(L10nKey::PendingConnecting, &[("machine", &entry.machine)]).into();
+        Some(
+            h_flex()
+                .id(("pending-pane-handoff", pane.as_u64() as usize))
+                .test_support()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .bg(theme.background)
+                .opacity(opacity)
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            Icon::new(IconName::LoaderCircle)
+                                .size(px(18.))
+                                .text_color(dim),
+                        )
+                        .child(div().text_sm().text_color(muted).child(label)),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 pub struct RetryRequested;
@@ -349,25 +463,31 @@ impl Render for PendingPane {
             PendingState::Connecting => {
                 let label: SharedString =
                     t_fmt(L10nKey::PendingConnecting, &[("machine", &self.machine)]).into();
+                let spinner = Icon::new(IconName::LoaderCircle)
+                    .size(px(18.))
+                    .text_color(dim);
+                let spinner = if crate::ui::motion::is_reduced(cx) {
+                    spinner.into_any_element()
+                } else {
+                    spinner
+                        .with_animation(
+                            ("pending-pane-spin", pane_entity),
+                            Animation::new(crate::ui::motion::animation_duration_ms(900, cx))
+                                .repeat(),
+                            |icon, delta| {
+                                icon.transform(gpui_kit::Transformation::rotate(
+                                    gpui_kit::percentage(delta),
+                                ))
+                            },
+                        )
+                        .into_any_element()
+                };
                 v_flex()
                     .id(("pending-pane-connecting", pane_entity))
                     .test_support()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        Icon::new(IconName::LoaderCircle)
-                            .size(px(18.))
-                            .text_color(dim)
-                            .with_animation(
-                                ("pending-pane-spin", pane_entity),
-                                Animation::new(Duration::from_millis(900)).repeat(),
-                                |icon, delta| {
-                                    icon.transform(gpui_kit::Transformation::rotate(
-                                        gpui_kit::percentage(delta),
-                                    ))
-                                },
-                            ),
-                    )
+                    .child(spinner)
                     .child(
                         div()
                             .id(("pending-pane-connecting-label", pane_entity))

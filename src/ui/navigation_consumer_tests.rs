@@ -38,7 +38,7 @@ fn panel_navigation_enters_selected_roves_activates_and_returns_to_content(
         vcx.dispatch_action(lyrel_ui_base::actions::ShowRightPanelChanges);
         vcx.dispatch_action(lyrel_ui_base::actions::ShowRightPanelGitHub);
         vcx.dispatch_action(lyrel_ui_base::actions::ShowRightPanelInfo);
-        settle(&mut vcx);
+        settle_tool_entrance(&mut vcx);
         vcx.dispatch_action(FocusRightPanelNavigation);
         settle(&mut vcx);
         vcx.update(|window, cx| {
@@ -397,7 +397,7 @@ fn right_panel_toggle_slides_the_boundary_and_resizes_the_pty_once(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn repeated_right_panel_toggles_during_a_slide_are_ignored(cx: &mut TestAppContext) {
+fn repeated_right_panel_toggles_during_a_slide_reverse_smoothly(cx: &mut TestAppContext) {
     let (app, mut vcx, mut stream) = crate::ui::app::test_window::harness_with_pane(cx);
     vcx.simulate_resize(size(px(1000.), px(720.)));
     settle(&mut vcx);
@@ -406,47 +406,43 @@ fn repeated_right_panel_toggles_during_a_slide_are_ignored(cx: &mut TestAppConte
 
     app.update_in(&mut vcx, |app, _, cx| app.toggle_right_panel(cx));
     vcx.update(|window, cx| window.render_frame(cx));
-    // Mid-slide toggles — same-frame repeats and a held key — change nothing:
-    // no queueing, no reversal under the travelling seam.
-    for _ in 0..3 {
-        app.update_in(&mut vcx, |app, _, cx| app.toggle_right_panel(cx));
-    }
-    vcx.update(|window, cx| window.render_frame(cx));
-    assert!(
-        app.read_with(&vcx, |app, _| app.right_panel_visible),
-        "the panel stays on its way to open"
-    );
-    assert!(
-        app.read_with(&vcx, |app, _| {
-            app.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Right)
-        }),
-        "the original slide is still in flight"
-    );
+    assert_eq!(resize_frames(&mut stream).len(), 1);
 
+    // Mid-slide toggle reverses immediately from the sampled width instead of
+    // dropping input or jumping to an endpoint.
     vcx.executor().advance_clock(Duration::from_millis(100));
-    app.update_in(&mut vcx, |app, _, cx| app.toggle_right_panel(cx));
-    assert!(
-        app.read_with(&vcx, |app, _| app.right_panel_visible),
-        "a toggle inside the 260 ms window is dropped, not queued"
-    );
-    vcx.executor().advance_clock(Duration::from_millis(200));
-    vcx.run_until_parked();
-    vcx.update(|window, cx| window.render_frame(cx));
-    assert!(
-        app.read_with(&vcx, |app, _| app.right_panel_visible),
-        "the boundary settled at the requested final layout"
-    );
+    let mid_width = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("right-panel-slide").bounds().size.width
+    });
+    assert!(mid_width > px(0.));
 
-    // The panel still closes on the next toggle once the seam has settled.
     app.update_in(&mut vcx, |app, _, cx| app.toggle_right_panel(cx));
-    vcx.executor().advance_clock(Duration::from_millis(300));
-    vcx.run_until_parked();
-    vcx.update(|window, cx| window.render_frame(cx));
     assert!(
         !app.read_with(&vcx, |app, _| app.right_panel_visible),
-        "after the slide, the next toggle closes the panel"
+        "a toggle inside the 260 ms window reverses immediately"
     );
-    resize_frames(&mut stream);
+    let reversed_start = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("right-panel-slide").bounds().size.width
+    });
+    assert!(
+        (reversed_start - mid_width).abs() < px(1.0),
+        "reversing keeps the sampled seam width without jumping"
+    );
+    assert_eq!(resize_frames(&mut stream).len(), 1);
+
+    vcx.executor().advance_clock(Duration::from_millis(300));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("right-panel-slide").is_none());
+    });
+    assert!(
+        !app.read_with(&vcx, |app, _| app.right_panel_visible),
+        "the boundary settled closed after reversing"
+    );
+    assert!(resize_frames(&mut stream).is_empty());
 }
 
 #[gpui_kit::test]
@@ -554,7 +550,9 @@ fn tool_body_x(vcx: &mut VisualTestContext, id: &'static str) -> gpui_kit::Pixel
 }
 
 fn settle_tool_entrance(vcx: &mut VisualTestContext) {
-    vcx.executor().advance_clock(Duration::from_millis(230));
+    vcx.executor().advance_clock(Duration::from_millis(
+        crate::ui::panel_slide::PANEL_SLIDE_MS + 10,
+    ));
     settle(vcx);
 }
 

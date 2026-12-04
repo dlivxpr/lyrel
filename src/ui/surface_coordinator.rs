@@ -42,6 +42,8 @@ pub(crate) enum CoverSource {
     InboxPopover,
     /// A workbench sidebar's open/close slide over the document area.
     SidePanelTransition,
+    /// A document boundary slide (open/close, Dock/Fill, or ratio cycle).
+    DocumentTransition,
 }
 
 /// The set of covers currently active in this window. Counted per source,

@@ -2,7 +2,7 @@
 
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Window};
 
-use super::{SearchCatalog, SearchEvent, SearchTab, SearchView};
+use super::{SearchCatalog, SearchEvent, SearchTab, SearchTrigger, SearchView};
 
 #[derive(Default)]
 pub(crate) struct SearchState {
@@ -33,6 +33,7 @@ impl SearchState {
         catalog: SearchCatalog,
         tab: SearchTab,
         query: &str,
+        trigger: SearchTrigger,
         on_event: fn(&mut T, &Entity<SearchView>, &SearchEvent, &mut Window, &mut Context<T>),
         window: &mut Window,
         cx: &mut Context<T>,
@@ -47,7 +48,7 @@ impl SearchState {
             None => window.focused(cx),
         };
         let (catalog, session_query) = catalog.prepare(cx);
-        let view = cx.new(|cx| SearchView::new(catalog, tab, query, window, cx));
+        let view = cx.new(|cx| SearchView::new(catalog, tab, query, trigger, window, cx));
         let events = cx.subscribe_in(&view, window, on_event);
         self.open = Some(OpenSearch {
             view: view.clone(),

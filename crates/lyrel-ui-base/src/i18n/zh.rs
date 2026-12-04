@@ -973,11 +973,13 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsMotionGroup => "动态效果",
         L10nKey::SettingsMotionPreference => "动态效果偏好",
         L10nKey::SettingsMotionPreferenceDesc => {
-            "跟随系统设置、减少 Lyrel 动画，或允许现有动效。不会改变终端程序内容。"
+            "跟随系统设置、关闭 Lyrel 动画，或调节动效速度。不会改变终端程序内容。"
         }
         L10nKey::SettingsMotionFollowSystem => "跟随系统",
-        L10nKey::SettingsMotionReduce => "减少动态效果",
-        L10nKey::SettingsMotionAllow => "允许动态效果",
+        L10nKey::SettingsMotionReduce => "关闭",
+        L10nKey::SettingsMotionSnappy => "极快 (0.5×)",
+        L10nKey::SettingsMotionFast => "轻快 (0.75×)",
+        L10nKey::SettingsMotionAllow => "自然 (1.0×)",
         L10nKey::SettingsOpenThemesFolder => "打开主题文件夹",
         L10nKey::SettingsChangeThemeImage => "更改",
         L10nKey::SettingsChooseThemeImage => "选择",

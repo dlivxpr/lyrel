@@ -284,6 +284,7 @@ enum RowMotionKind {
 struct RowMotionEntry {
     kind: RowMotionKind,
     started: Instant,
+    duration: std::time::Duration,
     /// What was on screen when this motion began, so a reversal turns around
     /// where the row stands instead of jumping to an old endpoint.
     from: RowPresence,
@@ -291,10 +292,15 @@ struct RowMotionEntry {
 
 impl RowMotionEntry {
     fn duration(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(match self.kind {
+        self.duration
+    }
+
+    fn scaled_duration(kind: RowMotionKind, scale: f32) -> std::time::Duration {
+        let base_ms = match kind {
             RowMotionKind::Enter => ROW_ENTER_MS,
             RowMotionKind::Exit => ROW_EXIT_MS,
-        })
+        };
+        std::time::Duration::from_millis((base_ms as f32 * scale).round().max(1.0) as u64)
     }
 
     fn done(&self, now: Instant) -> bool {
@@ -360,7 +366,13 @@ impl SidebarRowMotion {
     /// and on the baseline observation: the change lands and nothing
     /// replays later. Most renders replay the same membership, which costs
     /// one compare, not a walk.
+    #[cfg(test)]
     fn observe(&mut self, current: &[TabId], animate: bool, now: Instant) {
+        self.observe_scaled(current, animate, now, 1.0);
+    }
+
+    fn observe_scaled(&mut self, current: &[TabId], animate: bool, now: Instant, scale: f32) {
+        let animate = animate && scale > 0.0;
         if !animate {
             self.entries.clear();
         }
@@ -387,6 +399,7 @@ impl SidebarRowMotion {
                 RowMotionEntry {
                     kind: RowMotionKind::Enter,
                     started: now,
+                    duration: RowMotionEntry::scaled_duration(RowMotionKind::Enter, scale),
                     from,
                 },
             );
@@ -408,6 +421,7 @@ impl SidebarRowMotion {
                 RowMotionEntry {
                     kind: RowMotionKind::Exit,
                     started: now,
+                    duration: RowMotionEntry::scaled_duration(RowMotionKind::Exit, scale),
                     from,
                 },
             );
@@ -513,6 +527,7 @@ struct DisclosureFrame {
 struct DisclosureMotion {
     expanded: bool,
     started: Instant,
+    duration: std::time::Duration,
     from: DisclosureFrame,
 }
 
@@ -521,6 +536,11 @@ impl DisclosureMotion {
         Self {
             expanded,
             started: now,
+            duration: std::time::Duration::from_millis(if expanded {
+                DISCLOSE_OPEN_MS
+            } else {
+                DISCLOSE_CLOSE_MS
+            }),
             from: Self::settled(expanded, count),
         }
     }
@@ -536,6 +556,7 @@ impl DisclosureMotion {
 
     /// `expanded` is whether the group draws its rows, `count` how many it
     /// has — data changes resize the gesture's rows without replaying it.
+    #[cfg(test)]
     fn update(
         &mut self,
         expanded: bool,
@@ -543,7 +564,17 @@ impl DisclosureMotion {
         now: Instant,
         reduce_motion: bool,
     ) -> DisclosureFrame {
-        if reduce_motion {
+        self.update_scaled(expanded, count, now, if reduce_motion { 0.0 } else { 1.0 })
+    }
+
+    fn update_scaled(
+        &mut self,
+        expanded: bool,
+        count: usize,
+        now: Instant,
+        scale: f32,
+    ) -> DisclosureFrame {
+        if scale <= 0.0 {
             self.expanded = expanded;
             self.from = Self::settled(expanded, count);
         } else if expanded != self.expanded {
@@ -552,6 +583,13 @@ impl DisclosureMotion {
             self.from.animating = true;
             self.expanded = expanded;
             self.started = now;
+            let base_ms = if expanded {
+                DISCLOSE_OPEN_MS
+            } else {
+                DISCLOSE_CLOSE_MS
+            };
+            self.duration =
+                std::time::Duration::from_millis((base_ms as f32 * scale).round().max(1.0) as u64);
         } else if self.from.rows.len() != count {
             // Data changes are not disclosure gestures: keep new and removed
             // rows current without replaying an arrival on every update.
@@ -568,13 +606,8 @@ impl DisclosureMotion {
         if !self.from.animating {
             return self.from.clone();
         }
-        let duration = if self.expanded {
-            DISCLOSE_OPEN_MS
-        } else {
-            DISCLOSE_CLOSE_MS
-        };
         let progress = (now.saturating_duration_since(self.started).as_secs_f32()
-            / std::time::Duration::from_millis(duration).as_secs_f32())
+            / self.duration.as_secs_f32())
         .clamp(0., 1.);
         let target = if self.expanded { 1. } else { 0. };
         let interpolate = |from: f32, t: f32| from + (target - from) * ease_out_cubic(t);
@@ -620,15 +653,222 @@ struct RowGhost {
     asleep: bool,
 }
 
+/// Deterministic render-time vertical geometry of the active tab row inside
+/// the sidebar's scrollable list content, keyed by [`TabId`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarPillTarget {
+    tab_id: TabId,
+    top: f32,
+    height: f32,
+}
+
+/// Pure-render state for the shared active selection pill in the left sidebar.
+///
+/// Tracks the previous active target and viewport visibility so cross-row
+/// switches glide smoothly (`140ms` base `ease_out_quint`, `0.7×` on keyboard
+/// triggers), off-screen / folded-group jumps snap directly, reorder and
+/// row-motion gestures freeze onto live coordinates, and same-item height
+/// changes (`30px <-> 42px`) adapt cleanly in place.
+struct SidebarPillState {
+    last_target: Option<SidebarPillTarget>,
+    last_visible: bool,
+    snap_generation: u64,
+    switch_in_flight: bool,
+    next_switch_keyboard: bool,
+    active_duration_ms: u64,
+}
+
+impl Default for SidebarPillState {
+    fn default() -> Self {
+        Self {
+            last_target: None,
+            last_visible: false,
+            snap_generation: 0,
+            switch_in_flight: false,
+            next_switch_keyboard: false,
+            active_duration_ms: crate::ui::motion::TRANSITION_MS,
+        }
+    }
+}
+
+impl SidebarPillState {
+    fn resolve(
+        &mut self,
+        target: Option<SidebarPillTarget>,
+        reorder_active: bool,
+        active_row_moving: bool,
+        row_or_disclosure_motion: bool,
+        scroll_bounds_h: f32,
+        scroll_offset_y: f32,
+    ) -> Option<(u64, SidebarPillTarget, u64)> {
+        let keyboard = std::mem::take(&mut self.next_switch_keyboard);
+        let Some(target) = target else {
+            self.last_visible = false;
+            self.switch_in_flight = false;
+            return None;
+        };
+
+        let prev = self.last_target;
+        let was_visible = self.last_visible;
+        self.last_target = Some(target);
+        self.last_visible = true;
+
+        if reorder_active || active_row_moving {
+            self.snap_generation = self.snap_generation.wrapping_add(1);
+            self.switch_in_flight = false;
+            return None;
+        }
+
+        let is_offscreen = |t: SidebarPillTarget| -> bool {
+            if scroll_bounds_h <= 0.0 {
+                return false;
+            }
+            let visible_top = -scroll_offset_y;
+            let visible_bottom = visible_top + scroll_bounds_h;
+            t.top + t.height <= visible_top || t.top >= visible_bottom
+        };
+
+        let mut snap = false;
+        match prev {
+            None => {
+                snap = true;
+            }
+            Some(prev) if prev.tab_id != target.tab_id => {
+                if !was_visible || is_offscreen(prev) {
+                    snap = true;
+                    self.switch_in_flight = false;
+                } else {
+                    self.switch_in_flight = true;
+                    self.active_duration_ms = if keyboard {
+                        (crate::ui::motion::TRANSITION_MS as f32
+                            * crate::ui::motion::KEYBOARD_SCALE)
+                            .round() as u64
+                    } else {
+                        crate::ui::motion::TRANSITION_MS
+                    };
+                }
+            }
+            Some(prev) => {
+                if !was_visible {
+                    snap = true;
+                    self.switch_in_flight = false;
+                } else if !self.switch_in_flight
+                    && (row_or_disclosure_motion || (prev.top - target.top).abs() > 0.5)
+                {
+                    snap = true;
+                } else if (prev.height - target.height).abs() > 0.5 {
+                    self.active_duration_ms = crate::ui::motion::TRANSITION_MS;
+                }
+            }
+        }
+
+        if snap {
+            self.snap_generation = self.snap_generation.wrapping_add(1);
+            self.switch_in_flight = false;
+        }
+        Some((self.snap_generation, target, self.active_duration_ms))
+    }
+
+    fn note_settled(&mut self, running: bool) {
+        if !running {
+            self.switch_in_flight = false;
+        }
+    }
+}
+
+/// One-shot `Working -> Waiting` coding-agent wake ripple state for a single
+/// background tab row.
+#[derive(Clone, Copy, Debug)]
+struct AgentWakeRipple {
+    generation: u64,
+    started: Instant,
+    duration: std::time::Duration,
+}
+
+/// Tracks per-tab coding-agent status transitions so a rising edge onto
+/// `AgentStatus::Waiting` on a background tab emits a single, non-repeating
+/// `AGENT_WAKE_MS` halo ripple before resting statically on the amber dot.
+#[derive(Default)]
+struct AgentWakeState {
+    prev_status: HashMap<TabId, Option<crate::core::cli_agent::AgentStatus>>,
+    active: HashMap<TabId, AgentWakeRipple>,
+    next_generation: u64,
+}
+
+impl AgentWakeState {
+    fn observe(
+        &mut self,
+        tabs: &[(TabId, bool, Option<crate::core::cli_agent::AgentStatus>)],
+        animate: bool,
+        now: Instant,
+        scale: f32,
+    ) {
+        use crate::core::cli_agent::AgentStatus;
+        for &(id, is_active, status) in tabs {
+            let prev = self.prev_status.insert(id, status);
+            if status != Some(AgentStatus::Waiting) {
+                self.active.remove(&id);
+                continue;
+            }
+            if !animate || scale <= 0.0 {
+                self.active.remove(&id);
+                continue;
+            }
+            let rising_edge = prev.is_some_and(|p| p != Some(AgentStatus::Waiting));
+            if rising_edge && !is_active {
+                self.next_generation = self.next_generation.wrapping_add(1);
+                let duration_ms = (crate::ui::motion::AGENT_WAKE_MS as f32 * scale)
+                    .round()
+                    .max(1.0) as u64;
+                self.active.insert(
+                    id,
+                    AgentWakeRipple {
+                        generation: self.next_generation,
+                        started: now,
+                        duration: std::time::Duration::from_millis(duration_ms),
+                    },
+                );
+            }
+        }
+        self.prev_status
+            .retain(|id, _| tabs.iter().any(|(tid, _, _)| tid == id));
+        self.active
+            .retain(|id, _| tabs.iter().any(|(tid, _, _)| tid == id));
+    }
+
+    fn active_generation(
+        &mut self,
+        id: TabId,
+        status: Option<crate::core::cli_agent::AgentStatus>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Option<u64> {
+        use crate::core::cli_agent::AgentStatus;
+        if reduce_motion || status != Some(AgentStatus::Waiting) {
+            self.active.remove(&id);
+            return None;
+        }
+        let ripple = *self.active.get(&id)?;
+        if now.saturating_duration_since(ripple.started) >= ripple.duration {
+            self.active.remove(&id);
+            return None;
+        }
+        Some(ripple.generation)
+    }
+}
+
 /// The sidebar's motion, owned by the app and read only by its renderer:
 /// which rows are arriving or leaving, which groups are opening or
-/// shutting, and what the leaving rows last showed.
+/// shutting, what the leaving rows last showed, the active tab pill state,
+/// and one-shot `Working -> Waiting` wake ripples.
 #[derive(Default)]
 pub(crate) struct SidebarMotion {
     rows: SidebarRowMotion,
     disclosures: HashMap<u64, DisclosureMotion>,
     disclosure_pass: HashMap<u64, u64>,
     last_shown: HashMap<TabId, RowGhost>,
+    pill: SidebarPillState,
+    agent_wake: AgentWakeState,
     /// The frame counter `begin_frame` bumps, which `disclose` stamps so
     /// `end_frame` can drop groups no render asked about (a deleted group).
     pass: u64,
@@ -639,8 +879,15 @@ pub(crate) struct SidebarMotion {
 }
 
 impl SidebarMotion {
-    fn observe(&mut self, current: &[TabId], animate: bool, now: Instant) {
-        self.rows.observe(current, animate, now);
+    /// Marks the upcoming tab activation as keyboard-triggered so the active
+    /// selection pill uses the tighter [`crate::ui::motion::KEYBOARD_SCALE`]
+    /// duration multiplier.
+    pub(crate) fn mark_keyboard_tab_switch(&mut self) {
+        self.pill.next_switch_keyboard = true;
+    }
+
+    fn observe(&mut self, current: &[TabId], animate: bool, now: Instant, scale: f32) {
+        self.rows.observe_scaled(current, animate, now, scale);
         self.last_shown
             .retain(|id, _| current.contains(id) || self.rows.entries.contains_key(id));
     }
@@ -675,13 +922,13 @@ impl SidebarMotion {
         expanded: bool,
         count: usize,
         now: Instant,
-        reduce_motion: bool,
+        scale: f32,
     ) -> DisclosureFrame {
         self.disclosure_pass.insert(container, self.pass);
         self.disclosures
             .entry(container)
             .or_insert_with(|| DisclosureMotion::new(expanded, count, now))
-            .update(expanded, count, now, reduce_motion)
+            .update_scaled(expanded, count, now, scale)
     }
 }
 
@@ -692,11 +939,21 @@ impl LyrelApp {
     /// landing — nothing replays when the panel opens or motion returns.
     pub(crate) fn observe_sidebar_motion(&self, cx: &gpui_kit::App) {
         let now = cx.background_executor().now();
-        let animate = self.sidebar_open(cx) && !cx.reduce_motion();
+        let scale = crate::ui::motion::speed_scale(cx);
+        let animate = self.sidebar_open(cx) && scale > 0.0;
+        let active = self.tabs.active_index();
         let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id()).collect();
-        self.sidebar_motion
-            .borrow_mut()
-            .observe(&tab_ids, animate, now);
+        let agent_states: Vec<(TabId, bool, Option<crate::core::cli_agent::AgentStatus>)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| (tab.id(), i == active, tab.agent_indicator_status(cx)))
+            .collect();
+        let mut motion = self.sidebar_motion.borrow_mut();
+        motion.observe(&tab_ids, animate, now, scale);
+        motion
+            .agent_wake
+            .observe(&agent_states, animate, now, scale);
     }
 
     /// Keeps frames coming while a sidebar gesture owes one, on the same
@@ -833,8 +1090,7 @@ fn sidebar_ghost_row(
                         .px_2()
                         .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
                         .when(ghost.active, |row| {
-                            row.bg(gpui_kit::rgb(sf.selected))
-                                .text_color(gpui_kit::rgb(sf.text_selected))
+                            row.text_color(gpui_kit::rgb(sf.text_selected))
                         })
                         .when(!ghost.active, |row| {
                             row.text_color(gpui_kit::rgb(sf.text_resting))
@@ -1513,17 +1769,29 @@ impl LyrelApp {
         // lands in the same next-frame diff and no event path has to know
         // about motion. Here the frame just begins.
         let now = cx.background_executor().now();
-        let reduce_motion = cx.reduce_motion();
         self.sidebar_motion.borrow_mut().begin_frame(now);
 
         // A reveal whose row is not drawn this frame (folded away, or the tab
         // gone) is dropped, so it cannot fire when the row turns up later.
         let reveal = self.sidebar_reveal.borrow().clone();
         let mut reveal_drawn = false;
+        let reorder_active = self.reorder.borrow().is_some();
+        let mut content_elements: Vec<AnyElement> = Vec::new();
+        let mut content_y: f32 = 0.;
+        let mut content_children: usize = 0;
+        let mut active_target: Option<SidebarPillTarget> = None;
+        let mut active_row_moving = false;
         for (n, (group_slot, group_ix)) in blocks.into_iter().enumerate() {
             if n == first_unpinned && show_divider {
-                list = list.child(self.sidebar_divider(divider_lit, divider_zone, cx));
+                content_elements.push(self.sidebar_divider(divider_lit, divider_zone, cx));
                 divider_drawn = true;
+                if divider_zone {
+                    if content_children > 0 {
+                        content_y += GROUP_GAP;
+                    }
+                    content_y += 4. + ROW_HEIGHT + 2.;
+                    content_children += 1;
+                }
             }
             let section = &sections[group_ix];
             let group_key = section.key.clone();
@@ -1570,7 +1838,7 @@ impl LyrelApp {
                 !folded,
                 row_count,
                 now,
-                reduce_motion,
+                crate::ui::motion::speed_scale(cx),
             );
             let rows_revealed =
                 disclosure_frame.reveal > 0. || disclosure_frame.rows.iter().any(|&o| o > 0.);
@@ -1604,6 +1872,7 @@ impl LyrelApp {
             // The natural heights of the rows as they would rest, for the
             // disclosure clip's budget; leaving rows weave in with theirs.
             let mut row_heights: Vec<f32> = Vec::new();
+            let mut active_slot_in_visible: Option<(usize, TabId, f32, bool)> = None;
             // A group whose rows all sit on the same branch with the same
             // diff says so once, on its header, instead of once per row.
             // Four copies of `pr-818 +94 −26` under one heading describe the
@@ -1695,9 +1964,17 @@ impl LyrelApp {
                 };
                 // Status rides at the row's trailing end, where the badge
                 // would be; the badge wins while the modifier is held.
+                let wake_ripple = self
+                    .sidebar_motion
+                    .borrow_mut()
+                    .agent_wake
+                    .active_generation(tab_id, agent_status, now, crate::ui::motion::is_reduced(cx))
+                    .map(|generation| (tab_id, generation));
                 let status_dot = match badges_mounted && badge_pos < 9 {
                     true => None,
-                    false => self.row_status_dot(agent_status, agent_unread, rail_fill, cx),
+                    false => {
+                        self.row_status_dot(agent_status, agent_unread, rail_fill, wake_ripple, cx)
+                    }
                 };
                 let status_extra = match status_dot.is_some() {
                     true => row_metrics::STATUS + row_metrics::GAP,
@@ -2162,6 +2439,11 @@ impl LyrelApp {
                 )
                 .absolute()
                 .inset_0();
+                let moving = presence != RowPresence::FULL || disclose_opacity < 1.;
+                let row_paints_own_selected = reorder_active || moving;
+                if is_active {
+                    active_slot_in_visible = Some((slot, tab_id, row_h, moving));
+                }
                 let row = h_flex()
                     .id(("tab-row", i))
                     .test_support()
@@ -2217,8 +2499,10 @@ impl LyrelApp {
                     .px_2()
                     .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
                     .when(is_active, |s| {
-                        s.bg(gpui_kit::rgb(sf.selected))
-                            .text_color(gpui_kit::rgb(sf.text_selected))
+                        s.when(row_paints_own_selected, |s| {
+                            s.bg(gpui_kit::rgb(sf.selected))
+                        })
+                        .text_color(gpui_kit::rgb(sf.text_selected))
                     })
                     .when(!is_active, |s| {
                         s.text_color(gpui_kit::rgb(sf.text_resting))
@@ -2290,9 +2574,12 @@ impl LyrelApp {
                                 // spring renders at its target with no frames.
                                 .with_spring(
                                     ("tab-badge-fade", badge_pos),
-                                    gpui_kit::SpringAnimation::new(crate::ui::motion::HINT_FADE)
-                                        .to(if show_badges { 1.0f32 } else { 0.0f32 })
-                                        .from(0.0f32),
+                                    gpui_kit::SpringAnimation::new(crate::ui::motion::spring(
+                                        crate::ui::motion::HINT_FADE,
+                                        cx,
+                                    ))
+                                    .to(if show_badges { 1.0f32 } else { 0.0f32 })
+                                    .from(0.0f32),
                                     |badge, opacity| badge.opacity(opacity),
                                 )
                                 .child(tab_badge_label(badge_pos)),
@@ -2362,7 +2649,6 @@ impl LyrelApp {
                 // A row mid-gesture rides in a clipped slot that takes only
                 // the share of its height the presence allows; the disclosure
                 // fade folds into the content's own opacity.
-                let moving = presence != RowPresence::FULL || disclose_opacity < 1.;
                 rows.push(Some(match moving {
                     false => row.child(row_canvas).into_any_element(),
                     true => sidebar_motion_row(
@@ -2410,10 +2696,13 @@ impl LyrelApp {
                     .into_any_element(),
                     Some(p) => {
                         let offset = p.offsets[slot].as_f32();
-                        div()
+                        let row = div()
                             .child(rows[slot].take().expect("each slot emitted once"))
-                            .relative()
-                            .with_animation(
+                            .relative();
+                        if crate::ui::motion::is_reduced(cx) {
+                            row.into_any_element()
+                        } else {
+                            row.with_animation(
                                 (
                                     SharedString::from(format!(
                                         "row-slide-{}-{}",
@@ -2421,11 +2710,15 @@ impl LyrelApp {
                                     )),
                                     slot,
                                 ),
-                                Animation::new(std::time::Duration::from_millis(REORDER_SLIDE_MS))
-                                    .with_easing(ease_out_quint()),
+                                Animation::new(crate::ui::motion::animation_duration_ms(
+                                    REORDER_SLIDE_MS,
+                                    cx,
+                                ))
+                                .with_easing(ease_out_quint()),
                                 move |el, delta| el.top(px(offset * (1. - delta))),
                             )
                             .into_any_element()
+                        }
                     }
                     None => rows[slot]
                         .take()
@@ -2889,6 +3182,103 @@ impl LyrelApp {
                             this.new_tab_in_group(GroupKey::Pinned(id), window, cx)
                         }))
                 });
+            // Compute deterministic live vertical geometry for this block and
+            // record the active tab's exact slot bounds for the shared pill.
+            let has_header = header.is_some();
+            let has_empty_row = empty_row.is_some();
+            if content_children > 0 {
+                content_y += GROUP_GAP;
+            }
+            let mut block_y = content_y;
+            let mut block_children = 0usize;
+            if has_header {
+                block_y += HEADER_HEIGHT;
+                block_children += 1;
+            }
+            if block_children > 0 {
+                block_y += ROW_GAP;
+            }
+            let rows_top_y = block_y;
+            let mut active_offset_in_rows: Option<(TabId, f32, f32, bool)> = None;
+            let rows_area_live_h = if disclosure_frame.reveal < 1. && !rows.is_empty() {
+                let natural = row_heights.iter().sum::<f32>()
+                    + ROW_GAP * row_heights.len().saturating_sub(1) as f32;
+                natural * disclosure_frame.reveal
+            } else if !rows.is_empty() {
+                let mut y = 0.0f32;
+                let mut count = 0usize;
+                if row_preview.is_none() && !slot_plan.is_empty() {
+                    let motion = self.sidebar_motion.borrow();
+                    for slot_item in &slot_plan {
+                        if count > 0 {
+                            y += ROW_GAP;
+                        }
+                        match slot_item {
+                            RowSlot::Real(ix, presence) => {
+                                let h = row_heights[*ix] * presence.height;
+                                if let Some((active_slot, tab_id, natural_h, moving)) =
+                                    active_slot_in_visible
+                                    && *ix == active_slot
+                                {
+                                    active_offset_in_rows = Some((tab_id, y, natural_h, moving));
+                                }
+                                y += h;
+                            }
+                            RowSlot::Ghost(id, presence) => {
+                                let natural = motion
+                                    .last_shown
+                                    .get(id)
+                                    .map(|g| {
+                                        if g.two_line {
+                                            ROW_HEIGHT_TWO_LINE
+                                        } else {
+                                            ROW_HEIGHT
+                                        }
+                                    })
+                                    .unwrap_or(ROW_HEIGHT);
+                                y += natural * presence.height;
+                            }
+                        }
+                        count += 1;
+                    }
+                } else {
+                    for (ix, &h) in row_heights.iter().enumerate() {
+                        if count > 0 {
+                            y += ROW_GAP;
+                        }
+                        if let Some((active_slot, tab_id, natural_h, moving)) =
+                            active_slot_in_visible
+                            && ix == active_slot
+                        {
+                            active_offset_in_rows = Some((tab_id, y, natural_h, moving));
+                        }
+                        y += h;
+                        count += 1;
+                    }
+                }
+                y
+            } else {
+                0.0
+            };
+            if let Some((tab_id, offset, height, moving)) = active_offset_in_rows {
+                active_target = Some(SidebarPillTarget {
+                    tab_id,
+                    top: rows_top_y + offset,
+                    height,
+                });
+                active_row_moving = moving;
+            }
+            block_y += rows_area_live_h;
+            block_children += 1;
+            if has_empty_row {
+                if block_children > 0 {
+                    block_y += ROW_GAP;
+                }
+                block_y += ROW_HEIGHT;
+            }
+            content_y = block_y;
+            content_children += 1;
+
             // The rows as one column: at rest they are the block's own
             // children, exactly as they always were; while a disclosure
             // gesture runs, a growing or shrinking clip shows and hides them
@@ -2954,44 +3344,99 @@ impl LyrelApp {
                     .inset_0(),
                 );
 
-            list = list.child(match (preview, slot) {
+            content_elements.push(match (preview, slot) {
                 (Some(p), Some(slot)) if p.from == slot => {
                     deferred(block.relative().top(p.held)).into_any_element()
                 }
                 (Some(p), Some(slot)) => {
                     let offset = p.offsets[slot].as_f32();
-                    block
-                        .with_animation(
-                            (
-                                SharedString::from(format!(
-                                    "group-slide-{}-{}",
-                                    group_identity, p.generation
-                                )),
-                                slot,
-                            ),
-                            Animation::new(std::time::Duration::from_millis(REORDER_SLIDE_MS))
+                    if crate::ui::motion::is_reduced(cx) {
+                        block.into_any_element()
+                    } else {
+                        block
+                            .with_animation(
+                                (
+                                    SharedString::from(format!(
+                                        "group-slide-{}-{}",
+                                        group_identity, p.generation
+                                    )),
+                                    slot,
+                                ),
+                                Animation::new(crate::ui::motion::animation_duration_ms(
+                                    REORDER_SLIDE_MS,
+                                    cx,
+                                ))
                                 .with_easing(ease_out_quint()),
-                            move |el, delta| el.top(px(offset * (1. - delta))),
-                        )
-                        .into_any_element()
+                                move |el, delta| el.top(px(offset * (1. - delta))),
+                            )
+                            .into_any_element()
+                    }
                 }
                 _ => block.into_any_element(),
             });
         }
-        {
+        let row_or_disclosure_motion = {
             let mut motion = self.sidebar_motion.borrow_mut();
             motion.end_frame();
-            if motion.is_animating(now) {
+            let animating = motion.is_animating(now);
+            if animating {
                 drop(motion);
                 Self::ensure_sidebar_motion_tick(&self.sidebar_motion, cx);
             }
-        }
+            animating
+        };
         if !reveal_drawn {
             *self.sidebar_reveal.borrow_mut() = None;
         }
         if show_divider && !divider_drawn {
-            list = list.child(self.sidebar_divider(divider_lit, divider_zone, cx));
+            content_elements.push(self.sidebar_divider(divider_lit, divider_zone, cx));
         }
+
+        let scroll_bounds_h = self.sidebar_scroll.bounds().size.height.as_f32();
+        let scroll_offset_y = self.sidebar_scroll.offset().y.as_f32();
+        let pill_plan = self.sidebar_motion.borrow_mut().pill.resolve(
+            active_target,
+            reorder_active,
+            active_row_moving,
+            row_or_disclosure_motion,
+            scroll_bounds_h,
+            scroll_offset_y,
+        );
+        let pill_el = pill_plan.map(|(snap_gen, target, duration_ms)| {
+            let target_bounds = Bounds {
+                origin: gpui_kit::point(px(0.), px(target.top)),
+                size: gpui_kit::size(px(0.), px(target.height)),
+            };
+            let motion = gpui_kit::base::transition_with_status(
+                SharedString::from(format!("sidebar-active-pill-{snap_gen}")),
+                target_bounds,
+                crate::ui::motion::transition_quint(duration_ms, cx),
+                window,
+                cx,
+            );
+            let running = matches!(motion.status, gpui_kit::base::MotionStatus::Running);
+            self.sidebar_motion.borrow_mut().pill.note_settled(running);
+            let shown = motion.value;
+            div()
+                .id("sidebar-active-pill")
+                .test_support()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(shown.origin.y)
+                .h(shown.size.height)
+                .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
+                .bg(gpui_kit::rgb(sf.selected))
+        });
+
+        list = list.child(
+            v_flex()
+                .relative()
+                .w_full()
+                .gap(px(GROUP_GAP))
+                .children(pill_el)
+                .children(content_elements),
+        );
 
         // The room under the last row. Right-clicking a row opens that tab's
         // menu, so the list's own — new tab, new group — lives here rather
@@ -4082,6 +4527,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(&i) = self.visual_tab_order(cx).get(n) {
+            self.sidebar_motion.borrow_mut().mark_keyboard_tab_switch();
             self.activate(i, window, cx);
         }
     }
@@ -7138,5 +7584,725 @@ mod motion_consumer_tests {
             px(ROW_HEIGHT),
             "a bulk close reclaims the space in a single frame"
         );
+    }
+
+    fn set_sidebar_motion_pref(
+        vcx: &mut gpui_kit::VisualTestContext,
+        preference: lyrel_core::core::config::MotionPreference,
+    ) {
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.motion_preference = preference;
+            cx.set_global(cfg);
+            crate::ui::motion::apply(cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    fn send_agent_status(
+        app: &gpui_kit::Entity<LyrelApp>,
+        vcx: &mut gpui_kit::VisualTestContext,
+        stream: &mut crate::daemon::transport::Stream,
+        tab_index: usize,
+        status: crate::core::cli_agent::AgentStatus,
+    ) {
+        use crate::core::cli_agent::{AgentSessionState, CLIAgent};
+        use crate::daemon::protocol::DaemonMsg;
+
+        DaemonMsg::Agent(Some(CLIAgent::OhMyPi))
+            .encode(stream)
+            .unwrap();
+        let state = AgentSessionState {
+            status,
+            message: None,
+            session_id: Some(format!("sidebar-wake-{tab_index}")),
+            launch_argv: Some(vec!["omp".into()]),
+            rich: true,
+            cwd: None,
+            activity: 0,
+            turns: 0,
+            pending_requests: Vec::new(),
+            request_resume_status: Default::default(),
+            pending_stop: false,
+            readout: Default::default(),
+            since_ms: None,
+        };
+        DaemonMsg::AgentStatus(Some(Box::new(state)))
+            .encode(stream)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.update_in(vcx, |app, window, cx| {
+                if let Some(leaf) = app.tabs[tab_index].detail_pane(window, cx) {
+                    leaf.update(cx, |view, cx| {
+                        view.poll_agent_status(false, window, cx);
+                    });
+                }
+            });
+            vcx.run_until_parked();
+            let observed = app.read_with(vcx, |app, cx| {
+                app.tabs[tab_index].agent_indicator_status(cx)
+            });
+            if observed == Some(status) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tab {tab_index} never observed {status:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_glides_on_pointer_switch_and_settles_quietly(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        settle_seeded_rows(&mut vcx, cx);
+
+        let (row0, row2, pill0) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            (
+                window.find(("tab-row", 0usize)).bounds(),
+                window.find(("tab-row", 2usize)).bounds(),
+                window.find("sidebar-active-pill").bounds(),
+            )
+        });
+        assert_eq!(pill0.origin.y, row0.origin.y);
+        assert_eq!(pill0.size.height, px(ROW_HEIGHT));
+
+        // Pointer click on row 2 glides the shared pill from row 0 to row 2.
+        vcx.update(|window, cx| {
+            window.click_at(("tab-row", 2usize), point(px(20.), px(15.)), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "pointer tab switch should schedule pill transition frames"
+            );
+        });
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        vcx.run_until_parked();
+        let mid = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert!(
+            mid.origin.y > row0.origin.y && mid.origin.y < row2.origin.y,
+            "pill should be mid-glide between row 0 ({:?}) and row 2 ({:?}), got {:?}",
+            row0.origin.y,
+            row2.origin.y,
+            mid.origin.y
+        );
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        let settled = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "settled pill should schedule zero trailing frames"
+            );
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(settled.origin.y, row2.origin.y);
+        assert_eq!(settled.size.height, px(ROW_HEIGHT));
+        assert_eq!(app.read_with(&vcx, |app, _| app.tabs.active_index()), 2);
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_keyboard_switch_runs_faster_than_pointer_and_scales_by_speed_tier(
+        cx: &mut TestAppContext,
+    ) {
+        use lyrel_core::core::config::MotionPreference;
+        use lyrel_ui_base::actions::ActivateTab3;
+
+        let sample_progress =
+            |pref: MotionPreference, keyboard: bool, elapsed_ms: u64, cx: &mut TestAppContext| {
+                let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+                set_sidebar_motion_pref(&mut vcx, pref);
+                settle_seeded_rows(&mut vcx, cx);
+                let (row0, row2) = vcx.update(|window, cx| {
+                    window.render_frame(cx);
+                    (
+                        window.find(("tab-row", 0usize)).bounds(),
+                        window.find(("tab-row", 2usize)).bounds(),
+                    )
+                });
+                if keyboard {
+                    vcx.dispatch_action(ActivateTab3);
+                } else {
+                    app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+                }
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let _ = window.simulate_next_frame(cx);
+                });
+                vcx.executor()
+                    .advance_clock(std::time::Duration::from_millis(elapsed_ms));
+                vcx.run_until_parked();
+                let mid = vcx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find("sidebar-active-pill").bounds()
+                });
+                let total = (row2.origin.y - row0.origin.y).as_f32();
+                (mid.origin.y - row0.origin.y).as_f32() / total
+            };
+
+        let pointer_at_35 = sample_progress(MotionPreference::Allow, false, 35, cx);
+        let keyboard_at_35 = sample_progress(MotionPreference::Allow, true, 35, cx);
+        assert!(
+            keyboard_at_35 > pointer_at_35 && pointer_at_35 > 0.0 && keyboard_at_35 < 1.0,
+            "keyboard switch ({keyboard_at_35}) should outpace pointer ({pointer_at_35}) at 35ms"
+        );
+
+        let snappy = sample_progress(MotionPreference::Snappy, false, 35, cx);
+        let fast = sample_progress(MotionPreference::Fast, false, 35, cx);
+        let normal = sample_progress(MotionPreference::Allow, false, 35, cx);
+        assert!(
+            snappy > fast && fast > normal && normal > 0.0,
+            "expected Snappy ({snappy}) > Fast ({fast}) > Normal ({normal}) > 0 at 35ms"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_glides_on_close_active_tab_to_neighbor(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        settle_seeded_rows(&mut vcx, cx);
+
+        // Activate tab 2 (bottom row) and settle.
+        app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+        frame(&mut vcx, cx, 200);
+        let (row1, row2) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            (
+                window.find(("tab-row", 1usize)).bounds(),
+                window.find(("tab-row", 2usize)).bounds(),
+            )
+        });
+
+        // Close active tab 2 -> neighbor tab 1 becomes active and pill glides up.
+        app.update_in(&mut vcx, |app, window, cx| app.close_tab(2, window, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "closing active tab should animate pill glide to neighbor"
+            );
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(35));
+        vcx.run_until_parked();
+        let mid = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert!(
+            mid.origin.y < row2.origin.y && mid.origin.y > row1.origin.y,
+            "pill should glide from closed row 2 ({:?}) toward neighbor row 1 ({:?}), got {:?}",
+            row2.origin.y,
+            row1.origin.y,
+            mid.origin.y
+        );
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        vcx.run_until_parked();
+        let settled = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(settled.origin.y, row1.origin.y);
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_snaps_when_prior_tab_was_folded_or_scrolled_offscreen(
+        cx: &mut TestAppContext,
+    ) {
+        // Part 1: Prior active tab inside a folded group snaps directly to new tab.
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        let alpha = AutoKey::Repo(PathBuf::from("/w/pill-alpha"));
+        let beta = AutoKey::Repo(PathBuf::from("/w/pill-beta"));
+        app.update(&mut vcx, |app, cx| {
+            *app.tabs[0].auto_group.borrow_mut() = Some(alpha.clone());
+            *app.tabs[1].auto_group.borrow_mut() = Some(beta.clone());
+            cx.notify();
+        });
+        settle_seeded_rows(&mut vcx, cx);
+
+        let alpha_key = GroupKey::Auto(alpha);
+        app.update(&mut vcx, |app, cx| {
+            app.toggle_sidebar_group(Some(&alpha_key), cx);
+        });
+        frame(&mut vcx, cx, 0);
+        frame(&mut vcx, cx, DISCLOSE_CLOSE_MS + 50);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sidebar-active-pill").is_none(),
+                "folded active tab hides the selection pill"
+            );
+        });
+
+        // Switch to tab 1 in beta: pill must snap directly with 0 animation frames.
+        app.update_in(&mut vcx, |app, window, cx| app.activate(1, window, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let row1 = window.find(("tab-row", 1usize)).bounds();
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert_eq!(
+                pill.origin.y, row1.origin.y,
+                "switching from a folded tab must snap the pill directly onto the new row"
+            );
+            // Flush one-shot focus/layout callbacks from `activate`, then
+            // confirm no animation frames remain scheduled.
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "snapped pill from folded group should schedule 0 frames"
+            );
+        });
+
+        // Part 2: Prior active tab scrolled off-screen snaps directly to clicked tab.
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 45);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        settle_seeded_rows(&mut vcx, cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+
+        // Scroll far enough down that tab 0 (0..30px) is completely above the viewport,
+        // then let the scrollbar settle so no unrelated scrollbar fade frame is active.
+        app.update(&mut vcx, |app, cx| {
+            app.sidebar_scroll.set_offset(point(px(0.), px(-300.)));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(1500));
+        vcx.run_until_parked();
+        let idle_frames = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        });
+        assert!(
+            app.read_with(&vcx, |app, _| app.sidebar_scroll.offset().y < px(-100.)),
+            "sidebar must actually be scrolled so tab 0 is off-screen"
+        );
+
+        app.update_in(&mut vcx, |app, window, cx| app.activate(12, window, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let row12 = window.find(("tab-row", 12usize)).bounds();
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert_eq!(
+                pill.origin.y, row12.origin.y,
+                "switching from an off-screen tab must snap the pill directly without flying in"
+            );
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) <= idle_frames,
+                "snapped pill from off-screen tab should schedule no extra animation frames (idle={idle_frames})"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_freezes_on_row_motion_and_drag_reorder(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        settle_seeded_rows(&mut vcx, cx);
+
+        // Activate tab 2 and settle.
+        app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+        frame(&mut vcx, cx, 200);
+
+        // Close inactive tab 0 above tab 2: while tab 0's exit collapses, the
+        // pill must stay locked 1:1 to tab 2's live y with zero lag.
+        app.update_in(&mut vcx, |app, window, cx| app.close_tab(0, window, cx));
+        frame(&mut vcx, cx, 0);
+        frame(&mut vcx, cx, 100);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let row_active = window.find(("tab-row", 1usize)).bounds();
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert!(
+                (pill.origin.y.as_f32() - row_active.origin.y.as_f32()).abs() < 0.5,
+                "pill ({:?}) must stay locked to live row ({:?}) during row exit motion",
+                pill.origin.y,
+                row_active.origin.y
+            );
+        });
+        frame(&mut vcx, cx, 200);
+
+        // During a real pointer drag-reorder, the pill anchors directly on the
+        // row itself and snaps cleanly to the post-reorder row bounds on drop.
+        use gpui_kit::test::TestEventExt as _;
+        let (grab, over) = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let row0 = window.find(("tab-row", 0usize)).bounds();
+            let row1 = window.find(("tab-row", 1usize)).bounds();
+            (row1.center(), point(row1.center().x, row0.center().y))
+        });
+        vcx.update(|window, cx| {
+            window.pointer_move(grab, None, cx);
+            window.pointer_down(grab, MouseButton::Left, cx);
+            window.pointer_move(grab + point(px(4.), px(0.)), Some(MouseButton::Left), cx);
+            window.pointer_move(over, Some(MouseButton::Left), cx);
+            assert!(cx.has_active_drag(), "drag should be active");
+            assert!(
+                window.try_find("sidebar-active-pill").is_none(),
+                "during drag-reorder the active row carries its own highlight with zero lag"
+            );
+        });
+
+        vcx.update(|window, cx| {
+            window.pointer_up(over, MouseButton::Left, cx);
+            assert!(!cx.has_active_drag());
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let active_idx = app.read(cx).tabs.active_index();
+            let row = window.find(("tab-row", active_idx)).bounds();
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert_eq!(pill.origin.y, row.origin.y);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "ending reorder resumes pill in place with 0 lag frames"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn active_tab_pill_adapts_height_in_place_between_30px_and_42px(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::DaemonMsg;
+
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+        set_sidebar_motion_pref(&mut vcx, lyrel_core::core::config::MotionPreference::Allow);
+        // Disable auto-grouping so the branch stays on the row itself (42px)
+        // rather than lifting onto a shared group header.
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = false;
+            cx.set_global(cfg);
+        });
+        settle_seeded_rows(&mut vcx, cx);
+
+        let before = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(before.size.height, px(ROW_HEIGHT));
+
+        // Give tab 0 a live shell cwd so periodic git polls keep it pinned,
+        // and seed the repo snapshot to promote row 0 from 30px to 42px.
+        let target_cwd = PathBuf::from("/w/height-adapt");
+        DaemonMsg::Cwd(target_cwd.clone())
+            .encode(&mut streams[0])
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            let got = app.read_with(&vcx, |app, cx| {
+                app.tabs[0]
+                    .pane
+                    .first_leaf()
+                    .and_then(|l| l.terminal().cloned())
+                    .and_then(|v| v.read(cx).cwd())
+            });
+            if got.as_ref() == Some(&target_cwd) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Promote active row 0 from 30px single-line to 42px two-line.
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/height-adapt", "/w/height-adapt", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "30px -> 42px height adaptation should animate smoothly"
+            );
+        });
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(40));
+        vcx.run_until_parked();
+        let mid = vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(
+            mid.origin.y, before.origin.y,
+            "same-item height adaptation must stay anchored at the row's top"
+        );
+        assert!(
+            mid.size.height > px(ROW_HEIGHT) && mid.size.height < px(ROW_HEIGHT_TWO_LINE),
+            "pill height should interpolate between 30px and 42px, got {:?}",
+            mid.size.height
+        );
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        let grown = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(grown.origin.y, before.origin.y);
+        assert_eq!(grown.size.height, px(ROW_HEIGHT_TWO_LINE));
+
+        // Demote back to 30px single-line.
+        app.update(&mut vcx, |_app, cx| {
+            use crate::ui::scm::status_cache::GitStatusCache;
+            use lyrel_ui_base::host_ops::HostId;
+            let cwd = PathBuf::from("/w/height-adapt");
+            cx.update_global::<GitStatusCache, _>(|cache, _| {
+                cache.finish_probe(HostId::LOCAL, &cwd, None);
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.simulate_next_frame(cx) > 0);
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        vcx.run_until_parked();
+        let shrunk = vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0);
+            window.find("sidebar-active-pill").bounds()
+        });
+        assert_eq!(shrunk.origin.y, before.origin.y);
+        assert_eq!(shrunk.size.height, px(ROW_HEIGHT));
+    }
+
+    #[gpui_kit::test]
+    fn working_to_waiting_on_background_tab_emits_one_shot_wake_ripple_and_scales_by_speed(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::cli_agent::AgentStatus;
+        use lyrel_core::core::config::MotionPreference;
+
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+        set_sidebar_motion_pref(&mut vcx, MotionPreference::Allow);
+        settle_seeded_rows(&mut vcx, cx);
+
+        let tab0_id = app.read_with(&vcx, |app, _| app.tabs[0].id());
+        let tab1_id = app.read_with(&vcx, |app, _| app.tabs[1].id());
+
+        // Active tab (tab 0) transitioning Working -> Waiting does not emit a
+        // background wake ripple.
+        send_agent_status(&app, &mut vcx, &mut streams[0], 0, AgentStatus::Working);
+        vcx.update(|window, cx| window.render_frame(cx));
+        send_agent_status(&app, &mut vcx, &mut streams[0], 0, AgentStatus::Waiting);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab0_id}"))
+                    .is_none(),
+                "active tab must not emit background wake ripple"
+            );
+        });
+
+        // Background tab (tab 1) transitioning Working -> Waiting emits a
+        // single 240ms halo ripple that settles statically without repeating.
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Working);
+        vcx.update(|window, cx| window.render_frame(cx));
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Waiting);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_some(),
+                "background tab rising edge onto Waiting should mount wake ripple"
+            );
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "wake ripple should schedule animation frames while in flight"
+            );
+        });
+
+        // Mid-ripple at 100ms (still active under Normal 240ms) and expanded beyond 5px dot.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let halo = window
+                .find(format!("sidebar-agent-wake-{tab1_id}"))
+                .bounds();
+            assert!(
+                halo.size.width > px(crate::ui::tab_strip::ROW_STATUS_DOT),
+                "wake halo should expand outward from the status dot, got {:?}",
+                halo.size.width
+            );
+        });
+
+        // Past 240ms: halo unmounts and never repeats on further clock ticks.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_none(),
+                "wake ripple must unmount once settled"
+            );
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "settled wake ripple must schedule 0 frames"
+            );
+        });
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_none(),
+                "wake ripple must not repeat while resting on Waiting"
+            );
+        });
+
+        // Under Snappy (0.5x = 120ms), the wake ripple finishes by 130ms.
+        set_sidebar_motion_pref(&mut vcx, MotionPreference::Snappy);
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Working);
+        vcx.update(|window, cx| window.render_frame(cx));
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Waiting);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_some(),
+                "Snappy still emits the one-shot wake ripple"
+            );
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(130));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_none(),
+                "Snappy 0.5x wake ripple (120ms) must be settled by 130ms"
+            );
+            assert_eq!(window.simulate_next_frame(cx), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_settles_pill_and_waiting_wake_in_zero_frames(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus;
+        use lyrel_core::core::config::MotionPreference;
+
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 3);
+        set_sidebar_motion_pref(&mut vcx, MotionPreference::Reduce);
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.sidebar_auto_grouping = false;
+            cx.set_global(cfg);
+        });
+        frame(&mut vcx, cx, 0);
+
+        // Pointer tab switch settles pill in 0 frames.
+        app.update_in(&mut vcx, |app, window, cx| app.activate(2, window, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let row2 = window.find(("tab-row", 2usize)).bounds();
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert_eq!(pill.origin.y, row2.origin.y);
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Reduce must settle active pill switch in 0 frames"
+            );
+        });
+
+        // 30px -> 42px height change settles in 0 frames.
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 2, "/w/reduce-height", "/w/reduce-height", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let pill = window.find("sidebar-active-pill").bounds();
+            assert_eq!(pill.size.height, px(ROW_HEIGHT_TWO_LINE));
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Reduce must settle pill height adaptation in 0 frames"
+            );
+        });
+
+        // Background Working -> Waiting mounts no wake ripple and schedules 0 frames.
+        let tab1_id = app.read_with(&vcx, |app, _| app.tabs[1].id());
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Working);
+        vcx.update(|window, cx| window.render_frame(cx));
+        send_agent_status(&app, &mut vcx, &mut streams[1], 1, AgentStatus::Waiting);
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("sidebar-agent-wake-{tab1_id}"))
+                    .is_none(),
+                "Reduce must not mount a wake ripple halo"
+            );
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "Reduce must settle Working -> Waiting in 0 frames"
+            );
+        });
     }
 }

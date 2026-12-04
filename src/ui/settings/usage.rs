@@ -1456,6 +1456,71 @@ impl SettingsWindow {
 }
 
 #[cfg(test)]
+pub(super) fn test_usage_loading(cx: &gpui_kit::App) -> bool {
+    cx.try_global::<UsageGlobal>()
+        .is_some_and(|g| g.0.read(cx).loading)
+}
+
+#[cfg(test)]
+pub(super) fn seed_test_usage_pool_remaining(
+    cx: &mut gpui_kit::App,
+    existing_id: Option<Uuid>,
+    remaining: &str,
+    limit: &str,
+) -> Uuid {
+    let report = providers::ProviderReport {
+        provider: Provider::Kimi,
+        identity: Some("motion-test".into()),
+        plan: Some("pro".into()),
+        pools: vec![providers::Pool {
+            kind: providers::PoolKind::Monthly,
+            remaining: Some(remaining.into()),
+            used: None,
+            limit: Some(limit.into()),
+            unit: "credits".into(),
+            reset: None,
+            expires: None,
+            name: None,
+        }],
+        enhancement: None,
+        overdrawn: None,
+        expired: None,
+        plan_expires: None,
+    };
+    let snapshot = Snapshot {
+        updated_at: 1_700_000_000,
+        balance: Balance::Provider(report),
+    };
+    let data = cx.global::<UsageGlobal>().0.clone();
+    data.update(cx, |data, cx| {
+        data.loading = false;
+        data.error = None;
+        if let Some(id) = existing_id
+            && let Some(account) = data.stored.accounts.iter_mut().find(|a| a.id == id)
+        {
+            account.snapshot = Some(snapshot);
+            cx.notify();
+            return id;
+        }
+        let id = existing_id.unwrap_or_else(Uuid::new_v4);
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Motion Test Account",
+            "provider": Provider::Kimi,
+            "auth": Authentication::ManualApiKey { slot: Uuid::new_v4() },
+            "enabled": true,
+            "snapshot": snapshot,
+            "error": null,
+            "removing": false
+        }))
+        .expect("test usage account deserializes");
+        data.stored.accounts.push(account);
+        cx.notify();
+        id
+    })
+}
+
+#[cfg(test)]
 #[path = "usage/workflow_tests.rs"]
 mod workflow_tests;
 

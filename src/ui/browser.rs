@@ -5287,10 +5287,19 @@ impl LyrelApp {
                 h_flex()
                     .id("browser-document-title")
                     .test_support()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .gap(px(6.))
+                    .when(
+                        self.title_bridge_hides_header(crate::ui::tab::OverlayTop::Browser, cx),
+                        |d| d.opacity(0.0),
+                    )
+                    .child(
+                        self.title_bridge
+                            .header_title_probe(crate::ui::tab::OverlayTop::Browser),
+                    )
                     .child(
                         div()
                             .id("browser-host")
@@ -5332,7 +5341,7 @@ impl LyrelApp {
                 div()
                     .occlude()
                     .flex_shrink_0()
-                    .child(self.document_layout_switch(chrome, cx)),
+                    .child(self.document_layout_switch(chrome, window, cx)),
             )
             .child(
                 div().occlude().flex_shrink_0().child(
@@ -5352,6 +5361,23 @@ impl LyrelApp {
                 ),
             );
 
+        // Fade GPUI browser chrome and placeholder overlays across 45%–100%
+        // during an open title bridge without ever applying alpha opacity to
+        // the native WebView child window anchor (`viewport`).
+        let body_opacity = self.title_bridge_body_opacity(crate::ui::tab::OverlayTop::Browser, cx);
+        let toolbar = toolbar.when(body_opacity < 1.0, |el| el.opacity(body_opacity));
+        let overlay = overlay.map(|el| {
+            if body_opacity < 1.0 {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(body_opacity)
+                    .child(el)
+                    .into_any_element()
+            } else {
+                el
+            }
+        });
         let body = v_flex()
             .flex_1()
             .min_w_0()

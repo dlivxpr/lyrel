@@ -80,7 +80,7 @@ impl LyrelApp {
         cx.notify();
         let delay = cx
             .background_executor()
-            .timer(std::time::Duration::from_millis(BADGE_FADE_MS));
+            .timer(crate::ui::motion::duration_ms(BADGE_FADE_MS, cx));
         cx.spawn(async move |this, cx| {
             delay.await;
             let _ = this.update(cx, |this, cx| {

@@ -404,6 +404,11 @@ pub(crate) struct RightPanelState {
     /// render where the mirror did not move leaves the layout alone.
     stored_mirror: Option<(RightPanelTab, bool)>,
     tool_switch: ToolSwitchMotion,
+    /// Cross-repository / cross-host context-pane refresh nudge state.
+    context_nudge: ContextNudgeMotion,
+    /// Whether the most recent tool-tab switch was triggered by keyboard
+    /// navigation, used to apply `motion::KEYBOARD_SCALE` to the selection pill.
+    last_tab_switch_keyboard: bool,
 }
 
 impl RightPanelState {
@@ -749,6 +754,13 @@ struct ToolStripState {
     prev_active: Option<RightPanelTab>,
     /// The drag in flight, armed on pointer-down on a tab.
     drag: Option<ToolTabDrag>,
+    /// Last active tool tab for which the shared selection pill resolved a
+    /// target rectangle. Kept separate from `prev_active` so scroll-reveal
+    /// bookkeeping and pill transition snapping never interfere.
+    pill_prev_active: Option<RightPanelTab>,
+    /// Last resolved content-space `(x, width)` of the selection pill, held
+    /// across the single layout frame before a newly opened tab has bounds.
+    pill_last_rect: Option<(f32, f32)>,
 }
 
 impl Default for ToolStripState {
@@ -758,6 +770,8 @@ impl Default for ToolStripState {
             rendered_order: Vec::new(),
             prev_active: None,
             drag: None,
+            pill_prev_active: None,
+            pill_last_rect: None,
         }
     }
 }
@@ -803,6 +817,38 @@ const TOOL_SWITCH_ENTER_OPACITY: f32 = 0.70;
 struct ToolSwitchMotion {
     generation: u64,
     direction: f32,
+}
+
+#[derive(Default)]
+struct ContextNudgeMotion {
+    last_identity: Option<(lyrel_ui_base::host_ops::HostId, PathBuf)>,
+    generation: u64,
+    active: bool,
+}
+
+impl ContextNudgeMotion {
+    fn reset(&mut self) {
+        self.last_identity = None;
+        self.active = false;
+    }
+
+    fn sync(&mut self, next: Option<(lyrel_ui_base::host_ops::HostId, PathBuf)>) {
+        let Some(next) = next else {
+            return;
+        };
+        match self.last_identity.as_ref() {
+            None => {
+                self.last_identity = Some(next);
+                self.active = false;
+            }
+            Some(prev) if prev == &next => {}
+            Some(_) => {
+                self.last_identity = Some(next);
+                self.generation = self.generation.wrapping_add(1);
+                self.active = true;
+            }
+        }
+    }
 }
 
 impl ToolSwitchMotion {
@@ -1217,11 +1263,6 @@ impl LyrelApp {
     }
 
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        // A toggle mid-slide is dropped, not queued or reversed: the seam is
-        // still travelling to the state the first toggle already requested.
-        if self.panel_slide_active(crate::ui::panel_slide::PanelBoundary::Right) {
-            return;
-        }
         let toolbar = cx.global::<Config>().toolbar;
         let mut layout = self.tool_layout();
         let has_visible_open = layout.open
@@ -1407,12 +1448,17 @@ impl LyrelApp {
             // abandoned mid-flight.
             self.leave_right_panel_navigation(window, cx);
         }
+        let was_open = self.right_panel_open(cx);
         let mut layout = self.tool_layout();
         if layout.active != tab {
             self.sftp_retire_revalidation();
+            self.right_panel.last_tab_switch_keyboard = false;
         }
         layout.show(tab);
         self.store_tool_layout(&layout, cx);
+        if !was_open && self.right_panel_open(cx) {
+            self.begin_panel_slide(crate::ui::panel_slide::PanelBoundary::Right, true, cx);
+        }
     }
 
     /// Raises one of the workspace's pages in the Browser tool: the tool
@@ -1436,6 +1482,7 @@ impl LyrelApp {
         if self.right_panel_nav_wait.get() != 0 {
             self.leave_right_panel_navigation(window, cx);
         }
+        let was_open = self.right_panel_open(cx);
         let tool_in_front = self.tool_layout().active != RightPanelTab::Browser;
         let mut layout = self.tool_layout();
         if !layout.web_tabs.iter().any(|tab| tab.id == id) {
@@ -1447,6 +1494,9 @@ impl LyrelApp {
         layout.show(RightPanelTab::Browser);
         self.store_tool_layout(&layout, cx);
         self.reveal_browser_detail(id.to_string(), cx);
+        if !was_open && self.right_panel_open(cx) {
+            self.begin_panel_slide(crate::ui::panel_slide::PanelBoundary::Right, true, cx);
+        }
     }
 
     /// Close `tab` in the Side Panel header. Ordinary switches
@@ -1549,14 +1599,16 @@ impl LyrelApp {
         }
     }
 
-    pub(crate) fn render_right_panel(
+    fn sync_right_panel_render_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> bool {
         self.fold_mirror_into_tool_layout();
         let panel_open = self.right_panel_open(cx);
         if panel_open {
+            let context_identity = self.context_pane_identity(window, cx);
+            self.right_panel.context_nudge.sync(context_identity);
             self.right_panel_nav_renders
                 .set(self.right_panel_nav_renders.get().saturating_add(1));
             if self.right_panel_nav_wait.get() == 0 && self.right_panel_nav_focus.is_focused(window)
@@ -1566,6 +1618,7 @@ impl LyrelApp {
                 self.poll_right_panel_navigation_focus(window, cx);
             }
         } else {
+            self.right_panel.context_nudge.reset();
             self.right_panel_nav_renders.set(0);
             if self.right_panel_nav_wait.get() != 0 {
                 self.right_panel_nav_wait.set(0);
@@ -1577,6 +1630,15 @@ impl LyrelApp {
         {
             self.sftp_close_browser(cx);
         }
+        panel_open
+    }
+
+    pub(crate) fn render_right_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel_open = self.sync_right_panel_render_state(window, cx);
         if !panel_open {
             // Losing the last terminal tab also unmounts the panel, without a
             // tool layout write or another paint from the native page.
@@ -1597,6 +1659,7 @@ impl LyrelApp {
     ) -> AnyElement {
         let width = self.right_panel_px(window, cx);
         let header = self.tool_host(window, cx);
+        let header = self.with_context_nudge(header, window, cx);
 
         // The layout's selection is what renders: the mirror fields were
         // reconciled into it at the render choke point above, so a tool
@@ -1613,7 +1676,14 @@ impl LyrelApp {
             RightPanelTab::Monitor => self.render_panel_monitor(window, cx),
             RightPanelTab::Browser => self.render_browser_page_list(window, cx),
         };
-        let body = self.with_tool_page_entrance(body);
+        let body = v_flex()
+            .id("right-panel-context-body")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .into_any_element();
+        let body = self.with_tool_page_entrance(body, cx);
         let (backing, handle) = self.right_panel_resize(window, cx);
 
         v_flex()
@@ -1643,6 +1713,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let _ = self.sync_right_panel_render_state(window, cx);
         self.render_right_panel_mount(window, cx)
     }
 
@@ -1695,6 +1766,7 @@ impl LyrelApp {
             window,
             cx,
         );
+        self.title_bridge.begin_browser_panel_render();
         let layout = self.tool_layout();
         let len = layout.web_tabs.len();
         // Clamp a selection left over from a longer list.
@@ -1777,10 +1849,13 @@ impl LyrelApp {
             let tab_id = tab.id.clone();
             let close_id = tab.id.clone();
             let a11y = format!("{label} — {url}");
+            let row_label = label.clone();
             list = list.child(
                 h_flex()
                     .id(row_id)
                     .test_support()
+                    .relative()
+                    .child(self.title_bridge.browser_row_probe(tab.id.clone()))
                     .w_full()
                     // Two text lines with a pixel of breathing room: one row
                     // reads as one page, not two stacked rows.
@@ -1803,8 +1878,24 @@ impl LyrelApp {
                         }
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        let was_closed = this.document_front().is_none();
+                        let row_bounds = this.title_bridge.visible_browser_row_bounds(&tab_id);
                         this.right_panel.browser_list_selected = Some(ix);
                         this.reveal_browser_page(&tab_id, window, cx);
+                        this.begin_side_panel_open_bridge(
+                            crate::ui::title_bridge::TitleBridgeSpec {
+                                surface: crate::ui::tab::OverlayTop::Browser,
+                                source: crate::ui::title_bridge::BridgeSource::Browser {
+                                    tab_id: tab_id.clone(),
+                                },
+                                icon: crate::ui::title_bridge::BridgeIcon::Browser,
+                                label: row_label.clone(),
+                                from: row_bounds,
+                                was_closed,
+                            },
+                            window,
+                            cx,
+                        );
                     }))
                     .child(
                         v_flex()
@@ -1915,14 +2006,81 @@ impl LyrelApp {
         self.reveal_browser_page(&tab_id, window, cx);
     }
 
+    /// Returns the side panel's context identity `(HostId, repo_or_cwd_root)`
+    /// from pure in-memory state (never steals focus or triggers `HostOps`).
+    fn context_pane_identity(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> Option<(lyrel_ui_base::host_ops::HostId, PathBuf)> {
+        let leaf = self.context_pane(window, cx)?;
+        let view = leaf.read(cx);
+        let host = view.host_id();
+        let cwd = view
+            .git_status_cwd()
+            .map(|p| p.to_path_buf())
+            .or_else(|| view.effective_cwd())?;
+        let root = cx
+            .try_global::<crate::ui::scm::status_cache::GitStatusCache>()
+            .and_then(|cache| cache.repo_root_for(host, &cwd).map(|p| p.to_path_buf()))
+            .or_else(|| {
+                self.scm
+                    .roots
+                    .get(&(host, cwd.clone()))
+                    .and_then(|(_, root)| root.clone())
+            })
+            .unwrap_or(cwd);
+        Some((host, root))
+    }
+
+    /// Subtle `140ms` (`0.25rem`) vertical refresh nudge on the side-panel
+    /// context header when the context pane shifts to a different repository
+    /// root or host. Keeps the scrollable panel body below completely steady.
+    /// Same-repository switches leave `active == false` and schedule 0 frames.
+    fn with_context_nudge(
+        &self,
+        header: AnyElement,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> AnyElement {
+        let ContextNudgeMotion {
+            generation, active, ..
+        } = self.right_panel.context_nudge;
+        let inner = div()
+            .id("right-panel-context-header")
+            .test_support()
+            .relative()
+            .w_full()
+            .child(header);
+        if !active || crate::ui::motion::is_reduced(cx) {
+            return div().flex_none().child(inner).into_any_element();
+        }
+        let nudge_px = crate::ui::motion::rem_px(crate::ui::motion::CONTEXT_NUDGE, window).as_f32();
+        div()
+            .flex_none()
+            .overflow_hidden()
+            .child(
+                inner.with_animation(
+                    ("right-panel-context-nudge", generation),
+                    gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                        crate::ui::motion::TRANSITION_MS,
+                        cx,
+                    ))
+                    .with_easing(gpui_kit::ease_out_quint()),
+                    move |el, delta| el.top(px(nudge_px * (1. - delta))),
+                ),
+            )
+            .into_any_element()
+    }
+
     /// Offset only the incoming body, clipped to the panel's content band.
     /// The header, resize handle, transfer footer and PTY keep their geometry.
-    fn with_tool_page_entrance(&self, body: AnyElement) -> AnyElement {
+    fn with_tool_page_entrance(&self, body: AnyElement, cx: &gpui_kit::App) -> AnyElement {
         let ToolSwitchMotion {
             generation,
             direction,
         } = self.right_panel.tool_switch;
-        if direction == 0. {
+        if direction == 0. || crate::ui::motion::is_reduced(cx) {
             return body;
         }
         v_flex()
@@ -1937,8 +2095,9 @@ impl LyrelApp {
                     .child(body)
                     .with_animation(
                         ("tool-page-enter", generation),
-                        gpui_kit::Animation::new(std::time::Duration::from_millis(
+                        gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
                             TOOL_SWITCH_ENTER_MS,
+                            cx,
                         ))
                         .with_easing(gpui_kit::ease_out_quint()),
                         move |page, delta| {
@@ -2108,6 +2267,7 @@ impl LyrelApp {
         // Reveal again once the strip has laid out its new viewport. GPUI
         // applies scroll_to_item before refreshing the handle's viewport,
         // so the first pass can use the previous frame's width or origin.
+        let offset_x_before_reveal = state.scroll.offset().x.as_f32();
         if state.prev_active.as_ref() != Some(&layout.active)
             && let Some(index) = layout.order.iter().position(|open| *open == layout.active)
         {
@@ -2126,13 +2286,140 @@ impl LyrelApp {
             });
         }
         // The slots the strip rendered last frame, in last frame's order —
-        // the geometry a drag measures against for one whole frame.
-        let slots: Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>> = (0..layout.order.len())
+        // the geometry a drag and the selection pill measure against for one
+        // whole frame.
+        let slot_count = state.rendered_order.len().max(layout.order.len());
+        let slots: Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>> = (0..slot_count)
             .map(|slot| state.scroll.bounds_for_item(slot))
             .collect();
+        let view = state.scroll.bounds();
+        let viewport_w = view.size.width.as_f32();
         let offset_x = state.scroll.offset().x;
         let drag = state.drag.clone().filter(|drag| drag.started);
         let rendered_order = state.rendered_order.clone();
+
+        // Compute deterministic content-space `(x, width)` for the active tab.
+        // When `order` is unchanged, `bounds_for_item` gives the exact laid-out
+        // slot; when a tab was just closed or reordered, sum the known widths
+        // of preceding tabs plus `.gap_0p5()` (`0.125rem`) so the pill starts
+        // gliding on the very first frame without any prepaint writeback.
+        let active_slot = layout.order.iter().position(|open| *open == layout.active);
+        let target_rect = active_slot.and_then(|slot| {
+            if rendered_order == layout.order {
+                slots
+                    .get(slot)
+                    .and_then(|bounds| *bounds)
+                    .map(|b| ((b.origin.x - view.origin.x).as_f32(), b.size.width.as_f32()))
+            } else {
+                let gap_px = window.rem_size().as_f32() * 0.125;
+                let mut x = 0.0_f32;
+                for (i, tab) in layout.order.iter().enumerate().take(slot + 1) {
+                    let old_idx = rendered_order.iter().position(|other| other == tab)?;
+                    let width = slots.get(old_idx).and_then(|b| *b)?.size.width.as_f32();
+                    if i == slot {
+                        return Some((x, width));
+                    }
+                    x += width + gap_px;
+                }
+                None
+            }
+        });
+
+        let (pill, next_pill_active, next_pill_rect) = if let Some((raw_x, raw_w)) = target_rect {
+            let drag_float_x = drag
+                .as_ref()
+                .filter(|d| d.tab == layout.active)
+                .and_then(|d| {
+                    active_slot
+                        .and_then(|slot| slots.get(slot).and_then(|b| *b))
+                        .map(|b| (d.pointer.x - (b.center().x + offset_x)).as_f32())
+                })
+                .unwrap_or(0.0);
+            let target_x = raw_x + drag_float_x;
+            let prev_absent_or_offscreen = match state.pill_prev_active {
+                None => true,
+                Some(prev) if prev == layout.active => false,
+                Some(prev) => match rendered_order
+                    .iter()
+                    .position(|open| *open == prev)
+                    .and_then(|idx| slots.get(idx).and_then(|b| *b))
+                {
+                    None => true,
+                    Some(prev_bounds) if viewport_w > 0. => {
+                        let prev_content_x = (prev_bounds.origin.x - view.origin.x).as_f32();
+                        let prev_w = prev_bounds.size.width.as_f32();
+                        let offscreen_at = |ox: f32| {
+                            let left = prev_content_x + ox;
+                            let right = left + prev_w;
+                            right <= 0. || left >= viewport_w
+                        };
+                        offscreen_at(offset_x_before_reveal) || offscreen_at(offset_x.as_f32())
+                    }
+                    Some(_) => false,
+                },
+            };
+            let should_snap = drag.is_some() || prev_absent_or_offscreen;
+            let policy = if should_snap {
+                gpui_kit::base::Transition::new(std::time::Duration::ZERO)
+            } else {
+                let base_ms = if self.right_panel.last_tab_switch_keyboard {
+                    (crate::ui::motion::TRANSITION_MS as f32 * crate::ui::motion::KEYBOARD_SCALE)
+                        .round() as u64
+                } else {
+                    crate::ui::motion::TRANSITION_MS
+                };
+                crate::ui::motion::transition_quint(base_ms, cx)
+            };
+            let pill_x =
+                gpui_kit::base::transition("tool-tab-pill-x", target_x, policy.clone(), window, cx);
+            let pill_w = gpui_kit::base::transition("tool-tab-pill-w", raw_w, policy, window, cx);
+            let pill_el = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("tool-tab-pill")
+                        .test_support()
+                        .relative()
+                        .flex_none()
+                        .left(px(pill_x + offset_x.as_f32()))
+                        .w(px(pill_w))
+                        .h(rems(TOOL_TILE))
+                        .rounded(rems(TOOL_TAB_RADIUS))
+                        .bg(selected_fill),
+                );
+            (Some(pill_el), Some(layout.active), Some((raw_x, raw_w)))
+        } else if let Some((hold_x, hold_w)) = state.pill_last_rect {
+            let policy = gpui_kit::base::Transition::new(std::time::Duration::ZERO);
+            let pill_x =
+                gpui_kit::base::transition("tool-tab-pill-x", hold_x, policy.clone(), window, cx);
+            let pill_w = gpui_kit::base::transition("tool-tab-pill-w", hold_w, policy, window, cx);
+            let pill_el = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("tool-tab-pill")
+                        .test_support()
+                        .relative()
+                        .flex_none()
+                        .left(px(pill_x + offset_x.as_f32()))
+                        .w(px(pill_w))
+                        .h(rems(TOOL_TILE))
+                        .rounded(rems(TOOL_TAB_RADIUS))
+                        .bg(selected_fill),
+                );
+            (Some(pill_el), state.pill_prev_active, state.pill_last_rect)
+        } else {
+            (None, None, None)
+        };
+        let has_pill = pill.is_some();
         let tabs = layout.order.iter().enumerate().map(|(slot, open)| {
             let entry = *open;
             let current = entry == layout.active;
@@ -2195,7 +2482,7 @@ impl LyrelApp {
                 .text_size(rems(HEADING))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(ink)
-                .when(current, |tab| tab.bg(selected_fill))
+                .when(current && !has_pill, |tab| tab.bg(selected_fill))
                 .when(!current, |tab| {
                     tab.hover(move |style| style.bg(hover_fill).text_color(body_ink))
                 })
@@ -2264,11 +2551,15 @@ impl LyrelApp {
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click({
-                            cx.listener(move |this, _, window, cx| {
+                            cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                                 if window.default_prevented() {
                                     return;
                                 }
                                 cx.stop_propagation();
+                                this.right_panel.last_tab_switch_keyboard = !matches!(
+                                    event,
+                                    gpui_kit::ClickEvent::Mouse(_) | gpui_kit::ClickEvent::Touch(_)
+                                );
                                 this.close_right_panel_tab(entry, window, cx);
                             })
                         }),
@@ -2278,15 +2569,17 @@ impl LyrelApp {
                         if window.default_prevented() {
                             return;
                         }
-                        if matches!(
+                        let keyboard = !matches!(
                             event,
                             gpui_kit::ClickEvent::Mouse(_) | gpui_kit::ClickEvent::Touch(_)
-                        ) {
+                        );
+                        if !keyboard {
                             this.right_panel_navigation_pointer(window, cx);
                         }
                         let layout = this.tool_layout();
                         if !layout.open || layout.active != entry {
                             this.set_right_panel_tab(entry, window, cx);
+                            this.right_panel.last_tab_switch_keyboard = keyboard;
                         }
                     }),
                 );
@@ -2328,19 +2621,25 @@ impl LyrelApp {
                 ToolTabVisual::Float(offset) => {
                     gpui_kit::deferred(el.relative().left(offset)).into_any_element()
                 }
-                ToolTabVisual::Slide(flip) => el
-                    .with_animation(
-                        gpui_kit::SharedString::from(format!(
-                            "tool-tab-slide-{}-{}",
-                            animation_id, generation
-                        )),
-                        Animation::new(std::time::Duration::from_millis(
-                            crate::ui::tab_strip::REORDER_SLIDE_MS,
-                        ))
-                        .with_easing(ease_out_quint()),
-                        move |el, delta| el.left(px(flip.as_f32() * (1. - delta))),
-                    )
-                    .into_any_element(),
+                ToolTabVisual::Slide(flip) => {
+                    if crate::ui::motion::is_reduced(cx) {
+                        el.into_any_element()
+                    } else {
+                        el.with_animation(
+                            gpui_kit::SharedString::from(format!(
+                                "tool-tab-slide-{}-{}",
+                                animation_id, generation
+                            )),
+                            Animation::new(crate::ui::motion::animation_duration_ms(
+                                crate::ui::tab_strip::REORDER_SLIDE_MS,
+                                cx,
+                            ))
+                            .with_easing(ease_out_quint()),
+                            move |el, delta| el.left(px(flip.as_f32() * (1. - delta))),
+                        )
+                        .into_any_element()
+                    }
+                }
             }
         });
         let strip = NavTabs::new("tool-tabs")
@@ -2371,11 +2670,13 @@ impl LyrelApp {
                         // The roving stop sits on the selected tab, so
                         // closing it from the keyboard follows the same rule
                         // as the pointer: right neighbour, otherwise left.
+                        this.right_panel.last_tab_switch_keyboard = true;
                         this.close_right_panel_tab(this.tool_layout().active, window, cx);
                         cx.stop_propagation();
                     }
                 }),
             )
+            .children(pill)
             // Only the tab strip scrolls; the header around it — the fixed
             // `+` included — does not travel with it. The scroll container's
             // own children are the tabs, so the tracked handle addresses each
@@ -2401,10 +2702,16 @@ impl LyrelApp {
         // slots and reveal a changed selection. Written only on change: the
         // write notifies, and an unconditional one would render forever.
         let prev_active = Some(layout.active);
-        if state.rendered_order != layout.order || strip_state.read(cx).prev_active != prev_active {
+        if state.rendered_order != layout.order
+            || strip_state.read(cx).prev_active != prev_active
+            || state.pill_prev_active != next_pill_active
+            || state.pill_last_rect != next_pill_rect
+        {
             strip_state.update(cx, |state, _| {
                 state.rendered_order = layout.order.clone();
                 state.prev_active = prev_active;
+                state.pill_prev_active = next_pill_active;
+                state.pill_last_rect = next_pill_rect;
             });
         }
         h_flex()
@@ -2716,11 +3023,18 @@ impl LyrelApp {
             .flex_1()
             .min_h_0()
             .child(title)
-            .child(with_vertical_scrollbar(
-                "right-panel-body-scrollbar",
-                body,
-                &self.right_panel.scroll,
-            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.title_bridge.browser_viewport_probe())
+                    .child(with_vertical_scrollbar(
+                        "right-panel-body-scrollbar",
+                        body,
+                        &self.right_panel.scroll,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -5097,5 +5411,612 @@ mod persistence_tests {
         assert!(reopened.open);
         assert_eq!(reopened.active, GitHub);
         assert_eq!(reopened.order, [GitHub]);
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, VisualTestContext, px, size};
+    use lyrel_core::core::config::{MotionPreference, RightPanelTab};
+    use lyrel_ui_base::actions::{ShowRightPanelChanges, ShowRightPanelFiles, ShowRightPanelInfo};
+    use lyrel_ui_base::config::Config;
+    use std::time::Duration;
+
+    fn set_motion(vcx: &mut VisualTestContext, pref: MotionPreference) {
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.motion_preference = pref;
+            cx.set_global(cfg);
+            crate::ui::motion::apply(cx);
+        });
+    }
+
+    fn render_and_step(vcx: &mut VisualTestContext) -> usize {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+    }
+
+    fn settle_frames(vcx: &mut VisualTestContext) {
+        for _ in 0..8 {
+            vcx.executor().advance_clock(Duration::from_millis(60));
+            let scheduled = render_and_step(vcx);
+            if scheduled == 0 {
+                break;
+            }
+        }
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+    }
+
+    fn tab_bounds(
+        vcx: &mut VisualTestContext,
+        id: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        vcx.update(|window, _| window.find(id).bounds())
+    }
+
+    #[gpui_kit::test]
+    fn tool_tab_pill_glides_on_pointer_scales_with_speed_and_settles_zero_frame_when_off(
+        cx: &mut TestAppContext,
+    ) {
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _stream) = crate::ui::app::test_window::harness_with_pane(cx);
+        vcx.simulate_resize(size(px(1000.), px(720.)));
+        set_motion(&mut vcx, MotionPreference::Allow);
+
+        let content = app.update_in(&mut vcx, |app, window, cx| {
+            app.focus_active(window, cx);
+            window.focused(cx).expect("terminal owns focus")
+        });
+
+        // Open Info, Files, and Changes tabs, then settle on Info.
+        vcx.dispatch_action(ShowRightPanelFiles);
+        vcx.dispatch_action(ShowRightPanelChanges);
+        vcx.dispatch_action(ShowRightPanelInfo);
+        settle_frames(&mut vcx);
+
+        let info_bounds = tab_bounds(&mut vcx, "tool-tab-info");
+        let scm_bounds = tab_bounds(&mut vcx, "tool-tab-changes");
+        let pill_start = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_start.origin.x - info_bounds.origin.x).as_f32().abs() < 1.5,
+            "pill should rest on Info: pill={pill_start:?} info={info_bounds:?}"
+        );
+
+        // Pointer click on Changes under Normal (140ms): mid-flight at 40ms, settled by 160ms.
+        vcx.update(|window, cx| {
+            window.click("tool-tab-changes", cx);
+            assert!(
+                content.is_focused(window),
+                "pointer click on tool tab must not steal terminal focus"
+            );
+        });
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        let mid_frames = render_and_step(&mut vcx);
+        assert!(mid_frames > 0, "Normal pill glide must be active at 40ms");
+        let pill_mid = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            pill_mid.origin.x > info_bounds.origin.x + px(1.)
+                && pill_mid.origin.x < scm_bounds.origin.x - px(1.),
+            "pill should be strictly between Info and Changes at 40ms: mid={pill_mid:?}, info={info_bounds:?}, scm={scm_bounds:?}"
+        );
+
+        // Still in flight at 80ms under Normal (140ms > 80ms).
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        let normal_80_frames = render_and_step(&mut vcx);
+        assert!(
+            normal_80_frames > 0,
+            "Normal (140ms) should still be running at 80ms"
+        );
+
+        // Settle completely (past both 140ms pill and 190ms page entrance).
+        vcx.executor().advance_clock(Duration::from_millis(160));
+        let _ = render_and_step(&mut vcx);
+        let settled_frames = render_and_step(&mut vcx);
+        assert_eq!(settled_frames, 0, "pill must settle with 0 trailing frames");
+        let scm_settled = tab_bounds(&mut vcx, "tool-tab-changes");
+        let pill_end = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_end.origin.x - scm_settled.origin.x).as_f32().abs() < 1.5
+                && (pill_end.size.width - scm_settled.size.width)
+                    .as_f32()
+                    .abs()
+                    < 1.5,
+            "pill must rest on Changes: pill={pill_end:?} scm={scm_settled:?}"
+        );
+
+        // Under Snappy (0.5x = 70ms), switching back to Info lands on Info by 75ms
+        // (whereas Normal 140ms was still in flight at 80ms).
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        vcx.update(|window, cx| window.click("tool-tab-info", cx));
+        vcx.executor().advance_clock(Duration::from_millis(75));
+        let _ = render_and_step(&mut vcx);
+        let info_settled = tab_bounds(&mut vcx, "tool-tab-info");
+        let pill_snappy = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_snappy.origin.x - info_settled.origin.x)
+                .as_f32()
+                .abs()
+                < 1.5,
+            "Snappy (70ms) pill must already rest on Info at 75ms: pill={pill_snappy:?} info={info_settled:?}"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(40));
+        let _ = render_and_step(&mut vcx);
+        assert_eq!(
+            render_and_step(&mut vcx),
+            0,
+            "Snappy switch must settle with 0 trailing frames"
+        );
+
+        // Under Fast (0.75x = 105ms), switching to Files is in flight at 35ms and lands by 115ms.
+        set_motion(&mut vcx, MotionPreference::Fast);
+        vcx.update(|window, cx| window.click("tool-tab-files", cx));
+        vcx.executor().advance_clock(Duration::from_millis(35));
+        assert!(
+            render_and_step(&mut vcx) > 0,
+            "Fast (105ms) pill must be active at 35ms"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(80));
+        let _ = render_and_step(&mut vcx);
+        let files_fast = tab_bounds(&mut vcx, "tool-tab-files");
+        let pill_fast = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_fast.origin.x - files_fast.origin.x).as_f32().abs() < 1.5,
+            "Fast (105ms) pill must have landed on Files by 115ms: pill={pill_fast:?} files={files_fast:?}"
+        );
+        settle_frames(&mut vcx);
+
+        // Under Off (Reduce), switching to Changes settles in 0 animation frames.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        vcx.update(|window, cx| window.click("tool-tab-changes", cx));
+        let off_frames = render_and_step(&mut vcx);
+        assert_eq!(off_frames, 0, "Off mode must settle in 0 animation frames");
+        let scm_off = tab_bounds(&mut vcx, "tool-tab-changes");
+        let pill_off = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_off.origin.x - scm_off.origin.x).as_f32().abs() < 1.5
+                && (pill_off.size.width - scm_off.size.width).as_f32().abs() < 1.5,
+            "pill must land immediately on Changes under Off: pill={pill_off:?} scm={scm_off:?}"
+        );
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app.right_panel_tab),
+            RightPanelTab::Scm
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tool_tab_pill_accelerates_on_keyboard_and_glides_on_active_tab_close(
+        cx: &mut TestAppContext,
+    ) {
+        use lyrel_ui_base::actions::{FocusRightPanelNavigation, ShowRightPanelGitHub};
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _stream) = crate::ui::app::test_window::harness_with_pane(cx);
+        vcx.simulate_resize(size(px(1200.), px(720.)));
+        set_motion(&mut vcx, MotionPreference::Allow);
+        // Widen right panel so Info, Files, Changes fit without horizontal scroll.
+        app.update_in(&mut vcx, |app, _, _| {
+            app.right_panel_width.set(360.);
+        });
+
+        vcx.dispatch_action(ShowRightPanelFiles);
+        vcx.dispatch_action(ShowRightPanelChanges);
+        vcx.dispatch_action(ShowRightPanelInfo);
+        settle_frames(&mut vcx);
+
+        let info_bounds = tab_bounds(&mut vcx, "tool-tab-info");
+        let scm_bounds = tab_bounds(&mut vcx, "tool-tab-changes");
+
+        // Keyboard navigation (0.7x = 98ms): rove from Info to Changes and press Enter.
+        vcx.dispatch_action(FocusRightPanelNavigation);
+        settle_frames(&mut vcx);
+        vcx.update(|window, cx| {
+            assert_eq!(window.find("tool-tab-info").focused(), Some(true));
+            window.press("right", cx);
+            window.press("right", cx);
+            assert_eq!(window.find("tool-tab-changes").focused(), Some(true));
+            window.press("enter", cx);
+        });
+
+        // Mid-flight at 30ms.
+        vcx.executor().advance_clock(Duration::from_millis(30));
+        let _ = render_and_step(&mut vcx);
+        let pill_kbd_mid = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            pill_kbd_mid.origin.x > info_bounds.origin.x + px(1.)
+                && pill_kbd_mid.origin.x < scm_bounds.origin.x - px(1.),
+            "keyboard glide should be in flight at 30ms: {pill_kbd_mid:?}"
+        );
+
+        // Already landed on Changes at 105ms (98ms keyboard duration).
+        vcx.executor().advance_clock(Duration::from_millis(75));
+        let _ = render_and_step(&mut vcx);
+        let scm_live = tab_bounds(&mut vcx, "tool-tab-changes");
+        let pill_kbd_done = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_kbd_done.origin.x - scm_live.origin.x).as_f32().abs() < 1.5,
+            "keyboard glide (98ms) must have landed by 105ms: pill={pill_kbd_done:?} scm={scm_live:?}"
+        );
+        settle_frames(&mut vcx);
+
+        // Pointer click back to Info takes full 140ms — still clearly in flight at 60ms
+        // (ease_out_quint(60/140) ≈ 0.939, whereas keyboard 98ms is > 99% at 60ms).
+        vcx.update(|window, cx| window.click("tool-tab-info", cx));
+        vcx.executor().advance_clock(Duration::from_millis(60));
+        let _ = render_and_step(&mut vcx);
+        let info_live = tab_bounds(&mut vcx, "tool-tab-info");
+        let pill_ptr_60 = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            pill_ptr_60.origin.x > info_live.origin.x + px(1.5),
+            "pointer glide (140ms) should still be moving at 60ms: pill={pill_ptr_60:?} info={info_live:?}"
+        );
+        settle_frames(&mut vcx);
+
+        // Close active rightmost tab (Changes -> left neighbor Files): pill glides from Changes to Files.
+        vcx.update(|window, cx| window.click("tool-tab-changes", cx));
+        settle_frames(&mut vcx);
+        let files_bounds = tab_bounds(&mut vcx, "tool-tab-files");
+        let scm_before_close = tab_bounds(&mut vcx, "tool-tab-changes");
+        vcx.update(|window, cx| window.click("tool-tab-close-changes", cx));
+        vcx.executor().advance_clock(Duration::from_millis(35));
+        let _ = render_and_step(&mut vcx);
+        let pill_close_mid = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            pill_close_mid.origin.x > files_bounds.origin.x + px(1.)
+                && pill_close_mid.origin.x < scm_before_close.origin.x - px(1.),
+            "closing active rightmost tab should glide pill toward left neighbor Files: mid={pill_close_mid:?}, files={files_bounds:?}, scm={scm_before_close:?}"
+        );
+        settle_frames(&mut vcx);
+        let files_after_close = tab_bounds(&mut vcx, "tool-tab-files");
+        let pill_close_end = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_close_end.origin.x - files_after_close.origin.x)
+                .as_f32()
+                .abs()
+                < 1.5
+                && (pill_close_end.size.width - files_after_close.size.width)
+                    .as_f32()
+                    .abs()
+                    < 1.5,
+            "pill should settle on left neighbor Files: pill={pill_close_end:?} files={files_after_close:?}"
+        );
+
+        // Open GitHub so strip is [Info, Files, GitHub], close active middle tab Files -> right neighbor GitHub.
+        vcx.dispatch_action(ShowRightPanelGitHub);
+        settle_frames(&mut vcx);
+        vcx.update(|window, cx| window.click("tool-tab-files", cx));
+        settle_frames(&mut vcx);
+        vcx.update(|window, cx| window.click("tool-tab-close-files", cx));
+        settle_frames(&mut vcx);
+        let github_after = tab_bounds(&mut vcx, "tool-tab-github");
+        let pill_right_neighbor = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_right_neighbor.origin.x - github_after.origin.x)
+                .as_f32()
+                .abs()
+                < 1.5
+                && (pill_right_neighbor.size.width - github_after.size.width)
+                    .as_f32()
+                    .abs()
+                    < 1.5,
+            "closing middle tab should settle pill on right neighbor GitHub: pill={pill_right_neighbor:?} github={github_after:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tool_tab_pill_snaps_from_offscreen_and_freezes_during_drag_reorder(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point};
+        use lyrel_ui_base::actions::{
+            ShowRightPanelGitHub, ShowRightPanelMonitor, ShowRightPanelSessions,
+        };
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx, _stream) = crate::ui::app::test_window::harness_with_pane(cx);
+        vcx.simulate_resize(size(px(1000.), px(720.)));
+        set_motion(&mut vcx, MotionPreference::Allow);
+        // Keep panel narrow (240px) so 6 tabs overflow the horizontal strip.
+        app.update_in(&mut vcx, |app, _, _| {
+            app.right_panel_width.set(240.);
+        });
+
+        vcx.dispatch_action(ShowRightPanelFiles);
+        vcx.dispatch_action(ShowRightPanelChanges);
+        vcx.dispatch_action(ShowRightPanelGitHub);
+        vcx.dispatch_action(ShowRightPanelSessions);
+        vcx.dispatch_action(ShowRightPanelMonitor);
+        vcx.dispatch_action(ShowRightPanelInfo);
+        settle_frames(&mut vcx);
+
+        // Scroll the horizontal tab strip all the way right so Info is off-screen left.
+        let strip_bounds = tab_bounds(&mut vcx, "side-panel-tool-scroll");
+        vcx.simulate_event(gpui_kit::ScrollEvent {
+            position: strip_bounds.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(-500.), px(0.))),
+            ..Default::default()
+        });
+        settle_frames(&mut vcx);
+        let info_scrolled = tab_bounds(&mut vcx, "tool-tab-info");
+        assert!(
+            info_scrolled.right() <= strip_bounds.left(),
+            "Info tab should be scrolled off-screen left: info={info_scrolled:?}, strip={strip_bounds:?}"
+        );
+
+        // Selecting Monitor while previous tab (Info) is off-screen must snap directly (no fly-in).
+        vcx.update(|window, cx| window.click("tool-tab-monitor", cx));
+        let _ = render_and_step(&mut vcx);
+        let monitor_bounds = tab_bounds(&mut vcx, "tool-tab-monitor");
+        let pill_snapped = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_snapped.origin.x - monitor_bounds.origin.x)
+                .as_f32()
+                .abs()
+                < 1.5
+                && (pill_snapped.size.width - monitor_bounds.size.width)
+                    .as_f32()
+                    .abs()
+                    < 1.5,
+            "pill must snap directly to Monitor when previous tab was off-screen: pill={pill_snapped:?}, monitor={monitor_bounds:?}"
+        );
+        settle_frames(&mut vcx);
+
+        // Drag-reorder freeze: switch back to Info (scrolling it into view) and drag it past Files.
+        vcx.dispatch_action(ShowRightPanelInfo);
+        settle_frames(&mut vcx);
+
+        let info_drag_start = tab_bounds(&mut vcx, "tool-tab-info");
+        let files_drag_start = tab_bounds(&mut vcx, "tool-tab-files");
+        let grab = info_drag_start.center();
+        let drag_to = point(files_drag_start.center().x + px(12.), grab.y);
+        vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(drag_to, Some(MouseButton::Left), Modifiers::none());
+        let _ = render_and_step(&mut vcx);
+
+        // During drag, the pill tracks the live dragged tab coordinate immediately (no lag behind pointer).
+        let pill_during_drag = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_during_drag.center().x - drag_to.x).as_f32().abs() < 4.0,
+            "pill must freeze onto live dragged tab coordinates without lag: pill={pill_during_drag:?}, drag_to={drag_to:?}"
+        );
+
+        vcx.simulate_mouse_up(drag_to, MouseButton::Left, Modifiers::none());
+        settle_frames(&mut vcx);
+        let info_after_drag = tab_bounds(&mut vcx, "tool-tab-info");
+        let pill_after_drag = tab_bounds(&mut vcx, "tool-tab-pill");
+        assert!(
+            (pill_after_drag.origin.x - info_after_drag.origin.x)
+                .as_f32()
+                .abs()
+                < 1.5,
+            "pill must rest on reordered active tab after drop: pill={pill_after_drag:?}, info={info_after_drag:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn context_pane_nudge_fires_on_cross_repo_and_cross_host_but_is_silent_on_same_repo(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::app::{LyrelApp, test_window::harness};
+        use crate::ui::pane::{Pane, PaneSlot};
+        use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
+        use lyrel_core::core::session::{RemoteTarget, WorkspaceId};
+        use lyrel_terminal::view::quiet_test_pane;
+        use lyrel_ui_base::host_ops::HostId;
+        use lyrel_ui_base::route::PaneWorkspace;
+
+        lyrel_ui_base::i18n::set_locale("en");
+        let (app, mut vcx) = harness(cx);
+        vcx.simulate_resize(size(px(1200.), px(720.)));
+        set_motion(&mut vcx, MotionPreference::Allow);
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.cursor_blink = false;
+            cx.set_global(cfg);
+        });
+
+        let remote_target = RemoteTarget::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let remote_host_id = remote_target.host_id();
+        assert_ne!(remote_host_id, HostId::LOCAL);
+
+        let (pane_a1, pane_a2, pane_b, pane_remote, _streams) =
+            app.update_in(&mut vcx, |app, window, cx| {
+                let (a1, s1) = quiet_test_pane(11, window, cx);
+                let (a2, s2) = quiet_test_pane(12, window, cx);
+                let (b, s3) = quiet_test_pane(13, window, cx);
+                let (rem, s4) = quiet_test_pane(14, window, cx);
+                for view in [&a1, &a2, &b, &rem] {
+                    LyrelApp::watch_terminal(view, window, cx);
+                }
+                let left = Pane::split_node(
+                    gpui_kit::Axis::Vertical,
+                    0.5,
+                    Pane::leaf(PaneSlot::Ready(a1.clone())),
+                    Pane::leaf(PaneSlot::Ready(a2.clone())),
+                );
+                let right = Pane::split_node(
+                    gpui_kit::Axis::Vertical,
+                    0.5,
+                    Pane::leaf(PaneSlot::Ready(b.clone())),
+                    Pane::leaf(PaneSlot::Ready(rem.clone())),
+                );
+                app.tabs.push(crate::ui::tab::Tab::new(Pane::split_node(
+                    gpui_kit::Axis::Horizontal,
+                    0.5,
+                    left,
+                    right,
+                )));
+                app.tabs.select(0);
+
+                // Seed two panes in the same repo (/repo-a/src and /repo-a/tests),
+                // one pane in a different repo (/repo-b), and one pane with /repo-b on a remote host.
+                let seed = |view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+                            host: HostId,
+                            cwd: &str,
+                            root: &str,
+                            cx: &mut gpui_kit::Context<LyrelApp>| {
+                    let cwd_pb = std::path::PathBuf::from(cwd);
+                    let root_pb = std::path::PathBuf::from(root);
+                    view.update(cx, |view, _| {
+                        view.set_git_status_cwd_for_test(Some(cwd_pb.clone()));
+                        view.terminal.seed_cwd(Some(cwd_pb.clone()));
+                    });
+                    cx.default_global::<GitStatusCache>().finish_probe(
+                        host,
+                        &cwd_pb,
+                        Some(RepoSnapshot {
+                            root: root_pb.clone(),
+                            home: root_pb,
+                            branch: "main".into(),
+                            counts: Some((0, 0)),
+                        }),
+                    );
+                };
+                seed(&a1, HostId::LOCAL, "/repo-a/src", "/repo-a", cx);
+                seed(&a2, HostId::LOCAL, "/repo-a/tests", "/repo-a", cx);
+                seed(&b, HostId::LOCAL, "/repo-b", "/repo-b", cx);
+                rem.update(cx, |view, _| {
+                    view.set_workspace(Some(PaneWorkspace {
+                        workspace: WorkspaceId::new(),
+                        target: remote_target.clone(),
+                        spec: None,
+                        label: Some("Ubuntu".into()),
+                        resize_echo: false,
+                    }));
+                });
+                seed(&rem, remote_host_id, "/repo-b", "/repo-b", cx);
+                cx.notify();
+                (a1, a2, b, rem, (s1, s2, s3, s4))
+            });
+
+        // Focus pane_a1 and open the side panel on Info; settle completely.
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_a1.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        vcx.dispatch_action(ShowRightPanelInfo);
+        settle_frames(&mut vcx);
+
+        let resting_y = tab_bounds(&mut vcx, "right-panel-context-header").origin.y;
+        let body_resting_y = tab_bounds(&mut vcx, "right-panel-context-body").origin.y;
+
+        // 1. Switching to pane_a2 (same HostId::LOCAL, same repo root "/repo-a") produces ZERO animation.
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_a2.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        let _ = render_and_step(&mut vcx);
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y,
+            resting_y,
+            "same-repo switch must not offset the context header on frame 0"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(25));
+        let same_repo_frames = render_and_step(&mut vcx);
+        assert_eq!(
+            same_repo_frames, 0,
+            "switching panes within the same repo root must produce 0 animation frames"
+        );
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y,
+            resting_y,
+            "same-repo switch must not offset the context header"
+        );
+
+        // 2. Switching to pane_b (different repo root "/repo-b") triggers a 140ms 0.25rem vertical nudge on the header only.
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_b.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(25));
+        let cross_repo_frames = render_and_step(&mut vcx);
+        assert!(
+            cross_repo_frames > 0,
+            "cross-repo context shift must animate the context header nudge"
+        );
+        let nudged_y = tab_bounds(&mut vcx, "right-panel-context-header").origin.y;
+        assert!(
+            nudged_y > resting_y + px(0.2),
+            "context header should be vertically nudged during cross-repo shift: nudged={nudged_y:?}, resting={resting_y:?}"
+        );
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            body_resting_y,
+            "scrollable panel body must remain steady during context header nudge"
+        );
+        // Terminal focus must remain on pane_b.
+        app.update_in(&mut vcx, |_, window, cx| {
+            assert!(
+                pane_b.read(cx).focus_handle.is_focused(window),
+                "context nudge must never steal terminal focus"
+            );
+        });
+        // Settle after 140ms -> returns to exact resting_y with 0 trailing frames.
+        vcx.executor().advance_clock(Duration::from_millis(140));
+        let _ = render_and_step(&mut vcx);
+        assert_eq!(render_and_step(&mut vcx), 0, "nudge must settle cleanly");
+        assert!(
+            (tab_bounds(&mut vcx, "right-panel-context-header").origin.y - resting_y)
+                .as_f32()
+                .abs()
+                < 0.5,
+            "context header must return to resting_y after settle"
+        );
+
+        // 3. Switching to pane_remote (same path "/repo-b", different HostId) also triggers the header nudge.
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_remote.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(25));
+        assert!(
+            render_and_step(&mut vcx) > 0,
+            "cross-host context shift must animate the context header nudge"
+        );
+        assert!(
+            tab_bounds(&mut vcx, "right-panel-context-header").origin.y > resting_y + px(0.2),
+            "cross-host switch should vertically nudge the context header"
+        );
+        assert_eq!(
+            tab_bounds(&mut vcx, "right-panel-context-body").origin.y,
+            body_resting_y,
+            "scrollable panel body must remain steady during cross-host header nudge"
+        );
+        settle_frames(&mut vcx);
+
+        // 4. Snappy (0.5x = 70ms) settles by 80ms.
+        set_motion(&mut vcx, MotionPreference::Snappy);
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_a1.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        vcx.executor().advance_clock(Duration::from_millis(80));
+        let _ = render_and_step(&mut vcx);
+        assert_eq!(
+            render_and_step(&mut vcx),
+            0,
+            "Snappy (70ms) context nudge must settle by 80ms"
+        );
+
+        // 5. Off (Reduce) settles in 0 animation frames immediately at resting_y.
+        set_motion(&mut vcx, MotionPreference::Reduce);
+        app.update_in(&mut vcx, |_, window, cx| {
+            pane_b.read(cx).focus_handle.clone().focus(window, cx);
+        });
+        let _ = render_and_step(&mut vcx);
+        assert!(
+            (tab_bounds(&mut vcx, "right-panel-context-header").origin.y - resting_y)
+                .as_f32()
+                .abs()
+                < 0.5,
+            "Off mode must keep context header at resting_y immediately"
+        );
+        vcx.executor().advance_clock(Duration::from_millis(25));
+        assert_eq!(
+            render_and_step(&mut vcx),
+            0,
+            "Off mode must produce 0 animation frames on cross-repo shift"
+        );
     }
 }
