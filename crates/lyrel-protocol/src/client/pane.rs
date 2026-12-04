@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, DaemonVersion, FEATURE_OBSERVER_REPLAY_END, LoopbackForward,
-    LoopbackForwardRequest, PaneInfo, PaneProcs, ShellSpec, WinSize, is_error_kind,
-    peek_frame_kind, take_frame,
+    LoopbackForwardRequest, PaneInfo, PaneProcs, ShellSpec, WinSize, WorkspaceRequest,
+    is_error_kind, peek_frame_kind, take_frame,
 };
 use crate::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget, negotiate};
 use crate::daemon::transport;
@@ -181,6 +181,17 @@ impl PaneClient {
             DaemonMsg::LoopbackForward(forward) => Ok(forward),
             DaemonMsg::Error(message) => Err(io::Error::other(message)),
             other => Err(unexpected_reply("EnsureLoopbackForward", &other)),
+        }
+    }
+
+    /// Submit an operation to the local SSH router for a managed workspace.
+    pub fn on_workspace(&self, request: WorkspaceRequest) -> io::Result<DaemonMsg> {
+        let mut stream = self.open()?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        ClientMsg::OnWorkspace(Box::new(request)).encode(&mut stream)?;
+        match DaemonMsg::read(&mut stream)? {
+            DaemonMsg::Error(message) => Err(io::Error::other(message)),
+            reply => Ok(reply),
         }
     }
 

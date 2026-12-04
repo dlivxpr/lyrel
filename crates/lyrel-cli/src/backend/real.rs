@@ -9,7 +9,9 @@ use lyrel_protocol::core::session::WorkspaceId;
 use lyrel_protocol::daemon::control::{
     ControlEvent, ControlHello, ControlHelloOk, ControlRequest, ReplyOk, RouteInfo, feature,
 };
-use lyrel_protocol::daemon::protocol::{DaemonMsg, PaneInfo, PaneProcs, ShellSpec, WinSize};
+use lyrel_protocol::daemon::protocol::{
+    DaemonMsg, PaneInfo, PaneProcs, ShellSpec, WinSize, WorkspaceOp, WorkspaceRequest,
+};
 use lyrel_protocol::daemon::router::{RouteAction, RouteChannel, RouteHeader, RouteTarget};
 use lyrel_protocol::host::control::ControlHost;
 use lyrel_protocol::host::{HostId, SharedHost};
@@ -231,6 +233,31 @@ impl Backend for RealBackend {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Option<u16>> {
+        if let Some(RouteTarget::Ssh(spec)) = self.route()? {
+            // A managed pane runs a regular PTY on the remote daemon. Resolve
+            // its workspace there, then bind the forward on the local router.
+            let machine = match self.control(ControlRequest::MachineGet)? {
+                ReplyOk::MachineTree(machine) => machine,
+                other => bail!("the server answered MachineGet with {other:?}"),
+            };
+            let workspace = crate::resolve::workspace_of_pane(&machine, pane)?.id;
+            let reply = PaneClient::local()
+                .on_workspace(WorkspaceRequest {
+                    workspace,
+                    spec,
+                    view_pane: pane,
+                    op: WorkspaceOp::EnsureLoopback {
+                        remote_host: remote_host.to_string(),
+                        remote_port,
+                    },
+                })
+                .context("establishing a loopback forward on the local server")?;
+            return match reply {
+                DaemonMsg::LoopbackForward(forward) => Ok(Some(forward.local_port)),
+                other => bail!("the local server answered EnsureLoopback with {other:?}"),
+            };
+        }
+
         match self
             .pane_client()?
             .ensure_loopback_forward(pane, remote_host, remote_port)
@@ -246,6 +273,21 @@ impl Backend for RealBackend {
                     Err(err.into())
                 }
             }
+        }
+    }
+
+    fn teardown_workspace_forwards(&mut self, workspace: WorkspaceId) -> Result<()> {
+        let Some(RouteTarget::Ssh(spec)) = self.route()? else {
+            return Ok(());
+        };
+        match PaneClient::local().on_workspace(WorkspaceRequest {
+            workspace,
+            spec,
+            view_pane: 0,
+            op: WorkspaceOp::TeardownForwards,
+        })? {
+            DaemonMsg::ForwardList(_) => Ok(()),
+            other => bail!("the local server answered TeardownForwards with {other:?}"),
         }
     }
 

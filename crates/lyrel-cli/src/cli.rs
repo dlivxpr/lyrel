@@ -835,7 +835,7 @@ pub enum MachineCmd {
 
     #[command(about = "Drop the link; the remote server keeps running")]
     Disconnect {
-        #[arg(value_name = "MACHINE")]
+        #[arg(id = "disconnect_target", value_name = "MACHINE")]
         machine: String,
     },
 }
@@ -1314,8 +1314,10 @@ mod tests {
             parse(&["lyrel", "machine", "connect", "devbox"]).command,
             Some(Command::Machine(MachineCmd::Connect { profile })) if profile == "devbox"
         ));
+        let disconnect = parse(&["lyrel", "machine", "disconnect", "devbox"]);
+        assert_eq!(disconnect.machine, None);
         assert!(matches!(
-            parse(&["lyrel", "machine", "disconnect", "devbox"]).command,
+            disconnect.command,
             Some(Command::Machine(MachineCmd::Disconnect { machine })) if machine == "devbox"
         ));
         for (verb, want) in [

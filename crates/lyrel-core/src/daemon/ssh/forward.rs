@@ -1386,17 +1386,27 @@ impl SshManager {
 
     /// Deliberately disconnect a host: end temporary forwards on that host so
     /// they do not return on the next connection, and retire cached connections.
-    pub fn disconnect_host(&self, key: &ConnectionKey) {
+    pub(super) fn disconnect_host(&self, key: &ConnectionKey) -> io::Result<()> {
         let slot = self.conns.lock().unwrap().get(key).cloned();
-        if let Some(slot) = slot
-            && let Ok(mut pool) = slot.try_lock()
-        {
+        if let Some(slot) = slot {
+            // Dial and authentication hold this lock, possibly while the GUI
+            // waits for a prompt. Report contention instead of waiting on it.
+            let mut pool = slot.try_lock().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "SSH link '{}' is busy — retry disconnect after connecting",
+                        key.as_str()
+                    ),
+                )
+            })?;
             for conn in pool.live() {
                 conn.mark_dead();
             }
             pool.prune();
         }
         self.runtime.block_on(self.forwards.disconnect_host(key));
+        Ok(())
     }
 
     pub fn ensure_workspace_loopback(

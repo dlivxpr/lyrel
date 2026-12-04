@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lyrel_core::client::{ControlClient, PaneClient};
+use lyrel_core::core::session::WorkspaceId;
 use lyrel_core::daemon::control::{ControlHello, ControlRequest, ReplyOk, ServerStatus};
 use lyrel_core::daemon::protocol::{
     self, ClientMsg, DaemonVersion, NativeSshSpec, ShellSpec, SshAuthMode, WinSize,
@@ -84,7 +85,7 @@ pub struct NativeSshFixture {
     bundled: Option<String>,
     control: Mutex<Option<Arc<RemoteHost>>>,
     panes: Mutex<Vec<u64>>,
-    workspaces: Mutex<Vec<lyrel_core::core::session::WorkspaceId>>,
+    workspaces: Mutex<Vec<WorkspaceId>>,
 }
 
 impl NativeSshFixture {
@@ -435,9 +436,7 @@ impl NativeSshFixture {
         panes: [u64; 2],
     ) -> (PathBuf, String) {
         use lyrel_core::core::machine::{Axis, PaneSeed};
-        use lyrel_core::core::session::{
-            RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId,
-        };
+        use lyrel_core::core::session::{RemoteRef, RemoteTarget, WindowView, WindowViews};
         use lyrel_core::core::ssh_profile::{AuthMode, SshProfile};
         let workspace = WorkspaceId::new();
         assert!(matches!(
@@ -449,7 +448,7 @@ impl NativeSshFixture {
                 .unwrap(),
             ReplyOk::WorkspaceTree(_)
         ));
-        self.workspaces.lock().unwrap().push(workspace);
+        self.track_workspace(workspace);
         host.client()
             .call(ControlRequest::TabCreate {
                 workspace,
@@ -641,6 +640,10 @@ impl NativeSshFixture {
 
     pub fn track_pane(&self, pane: u64) {
         self.panes.lock().unwrap().push(pane);
+    }
+
+    pub fn track_workspace(&self, workspace: WorkspaceId) {
+        self.workspaces.lock().unwrap().push(workspace);
     }
 
     pub fn kill_pane(&self, pane: u64) {

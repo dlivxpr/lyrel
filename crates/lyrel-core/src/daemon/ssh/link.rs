@@ -13,16 +13,16 @@ use lyrel_protocol::daemon::protocol::{
 };
 use uuid::Uuid;
 
-use super::{ConnectionKey, PromptBroker, SshManager};
+use super::{ConnectionKey, ConnectionUse, PromptBroker, SshManager};
 
 impl SshManager {
-    /// Open (or reuse) a cached SSH connection for `spec` without interactive
-    /// prompts, returning the route's live descriptor.
+    /// Open or reuse an SSH connection without interactive prompts and retain
+    /// it so CLI commands can route over it after this request returns.
     pub fn connect_host(&self, spec: &NativeSshSpec) -> io::Result<RouteInfo> {
         let broker = PromptBroker::new(Box::new(|_| false));
         let (conn, _reused) = self
             .runtime
-            .block_on(self.open_connection(spec, &broker))
+            .block_on(self.open_connection_for(spec, &broker, ConnectionUse::Retain))
             .map_err(|err| io::Error::other(format!("{err:#}")))?;
         Ok(RouteInfo {
             key: conn.key().as_str().to_string(),
@@ -52,7 +52,7 @@ impl SshManager {
         match matches.as_slice() {
             [one] => {
                 let key = ConnectionKey(one.key.clone());
-                self.disconnect_host(&key);
+                self.disconnect_host(&key)?;
                 Ok(RouteInfo {
                     key: one.key.clone(),
                     kind: one.kind.clone(),
@@ -386,7 +386,7 @@ mod tests {
         mgr.handle().block_on(async {
             slot.lock().await.add(&fake.conn);
         });
-        mgr.conns.lock().unwrap().insert(key.clone(), slot);
+        mgr.conns.lock().unwrap().insert(key.clone(), slot.clone());
 
         // `connect_host` reuses the live link and reports it connected.
         let mut profile = SshProfile::new("loopback-fixture");
@@ -403,12 +403,20 @@ mod tests {
         assert!(connected.connected, "expected live route: {connected:?}");
         assert_eq!(connected.key, key.as_str());
         assert_eq!(connected.kind, "ssh");
+        drop(fake);
         assert!(
             mgr.routes()
                 .iter()
                 .any(|r| r.key == connected.key && r.connected),
             "routes must list the connected machine"
         );
+
+        let dialing = slot.try_lock().unwrap();
+        assert_eq!(
+            mgr.disconnect_machine(&connected.key).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(dialing);
 
         let disconnected = mgr
             .disconnect_machine(&connected.key)

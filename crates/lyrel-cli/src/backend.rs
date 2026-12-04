@@ -109,16 +109,17 @@ pub trait Backend {
     /// remote machine (`-m <machine> new --open`).
     fn open_remote_workspace_in_local_gui(&mut self, workspace: WorkspaceId) -> Result<bool>;
 
-    /// Ensure a temporary loopback forward on `pane` when the pane is a native
-    /// SSH session. Returns `Ok(Some(local_port))` when a loopback forward was
-    /// established, or `Ok(None)` when the pane does not use native SSH
-    /// loopback forwarding.
+    /// Ensure a temporary loopback forward for a native SSH pane or a managed
+    /// SSH workspace. Returns the local port, or `None` when no tunnel is needed.
     fn ensure_loopback_forward(
         &mut self,
         pane: u64,
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Option<u16>>;
+
+    /// Close forwards owned by a removed workspace on the local SSH router.
+    fn teardown_workspace_forwards(&mut self, workspace: WorkspaceId) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -448,6 +449,10 @@ pub mod mock {
             self.loopback_forward_calls
                 .push((pane, remote_host.to_string(), remote_port));
             Ok(self.loopback_forward_port)
+        }
+
+        fn teardown_workspace_forwards(&mut self, _workspace: WorkspaceId) -> Result<()> {
+            Ok(())
         }
     }
 }
