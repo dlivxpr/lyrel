@@ -83,6 +83,11 @@ fn whole_window_prompt_jump_moves_between_prompts_across_daemon_stream_and_reflo
     view.update(cx, |view, _| {
         view.terminal.resize(TermSize::new(36, 12), 8, 17);
     });
+    graphics_recovery_wait(cx, "daemon confirmed 36x12 resize", |cx| {
+        view.read_with(cx, |view, _| {
+            view.terminal.confirmed_size() == TermSize::new(36, 12)
+        })
+    });
     vcx.run_until_parked();
 
     for expected in (1..=4).rev() {

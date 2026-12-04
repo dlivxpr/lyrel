@@ -3180,7 +3180,9 @@ fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut Tes
     .encode(&mut sender)
     .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while view.read_with(cx, |view, _| view.terminal.term.lock().columns() != 40) {
+    while view.read_with(cx, |view, _| {
+        view.terminal.confirmed_size() != TermSize::new(40, 24)
+    }) {
         assert!(
             std::time::Instant::now() < deadline,
             "daemon Size echo was not parsed"
