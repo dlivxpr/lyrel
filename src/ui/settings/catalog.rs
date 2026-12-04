@@ -160,6 +160,11 @@ pub(super) fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: Appearance,
+            title: SettingsEditorFontSize,
+            keywords: SettingsSearchEditorFontSizeKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
             title: SettingsLineHeight,
             keywords: SettingsSearchLineHeightKeywords,
         },
@@ -650,6 +655,7 @@ impl SearchEntry {
             L10nKey::SettingsItalicFont => "font_family_italic",
             L10nKey::SettingsUiFontFamily => "ui_font_family",
             L10nKey::SettingsEditorFontFamily => "editor_font_family",
+            L10nKey::SettingsEditorFontSize => "editor_font_size",
             L10nKey::SettingsFontLigatures => "font_features",
             L10nKey::SettingsFontThicken => "font_thicken",
             L10nKey::SettingsOpacity => "window_opacity",
@@ -691,6 +697,7 @@ impl SearchEntry {
             L10nKey::SettingsFontSize => t(L10nKey::SettingsFontSizeDesc),
             L10nKey::SettingsUiFontFamily => t(L10nKey::SettingsUiFontFamilyDesc),
             L10nKey::SettingsEditorFontFamily => t(L10nKey::SettingsEditorFontFamilyDesc),
+            L10nKey::SettingsEditorFontSize => t(L10nKey::SettingsEditorFontSizeDesc),
             L10nKey::SettingsLineHeight => t(L10nKey::SettingsLineHeightDesc),
             L10nKey::SettingsFontFamily => t(L10nKey::SettingsFontFamilyDesc),
             L10nKey::SettingsBoldFont => t(L10nKey::SettingsBoldFontDesc),
@@ -946,6 +953,7 @@ impl SearchEntry {
             L10nKey::SettingsEditorFontFamily => {
                 cfg.editor_font_family != defaults.editor_font_family
             }
+            L10nKey::SettingsEditorFontSize => cfg.editor_font_size != defaults.editor_font_size,
             L10nKey::SettingsOpacity => cfg.window_opacity != defaults.window_opacity,
             L10nKey::SettingsBlur => cfg.window_blur != defaults.window_blur,
             L10nKey::SettingsBackdrop => cfg.window_backdrop != defaults.window_backdrop,

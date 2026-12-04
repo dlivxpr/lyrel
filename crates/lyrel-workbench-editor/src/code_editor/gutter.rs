@@ -986,7 +986,7 @@ impl EditorPanelState {
                 .px_3()
                 .py_1()
                 .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
-                .text_size(theme.mono_font_size)
+                .text_size(lyrel_ui_base::presentation::editor_font_size(cx))
                 .children(
                     text.split('\n')
                         .map(|l| div().whitespace_nowrap().child(l.to_string())),

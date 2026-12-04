@@ -244,109 +244,39 @@ impl TableCodeControls {
     }
 }
 
-fn command_item(
-    editor: &Entity<MarkdownEditor>,
-    label: L10nKey,
-    command: impl Fn(&mut MarkdownEditor, &mut Window, &mut Context<MarkdownEditor>) + 'static,
-) -> PopupMenuItem {
-    let editor = editor.downgrade();
-    PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
-        if let Some(editor) = editor.upgrade() {
-            editor.update(cx, |editor, cx| {
-                command(editor, window, cx);
-                editor.focus_handle(cx).focus(window, cx);
-            });
-        }
-    })
-}
-
 impl Render for TableCodeControls {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(editor) = self.editor.upgrade() else {
             return h_flex();
         };
-        if editor.read(cx).is_source_only() {
+        if editor.read(cx).is_source_only() || !self.open {
             return h_flex();
         }
-        let code = editor.read(cx).caret_code_language();
-        let code_editor = editor.clone();
-        let copy_editor = editor.clone();
         let menu_editor = editor.clone();
-        h_flex()
-            .flex_none()
-            .justify_end()
-            .gap_1()
-            .px_2()
-            .when(self.open, |row| {
-                row.child(
-                    Popover::new("markdown-table-insertion-picker")
-                        .open(self.open)
-                        .when_some(self.pane_bounds.get(), |popover, boundary| {
-                            popover.boundary(boundary)
-                        })
-                        .track_focus(&self.picker.read(cx).focus)
-                        .on_open_change(cx.listener(move |this, open, window, cx| {
-                            this.open = *open;
-                            if *open {
-                                this.picker.update(cx, |picker, cx| {
-                                    picker.reset(cx);
-                                    picker.focus.focus(window, cx);
-                                });
-                            } else {
-                                menu_editor.read(cx).focus_handle(cx).focus(window, cx);
-                            }
-                            cx.notify();
-                        }))
-                        // Command-only picker: a zero-size selectable anchor preserves
-                        // Popover positioning/focus without another visible toolbar button.
-                        .trigger(Button::new("markdown-table-picker-anchor").size_0())
-                        .child(self.picker.clone()),
-                )
-            })
-            .when_some(code, |row, language| {
-                row.child(
-                    Button::new("markdown-code-language")
-                        .ghost()
-                        .xsmall()
-                        .label(t(L10nKey::MarkdownCodeLanguage))
-                        .dropdown_menu(move |mut menu, _, cx| {
-                            menu = menu
-                                .action_context(code_editor.read(cx).focus_handle(cx))
-                                .scrollable(true);
-                            for value in markdown_code_languages() {
-                                let checked = language == value.as_ref()
-                                    || (language.is_empty() && value.as_ref() == "text");
-                                let editor = code_editor.downgrade();
-                                menu = menu.item(
-                                    PopupMenuItem::new(value.clone()).checked(checked).on_click(
-                                        move |_, window, cx| {
-                                            if let Some(editor) = editor.upgrade() {
-                                                editor.update(cx, |editor, cx| {
-                                                    editor.set_caret_code_language(&value, cx);
-                                                    editor.focus_handle(cx).focus(window, cx);
-                                                });
-                                            }
-                                        },
-                                    ),
-                                );
-                            }
-                            menu.separator().item(command_item(
-                                &code_editor,
-                                L10nKey::MarkdownCodeSource,
-                                |editor, _, cx| editor.reveal_caret_code_fence(cx),
-                            ))
-                        }),
-                )
-                .child(
-                    Button::new("markdown-code-copy")
-                        .ghost()
-                        .xsmall()
-                        .label(t(L10nKey::MarkdownCodeCopy))
-                        .on_click(move |_, _, cx| {
-                            copy_editor.update(cx, |editor, cx| editor.copy_caret_code(cx))
-                        }),
-                )
-            })
+        h_flex().flex_none().justify_end().gap_1().px_2().child(
+            Popover::new("markdown-table-insertion-picker")
+                .open(self.open)
+                .when_some(self.pane_bounds.get(), |popover, boundary| {
+                    popover.boundary(boundary)
+                })
+                .track_focus(&self.picker.read(cx).focus)
+                .on_open_change(cx.listener(move |this, open, window, cx| {
+                    this.open = *open;
+                    if *open {
+                        this.picker.update(cx, |picker, cx| {
+                            picker.reset(cx);
+                            picker.focus.focus(window, cx);
+                        });
+                    } else {
+                        menu_editor.read(cx).focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                }))
+                // Command-only picker: a zero-size selectable anchor preserves
+                // Popover positioning/focus without another visible toolbar button.
+                .trigger(Button::new("markdown-table-picker-anchor").size_0())
+                .child(self.picker.clone()),
+        )
     }
 }
 

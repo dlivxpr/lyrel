@@ -1009,6 +1009,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsEditorFontFamilyDesc => {
             "For code, source Markdown, structured files and diffs."
         }
+        L10nKey::SettingsEditorFontSize => "Editor font size",
+        L10nKey::SettingsEditorFontSizeDesc => {
+            "Text size for code, source Markdown, structured files and diffs."
+        }
         L10nKey::SettingsLineHeight => "Line height",
         L10nKey::SettingsLineHeightDesc => "Row spacing as a multiple of the font size.",
         L10nKey::SettingsFontFamily => "Terminal font",
@@ -1809,6 +1813,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         }
         L10nKey::SettingsSearchEditorFontFamilyKeywords => {
             "editor font family code monospace typeface typography document diff"
+        }
+        L10nKey::SettingsSearchEditorFontSizeKeywords => {
+            "editor font size code monospace text scale document diff pt"
         }
         L10nKey::SettingsSearchNewTabPositionKeywords => "tabs order end after current",
         L10nKey::SettingsSearchConfirmCloseKeywords => {

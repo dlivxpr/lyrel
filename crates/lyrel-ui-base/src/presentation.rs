@@ -83,6 +83,14 @@ pub fn editor_font_family(cx: &gpui_kit::App) -> gpui_kit::SharedString {
         .unwrap_or_else(|| cx.theme().mono_font_family.clone())
 }
 
+/// The font size used by document/code editors and diff views: the user's
+/// configured `editor_font_size` when available, otherwise the theme's monospace size.
+pub fn editor_font_size(cx: &gpui_kit::App) -> gpui_kit::Pixels {
+    cx.try_global::<Config>()
+        .map(|cfg| px(cfg.editor_font_size))
+        .unwrap_or(cx.theme().mono_font_size)
+}
+
 struct StockUiFont(gpui_kit::SharedString);
 
 impl gpui_kit::Global for StockUiFont {}
@@ -121,6 +129,7 @@ pub fn install_preset_theme(
     let opacity = (fill_opacity < 1.0).then_some(fill_opacity);
     let ui_font_family = config.ui_font_family.clone();
     let ui_font_size = px(config.ui_font_size);
+    let editor_font_size = px(config.editor_font_size);
 
     let m = theme.neutrals();
     let surfaces = theme.surfaces();
@@ -153,6 +162,7 @@ pub fn install_preset_theme(
 
     let t = Theme::global_mut(cx);
     t.font_size = ui_font_size;
+    t.mono_font_size = editor_font_size;
     // Toasts belong above the global status bar, in the bottom-right corner.
     // The margin follows the bar's actual height at the same UI scale plus
     // the standard 8px gap, so zooming the interface keeps them clear of it.

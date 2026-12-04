@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 
 use uuid::Uuid;
 
-use crate::ui::app::{FONT_SIZE_STEP, LINE_HEIGHT_STEP, UI_FONT_SIZE_STEP};
+use crate::ui::app::{EDITOR_FONT_SIZE_STEP, FONT_SIZE_STEP, LINE_HEIGHT_STEP, UI_FONT_SIZE_STEP};
 use crate::ui::settings_window::{SettingsEvent, SettingsWindow};
 use crate::ui::window_chrome::TITLE_BAR_HEIGHT;
 use lyrel_core::core::config::{

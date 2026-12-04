@@ -339,8 +339,8 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use lyrel_core::core::config::{
-            FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, UI_FONT_SIZE_MAX,
-            UI_FONT_SIZE_MIN,
+            EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_MIN,
+            LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
         };
         let cfg = cx.global::<Config>();
         let cursor_style = cfg.cursor_style;
@@ -364,6 +364,7 @@ impl SettingsWindow {
         let font_size = cfg.font_size;
         let line_height = cfg.line_height;
         let ui_font_size = self.ui_font_size(cx);
+        let editor_font_size = self.editor_font_size(cx);
 
         let font_family_control = self.font_dropdown(
             "font-family",
@@ -426,6 +427,17 @@ impl SettingsWindow {
             ),
             cx,
             |this, dir, cx| this.change_ui_font_size(dir * UI_FONT_SIZE_STEP, cx),
+        );
+        let editor_font_size_control = self.stepper_control(
+            "editor-font-size",
+            format!("{editor_font_size:.0}"),
+            " pt",
+            (
+                editor_font_size > EDITOR_FONT_SIZE_MIN,
+                editor_font_size < EDITOR_FONT_SIZE_MAX,
+            ),
+            cx,
+            |this, dir, cx| this.change_editor_font_size(dir * EDITOR_FONT_SIZE_STEP, cx),
         );
         let ligatures =
             self.settings_switch("font-ligatures", font_ligatures, cx, |this, on, _, cx| {
@@ -618,6 +630,12 @@ impl SettingsWindow {
                         t(L10nKey::SettingsEditorFontFamily),
                         t(L10nKey::SettingsEditorFontFamilyDesc),
                         editor_font_control,
+                        cx,
+                    ),
+                    self.settings_row(
+                        t(L10nKey::SettingsEditorFontSize),
+                        t(L10nKey::SettingsEditorFontSizeDesc),
+                        editor_font_size_control,
                         cx,
                     ),
                 ]

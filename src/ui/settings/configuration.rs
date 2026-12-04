@@ -31,6 +31,36 @@ impl SettingsWindow {
     pub(crate) fn reset_ui_font_size(&mut self, cx: &mut Context<Self>) {
         self.set_ui_font_size(Config::default().ui_font_size, cx);
     }
+
+    fn set_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        use lyrel_core::core::config::{EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN};
+        let size = size.clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
+        let cfg = cx.global_mut::<Config>();
+        if cfg.editor_font_size == size {
+            return;
+        }
+        cfg.editor_font_size = size;
+        self.persist_settings_config(cx);
+        gpui_kit::component::Theme::update(cx, |theme| theme.mono_font_size = px(size));
+        cx.emit(SettingsEvent::ApplyTheme {
+            persist: false,
+            refresh_windows: true,
+            rebuild_editor: true,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn editor_font_size(&self, cx: &gpui_kit::App) -> f32 {
+        cx.global::<Config>().editor_font_size
+    }
+
+    pub(crate) fn change_editor_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_editor_font_size(self.editor_font_size(cx) + delta, cx);
+    }
+
+    pub(crate) fn reset_editor_font_size(&mut self, cx: &mut Context<Self>) {
+        self.set_editor_font_size(Config::default().editor_font_size, cx);
+    }
     pub(crate) fn set_font_ligatures(&mut self, on: bool, cx: &mut Context<Self>) {
         let features = on.then(|| {
             lyrel_core::core::config::FontFeatures(Arc::new(vec![
@@ -753,6 +783,7 @@ impl SettingsWindow {
                 window,
                 cx,
             ),
+            L10nKey::SettingsEditorFontSize => self.reset_editor_font_size(cx),
             L10nKey::SettingsSyncWithSystem => {
                 self.set_theme_follow_system(defaults.theme_follow_system, window, cx)
             }

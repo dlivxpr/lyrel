@@ -347,6 +347,8 @@ impl RenderOnce for Btn {
         let base = h_flex()
             .id(self.id)
             .test_support()
+            .role(gpui_kit::Role::Button)
+            .aria_label(self.label.clone())
             .flex_shrink_0()
             .items_center()
             .gap(px(6.))
