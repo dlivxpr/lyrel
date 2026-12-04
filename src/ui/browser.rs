@@ -5771,6 +5771,7 @@ pub(crate) mod test_support {
 
     impl gpui_kit::Global for AutomatedBrowserSurface {}
 
+    #[allow(dead_code)] // Called by lib unit tests; also compiled under `--features test-support` for bins/integration tests.
     pub(crate) fn mark_automated(cx: &mut App) {
         cx.set_global(AutomatedBrowserSurface);
     }

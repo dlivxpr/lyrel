@@ -442,6 +442,10 @@ rio-vt = { opt-level = 3 }
 # `native_markdown` and live editing; keep this small crate optimized while
 # heavier workspace crates stay at opt-level 0.
 lyrel-markdown-editor = { opt-level = 2 }
+# Keep the large root crate at opt-level 1 so macOS ld stays under the 16 MiB
+# compact-unwind __eh_frame limit (avoiding linker warnings) and root UI test
+# throughput stays fast, while all other workspace crates compile at opt-level 0.
+lyrel = { opt-level = 1 }
 
 # The render/parse hot path crosses the lyrel ↔ rio-vt ↔ gpui crate
 # boundaries, so cross-crate inlining (thin LTO, like Zed ships) buys real

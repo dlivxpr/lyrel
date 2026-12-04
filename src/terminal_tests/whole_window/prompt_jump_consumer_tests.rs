@@ -5,6 +5,7 @@
 fn whole_window_prompt_jump_moves_between_prompts_across_daemon_stream_and_reflow(
     cx: &mut TestAppContext,
 ) {
+    use gpui_kit::VisualContext as _;
     use rio_vt::crosswords::pos::{Column, Line};
 
     lyrel_ui_base::config::pin_test_config_dir();
@@ -79,13 +80,21 @@ fn whole_window_prompt_jump_moves_between_prompts_across_daemon_stream_and_reflo
         "jumping past the last scrollback prompt returns to live bottom"
     );
 
-    // Narrow the pane to force column reflow, then verify jumps remain exact.
-    view.update(cx, |view, _| {
-        view.terminal.resize(TermSize::new(36, 12), 8, 17);
+    // Narrow the window itself so TerminalView::paint keeps the narrow column
+    // count across subsequent repaints and forces real column reflow of the
+    // 72-column lines, then verify jumps remain exact.
+    cx.simulate_window_resize(
+        vcx.window_handle(),
+        gpui_kit::size(gpui_kit::px(560.0), gpui_kit::px(360.0)),
+    );
+    vcx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
     });
-    graphics_recovery_wait(cx, "daemon confirmed 36x12 resize", |cx| {
+    graphics_recovery_wait(cx, "daemon confirmed narrow resize", |cx| {
         view.read_with(cx, |view, _| {
-            view.terminal.confirmed_size() == TermSize::new(36, 12)
+            let cols = view.terminal.term.lock().columns();
+            cols < 72 && view.terminal.confirmed_size().cols == cols
         })
     });
     vcx.run_until_parked();
