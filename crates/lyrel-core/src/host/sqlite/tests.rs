@@ -465,6 +465,32 @@ fn a_cancelled_query_stops_and_a_later_query_on_the_same_view_still_runs() {
 }
 
 #[test]
+fn closing_a_view_interrupts_an_in_flight_query_with_stale_view() {
+    let (_dir, path) = temp_db();
+    write_sql(
+        &path,
+        "CREATE VIEW slow AS WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT x FROM n;",
+    );
+    let service = SqliteService::new();
+    let cancel = SqliteCancel::default();
+    let opened = service.open(&path, &cancel).unwrap();
+    let view = opened.view;
+    let mut slow_query = query(&service, view, "slow");
+    slow_query.seconds = QUERY_SECONDS_MAX;
+
+    let worker = {
+        let service = service.clone();
+        let cancel = cancel.clone();
+        let slow_query = slow_query.clone();
+        std::thread::spawn(move || service.page(view, &slow_query, &cancel))
+    };
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(service.close(view));
+    let error = worker.join().unwrap().unwrap_err();
+    assert!(is_stale_view(&error), "{error}");
+}
+
+#[test]
 fn opening_refuses_files_that_are_not_databases_and_never_creates_missing_ones() {
     let (_dir, path) = temp_db();
     fs::write(&path, b"not a database").unwrap();
