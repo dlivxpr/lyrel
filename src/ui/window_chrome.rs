@@ -243,7 +243,7 @@ fn window_move_gesture_with(
         ))
 }
 
-fn window_mark() -> impl IntoElement {
+pub(crate) fn app_logo(size_px: f32) -> impl IntoElement {
     static LOGO: std::sync::OnceLock<Arc<gpui_kit::Image>> = std::sync::OnceLock::new();
     let logo = LOGO
         .get_or_init(|| {
@@ -254,8 +254,12 @@ fn window_mark() -> impl IntoElement {
         })
         .clone();
     img(logo)
-        .size(gpui_kit::rems(WINDOW_MARK_SIZE / 16.))
+        .size(gpui_kit::rems(size_px / 16.))
         .flex_shrink_0()
+}
+
+fn window_mark() -> impl IntoElement {
+    app_logo(WINDOW_MARK_SIZE)
 }
 
 /// Whether the title bar carries minimize, maximize and close right now.

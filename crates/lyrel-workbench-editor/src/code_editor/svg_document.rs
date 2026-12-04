@@ -861,7 +861,7 @@ impl SvgView {
                     .appearance(false)
                     .gutter_style(super::editor_gutter_style(cx))
                     .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
-                    .text_size(cx.theme().mono_font_size)
+                    .text_size(lyrel_ui_base::presentation::editor_font_size(cx))
                     .size_full(),
             )
             .child(self.popups.clone())

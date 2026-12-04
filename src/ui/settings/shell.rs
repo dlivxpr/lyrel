@@ -831,14 +831,25 @@ impl SettingsWindow {
         let back = (!searching && section == SettingsSection::Keybindings).then(|| {
             h_flex()
                 .id("settings-back")
-                .ml(px(-2.))
-                .gap(px(4.))
+                .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_label(t(L10nKey::SettingsNavInput))
+                .h(px(28.))
+                .px(px(10.))
+                .ml(px(-10.))
+                .gap(px(6.))
                 .items_center()
-                .text_size(fs(12.))
-                .text_color(tk.k5)
+                .rounded(px(6.))
+                .bg(tk.k04)
+                .text_size(fs(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tk.k6)
+                .occlude()
                 .cursor_pointer()
-                .hover(move |s| s.text_color(tk.fg))
-                .child(Icon::empty().path("icons/settings/back.svg").size(px(10.)))
+                .hover(move |s| s.bg(tk.k08).text_color(tk.fg))
+                .active(move |s| s.bg(tk.k15).text_color(tk.fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(Icon::empty().path("icons/settings/back.svg").size(px(11.)))
                 .child(t(L10nKey::SettingsNavInput))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.navigate_settings(SettingsSection::KeyboardMouse, None, window, cx)
@@ -912,15 +923,22 @@ impl SettingsWindow {
             .min_w_0()
             .h_full()
             .child(
-                h_flex()
-                    // The band carries no visible rule, but the traffic lights
-                    // hang over it and this row's contents stand on the same line
-                    // as the rest of the chrome.
-                    .title_strip_row(px(TITLE_BAR_BORDER), gpui_kit::transparent_black())
-                    .flex_shrink_0()
-                    .items_center()
-                    .px(px(56.))
-                    .children(back),
+                crate::ui::window_chrome::window_move_gesture(
+                    h_flex()
+                        .id("settings-titlebar-drag")
+                        // The band carries no visible rule, but the traffic lights
+                        // hang over it and this row's contents stand on the same line
+                        // as the rest of the chrome.
+                        .title_strip_row(px(TITLE_BAR_BORDER), gpui_kit::transparent_black())
+                        .flex_shrink_0()
+                        .items_center()
+                        .px(px(56.))
+                        .children(back),
+                    "settings-titlebar-drag",
+                    window,
+                    cx,
+                )
+                .on_double_click(|_, window, _| window.titlebar_double_click()),
             )
             .when_some(self.active_settings(), |pane, s| {
                 if data_page {
@@ -1011,21 +1029,6 @@ impl SettingsWindow {
             .children(background_layers)
             .child(nav)
             .child(main)
-            .child(
-                crate::ui::window_chrome::window_move_gesture(
-                    div()
-                        .id("settings-titlebar-drag")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(TITLE_BAR_HEIGHT)),
-                    "settings-titlebar-drag",
-                    window,
-                    cx,
-                )
-                .on_double_click(|_, window, _| window.titlebar_double_click()),
-            )
             .when(!cfg!(target_os = "macos"), |root| {
                 root.child(
                     div()
@@ -1278,70 +1281,82 @@ impl SettingsWindow {
         };
 
         let ring = cx.theme().ring;
-        let items = counts.into_iter().map(|(target, count)| {
-            let active = !searching && section == target;
-            NavTab::new(SharedString::from(format!(
-                "settings-nav-{}",
-                target.profile_label()
-            )))
-            .selected(active)
-            .accessibility_label(t(target.title()))
-            .line_height(gpui_kit::relative(std::f32::consts::GOLDEN_RATIO))
-            // Pointer activation keeps the page content in charge, as the
-            // non-focusable rows did; keyboard entry owns the ring instead.
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
-            .focus(move |style| {
-                style.shadow(vec![gpui_kit::BoxShadow {
-                    color: ring,
-                    offset: gpui_kit::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                    inset: true,
-                }])
-            })
-            .h(px(NAV_ROW_HEIGHT))
-            .px(px(8.))
-            .gap(px(10.))
-            .items_center()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .when(!active, |r| {
-                r.hover(move |s| s.bg(gpui_kit::rgb(rail.hover)))
-            })
-            .child(
-                Icon::empty()
-                    .path(target.icon_path())
-                    .size(px(14.))
-                    .text_color(if active { tk.fg } else { tk.nav }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if active { tk.fg } else { tk.nav })
-                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                    .child(t(target.title())),
-            )
-            .when(count > 0, |r| {
-                r.child(
-                    div()
-                        .text_size(fs(11.5))
-                        .text_color(tk.k4)
-                        .child(count.to_string()),
+        let items: Vec<_> = counts
+            .into_iter()
+            .map(|(target, count)| {
+                let active = !searching && section == target;
+                NavTab::new(SharedString::from(format!(
+                    "settings-nav-{}",
+                    target.profile_label()
+                )))
+                .selected(active)
+                .accessibility_label(t(target.title()))
+                .line_height(gpui_kit::relative(std::f32::consts::GOLDEN_RATIO))
+                // Pointer activation keeps the page content in charge, as the
+                // non-focusable rows did; keyboard entry owns the ring instead.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .focus(move |style| {
+                    style.shadow(vec![gpui_kit::BoxShadow {
+                        color: ring,
+                        offset: gpui_kit::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: true,
+                    }])
+                })
+                .h(px(NAV_ROW_HEIGHT))
+                .flex_shrink_0()
+                .px(px(8.))
+                .gap(px(10.))
+                .items_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(!active, |r| {
+                    r.hover(move |s| s.bg(gpui_kit::rgb(rail.hover)))
+                })
+                .child(
+                    Icon::empty()
+                        .path(target.icon_path())
+                        .size(px(14.))
+                        .text_color(if active { tk.fg } else { tk.nav }),
                 )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-nav-label-{}",
+                            target.profile_label()
+                        )))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if active { tk.fg } else { tk.nav })
+                        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(t(target.title())),
+                )
+                .when(count > 0, |r| {
+                    r.child(
+                        div()
+                            .text_size(fs(11.5))
+                            .text_color(tk.k4)
+                            .child(count.to_string()),
+                    )
+                })
+                .on_click(cx.listener(
+                    move |this, event: &ClickEvent, window, cx| {
+                        let keyboard =
+                            !matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_));
+                        if let Some(s) = this.active_settings() {
+                            s.navigation.mark_keyboard_navigation(keyboard);
+                        }
+                        this.navigate_settings(target, None, window, cx);
+                        if !keyboard {
+                            this.settings_navigation_pointer(window, cx);
+                        }
+                    },
+                ))
             })
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                let keyboard = !matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_));
-                if let Some(s) = this.active_settings() {
-                    s.navigation.mark_keyboard_navigation(keyboard);
-                }
-                this.navigate_settings(target, None, window, cx);
-                if !keyboard {
-                    this.settings_navigation_pointer(window, cx);
-                }
-            }))
-        });
+            .collect();
 
         v_flex()
             .w(px(width))
@@ -1353,7 +1368,18 @@ impl SettingsWindow {
             .bg(gpui_kit::rgb(rail.base))
             .border_r_1()
             .border_color(tk.k08)
-            .child(div().h(px(TITLE_BAR_HEIGHT)).flex_shrink_0())
+            .child(
+                crate::ui::window_chrome::window_move_gesture(
+                    div()
+                        .id("settings-nav-titlebar-drag")
+                        .h(px(TITLE_BAR_HEIGHT))
+                        .flex_shrink_0(),
+                    "settings-nav-titlebar-drag",
+                    window,
+                    cx,
+                )
+                .on_double_click(|_, window, _| window.titlebar_double_click()),
+            )
             .child(
                 div()
                     .px(px(12.))
@@ -1405,6 +1431,8 @@ impl SettingsWindow {
                             .track_focus(self.navigation_focus_handle())
                             .track_scroll(&nav_scroll)
                             .tab_stop(false)
+                            .flex()
+                            .flex_col()
                             .size_full()
                             .overflow_y_scroll()
                             .px(px(12.))

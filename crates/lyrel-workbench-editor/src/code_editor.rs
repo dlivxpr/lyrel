@@ -2595,7 +2595,13 @@ impl EditorPanelState {
                     } else {
                         lyrel_ui_base::presentation::editor_font_family(cx)
                     })
-                    .text_size(rems(1.))
+                    .text_size(if view.read(cx).is_live() {
+                        gpui_kit::AbsoluteLength::Rems(rems(1.))
+                    } else {
+                        gpui_kit::AbsoluteLength::Pixels(
+                            lyrel_ui_base::presentation::editor_font_size(cx),
+                        )
+                    })
                     .text_color(cx.theme().foreground)
                     .child(
                         gpui_kit::canvas(
@@ -2659,7 +2665,7 @@ impl EditorPanelState {
                             .appearance(false)
                             .gutter_style(editor_gutter_style(cx))
                             .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
-                            .text_size(cx.theme().mono_font_size)
+                            .text_size(lyrel_ui_base::presentation::editor_font_size(cx))
                             .size_full(),
                     )
                     .children(self.render_gutter(id, cx))

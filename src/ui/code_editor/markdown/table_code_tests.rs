@@ -112,27 +112,37 @@ pub(super) fn workflow(cx: &mut TestAppContext) {
             "Undo restores exact mixed line endings and neighbors after {command:?}"
         );
     }
-    // The language picker is a real focus-owning Kit menu: keyboard selection and dismissal.
+    // Code blocks use their inline hover chips; the top pane bar must not show
+    // duplicate "Code language" / "Copy code" buttons when the caret enters code.
     let code = first.read_with(&context, |view, _| view.text().find("let answer").unwrap());
     select(&first, code, &mut context);
-    context.update(|window, cx| window.click("markdown-code-language", cx));
-    context.update(|window, cx| {
-        window.press("home", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+    context.update(|window, _| {
+        assert!(
+            window.try_find("markdown-code-language").is_none(),
+            "redundant top-bar code language button should not be rendered"
+        );
+        assert!(
+            window.try_find("markdown-code-copy").is_none(),
+            "redundant top-bar code copy button should not be rendered"
+        );
+    });
+    first.update(&mut context, |view, cx| {
+        view.set_caret_code_language("python", cx);
     });
     settle(&mut context);
     first.read_with(&context, |view, _| {
         assert!(
             view.text()
-                .contains(" keep-this-metadata\nlet answer = 42;")
+                .contains("```python keep-this-metadata\nlet answer = 42;")
         )
     });
     context.dispatch_action(gpui_kit::component::input::Undo);
     settle(&mut context);
     assert_eq!(bytes(&first, &context), original);
     select(&first, code, &mut context);
-    context.update(|window, cx| window.click("markdown-code-copy", cx));
+    first.update(&mut context, |view, cx| {
+        view.copy_caret_code(cx);
+    });
     context.update(|_, cx| {
         assert_eq!(
             cx.read_from_clipboard()

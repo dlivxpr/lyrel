@@ -91,6 +91,8 @@ pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
 
 pub(crate) const UI_FONT_SIZE_STEP: f32 = 1.0;
 
+pub(crate) const EDITOR_FONT_SIZE_STEP: f32 = 1.0;
+
 pub(crate) const LINE_HEIGHT_STEP: f32 = 0.05;
 
 /// How long ⌘⇧T waits for this window's queued edits to reach the machine

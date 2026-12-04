@@ -48,10 +48,6 @@ impl SettingsWindow {
         // is the more useful claim.
         let phase_text = localized_update_phase(&status.phase)
             .filter(|_| ready.is_none() || !matches!(status.phase, UpdatePhase::UpToDate));
-        let version_desc = match &phase_text {
-            Some(text) => format!("{} · {text}", env!("CARGO_PKG_VERSION")),
-            None => env!("CARGO_PKG_VERSION").to_string(),
-        };
 
         let check = h_flex()
             .gap(px(8.))
@@ -79,10 +75,99 @@ impl SettingsWindow {
                 .on_click(cx.listener(|_, _, _w, cx| crate::core::update::spawn_check_forced(cx))),
             )
             .into_any_element();
-        let mut rows = vec![
-            self.settings_row(t(L10nKey::SettingsVersion), version_desc, check, cx)
-                .into_any_element(),
-        ];
+        let version = env!("CARGO_PKG_VERSION");
+        let hero_card = v_flex()
+            .p(px(18.))
+            .rounded(px(10.))
+            .bg(tk.k04)
+            .border_1()
+            .border_color(tk.k08)
+            .gap(px(14.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .min_w_0()
+                            .child(crate::ui::window_chrome::app_logo(36.))
+                            .child(
+                                v_flex()
+                                    .gap(px(4.))
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(fs(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tk.fg)
+                                                    .child("Lyrel"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(5.))
+                                                    .bg(tk.k06)
+                                                    .font_family(Tk::mono(cx))
+                                                    .text_size(fs(11.5))
+                                                    .text_color(tk.k6)
+                                                    .child(format!("v{version}")),
+                                            )
+                                            .when_some(phase_text, |row, text| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(fs(12.))
+                                                        .text_color(tk.k5)
+                                                        .child(text),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(fs(12.))
+                                            .line_height(px(17.))
+                                            .text_color(tk.k5)
+                                            .child(t(L10nKey::SettingsAboutDesc1)),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex_shrink_0().child(check)),
+            )
+            .child(
+                h_flex()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(tk.k08)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        Link::new("about-github")
+                            .href("https://github.com/dlivxpr/lyrel")
+                            .text_size(fs(12.))
+                            .text_color(tk.k6)
+                            .child("github.com/dlivxpr/lyrel"),
+                    )
+                    .child(
+                        div()
+                            .font_family(Tk::mono(cx))
+                            .text_size(fs(11.5))
+                            .text_color(tk.k45)
+                            .child(format!(
+                                "GUI v{version} · control v{CONTROL_VERSION}, pane v{PROTOCOL_VERSION}"
+                            )),
+                    ),
+            )
+            .into_any_element();
+
+        let mut rows = vec![hero_card];
         if let Some(detail) = status.interrupted_install {
             let download = kit::button(
                 "recover-interrupted-update",
@@ -241,38 +326,18 @@ impl SettingsWindow {
             );
         }
 
-        let mut groups = vec![self.settings_group(None, None, rows, cx)];
-        groups.push(self.render_settings_diagnostics(cx));
-        groups.push(self.render_settings_maintenance(cx));
-        groups.push(
-            v_flex()
-                .gap(px(6.))
-                .text_size(fs(12.))
-                .line_height(px(17.))
-                .text_color(tk.k45)
-                .child(t(L10nKey::SettingsAboutDesc1))
-                .child(
-                    Link::new("about-github")
-                        .href("https://github.com/dlivxpr/lyrel")
-                        .text_color(tk.k6)
-                        .child("github.com/dlivxpr/lyrel"),
-                )
-                .into_any_element(),
-        );
-        Self::settings_page(groups)
+        let divider = || div().border_t_1().border_color(tk.k08);
+        v_flex()
+            .gap(px(24.))
+            .child(self.settings_group(None, None, rows, cx))
+            .child(divider())
+            .child(self.render_settings_maintenance(cx))
+            .child(divider())
+            .child(self.render_settings_diagnostics(cx))
+            .into_any_element()
     }
 
     fn render_settings_maintenance(&self, cx: &mut Context<Self>) -> AnyElement {
-        let stale_daemon = crate::daemon::spawn::local_daemon_stale_build();
-        // Whether picking up the new build costs the user their running panes
-        // decides what this offer is, so it decides what it says.
-        let stale_daemon_note = if crate::daemon::spawn::local_daemon_supports(
-            crate::daemon::protocol::FEATURE_HANDOFF,
-        ) {
-            L10nKey::SettingsDaemonStaleDescInPlace
-        } else {
-            L10nKey::SettingsDaemonStaleDesc
-        };
         let cfg = cx.global::<Config>();
         let check_for_updates = cfg.check_for_updates;
         let auto_download = cfg.auto_download_updates;
@@ -297,24 +362,6 @@ impl SettingsWindow {
             cx,
             |this, on, _, cx| this.set_auto_download_updates(on, cx),
         );
-        let restart = self
-            .settings_button(
-                "restart-daemon",
-                t(L10nKey::SettingsRestartServer),
-                cx,
-                |this, window, cx| this.restart_daemon(window, cx),
-            )
-            .into_any_element();
-        // A stale server has a more specific thing to say than the row's
-        // standing description, and it ends with the same button.
-        let server_desc = match stale_daemon.as_deref() {
-            Some(build) => format!(
-                "{} {}",
-                t_fmt(L10nKey::SettingsDaemonStale, &[("build", build)]),
-                t(stale_daemon_note)
-            ),
-            None => t(L10nKey::SettingsServerDesc).to_string(),
-        };
         self.settings_group(
             Some(t(L10nKey::SettingsUpdates)),
             None,
@@ -337,7 +384,6 @@ impl SettingsWindow {
                     http_proxy,
                     cx,
                 ),
-                self.settings_row(t(L10nKey::SettingsServer), server_desc, restart, cx),
             ]
             .map(IntoElement::into_any_element),
             cx,
@@ -571,7 +617,16 @@ impl SettingsWindow {
     }
 
     fn render_settings_diagnostics(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tk = Tk::of(cx);
         let endpoints = self.collect_diagnostic_endpoints(cx);
+        let stale_daemon = crate::daemon::spawn::local_daemon_stale_build();
+        let stale_daemon_note = if crate::daemon::spawn::local_daemon_supports(
+            crate::daemon::protocol::FEATURE_HANDOFF,
+        ) {
+            L10nKey::SettingsDaemonStaleDescInPlace
+        } else {
+            L10nKey::SettingsDaemonStaleDesc
+        };
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut remote_count = 0usize;
 
@@ -579,20 +634,24 @@ impl SettingsWindow {
             if ep.label == "local" {
                 let restart = self
                     .settings_button(
-                        "diagnostics-restart-daemon",
+                        "restart-daemon",
                         t(L10nKey::SettingsRestartServer),
                         cx,
                         |this, window, cx| this.restart_daemon(window, cx),
                     )
                     .into_any_element();
+                let mut desc = Self::format_endpoint_description(ep);
+                if let Some(build) = stale_daemon.as_deref() {
+                    desc.push('\n');
+                    desc.push_str(&format!(
+                        "{} {}",
+                        t_fmt(L10nKey::SettingsDaemonStale, &[("build", build)]),
+                        t(stale_daemon_note)
+                    ));
+                }
                 rows.push(
-                    self.settings_row(
-                        t(L10nKey::SettingsDiagnosticsLocalServer),
-                        Self::format_endpoint_description(ep),
-                        restart,
-                        cx,
-                    )
-                    .into_any_element(),
+                    self.settings_row(t(L10nKey::SettingsServer), desc, restart, cx)
+                        .into_any_element(),
                 );
             } else {
                 remote_count += 1;
@@ -613,16 +672,12 @@ impl SettingsWindow {
 
         if remote_count == 0 {
             rows.push(
-                self.settings_row(
-                    t(L10nKey::SettingsDiagnosticsNoRemoteServers),
-                    format!(
-                        "GUI v{} · control v{CONTROL_VERSION}, pane v{PROTOCOL_VERSION}",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                    div().into_any_element(),
-                    cx,
-                )
-                .into_any_element(),
+                div()
+                    .py(px(4.))
+                    .text_size(fs(12.))
+                    .text_color(tk.k45)
+                    .child(t(L10nKey::SettingsDiagnosticsNoRemoteServers))
+                    .into_any_element(),
             );
         }
 

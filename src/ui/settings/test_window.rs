@@ -1037,4 +1037,64 @@ mod motion_tests {
             "Off must land immediately on 20% quota width ({low_w}), got {off_w}"
         );
     }
+
+    #[gpui_kit::test]
+    fn settings_nav_pill_matches_actual_selected_tab_bounds(cx: &mut TestAppContext) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        set_motion(&mut vcx, MotionPreference::Reduce);
+
+        for section in [
+            SettingsSection::General,
+            SettingsSection::Toolbar,
+            SettingsSection::KeyboardMouse,
+            SettingsSection::About,
+        ] {
+            view.update_in(&mut vcx, |view, window, cx| {
+                view.open_settings_section(section, window, cx);
+            });
+            assert_eq!(settle_frames(&mut vcx, 0), 0);
+            let label_id = gpui_kit::SharedString::from(format!(
+                "settings-nav-label-{}",
+                section.profile_label()
+            ));
+            let (pill_bounds, label_bounds) = vcx.update(|window, _| {
+                (
+                    window.find("settings-nav-pill").bounds(),
+                    window.find(label_id).bounds(),
+                )
+            });
+            let top_space = label_bounds.origin.y.as_f32() - pill_bounds.origin.y.as_f32();
+            let bottom_space = (pill_bounds.origin.y + pill_bounds.size.height).as_f32()
+                - (label_bounds.origin.y + label_bounds.size.height).as_f32();
+            assert!(
+                (top_space - bottom_space).abs() <= 1.0 && top_space >= 0.0 && bottom_space >= 0.0,
+                "section {}: nav pill must vertically center label (top_space={top_space:.2}, bottom_space={bottom_space:.2}, pill={pill_bounds:?}, label={label_bounds:?})",
+                section.profile_label()
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn keybindings_back_button_click_returns_to_keyboard_mouse(cx: &mut TestAppContext) {
+        let (view, _store, mut vcx) = harness_standalone(cx);
+        view.update_in(&mut vcx, |view, window, cx| {
+            view.open_settings_section(SettingsSection::Keybindings, window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+        let back_bounds = vcx.update(|window, _| window.find("settings-back").bounds());
+        vcx.simulate_click(back_bounds.center(), gpui_kit::Modifiers::none());
+        vcx.run_until_parked();
+        let section = view.read_with(&vcx, |view, _| {
+            view.active_settings().unwrap().navigation.section()
+        });
+        assert!(
+            section == SettingsSection::KeyboardMouse,
+            "clicking settings-back at {:?} must return to KeyboardMouse, stayed on {}",
+            back_bounds.center(),
+            section.profile_label()
+        );
+    }
 }

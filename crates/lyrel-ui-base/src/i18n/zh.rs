@@ -910,6 +910,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorFontFamilyDesc => {
             "用于代码编辑器、Markdown 源码、结构化文件与差异视图。"
         }
+        L10nKey::SettingsEditorFontSize => "编辑器字号",
+        L10nKey::SettingsEditorFontSizeDesc => {
+            "代码编辑器、Markdown 源码、结构化文件与差异视图的文字大小。"
+        }
         L10nKey::SettingsLineHeight => "行高",
         L10nKey::SettingsLineHeightDesc => "行间距为字号的倍数。",
         L10nKey::SettingsFontFamily => "终端字体",
@@ -1628,6 +1632,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchEditorFontFamilyKeywords => {
             "编辑器 字体 字体族 代码 文档 差异 editor font family code monospace typeface"
+        }
+        L10nKey::SettingsSearchEditorFontSizeKeywords => {
+            "编辑器 字号 字体大小 代码 文档 差异 editor font size code monospace text scale"
         }
         L10nKey::SettingsSearchNewTabPositionKeywords => {
             "新标签页位置 标签页 顺序 末尾 当前之后 new tab position tabs order end after current"

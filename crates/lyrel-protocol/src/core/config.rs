@@ -317,6 +317,9 @@ pub struct Config {
     /// The face code/document editors are drawn in; `None` falls back to the
     /// theme's default monospace face.
     pub editor_font_family: Option<String>,
+    /// Text size for code/document editors and diff views, in pixels.
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
     pub theme: String,
     pub theme_preset: String,
     pub theme_follow_system: bool,
@@ -1312,6 +1315,7 @@ impl Default for Config {
             ui_font_size: default_ui_font_size(),
             ui_font_family: None,
             editor_font_family: None,
+            editor_font_size: default_editor_font_size(),
             theme: "light".to_string(),
             theme_preset: "light".to_string(),
             theme_follow_system: false,
@@ -1713,6 +1717,12 @@ impl Config {
         {
             self.editor_font_family = None;
         }
+        if !self.editor_font_size.is_finite() || self.editor_font_size <= 0.0 {
+            self.editor_font_size = default_editor_font_size();
+        }
+        self.editor_font_size = self
+            .editor_font_size
+            .clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
         self.scrollback_limit = self.scrollback_limit.clamp(100, MAX_SCROLLBACK);
         if !self.mouse_scroll_multiplier.is_finite() || self.mouse_scroll_multiplier <= 0.0 {
             self.mouse_scroll_multiplier = Config::default().mouse_scroll_multiplier;
@@ -2451,6 +2461,12 @@ pub const UI_FONT_SIZE_DEFAULT: f32 = 16.0;
 pub const UI_FONT_SIZE_MIN: f32 = 12.0;
 pub const UI_FONT_SIZE_MAX: f32 = 24.0;
 
+/// Default and clamped bounds for code/document editors (`Theme::mono_font_size`
+/// starts at 13px, so existing configs render identically until changed).
+pub const EDITOR_FONT_SIZE_DEFAULT: f32 = 13.0;
+pub const EDITOR_FONT_SIZE_MIN: f32 = 8.0;
+pub const EDITOR_FONT_SIZE_MAX: f32 = 36.0;
+
 /// The terminal's font-size and line-height bounds, shared by `sanitize` and
 /// the GUI's steppers. The GUI used to keep its own, narrower pair (6–48,
 /// 1.0–2.0), so a value inside the config range but outside the GUI's got
@@ -2464,6 +2480,10 @@ pub const LINE_HEIGHT_MAX: f32 = 4.0;
 
 fn default_ui_font_size() -> f32 {
     UI_FONT_SIZE_DEFAULT
+}
+
+fn default_editor_font_size() -> f32 {
+    EDITOR_FONT_SIZE_DEFAULT
 }
 
 fn default_sidebar_width() -> f32 {
@@ -3214,6 +3234,28 @@ mod tests {
             serde_json::from_str(r#"{"editor_font_family": "JetBrains Mono"}"#).unwrap();
         cfg.sanitize();
         assert_eq!(cfg.editor_font_family, Some("JetBrains Mono".to_string()));
+    }
+
+    #[test]
+    fn editor_font_size_defaults_and_clamps_on_sanitize() {
+        let cfg: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(cfg.editor_font_size, EDITOR_FONT_SIZE_DEFAULT);
+
+        let sanitized = |editor_font_size: f32| {
+            let mut cfg = Config {
+                editor_font_size,
+                ..Config::default()
+            };
+            cfg.sanitize();
+            cfg.editor_font_size
+        };
+
+        assert_eq!(sanitized(0.0), EDITOR_FONT_SIZE_DEFAULT);
+        assert_eq!(sanitized(f32::NAN), EDITOR_FONT_SIZE_DEFAULT);
+        assert_eq!(sanitized(-4.0), EDITOR_FONT_SIZE_DEFAULT);
+        assert_eq!(sanitized(2.0), EDITOR_FONT_SIZE_MIN);
+        assert_eq!(sanitized(120.0), EDITOR_FONT_SIZE_MAX);
+        assert_eq!(sanitized(15.0), 15.0);
     }
 
     #[test]

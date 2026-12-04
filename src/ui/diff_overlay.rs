@@ -2925,12 +2925,14 @@ pub(super) fn member_code_row(
             });
         cell
     };
+    let editor_size = lyrel_ui_base::presentation::editor_font_size(cx);
+    let row_line_height = editor_size * (19. / 13.);
     h_flex()
         .w_full()
         .pr_4()
         .items_stretch()
-        .text_xs()
-        .line_height(rems(19. / 16.))
+        .text_size(editor_size)
+        .line_height(row_line_height)
         .font_family(lyrel_ui_base::presentation::editor_font_family(cx))
         .child(cell(lines.old, Side::Old))
         .child(div().flex_shrink_0().w(HAIRLINE_W).bg(hunk_rule(cx)))
@@ -2945,15 +2947,17 @@ fn content_code_row(
     app: &gpui_kit::WeakEntity<LyrelApp>,
     cx: &gpui_kit::App,
 ) -> gpui_kit::Div {
+    let editor_size = lyrel_ui_base::presentation::editor_font_size(cx);
+    let row_line_height = editor_size * (19. / 13.);
     let outer = h_flex()
         .w_full()
         // The overlay scrollbar sits above this edge. Reserve its lane so
         // the trailing jump target remains clickable on long comparisons.
         .pr_4()
-        .min_h(rems(19. / 16.))
+        .min_h(row_line_height)
         .items_stretch()
-        .text_xs()
-        .line_height(rems(19. / 16.))
+        .text_size(editor_size)
+        .line_height(row_line_height)
         .font_family(font.clone());
     match row {
         DiffRow::ContentSplit { old, new, at } => {
