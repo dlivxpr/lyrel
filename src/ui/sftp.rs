@@ -546,11 +546,17 @@ impl LyrelApp {
     fn sftp_open_at(&mut self, pane_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.sftp_panel.open_pane_id = Some(pane_id);
         self.sftp_panel.open_workspace = self.pane_workspace(pane_id, window, cx);
-        let bare = self.tabs.get(self.tabs.active_index())
+        let bare = self
+            .tabs
+            .get(self.tabs.active_index())
             .and_then(|tab| tab.command_target(window, cx))
             .and_then(|slot| match slot {
-                crate::ui::pane::PaneSlot::Next(view) if next_files_pane_id(view.entity_id()) == pane_id => {
-                    view.read(cx).bare_files().map(|(spec, host)| (Box::new(spec.clone()), host.clone()))
+                crate::ui::pane::PaneSlot::Next(view)
+                    if next_files_pane_id(view.entity_id()) == pane_id =>
+                {
+                    view.read(cx)
+                        .bare_files()
+                        .map(|(spec, host)| (Box::new(spec.clone()), host.clone()))
                 }
                 _ => None,
             });
@@ -623,9 +629,7 @@ impl LyrelApp {
         let generation = self.sftp_panel.nav_gen;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    route.op(SftpOp::Realpath { path: ".".into() })
-                })
+                .background_spawn(async move { route.op(SftpOp::Realpath { path: ".".into() }) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.sftp_panel.navigation_is_current(pane_id, generation) {
@@ -931,9 +935,7 @@ impl LyrelApp {
     ) {
         let route = self.sftp_route();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { route.op(op) })
-                .await;
+            let result = cx.background_spawn(async move { route.op(op) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;

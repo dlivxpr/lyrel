@@ -326,7 +326,9 @@ impl PendingInstall {
 
 static MAILBOX: Mutex<Vec<PendingInstall>> = Mutex::new(Vec::new());
 
-pub(super) fn enqueue_install(request: InstallRequest) -> Option<std::sync::mpsc::Receiver<InstallDecision>> {
+pub(super) fn enqueue_install(
+    request: InstallRequest,
+) -> Option<std::sync::mpsc::Receiver<InstallDecision>> {
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     MAILBOX.lock().ok()?.push(PendingInstall {
         request,

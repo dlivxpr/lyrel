@@ -2706,7 +2706,9 @@ mod tests {
         use lyrel_ui_base::session::{WindowView, WindowViews};
 
         let alias = format!("install-consent-{}", uuid::Uuid::new_v4());
-        let target = RemoteTarget::Alias { alias: alias.clone() };
+        let target = RemoteTarget::Alias {
+            alias: alias.clone(),
+        };
         let route = RouteTarget::Wsl { distro: alias };
         remote_connect::note_origin(&route, &target);
         let host = target.host_id();
@@ -2723,13 +2725,19 @@ mod tests {
         };
         let result = remote_connect::enqueue_install(request).unwrap();
         cx.update(|cx| {
-            WorkspaceStore::install_for_test(cx, WindowViews {
-                views: vec![pending.clone()],
-                active: None,
-            });
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![pending.clone()],
+                    active: None,
+                },
+            );
             present_next_install(cx, host);
         });
-        assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            result.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
 
         let (app, mut window) = crate::ui::app::test_window::harness(cx);
         let handle = window.window_handle();
@@ -2738,15 +2746,20 @@ mod tests {
             let mut shown = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
             shown.id = workspace;
             shown.open = true;
-            WorkspaceStore::install_for_test(cx, WindowViews {
-                views: vec![pending, shown],
-                active: Some(workspace),
-            });
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![pending, shown],
+                    active: Some(workspace),
+                },
+            );
             WindowRegistry::register(cx, workspace, handle, app.downgrade());
             cx.defer(move |cx| present_next_install(cx, host));
         });
         window.background_executor.run_until_parked();
-        let (_, detail) = window.pending_prompt().expect("the registered window asks for consent");
+        let (_, detail) = window
+            .pending_prompt()
+            .expect("the registered window asks for consent");
         assert!(detail.contains("/fixture/runtime"));
         window.simulate_prompt_answer(t(L10nKey::Cancel));
         window.background_executor.run_until_parked();

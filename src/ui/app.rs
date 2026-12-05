@@ -4489,7 +4489,8 @@ impl LyrelApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let retain_next = !mode.terminate_now() && !next.is_empty()
+        let retain_next = !mode.terminate_now()
+            && !next.is_empty()
             && next.len() == self.tabs[index].pane.leaves().len();
         if !retain_next
             && next

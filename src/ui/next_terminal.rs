@@ -131,8 +131,15 @@ impl NextTerminal {
         (&self.route, self.recipe.as_ref())
     }
 
-    pub(crate) fn bare_files(&self) -> Option<(&crate::daemon::protocol::NativeSshSpec, &lyrel_wire::terminal::SshHost)> {
-        let Route::Bare { spec, host } = &self.route else { return None };
+    pub(crate) fn bare_files(
+        &self,
+    ) -> Option<(
+        &crate::daemon::protocol::NativeSshSpec,
+        &lyrel_wire::terminal::SshHost,
+    )> {
+        let Route::Bare { spec, host } = &self.route else {
+            return None;
+        };
         let (screen, _) = self.live.as_ref()?;
         (self.connected && matches!(screen.process, Process::SshConnected)).then_some((spec, host))
     }

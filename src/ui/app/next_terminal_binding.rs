@@ -21,8 +21,12 @@ struct TerminalBlock {
 
 fn pane_ids(pane: &Pane) -> Option<PaneNode<gpui_kit::EntityId>> {
     match pane {
-        Pane::Leaf(slot) => Some(PaneNode::Leaf { pane: slot.entity_id() }),
-        Pane::Split { axis, ratio, a, b, .. } => Some(PaneNode::Split {
+        Pane::Leaf(slot) => Some(PaneNode::Leaf {
+            pane: slot.entity_id(),
+        }),
+        Pane::Split {
+            axis, ratio, a, b, ..
+        } => Some(PaneNode::Split {
             axis: match axis {
                 Axis::Horizontal => LayoutAxis::Horizontal,
                 Axis::Vertical => LayoutAxis::Vertical,
@@ -59,8 +63,17 @@ fn restore_panes(
 }
 
 fn bare_launch(cwd: Option<&std::path::Path>) -> anyhow::Result<Launch> {
-    let cwd = cwd.map(|path| path.to_str().context("The SSH directory cannot be represented as UTF-8")).transpose()?;
-    Ok(Launch { argv: Vec::new(), cwd: cwd.map(str::to_owned), size: next_terminal::INITIAL_SIZE })
+    let cwd = cwd
+        .map(|path| {
+            path.to_str()
+                .context("The SSH directory cannot be represented as UTF-8")
+        })
+        .transpose()?;
+    Ok(Launch {
+        argv: Vec::new(),
+        cwd: cwd.map(str::to_owned),
+        size: next_terminal::INITIAL_SIZE,
+    })
 }
 
 impl LyrelApp {
@@ -161,18 +174,29 @@ impl LyrelApp {
             None => {
                 let (route, recipe) = source.read(cx).launch_source();
                 let route = route.clone();
-                let launch = recipe.cloned().context("No launch recipe for this terminal");
+                let launch = recipe
+                    .cloned()
+                    .context("No launch recipe for this terminal");
                 let launch = launch.and_then(|mut launch| {
                     if let Some(cwd) = cwd {
-                        launch.cwd = Some(cwd.to_str().context("The terminal directory cannot be represented as UTF-8")?.to_owned());
+                        launch.cwd = Some(
+                            cwd.to_str()
+                                .context("The terminal directory cannot be represented as UTF-8")?
+                                .to_owned(),
+                        );
                     }
                     Ok(launch)
                 });
                 Self::next_terminal_slot(self.workspace, route, launch, self.font_size, window, cx)
             }
             Some(SpawnAs::Shell(shell)) => Self::next_shell_slot(
-                self.workspace, self.window_workspace(cx).as_ref(), cwd, shell.as_ref(),
-                self.font_size, window, cx,
+                self.workspace,
+                self.window_workspace(cx).as_ref(),
+                cwd,
+                shell.as_ref(),
+                self.font_size,
+                window,
+                cx,
             )?,
             Some(SpawnAs::Ssh(spec)) => {
                 let route = Route::Bare {
@@ -183,7 +207,10 @@ impl LyrelApp {
                 Self::next_terminal_slot(self.workspace, route, launch, self.font_size, window, cx)
             }
         };
-        let tab = self.tabs.iter_mut().find(|candidate| candidate.id() == tab)?;
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|candidate| candidate.id() == tab)?;
         if !tab.split_pane(target, axis, false, slot.clone()) {
             return None;
         }
@@ -231,7 +258,13 @@ impl LyrelApp {
                     .iter()
                     .position(|tab| tab.contains_leaf(view.entity_id()));
                 if let Some(index) = index {
-                    app.close_next_leaf(index, view.clone(), CloseConfirm::TerminateNow, window, cx);
+                    app.close_next_leaf(
+                        index,
+                        view.clone(),
+                        CloseConfirm::TerminateNow,
+                        window,
+                        cx,
+                    );
                 } else {
                     app.finish_pending_next_leaf(view, window, cx);
                 }
@@ -282,7 +315,10 @@ impl LyrelApp {
         let entity = view.entity_id();
         let relationship = pane_ids(&tab.pane).map(|layout| layout.pip_relationship(entity));
         let id = tab.id();
-        if !matches!(self.tabs[index].pane.close_leaf(entity), CloseOutcome::Collapsed) {
+        if !matches!(
+            self.tabs[index].pane.close_leaf(entity),
+            CloseOutcome::Collapsed
+        ) {
             return;
         }
         if mode.terminate_now() {
@@ -307,7 +343,11 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first = tab.pane.first_leaf().expect("closed tab has a terminal").entity_id();
+        let first = tab
+            .pane
+            .first_leaf()
+            .expect("closed tab has a terminal")
+            .entity_id();
         let when = std::time::Instant::now();
         self.session.next_closed.push(PendingNextClose {
             workspace: self.workspace,
@@ -329,10 +369,16 @@ impl LyrelApp {
                 else {
                     return;
                 };
-                let views = record.tab.pane.leaves().into_iter().filter_map(|slot| match slot {
-                    PaneSlot::Next(view) => Some(view),
-                    _ => None,
-                }).collect::<Vec<_>>();
+                let views = record
+                    .tab
+                    .pane
+                    .leaves()
+                    .into_iter()
+                    .filter_map(|slot| match slot {
+                        PaneSlot::Next(view) => Some(view),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
                 for view in views {
                     if !view.update(cx, |terminal, cx| terminal.close_is_pending(cx)) {
                         app.finish_pending_next_leaf(&view, window, cx);
@@ -350,8 +396,14 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         let entity = view.entity_id();
-        let Some(index) = self.session.next_closed.iter()
-            .position(|record| record.tab.contains_leaf(entity)) else { return };
+        let Some(index) = self
+            .session
+            .next_closed
+            .iter()
+            .position(|record| record.tab.contains_leaf(entity))
+        else {
+            return;
+        };
         let record = &mut self.session.next_closed[index];
         let workspace = record.workspace;
         if matches!(record.tab.pane.close_leaf(entity), CloseOutcome::RemoveSelf) {
@@ -375,7 +427,12 @@ impl LyrelApp {
         }) else {
             return false;
         };
-        let PendingNextClose { tab, position, split, .. } = self.session.next_closed.remove(index);
+        let PendingNextClose {
+            tab,
+            position,
+            split,
+            ..
+        } = self.session.next_closed.remove(index);
         self.remember_active_pane(window, cx);
         self.maximized = None;
         if let Some(placement) = split
@@ -383,8 +440,11 @@ impl LyrelApp {
             && let Some(slot) = tab.pane.first_leaf()
         {
             let active = &mut self.tabs[index];
-            let anchor = placement.siblings().iter()
-                .copied().find(|id| active.contains_leaf(*id))
+            let anchor = placement
+                .siblings()
+                .iter()
+                .copied()
+                .find(|id| active.contains_leaf(*id))
                 .or_else(|| active.pane.first_leaf().map(|slot| slot.entity_id()));
             if let Some(anchor) = anchor {
                 let axis = match placement.axis() {
@@ -400,10 +460,15 @@ impl LyrelApp {
             }
         }
         let position = position.min(self.tabs.len());
-        let opened = tab.pane.leaves().into_iter().filter_map(|slot| match slot {
-            PaneSlot::Next(view) => view.read(cx).identity().map(|id| (view.entity_id(), id)),
-            _ => None,
-        }).collect::<Vec<_>>();
+        let opened = tab
+            .pane
+            .leaves()
+            .into_iter()
+            .filter_map(|slot| match slot {
+                PaneSlot::Next(view) => view.read(cx).identity().map(|id| (view.entity_id(), id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         self.tabs.insert(position, tab);
         self.tabs.select(position);
         for (entity, terminal) in opened {
@@ -423,7 +488,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.contains_leaf(entity)) else { return };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.contains_leaf(entity)) else {
+            return;
+        };
         let relationship = pane_ids(&tab.pane).map(|layout| layout.pip_relationship(entity));
         let anchor = relationship.as_ref().and_then(|placement| {
             tab.pane.leaves().into_iter().find_map(|slot| {
@@ -436,12 +503,18 @@ impl LyrelApp {
                 }
             })
         });
-        let block = WorkbenchBlock::new(KIND.into(), serde_json::json!(TerminalBlock {
-            terminal,
-            tab: Some(tab.id()),
-            anchor,
-        }).to_string());
-        let axis = relationship.as_ref().map_or(LayoutAxis::Horizontal, |placement| placement.axis());
+        let block = WorkbenchBlock::new(
+            KIND.into(),
+            serde_json::json!(TerminalBlock {
+                terminal,
+                tab: Some(tab.id()),
+                anchor,
+            })
+            .to_string(),
+        );
+        let axis = relationship
+            .as_ref()
+            .map_or(LayoutAxis::Horizontal, |placement| placement.axis());
         let first = relationship.is_some_and(|placement| placement.first());
         if !self.edit_workbench_layout(
             window,
@@ -449,7 +522,8 @@ impl LyrelApp {
             move |layout| {
                 (!layout.layout.blocks.contains_key(&terminal.id)).then(|| {
                     WorkbenchLayoutOp::Split {
-                        anchor: anchor.filter(|id| layout.layout.blocks.contains_key(id))
+                        anchor: anchor
+                            .filter(|id| layout.layout.blocks.contains_key(id))
                             .or_else(|| super::workbench_layout::first_leaf(layout)),
                         id: terminal.id,
                         block,
@@ -485,16 +559,24 @@ impl LyrelApp {
             }
         };
         let Some(root) = &layout.root else { return };
-        let attached = self.tabs.iter()
-            .flat_map(|tab| tab.pane.leaves().into_iter().filter_map(move |slot| {
-                match slot {
-                    PaneSlot::Next(view) => Some((tab.id(), view)),
-                    _ => None,
-                }
-            }))
+        let attached = self
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                tab.pane
+                    .leaves()
+                    .into_iter()
+                    .filter_map(move |slot| match slot {
+                        PaneSlot::Next(view) => Some((tab.id(), view)),
+                        _ => None,
+                    })
+            })
             .filter_map(|(tab, view)| view.read(cx).identity().map(|id| (id, (tab, view))))
             .collect::<std::collections::HashMap<_, _>>();
-        let hidden = self.session.next_closed.iter()
+        let hidden = self
+            .session
+            .next_closed
+            .iter()
             .filter(|record| record.workspace == self.workspace)
             .flat_map(|record| record.tab.pane.leaves())
             .filter_map(|slot| match slot {
@@ -502,12 +584,21 @@ impl LyrelApp {
                 _ => None,
             })
             .collect::<std::collections::HashSet<_>>();
-        let blocks = root.pane_ids().into_iter().filter_map(|id| {
-            let block = layout.blocks.get(&id).filter(|block| block.kind() == KIND)?;
-            let block = serde_json::from_str::<TerminalBlock>(block.raw_payload()).ok()?;
-            (block.terminal.id == id).then_some(block)
-        }).collect::<Vec<_>>();
-        let anchored = blocks.iter().filter_map(|block| block.anchor.zip(block.tab))
+        let blocks = root
+            .pane_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let block = layout
+                    .blocks
+                    .get(&id)
+                    .filter(|block| block.kind() == KIND)?;
+                let block = serde_json::from_str::<TerminalBlock>(block.raw_payload()).ok()?;
+                (block.terminal.id == id).then_some(block)
+            })
+            .collect::<Vec<_>>();
+        let anchored = blocks
+            .iter()
+            .filter_map(|block| block.anchor.zip(block.tab))
             .collect::<std::collections::HashMap<_, _>>();
         let mut tabs = Vec::<(TabId, Vec<Terminal>)>::new();
         for block in blocks {
@@ -515,7 +606,9 @@ impl LyrelApp {
             if hidden.contains(&terminal) {
                 continue;
             }
-            let tab = block.tab.or_else(|| anchored.get(&terminal.id).copied())
+            let tab = block
+                .tab
+                .or_else(|| anchored.get(&terminal.id).copied())
                 .or_else(|| attached.get(&terminal).map(|(tab, _)| *tab))
                 .unwrap_or_default();
             if let Some((_, terminals)) = tabs.iter_mut().find(|(id, _)| *id == tab) {
@@ -525,15 +618,25 @@ impl LyrelApp {
             }
         }
         for (tab_id, terminals) in tabs {
-            if terminals.iter().all(|terminal| attached.contains_key(terminal)) {
+            if terminals
+                .iter()
+                .all(|terminal| attached.contains_key(terminal))
+            {
                 continue;
             }
             let existing = self.tabs.iter().position(|tab| tab.id() == tab_id);
             if let Some(index) = existing
-                && self.tabs[index].pane.leaves().iter().any(|slot| match slot {
-                    PaneSlot::Next(view) => view.read(cx).identity().is_none_or(|id| !terminals.contains(&id)),
-                    _ => true,
-                })
+                && self.tabs[index]
+                    .pane
+                    .leaves()
+                    .iter()
+                    .any(|slot| match slot {
+                        PaneSlot::Next(view) => view
+                            .read(cx)
+                            .identity()
+                            .is_none_or(|id| !terminals.contains(&id)),
+                        _ => true,
+                    })
             {
                 continue;
             }
@@ -544,12 +647,23 @@ impl LyrelApp {
                 } else {
                     let shell = match route {
                         Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
-                        Route::Local => cx.global::<Config>().shell.as_ref()
+                        Route::Local => cx
+                            .global::<Config>()
+                            .shell
+                            .as_ref()
                             .map(|shell| (shell.program.clone(), shell.args.clone())),
                         Route::Bare { .. } => None,
                     };
-                    let view = cx.new(|cx| NextTerminal::new(route.clone(), next_terminal::launch(None, shell),
-                        Some(terminal), self.font_size, window, cx));
+                    let view = cx.new(|cx| {
+                        NextTerminal::new(
+                            route.clone(),
+                            next_terminal::launch(None, shell),
+                            Some(terminal),
+                            self.font_size,
+                            window,
+                            cx,
+                        )
+                    });
                     Self::watch_next_terminal(view, window, cx)
                 };
                 slots.insert(terminal.id, slot);
