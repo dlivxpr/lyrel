@@ -9,7 +9,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'The v0.5.x installer scenarios require a disposable GitHub-hosted Windows runner.'
 }
 $CandidateSetup = (Resolve-Path -LiteralPath $CandidateSetup).Path
-$CandidateZip = Get-Item -LiteralPath $CandidateZip
+$candidateArchive = Get-Item -LiteralPath $CandidateZip
 $EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
 $legacyId = '{E57DD2B4-E65D-4F13-9E2E-8D929125780A}_is1'
 $sideId = '{9AD2869D-01BD-46A3-B607-4038FDEAF912}_is1'
@@ -142,7 +142,7 @@ try {
     $portableDir = Join-Path $fixture 'legacy-portable'
     $nextPortableDir = Join-Path $fixture 'next-portable'
     Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir
-    Expand-Archive -LiteralPath $CandidateZip.FullName -DestinationPath $nextPortableDir
+    Expand-Archive -LiteralPath $candidateArchive.FullName -DestinationPath $nextPortableDir
     $portableConfig = Join-Path $portableDir 'data'
     New-Item -ItemType Directory -Path $portableConfig | Out-Null
     $portableDaemon = Start-Daemon $portableDir $portableConfig
@@ -174,9 +174,9 @@ try {
     $updater = Join-Path $portableStage 'lyrel-updater.exe'
     Copy-Item -LiteralPath (Join-Path $portableDir 'lyrel-updater.exe') -Destination $updater
     $checksums = Join-Path $portableStage 'checksums.txt'
-    $candidateHash = (Get-FileHash -LiteralPath $CandidateZip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    Set-Content -LiteralPath $checksums -Value "$candidateHash  $($CandidateZip.Name)" -Encoding ascii
-    $version = $CandidateZip.Name -replace '^lyrel-(\d+\.\d+\.\d+)-windows-x86_64\.zip$', '$1'
+    $candidateHash = (Get-FileHash -LiteralPath $candidateArchive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $checksums -Value "$candidateHash  $($candidateArchive.Name)" -Encoding ascii
+    $version = $candidateArchive.Name -replace '^lyrel-(\d+\.\d+\.\d+)-windows-x86_64\.zip$', '$1'
     $resultFile = Join-Path $EvidenceDir 'portable-update-result.json'
     $updateLog = Join-Path $EvidenceDir 'portable-in-place.log'
     $finishedParent = [Diagnostics.Process]::Start($env:ComSpec, '/d /c exit 0')
@@ -185,7 +185,7 @@ try {
     Remove-Item Env:LYREL_DATA_DIR -ErrorAction SilentlyContinue
     $update = [Diagnostics.ProcessStartInfo]::new($updater)
     $update.UseShellExecute = $false
-    foreach ($arg in @('install-portable', [string]$finishedParent.Id, $CandidateZip.FullName, $checksums, $CandidateZip.Name,
+    foreach ($arg in @('install-portable', [string]$finishedParent.Id, $candidateArchive.FullName, $checksums, $candidateArchive.Name,
         $portableDir, $version, $updateLog, $portableStage, '--config-dir', $portableConfig, '--result-file', $resultFile)) {
         $update.ArgumentList.Add($arg)
     }
