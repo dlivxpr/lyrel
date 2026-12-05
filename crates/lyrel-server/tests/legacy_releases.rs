@@ -179,6 +179,117 @@ fn incompatible_endpoint_never_starts_a_replacement() {
     assert!(!old_dir.join("daemon.pid").exists());
 }
 
+struct NextRuntime {
+    process: Daemon,
+    client: PathBuf,
+    state: PathBuf,
+}
+
+impl Drop for NextRuntime {
+    fn drop(&mut self) {
+        if self
+            .process
+            .0
+            .try_wait()
+            .is_ok_and(|status| status.is_none())
+        {
+            let _ = Command::new(&self.client)
+                .arg(&self.state)
+                .arg("shutdown")
+                .output();
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline
+                && self
+                    .process
+                    .0
+                    .try_wait()
+                    .is_ok_and(|status| status.is_none())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn start_next_job(cli_dir: &Path, home: &Path, old_pid: &str) -> NextRuntime {
+    let state = home.join("next-runtime-v1");
+    let mut runtime = NextRuntime {
+        process: Daemon(
+            Command::new(cli_dir.join("lyrel-runtime"))
+                .arg(&state)
+                .arg(cli_dir.join("lyrel-holder"))
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ),
+        client: cli_dir.join("lyrel-client"),
+        state,
+    };
+    let state = &runtime.state;
+    let client = &runtime.client;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let output = Command::new(&client)
+            .arg(&state)
+            .arg("list")
+            .output()
+            .unwrap();
+        if output.status.success() {
+            break;
+        }
+        assert!(
+            runtime.process.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "Next runtime did not become ready: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let receipt = home.join("next-job-pid");
+    let opened = Command::new(&client).arg(&state)
+        .args(["open", "/usr/bin/python3", "-c", "import os,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); print('NEXT', os.getpid(), flush=True); time.sleep(10)"])
+        .arg(&receipt).output().unwrap();
+    assert!(
+        opened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&opened.stderr)
+    );
+    let terminal = String::from_utf8(opened.stdout).unwrap();
+    let next_pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&receipt)
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "Next foreground did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_ne!(next_pid.to_string(), old_pid);
+    let output = loop {
+        let output = Command::new(&client)
+            .arg(&state)
+            .arg("attach")
+            .arg(terminal.trim())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains(&format!("NEXT {next_pid}"))
+        {
+            break output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Next client did not show the foreground: {output:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Read-only"));
+    runtime
+}
+
 #[test]
 #[ignore = "requires genuine v0.5.x release executables and the Next CLI"]
 fn released_legacy_sessions_survive_beside_next() {
@@ -328,14 +439,7 @@ fn released_legacy_sessions_survive_beside_next() {
             2
         );
 
-        let _next = Daemon::start(
-            Path::new(env!("CARGO_BIN_EXE_lyrel-server")),
-            home.path(),
-            &new_dir,
-        );
-        let (_, mut new_pane) = launch_job(&new_dir, 21);
-        let next_identity = until(&mut new_pane, "\r");
-        assert!(!next_identity.contains(identity));
+        let _next = start_next_job(cli.parent().unwrap(), home.path(), pid);
         ClientMsg::Input(b"y".to_vec()).encode(&mut owner).unwrap();
         until(&mut owner, &format!("INPUT {pid} 79"));
         assert!(old.0.try_wait().unwrap().is_none());

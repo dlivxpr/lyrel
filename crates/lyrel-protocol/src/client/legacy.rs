@@ -69,18 +69,27 @@ impl LegacyEndpoint {
     /// original remains available to v0.5.x and continues to be written by it.
     pub fn backup_workspace(&self, next_root: &Path) -> io::Result<PathBuf> {
         use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::sync::Mutex;
+
+        static BACKUP_WRITER: Mutex<()> = Mutex::new(());
+        let _writer = BACKUP_WRITER.lock().unwrap();
 
         let mut hash = DefaultHasher::new();
         self.root.hash(&mut hash);
         let backup = next_root.join(format!("legacy-v05-workspace-{:016x}", hash.finish()));
         for name in ["machine.json", "views.json"] {
+            let destination = backup.join(name);
+            if destination.is_file() {
+                continue;
+            }
             let bytes = match std::fs::read(self.root.join(name)) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
+            serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)?;
             std::fs::create_dir_all(&backup)?;
-            config::write_atomic_private(&backup.join(name), &bytes)?;
+            config::write_atomic_private(&destination, &bytes)?;
         }
         Ok(backup)
     }
