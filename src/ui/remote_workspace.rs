@@ -1896,6 +1896,7 @@ fn present_next_install(cx: &mut gpui_kit::App, host: HostId) {
             break;
         }
     }
+}
 
 /// Reveals one agent preview in the window that already holds its workspace
 /// (#393). Deliberately no activation: a preview that runs while the agent
