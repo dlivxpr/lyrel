@@ -4438,14 +4438,6 @@ impl LyrelApp {
             self.ask_before_closing(CloseTarget::Tab(id), reason, window, cx);
             return;
         }
-        self.maximized = None;
-        for leaf in self.tabs[index].pane.terminals() {
-            self.program_attention
-                .forget(leaf.read(cx).program_source());
-        }
-        let closing = self.tabs[index].id();
-        self.editor_close_tab_files(index, cx);
-        self.editor_forget_tab(closing, cx);
         let next = self.tabs[index]
             .pane
             .leaves()
@@ -4455,11 +4447,24 @@ impl LyrelApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        if next
+            .iter()
+            .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
+        {
+            return;
+        }
+        self.maximized = None;
+        for leaf in self.tabs[index].pane.terminals() {
+            self.program_attention
+                .forget(leaf.read(cx).program_source());
+        }
+        let closing = self.tabs[index].id();
+        self.editor_close_tab_files(index, cx);
+        self.editor_forget_tab(closing, cx);
         for view in &next {
             if let Some(terminal) = view.read(cx).identity() {
                 self.close_next_terminal(terminal, window, cx);
             }
-            view.update(cx, |view, cx| view.terminate(cx));
         }
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);

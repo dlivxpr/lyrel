@@ -115,6 +115,20 @@ impl LyrelApp {
     ) -> PaneSlot {
         let handle = view.read(cx).focus().clone();
         Self::watch_pane_focus(&handle, view.entity_id(), window, cx);
+        cx.subscribe_in(
+            &view,
+            window,
+            |app, view, _: &next_terminal::Closed, window, cx| {
+                let index = app
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.contains_leaf(view.entity_id()));
+                if let Some(index) = index {
+                    app.close_tab_with_mode(index, CloseConfirm::Retain, window, cx);
+                }
+            },
+        )
+        .detach();
         PaneSlot::Next(view)
     }
 

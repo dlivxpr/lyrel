@@ -73,6 +73,7 @@ pub(super) enum Command {
 pub(super) enum Event {
     Frame(Screen, Arc<[Row]>),
     History(Vec<Row>),
+    Closed,
     Error(String),
     Disconnected(String),
     Reconnected,
@@ -136,6 +137,7 @@ fn serve(
         if let Some(client) = &mut pending {
             let mut replace = false;
             if let Some(command) = command {
+                let closing = matches!(command, Command::Close);
                 let request = match command {
                     Command::Input(bytes) => ClientRequest::Input(bytes),
                     Command::Run(mut line) => {
@@ -158,6 +160,10 @@ fn serve(
                     Command::Close => ClientRequest::Close,
                 };
                 match client.request(request) {
+                    Ok(ClientResponse::Done) if closing => {
+                        updates.send_blocking(Event::Closed)?;
+                        return Ok(());
+                    }
                     Ok(ClientResponse::History { rows, .. }) => {
                         updates.send_blocking(Event::History(rows))?
                     }
