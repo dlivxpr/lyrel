@@ -1,6 +1,7 @@
 //! Native view for the Runtime's revisioned viewport. It never interprets PTY output.
 
 mod connection;
+mod graphics;
 mod grid;
 mod input;
 
@@ -47,6 +48,7 @@ pub struct NextTerminal {
     identity: Option<Terminal>,
     route: Route,
     live: Option<(Screen, Arc<[Row]>)>,
+    graphics: Arc<graphics::Graphics>,
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
@@ -85,12 +87,15 @@ impl NextTerminal {
             }
         })
         .detach();
+        cx.on_release(|view, cx| view.graphics.retire(None, cx))
+            .detach();
         Self {
             focus: cx.focus_handle(),
             commands,
             identity,
             route,
             live: None,
+            graphics: Arc::default(),
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
@@ -112,7 +117,11 @@ impl NextTerminal {
 
     fn accept(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Frame(screen, rows) => {
+            Event::Frame(screen, rows, graphics) => {
+                if !Arc::ptr_eq(&self.graphics, &graphics) {
+                    self.graphics.retire(Some(&graphics), cx);
+                    self.graphics = graphics;
+                }
                 if self.identity.is_none() {
                     self.identity = Some(screen.terminal);
                     cx.emit(Opened(screen.terminal));
@@ -301,6 +310,9 @@ impl Render for NextTerminal {
         let grid = grid::canvas(
             rows,
             cursor,
+            screen
+                .filter(|_| !viewing_history)
+                .map(|screen| (self.graphics.clone(), screen.history.end as i64)),
             self.font_size,
             cx,
             move |size, caret, window, cx| {

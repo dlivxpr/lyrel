@@ -8,9 +8,12 @@ use gpui_kit::{
 };
 use lyrel_wire::terminal::{Color, Cursor, Row, Size};
 
+use super::graphics::Graphics;
+
 pub(super) fn canvas(
     rows: Arc<[Row]>,
     cursor: Option<Cursor>,
+    graphics: Option<(Arc<Graphics>, i64)>,
     font_size: f32,
     cx: &App,
     resize: impl FnOnce(Size, Option<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
@@ -58,20 +61,22 @@ pub(super) fn canvas(
                 cx,
             );
             window.paint_quad(fill(bounds, bg));
+            let paint_images = |z, window: &mut Window| {
+                if let Some((graphics, history_end)) = &graphics {
+                    graphics.paint(bounds, cell, *history_end, z, window);
+                }
+            };
+            let below_background = i64::from(i32::MIN) / 2;
+            paint_images(i64::from(i32::MIN)..below_background, window);
             for (row_ix, row) in rows.iter().enumerate() {
                 let y = bounds.origin.y + cell.height * row_ix as f32;
                 if y >= bounds.bottom() {
                     break;
                 }
                 for run in &row.runs {
-                    let mut foreground = color(run.style.fg, fg);
                     let mut background = color(run.style.bg, bg);
-                    let flags = run.style.flags;
-                    if flags & 32 != 0 {
-                        std::mem::swap(&mut foreground, &mut background);
-                    }
-                    if flags & 2 != 0 {
-                        foreground = foreground.opacity(0.65);
+                    if run.style.flags & 32 != 0 {
+                        background = color(run.style.fg, fg);
                     }
                     let x = bounds.origin.x + cell.width * f32::from(run.column);
                     if background != bg {
@@ -83,6 +88,26 @@ pub(super) fn canvas(
                             background,
                         ));
                     }
+                }
+            }
+            paint_images(below_background..0, window);
+            let mut glyph_baseline = None;
+            for (row_ix, row) in rows.iter().enumerate() {
+                let y = bounds.origin.y + cell.height * row_ix as f32;
+                if y >= bounds.bottom() {
+                    break;
+                }
+                for run in &row.runs {
+                    let flags = run.style.flags;
+                    let mut foreground = if flags & 32 != 0 {
+                        color(run.style.bg, bg)
+                    } else {
+                        color(run.style.fg, fg)
+                    };
+                    if flags & 2 != 0 {
+                        foreground = foreground.opacity(0.65);
+                    }
+                    let x = bounds.origin.x + cell.width * f32::from(run.column);
                     if flags & 64 != 0 {
                         continue;
                     }
@@ -96,6 +121,33 @@ pub(super) fn canvas(
                     // Each cell is anchored independently. Empty entries are wide-glyph continuations.
                     for (column, text) in run.cells.iter().enumerate() {
                         if text.is_empty() || (text == " " && flags & (8 | 128 | 0xf00) == 0) {
+                            continue;
+                        }
+                        if let Some(glyph) = graphics
+                            .as_ref()
+                            .and_then(|(graphics, _)| graphics.glyph(text.chars().next()?.into()))
+                        {
+                            let baseline = *glyph_baseline.get_or_insert_with(|| {
+                                let text = window.text_system();
+                                text.baseline_offset(
+                                    text.resolve_font(&font),
+                                    font_size,
+                                    cell.height,
+                                )
+                            });
+                            let span = if run.cells.get(column + 1).is_some_and(String::is_empty) {
+                                2
+                            } else {
+                                1
+                            };
+                            lyrel_terminal::glyph::paint(
+                                window,
+                                Bounds::new(point(x + cell.width * column as f32, y), cell),
+                                span,
+                                baseline,
+                                glyph,
+                                foreground,
+                            );
                             continue;
                         }
                         let text: SharedString = text.clone().into();
@@ -130,6 +182,7 @@ pub(super) fn canvas(
                     }
                 }
             }
+            paint_images(0..i64::from(i32::MAX) + 1, window);
             if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
                 let (x, y) = (
                     bounds.origin.x + cell.width * f32::from(cursor.col),

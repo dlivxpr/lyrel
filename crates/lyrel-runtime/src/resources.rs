@@ -8,6 +8,7 @@ use rio_vt::event::EventListener;
 pub(crate) struct Resources {
     scan: Scan,
     multipart: Option<Kitty>,
+    pub(crate) revision: u64,
 }
 
 #[derive(Default)]
@@ -43,6 +44,9 @@ impl Resources {
         match &mut self.scan {
             Scan::Ground if byte == 27 => self.scan = Scan::Escape,
             Scan::Escape => {
+                if byte == b'c' {
+                    self.revision += 1;
+                }
                 self.scan = match byte {
                     b'_' | b']' | b'P' => Scan::Body {
                         kind: byte,
@@ -72,6 +76,12 @@ impl Resources {
                     else {
                         unreachable!()
                     };
+                    if matches!((kind, header.first()), (b'_', Some(b'G' | b'2' | b't')))
+                        || (kind == b']' && header.starts_with(b"1337;File="))
+                        || (kind == b'P' && header.ends_with(b"q"))
+                    {
+                        self.revision += 1;
+                    }
                     return self.finish(kind, &header, atlas_id);
                 }
                 if matches!(byte, 0x18 | 0x1a) {

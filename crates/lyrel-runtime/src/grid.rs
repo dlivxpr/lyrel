@@ -214,7 +214,11 @@ impl Grid {
                     .into_iter()
                     .collect()
             });
-        ViewportResources { placements, glyphs }
+        ViewportResources {
+            revision: Some(self.scanner.revision),
+            placements,
+            glyphs,
+        }
     }
 
     pub(crate) fn resource(&self, id: ResourceId) -> Option<ResourceContent> {

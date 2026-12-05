@@ -214,6 +214,9 @@ pub struct Placement {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportResources {
+    /// Connection-local content revision. Older Runtimes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub placements: Vec<Placement>,
     /// Unicode codepoints with application-supplied glyph data.
     pub glyphs: Vec<u32>,
