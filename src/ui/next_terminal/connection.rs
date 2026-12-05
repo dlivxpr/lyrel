@@ -12,8 +12,8 @@ use lyrel_wire::terminal::{
 };
 use smol::channel::{Receiver, Sender};
 
-use super::graphics::Graphics;
 use super::INITIAL_SIZE;
+use super::graphics::Graphics;
 
 #[derive(Clone)]
 pub(crate) enum Route {
@@ -225,9 +225,11 @@ fn publish(
     updates: &Sender<Event>,
     previous: &mut Option<(u64, Arc<Graphics>)>,
 ) -> Result<()> {
-    let Some(screen) = client.screen().filter(|screen| {
-        previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev)
-    }).cloned() else {
+    let Some(screen) = client
+        .screen()
+        .filter(|screen| previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev))
+        .cloned()
+    else {
         return Ok(());
     };
     let graphics = Graphics::read(client, previous.as_ref().map(|(_, graphics)| graphics));

@@ -87,7 +87,8 @@ impl NextTerminal {
             }
         })
         .detach();
-        cx.on_release(|view, cx| view.graphics.retire(None, cx)).detach();
+        cx.on_release(|view, cx| view.graphics.retire(None, cx))
+            .detach();
         Self {
             focus: cx.focus_handle(),
             commands,
@@ -309,9 +310,9 @@ impl Render for NextTerminal {
         let grid = grid::canvas(
             rows,
             cursor,
-            screen.filter(|_| !viewing_history).map(|screen| {
-                (self.graphics.clone(), screen.history.end as i64)
-            }),
+            screen
+                .filter(|_| !viewing_history)
+                .map(|screen| (self.graphics.clone(), screen.history.end as i64)),
             self.font_size,
             cx,
             move |size, caret, window, cx| {
