@@ -689,14 +689,6 @@ fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
         await_pin(&mut busy_holder);
         send(&mut second, mode);
         stream_started(state.path(), busy_pid, mode);
-        let error = await_client(state.path())
-            .request(ClientRequest::Open(Launch {
-                argv: command(),
-                cwd: None,
-                size: SIZE,
-            }))
-            .unwrap_err();
-        assert!(error.to_string().contains("Runtime is preparing a transfer"), "{error}");
 
         send(&mut first, "during-preparation");
         await_text(&mut first, &format!("reply:{quiet_pid}:during-preparation"));
@@ -993,6 +985,27 @@ fn cancelled_preparation_keeps_original_terminals_writable() {
     stream_started(state.path(), busy_pid, "slow");
     let mut coordinator = await_client(state.path());
     let prepare = std::thread::spawn(move || coordinator.request(ClientRequest::Handover));
+    let mut newcomer = await_client(state.path());
+    let invalid_launch = Launch {
+        argv: command(),
+        cwd: None,
+        size: Size { cols: 0, rows: 0 },
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let error = newcomer.request(ClientRequest::Open(invalid_launch.clone())).unwrap_err();
+        if error.to_string().contains("Runtime is preparing a transfer") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "preparation never refused open: {error:#}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let error = newcomer.request(ClientRequest::Open(Launch {
+        argv: command(),
+        cwd: None,
+        size: SIZE,
+    })).unwrap_err();
+    assert!(error.to_string().contains("Runtime is preparing a transfer"), "{error}");
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match first.request(ClientRequest::CancelHandover) {
