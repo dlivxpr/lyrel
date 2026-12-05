@@ -301,7 +301,7 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
             a: Box::new(pane_to_session(a, cx)),
             b: Box::new(pane_to_session(b, cx)),
         },
-        Pane::Empty => SessionPane::Leaf {
+        Pane::Empty | Pane::Leaf(PaneSlot::Next(_)) => SessionPane::Leaf {
             cwd: None,
             pane_id: None,
             shell: None,
@@ -558,6 +558,7 @@ fn remap_presentation_slot(
     let new = match slot {
         PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
         PaneSlot::Connecting(view) => view.read(cx).restore_pane(),
+        PaneSlot::Next(_) => None,
     };
     presentation.remap_panes(|pane| if pane == old { new } else { Some(pane) });
 }

@@ -191,6 +191,7 @@ pub(crate) fn run_prepared_when_ready(slot: &PaneSlot, command: String, cx: &mut
         PaneSlot::Connecting(pending) => {
             pending.update(cx, |pending, _| pending.run_prepared_when_ready(command))
         }
+        PaneSlot::Next(view) => view.update(cx, |view, cx| view.run(command, cx)),
     }
 }
 
@@ -289,6 +290,7 @@ pub(crate) fn run_known_agent_when_ready(
                 pending.run_known_agent_when_ready(command, agent)
             });
         }
+        PaneSlot::Next(view) => view.update(cx, |view, cx| view.run(command, cx)),
     }
 }
 
@@ -864,6 +866,7 @@ impl LyrelApp {
                     view.update(cx, |view, cx| view.seed_session_title(title, cx));
                 }
             }
+            PaneSlot::Next(_) => {}
         }
         run_prepared_when_ready(&slot, command, cx);
     }
@@ -1040,6 +1043,7 @@ impl LyrelApp {
                     view.update(cx, |view, cx| view.seed_session_title(title, cx));
                 }
             }
+            PaneSlot::Next(_) => {}
         }
         self.run_history_prepared_when_ready(slot, prepared, window, cx);
     }
@@ -1124,6 +1128,7 @@ impl LyrelApp {
                     pending.run_history_prepared_when_ready(command, prepared)
                 });
             }
+            PaneSlot::Next(view) => view.update(cx, |view, cx| view.run(command, cx)),
         }
     }
 

@@ -1,0 +1,455 @@
+//! Native view for the Runtime's revisioned viewport. It never interprets PTY output.
+
+mod connection;
+mod grid;
+mod input;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use gpui_kit::{
+    Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_release_to_bytes};
+use lyrel_terminal::view::PasteText;
+use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_wire::terminal::{Launch, Precision, Process, Row, Screen, Size, Terminal};
+use rio_vt::crosswords::Mode;
+use smol::channel::Sender;
+
+pub(crate) use self::connection::Route;
+use self::connection::{Command, Entry, Event};
+
+// Release policy changes only after the N+1 rollback and native platform gates.
+// This opt-in lets qualification run the same workbench action beforehand.
+pub(crate) fn enabled() -> bool {
+    const CUTOVER_QUALIFIED: bool = false;
+    CUTOVER_QUALIFIED
+        || std::env::var_os("LYREL_QUALIFY_NEXT_TERMINAL").as_deref() == Some("1".as_ref())
+        || std::env::args_os().any(|arg| arg == "--qualify-next-terminal")
+}
+
+pub(crate) struct Opened(pub(crate) Terminal);
+impl EventEmitter<Opened> for NextTerminal {}
+
+pub struct NextTerminal {
+    focus: FocusHandle,
+    commands: Sender<Command>,
+    identity: Option<Terminal>,
+    route: Route,
+    live: Option<(Screen, Arc<[Row]>)>,
+    history: Vec<Row>,
+    history_pending: bool,
+    size: Size,
+    font_size: f32,
+    error: Option<String>,
+    marked_text: String,
+    connected: bool,
+}
+
+pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
+
+impl NextTerminal {
+    pub(crate) fn new(
+        route: Route,
+        launch: Result<Launch, anyhow::Error>,
+        identity: Option<Terminal>,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (commands, receive) = smol::channel::bounded(64);
+        let (send, events) = smol::channel::bounded(2);
+        let start = match identity {
+            Some(terminal) => Ok(Entry::Attach(terminal)),
+            None => launch.map(Entry::Open),
+        };
+        let error = start
+            .and_then(|entry| connection::start(route.clone(), entry, receive, send))
+            .err()
+            .map(|error| format!("{error:#}"));
+        cx.spawn(async move |view, cx| {
+            while let Ok(event) = events.recv().await {
+                if view.update(cx, |view, cx| view.accept(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            focus: cx.focus_handle(),
+            commands,
+            identity,
+            route,
+            live: None,
+            history: Vec::new(),
+            history_pending: false,
+            size: INITIAL_SIZE,
+            font_size,
+            error,
+            marked_text: String::new(),
+            connected: false,
+        }
+    }
+
+    pub(crate) fn focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub(crate) fn identity(&self) -> Option<Terminal> {
+        self.identity
+    }
+
+    fn accept(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Frame(screen, rows) => {
+                if self.identity.is_none() {
+                    self.identity = Some(screen.terminal);
+                    cx.emit(Opened(screen.terminal));
+                }
+                self.connected = true;
+                self.live = Some((screen, rows));
+            }
+            Event::History(mut older) => {
+                self.history_pending = false;
+                if !older.is_empty() {
+                    older.append(&mut self.history);
+                    self.history = older;
+                }
+            }
+            Event::Error(error) => {
+                self.history_pending = false;
+                self.error = Some(error);
+            }
+            Event::Disconnected(error) => {
+                self.history_pending = false;
+                self.connected = false;
+                self.error = Some(error);
+            }
+            Event::Reconnected => self.error = None,
+        }
+        cx.notify();
+    }
+
+    fn send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        if self.commands.try_send(command).is_ok() {
+            return true;
+        }
+        self.error = Some(message(
+            "The terminal is unavailable or busy. Try again.",
+            "终端不可用或正忙，请重试。",
+        ));
+        cx.notify();
+        false
+    }
+
+    fn controller(&self) -> bool {
+        self.connected
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|(screen, _)| screen.controlling)
+    }
+
+    fn key_flags(&self) -> KeyFlags {
+        let bits = self.live.as_ref().map_or(0, |(screen, _)| screen.modes);
+        KeyFlags::from_mode_with_local_conpty(
+            &Mode::from_bits_truncate(bits as _),
+            self.route.local_conpty(),
+        )
+    }
+
+    fn resize(&mut self, size: Size) {
+        if self.size != size && self.commands.try_send(Command::Resize(size)).is_ok() {
+            self.size = size;
+        }
+    }
+
+    pub(crate) fn run(&mut self, command: String, cx: &mut Context<Self>) {
+        self.send(Command::Run(command), cx);
+    }
+
+    fn read_history(&mut self, cx: &mut Context<Self>) {
+        if self.history_pending || !self.connected {
+            return;
+        }
+        let Some((screen, _)) = &self.live else {
+            return;
+        };
+        let before = self
+            .history
+            .first()
+            .map_or(screen.history.end, |row| row.anchor);
+        if before > screen.history.first {
+            self.history_pending = self.send(Command::History(before, self.size.rows), cx);
+        }
+    }
+
+    pub(crate) fn terminate(&mut self, cx: &mut Context<Self>) {
+        self.send(Command::Close, cx);
+    }
+}
+
+fn message(en: &str, zh: &str) -> String {
+    if lyrel_ui_base::i18n::current_language_code() == "zh-CN" {
+        zh.into()
+    } else {
+        en.into()
+    }
+}
+
+impl Render for NextTerminal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = cx.weak_entity();
+        let theme = cx.theme();
+        let screen = self.live.as_ref().map(|(screen, _)| screen);
+        let alive = screen.is_some_and(|screen| {
+            matches!(
+                screen.process,
+                Process::Running { .. } | Process::SshConnected
+            )
+        });
+        let controlling = self.controller();
+        let viewing_history = !self.history.is_empty();
+        let (status, precision) = screen.map_or_else(
+            || (message("Connecting…", "正在连接…"), String::new()),
+            |screen| {
+                let process = match screen.process {
+                    Process::Running { pid } => message(
+                        &format!("Running · PID {pid}"),
+                        &format!("运行中 · PID {pid}"),
+                    ),
+                    Process::Exited { code, .. } => message(
+                        &format!("Exited · code {code}"),
+                        &format!("已退出 · 状态码 {code}"),
+                    ),
+                    Process::HolderLost { .. } => {
+                        message("Holder unavailable", "终端进程持有者不可用")
+                    }
+                    Process::SshConnected => message("SSH connected", "SSH 已连接"),
+                    Process::SshDisconnected { .. } => message("SSH disconnected", "SSH 已断开"),
+                };
+                let precision = match &screen.precision {
+                    Precision::Exact => message("Exact screen", "画面精确"),
+                    Precision::Inexact { reason, .. } => message(
+                        &format!("Partial screen · {reason}"),
+                        &format!("画面不完整 · {reason}"),
+                    ),
+                };
+                (
+                    process,
+                    format!(
+                        "{precision} · {}–{}",
+                        screen.history.first, screen.history.end
+                    ),
+                )
+            },
+        );
+        let role = if controlling {
+            message("Controller", "控制者")
+        } else {
+            t(L10nKey::PaneReadOnlyObserver).to_string()
+        };
+        let rows = if viewing_history {
+            Arc::from(&self.history[..self.history.len().min(usize::from(self.size.rows))])
+        } else {
+            self.live
+                .as_ref()
+                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone())
+        };
+        let cursor = (!viewing_history)
+            .then(|| screen.map(|screen| screen.cursor))
+            .flatten();
+        let terminal = cx.entity();
+        let focus = self.focus.clone();
+        let grid = grid::canvas(
+            rows,
+            cursor,
+            self.font_size,
+            cx,
+            move |size, caret, window, cx| {
+                if controlling && focus.is_focused(window) {
+                    window.handle_input(
+                        &focus,
+                        input::TerminalInput {
+                            view: terminal,
+                            caret,
+                        },
+                        cx,
+                    );
+                }
+                window.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |view, _| view.resize(size));
+                });
+            },
+        );
+        div()
+            .id("next-terminal-surface")
+            .role(gpui_kit::Role::MultilineTextInput)
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.background)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.prefer_character_input
+                        || !this.focus.is_focused(window)
+                        || !this.marked_text.is_empty()
+                    {
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !window.has_pending_keystrokes()
+                        && lyrel_terminal::input::defer_to_ime(&event.keystroke, this.key_flags())
+                    {
+                        return;
+                    }
+                    if this.controller()
+                        && let Some((bytes, _)) = key_event_to_bytes(
+                            &event.keystroke,
+                            this.key_flags(),
+                            KeyEventType::Press,
+                        )
+                    {
+                        this.send(Command::Input(bytes), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
+                if this.controller()
+                    && let Some(bytes) = key_release_to_bytes(&event.keystroke, this.key_flags())
+                {
+                    this.send(Command::Input(bytes), cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PasteText, _, cx| {
+                if this.controller()
+                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                {
+                    let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
+                        Mode::from_bits_truncate(screen.modes as _).contains(Mode::BRACKETED_PASTE)
+                    });
+                    let bytes = if bracketed {
+                        format!("\x1b[200~{text}\x1b[201~")
+                    } else {
+                        text
+                    };
+                    this.send(Command::Input(bytes.into_bytes()), cx);
+                }
+            }))
+            .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(gpui_kit::px(this.font_size));
+                if delta.y > gpui_kit::px(0.) {
+                    this.read_history(cx);
+                } else if delta.y < gpui_kit::px(0.) && !this.history.is_empty() {
+                    this.history.clear();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(status)
+                    .child(precision)
+                    .when(screen.is_some(), |bar| bar.child(role))
+                    .when(alive && self.connected && !controlling, |bar| {
+                        bar.child(
+                            Button::new("next-take-control")
+                                .ghost()
+                                .xsmall()
+                                .label(t(L10nKey::PaneTakeControl))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send(Command::TakeControl, cx);
+                                    window.focus(&this.focus, cx);
+                                })),
+                        )
+                    })
+                    .when(
+                        alive && controlling && self.route.supports_handover(),
+                        |bar| {
+                            bar.child(
+                                Button::new("next-handover")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(message("Hand over runtime", "交接运行时"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send(Command::Handover, cx);
+                                    })),
+                            )
+                        },
+                    )
+                    .child(
+                        Button::new("next-history")
+                            .ghost()
+                            .xsmall()
+                            .label(message("Earlier history", "更早的历史"))
+                            .on_click(cx.listener(|this, _, _, cx| this.read_history(cx))),
+                    )
+                    .when(viewing_history, |bar| {
+                        bar.child(
+                            Button::new("next-live")
+                                .ghost()
+                                .xsmall()
+                                .label(message("Return to live", "返回实时画面"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.history.clear();
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when_some(self.error.clone(), |view, error| {
+                view.child(div().px_2().text_sm().text_color(theme.danger).child(error))
+            })
+            .child(grid)
+    }
+}
+
+pub(crate) fn launch(
+    cwd: Option<PathBuf>,
+    shell: Option<(String, Vec<String>)>,
+) -> anyhow::Result<Launch> {
+    let (program, args) = shell.unwrap_or_else(|| {
+        let program = if cfg!(windows) {
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+        } else {
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+        };
+        (program, Vec::new())
+    });
+    let cwd = cwd
+        .map(|path| {
+            path.into_os_string().into_string().map_err(|_| {
+                anyhow::anyhow!("The terminal directory cannot be represented as UTF-8")
+            })
+        })
+        .transpose()?;
+    Ok(Launch {
+        argv: std::iter::once(program).chain(args).collect(),
+        cwd,
+        size: INITIAL_SIZE,
+    })
+}
