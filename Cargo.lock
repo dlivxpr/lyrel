@@ -6701,13 +6701,16 @@ dependencies = [
  "libc",
  "lyrel-client",
  "lyrel-protocol",
+ "lyrel-sftp",
  "lyrel-wire",
  "rio-vt",
+ "russh",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "subtle",
  "tempfile",
+ "tokio",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6728,6 +6731,18 @@ dependencies = [
  "sysinfo 0.40.4",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-sftp"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "lyrel-protocol",
+ "russh-sftp",
+ "sha2 0.11.1",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

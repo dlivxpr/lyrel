@@ -1,32 +1,90 @@
 //! The independently built Next terminal client.
 
 use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
-use anyhow::{Result, bail};
-use lyrel_wire::io::{Endpoint, PUBLIC, Wire};
+use anyhow::{Context, Result, bail};
+use lyrel_wire::io::{DrainingEndpoint, Endpoint, DRAINING_ENDPOINT, PUBLIC, Wire};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, Row, Screen, Size, Style, Terminal,
+    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Row, Screen, Size,
+    Style, Terminal,
 };
 
 pub struct Client {
     wire: Wire,
     screen: Option<Screen>,
     rows: Vec<Row>,
+    drain: Option<std::path::PathBuf>,
+    _tunnel: Option<Tunnel>,
+}
+
+struct Tunnel(Child);
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn dial(endpoint: &Endpoint) -> Result<Wire> {
+    endpoint.connect(CLIENT_VERSION, PUBLIC).context("Runtime endpoint unavailable, unauthenticated, or incompatible")
+}
+
+fn managed_tunnel(runtime: &Path, spec: &ManagedSsh) -> Result<(Wire, Tunnel)> {
+    let child = Command::new(runtime).arg("--managed-ssh")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
+        .context("launching the managed SSH transport")?;
+    let mut tunnel = Tunnel(child);
+    let mut input = tunnel.0.stdin.take().context("missing managed SSH transport input")?;
+    serde_json::to_writer(&mut input, spec)?;
+    input.flush()?;
+    drop(input);
+    let mut output = BufReader::new(tunnel.0.stdout.take().context("missing managed SSH transport output")?);
+    let mut line = Vec::new();
+    output.read_until(b'\n', &mut line)?;
+    let endpoint: Endpoint = serde_json::from_slice(&line).context("managed Runtime endpoint unavailable or incompatible")?;
+    Ok((dial(&endpoint)?, tunnel))
 }
 
 impl Client {
     pub fn connect(state: &Path) -> Result<Self> {
-        let wire = Endpoint::runtime(state)?.connect(CLIENT_VERSION, PUBLIC)?;
         Ok(Self {
-            wire,
+            wire: dial(&Endpoint::runtime(state)?)?,
             screen: None,
             rows: Vec::new(),
+            drain: Some(state.join(DRAINING_ENDPOINT)),
+            _tunnel: None,
         })
+    }
+
+    pub fn connect_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Self> {
+        let (wire, tunnel) = managed_tunnel(runtime, spec)?;
+        Ok(Self { wire, screen: None, rows: Vec::new(), drain: None, _tunnel: Some(tunnel) })
+    }
+
+    /// Begin a write without waiting for its reply. A user can reconnect and
+    /// reconcile this ID if the connection ends before the confirmation.
+    pub fn begin_save(&mut self, id: impl Into<lyrel_wire::file::OperationId>, target: lyrel_wire::file::Target, baseline: lyrel_wire::file::Baseline, bytes: Vec<u8>) -> Result<()> {
+        self.wire.send(&ClientRequest::File(lyrel_wire::file::Request::Save { id: id.into(), target, baseline, bytes }))?;
+        Ok(())
+    }
+
+    pub fn finish_save(&mut self) -> Result<lyrel_wire::file::Reply> {
+        match self.receive()? {
+            ClientResponse::File(reply) => Ok(reply),
+            _ => bail!("unexpected document writer reply"),
+        }
     }
 
     pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
         self.wire.send(&request)?;
+        self.receive()
+    }
+
+    fn receive(&mut self) -> Result<ClientResponse> {
         let response = self.wire.recv()?;
         match response {
             ClientResponse::Error { code, message } => bail!("{code}: {message}"),
@@ -35,6 +93,16 @@ impl Client {
     }
 
     pub fn attach(&mut self, terminal: Terminal, viewport: Size) -> Result<()> {
+        if let Some(path) = &self.drain {
+            let endpoint = match std::fs::read(path) {
+                Ok(bytes) => Some(serde_json::from_slice::<DrainingEndpoint>(&bytes)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(endpoint) = endpoint.filter(|owner| owner.terminals.contains(&terminal)) {
+                self.wire = dial(&endpoint.endpoint).context("bare SSH terminal disconnected from its original Runtime")?;
+            }
+        }
         let response = self.request(ClientRequest::Attach { terminal, viewport })?;
         self.accept(response)
     }

@@ -32,11 +32,31 @@ pub struct Launch {
     pub size: Size,
 }
 
+/// Local key and trust store paths are supplied by the connecting workstation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHost {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub identity: std::path::PathBuf,
+    pub known_hosts: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedSsh {
+    pub host: SshHost,
+    pub runtime: String,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Process {
     Running { pid: u32 },
     Exited { pid: u32, code: u32 },
     HolderLost { last_pid: u32 },
+    /// An SSH channel has no trustworthy process ID in the SSH protocol.
+    SshConnected,
+    SshDisconnected { exit_code: Option<u32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +150,10 @@ pub enum ClientRequest {
     Close,
     Handover,
     Shutdown,
+    OpenSsh { host: SshHost, launch: Launch },
+    DrainingTerminals,
+    DisconnectDraining { terminals: Vec<Terminal> },
+    File(crate::file::Request),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +170,8 @@ pub enum ClientResponse {
     Transferred {
         target: Uuid,
     },
+    UpdateBlocked { terminals: Vec<Terminal> },
+    File(crate::file::Reply),
     Error {
         code: String,
         message: String,

@@ -8,6 +8,7 @@ publish = false
 anyhow.workspace = true
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-sftp = { path = "../lyrel-sftp" }
 rio-vt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,6 +17,8 @@ tempfile = "3"
 sha2 = "0.11.1"
 base64 = "0.22"
 subtle = "2"
+russh = "=0.65.1"
+tokio = { version = "1.53.3", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

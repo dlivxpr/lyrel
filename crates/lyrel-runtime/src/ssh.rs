@@ -1,0 +1,155 @@
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use lyrel_wire::io::Endpoint;
+use lyrel_wire::terminal::{Launch, ManagedSsh, SshHost};
+use russh::{Channel, ChannelMsg, client, keys};
+use tokio::net::TcpListener;
+
+pub(crate) struct Verify(SshHost);
+
+impl client::Handler for Verify {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(&mut self, presented: &keys::PublicKeyOrCertificate) -> Result<bool> {
+        let keys::PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            return Ok(false);
+        };
+        let host = &self.0;
+        keys::known_hosts::check_known_hosts_path(&host.host, host.port, key, &host.known_hosts)
+            .context("SSH host key did not match the pinned known_hosts entry")
+    }
+}
+
+pub(crate) fn reactor() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?)
+}
+
+pub(crate) async fn connect(host: SshHost) -> Result<client::Handle<Verify>> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let address = (host.host.clone(), host.port);
+        let user = host.user.clone();
+        let key = keys::load_secret_key(&host.identity, None).context("reading SSH identity")?;
+        let config = client::Config {
+            keepalive_interval: Some(Duration::from_secs(10)),
+            keepalive_max: 3,
+            ..Default::default()
+        };
+        let mut session = client::connect(Arc::new(config), address, Verify(host))
+            .await
+            .context("SSH connection or pinned host verification failed")?;
+        let hash = session.best_supported_rsa_hash().await?.flatten();
+        let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        if !session.authenticate_publickey(user, key).await?.success() {
+            bail!("SSH public-key authentication refused");
+        }
+        Ok(session)
+    })
+    .await
+    .context("SSH connection timed out")?
+}
+
+pub(crate) fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(crate) async fn accepted(channel: &mut Channel<client::Msg>, operation: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                Some(message) => bail!("SSH server did not accept {operation}: {}", match message {
+                    ChannelMsg::Failure => "refused",
+                    ChannelMsg::Eof | ChannelMsg::Close => "channel closed",
+                    _ => "unexpected channel message",
+                }),
+                None => bail!("SSH channel closed before confirming {operation}"),
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("SSH server did not confirm {operation}"))?
+}
+
+pub(crate) async fn open_terminal(
+    session: &client::Handle<Verify>,
+    launch: Launch,
+) -> Result<Channel<client::Msg>> {
+    let mut channel = session.channel_open_session().await?;
+    channel.request_pty(true, "xterm-256color", u32::from(launch.size.cols), u32::from(launch.size.rows), 0, 0, &[]).await?;
+    accepted(&mut channel, "terminal allocation").await?;
+    if launch.argv.is_empty() && launch.cwd.is_none() {
+        channel.request_shell(true).await?;
+    } else {
+        let mut command = String::new();
+        if let Some(dir) = launch.cwd {
+            command.push_str(&format!("cd {} && ", quote(&dir)));
+        }
+        if launch.argv.is_empty() {
+            command.push_str("exec \"${SHELL:-/bin/sh}\" -l");
+        } else {
+            command.push_str("exec ");
+            command.push_str(&launch.argv.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" "));
+        }
+        channel.exec(true, command).await?;
+    }
+    accepted(&mut channel, "terminal startup").await?;
+    Ok(channel)
+}
+
+pub(crate) fn endpoint(state: &Path) -> Result<()> {
+    let endpoint = Endpoint::runtime(state).context("managed Runtime unavailable")?;
+    serde_json::to_writer(io::stdout().lock(), &endpoint)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn managed(spec: ManagedSsh) -> Result<()> {
+    reactor()?.block_on(async {
+        let session = connect(spec.host).await?;
+        let mut lookup = session.channel_open_session().await?;
+        lookup.exec(true, format!("{} {} --endpoint", quote(&spec.runtime), quote(&spec.state))).await?;
+        accepted(&mut lookup, "managed endpoint discovery").await?;
+        let mut output = Vec::new();
+        let mut code = None;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(event) = lookup.wait().await {
+                match event {
+                    ChannelMsg::Data { data } if output.len() + data.len() <= 4096 => output.extend_from_slice(&data),
+                    ChannelMsg::Data { .. } => bail!("invalid managed Runtime endpoint record"),
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }).await.context("managed Runtime endpoint discovery timed out")??;
+        if code != Some(0) {
+            bail!("managed Runtime endpoint is unavailable or incompatible");
+        }
+        let mut endpoint: Endpoint = serde_json::from_slice(&output).context("incompatible managed Runtime endpoint record")?;
+        if endpoint.address.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            bail!("managed Runtime did not advertise a loopback endpoint");
+        }
+        let remote_port = endpoint.address.port();
+        let forwarded = session.channel_open_direct_tcpip("127.0.0.1", u32::from(remote_port), "127.0.0.1", 0).await
+            .context("managed Runtime endpoint is unreachable")?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        endpoint.address = listener.local_addr()?;
+        {
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(&mut out, &endpoint)?;
+            writeln!(out)?;
+            out.flush()?;
+        }
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        let mut stream = forwarded.into_stream();
+        tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
+        Ok(())
+    })
+}

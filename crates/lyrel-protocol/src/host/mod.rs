@@ -378,6 +378,18 @@ impl DocumentVersion {
             sha256: Sha256::digest(bytes).into(),
         }
     }
+
+    pub fn from_digest(len: u64, sha256: [u8; 32]) -> Self {
+        Self { len, sha256 }
+    }
+
+    pub fn byte_len(self) -> u64 {
+        self.len
+    }
+
+    pub fn digest(self) -> [u8; 32] {
+        self.sha256
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

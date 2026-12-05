@@ -127,6 +127,7 @@ impl Local {
         local.entry.pid = match local.process {
             Process::Running { pid } | Process::Exited { pid, .. } => pid,
             Process::HolderLost { .. } => bail!("Holder exited during launch"),
+            Process::SshConnected | Process::SshDisconnected { .. } => bail!("Holder returned an SSH channel status"),
         };
         Ok(local)
     }
@@ -235,6 +236,7 @@ impl Local {
             let pid = match evidence.process {
                 Process::Running { pid } | Process::Exited { pid, .. } => pid,
                 Process::HolderLost { last_pid } => last_pid,
+                Process::SshConnected | Process::SshDisconnected { .. } => bail!("Holder returned an SSH channel status"),
             };
             let changed = !events.is_empty();
             for event in events {
