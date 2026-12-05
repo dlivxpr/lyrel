@@ -140,18 +140,24 @@ impl LyrelApp {
             &view,
             window,
             |app, view, change: &next_terminal::SleepChanged, window, cx| {
-                let Some(index) = app.tabs.iter().position(|tab| tab.contains_leaf(view.entity_id())) else {
+                let Some(index) = app
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.contains_leaf(view.entity_id()))
+                else {
                     return;
                 };
                 app.tabs[index].next_asleep = change.0;
-                if change.0 && index == app.tabs.active_index()
+                if change.0
+                    && index == app.tabs.active_index()
                     && let Some(next) = app.tabs.awake_besides(index)
                 {
                     app.activate(next, window, cx);
                 }
                 cx.notify();
             },
-        ).detach();
+        )
+        .detach();
         PaneSlot::Next(view)
     }
 
@@ -164,14 +170,30 @@ impl LyrelApp {
     ) {
         let view = tab.next_terminal().expect("Next terminal tab").entity_id();
         let when = std::time::Instant::now();
-        self.session.next_closed.push(PendingNextClose { workspace: self.workspace, position, tab, when });
+        self.session.next_closed.push(PendingNextClose {
+            workspace: self.workspace,
+            position,
+            tab,
+            when,
+        });
         cx.spawn_in(window, async move |app, cx| {
-            cx.background_executor().timer(lyrel_core::core::machine::PENDING_CLOSE_TTL).await;
+            cx.background_executor()
+                .timer(lyrel_core::core::machine::PENDING_CLOSE_TTL)
+                .await;
             let _ = app.update_in(cx, |app, window, cx| {
-                let Some(record) = app.session.next_closed.iter().find(|r| {
-                    r.when == when && r.tab.contains_leaf(view)
-                }) else { return };
-                let terminal = record.tab.next_terminal().cloned().expect("Next terminal tab");
+                let Some(record) = app
+                    .session
+                    .next_closed
+                    .iter()
+                    .find(|r| r.when == when && r.tab.contains_leaf(view))
+                else {
+                    return;
+                };
+                let terminal = record
+                    .tab
+                    .next_terminal()
+                    .cloned()
+                    .expect("Next terminal tab");
                 if !terminal.update(cx, |terminal, cx| terminal.close_is_pending(cx))
                     && let Some(record) = app.take_closed_next(view)
                     && record.workspace == app.workspace
@@ -180,11 +202,16 @@ impl LyrelApp {
                     app.close_next_terminal(terminal, window, cx);
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn take_closed_next(&mut self, view: gpui_kit::EntityId) -> Option<PendingNextClose> {
-        let index = self.session.next_closed.iter().position(|record| record.tab.contains_leaf(view))?;
+        let index = self
+            .session
+            .next_closed
+            .iter()
+            .position(|record| record.tab.contains_leaf(view))?;
         Some(self.session.next_closed.remove(index))
     }
 
@@ -192,10 +219,17 @@ impl LyrelApp {
         let Some(index) = self.session.next_closed.iter().rposition(|record| {
             record.workspace == self.workspace
                 && record.when.elapsed() < lyrel_core::core::machine::PENDING_CLOSE_TTL
-                && self.session.legacy_close.is_none_or(|legacy| legacy <= record.when)
-        }) else { return false };
+                && self
+                    .session
+                    .legacy_close
+                    .is_none_or(|legacy| legacy <= record.when)
+        }) else {
+            return false;
+        };
         let PendingNextClose { tab, position, .. } = self.session.next_closed.remove(index);
-        let terminal = tab.next_terminal().and_then(|view| view.read(cx).identity());
+        let terminal = tab
+            .next_terminal()
+            .and_then(|view| view.read(cx).identity());
         let position = position.min(self.tabs.len());
         self.remember_active_pane(window, cx);
         self.maximized = None;
@@ -262,7 +296,13 @@ impl LyrelApp {
         let attached = self
             .tabs
             .iter()
-            .chain(self.session.next_closed.iter().filter(|record| record.workspace == self.workspace).map(|record| &record.tab))
+            .chain(
+                self.session
+                    .next_closed
+                    .iter()
+                    .filter(|record| record.workspace == self.workspace)
+                    .map(|record| &record.tab),
+            )
             .flat_map(|tab| tab.pane.leaves())
             .filter_map(|slot| match slot {
                 PaneSlot::Next(view) => view.read(cx).identity(),
@@ -281,7 +321,10 @@ impl LyrelApp {
             }
             let shell = match route {
                 Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
-                Route::Local => cx.global::<Config>().shell.as_ref()
+                Route::Local => cx
+                    .global::<Config>()
+                    .shell
+                    .as_ref()
                     .map(|shell| (shell.program.clone(), shell.args.clone())),
                 Route::Bare(_) => None,
             };

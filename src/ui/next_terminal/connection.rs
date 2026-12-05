@@ -31,12 +31,7 @@ impl Route {
         cfg!(windows) && matches!(self, Self::Local)
     }
 
-
-    fn connect(
-        &self,
-        after_transfer: bool,
-        managed: &mut Option<ManagedSsh>,
-    ) -> Result<Client> {
+    fn connect(&self, after_transfer: bool, managed: &mut Option<ManagedSsh>) -> Result<Client> {
         let state = lyrel_core::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
@@ -52,7 +47,11 @@ impl Route {
                     let ack = crate::daemon::router::negotiate(&mut stream, &header)
                         .context("Preparing the managed terminal Runtime")?;
                     let (runtime, state) = ack.runtime()?;
-                    *managed = Some(ManagedSsh { host: host.clone(), runtime, state });
+                    *managed = Some(ManagedSsh {
+                        host: host.clone(),
+                        runtime,
+                        state,
+                    });
                 }
                 let (runtime, _) = helpers(&state)?;
                 Client::connect_managed(&runtime, managed.as_ref().unwrap())
@@ -180,7 +179,10 @@ fn serve(
                     Command::Close => ClientRequest::Close,
                     Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
                     Command::Wake => ClientRequest::Wake {
-                        terminal: client.screen().context("attach the hibernated terminal first")?.terminal,
+                        terminal: client
+                            .screen()
+                            .context("attach the hibernated terminal first")?
+                            .terminal,
                     },
                 };
                 match client.request(request) {
@@ -234,16 +236,19 @@ fn serve(
             if let Some(Command::Resize(next)) = command {
                 size = next;
             }
-            match route.connect(false, &mut managed).or_else(|error| {
-                if matches!(route, Route::Managed { .. }) {
-                    route.connect(true, &mut managed)
-                } else {
-                    Err(error)
-                }
-            }).and_then(|mut client| {
-                client.attach(terminal, size)?;
-                Ok(client)
-            }) {
+            match route
+                .connect(false, &mut managed)
+                .or_else(|error| {
+                    if matches!(route, Route::Managed { .. }) {
+                        route.connect(true, &mut managed)
+                    } else {
+                        Err(error)
+                    }
+                })
+                .and_then(|mut client| {
+                    client.attach(terminal, size)?;
+                    Ok(client)
+                }) {
                 Ok(mut client) => {
                     updates.send_blocking(Event::Reconnected)?;
                     publish(&mut client, updates, &mut previous)?;

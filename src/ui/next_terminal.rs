@@ -133,7 +133,10 @@ impl NextTerminal {
                     cx.emit(Opened(screen.terminal));
                 }
                 self.connected = true;
-                let was_hibernated = self.live.as_ref().is_some_and(|(screen, _)| screen.hibernated);
+                let was_hibernated = self
+                    .live
+                    .as_ref()
+                    .is_some_and(|(screen, _)| screen.hibernated);
                 if screen.hibernated != was_hibernated {
                     self.history = Arc::from([]);
                     self.history_pending = false;
@@ -221,12 +224,19 @@ impl NextTerminal {
     }
 
     pub(crate) fn can_hibernate(&self) -> bool {
-        !matches!(self.route, Route::Bare(_)) && self.recipe.is_some() && self.controller()
-            && self.live.as_ref().is_some_and(|(screen, _)| matches!(screen.process, Process::Running { .. }))
+        !matches!(self.route, Route::Bare(_))
+            && self.recipe.is_some()
+            && self.controller()
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|(screen, _)| matches!(screen.process, Process::Running { .. }))
     }
 
     pub(crate) fn hibernate(&mut self, cx: &mut Context<Self>) {
-        if self.can_hibernate() && let Some(mut recipe) = self.recipe.clone() {
+        if self.can_hibernate()
+            && let Some(mut recipe) = self.recipe.clone()
+        {
             recipe.size = self.size;
             self.send(Command::Hibernate(recipe), cx);
         }
@@ -289,21 +299,25 @@ impl Render for NextTerminal {
             |screen| {
                 let process = if screen.hibernated {
                     message("Hibernated", "已休眠")
-                } else { match screen.process {
-                    Process::Running { pid } => message(
-                        &format!("Running · PID {pid}"),
-                        &format!("运行中 · PID {pid}"),
-                    ),
-                    Process::Exited { code, .. } => message(
-                        &format!("Exited · code {code}"),
-                        &format!("已退出 · 状态码 {code}"),
-                    ),
-                    Process::HolderLost { .. } => {
-                        message("Holder unavailable", "终端进程持有者不可用")
+                } else {
+                    match screen.process {
+                        Process::Running { pid } => message(
+                            &format!("Running · PID {pid}"),
+                            &format!("运行中 · PID {pid}"),
+                        ),
+                        Process::Exited { code, .. } => message(
+                            &format!("Exited · code {code}"),
+                            &format!("已退出 · 状态码 {code}"),
+                        ),
+                        Process::HolderLost { .. } => {
+                            message("Holder unavailable", "终端进程持有者不可用")
+                        }
+                        Process::SshConnected => message("SSH connected", "SSH 已连接"),
+                        Process::SshDisconnected { .. } => {
+                            message("SSH disconnected", "SSH 已断开")
+                        }
                     }
-                    Process::SshConnected => message("SSH connected", "SSH 已连接"),
-                    Process::SshDisconnected { .. } => message("SSH disconnected", "SSH 已断开"),
-                }};
+                };
                 let precision = match &screen.precision {
                     Precision::Exact => message("Exact screen", "画面精确"),
                     Precision::Inexact { reason, .. } => message(
@@ -465,23 +479,22 @@ impl Render for NextTerminal {
                                 .ghost()
                                 .xsmall()
                                 .label(message("Wake terminal", "唤醒终端"))
-                                .on_click(cx.listener(|this, _, _, cx| { this.wake(cx); })),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.wake(cx);
+                                })),
                         )
                     })
-                    .when(
-                        alive && controlling,
-                        |bar| {
-                            bar.child(
-                                Button::new("next-handover")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(message("Hand over runtime", "交接运行时"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send(Command::Handover, cx);
-                                    })),
-                            )
-                        },
-                    )
+                    .when(alive && controlling, |bar| {
+                        bar.child(
+                            Button::new("next-handover")
+                                .ghost()
+                                .xsmall()
+                                .label(message("Hand over runtime", "交接运行时"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send(Command::Handover, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("next-history")
                             .ghost()

@@ -1499,7 +1499,9 @@ fn pump_tick(cx: &mut gpui_kit::App) -> bool {
             && let Some(pending) = remote_connect::take_next_pending_install(host)
         {
             let _ = handle.update(cx, |_, window, cx| {
-                app.update(cx, |app, cx| app.prompt_install_consent(pending, window, cx));
+                app.update(cx, |app, cx| {
+                    app.prompt_install_consent(pending, window, cx)
+                });
             });
         }
         let live =

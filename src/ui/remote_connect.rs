@@ -401,7 +401,9 @@ fn is_next_install(request: &InstallRequest) -> bool {
 fn take_install_matching(matches: impl Fn(&InstallRequest) -> bool) -> Option<PendingInstall> {
     let mut mailbox = MAILBOX.lock().ok()?;
     mailbox.retain(|pending| pending.deadline > std::time::Instant::now());
-    let index = mailbox.iter().position(|pending| matches(&pending.request))?;
+    let index = mailbox
+        .iter()
+        .position(|pending| matches(&pending.request))?;
     Some(mailbox.remove(index))
 }
 

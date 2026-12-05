@@ -285,7 +285,9 @@ pub enum ClientRequest {
     Interrupt,
     Close,
     Hibernate(Launch),
-    Wake { terminal: Terminal },
+    Wake {
+        terminal: Terminal,
+    },
     Handover,
     HandoverWithExceptions {
         accept: Vec<RecoveryIssue>,

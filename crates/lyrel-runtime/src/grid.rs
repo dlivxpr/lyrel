@@ -309,7 +309,12 @@ impl Grid {
                 row.anchor = anchor;
                 row
             } else {
-                self.row(-((end - anchor) as i32), index as u16, anchor, self.size.cols)
+                self.row(
+                    -((end - anchor) as i32),
+                    index as u16,
+                    anchor,
+                    self.size.cols,
+                )
             }
         })
     }
@@ -317,7 +322,9 @@ impl Grid {
     pub(crate) fn hibernation_rows(&self) -> Vec<Row> {
         let history = self.history();
         let first = history.first.max(history.end.saturating_sub(2048));
-        self.history_rows(first..history.end).chain(self.rows(self.size)).collect()
+        self.history_rows(first..history.end)
+            .chain(self.rows(self.size))
+            .collect()
     }
 
     pub(crate) fn restore_history(&mut self, rows: Vec<Row>) {

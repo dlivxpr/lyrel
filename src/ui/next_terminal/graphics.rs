@@ -105,7 +105,11 @@ impl Graphics {
             };
             let [x, y, width, height] = placement.source;
             let crop_extent = |requested: u32, available: u32| {
-                if requested == 0 { available } else { requested.min(available) }
+                if requested == 0 {
+                    available
+                } else {
+                    requested.min(available)
+                }
             };
             let width = crop_extent(width, image.width.saturating_sub(x));
             let height = crop_extent(height, image.height.saturating_sub(y));

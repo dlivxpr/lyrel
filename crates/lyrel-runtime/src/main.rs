@@ -63,7 +63,12 @@ impl Runtime {
         }
     }
 
-    fn open(&self, launch: Option<Launch>, disk_history: bool, history: Option<Terminal>) -> Result<Terminal> {
+    fn open(
+        &self,
+        launch: Option<Launch>,
+        disk_history: bool,
+        history: Option<Terminal>,
+    ) -> Result<Terminal> {
         let _preparation = self
             .preparing
             .try_lock()
@@ -79,7 +84,11 @@ impl Runtime {
             }
             let record = load_hibernation(&self.root, source)?
                 .context("hibernated terminal history is missing")?;
-            if let Some(next) = catalog.entries.iter().find(|entry| entry.hibernated_from == Some(source)) {
+            if let Some(next) = catalog
+                .entries
+                .iter()
+                .find(|entry| entry.hibernated_from == Some(source))
+            {
                 return Ok(next.terminal);
             }
             Some((source, record))
@@ -217,10 +226,15 @@ impl Runtime {
                 });
             }
             ClientRequest::Wake { terminal } => {
-                if view.as_ref().is_none_or(|attached| attached.terminal != terminal) {
+                if view
+                    .as_ref()
+                    .is_none_or(|attached| attached.terminal != terminal)
+                {
                     bail!("attach the hibernated terminal first");
                 }
-                return self.open(None, false, Some(terminal)).map(ClientResponse::Opened);
+                return self
+                    .open(None, false, Some(terminal))
+                    .map(ClientResponse::Opened);
             }
             ClientRequest::OpenSsh { host, launch } => {
                 return Ok(match self.open_bare(host, launch) {
@@ -276,9 +290,19 @@ impl Runtime {
                 }
                 // A workspace attachment names the original terminal. Each explicit
                 // wake adds a fresh generation without changing that layout block.
-                let terminal = self.catalog.lock().unwrap().entries.iter().fold(terminal, |current, entry| {
-                    if entry.hibernated_from == Some(current) { entry.terminal } else { current }
-                });
+                let terminal =
+                    self.catalog
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .fold(terminal, |current, entry| {
+                            if entry.hibernated_from == Some(current) {
+                                entry.terminal
+                            } else {
+                                current
+                            }
+                        });
                 let new = self.terminal(terminal)?;
                 self.release(id, view.as_ref());
                 let mut attached = View {
@@ -351,7 +375,9 @@ impl Runtime {
             ClientRequest::Interrupt if controller => {
                 written(terminal.rpc(Request::Interrupt { writer })?)
             }
-            ClientRequest::Hibernate(launch) if controller && matches!(terminal.process, Process::Running { .. }) => {
+            ClientRequest::Hibernate(launch)
+                if controller && matches!(terminal.process, Process::Running { .. }) =>
+            {
                 validate_launch(&launch)?;
                 let _preparation = self.preparing.try_lock().map_err(|_| {
                     anyhow::anyhow!("cancel the group transfer before hibernating a participant")
@@ -374,12 +400,13 @@ impl Runtime {
                 terminal.lost();
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close | ClientRequest::Hibernate(_) => {
-                Ok(Self::error(
-                    "ReadOnly",
-                    "take control before sending terminal input, signals, or closing the terminal",
-                ))
-            }
+            ClientRequest::Input(_)
+            | ClientRequest::Interrupt
+            | ClientRequest::Close
+            | ClientRequest::Hibernate(_) => Ok(Self::error(
+                "ReadOnly",
+                "take control before sending terminal input, signals, or closing the terminal",
+            )),
             _ => unreachable!("handled connection requests"),
         }
     }

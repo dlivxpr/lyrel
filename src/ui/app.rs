@@ -4467,8 +4467,10 @@ impl LyrelApp {
             })
             .collect::<Vec<_>>();
         let retain_next = !mode.terminate_now() && self.tabs[index].next_terminal().is_some();
-        if !retain_next && next.iter()
-            .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
+        if !retain_next
+            && next
+                .iter()
+                .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
         {
             return;
         }
@@ -4506,9 +4508,11 @@ impl LyrelApp {
             self.session.note_legacy_close();
             crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
         }
-        let pending = next.is_empty() && !mode.terminate_now()
+        let pending = next.is_empty()
+            && !mode.terminate_now()
             && crate::ui::tree_sync::retains_pending_tab(cx, self.workspace, closing);
-        let remembered = next.is_empty() && !mode.terminate_now()
+        let remembered = next.is_empty()
+            && !mode.terminate_now()
             && (pending || crate::ui::tree_sync::remembers_closed_tab(cx, self.workspace, closing));
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
