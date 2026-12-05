@@ -6,6 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use lyrel_wire::terminal::{Launch, Size};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 #[cfg(windows)]
 #[path = "../../lyrel-core/src/daemon/conpty.rs"]
@@ -24,6 +26,55 @@ pub(crate) struct Native {
     pub(crate) writer: Input,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(unix)]
+struct UnixReader(std::fs::File);
+
+#[cfg(unix)]
+impl UnixReader {
+    fn new(master: &dyn MasterPty) -> Result<Self> {
+        let fd = master
+            .as_raw_fd()
+            .context("native PTY file descriptor unavailable")?;
+        // SAFETY: master owns fd throughout this call, and the duplicate owns
+        // its own descriptor. Status flags are shared with the writer.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let raw = fd.as_raw_fd();
+        // SAFETY: raw belongs to the live duplicate.
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        Ok(Self(fd.into()))
+    }
+}
+
+#[cfg(unix)]
+impl Read for UnixReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Darwin's PTY writer can wait for each small output batch
+                    // to drain. Wake as soon as the master is readable.
+                    let mut descriptor = libc::pollfd {
+                        fd: self.0.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: descriptor is initialized and valid for this call.
+                    if unsafe { libc::poll(&mut descriptor, 1, -1) } < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
+                result => return result,
+            }
+        }
+    }
 }
 
 pub(crate) fn pty_size(size: Size) -> PtySize {
@@ -58,24 +109,12 @@ pub(crate) fn start(
     let pty = portable_pty::native_pty_system()
         .openpty(pty_size(launch.size))
         .context("opening platform PTY")?;
+    #[cfg(unix)]
+    let reader = Box::new(UnixReader::new(&*pty.master)?);
+    #[cfg(windows)]
     let reader = pty.master.try_clone_reader()?;
     let writer = pty.master.take_writer()?;
     let writer = Input::start(writer)?;
-    #[cfg(unix)]
-    {
-        let fd = pty
-            .master
-            .as_raw_fd()
-            .context("native PTY file descriptor unavailable")?;
-        // SAFETY: fd is borrowed from the live PTY master. The output worker
-        // handles EAGAIN from the file description shared with the writer.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-    }
     let child = pty
         .slave
         .spawn_command(command)
