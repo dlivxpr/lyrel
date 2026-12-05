@@ -326,22 +326,22 @@ impl PendingInstall {
 
 static MAILBOX: Mutex<Vec<PendingInstall>> = Mutex::new(Vec::new());
 
+pub(super) fn enqueue_install(request: InstallRequest) -> Option<std::sync::mpsc::Receiver<InstallDecision>> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    MAILBOX.lock().ok()?.push(PendingInstall {
+        request,
+        reply,
+        deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
+    });
+    Some(result)
+}
+
 pub struct GuiInstallConfirm;
 
 impl InstallConfirm for GuiInstallConfirm {
     fn confirm(&self, request: &InstallRequest) -> InstallDecision {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        {
-            let Ok(mut mailbox) = MAILBOX.lock() else {
-                return InstallDecision::Decline;
-            };
-            mailbox.push(PendingInstall {
-                request: request.clone(),
-                reply: tx,
-                deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
-            });
-        }
-        rx.recv_timeout(CONSENT_TIMEOUT)
+        enqueue_install(request.clone())
+            .and_then(|result| result.recv_timeout(CONSENT_TIMEOUT).ok())
             .unwrap_or(InstallDecision::Decline)
     }
 }
