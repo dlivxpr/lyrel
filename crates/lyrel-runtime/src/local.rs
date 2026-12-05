@@ -658,6 +658,8 @@ impl Local {
     pub(crate) fn mark_hibernated(&mut self) {
         self.closed = true;
         self.hibernated = true;
+        self.holder_memory_lost = false;
+        self.retained_output = None;
         self.controller = None;
         self.process = Process::Exited { pid: self.entry.pid, code: 0 };
         self.rev += 1;

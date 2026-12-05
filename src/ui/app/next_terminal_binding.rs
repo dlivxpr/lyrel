@@ -279,10 +279,16 @@ impl LyrelApp {
             if terminal.id != id || attached.contains(&terminal) {
                 continue;
             }
+            let shell = match route {
+                Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
+                Route::Local => cx.global::<Config>().shell.as_ref()
+                    .map(|shell| (shell.program.clone(), shell.args.clone())),
+                Route::Bare(_) => None,
+            };
             let view = cx.new(|cx| {
                 NextTerminal::new(
                     route.clone(),
-                    next_terminal::launch(None, None),
+                    next_terminal::launch(None, shell),
                     Some(terminal),
                     self.font_size,
                     cx,

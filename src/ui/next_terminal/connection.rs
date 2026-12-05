@@ -234,7 +234,13 @@ fn serve(
             if let Some(Command::Resize(next)) = command {
                 size = next;
             }
-            match route.connect(false, &mut managed).and_then(|mut client| {
+            match route.connect(false, &mut managed).or_else(|error| {
+                if matches!(route, Route::Managed { .. }) {
+                    route.connect(true, &mut managed)
+                } else {
+                    Err(error)
+                }
+            }).and_then(|mut client| {
                 client.attach(terminal, size)?;
                 Ok(client)
             }) {

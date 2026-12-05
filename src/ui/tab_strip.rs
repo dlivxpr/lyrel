@@ -1745,7 +1745,9 @@ impl LyrelApp {
                     let _ = app.update(cx, |this, cx| this.wake_tab(index, window, cx));
                 }
             }));
-        } else if crate::ui::tree_sync::can_hibernate_on(cx, this.workspace) {
+        } else if tab.is_some_and(|tab| tab.next_terminal().is_some())
+            || crate::ui::tree_sync::can_hibernate_on(cx, this.workspace)
+        {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::TabContextHibernate))
                     .action(Box::new(HibernateTab))

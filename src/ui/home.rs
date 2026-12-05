@@ -236,7 +236,11 @@ impl LyrelApp {
         let next_closed = crate::ui::tree_sync::newest_remembered_close(cx, self.workspace)
             .or_else(|| self.session.newest_closed().cloned());
         let closed_hint = next_closed.as_ref().and_then(closed_tab_label);
-        let nothing_to_reopen = next_closed.is_none();
+        let nothing_to_reopen = next_closed.is_none()
+            && !self.session.next_closed.iter().any(|record| {
+                record.workspace == self.workspace
+                    && record.when.elapsed() < lyrel_core::core::machine::PENDING_CLOSE_TTL
+            });
         // Rows on the sidebar's shape: no fill at rest, the window's hover
         // rung under the pointer, the chord in a faint cap at the far end.
         let hover = gpui_kit::rgb(cx.global::<lyrel_ui_base::presets::Surfaces>().window.hover);
