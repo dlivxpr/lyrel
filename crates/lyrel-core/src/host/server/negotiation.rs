@@ -32,6 +32,7 @@ pub(super) fn handshake<R: Read>(
         feature::READ_LINK.to_string(),
         feature::FILE_RANGE.to_string(),
         feature::FILE_WRITE.to_string(),
+        feature::DOCUMENT_WRITE.to_string(),
         feature::BULK_TRANSFER.to_string(),
         feature::HOST_COPY.to_string(),
         // The request is part of this server's control surface; a Host that
@@ -88,6 +89,7 @@ pub(super) fn handshake<R: Read>(
     }
     if services.machine.is_some() {
         features.push(feature::MACHINE_TREE.to_string());
+        features.push(feature::WORKBENCH_LAYOUT.to_string());
         features.push(feature::TAB_TRANSFER.to_string());
     }
     // A sleeping tab is a mark in the tree *and* stopped panes; a peer that can

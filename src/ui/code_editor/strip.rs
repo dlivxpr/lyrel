@@ -17,10 +17,9 @@ mod gpui_tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-    use lyrel_document::text::{EditorConfig, TextFormat};
 
     use super::super::nav::gpui_tests::open_rs;
-    use super::super::{BufferKind, test_host};
+    use super::super::test_host;
     use super::*;
     use crate::ui::app::test_window::harness_with_tabs;
     use lyrel_ui_base::actions::{
@@ -495,26 +494,14 @@ mod gpui_tests {
         let dir = test_host::canonical_tempdir();
         let host = test_host::FileHost::new(HostId(737));
         let path = dir.path().join("saved.rs");
+        std::fs::write(&path, b"fn main() {}\n").unwrap();
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         lyrel_ui_base::i18n::set_locale("en");
         app.update_in(&mut vcx, |app, window, cx| {
-            let tab = app.tabs[0].id();
-            let id = app.editor.update(cx, |editor, cx| {
-                editor.new_buffer(
-                    host.clone(),
-                    path.clone(),
-                    None,
-                    BufferKind::Text,
-                    "fn main() {}\n".into(),
-                    TextFormat::default(),
-                    EditorConfig::default(),
-                    lyrel_document::text::detect_indent("", "rust"),
-                    None,
-                    window,
-                    cx,
-                )
-            });
-            app.editor_show_in_tab(tab, id, true, window, cx);
+            app.editor_open_on_host(host.clone(), &path, window, cx);
+        });
+        wait_until(&mut vcx, |vcx| {
+            app.read_with(vcx, |app, cx| app.active_buffer(cx).is_some())
         });
         settle(&mut vcx);
         vcx.update(|window, cx| window.input("// edit", cx));

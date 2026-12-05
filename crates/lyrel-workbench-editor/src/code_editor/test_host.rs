@@ -197,6 +197,26 @@ impl FileHost {
     }
 }
 
+impl FileHost {
+    fn before_write(&self) -> io::Result<()> {
+        if self.fail_write.swap(false, Ordering::SeqCst) {
+            self.entered.store(true, Ordering::SeqCst);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected Host write failure",
+            ));
+        }
+        let gate = self.write_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            self.entered.store(true, Ordering::SeqCst);
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 impl Host for FileHost {
     fn id(&self) -> HostId {
         self.id
@@ -295,21 +315,17 @@ impl Host for FileHost {
         Ok(results)
     }
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
-        if self.fail_write.swap(false, Ordering::SeqCst) {
-            self.entered.store(true, Ordering::SeqCst);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected Host write failure",
-            ));
-        }
-        let gate = self.write_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            self.entered.store(true, Ordering::SeqCst);
-            gate.recv_timeout(Duration::from_secs(10))
-                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
-        }
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.before_write()?;
         self.inner.write_file(&self.path(p), bytes)
+    }
+    fn write_document(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        baseline: lyrel_core::host::WriteBaseline,
+    ) -> io::Result<lyrel_core::host::DocumentWrite> {
+        self.before_write()?;
+        self.inner.write_document(&self.path(path), bytes, baseline)
     }
     fn create_file_new(&self, p: &Path) -> io::Result<()> {
         self.inner.create_file_new(&self.path(p))

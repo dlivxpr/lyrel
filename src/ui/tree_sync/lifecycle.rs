@@ -603,6 +603,7 @@ fn apply_to_mirror(mirror: &mut WsMirror, delta: &LayoutDelta) -> bool {
         | LayoutDelta::WorkspaceRenamed { .. }
         | LayoutDelta::WorkspaceTouched { .. }
         | LayoutDelta::WorkspaceDeleted
+        | LayoutDelta::WorkbenchChanged
         | LayoutDelta::PaneFacts { .. } => true,
         LayoutDelta::ActiveTabChanged { tab } => {
             mirror.active = Some(*tab);

@@ -184,7 +184,20 @@ fn auto_save_does_not_overwrite_an_external_change_before_the_follow_up(cx: &mut
     });
     advance(&mut vcx, AUTO_SAVE_DELAY * 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"external change");
-    assert_eq!(host.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(host.writes.load(Ordering::SeqCst), 2);
+    app.read_with(&vcx, |app, cx| {
+        assert_eq!(
+            app.active_buffer(cx)
+                .unwrap()
+                .input
+                .text()
+                .unwrap()
+                .read(cx)
+                .text()
+                .to_string(),
+            "keep in editor"
+        );
+    });
     assert!(!vcx.has_pending_prompt());
 }
 

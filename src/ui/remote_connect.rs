@@ -139,7 +139,9 @@ pub fn connect_blocking(
 
     // This machine's desktop consumes agent previews from the remote server;
     // `gui` stays false because no GUI runs on that Host (#393).
-    let hello = ControlHello::host_rpc(new_session_token(), client_hostname()).with_preview();
+    let hello = ControlHello::host_rpc(new_session_token(), client_hostname())
+        .with_preview()
+        .with_workbench_client(workbench_client());
     let host = handshake(stream, &target.connection_key(), &hello).map_err(|e| {
         t_fmt(
             L10nKey::RemoteHostNotLyrel,
@@ -223,6 +225,11 @@ pub fn list_workspaces(host: &Arc<RemoteHost>) -> io::Result<Vec<RemoteWorkspace
 
 fn new_session_token() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+pub(crate) fn workbench_client() -> &'static str {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(new_session_token);
+    &TOKEN
 }
 
 pub(crate) fn client_hostname() -> String {

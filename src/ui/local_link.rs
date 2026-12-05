@@ -714,7 +714,8 @@ fn connect_blocking() -> std::io::Result<Arc<ControlClient>> {
     let hello = ControlHello::gui(
         uuid::Uuid::new_v4().to_string(),
         crate::ui::remote_connect::client_hostname(),
-    );
+    )
+    .with_workbench_client(crate::ui::remote_connect::workbench_client());
     let sink: lyrel_core::daemon::control::EventSink = Box::new(local_event_sink);
     #[cfg(unix)]
     let client = {

@@ -495,6 +495,8 @@ pub enum LayoutDelta {
     PaneFacts {
         pane: PaneRecord,
     },
+    /// Forwarded to control peers as the existing `LayoutResync` event.
+    WorkbenchChanged,
 }
 
 pub fn unix_now() -> u64 {
