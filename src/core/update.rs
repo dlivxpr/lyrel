@@ -1288,7 +1288,7 @@ pub(crate) fn retire_conpty() {
         return;
     };
     let install_dir = layout.directory();
-    let active = lyrel_core::conpty_files::runtime_directory(install_dir);
+    let active = lyrel_conpty::runtime_directory(install_dir);
     let runtime_root = active.parent().expect("versioned ConPTY directory");
     let Some(active_version) = version(&active) else {
         return;

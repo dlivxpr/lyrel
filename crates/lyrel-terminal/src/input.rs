@@ -1,3 +1,4 @@
+use lyrel_wire::terminal::TerminalModes;
 use rio_vt::crosswords::Mode;
 
 /// Everything about the terminal's current state that changes how a keystroke
@@ -30,6 +31,17 @@ impl KeyFlags {
         Self {
             local_conpty,
             ..Self::from_mode(mode)
+        }
+    }
+
+    pub fn from_terminal_modes(mode: TerminalModes, local_conpty: bool) -> Self {
+        Self {
+            disambiguate: mode.contains(TerminalModes::DISAMBIGUATE_ESC_CODES),
+            report_all_keys: mode.contains(TerminalModes::REPORT_ALL_KEYS_AS_ESC),
+            report_text: mode.contains(TerminalModes::REPORT_ASSOCIATED_TEXT),
+            report_events: mode.contains(TerminalModes::REPORT_EVENT_TYPES),
+            app_cursor: mode.contains(TerminalModes::APP_CURSOR),
+            local_conpty,
         }
     }
 

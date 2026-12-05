@@ -159,7 +159,7 @@ fn package_path(platform: RemotePlatform, dir: &str, name: &str) -> String {
 }
 
 fn conpty_dir() -> String {
-    crate::conpty_files::runtime_directory(std::path::Path::new(""))
+    lyrel_conpty::runtime_directory(std::path::Path::new(""))
         .to_string_lossy()
         .replace('\\', "/")
 }

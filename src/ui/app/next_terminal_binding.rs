@@ -84,7 +84,7 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         let group = self.spawn_group(group_cwd, cx);
-        let view = cx.new(|cx| NextTerminal::new(route, launch, None, self.font_size, cx));
+        let view = cx.new(|cx| NextTerminal::new(route, launch, None, self.font_size, window, cx));
         let workspace = self.workspace;
         cx.subscribe_in(
             &view,
@@ -334,6 +334,7 @@ impl LyrelApp {
                     next_terminal::launch(None, shell),
                     Some(terminal),
                     self.font_size,
+                    window,
                     cx,
                 )
             });
@@ -370,7 +371,7 @@ fn managed_route(spec: &NativeSshSpec) -> Option<Route> {
     })
 }
 
-fn ssh_host(spec: &NativeSshSpec) -> Option<SshHost> {
+pub(in crate::ui) fn ssh_host(spec: &NativeSshSpec) -> Option<SshHost> {
     if !matches!(spec.auth_mode, SshAuthMode::Auto | SshAuthMode::PublicKey)
         || spec.identity_files.len() != 1
         || spec.jump.is_some()

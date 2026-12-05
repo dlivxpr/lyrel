@@ -1,6 +1,6 @@
 pub mod browser_handoff;
 #[cfg(windows)]
-pub(crate) mod conpty;
+pub(crate) use lyrel_conpty::loader as conpty;
 pub mod duplex;
 /// Upgrading the daemon in place, keeping the ptys and the shells on them.
 ///

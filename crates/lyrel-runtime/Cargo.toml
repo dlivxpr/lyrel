@@ -10,6 +10,7 @@ next-format-v2 = []
 
 [dependencies]
 anyhow.workspace = true
+lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }

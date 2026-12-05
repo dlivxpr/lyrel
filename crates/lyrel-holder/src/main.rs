@@ -1,9 +1,6 @@
 mod journal;
 mod native;
 
-#[cfg(windows)]
-use native::bundled_files as conpty_files;
-
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -12,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use lyrel_transport::{Endpoint, PRIVATE};
 use lyrel_wire::holder::{Bootstrap, Checkpoint, Evidence, Position, Request, Response, Writer};
-use lyrel_wire::io::{Endpoint, PRIVATE};
 use lyrel_wire::terminal::{HOLDER_VERSION, Process, Size, Terminal, WriteOutcome};
 use native::Native;
 use uuid::Uuid;

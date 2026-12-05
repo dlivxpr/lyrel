@@ -20,8 +20,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bare::Bare;
 use local::Local;
+use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC};
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
-use lyrel_wire::io::{ENDPOINT, Endpoint, PUBLIC};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row,
     STATE_VERSION, Screen, Size, Terminal,
@@ -598,6 +598,8 @@ fn run() -> Result<()> {
         .as_ref()
         .map_or(catalog.owner, |decision| decision.target);
     let mut terminals = HashMap::new();
+    let mut pending_claim = false;
+    let mut claimed = Vec::new();
     for entry in &catalog.entries {
         let mut terminal = Local::new(entry.clone(), &root, owner);
         if let Some(source) = entry.hibernated_from
@@ -609,51 +611,57 @@ fn run() -> Result<()> {
             .as_ref()
             .filter(|decision| decision.terminals.contains(&entry.terminal));
         if let Some(decision) = claim {
-            terminal
-                .adopt(Request::Claim {
-                    source: decision.source,
-                    target: decision.target,
-                })
-                .with_context(|| {
-                    format!(
-                        "claiming terminal {} from the recorded decision",
-                        entry.terminal.id
-                    )
-                })?;
             let exception = decision
                 .exceptions
                 .iter()
                 .find(|issue| issue.terminal == entry.terminal);
-            terminal.recover(false, exception)?;
-        } else {
-            let owner = decision.as_ref().map_or(owner, |decision| decision.source);
-            if terminal.adopt(Request::Owner { owner }).is_ok() {
-                terminal.recover(true, None)?;
-                if decision.is_none() {
-                    terminal.rpc(Request::CaughtUp {
-                        writer: terminal.writer,
-                    })?;
+            let recovered = terminal
+                .adopt(Request::Claim {
+                    source: decision.source,
+                    target: decision.target,
+                })
+                .and_then(|()| terminal.recover(false, exception));
+            match recovered {
+                Ok(()) => claimed.push(entry.terminal),
+                Err(error) => {
+                    terminal.lost();
+                    pending_claim |= !report_unavailable(entry.terminal, &error);
                 }
-            } else if let Some(record) = load_hibernation(&root, entry.terminal)? {
-                terminal.grid.restore_history(record.rows);
-                terminal.mark_hibernated();
             }
+        } else if terminal
+            .adopt(Request::Owner {
+                owner: catalog.owner,
+            })
+            .is_ok()
+        {
+            let recovered = terminal.recover(true, None).and_then(|()| {
+                terminal
+                    .rpc(Request::CaughtUp {
+                        writer: terminal.writer,
+                    })
+                    .map(drop)
+            });
+            if let Err(error) = recovered {
+                terminal.lost();
+                report_unavailable(entry.terminal, &error);
+            }
+        } else if let Some(record) = load_hibernation(&root, entry.terminal)? {
+            terminal.grid.restore_history(record.rows);
+            terminal.mark_hibernated();
         }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
     }
     catalog.owner = owner;
     store::write(&root, CATALOG, &catalog)?;
-    if let Some(decision) = &decision {
-        for id in &decision.terminals {
-            let handle = terminals
-                .get(id)
-                .context("recorded terminal is absent from the catalog")?;
-            let mut terminal = handle.lock().unwrap();
-            let writer = terminal.writer;
-            terminal.rpc(Request::CaughtUp { writer })?;
+    for id in claimed {
+        let mut terminal = terminals[&id].lock().unwrap();
+        let writer = terminal.writer;
+        if let Err(error) = terminal.rpc(Request::CaughtUp { writer }) {
+            terminal.lost();
+            pending_claim |= !report_unavailable(id, &error);
         }
     }
-    if decision.is_some() {
+    if decision.is_some() && !pending_claim {
         std::fs::remove_file(root.join(TRANSFER_FILE))?;
     }
     let limit = env_limit("LYREL_NEXT_HOLDER_LIMIT", 32, 1..=128)?;
@@ -682,7 +690,9 @@ fn run() -> Result<()> {
         operations: AtomicUsize::new(0),
     });
     for terminal in runtime.terminals.lock().unwrap().values() {
-        track(terminal)?;
+        if !matches!(terminal.lock().unwrap().process, Process::HolderLost { .. }) {
+            track(terminal)?;
+        }
     }
     store::write(&runtime.root, ENDPOINT, &endpoint)?;
     while !runtime.stopping.load(Ordering::Acquire) {
@@ -720,6 +730,16 @@ fn run() -> Result<()> {
         std::fs::remove_file(runtime.root.join(ENDPOINT))?;
     }
     Ok(())
+}
+
+// A Holder's private listener is never restarted for an existing terminal.
+// A refused loopback connect definitively loses that Holder. Preserve the
+// decision for other failures so a restart can retry the same claim and epoch.
+fn report_unavailable(terminal: Terminal, error: &anyhow::Error) -> bool {
+    eprintln!("recovering terminal {}: {error:#}", terminal.id);
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

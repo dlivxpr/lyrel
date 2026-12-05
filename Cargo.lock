@@ -6400,6 +6400,7 @@ dependencies = [
  "log",
  "lsp-types",
  "lyrel-client",
+ "lyrel-conpty",
  "lyrel-content-diff",
  "lyrel-core",
  "lyrel-document",
@@ -6407,6 +6408,7 @@ dependencies = [
  "lyrel-markdown-editor",
  "lyrel-terminal",
  "lyrel-test-support",
+ "lyrel-transport",
  "lyrel-ui-base",
  "lyrel-updater",
  "lyrel-wire",
@@ -6466,8 +6468,20 @@ name = "lyrel-client"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "lyrel-transport",
  "lyrel-wire",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "lyrel-conpty"
+version = "0.5.6"
+dependencies = [
+ "log",
+ "serde_json",
+ "sha2 0.11.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6539,6 +6553,7 @@ dependencies = [
  "libc",
  "libgssapi",
  "log",
+ "lyrel-conpty",
  "lyrel-core",
  "lyrel-protocol",
  "lyrel-sftp",
@@ -6604,11 +6619,11 @@ version = "0.5.6"
 dependencies = [
  "anyhow",
  "libc",
- "log",
+ "lyrel-conpty",
+ "lyrel-transport",
  "lyrel-wire",
  "portable-pty",
  "serde_json",
- "sha2 0.11.1",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6705,6 +6720,7 @@ dependencies = [
  "lyrel-client",
  "lyrel-protocol",
  "lyrel-sftp",
+ "lyrel-transport",
  "lyrel-wire",
  "rio-graphics",
  "rio-vt",
@@ -6769,6 +6785,7 @@ dependencies = [
  "lyrel-protocol",
  "lyrel-test-support",
  "lyrel-ui-base",
+ "lyrel-wire",
  "memchr",
  "notify-rust",
  "objc2 0.6.5",
@@ -6797,12 +6814,25 @@ version = "0.5.6"
 dependencies = [
  "fs2",
  "libc",
+ "lyrel-conpty",
  "lyrel-core",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-transport"
+version = "0.5.6"
+dependencies = [
+ "hmac 0.13.0",
+ "lyrel-wire",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -6832,6 +6862,7 @@ version = "0.5.6"
 dependencies = [
  "async_zip",
  "libc",
+ "lyrel-conpty",
  "lyrel-core",
  "serde",
  "serde_json",
@@ -6845,7 +6876,6 @@ dependencies = [
 name = "lyrel-wire"
 version = "0.5.6"
 dependencies = [
- "hmac 0.13.0",
  "serde",
  "serde_json",
  "sha2 0.11.1",

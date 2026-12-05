@@ -51,14 +51,13 @@ impl Saves {
         match request {
             Request::SetSftpPolicy { host, best_effort } => {
                 let key = host_key(&host)?;
-                let had = self.policy.contains(&key);
-                if best_effort {
-                    self.policy.insert(key.clone());
+                let changed = if best_effort {
+                    self.policy.insert(key.clone())
                 } else {
-                    self.policy.remove(&key);
-                }
-                if let Err(error) = store::write(state, STORE, self) {
-                    if had {
+                    self.policy.remove(&key)
+                };
+                if changed && let Err(error) = store::write(state, STORE, self) {
+                    if !best_effort {
                         self.policy.insert(key);
                     } else {
                         self.policy.remove(&key);

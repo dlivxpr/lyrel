@@ -31,6 +31,7 @@ native-markdown-tests = []
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-core = { path = "../lyrel-core", features = ["gssapi"] }
 lyrel-ui-base = { path = "../lyrel-ui-base" }
+lyrel-wire = { path = "../lyrel-wire" }
 gpui-kit = { workspace = true }
 anyhow.workspace = true
 log.workspace = true

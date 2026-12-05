@@ -322,8 +322,8 @@ fn graphics_fixture_stage_conpty(fixture: &Path) {
     if source_dir.as_path() == target_dir {
         return;
     }
-    let source_dir = lyrel_core::conpty_files::runtime_directory(&source_dir);
-    let target_dir = lyrel_core::conpty_files::runtime_directory(target_dir);
+    let source_dir = lyrel_conpty::runtime_directory(&source_dir);
+    let target_dir = lyrel_conpty::runtime_directory(target_dir);
     std::fs::create_dir_all(&target_dir)
         .unwrap_or_else(|error| panic!("cannot create {}: {error}", target_dir.display()));
     const FILES: [&str; 3] = ["conpty.dll", "OpenConsole.exe", "LICENSE-ConPTY.txt"];

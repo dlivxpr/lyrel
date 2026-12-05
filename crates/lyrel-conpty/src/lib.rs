@@ -1,9 +1,9 @@
 //! The fixed ConPTY pin and its fail-closed verifier.
 //!
-//! One definition serves every consumer: the build script (which includes
-//! this file directly — build scripts cannot link the library), the daemon's
-//! Windows pane startup, and the standalone updater, which reaches it through
-//! this public module instead of a cross-crate `#[path]` include.
+//! The build, installer, updater and both PTY owners share these checks.
+
+#[cfg(windows)]
+pub mod loader;
 use std::io;
 use std::path::Path;
 

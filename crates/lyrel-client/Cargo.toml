@@ -6,8 +6,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 serde_json.workspace = true
+uuid = { version = "1.28.0", features = ["v4"] }
 
 [lints]
 workspace = true

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::io::{Endpoint, PUBLIC};
+use lyrel_transport::{Endpoint, PUBLIC};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost,
 };

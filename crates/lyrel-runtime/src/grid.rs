@@ -4,18 +4,18 @@ use std::sync::{Arc, Mutex};
 use lyrel_wire::holder::CHECKPOINT_BYTES;
 use lyrel_wire::terminal::{
     Color, Cursor, GlyphColors, GlyphLayout, HistoryRange, Placement, RecoveryReason,
-    ResourceContent, ResourceId, Row, Size, Style, StyleRun, ViewportResources,
+    ResourceContent, ResourceId, Row, Size, Style, StyleRun, TerminalModes, ViewportResources,
 };
 use rio_graphics::glyph::glyph_registry::StoredPayload;
 use rio_graphics::{ColorType, GraphicData, atlas_image_key};
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::config::colors::{AnsiColor, ColorRgb};
-use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions;
 use rio_vt::crosswords::pos::{Column, Pos};
 use rio_vt::crosswords::square::{CellFlags, Wide};
 use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 
@@ -384,8 +384,60 @@ impl Grid {
         }
     }
 
-    pub(crate) fn modes(&self) -> u64 {
-        self.terminal.mode().bits().into()
+    pub(crate) fn modes(&self) -> TerminalModes {
+        let rio = self.terminal.mode();
+        let mut wire = TerminalModes::default();
+        for (engine, protocol) in [
+            (Mode::SHOW_CURSOR, TerminalModes::SHOW_CURSOR),
+            (Mode::APP_CURSOR, TerminalModes::APP_CURSOR),
+            (Mode::APP_KEYPAD, TerminalModes::APP_KEYPAD),
+            (Mode::MOUSE_REPORT_CLICK, TerminalModes::MOUSE_REPORT_CLICK),
+            (Mode::BRACKETED_PASTE, TerminalModes::BRACKETED_PASTE),
+            (Mode::SGR_MOUSE, TerminalModes::SGR_MOUSE),
+            (Mode::MOUSE_MOTION, TerminalModes::MOUSE_MOTION),
+            (Mode::LINE_WRAP, TerminalModes::LINE_WRAP),
+            (Mode::LINE_FEED_NEW_LINE, TerminalModes::LINE_FEED_NEW_LINE),
+            (Mode::ORIGIN, TerminalModes::ORIGIN),
+            (Mode::INSERT, TerminalModes::INSERT),
+            (Mode::FOCUS_IN_OUT, TerminalModes::FOCUS_IN_OUT),
+            (Mode::ALT_SCREEN, TerminalModes::ALT_SCREEN),
+            (Mode::MOUSE_DRAG, TerminalModes::MOUSE_DRAG),
+            (Mode::UTF8_MOUSE, TerminalModes::UTF8_MOUSE),
+            (Mode::ALTERNATE_SCROLL, TerminalModes::ALTERNATE_SCROLL),
+            (Mode::VI, TerminalModes::VI),
+            (Mode::URGENCY_HINTS, TerminalModes::URGENCY_HINTS),
+            (
+                Mode::DISAMBIGUATE_ESC_CODES,
+                TerminalModes::DISAMBIGUATE_ESC_CODES,
+            ),
+            (Mode::REPORT_EVENT_TYPES, TerminalModes::REPORT_EVENT_TYPES),
+            (
+                Mode::REPORT_ALTERNATE_KEYS,
+                TerminalModes::REPORT_ALTERNATE_KEYS,
+            ),
+            (
+                Mode::REPORT_ALL_KEYS_AS_ESC,
+                TerminalModes::REPORT_ALL_KEYS_AS_ESC,
+            ),
+            (
+                Mode::REPORT_ASSOCIATED_TEXT,
+                TerminalModes::REPORT_ASSOCIATED_TEXT,
+            ),
+            (Mode::MOUSE_REPORT_X10, TerminalModes::MOUSE_REPORT_X10),
+            (Mode::GRAPHEME_CLUSTER, TerminalModes::GRAPHEME_CLUSTER),
+            (Mode::SYNC_UPDATE, TerminalModes::SYNC_UPDATE),
+            (Mode::SIXEL_DISPLAY, TerminalModes::SIXEL_DISPLAY),
+            (Mode::SIXEL_PRIV_PALETTE, TerminalModes::SIXEL_PRIV_PALETTE),
+            (
+                Mode::SIXEL_CURSOR_TO_THE_RIGHT,
+                TerminalModes::SIXEL_CURSOR_TO_THE_RIGHT,
+            ),
+        ] {
+            if rio.contains(engine) {
+                wire.insert(protocol);
+            }
+        }
+        wire
     }
 }
 

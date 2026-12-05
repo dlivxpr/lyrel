@@ -1,12 +1,15 @@
 //! The independently built Next terminal client.
 
+mod file_writer;
+pub use file_writer::FileWriter;
+
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::io::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PUBLIC, Wire};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PUBLIC, Wire};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process,
     ResourceContent, ResourceId, Row, Screen, Size, Style, Terminal, ViewportResources,

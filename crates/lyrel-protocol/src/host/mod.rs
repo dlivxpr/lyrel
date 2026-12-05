@@ -386,6 +386,10 @@ impl DocumentVersion {
     pub fn byte_len(self) -> u64 {
         self.len
     }
+
+    pub fn sha256(self) -> [u8; 32] {
+        self.sha256
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -4,11 +4,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{
     Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence, Position,
     Request, Response, Writer,
 };
-use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::terminal::{
     HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
     Terminal,

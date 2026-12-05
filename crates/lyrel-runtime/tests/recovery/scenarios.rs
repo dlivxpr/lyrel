@@ -1,6 +1,6 @@
 use super::*;
+use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
-use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason, WriteOutcome};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 
@@ -128,6 +128,46 @@ fn foreground(client: &mut Client) -> (Terminal, u32) {
     await_text(client, &format!("original:{pid}"));
     client.request(ClientRequest::TakeControl).unwrap();
     (terminal, pid)
+}
+
+#[test]
+fn holder_lost_after_commit_does_not_prevent_other_claims() {
+    let state = fixture_state();
+    let mut source = Runtime::start(state.path());
+    let mut client = await_client(state.path());
+    let (lost, lost_pid) = foreground(&mut client);
+    let (survivor, survivor_pid) = foreground(&mut client);
+    let dead_holder = holder_pid(state.path(), lost);
+    assert!(matches!(
+        client.request(ClientRequest::Handover).unwrap(),
+        ClientResponse::Transferred { .. }
+    ));
+    source.wait();
+    kill_holder(dead_holder);
+
+    let mut target = Runtime::start(state.path());
+    let mut observer = await_client(state.path());
+    observer.attach(lost, SIZE).unwrap();
+    let mut returning = await_client(state.path());
+    returning.attach(lost, SIZE).unwrap();
+    for window in [&observer, &returning] {
+        let screen = window.screen().unwrap();
+        assert_eq!(screen.process, Process::HolderLost { last_pid: lost_pid });
+        assert!(screen.holder_memory_lost);
+    }
+    returning.attach(survivor, SIZE).unwrap();
+    assert_eq!(
+        returning.screen().unwrap().process,
+        Process::Running { pid: survivor_pid }
+    );
+    returning.request(ClientRequest::TakeControl).unwrap();
+    send(&mut returning, "other-claim-survives");
+    await_text(
+        &mut returning,
+        &format!("reply:{survivor_pid}:other-claim-survives"),
+    );
+    returning.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
 }
 
 #[test]

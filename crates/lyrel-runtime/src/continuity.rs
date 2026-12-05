@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::io::{DRAINING_ENDPOINT, DrainingEndpoint, PUBLIC, Wire};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, PUBLIC, Wire};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Frame, HistoryRange, Launch, Precision, Process,
     Size, SshHost, Terminal, WriteOutcome,

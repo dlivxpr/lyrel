@@ -6,15 +6,15 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 portable-pty = "0.9"
 serde_json.workspace = true
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-log.workspace = true
-sha2 = "0.11.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_IO", "Win32_System_JobObjects", "Win32_Security"] }
+lyrel-conpty = { path = "../lyrel-conpty" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

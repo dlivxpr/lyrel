@@ -46,6 +46,7 @@ mod editor_render;
 mod file_tree_bridge;
 mod initialization;
 mod next_terminal_binding;
+pub(in crate::ui) use next_terminal_binding::ssh_host as next_ssh_host;
 mod pane_binding;
 pub(crate) use pane_binding::PendingTerminalRequest;
 mod settings_bridge;

@@ -333,18 +333,7 @@ fn observers_page_history_and_take_over_independently() {
     let holder = holder_pid(state.path(), tracked);
     assert_ne!(holder, holder_pid(state.path(), unrelated));
     assert_ne!(holder, pid);
-    #[cfg(unix)]
-    let status = Command::new("kill")
-        .args(["-KILL", &holder.to_string()])
-        .status()
-        .unwrap();
-    #[cfg(windows)]
-    let status = Command::new("taskkill.exe")
-        .args(["/F", "/PID", &holder.to_string()])
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    kill_holder(holder);
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         observer.update().unwrap();
@@ -376,9 +365,24 @@ fn observers_page_history_and_take_over_independently() {
     runtime.wait();
 }
 
+fn kill_holder(pid: u32) {
+    #[cfg(unix)]
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    #[cfg(windows)]
+    let status = Command::new("taskkill.exe")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn holder_pid(state: &Path, terminal: lyrel_wire::terminal::Terminal) -> u32 {
+    use lyrel_transport::{Endpoint, PRIVATE};
     use lyrel_wire::holder::{Position, Request, Response};
-    use lyrel_wire::io::{Endpoint, PRIVATE};
     let catalog: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state.join("terminal-catalog-v1.json")).unwrap())
             .unwrap();
@@ -636,8 +640,8 @@ fn planned_then_crash_replay_matches_continuous_grid_and_answers_queries_once() 
 #[cfg(unix)]
 #[test]
 fn holder_receipts_survive_lost_ack_and_writer_transfer() {
+    use lyrel_transport::{Endpoint, PRIVATE};
     use lyrel_wire::holder::{Decision, Event, Position, Request, Response, TRANSFER_FILE, Writer};
-    use lyrel_wire::io::{Endpoint, PRIVATE};
     use lyrel_wire::terminal::{HOLDER_VERSION, STATE_VERSION, WriteOutcome};
     use uuid::Uuid;
 
@@ -666,11 +670,11 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
     let owner: Uuid = serde_json::from_value(catalog["owner"].clone()).unwrap();
     let old = Writer { owner, epoch: 1 };
     let mut holder = endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap();
-    let rpc = |holder: &mut lyrel_wire::io::Wire, request| {
+    let rpc = |holder: &mut lyrel_transport::Wire, request| {
         holder.send(&request).unwrap();
         holder.recv::<Response>().unwrap()
     };
-    let search = |holder: &mut lyrel_wire::io::Wire, needle: &[u8]| {
+    let search = |holder: &mut lyrel_transport::Wire, needle: &[u8]| {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let Response::Read { events, .. } = rpc(

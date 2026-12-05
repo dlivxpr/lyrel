@@ -12,6 +12,7 @@ publish = false
 # `lyrel-server` is), so nothing windowing-, rendering- or GUI-shaped belongs in
 # these dependencies.
 [dependencies]
+lyrel-conpty = { path = "../lyrel-conpty" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }
 anyhow.workspace = true
@@ -38,7 +39,7 @@ sysinfo = { version = "=0.40.4", default-features = false, features = ["system",
 # which `config.json` parsing needs.
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 
-# Verify downloaded server assets and the pinned Windows ConPTY files.
+# Verify document versions and downloaded server assets.
 sha2 = "0.11.1"
 
 # Read-only SQLite browsing (`host::sqlite`): the same registry crate and
@@ -203,8 +204,7 @@ winreg = { version = "0.56.0", optional = true }
 
 # The build script verifies the prepared Windows ConPTY inputs without staging them.
 [target.'cfg(windows)'.build-dependencies]
-serde_json.workspace = true
-sha2 = "0.11.1"
+lyrel-conpty = { path = "../lyrel-conpty" }
 
 [dev-dependencies]
 # Only the existing SSH transfer regression computes MD5 digests.

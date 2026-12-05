@@ -10,15 +10,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 #[cfg(windows)]
-#[path = "../../lyrel-core/src/daemon/conpty.rs"]
-#[allow(dead_code)]
-mod conpty;
-#[cfg(windows)]
-#[path = "../../lyrel-core/src/conpty_files.rs"]
-#[allow(dead_code)]
-pub(crate) mod conpty_files;
-#[cfg(windows)]
-pub(crate) use conpty_files as bundled_files;
+use lyrel_conpty::loader as conpty;
 
 pub(crate) struct Native {
     pub(crate) master: Box<dyn MasterPty + Send>,

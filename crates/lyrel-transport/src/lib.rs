@@ -1,17 +1,19 @@
-//! Length-prefixed Next frames and authenticated loopback connections.
+//! Authenticated loopback transport for Next terminals.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
+use lyrel_wire::{frame, terminal::Terminal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use uuid::Uuid;
 
+pub use frame::{PRIVATE, PUBLIC};
+
 pub const ENDPOINT: &str = "terminal-runtime-v1.json";
 pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
-pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,7 +25,7 @@ pub struct Endpoint {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DrainingEndpoint {
     pub endpoint: Endpoint,
-    pub terminals: Vec<crate::terminal::Terminal>,
+    pub terminals: Vec<Terminal>,
 }
 
 impl Endpoint {
@@ -106,9 +108,6 @@ fn auth_error(_: hmac::digest::MacError) -> io::Error {
     )
 }
 
-pub const PUBLIC: u8 = 1;
-pub const PRIVATE: u8 = 2;
-
 pub struct Wire {
     stream: TcpStream,
     version: u16,
@@ -141,38 +140,18 @@ impl Wire {
     }
 
     pub fn send(&mut self, message: &impl Serialize) -> io::Result<()> {
-        self.payload.clear();
-        serde_json::to_writer(&mut self.payload, message).map_err(io::Error::other)?;
-        if self.payload.len() > MAX_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "oversize Next frame",
-            ));
-        }
-        let mut header = [0; 11];
-        header[..4].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        header[4..6].copy_from_slice(&self.version.to_le_bytes());
-        header[10] = self.dialect;
+        frame::encode_payload(&mut self.payload, message)?;
+        let header = frame::encode_header(self.payload.len(), self.version, self.dialect)?;
         self.stream.write_all(&header)?;
         self.stream.write_all(&self.payload)
     }
 
     pub fn recv<T: DeserializeOwned>(&mut self) -> io::Result<T> {
-        let mut header = [0; 11];
+        let mut header = [0; frame::HEADER_LEN];
         self.stream.read_exact(&mut header)?;
-        let length = usize::try_from(u32::from_le_bytes(header[..4].try_into().unwrap())).unwrap();
-        if length > MAX_FRAME
-            || header[4..6] != self.version.to_le_bytes()
-            || header[6..10] != [0; 4]
-            || header[10] != self.dialect
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incompatible Next frame version, channel or interface",
-            ));
-        }
+        let length = frame::decode_header(header, self.version, self.dialect)?;
         self.payload.resize(length, 0);
         self.stream.read_exact(&mut self.payload)?;
-        serde_json::from_slice(&self.payload).map_err(io::Error::other)
+        frame::decode_payload(&self.payload)
     }
 }

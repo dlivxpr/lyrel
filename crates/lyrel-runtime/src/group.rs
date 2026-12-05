@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PRIVATE};
 use lyrel_wire::holder::{Decision, Evidence, Position, Request, Response, TRANSFER_FILE, Writer};
-use lyrel_wire::io::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PRIVATE};
 use lyrel_wire::terminal::{
     ClientResponse, HOLDER_VERSION, HistoryRange, Process, RecoveryIssue, RecoveryReason,
     STATE_VERSION, Terminal,
@@ -115,6 +115,11 @@ impl Runtime {
         };
         if self.transferred.load(Acquire) || self.stopping.load(Acquire) {
             bail!("Runtime is stopping");
+        }
+        if self.root.join(TRANSFER_FILE).try_exists()? {
+            bail!(
+                "The previous terminal transfer could not confirm every Holder; restart this Runtime to retry its recorded claims"
+            );
         }
         let blocking = self.draining_terminals()?;
         if !blocking.is_empty() {

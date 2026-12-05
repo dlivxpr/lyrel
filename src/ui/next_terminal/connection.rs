@@ -83,6 +83,7 @@ pub(super) enum Command {
     History(u64, u16),
     TakeControl,
     Handover,
+    DisconnectDraining(Vec<Terminal>),
     Close,
     Hibernate(Launch),
     Wake,
@@ -92,6 +93,7 @@ pub(super) enum Event {
     Frame(Screen, Arc<[Row]>, Arc<Graphics>),
     History(Vec<Row>),
     Closed,
+    UpdateBlocked(Vec<Terminal>),
     Error(String),
     Disconnected(String),
     Reconnected,
@@ -157,6 +159,7 @@ fn serve(
             let mut replace = false;
             if let Some(command) = command {
                 let closing = matches!(command, Command::Close);
+                let disconnecting = matches!(command, Command::DisconnectDraining(_));
                 let request = match command {
                     Command::Input(bytes) => ClientRequest::Input(bytes),
                     Command::Run(mut line) => {
@@ -176,6 +179,9 @@ fn serve(
                         ClientRequest::Resize(size)
                     }
                     Command::Handover => ClientRequest::Handover,
+                    Command::DisconnectDraining(terminals) => {
+                        ClientRequest::DisconnectDraining { terminals }
+                    }
                     Command::Close => ClientRequest::Close,
                     Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
                     Command::Wake => ClientRequest::Wake {
@@ -185,7 +191,25 @@ fn serve(
                             .terminal,
                     },
                 };
-                match client.request(request) {
+                let response = if matches!(
+                    request,
+                    ClientRequest::Handover | ClientRequest::DisconnectDraining { .. }
+                ) && !matches!(route, Route::Managed { .. })
+                {
+                    // This view can be attached directly to the draining Runtime.
+                    // Handover and disconnection decisions belong to the current one.
+                    route.connect(false, &mut managed).and_then(|mut current| {
+                        let response = current.request(request)?;
+                        if disconnecting && response == ClientResponse::Done {
+                            current.request(ClientRequest::Handover)
+                        } else {
+                            Ok(response)
+                        }
+                    })
+                } else {
+                    client.request(request)
+                };
+                match response {
                     Ok(ClientResponse::Done) if closing => {
                         updates.send_blocking(Event::Closed)?;
                         return Ok(());
@@ -207,6 +231,9 @@ fn serve(
                                 .into(),
                         ))?,
                     Ok(ClientResponse::Transferred { .. }) => replace = true,
+                    Ok(ClientResponse::UpdateBlocked { terminals }) => {
+                        updates.send_blocking(Event::UpdateBlocked(terminals))?;
+                    }
                     Ok(ClientResponse::HandoverBlocked { blockers }) => updates.send_blocking(
                         Event::Error(format!("Runtime handover blocked: {blockers:?}")),
                     )?,
@@ -280,7 +307,7 @@ fn publish(
     Ok(())
 }
 
-fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {
+pub(in crate::ui) fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {
     static START: Mutex<()> = Mutex::new(());
     let _guard = START.lock().unwrap();
     if !after_transfer && let Ok(client) = Client::connect(state) {
@@ -289,7 +316,7 @@ fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {
     if after_transfer {
         // The retiring Runtime removes its endpoint on exit before a new one publishes.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while state.join(lyrel_wire::io::ENDPOINT).exists() {
+        while state.join(lyrel_transport::ENDPOINT).exists() {
             if Instant::now() >= deadline {
                 bail!("The old Runtime has not released its endpoint");
             }
@@ -383,8 +410,8 @@ fn stage_windows(
             identity.update(&buffer[..count]);
         }
     }
-    let conpty = lyrel_core::conpty_files::runtime_directory(install);
-    let destination = lyrel_core::conpty_files::runtime_directory(staged.path());
+    let conpty = lyrel_conpty::runtime_directory(install);
+    let destination = lyrel_conpty::runtime_directory(staged.path());
     std::fs::create_dir_all(&destination)?;
     for name in ["conpty.dll", "OpenConsole.exe", "LICENSE-ConPTY.txt"] {
         let bytes = std::fs::read(conpty.join(name))?;

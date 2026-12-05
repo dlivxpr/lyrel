@@ -384,7 +384,7 @@ mod conpty_contract {
     use std::fs;
     use std::path::Path;
 
-    use lyrel_core::conpty_files::runtime_directory;
+    use lyrel_conpty::runtime_directory;
 
     /// The pinned manifest bytes double as a valid target manifest: the
     /// staged pair beside this test executable is the pinned pair.

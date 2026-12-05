@@ -3,8 +3,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lyrel_client::Client;
+use lyrel_transport::{Endpoint, PUBLIC};
 use lyrel_wire::file::{self, Baseline, Host, Reply, Target, Version};
-use lyrel_wire::io::{Endpoint, PUBLIC};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, Process, Size, SshHost,
     Terminal,
@@ -40,6 +40,7 @@ fn ready(mut client: Client, text: &str) -> Client {
     }
 }
 
+#[track_caller]
 fn remote_shell(command: &str) {
     let host = fixture();
     let output = Command::new("ssh")
@@ -271,7 +272,7 @@ fn handover(state: &Path) {
             .unwrap(),
         ClientResponse::Transferred { .. }
     ));
-    same_host_wait(|| (!state.join(lyrel_wire::io::ENDPOINT).exists()).then_some(()));
+    same_host_wait(|| (!state.join(lyrel_transport::ENDPOINT).exists()).then_some(()));
 }
 
 #[test]
@@ -503,7 +504,60 @@ fn release_sftp_and_wait_for_handover(
         transfer.join().unwrap(),
         ClientResponse::Transferred { .. }
     ));
-    same_host_wait(|| (!state.join(lyrel_wire::io::ENDPOINT).exists()).then_some(()));
+    same_host_wait(|| (!state.join(lyrel_transport::ENDPOINT).exists()).then_some(()));
+}
+
+#[test]
+#[ignore = "requires the isolated native SSH fixture"]
+fn desktop_writer_serializes_drafts_and_tracks_the_current_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("next");
+    let mut source = LocalRuntime::start(&state);
+    let mut current = local_client(&state);
+    let dir = format!("/home/fixture/desktop-save-{}", uuid::Uuid::new_v4());
+    remote_shell(&format!(
+        "mkdir -m 700 '{dir}'; printf baseline > '{dir}/file'"
+    ));
+    let target = Target {
+        host: Host::Bare(fixture()),
+        path: format!("{dir}/file"),
+    };
+    let first = lyrel_client::FileWriter::new(state.clone(), target.host.clone());
+    let second = lyrel_client::FileWriter::new(state.clone(), target.host.clone());
+    let baseline = Baseline::Version(Version::of(b"baseline"));
+    assert!(
+        first
+            .save(target.path.clone(), baseline, b"draft rejected", false)
+            .is_err()
+    );
+    assert_eq!(
+        first
+            .save(target.path.clone(), baseline, b"first draft", true)
+            .unwrap(),
+        Reply::Saved(Version::of(b"first draft"))
+    );
+    assert_eq!(
+        second
+            .save(target.path.clone(), baseline, b"second draft", true)
+            .unwrap(),
+        Reply::Conflict
+    );
+    assert_remote(&mut current, &target, b"first draft");
+    handover(&state);
+    source.wait();
+    let mut replacement = LocalRuntime::start(&state);
+    let mut current = local_client(&state);
+    let baseline = Baseline::Version(Version::of(b"first draft"));
+    assert_eq!(
+        second
+            .save(target.path.clone(), baseline, b"after transfer", true)
+            .unwrap(),
+        Reply::Saved(Version::of(b"after transfer"))
+    );
+    assert_remote(&mut current, &target, b"after transfer");
+    remote_shell(&format!("rm -r '{dir}'"));
+    current.request(ClientRequest::Shutdown).unwrap();
+    replacement.wait();
 }
 
 #[test]

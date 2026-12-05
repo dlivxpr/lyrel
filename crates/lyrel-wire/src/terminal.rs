@@ -161,6 +161,51 @@ pub struct Cursor {
     pub shape: u8,
 }
 
+/// Version 1 terminal modes. These bit positions are part of the numeric wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TerminalModes(u64);
+
+impl TerminalModes {
+    pub const SHOW_CURSOR: Self = Self(1 << 0);
+    pub const APP_CURSOR: Self = Self(1 << 1);
+    pub const APP_KEYPAD: Self = Self(1 << 2);
+    pub const MOUSE_REPORT_CLICK: Self = Self(1 << 3);
+    pub const BRACKETED_PASTE: Self = Self(1 << 4);
+    pub const SGR_MOUSE: Self = Self(1 << 5);
+    pub const MOUSE_MOTION: Self = Self(1 << 6);
+    pub const LINE_WRAP: Self = Self(1 << 7);
+    pub const LINE_FEED_NEW_LINE: Self = Self(1 << 8);
+    pub const ORIGIN: Self = Self(1 << 9);
+    pub const INSERT: Self = Self(1 << 10);
+    pub const FOCUS_IN_OUT: Self = Self(1 << 11);
+    pub const ALT_SCREEN: Self = Self(1 << 12);
+    pub const MOUSE_DRAG: Self = Self(1 << 13);
+    pub const UTF8_MOUSE: Self = Self(1 << 14);
+    pub const ALTERNATE_SCROLL: Self = Self(1 << 15);
+    pub const VI: Self = Self(1 << 16);
+    pub const URGENCY_HINTS: Self = Self(1 << 17);
+    pub const DISAMBIGUATE_ESC_CODES: Self = Self(1 << 18);
+    pub const REPORT_EVENT_TYPES: Self = Self(1 << 19);
+    pub const REPORT_ALTERNATE_KEYS: Self = Self(1 << 20);
+    pub const REPORT_ALL_KEYS_AS_ESC: Self = Self(1 << 21);
+    pub const REPORT_ASSOCIATED_TEXT: Self = Self(1 << 22);
+    pub const MOUSE_REPORT_X10: Self = Self(1 << 23);
+    pub const GRAPHEME_CLUSTER: Self = Self(1 << 24);
+    pub const SYNC_UPDATE: Self = Self(1 << 25);
+    pub const SIXEL_DISPLAY: Self = Self(1 << 28);
+    pub const SIXEL_PRIV_PALETTE: Self = Self(1 << 29);
+    pub const SIXEL_CURSOR_TO_THE_RIGHT: Self = Self(1 << 31);
+
+    pub const fn contains(self, mode: Self) -> bool {
+        self.0 & mode.0 == mode.0
+    }
+
+    pub fn insert(&mut self, mode: Self) {
+        self.0 |= mode.0;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screen {
     pub terminal: Terminal,
@@ -180,7 +225,7 @@ pub struct Screen {
     pub size: Size,
     pub viewport: Size,
     pub cursor: Cursor,
-    pub modes: u64,
+    pub modes: TerminalModes,
     pub resume_verified: bool,
 }
 
@@ -338,4 +383,23 @@ pub enum WriteOutcome {
     Applied,
     OutcomeUnknown,
     Sealed,
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::TerminalModes;
+
+    #[test]
+    fn existing_version_one_numbers_decode_and_round_trip() {
+        // DECCKM, bracketed paste, Kitty event types, Sixel cursor-to-right,
+        // plus an unfamiliar future bit an older client should preserve.
+        let json = "6442975250";
+        let modes: TerminalModes = serde_json::from_str(json).unwrap();
+        assert!(modes.contains(TerminalModes::APP_CURSOR));
+        assert!(modes.contains(TerminalModes::BRACKETED_PASTE));
+        assert!(modes.contains(TerminalModes::REPORT_EVENT_TYPES));
+        assert!(modes.contains(TerminalModes::SIXEL_CURSOR_TO_THE_RIGHT));
+        assert!(!modes.contains(TerminalModes::APP_KEYPAD));
+        assert_eq!(serde_json::to_string(&modes).unwrap(), json);
+    }
 }

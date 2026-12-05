@@ -1,6 +1,6 @@
 use super::*;
+use lyrel_transport::PUBLIC;
 use lyrel_wire::holder::Event;
-use lyrel_wire::io::PUBLIC;
 use lyrel_wire::terminal::{CLIENT_VERSION, Row};
 
 const RETAINED: &str = "8192";

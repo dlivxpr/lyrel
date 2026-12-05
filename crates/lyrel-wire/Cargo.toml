@@ -7,9 +7,8 @@ publish = false
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uuid = { version = "1.28.0", features = ["v4", "serde"] }
-hmac = "0.13"
 sha2 = "0.11.1"
+uuid = { version = "1.28.0", features = ["serde"] }
 
 [lints]
 workspace = true

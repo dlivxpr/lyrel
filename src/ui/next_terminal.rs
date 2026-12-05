@@ -5,6 +5,7 @@ mod graphics;
 mod grid;
 mod input;
 
+pub(super) use self::connection::connect_local;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,8 +21,9 @@ use gpui_kit::{
 use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_release_to_bytes};
 use lyrel_terminal::view::PasteText;
 use lyrel_ui_base::i18n::{L10nKey, t};
-use lyrel_wire::terminal::{Launch, Precision, Process, Row, Screen, Size, Terminal};
-use rio_vt::crosswords::Mode;
+use lyrel_wire::terminal::{
+    Launch, Precision, Process, Row, Screen, Size, Terminal, TerminalModes,
+};
 use smol::channel::Sender;
 
 pub(crate) use self::connection::Route;
@@ -71,6 +73,7 @@ impl NextTerminal {
         launch: Result<Launch, anyhow::Error>,
         identity: Option<Terminal>,
         font_size: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (commands, receive) = smol::channel::bounded(64);
@@ -84,9 +87,12 @@ impl NextTerminal {
             .and_then(|entry| connection::start(route.clone(), entry, receive, send))
             .err()
             .map(|error| format!("{error:#}"));
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = events.recv().await {
-                if view.update(cx, |view, cx| view.accept(event, cx)).is_err() {
+                if view
+                    .update_in(cx, |view, window, cx| view.accept(event, window, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -121,7 +127,7 @@ impl NextTerminal {
         self.identity
     }
 
-    fn accept(&mut self, event: Event, cx: &mut Context<Self>) {
+    fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Frame(screen, rows, graphics) => {
                 if !Arc::ptr_eq(&self.graphics, &graphics) {
@@ -155,6 +161,7 @@ impl NextTerminal {
                     self.history = older.into();
                 }
             }
+            Event::UpdateBlocked(terminals) => self.confirm_disconnect(terminals, window, cx),
             Event::Error(error) => {
                 self.history_pending = false;
                 self.error = Some(error);
@@ -167,6 +174,44 @@ impl NextTerminal {
             Event::Reconnected => self.error = None,
         }
         cx.notify();
+    }
+
+    fn confirm_disconnect(
+        &mut self,
+        terminals: Vec<Terminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::fmt::Write as _;
+
+        let mut detail = message(
+            "Disconnecting will end the remote sessions listed below. You can postpone the handover and leave them running.",
+            "断开后，下列远程会话将结束。你也可以推迟交接，让它们继续运行。",
+        );
+        for terminal in &terminals {
+            let _ = write!(detail, "\n{}", terminal.id);
+        }
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &message(
+                "SSH connections are blocking handover",
+                "SSH 连接正在阻止交接",
+            ),
+            Some(&detail),
+            &crate::ui::confirm_answers(
+                &message("Disconnect and hand over", "断开并交接"),
+                &message("Postpone", "推迟"),
+            ),
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if matches!(answer.await, Ok(0)) {
+                let _ = view.update(cx, |view, cx| {
+                    view.send(Command::DisconnectDraining(terminals), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
@@ -190,11 +235,11 @@ impl NextTerminal {
     }
 
     fn key_flags(&self) -> KeyFlags {
-        let bits = self.live.as_ref().map_or(0, |(screen, _)| screen.modes);
-        KeyFlags::from_mode_with_local_conpty(
-            &Mode::from_bits_truncate(bits as _),
-            self.route.local_conpty(),
-        )
+        let modes = self
+            .live
+            .as_ref()
+            .map_or_else(TerminalModes::default, |(screen, _)| screen.modes);
+        KeyFlags::from_terminal_modes(modes, self.route.local_conpty())
     }
 
     fn resize(&mut self, size: Size) {
@@ -428,7 +473,7 @@ impl Render for NextTerminal {
                     && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
                 {
                     let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
-                        Mode::from_bits_truncate(screen.modes as _).contains(Mode::BRACKETED_PASTE)
+                        screen.modes.contains(TerminalModes::BRACKETED_PASTE)
                     });
                     let bytes = if bracketed {
                         format!("\x1b[200~{text}\x1b[201~")
