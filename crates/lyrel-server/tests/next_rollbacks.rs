@@ -108,9 +108,9 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str) {
     let sandbox = tempfile::tempdir().unwrap();
     let config = sandbox.path().join("config");
     let path = control_endpoint::socket_path_in(&config, &[std::env::temp_dir()]).unwrap();
-    let daemon = Daemon::start(newer, &config);
-    let observer = await_control(&path, "observer", "observer");
-    let ReplyOk::WorkspaceTree(tree) = observer
+    let preceding = Daemon::start(older, &config);
+    let creator = await_control(&path, "creator", "creator");
+    let ReplyOk::WorkspaceTree(tree) = creator
         .request(ControlRequest::WorkspaceCreate {
             name: Some("Rollback fixture".into()),
             workspace: None,
@@ -120,6 +120,9 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str) {
         panic!("expected workspace");
     };
     let workspace = tree.id;
+    drop((creator, preceding));
+    let daemon = Daemon::start(newer, &config);
+    let observer = await_control(&path, "observer", "observer");
     let id = Uuid::new_v4();
     let unrelated = Uuid::new_v4();
     let future = WorkbenchBlock::new(
@@ -137,10 +140,11 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str) {
             first: false,
         },
     );
-    let origin = send_without_reading_ack(&path, operation.clone());
     let snapshot = |reader: &ControlClient| -> WorkbenchLayoutSnapshot {
         reply(reader, ControlRequest::workbench_layout(workspace))
     };
+    assert_eq!(snapshot(&observer).layout.revision, 0);
+    let origin = send_without_reading_ack(&path, operation.clone());
     let deadline = Instant::now() + Duration::from_secs(8);
     let receipt_limit = loop {
         let seen = snapshot(&observer);
@@ -217,6 +221,9 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str) {
             revision: 2
         }
     );
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(rewritten["format"], 1);
     // Distinct stale submissions age the original receipt out without changing the layout.
     for _ in 1..receipt_limit {
         let stale = change(workspace, 1, WorkbenchLayoutOp::Close { id: unrelated });

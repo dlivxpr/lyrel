@@ -122,14 +122,39 @@ fn comparable_history(client: &mut Client) -> Vec<Row> {
     rows
 }
 
+fn handover(client: &mut Client, source: &mut Runtime) {
+    assert!(matches!(
+        client.request(ClientRequest::Handover).unwrap(),
+        ClientResponse::Transferred { .. }
+    ));
+    source.wait();
+}
+
 fn qualify(newer: &Path, older: &Path, format: u64, label: &str, planned: bool) {
     let state = fixture_state();
     let continuous_state = fixture_state();
-    let mut source = runtime(newer, state.path());
+    let opening_package = if planned { older } else { newer };
+    let mut source = runtime(opening_package, state.path());
     let mut continuous = runtime(newer, continuous_state.path());
     let mut actual = await_client(state.path());
     let mut baseline = await_client(continuous_state.path());
-    let terminal = open_job(newer, state.path(), "byte_fixture");
+    let terminal = open_job(opening_package, state.path(), "byte_fixture");
+    if planned {
+        actual.attach(terminal, SIZE).unwrap();
+        await_text(&mut actual, "started:");
+        let process = actual.screen().unwrap().process.clone();
+        let (_, writer) = holder(state.path(), terminal);
+        handover(&mut actual, &mut source);
+        source = runtime(newer, state.path());
+        actual = await_client(state.path());
+        actual.attach(terminal, SIZE).unwrap();
+        let screen = actual.screen().unwrap();
+        assert_eq!(screen.process, process);
+        assert_eq!(screen.precision, Precision::Exact);
+        assert!(!screen.controlling);
+        let (_, upgraded) = holder(state.path(), terminal);
+        assert_eq!(upgraded.epoch, writer.epoch + 1);
+    }
     let reference = open_job(newer, continuous_state.path(), "byte_fixture");
     let mut original_pid = 0;
     let mut baseline_pid = 0;
@@ -206,11 +231,7 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str, planned: bool) 
             .is_err()
     );
     if planned {
-        assert!(matches!(
-            actual.request(ClientRequest::Handover).unwrap(),
-            ClientResponse::Transferred { .. }
-        ));
-        source.wait();
+        handover(&mut actual, &mut source);
     } else {
         assert!(matches!(
             rpc(&mut link, Request::ReadCheckpoint { writer }),
