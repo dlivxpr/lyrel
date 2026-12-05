@@ -23,6 +23,7 @@ struct Participant {
     writer: Writer,
     local: Arc<Mutex<Local>>,
     last: Position,
+    verified: Position,
     quiet_since: Instant,
     exception: Option<RecoveryIssue>,
 }
@@ -161,6 +162,7 @@ impl Runtime {
                 writer: local.writer,
                 local: handle.clone(),
                 last: local.position,
+                verified: local.position,
                 quiet_since: Instant::now(),
                 exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
             };
@@ -257,14 +259,16 @@ impl Runtime {
                         participant.last = evidence.head;
                         participant.quiet_since = Instant::now();
                     }
-                    let caught_up = participant.local.try_lock().ok().is_some_and(|local| {
+                    if let Ok(local) = participant.local.try_lock() {
                         if let Some(mut issue) = local.recovery_issue.clone() {
                             issue.retained = Some(range(&evidence));
                             issue.can_continue = true;
                             blockers.push(issue);
+                            continue;
                         }
-                        local.position.covers(evidence.head)
-                    });
+                        participant.verified = local.position;
+                    }
+                    let caught_up = participant.verified.covers(evidence.head);
                     let reason = if saturated {
                         Some(RecoveryReason::PinnedQuota)
                     } else if !caught_up || participant.quiet_since.elapsed() < QUIET_WINDOW {
