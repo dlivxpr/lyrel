@@ -562,6 +562,89 @@ fn desktop_writer_serializes_drafts_and_tracks_the_current_runtime() {
 
 #[test]
 #[ignore = "requires the isolated native SSH fixture"]
+fn desktop_writer_rereads_after_losing_a_successful_save_reply() {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("next");
+    let mut runtime = LocalRuntime::start(&state);
+    let mut current = local_client(&state);
+    let target = Target {
+        host: Host::Bare(fixture()),
+        path: format!("/home/fixture/desktop-reconcile-{}", uuid::Uuid::new_v4()),
+    };
+    remote_shell(&format!("printf baseline > '{}'", target.path));
+
+    let real = Endpoint::runtime(&state).unwrap();
+    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let bridge = Endpoint {
+        address: relay.local_addr().unwrap(),
+        key: real.key,
+    };
+    let client_state = temp.path().join(lyrel_transport::ENDPOINT);
+    std::fs::write(&client_state, serde_json::to_vec(&bridge).unwrap()).unwrap();
+    let fixture = std::thread::spawn(move || {
+        fn frame(source: &mut TcpStream) -> Vec<u8> {
+            use lyrel_wire::frame::{HEADER_LEN, decode_header};
+            let mut header = [0; HEADER_LEN];
+            source.read_exact(&mut header).unwrap();
+            let len = decode_header(header, CLIENT_VERSION, PUBLIC).unwrap();
+            let mut bytes = header.to_vec();
+            bytes.resize(HEADER_LEN + len, 0);
+            source.read_exact(&mut bytes[HEADER_LEN..]).unwrap();
+            bytes
+        }
+
+        for lose_confirmation in [false, true] {
+            let (mut client, _) = relay.accept().unwrap();
+            let mut server = TcpStream::connect(real.address).unwrap();
+            for stream in [&client, &server] {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                server.write_all(&frame(&mut client)).unwrap();
+                client.write_all(&frame(&mut server)).unwrap();
+            }
+            server.write_all(&frame(&mut client)).unwrap();
+            let reply = frame(&mut server);
+            if lose_confirmation {
+                // The Runtime has completed the write. Send no confirmation,
+                // then let the client reconnect straight to the actual Runtime.
+                let decoded: ClientResponse =
+                    lyrel_wire::frame::decode_payload(&reply[lyrel_wire::frame::HEADER_LEN..])
+                        .unwrap();
+                assert!(matches!(decoded, ClientResponse::File(Reply::Saved(_))));
+                std::fs::write(&client_state, serde_json::to_vec(&real).unwrap()).unwrap();
+            } else {
+                client.write_all(&reply).unwrap();
+            }
+        }
+    });
+    let writer = lyrel_client::FileWriter::new(temp.path().to_path_buf(), target.host.clone());
+    let bytes = b"confirmed by reread";
+    assert_eq!(
+        writer
+            .save(
+                target.path.clone(),
+                Baseline::Version(Version::of(b"baseline")),
+                bytes,
+                true
+            )
+            .unwrap(),
+        Reply::Saved(Version::of(bytes))
+    );
+    fixture.join().unwrap();
+    assert_remote(&mut current, &target, bytes);
+    remote_shell(&format!("rm '{}'", target.path));
+    current.request(ClientRequest::Shutdown).unwrap();
+    runtime.wait();
+}
+
+#[test]
+#[ignore = "requires the isolated native SSH fixture"]
 fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("next");
