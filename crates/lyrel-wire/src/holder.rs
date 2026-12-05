@@ -123,6 +123,8 @@ pub struct Evidence {
     #[serde(default)]
     pub first_size: Option<Size>,
     pub head: Position,
+    #[serde(default)]
+    pub rendered: Option<Position>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +147,10 @@ pub enum Request {
     Seal {
         writer: Writer,
         through: u64,
+    },
+    MarkRendered {
+        writer: Writer,
+        through: Position,
     },
     Prepare {
         writer: Writer,

@@ -48,6 +48,7 @@ pub(crate) struct Local {
     wire: Option<Wire>,
     pending: Vec<(u64, Vec<u8>)>,
     replay_end: Option<u64>,
+    rendered: Position,
     sealed: u64,
     closed: bool,
 }
@@ -179,6 +180,7 @@ impl Local {
             wire: None,
             pending: Vec::new(),
             replay_end: None,
+            rendered: Position::INITIAL,
             sealed: 0,
             closed: false,
         }
@@ -278,8 +280,11 @@ impl Local {
         if let Some(issue) = exception {
             self.note_issue(issue.reason, issue.missing.clone());
         }
-        if visual || exception.is_some() {
+        self.rendered = evidence.rendered.unwrap_or(Position::INITIAL);
+        if exception.is_some() {
             self.replay_end = Some(evidence.head.next_needed);
+        } else if visual {
+            self.replay_end = Some(evidence.rendered.unwrap_or(evidence.head).next_needed);
         }
         self.recovering_to = Some(evidence.head);
         let result = self.catch_up();
@@ -291,6 +296,7 @@ impl Local {
         } else {
             self.pending.clear();
         }
+        self.report_rendered()?;
         Ok(())
     }
 
@@ -497,7 +503,21 @@ impl Local {
                 break;
             }
         }
+        if self.recovering_to.is_none() {
+            self.report_rendered()?;
+        }
         self.persist_checkpoint();
+        Ok(())
+    }
+
+    fn report_rendered(&mut self) -> Result<()> {
+        if self.position != self.rendered && self.position.covers(self.rendered) {
+            self.rpc(Request::MarkRendered {
+                writer: self.writer,
+                through: self.position,
+            })?;
+            self.rendered = self.position;
+        }
         Ok(())
     }
 

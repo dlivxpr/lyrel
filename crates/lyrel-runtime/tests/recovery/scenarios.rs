@@ -854,3 +854,78 @@ fn cancelled_preparation_keeps_original_terminals_writable() {
     first.request(ClientRequest::Shutdown).unwrap();
     source.wait();
 }
+
+#[cfg(unix)]
+#[test]
+fn exact_crash_catchup_answers_only_the_new_query() {
+    let state = fixture_state();
+    let mut source = start(state.path(), 32768);
+    let mut client = await_client(state.path());
+    let terminal = open(
+        &mut client,
+        vec![
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            "byte_fixture".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ],
+    );
+    client.attach(terminal, SIZE).unwrap();
+    let original = client.screen().unwrap().process.clone();
+    client.request(ClientRequest::TakeControl).unwrap();
+    await_text(&mut client, "started:");
+    raw_input(&mut client, b"query\n");
+    await_text(&mut client, "answer:1");
+    let (mut link, writer) = holder(state.path(), terminal);
+    stop(&mut source);
+    let Response::Read { evidence, .. } = rpc(
+        &mut link,
+        Request::Read {
+            from: Position::INITIAL,
+        },
+    ) else {
+        panic!("missing Holder evidence")
+    };
+    assert!(matches!(
+        rpc(
+            &mut link,
+            Request::Input {
+                writer,
+                bytes: b"query\n".to_vec()
+            }
+        ),
+        Response::Written(WriteOutcome::Applied)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::Read { events, .. } = rpc(
+            &mut link,
+            Request::Read {
+                from: evidence.head,
+            },
+        ) else {
+            panic!("missing new query")
+        };
+        if !events.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "foreground did not issue another query"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut target = start(state.path(), 32768);
+    let mut returning = await_client(state.path());
+    returning.attach(terminal, SIZE).unwrap();
+    await_text(&mut returning, "answer:2");
+    assert_eq!(returning.screen().unwrap().precision, Precision::Exact);
+    assert_eq!(returning.screen().unwrap().process, original);
+    assert!(!returning.text().contains("malformed fixture input"));
+    returning.request(ClientRequest::TakeControl).unwrap();
+    raw_input(&mut returning, b"query\n");
+    await_text(&mut returning, "answer:3");
+    returning.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
+}

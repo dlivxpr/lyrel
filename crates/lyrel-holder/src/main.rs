@@ -26,6 +26,7 @@ struct Output {
     drained: bool,
     cancelled: bool,
     saturated: bool,
+    rendered: Position,
 }
 
 struct Transfer {
@@ -52,6 +53,7 @@ impl Output {
             first_kept: self.journal.first,
             first_size: Some(self.journal.first_size),
             head: self.journal.head,
+            rendered: Some(self.rendered),
         }
     }
 }
@@ -208,12 +210,12 @@ impl Holder {
                 }
                 Response::Done
             }
-            Request::Read { from } => {
-                let out = self.output.0.lock().unwrap();
-                Response::Read {
-                    evidence: out.evidence(self.terminal, self.initial_size),
-                    events: out.journal.page(from),
+            Request::MarkRendered { writer, through } if writer == self.writer => {
+                let mut out = self.output.0.lock().unwrap();
+                if through.covers(out.rendered) && out.journal.head.covers(through) {
+                    out.rendered = through;
                 }
+                Response::Done
             }
             Request::Prepare { writer, target } if writer == self.writer => {
                 self.prepare(target, None, false)
@@ -388,6 +390,7 @@ fn serve() -> Result<()> {
             drained: false,
             cancelled: false,
             saturated: false,
+            rendered: Position::INITIAL,
         }),
         Condvar::new(),
     ));
@@ -432,7 +435,7 @@ fn serve() -> Result<()> {
         initial_size,
         resume_token,
         rex_token,
-        output,
+        output: Arc::clone(&output),
         state_dir: init.state_dir,
         writer: Writer {
             owner: init.owner,
@@ -452,12 +455,13 @@ fn serve() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let peers = Arc::new(AtomicUsize::new(0));
     loop {
-        if holder.lock().unwrap().tick() {
+        if holder.try_lock().is_ok_and(|mut holder| holder.tick()) {
             return Ok(());
         }
         match listener.accept() {
             Ok((stream, _)) if peers.load(Ordering::Relaxed) < 8 => {
                 let holder = Arc::clone(&holder);
+                let output = Arc::clone(&output);
                 let endpoint = endpoint.clone();
                 let count = Arc::clone(&peers);
                 count.fetch_add(1, Ordering::Relaxed);
@@ -469,7 +473,16 @@ fn serve() -> Result<()> {
                             wire.idle_read()?;
                             loop {
                                 let request = wire.recv::<Request>()?;
-                                let response = holder.lock().unwrap().handle(request);
+                                let response = match request {
+                                    Request::Read { from } => {
+                                        let out = output.0.lock().unwrap();
+                                        Response::Read {
+                                            evidence: out.evidence(init.terminal, initial_size),
+                                            events: out.journal.page(from),
+                                        }
+                                    }
+                                    other => holder.lock().unwrap().handle(other),
+                                };
                                 wire.send(&response)?;
                             }
                         };

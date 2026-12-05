@@ -444,7 +444,7 @@ fn raw_input(client: &mut Client, code: &[u8]) {
 
 #[cfg(unix)]
 #[test]
-fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
+fn planned_then_crash_replay_matches_continuous_grid_and_answers_queries_once() {
     let state = fixture_state();
     let continuous_state = fixture_state();
     let mut runtime = Runtime::start(state.path());
@@ -488,8 +488,8 @@ fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
         await_text(client, "CUT:中");
     }
     let before = actual.screen().unwrap().process.clone();
-    actual.request(ClientRequest::Handover).unwrap();
-    intermediate.wait();
+    intermediate.0.kill().unwrap();
+    assert!(!intermediate.0.wait().unwrap().success());
     let mut next = Runtime::start(state.path());
     let mut actual = await_client(state.path());
     let size = Size { cols: 48, rows: 18 };
