@@ -110,7 +110,7 @@ impl Drop for Preparation {
 impl Runtime {
     pub(crate) fn handover(&self, accept: Vec<RecoveryIssue>) -> Result<ClientResponse> {
         let catalog = self.catalog.lock().unwrap();
-        let Ok(_preparation) = self.preparing.try_lock() else {
+        let Ok(_preparation) = self.preparing.try_write() else {
             bail!("a Runtime transfer is already being prepared");
         };
         if self.transferred.load(Acquire) || self.stopping.load(Acquire) {
