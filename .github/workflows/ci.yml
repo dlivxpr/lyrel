@@ -257,6 +257,26 @@ jobs:
           "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-holder -p lyrel-client
           "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-runtime --test local_terminal
 
+      - name: Attach to released macOS terminal after removing its bundle
+        if: runner.os == 'macOS' && needs.preflight.outputs.tier == 'full' && needs.preflight.outputs.reuse != 'true'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LYREL_LEGACY_RELEASES="$RUNNER_TEMP/lyrel-legacy-releases"
+          for version in 0.5.0 0.5.2 0.5.4 0.5.6; do
+            fixture="$LYREL_LEGACY_RELEASES/v$version"
+            asset="lyrel-$version-macos-arm64.zip"
+            mkdir -p "$fixture"
+            curl --fail --silent --show-error --location --output "$fixture/$asset" "https://github.com/dlivxpr/lyrel/releases/download/v$version/$asset"
+            curl --fail --silent --show-error --location --output "$fixture/checksums.txt" "https://github.com/dlivxpr/lyrel/releases/download/v$version/checksums.txt"
+            (cd "$fixture" && grep -F " $asset" checksums.txt | shasum -a 256 -c -)
+          done
+          target="${{ matrix.target }}"
+          cargo build --locked --target "$target" -p lyrel-cli -p lyrel-client -p lyrel-holder -p lyrel-runtime
+          export LYREL_NEXT_CLI="$PWD/target/$target/debug/lyrel"
+          cargo test --locked --target "$target" -p lyrel-server --test legacy_releases -- --ignored --nocapture
+
       # 包装器保证每个测试进程启动前 ConPTY 三件套就位，这段保真行为只能在真实
       # Windows runner 上验证；Ubuntu preflight 里被 skip 的用例不算 Windows 证据。
       - name: Check the Windows Cargo wrapper
