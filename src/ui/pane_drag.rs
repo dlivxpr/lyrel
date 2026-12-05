@@ -61,11 +61,9 @@ const BAND_MAX: f32 = 120.;
 /// The share of a pane, centred, that means "swap" rather than "split".
 const SWAP_CORE: f32 = 0.34;
 
-/// How long the drop preview takes to slide from one target's rectangle to
-/// the next. The reference this interaction is pinned to (Diri's `GLIDE`, see
-/// `docs/research/diri-right-panel-motion.md`) uses 110 ms: long enough to
-/// read as the target moving, short enough that nobody waits on it. The
-/// terminal underneath never moves — the glide is paint, not layout.
+/// How long the drop preview takes to glide between pane targets. The 110 ms
+/// reference is Diri's `GLIDE`. The glide moves only the painted preview.
+/// <https://github.com/dlivxpr/lyrel/blob/17399facb2f5f0db5e47409b618576b299e9fdc6/docs/research/diri-right-panel-motion.md#L11-L15>
 pub(crate) use crate::ui::motion::GLIDE_MS;
 
 /// Where a dragged pane would land.

@@ -626,9 +626,10 @@ pub(crate) fn default_window_opacity(backdrop: WindowBackdrop, blur: bool) -> f3
 /// transparency, Windows Auto with an opacity override, and macOS native blur.
 /// Preserves the pre-upgrade Windows tint budget. Controlled native black/white
 /// samples match Pre 0.3.10 and Fast 0.1.13 at opacity 0.88, but do not prove the
-/// historical 85% transmission claim; see docs/design-system.md.
+/// historical 85% transmission claim.
 /// With an opaque window the original semantic surface remains fully opaque.
 /// `theme.sidebar` itself stays solid for components on the settings overlay.
+/// <https://github.com/dlivxpr/lyrel/blob/17399facb2f5f0db5e47409b618576b299e9fdc6/docs/design-system.md#L355-L364>
 pub(crate) fn workspace_surface_color(cx: &App) -> Hsla {
     translucent_surface(cx.theme().sidebar, cx)
 }

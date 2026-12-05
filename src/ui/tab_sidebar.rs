@@ -218,12 +218,11 @@ impl Render for DragGroup {
 
 // ── Session-row and group disclosure motion ─────────────────────────────
 //
-// Behavioral reference: Diri's `sidebar/row_motion.rs` and
-// `sidebar/disclosure.rs` at the pinned commit recorded in
-// docs/research/diri-right-panel-motion.md, independently implemented on
-// GPUI Kit. The model is pure: render feeds it the executor's clock and
-// paints what it returns, and a short task keeps frames coming only while
-// something owes one.
+// Behavioral reference: Diri's `sidebar/row_motion.rs` and `sidebar/disclosure.rs`,
+// independently implemented on GPUI Kit.
+// https://github.com/dlivxpr/lyrel/blob/17399facb2f5f0db5e47409b618576b299e9fdc6/docs/research/diri-right-panel-motion.md#L14
+// The model is pure: render feeds it the executor's clock and paints what it
+// returns, and a short task requests frames only while an animation is pending.
 
 /// A row arriving opens its slot by height before its content fades in, so
 /// text never appears squashed into a sliver; a row leaving fades its

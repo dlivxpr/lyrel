@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside } from '@astrojs/starlight/components';
 
-This page collects the interface constraints, localization rules, and delivery conventions that UI or documentation contributions must follow. The authoritative interface constraints (per-screen layout, motion, and acceptance records) live in the repository's internal [design system document](https://github.com/dlivxpr/lyrel/blob/main/docs/design-system.md); this page does not replace it. For code layering and where changes belong, see [Architecture](/en/developers/architecture/).
+This page covers Lyrel's interface design, localization, and contribution conventions. For code layering and where changes belong, see [Architecture](/en/developers/architecture/).
 
 ## Interface colors come from semantic roles
 
@@ -44,6 +44,12 @@ Not every selected element on screen can be painted as a primary button: each ta
 - Menu items, command options, and action buttons never end their names with `…` (even when activating them opens a form); the rule does not apply to status hints or input placeholders.
 - Type sizes follow interface scaling: body 14/16rem, secondary 12/16rem, section titles 16/16rem; secondary text must reach 4.5:1 on content, sidebar, and popover backgrounds alike.
 - Spacing builds on a 4px base: 4–8 for tight content, 8–12 inline, 24–32 between blocks. Sidebar tab rows use a 7px radius, popovers 10px.
+
+## Native materials and motion
+
+- The terminal and both sidebars share one native window material. Translucent sidebars use a tint from the theme, while the window provides the blur. Preserve the user's theme, font, and opacity settings.
+- Respect the user's motion preferences and the system reduced-motion setting. With motion off, show the same result immediately and preserve focus and keyboard access. Sidebar and panel transitions send the final size to the PTY once.
+- Verify material and layout changes in an isolated native window on each applicable platform. Check light, dark, and a representative custom theme, as well as narrow windows and UI scaling. Compare pixels against controlled black and white backgrounds for transparency, and toggle blur against the same high-contrast background.
 
 ## Localization rules
 

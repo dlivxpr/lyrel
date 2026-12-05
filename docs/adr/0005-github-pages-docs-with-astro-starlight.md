@@ -4,12 +4,14 @@
 
 ## 背景与决策
 
-仓库原有公开文档沿用上游 Mintlify 配置（`docs/docs.json`、`docs/home.css`、`docs/index.mdx` 及 40 篇简体中文 `.mdx`），并混合存放内部工程文档（`docs/adr/`、`docs/design-system.md`、`docs/research/` 等）。Mintlify 为闭源托管方案，无法直接输出纯静态站点部署到 GitHub Pages，且原有视觉风格与首页动画剧场高度绑定上游 tty7。
+仓库原有公开文档沿用上游 Mintlify 配置（`docs/docs.json`、`docs/home.css`、`docs/index.mdx` 及 40 篇简体中文 `.mdx`），并与 ADR、界面设计规范和研究记录混放。Mintlify 为闭源托管方案，无法直接输出纯静态站点部署到 GitHub Pages，且原有视觉风格与首页动画剧场高度绑定上游 tty7。
 
 我们决定：
-1. **弃用 Mintlify，采用 Astro + Starlight**：在仓库独立子目录 `website/` 中维护文档站工程（使用 `npm` 与 `package-lock.json`），将公开文档迁入 `website/src/content/docs/`；原有 `docs/` 仅保留内部工程文档（ADR、设计规范、研究记录、工作台基线等），既保持 Rust 仓库根目录整洁，也不与 `AGENTS.md` 中「`docs/` 使用简体中文」的规则冲突。
-2. **全量中英双语与独立简约视觉**：部署至 GitHub Pages（`https://dlivxpr.github.io/lyrel/`，保留随时切换自定义域名的配置），默认语言为简体中文（`/`），英文为 `/en/`，一期即交付全量公开页面的中英双语版本，不留未翻译回退页。视觉直接对齐 `docs/design-system.md` 的纸墨色板（暖白 `#FCFCFB` / 深炭 `#18181A` + 品牌蓝 `#1F6BF0` / `#78A8F5`）与 `lyrel-mark.svg`，采用分板块导航（使用指南 / CLI / 参考 / 开发者），首页去掉伪终端动画并预留亮暗真机截图替换位。
+1. **弃用 Mintlify，采用 Astro + Starlight**：在仓库独立子目录 `website/` 中维护文档站工程（使用 `npm` 与 `package-lock.json`），将公开文档迁入 `website/src/content/docs/`，`docs/` 用于内部工程记录。
+2. **全量中英双语与独立简约视觉**：部署至 GitHub Pages（`https://dlivxpr.github.io/lyrel/`，保留随时切换自定义域名的配置），默认语言为简体中文（`/`），英文为 `/en/`，一期即交付全量公开页面的中英双语版本，不留未翻译回退页。视觉对齐当时工作台的纸墨色板（暖白 `#FCFCFB` / 深炭 `#18181A` + 品牌蓝 `#1F6BF0` / `#78A8F5`）与 `lyrel-mark.svg`，采用分板块导航（使用指南 / CLI / 参考 / 开发者），首页去掉伪终端动画并预留亮暗真机截图替换位。
 3. **独立 CI 与 GitHub Actions Pages 发布**：新增 `.github/workflows/docs.yml`，PR 仅在 `website/**` 改动时运行轻量构建检查，合入 `main` 后通过官方 GitHub Actions Pages 流程发布，不维护 `gh-pages` 分支；同时更新 `.github/scripts/ci-changes.cjs`，确保文档站改动不触发重型 Rust CI。
+
+原内部设计规范、工作台验收基线及配图、研究记录和旧 CI 优化方案保存在[固定版本快照](https://github.com/dlivxpr/lyrel/tree/17399facb2f5f0db5e47409b618576b299e9fdc6/docs)。
 
 ## 备选方案与取舍
 

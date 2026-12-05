@@ -2,7 +2,7 @@
 //!
 //! Renders at the bottom of the File Tree when streaming remote uploads or
 //! downloads are running or recently finished, using the same visual language
-//! as the SFTP transfer tray (`docs/design-system.md`): body ink progress bar
+//! as the SFTP transfer tray: body ink progress bar
 //! on a muted track, danger on error, cancel button while running, and reveal
 //! button for completed downloads.
 
