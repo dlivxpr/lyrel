@@ -7,9 +7,12 @@ usage() {
 }
 
 [[ $# == 4 ]] || usage
-case "$(uname -s)" in
-  Linux|Darwin) ;;
-  *) printf '%s\n' 'This qualification runner requires a Unix PTY.' >&2; exit 2 ;;
+platform=$(uname -sm)
+case "$platform" in
+  'Linux x86_64') target=x86_64-unknown-linux-musl; asset=lyrel-server-linux-x86_64-musl ;;
+  'Linux aarch64') target=aarch64-unknown-linux-musl; asset=lyrel-server-linux-aarch64-musl ;;
+  'Darwin arm64') target=aarch64-apple-darwin; asset=lyrel-server-macos-aarch64 ;;
+  *) printf 'Unsupported Unix release target: %s\n' "$platform" >&2; exit 2 ;;
 esac
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -50,28 +53,51 @@ package() (
   local stage=$1 revision=$2
   shift 2
   local dest="$out/$stage"
+  local archive="$stage-local-candidate.tar.gz"
   snapshot "$revision" "$dest/source"
-  mkdir "$dest/artifact"
+  mkdir "$dest/staging" "$dest/artifact" "$dest/dist"
   cd "$dest/source"
-  if ! CARGO_TARGET_DIR="$dest/target" cargo build --locked -p lyrel-runtime -p lyrel-holder \
-    -p lyrel-client -p lyrel-server "$@" >"$dest/build.log" 2>&1; then
+  export RUSTFLAGS='-C strip=symbols'
+  export CXXFLAGS_x86_64_unknown_linux_musl='-DSIMDUTF_IMPLEMENTATION_ICELAKE=0'
+  local subcommand=build
+  [[ "$target" != *-linux-musl ]] || subcommand=zigbuild
+  local packages=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-server)
+  if ! CARGO_TARGET_DIR="$dest/target" cargo "$subcommand" --release --locked \
+    --target "$target" "${packages[@]}" "$@" >"$dest/build.log" 2>&1; then
     cat "$dest/build.log" >&2
     exit 1
   fi
-  local compiled="$dest/target/debug"
+  local compiled="$dest/target/$target/release"
   # Some local build accelerators materialize the binaries inside the source checkout.
-  [[ -f "$compiled/lyrel-runtime" ]] || compiled="$PWD/target/debug"
-  for binary in lyrel-runtime lyrel-holder lyrel-client lyrel-server; do
-    cp "$compiled/$binary" "$dest/artifact/"
-  done
-  cd "$dest/artifact"
+  [[ -f "$compiled/lyrel-runtime" ]] || compiled="$PWD/target/$target/release"
+  if [[ "$target" == *-linux-musl ]]; then
+    bash .github/scripts/assert-static.sh "$compiled/lyrel-server" >"$dest/package.log" 2>&1
+  else
+    codesign --force --sign - "$compiled/lyrel-server"
+    bash .github/scripts/assert-macho.sh "$compiled/lyrel-server" arm64 >"$dest/package.log" 2>&1
+  fi
+  cp "$compiled/lyrel-server" "$dest/dist/$asset"
+  chmod +x "$dest/dist/$asset"
+  if [[ "$target" == *-linux-musl ]]; then
+    bash .github/scripts/generate-checksums.sh "$dest/dist" >>"$dest/package.log" 2>&1
+  else
+    (cd "$dest/dist"; hashes "$asset" > checksums.txt)
+  fi
+  local bins=(lyrel-client lyrel-holder lyrel-runtime lyrel-server)
+  cp "$compiled/lyrel-client" "$compiled/lyrel-holder" "$compiled/lyrel-runtime" "$dest/staging/"
+  cp "$dest/dist/$asset" "$dest/staging/lyrel-server"
+  cp LICENSE "$dest/staging/"
+  cd "$dest/staging"
   {
-    printf 'class=local-candidate\nstage=%s\nrevision=%s\n' "$stage" "$revision"
+    printf 'class=local-candidate\nstage=%s\nrevision=%s\ntarget=%s\n' "$stage" "$revision" "$target"
     printf 'build_args=%s\n' "$*"
     rustc -vV
   } > identity
-  hashes lyrel-client lyrel-holder lyrel-runtime lyrel-server > SHA256SUMS
-  tar -czf "$dest/$stage-local-candidate.tar.gz" identity SHA256SUMS lyrel-client lyrel-holder lyrel-runtime lyrel-server
+  hashes LICENSE "${bins[@]}" > SHA256SUMS
+  tar -czf "$dest/$archive" identity SHA256SUMS LICENSE "${bins[@]}"
+  tar -xzf "$dest/$archive" -C "$dest/artifact"
+  (cd "$dest/artifact"; hashes LICENSE "${bins[@]}" | diff -u SHA256SUMS -)
+  (cd "$dest"; hashes "$archive" > SHA256SUMS)
 )
 
 package N "$n"

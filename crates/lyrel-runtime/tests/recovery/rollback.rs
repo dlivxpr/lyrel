@@ -222,9 +222,9 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str, planned: bool) 
     drop(actual);
     let mut target = runtime(older, state.path());
     let mut actual = await_client(state.path());
-    let listed: Vec<Terminal> =
+    let listed: Terminal =
         serde_json::from_slice(&client_cli(older, state.path(), &["list".into()])).unwrap();
-    assert_eq!(listed, [terminal]);
+    assert_eq!(listed, terminal);
     actual.attach(terminal, RESIZED).unwrap();
     let screen = actual.screen().unwrap();
     assert_eq!(screen.process, Process::Running { pid: original_pid });
