@@ -1,0 +1,13 @@
+[package]
+name = "lyrel-client"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+lyrel-wire = { path = "../lyrel-wire" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -20,6 +20,10 @@ function graph() {
       { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-protocol', dependencies: [] },
+      { name: 'lyrel-wire', dependencies: [] },
+      { name: 'lyrel-client', dependencies: [workspaceDep('lyrel-wire')] },
+      { name: 'lyrel-holder', dependencies: [workspaceDep('lyrel-wire'), dep('portable-pty')] },
+      { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-wire'), dep('rio-vt')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
       { name: 'lyrel-insights', dependencies: [dep('lyrel-protocol')] },
@@ -35,6 +39,10 @@ function graph() {
       ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'rusqlite'])],
       ['lyrel-core', new Set(['lyrel-protocol', 'rusqlite'])],
       ['lyrel-protocol', new Set()],
+      ['lyrel-wire', new Set()],
+      ['lyrel-client', new Set(['lyrel-wire'])],
+      ['lyrel-holder', new Set(['lyrel-wire', 'portable-pty'])],
+      ['lyrel-runtime', new Set(['lyrel-wire', 'rio-vt'])],
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-protocol', 'lsp-types'])],
       ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
@@ -48,6 +56,16 @@ const check = ({ packages, normal, headless }) => graphViolations(packages, norm
 
 test('dev-only engines and a standalone updater do not breach the production graph', () => {
   assert.deepEqual(check(graph()), []);
+});
+
+test('rejects linking the Next Runtime or parser into the thin client', () => {
+  const input = graph();
+  input.normal.get('lyrel-client').add('lyrel-runtime');
+  input.normal.get('lyrel-client').add('rio-vt');
+  assert.deepEqual(check(input), [
+    'lyrel-client reaches lyrel-runtime through normal dependencies',
+    'lyrel-client reaches rio-vt through normal dependencies',
+  ]);
 });
 
 test('rejects desktop packages reached indirectly by a Linux headless member', () => {

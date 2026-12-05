@@ -6460,6 +6460,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyrel-client"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "lyrel-wire",
+ "serde_json",
+]
+
+[[package]]
 name = "lyrel-content-diff"
 version = "0.5.6"
 dependencies = [
@@ -6587,6 +6596,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyrel-holder"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "lyrel-wire",
+ "portable-pty",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lyrel-insights"
 version = "0.5.6"
 dependencies = [
@@ -6664,6 +6688,26 @@ dependencies = [
  "smol",
  "tempfile",
  "toml_edit 0.25.21+spec-1.1.0",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-runtime"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "libc",
+ "lyrel-client",
+ "lyrel-protocol",
+ "lyrel-wire",
+ "rio-vt",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6775,6 +6819,17 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "lyrel-wire"
+version = "0.5.6"
+dependencies = [
+ "hmac 0.13.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]

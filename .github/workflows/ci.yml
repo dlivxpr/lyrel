@@ -244,6 +244,19 @@ jobs:
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'
 
+      - name: Verify the Next local terminal and Holder independently
+        if: needs.preflight.outputs.reuse != 'true'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-holder -p lyrel-client
+          "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-runtime --test local_terminal
+
       # 包装器保证每个测试进程启动前 ConPTY 三件套就位，这段保真行为只能在真实
       # Windows runner 上验证；Ubuntu preflight 里被 skip 的用例不算 Windows 证据。
       - name: Check the Windows Cargo wrapper

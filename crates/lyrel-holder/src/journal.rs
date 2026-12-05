@@ -1,0 +1,138 @@
+use std::collections::VecDeque;
+
+use lyrel_wire::holder::{Event, Position};
+use lyrel_wire::terminal::Size;
+
+const MAX_PAGE: usize = 32 * 1024;
+const RESIZE_COST: usize = 64;
+
+pub(crate) struct Journal {
+    records: VecDeque<(Position, Event)>,
+    pub(crate) first: Position,
+    pub(crate) head: Position,
+    pub(crate) size: Size,
+    used: usize,
+    limit: usize,
+    pub(crate) pinned: bool,
+}
+
+impl Journal {
+    pub(crate) fn new(size: Size, limit: usize) -> Self {
+        Self {
+            records: VecDeque::new(),
+            first: Position::INITIAL,
+            head: Position::INITIAL,
+            size,
+            used: 0,
+            limit,
+            pinned: false,
+        }
+    }
+
+    pub(crate) fn room(&self, len: usize) -> bool {
+        !self.pinned || self.used.saturating_add(len) <= self.limit
+    }
+
+    pub(crate) fn output(&mut self, data: &[u8]) {
+        let start = self.head;
+        self.head.next_needed += data.len() as u64;
+        self.push(
+            start,
+            Event::Output {
+                start: start.next_needed,
+                bytes: data.to_vec(),
+            },
+            data.len(),
+        );
+    }
+
+    pub(crate) fn can_resize(&self) -> bool {
+        self.room(RESIZE_COST)
+    }
+
+    pub(crate) fn resize(&mut self, size: Size) {
+        let start = self.head;
+        self.head.last_resize += 1;
+        self.size = size;
+        self.push(
+            start,
+            Event::Resize {
+                offset: start.next_needed,
+                serial: self.head.last_resize,
+                size,
+            },
+            RESIZE_COST,
+        );
+    }
+
+    fn push(&mut self, start: Position, event: Event, cost: usize) {
+        self.used += cost;
+        self.records.push_back((start, event));
+        while self.used > self.limit {
+            let (start, removed) = self.records.pop_front().unwrap();
+            self.first = start;
+            match removed {
+                Event::Output { bytes, .. } => {
+                    self.used -= bytes.len();
+                    self.first.next_needed += bytes.len() as u64;
+                }
+                Event::Resize { serial, .. } => {
+                    self.used -= RESIZE_COST;
+                    self.first.last_resize = serial;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn page(&self, from: Position) -> Vec<Event> {
+        let from = if from.next_needed < self.first.next_needed
+            || from.last_resize < self.first.last_resize
+        {
+            self.first
+        } else {
+            from
+        };
+        let mut start = 0;
+        let mut end = self.records.len();
+        while start < end {
+            let mid = start + (end - start) / 2;
+            let key = self.records[mid].0;
+            if key.next_needed < from.next_needed || key.last_resize < from.last_resize {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        let mut events = Vec::new();
+        let mut cost = 0;
+        for (_, event) in self.records.iter().skip(start) {
+            let (record, size) = match event {
+                Event::Output { start, bytes } => (
+                    Event::Output {
+                        start: *start,
+                        bytes: bytes.clone(),
+                    },
+                    bytes.len(),
+                ),
+                Event::Resize {
+                    offset,
+                    serial,
+                    size,
+                } => (
+                    Event::Resize {
+                        offset: *offset,
+                        serial: *serial,
+                        size: *size,
+                    },
+                    RESIZE_COST,
+                ),
+            };
+            events.push(record);
+            cost += size;
+            if cost >= MAX_PAGE {
+                break;
+            }
+        }
+        events
+    }
+}
