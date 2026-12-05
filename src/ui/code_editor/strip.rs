@@ -17,10 +17,9 @@ mod gpui_tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-    use lyrel_document::text::{EditorConfig, TextFormat};
 
     use super::super::nav::gpui_tests::open_rs;
-    use super::super::{BufferKind, test_host};
+    use super::super::test_host;
     use super::*;
     use crate::ui::app::test_window::harness_with_tabs;
     use lyrel_ui_base::actions::{

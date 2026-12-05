@@ -666,6 +666,15 @@ impl LyrelApp {
         self.editor.update(cx, |editor, cx| {
             editor.strip_pick(tab, code, id, window, cx);
         });
+        if code.active_id() == Some(id) {
+            let group = code.group();
+            self.publish_code_view(
+                super::workbench_layout::CodeView(tab, group, id),
+                None,
+                window,
+                cx,
+            );
+        }
     }
 
     fn on_strip_picker_key(
@@ -682,6 +691,7 @@ impl LyrelApp {
         let Some(code) = self.tabs.active_mut().and_then(|t| t.code.as_deref_mut()) else {
             return;
         };
+        let before = code.active_id();
         self.editor.update(cx, |editor, cx| {
             editor.strip_picker_key(
                 lyrel_workbench_editor::code_editor::strip::StripTarget { tab, code },
@@ -692,6 +702,15 @@ impl LyrelApp {
                 cx,
             );
         });
+        if let Some(id) = code.active_id().filter(|id| Some(*id) != before) {
+            let group = code.group();
+            self.publish_code_view(
+                super::workbench_layout::CodeView(tab, group, id),
+                None,
+                window,
+                cx,
+            );
+        }
     }
 
     /// Closes the file with this buffer in the front tab's strip, wherever it
