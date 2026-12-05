@@ -17,16 +17,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use lyrel_core::daemon::protocol::{SftpEntry, SftpEntryKind, SftpOp, SftpOpResult};
 use lyrel_core::host::{DocumentWrite, ShellInventory, WriteBaseline};
 use lyrel_ui_base::host_ops::{Entry, Host, HostId, MTime, Meta, Output, SearchHit, WatchSub};
-use lyrel_ui_base::route::SftpRoute;
 
-use crate::sftp_client::SftpClient;
+use crate::sftp_client::SftpEndpoint;
 
 type DocumentWriter =
     dyn Fn(String, &[u8], WriteBaseline) -> io::Result<DocumentWrite> + Send + Sync;
 
 pub struct SftpHost {
     id: HostId,
-    route: SftpRoute,
+    route: SftpEndpoint,
     writer: Option<Box<DocumentWriter>>,
     /// Detected remote path separator (`b'/'` by default; latches to `b'\\'`
     /// as soon as a Windows path is observed from the server or caller).
@@ -34,7 +33,8 @@ pub struct SftpHost {
 }
 
 impl SftpHost {
-    pub fn new(route: SftpRoute) -> Self {
+    pub fn new(route: impl Into<SftpEndpoint>) -> Self {
+        let route = route.into();
         let id = HostId::from_connection_key(&route.connection_key());
         SftpHost {
             id,
@@ -62,7 +62,7 @@ impl SftpHost {
     }
 
     fn op(&self, op: SftpOp) -> io::Result<SftpOpResult> {
-        match SftpClient::op(&self.route, op) {
+        match self.route.op(op) {
             SftpOpResult::Error(e) => Err(sftp_io(e)),
             other => Ok(other),
         }
@@ -140,7 +140,7 @@ impl Host for SftpHost {
     fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
         let raw = rpath(dir);
         self.observe_path(&raw);
-        let entries = SftpClient::list(&self.route, &raw).map_err(sftp_io)?;
+        let entries = self.route.list(&raw).map_err(sftp_io)?;
         Ok(entries
             .iter()
             .map(|e| Entry {

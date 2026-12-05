@@ -397,8 +397,10 @@ impl SftpManager {
             done_at: Mutex::new(None),
         });
         self.jobs.lock().unwrap().insert(id, job.clone());
+        let transport = Arc::clone(conn);
 
         SshManager::global().handle().spawn(async move {
+            let _transport = transport;
             run_transfer(sftp, spec, job).await;
         });
         Ok(id)
