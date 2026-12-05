@@ -34,11 +34,97 @@ fn active_id(app: &Entity<LyrelApp>, vcx: &VisualTestContext) -> Option<BufferId
 }
 
 #[gpui_kit::test]
+fn shared_draft_keeps_fold_scroll_and_focus_local(cx: &mut TestAppContext) {
+    use gpui_kit::{Focusable as _, point, px, size};
+
+    let remote = canonical_tempdir();
+    let path = Path::new("/folded.rs");
+    let mut source = String::from(
+        "fn start() {}\nfn folded() {\n    let nested = 1;\n    let still_nested = nested + 1;\n}\n",
+    );
+    for row in 0..180 {
+        use std::fmt::Write as _;
+        writeln!(source, "fn filler_{row}() {{}}").unwrap();
+    }
+    std::fs::write(remote.path().join("folded.rs"), &source).unwrap();
+    let host = FileHost::mapped(
+        HostId::from_connection_key("workbench-fold-fixture"),
+        remote.path(),
+    );
+    let (a, mut a_view, _a_streams) = harness_with_tabs(cx, 1);
+    let (b, mut b_view, _b_streams) = harness_with_tabs(cx, 1);
+    for (app, view) in [(&a, &mut a_view), (&b, &mut b_view)] {
+        view.simulate_resize(size(px(1150.), px(540.)));
+        app.update_in(view, |app, window, cx| {
+            app.editor_open_on_host(host.clone(), path, window, cx)
+        });
+        wait_until(view, |view| active_id(app, view).is_some());
+    }
+    let input = |app: &Entity<LyrelApp>, view: &VisualTestContext| {
+        app.read_with(view, |app, cx| {
+            app.active_buffer(cx).unwrap().input.code().unwrap().clone()
+        })
+    };
+    let first = input(&a, &a_view);
+    let second = input(&b, &b_view);
+    wait_until(&mut b_view, |view| {
+        view.update(|window, cx| {
+            window.render_frame(cx);
+            !second.read(cx).fold_candidates().is_empty()
+        })
+    });
+    let offset = point(px(0.), px(-240.));
+    b_view.update(|window, cx| {
+        second.update(cx, |input, cx| {
+            input.fold_all(cx);
+            input.set_scroll_offset(offset, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            second
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_none()
+        );
+        assert_eq!(second.read(cx).scroll_offset(), offset);
+    });
+    a_view.update(|window, cx| {
+        assert!(
+            first
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_some()
+        );
+        assert_eq!(first.read(cx).scroll_offset().y, px(0.));
+        window.input("// ", cx);
+    });
+    wait_until(&mut b_view, |view| {
+        view.update(|_, cx| second.read(cx).text().to_string().starts_with("// fn"))
+    });
+    b_view.update(|window, cx| {
+        assert!(
+            second
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_none()
+        );
+        assert_eq!(second.read(cx).scroll_offset(), offset);
+        assert!(second.read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
 fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut TestAppContext) {
+    use crate::ui::app::workbench_layout::{prepare, submit};
     use crate::ui::diff_overlay::DiffLoad;
     use crate::ui::scm::diff::{DiffSource, LineKind};
     use lyrel_core::core::machine::MachineStore;
-    use lyrel_core::daemon::control::{ControlClient, ControlHello};
+    use lyrel_core::core::machine::{Axis, LayoutDelta, workbench::WorkbenchLayoutOp};
+    use lyrel_core::daemon::control::{ControlClient, ControlEvent, ControlHello};
     use lyrel_core::host::{local as local_host, server};
     use lyrel_ui_base::host_registry::HostRegistry;
     use std::net::{TcpListener, TcpStream};
@@ -81,6 +167,7 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
         remote.path(),
     );
     let (a, mut a_cx, _a_streams) = harness_with_tabs(cx, 1);
+    a_cx.simulate_resize(gpui_kit::size(gpui_kit::px(1900.), gpui_kit::px(860.)));
     let (b, mut b_cx, _b_streams) = harness_with_tabs(cx, 1);
     let a_workspace = a.read_with(&a_cx, |app, _| app.workspace);
     let b_workspace = b.read_with(&b_cx, |app, _| app.workspace);
@@ -100,8 +187,39 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
             server::Services::with_machine(shared),
         )
     });
-    let hello = ControlHello::host_rpc("workbench-test", "fixture");
-    let client = Arc::new(ControlClient::over_tcp(wire, &hello, Box::new(|_| {})).unwrap());
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let hello =
+        ControlHello::host_rpc("workbench-test", "fixture").with_workbench_client("desktop");
+    let client = Arc::new(
+        ControlClient::over_tcp(
+            wire,
+            &hello,
+            Box::new(move |event| {
+                if let ControlEvent::Layout { workspace, delta } = event
+                    && matches!(*delta, LayoutDelta::WorkbenchChanged)
+                {
+                    let _ = events_tx.send(workspace);
+                }
+            }),
+        )
+        .unwrap(),
+    );
+    let second_wire = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (second_peer, _) = listener.accept().unwrap();
+    let shared = Arc::clone(&store);
+    let served_other = std::thread::spawn(move || {
+        server::serve_with(
+            second_peer,
+            local_host::new(),
+            server::Services::with_machine(shared),
+        )
+    });
+    let other = ControlClient::over_tcp(
+        second_wire,
+        &ControlHello::host_rpc("another", "fixture-other"),
+        Box::new(|_| {}),
+    )
+    .unwrap();
     a_cx.update(|_, cx| {
         crate::ui::local_link::LocalLink::install_client_for_test(cx, client.clone())
     });
@@ -213,6 +331,48 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
         })
     });
     assert_eq!(block_count(a_workspace), 2);
+    let leaf = a.read_with(&a_cx, |app, _| {
+        app.tabs[0].diff_overlay.as_ref().unwrap().block.unwrap()
+    });
+    let position =
+        |view: &VisualTestContext| a.read_with(view, |app, _| app.workbench_diff_position(leaf));
+    wait_until(&mut a_cx, |view| {
+        position(view).is_some_and(|(_, before)| !before)
+    });
+    let anchor = position(&a_cx).unwrap().0;
+    a_cx.update(|window, cx| window.click("workbench-move-diff", cx));
+    wait_until(&mut a_cx, |view| position(view) == Some((anchor, true)));
+    let saved_layout = store.workbench_layout(a_workspace).unwrap();
+    assert_eq!(
+        saved_layout.layout.root.as_ref().unwrap().pane_ids(),
+        [leaf, anchor]
+    );
+    submit(
+        &other,
+        a_workspace,
+        prepare(
+            &saved_layout,
+            WorkbenchLayoutOp::Move {
+                id: leaf,
+                anchor,
+                axis: Axis::Horizontal,
+                first: false,
+            },
+        ),
+    )
+    .unwrap();
+    let workspace_key = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(workspace_key, a_workspace.to_string());
+    cx.update(|cx| {
+        crate::ui::tree_sync::on_layout_delta(
+            cx,
+            HostId::LOCAL,
+            &workspace_key,
+            LayoutDelta::WorkbenchChanged,
+        )
+    });
+    wait_until(&mut a_cx, |view| position(view) == Some((anchor, false)));
+    assert_eq!(text(&b, &b_cx), "BCbase\n");
     a.update_in(&mut a_cx, |app, window, cx| {
         app.close_diff_overlay(window, cx)
     });
@@ -220,11 +380,26 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
     a.update_in(&mut a_cx, |app, window, cx| {
         app.editor_close_file(0, window, cx)
     });
-    b.update_in(&mut b_cx, |app, window, cx| {
-        app.editor_close_file(0, window, cx)
+    let b_layout = store.workbench_layout(b_workspace).unwrap();
+    let code_leaf = *b_layout.layout.blocks.keys().next().unwrap();
+    submit(
+        &other,
+        b_workspace,
+        prepare(&b_layout, WorkbenchLayoutOp::Close { id: code_leaf }),
+    )
+    .unwrap();
+    let workspace_key = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(workspace_key, b_workspace.to_string());
+    cx.update(|cx| {
+        crate::ui::tree_sync::on_layout_delta(
+            cx,
+            HostId::LOCAL,
+            &workspace_key,
+            LayoutDelta::WorkbenchChanged,
+        )
     });
-    wait_until(&mut b_cx, |_| {
-        block_count(a_workspace) == 0 && block_count(b_workspace) == 0
+    wait_until(&mut b_cx, |view| {
+        block_count(a_workspace) == 0 && active_id(&b, view).is_none()
     });
     b.read_with(&b_cx, |app, cx| {
         assert!(app.active_buffer(cx).is_none());
@@ -290,6 +465,8 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
     assert!(cx.update(|cx| crate::ui::windows::WindowRegistry::open_windows(cx).is_empty()));
     assert_eq!(std::fs::read(&alternate).unwrap(), saved);
     client.close();
+    other.close();
+    served_other.join().unwrap().unwrap();
     served.join().unwrap().unwrap();
 }
 

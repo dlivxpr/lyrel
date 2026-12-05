@@ -3124,6 +3124,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffNextChange => "下一处更改 (N)",
         L10nKey::DiffMoveBefore => "转到移动前的第 {line} 行",
         L10nKey::DiffMoveAfter => "转到移动后的第 {line} 行",
+        L10nKey::WorkbenchMoveDiffLeft => "向左移动暂存差异",
+        L10nKey::WorkbenchMoveDiffRight => "向右移动暂存差异",
         L10nKey::DiffContentUnknownBinary => "二进制文件 · 不支持预览",
         L10nKey::DiffContentTextBytes => "文本对比的每个版本上限为 2 MiB。",
         L10nKey::DiffSvgCode => "代码",

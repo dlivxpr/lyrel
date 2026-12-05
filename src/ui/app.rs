@@ -302,6 +302,10 @@ pub struct LyrelApp {
     pub(crate) monitor: crate::ui::panel_monitor::MonitorState,
     pub(crate) editor: Entity<lyrel_workbench_editor::code_editor::EditorPanelState>,
     code_blocks: std::collections::HashMap<workbench_layout::CodeView, workbench_layout::CodeBlock>,
+    workbench_layout: Option<(
+        WorkspaceId,
+        lyrel_core::core::machine::workbench::WorkbenchLayout,
+    )>,
     _editor_events: Subscription,
     _editor_observer: Subscription,
     pub(crate) sidebar_width: Rc<Cell<f32>>,

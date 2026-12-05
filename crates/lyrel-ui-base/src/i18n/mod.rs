@@ -2670,6 +2670,8 @@ l10n_keys! {
     DiffNextChange,
     DiffMoveBefore,
     DiffMoveAfter,
+    WorkbenchMoveDiffLeft,
+    WorkbenchMoveDiffRight,
     DiffContentUnknownBinary,
     DiffContentTextBytes,
     DiffSvgCode,

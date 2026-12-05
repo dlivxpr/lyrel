@@ -14,7 +14,7 @@ fn a_lagged_connection_hears_a_resync_instead_of_the_superseded_backlog() {
             .unwrap();
     }
     lagged.store(true, Ordering::Release);
-    spawn_layout_forwarder(rx, sink, Arc::clone(&lagged));
+    spawn_layout_forwarder(rx, sink, Arc::clone(&lagged), true);
 
     assert_eq!(
         ControlServerMsg::read(&mut client_end).unwrap(),

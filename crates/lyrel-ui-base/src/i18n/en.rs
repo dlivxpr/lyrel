@@ -3497,6 +3497,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffNextChange => "Next change (N)",
         L10nKey::DiffMoveBefore => "Go to original line {line}",
         L10nKey::DiffMoveAfter => "Go to moved line {line}",
+        L10nKey::WorkbenchMoveDiffLeft => "Move Staged Diff Left",
+        L10nKey::WorkbenchMoveDiffRight => "Move Staged Diff Right",
         L10nKey::DiffContentUnknownBinary => "Binary file · No supported preview",
         L10nKey::DiffContentTextBytes => "Text comparison is limited to 2 MiB per version.",
         L10nKey::DiffSvgCode => "Code",

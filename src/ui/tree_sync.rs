@@ -1790,6 +1790,7 @@ fn finish_hydration(
     outcome: io::Result<(Machine, WsMirror, Session, Arrival)>,
 ) {
     if settle_hydration(cx, client_ws, epoch, adopt, outcome) {
+        crate::ui::app::workbench_layout::refresh_window(cx, client_ws);
         open_parked_path(cx, client_ws);
     }
 }
@@ -2037,6 +2038,16 @@ fn on_workspace_deleted(cx: &mut App, client_ws: WorkspaceId) {
 }
 
 pub(crate) fn on_layout_delta(cx: &mut App, host: HostId, key: &str, delta: LayoutDelta) {
+    if matches!(delta, LayoutDelta::WorkbenchChanged) {
+        for (window, _) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+            if WorkspaceStore::host_of(cx, window) == host
+                && tree_workspace_id(cx, window).to_string() == key
+            {
+                crate::ui::app::workbench_layout::refresh_window(cx, window);
+            }
+        }
+        return;
+    }
     if host.is_local()
         && let LayoutDelta::WorkspaceCreated { workspace } = &delta
         && workspace.foreign_view.is_some()

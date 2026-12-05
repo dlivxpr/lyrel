@@ -538,3 +538,170 @@ fn native_ssh_lyrel_usage_identifies_the_remote_daemon(_: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui_kit::test]
+#[ignore = "requires isolated pinned SSH and matching Linux and desktop servers"]
+fn native_ssh_independent_editors_recover_the_losing_draft(cx: &mut TestAppContext) {
+    use crate::ui::diff_overlay::DiffLoad;
+    use crate::ui::scm::diff::{DiffSource, LineKind};
+    use gpui_kit::test::TestWindowExt as _;
+    use lyrel_core::host::Host as _;
+    use lyrel_ui_base::actions::EditorSaveAs;
+    use lyrel_ui_base::host_registry::HostRegistry;
+    use lyrel_ui_base::i18n::{L10nKey, t};
+
+    let binary = PathBuf::from(
+        std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("same-commit local server"),
+    );
+    let fixture = crate::native_ssh_graphics_fixture::NativeSshFixture::start(&binary);
+    lyrel_core::core::config::set_config_dir(fixture.local_config_dir());
+    let a_host = fixture.connect_control_as("draft-a", "draft-a", "fixture-a");
+    let b_host = fixture.connect_control_as("draft-b", "draft-b", "fixture-b");
+    assert_eq!(a_host.peer().instance, b_host.peer().instance);
+    assert_ne!(a_host.id(), b_host.id());
+    let (a, mut a_view, _a_streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
+    let (b, mut b_view, _b_streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
+    fn wait(
+        view: &mut gpui_kit::VisualTestContext,
+        mut ready: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            view.run_until_parked();
+            if ready(view) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "native editor did not settle");
+            view.executor().advance_clock(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    const A_EDIT: &str = "client A\nfirst line\nlast A\n";
+    const B_EDIT: &str = "client B\nfirst line\nlast B\n";
+    let root = fixture.remote_path("drafts");
+    a_host.create_dir(&root, true).unwrap();
+    let git = |args: &[&str]| {
+        let output = a_host.git(&root, args).unwrap();
+        assert_eq!(output.status, Some(0), "git {args:?}: {:?}", output.stderr);
+        output.stdout
+    };
+    git(&["init", "--quiet"]);
+    let review = a_host.join(&root, "review.txt");
+    a_host.write_file(&review, b"committed\n").unwrap();
+    git(&["add", "--", "review.txt"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    a_host.write_file(&review, b"staged only\n").unwrap();
+    git(&["add", "--", "review.txt"]);
+    a_host.write_file(&review, b"worktree only\n").unwrap();
+    a.update_in(&mut a_view, |app, window, cx| {
+        HostRegistry::insert(cx, a_host.clone());
+        app.open_diff_overlay(
+            a_host.id(),
+            root.clone(),
+            DiffSource::Staged,
+            Some("review.txt".into()),
+            window,
+            cx,
+        );
+    });
+    wait(&mut a_view, |view| {
+        a.read_with(view, |app, _| {
+            let Some(diff) = &app.tabs[0].diff_overlay else {
+                return false;
+            };
+            let DiffLoad::Ready(snapshot) = &diff.load else {
+                return false;
+            };
+            assert_eq!(diff.host_id, a_host.id());
+            let inserted: Vec<_> = snapshot
+                .files
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.kind == LineKind::Added)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(inserted, ["staged only"]);
+            true
+        })
+    });
+    a.update_in(&mut a_view, |app, window, cx| {
+        app.close_diff_overlay(window, cx)
+    });
+    assert_eq!(a_host.read_file(&review, 4096).unwrap(), b"worktree only\n");
+    assert_eq!(git(&["show", ":review.txt"]), b"staged only\n");
+    for (round, order) in [[0, 1], [1, 0]].into_iter().enumerate() {
+        let original = a_host.join(&root, &format!("original-{round}.txt"));
+        let alternate = a_host.join(&root, &format!("recovered-{round}.txt"));
+        a_host.write_file(&original, b"common baseline\n").unwrap();
+        let mut editors = [
+            (&a, &mut a_view, &a_host, A_EDIT),
+            (&b, &mut b_view, &b_host, B_EDIT),
+        ];
+        for (app, view, host, text) in &mut editors {
+            app.update_in(*view, |app, window, cx| {
+                app.editor_open_on_host((*host).clone(), &original, window, cx);
+            });
+            wait(view, |view| {
+                app.read_with(view, |app, cx| {
+                    app.active_buffer(cx)
+                        .is_some_and(|file| file.path == original)
+                })
+            });
+            view.update(|window, cx| {
+                window.press("secondary-a", cx);
+                window.input(text, cx);
+            });
+            wait(view, |view| {
+                app.read_with(view, |app, cx| app.active_buffer(cx).unwrap().dirty)
+            });
+        }
+        let (winner, view, host, winning) = &mut editors[order[0]];
+        view.update(|window, cx| window.press("secondary-s", cx));
+        wait(view, |view| {
+            winner.read_with(view, |app, cx| {
+                app.active_buffer(cx)
+                    .is_some_and(|file| !file.dirty && !file.saving)
+            })
+        });
+        assert_eq!(host.read_file(&original, 4096).unwrap(), winning.as_bytes());
+        let winning = *winning;
+        let (loser, view, host, losing) = &mut editors[order[1]];
+        view.update(|window, cx| window.press("secondary-s", cx));
+        wait(view, |view| view.has_pending_prompt());
+        loser.read_with(*view, |app, cx| {
+            let file = app.active_buffer(cx).unwrap();
+            assert!(file.dirty && file.conflict.is_some());
+            assert_eq!(
+                file.input.code().unwrap().read(cx).text().to_string(),
+                *losing
+            );
+        });
+        assert_eq!(host.read_file(&original, 4096).unwrap(), winning.as_bytes());
+        view.simulate_prompt_answer(t(L10nKey::Cancel));
+        view.run_until_parked();
+        view.dispatch_action(EditorSaveAs);
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.press("secondary-a", cx);
+            window.input(alternate.to_str().unwrap(), cx);
+            window.press("enter", cx);
+        });
+        wait(view, |view| {
+            loser.read_with(view, |app, cx| {
+                app.active_buffer(cx)
+                    .is_some_and(|file| file.path == alternate && !file.saving && !file.dirty)
+            })
+        });
+        assert_eq!(host.read_file(&alternate, 4096).unwrap(), losing.as_bytes());
+        assert_eq!(host.read_file(&original, 4096).unwrap(), winning.as_bytes());
+    }
+}
