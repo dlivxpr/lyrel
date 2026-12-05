@@ -22,7 +22,11 @@ fn main() -> Result<()> {
     match action.as_deref() {
         Some("list") => show(client.request(ClientRequest::List)?)?,
         Some("open" | "open-with-disk-history") => {
-            let launch = Launch { argv: args.collect(), cwd: None, size: DEFAULT_SIZE };
+            let launch = Launch {
+                argv: args.collect(),
+                cwd: None,
+                size: DEFAULT_SIZE,
+            };
             let request = if action.as_deref() == Some("open-with-disk-history") {
                 ClientRequest::OpenWithDiskHistory(launch)
             } else {
@@ -32,7 +36,9 @@ fn main() -> Result<()> {
         }
         Some("handover") => show(client.request(ClientRequest::Handover)?)?,
         Some("handover-accept") => {
-            let accept = args.map(|arg| serde_json::from_str(&arg)).collect::<Result<Vec<_>, _>>()?;
+            let accept = args
+                .map(|arg| serde_json::from_str(&arg))
+                .collect::<Result<Vec<_>, _>>()?;
             if accept.is_empty() {
                 bail!("Pass the reported ISSUE_JSON for each named terminal you accept as Inexact");
             }
@@ -64,12 +70,20 @@ fn show(response: ClientResponse) -> Result<()> {
         }
         ClientResponse::HandoverBlocked { blockers } => {
             for issue in blockers {
-                eprintln!("Terminal {}: {}. Missing bytes {:?}. Retained bytes {:?}.", issue.terminal.id, issue.reason.message(), issue.missing, issue.retained);
+                eprintln!(
+                    "Terminal {}: {}. Missing bytes {:?}. Retained bytes {:?}.",
+                    issue.terminal.id,
+                    issue.reason.message(),
+                    issue.missing,
+                    issue.retained
+                );
                 if issue.can_continue {
                     println!("{}", serde_json::to_string(&issue)?);
                 }
             }
-            bail!("Handover preparation stopped. To accept Inexact for a live terminal, pass its ISSUE_JSON to handover-accept");
+            bail!(
+                "Handover preparation stopped. To accept Inexact for a live terminal, pass its ISSUE_JSON to handover-accept"
+            );
         }
         other => println!("{}", serde_json::to_string(&other)?),
     }

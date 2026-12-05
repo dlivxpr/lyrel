@@ -108,7 +108,7 @@ impl Holder {
     fn unpin(&mut self) {
         self.transfer = None;
         let mut out = self.output.0.lock().unwrap();
-        out.journal.pinned = false;
+        out.journal.pinned = None;
         out.saturated = false;
         self.output.1.notify_all();
     }
@@ -154,19 +154,29 @@ impl Holder {
     ) -> Response {
         let mut out = self.output.0.lock().unwrap();
         if self.transfer.is_some() {
-            return Self::error("TransferPending", "a transfer already holds the terminal pin");
+            return Self::error(
+                "TransferPending",
+                "a transfer already holds the terminal pin",
+            );
         }
         if !matches!(out.process, Process::Running { .. }) || self.closing.is_some() {
             return Self::error("Exited", "the original foreground process is unavailable");
         }
-        let baseline = checkpoint.as_ref().map_or(Position::INITIAL, |value| value.through);
-        if checkpoint.as_ref().is_some_and(|value| !value.valid_for(self.terminal))
+        let baseline = checkpoint
+            .as_ref()
+            .map_or(Position::INITIAL, |value| value.through);
+        if checkpoint
+            .as_ref()
+            .is_some_and(|value| !value.valid_for(self.terminal))
             || !out.journal.head.covers(baseline)
             || (!allow_inexact && !baseline.covers(out.journal.first))
         {
-            return Self::error("IncompleteEvidence", "no complete checkpoint and retained event interval");
+            return Self::error(
+                "IncompleteEvidence",
+                "no complete checkpoint and retained event interval",
+            );
         }
-        out.journal.pinned = !allow_inexact;
+        out.journal.pinned = (!allow_inexact).then_some(baseline);
         out.saturated = false;
         self.transfer = Some(Transfer {
             source: self.writer.owner,
@@ -192,7 +202,7 @@ impl Holder {
             }
             Request::Seal { writer, through } if writer == self.writer => {
                 let out = self.output.0.lock().unwrap();
-                if !out.journal.pinned {
+                if out.journal.pinned.is_none() {
                     self.sealed = self.sealed.max(through.min(out.journal.first.next_needed));
                     self.receipts = self.receipts.split_off(&(self.sealed + 1));
                 }
@@ -208,11 +218,18 @@ impl Holder {
             Request::Prepare { writer, target } if writer == self.writer => {
                 self.prepare(target, None, false)
             }
-            Request::PrepareTransfer { writer, target, checkpoint, allow_inexact }
-                if writer == self.writer => self.prepare(target, checkpoint, allow_inexact),
+            Request::PrepareTransfer {
+                writer,
+                target,
+                checkpoint,
+                allow_inexact,
+            } if writer == self.writer => self.prepare(target, checkpoint, allow_inexact),
             Request::Preparation { writer, target }
                 if writer == self.writer
-                    && self.transfer.as_ref().is_some_and(|t| t.matches(writer.owner, target)) =>
+                    && self
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|t| t.matches(writer.owner, target)) =>
             {
                 let out = self.output.0.lock().unwrap();
                 Response::Preparation {
@@ -221,7 +238,9 @@ impl Holder {
                 }
             }
             Request::ReadCheckpoint { writer } if writer == self.writer => {
-                let checkpoint = self.transfer.as_ref()
+                let checkpoint = self
+                    .transfer
+                    .as_ref()
                     .filter(|t| t.target == writer.owner)
                     .and_then(|t| t.checkpoint.as_ref())
                     .or(self.baseline.as_ref());
@@ -394,7 +413,9 @@ fn serve() -> Result<()> {
                 let mut out = drain.0.lock().unwrap();
                 if !out.journal.room(received) {
                     out.saturated = true;
-                    out = drain.1.wait_while(out, |out| !out.cancelled && !out.journal.room(received)).unwrap();
+                    while !out.cancelled && !out.journal.room(received) {
+                        out = drain.1.wait(out).unwrap();
+                    }
                 }
                 if out.cancelled {
                     break;

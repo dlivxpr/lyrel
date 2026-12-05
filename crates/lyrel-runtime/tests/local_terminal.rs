@@ -293,6 +293,9 @@ fn observers_page_history_and_take_over_independently() {
         observer.screen().unwrap().process,
         Process::HolderLost { last_pid: pid }
     );
+    assert!(observer.screen().unwrap().holder_memory_lost);
+    assert!(first.screen().unwrap().holder_memory_lost);
+    assert_eq!(observer.screen().unwrap().retained_output, None);
     assert_eq!(
         first.screen().unwrap().process,
         observer.screen().unwrap().process

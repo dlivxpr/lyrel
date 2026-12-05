@@ -6,13 +6,15 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use lyrel_wire::io::{Endpoint, PUBLIC, Wire};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, Row, Screen, Size, Style, Terminal,
+    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ResourceContent, ResourceId, Row,
+    Screen, Size, Style, Terminal, ViewportResources,
 };
 
 pub struct Client {
     wire: Wire,
     screen: Option<Screen>,
     rows: Vec<Row>,
+    resources: ViewportResources,
 }
 
 impl Client {
@@ -22,6 +24,7 @@ impl Client {
             wire,
             screen: None,
             rows: Vec::new(),
+            resources: ViewportResources::default(),
         })
     }
 
@@ -64,6 +67,11 @@ impl Client {
                 *slot = row;
             }
         }
+        if let Some(resources) = frame.resources {
+            self.resources = resources;
+        } else if frame.base_rev.is_none() {
+            self.resources = ViewportResources::default();
+        }
         self.screen = Some(frame.screen);
         Ok(())
     }
@@ -74,6 +82,21 @@ impl Client {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    pub fn resources(&self) -> &ViewportResources {
+        &self.resources
+    }
+
+    pub fn resource(&mut self, resource: ResourceId) -> Result<ResourceContent> {
+        let screen_rev = self.screen.as_ref().map_or(0, |screen| screen.rev);
+        match self.request(ClientRequest::ReadResource {
+            resource,
+            screen_rev,
+        })? {
+            ClientResponse::Resource(data) => Ok(data),
+            _ => bail!("expected a terminal resource"),
+        }
     }
 
     pub fn text(&self) -> String {

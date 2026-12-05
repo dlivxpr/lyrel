@@ -4,9 +4,15 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::holder::{Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence, Position, Request, Response, Writer};
+use lyrel_wire::holder::{
+    Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence, Position,
+    Request, Response, Writer,
+};
 use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::terminal::{HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size, Terminal};
+use lyrel_wire::terminal::{
+    HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
+    Terminal,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -38,14 +44,12 @@ pub(crate) struct Local {
     archive: Option<(usize, Vec<Event>)>,
     disk: Option<(PathBuf, Instant)>,
     dirty: bool,
-    recovering: bool,
+    recovering_to: Option<Position>,
     wire: Option<Wire>,
     pending: Vec<(u64, Vec<u8>)>,
     replay_end: Option<u64>,
     sealed: u64,
-    observed_head: Position,
     closed: bool,
-    resources: crate::resources::Resources,
 }
 
 impl Local {
@@ -147,7 +151,10 @@ impl Local {
         let size = entry.initial_size;
         let pid = entry.pid;
         let disk = entry.disk_history.then(|| {
-            (dir.join(format!("terminal-checkpoint-{}-v1.json", entry.terminal.id)), Instant::now())
+            (
+                dir.join(format!("terminal-checkpoint-{}-v1.json", entry.terminal.id)),
+                Instant::now(),
+            )
         });
         Self {
             entry,
@@ -168,14 +175,12 @@ impl Local {
             archive: Some((0, Vec::new())),
             disk,
             dirty: false,
-            recovering: false,
+            recovering_to: None,
             wire: None,
             pending: Vec::new(),
             replay_end: None,
             sealed: 0,
-            observed_head: Position::INITIAL,
             closed: false,
-            resources: Default::default(),
         }
     }
 
@@ -226,25 +231,44 @@ impl Local {
 
     pub(crate) fn evidence(&mut self) -> Result<Evidence> {
         let Response::Read { evidence, .. } = self.rpc(Request::Read {
-            from: Position { next_needed: u64::MAX, last_resize: u64::MAX },
-        })? else { bail!("unexpected Holder evidence response") };
+            from: Position {
+                next_needed: u64::MAX,
+                last_resize: u64::MAX,
+            },
+        })?
+        else {
+            bail!("unexpected Holder evidence response")
+        };
         if evidence.terminal != self.entry.terminal {
             bail!("Holder terminal generation changed");
         }
         Ok(evidence)
     }
 
-    pub(crate) fn recover(&mut self, visual: bool, exception: Option<&RecoveryIssue>) -> Result<()> {
+    pub(crate) fn recover(
+        &mut self,
+        visual: bool,
+        exception: Option<&RecoveryIssue>,
+    ) -> Result<()> {
         let evidence = self.evidence()?;
-        let Response::Checkpoint(memory) = self.rpc(Request::ReadCheckpoint { writer: self.writer })? else {
+        let Response::Checkpoint(memory) = self.rpc(Request::ReadCheckpoint {
+            writer: self.writer,
+        })?
+        else {
             bail!("unexpected Holder checkpoint response")
         };
         let disk = self.disk.as_ref().and_then(|(file, _)| {
             // A missing or unreadable checkpoint is missing evidence, not a lost Holder.
-            crate::store::read(file.parent()?, file.file_name()?.to_str()?).ok().flatten()
+            crate::store::read(file.parent()?, file.file_name()?.to_str()?)
+                .ok()
+                .flatten()
         });
-        if let Some(checkpoint) = [memory, disk].into_iter().flatten()
-            .filter(|value: &Checkpoint| value.valid_for(self.entry.terminal) && evidence.head.covers(value.through))
+        if let Some(checkpoint) = [memory, disk]
+            .into_iter()
+            .flatten()
+            .filter(|value: &Checkpoint| {
+                value.valid_for(self.entry.terminal) && evidence.head.covers(value.through)
+            })
             .max_by_key(|value| (value.through.next_needed, value.through.last_resize))
         {
             for event in checkpoint.events {
@@ -257,9 +281,10 @@ impl Local {
         if visual || exception.is_some() {
             self.replay_end = Some(evidence.head.next_needed);
         }
-        self.recovering = true;
+        self.recovering_to = Some(evidence.head);
         let result = self.catch_up();
-        self.recovering = false;
+        self.recovering_to = None;
+        self.replay_end = None;
         result?;
         if matches!(self.precision, Precision::Exact) {
             self.flush_replies()?;
@@ -269,9 +294,16 @@ impl Local {
         Ok(())
     }
 
-    pub(crate) fn note_issue(&mut self, reason: RecoveryReason, missing: Option<std::ops::Range<u64>>) {
+    pub(crate) fn note_issue(
+        &mut self,
+        reason: RecoveryReason,
+        missing: Option<std::ops::Range<u64>>,
+    ) {
         if self.recovery_issue.is_none() {
-            self.precision = Precision::Inexact { missing: missing.clone(), reason: reason.message().into() };
+            self.precision = Precision::Inexact {
+                missing: missing.clone(),
+                reason: reason.message().into(),
+            };
             self.recovery_issue = Some(RecoveryIssue {
                 terminal: self.entry.terminal,
                 reason,
@@ -286,12 +318,10 @@ impl Local {
     fn apply_event(&mut self, event: Event, live: bool) {
         match &event {
             Event::Output { start, bytes } => {
-                self.resources.feed(bytes);
-                if let Some(reason) = self.resources.missing {
-                    self.note_issue(reason, None);
-                }
                 let skip = if live {
-                    self.replay_end.map_or(0, |end| end.saturating_sub(*start).min(bytes.len() as u64) as usize)
+                    self.replay_end.map_or(0, |end| {
+                        end.saturating_sub(*start).min(bytes.len() as u64) as usize
+                    })
                 } else {
                     bytes.len()
                 };
@@ -299,17 +329,26 @@ impl Local {
                     self.grid.feed(*start, &bytes[..skip], false);
                 }
                 if skip < bytes.len() {
-                    if let Some(resume) = &mut self.resume && !self.recovering {
+                    if let Some(resume) = &mut self.resume
+                        && self.recovering_to.is_none()
+                    {
                         let pid = match self.process {
                             Process::Running { pid } | Process::Exited { pid, .. } => pid,
                             Process::HolderLost { last_pid } => last_pid,
                         };
                         resume.feed(&bytes[skip..], pid);
                     }
-                    self.pending.extend(self.grid.feed(*start + skip as u64, &bytes[skip..], true));
+                    self.pending
+                        .extend(self.grid.feed(*start + skip as u64, &bytes[skip..], true));
+                }
+                if let Some(reason) = self.grid.missing {
+                    self.note_issue(reason, None);
                 }
                 self.position.next_needed += bytes.len() as u64;
-                if self.replay_end.is_some_and(|end| self.position.next_needed >= end) {
+                if self
+                    .replay_end
+                    .is_some_and(|end| self.position.next_needed >= end)
+                {
                     self.replay_end = None;
                 }
             }
@@ -330,12 +369,17 @@ impl Local {
     }
 
     fn persist_checkpoint(&mut self) {
-        let Some((path, last)) = self.disk.as_ref() else { return };
+        let Some((path, last)) = self.disk.as_ref() else {
+            return;
+        };
         if !self.dirty || last.elapsed() < Duration::from_millis(250) {
             return;
         }
         if let Some(checkpoint) = self.checkpoint()
-            && let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
+            && let (Some(dir), Some(file)) = (
+                path.parent(),
+                path.file_name().and_then(|name| name.to_str()),
+            )
             && crate::store::write(dir, file, &checkpoint).is_ok()
         {
             self.dirty = false;
@@ -343,14 +387,16 @@ impl Local {
         self.disk.as_mut().unwrap().1 = Instant::now();
     }
 
-    pub(crate) fn catch_up(&mut self) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    fn catch_up(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        // Read once to obtain process status and retained history even if
+        // the checkpoint is already at head.
         self.sync()?;
-        let initial_head = self.observed_head;
-        while self.position.next_needed < initial_head.next_needed
-            || self.position.last_resize < initial_head.last_resize
+        while self
+            .recovering_to
+            .is_some_and(|head| !self.position.covers(head))
         {
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 bail!("terminal catch-up exceeded its deadline")
             }
             self.sync()?;
@@ -362,7 +408,7 @@ impl Local {
         if self.closed {
             return Ok(());
         }
-        if !self.recovering {
+        if self.recovering_to.is_none() {
             self.flush_replies()?;
         }
         // Bound each pass so an endless producer cannot monopolize the Runtime.
@@ -384,23 +430,31 @@ impl Local {
                 self.degrade("Holder replay evidence is out of order");
                 return Ok(());
             }
-            self.observed_head = evidence.head;
+            let before = self.position;
             self.mark_evidence(&evidence);
-            let retained = Some(HistoryRange { first: evidence.first_kept.next_needed, end: evidence.head.next_needed });
+            let retained = Some(HistoryRange {
+                first: evidence.first_kept.next_needed,
+                end: evidence.head.next_needed,
+            });
             if self.retained_output != retained {
                 self.retained_output = retained;
                 self.rev += 1;
             }
-            let changed = !events.is_empty();
+            let head = self.recovering_to.unwrap_or(evidence.head);
             for event in events {
+                if self.position == head {
+                    break;
+                }
                 let mut next = self.position;
-                if !event.advance(&mut next) || !evidence.head.covers(next) {
+                if !event.advance(&mut next) || !head.covers(next) {
                     let reason = match &event {
                         Event::Output { .. } => RecoveryReason::MissingOutput,
                         Event::Resize { .. } => RecoveryReason::MissingResize,
                     };
                     let missing = match &event {
-                        Event::Output { start, .. } if *start > self.position.next_needed => Some(self.position.next_needed..*start),
+                        Event::Output { start, .. } if *start > self.position.next_needed => {
+                            Some(self.position.next_needed..*start)
+                        }
                         _ => None,
                     };
                     self.note_issue(reason, missing);
@@ -412,10 +466,10 @@ impl Local {
                 }
                 self.apply_event(event, true);
             }
-            if changed {
+            if self.position != before {
                 self.rev += 1;
             }
-            if !self.recovering {
+            if self.recovering_to.is_none() {
                 self.flush_replies()?;
             }
             if evidence.first_kept.next_needed > self.sealed {
@@ -425,7 +479,21 @@ impl Local {
                 })?;
                 self.sealed = evidence.first_kept.next_needed;
             }
-            if self.position == evidence.head || !changed {
+            if self.position.covers(head) || self.position == before {
+                if self.position != head && self.position == before {
+                    let missing = (self.position.next_needed < head.next_needed)
+                        .then_some(self.position.next_needed..head.next_needed);
+                    self.note_issue(
+                        if missing.is_some() {
+                            RecoveryReason::MissingOutput
+                        } else {
+                            RecoveryReason::MissingResize
+                        },
+                        missing,
+                    );
+                    self.archive = None;
+                    self.position = head;
+                }
                 break;
             }
         }
@@ -454,11 +522,23 @@ impl Local {
         {
             let missing = (self.position.next_needed < e.first_kept.next_needed)
                 .then_some(self.position.next_needed..e.first_kept.next_needed);
-            self.note_issue(if missing.is_some() { RecoveryReason::MissingOutput } else { RecoveryReason::MissingResize }, missing);
+            self.note_issue(
+                if missing.is_some() {
+                    RecoveryReason::MissingOutput
+                } else {
+                    RecoveryReason::MissingResize
+                },
+                missing,
+            );
             self.archive = None;
+            if self
+                .recovering_to
+                .is_some_and(|head| !head.covers(e.first_kept))
+            {
+                self.recovering_to = Some(e.head);
+            }
             self.pending.clear();
             self.grid = Grid::new(e.first_size.unwrap_or(e.current_size));
-            self.resources = Default::default();
             self.position = e.first_kept;
             self.replay_end = Some(e.head.next_needed);
             self.rev += 1;

@@ -90,14 +90,19 @@ impl Event {
     pub fn advance(&self, at: &mut Position) -> bool {
         match self {
             Self::Output { start, bytes } if *start == at.next_needed && !bytes.is_empty() => {
-                let Some(next) = start.checked_add(bytes.len() as u64) else { return false };
+                let Some(next) = start.checked_add(bytes.len() as u64) else {
+                    return false;
+                };
                 at.next_needed = next;
                 true
             }
-            Self::Resize { offset, serial, size }
-                if *offset == at.next_needed
-                    && at.last_resize.checked_add(1) == Some(*serial)
-                    && size.valid() =>
+            Self::Resize {
+                offset,
+                serial,
+                size,
+            } if *offset == at.next_needed
+                && at.last_resize.checked_add(1) == Some(*serial)
+                && size.valid() =>
             {
                 at.last_resize = *serial;
                 true

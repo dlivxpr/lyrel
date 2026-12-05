@@ -1,5 +1,5 @@
-mod group;
 mod grid;
+mod group;
 mod local;
 mod resources;
 mod resume;
@@ -62,7 +62,10 @@ impl Runtime {
         {
             bail!("invalid size or foreground command")
         }
-        let _preparation = self.preparing.try_lock().map_err(|_| anyhow::anyhow!("Runtime is preparing a transfer"))?;
+        let _preparation = self
+            .preparing
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Runtime is preparing a transfer"))?;
         let mut catalog = self.catalog.lock().unwrap();
         if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             bail!("Runtime is transferring ownership")
@@ -103,7 +106,6 @@ impl Runtime {
         Ok(id)
     }
 
-
     fn terminal(&self, terminal: Terminal) -> Result<Arc<Mutex<Local>>> {
         self.terminals
             .lock()
@@ -141,6 +143,12 @@ impl Runtime {
                 let _catalog = self.catalog.lock().unwrap();
                 if self.transferred.load(Ordering::Acquire) {
                     bail!("Runtime transfer is already committed");
+                }
+                if self.preparing.try_lock().is_ok() {
+                    return Ok(Self::error(
+                        "NotPreparing",
+                        "no terminal transfer is being prepared",
+                    ));
                 }
                 self.cancelled.store(true, Ordering::Release);
                 return Ok(ClientResponse::Done);
@@ -197,6 +205,25 @@ impl Runtime {
                 available: terminal.grid.history(),
                 rows: terminal.grid.page(before, limit),
             }),
+            ClientRequest::ReadResource {
+                resource,
+                screen_rev,
+            } => {
+                if !attached
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(rev, source, _)| *rev == screen_rev && *source == terminal.rev)
+                {
+                    return Ok(Self::error(
+                        "StaleViewport",
+                        "update the viewport before reading terminal resources",
+                    ));
+                }
+                Ok(terminal.grid.resource(resource).map_or_else(
+                    || Self::error("MissingResource", "the terminal resource is unavailable"),
+                    ClientResponse::Resource,
+                ))
+            }
             ClientRequest::TakeControl => {
                 if !matches!(terminal.process, Process::Running { .. }) {
                     bail!("original foreground process is unavailable")
@@ -224,7 +251,9 @@ impl Runtime {
                 written(terminal.rpc(Request::Interrupt { writer })?)
             }
             ClientRequest::Close if controller => {
-                let _preparation = self.preparing.try_lock().map_err(|_| anyhow::anyhow!("cancel the group transfer before closing a participant"))?;
+                let _preparation = self.preparing.try_lock().map_err(|_| {
+                    anyhow::anyhow!("cancel the group transfer before closing a participant")
+                })?;
                 terminal.close()?;
                 terminal.lost();
                 Ok(ClientResponse::Done)
@@ -287,6 +316,7 @@ impl View {
                 screen,
                 base_rev,
                 rows: Vec::new(),
+                resources: None,
             };
         }
         let viewport = terminal.grid.rows(self.viewport);
@@ -307,11 +337,13 @@ impl View {
         } else {
             (base_rev, rows)
         };
+        let resources = Some(terminal.grid.viewport_resources(self.viewport, &viewport));
         self.previous = Some((frame_rev, terminal.rev, viewport));
         Frame {
             screen,
             base_rev,
             rows,
+            resources,
         }
     }
 }
@@ -391,14 +423,31 @@ fn run() -> Result<()> {
             .as_ref()
             .filter(|decision| decision.terminals.contains(&entry.terminal));
         if let Some(decision) = claim {
-            if terminal.adopt(Request::Claim { source: decision.source, target: decision.target }).is_ok() {
-                let exception = decision.exceptions.iter().find(|issue| issue.terminal == entry.terminal);
-                terminal.recover(false, exception)?;
-            }
+            terminal
+                .adopt(Request::Claim {
+                    source: decision.source,
+                    target: decision.target,
+                })
+                .with_context(|| {
+                    format!(
+                        "claiming terminal {} from the recorded decision",
+                        entry.terminal.id
+                    )
+                })?;
+            let exception = decision
+                .exceptions
+                .iter()
+                .find(|issue| issue.terminal == entry.terminal);
+            terminal.recover(false, exception)?;
         } else {
             let owner = decision.as_ref().map_or(owner, |decision| decision.source);
             if terminal.adopt(Request::Owner { owner }).is_ok() {
                 terminal.recover(true, None)?;
+                if decision.is_none() {
+                    terminal.rpc(Request::CaughtUp {
+                        writer: terminal.writer,
+                    })?;
+                }
             }
         }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
@@ -407,13 +456,12 @@ fn run() -> Result<()> {
     store::write(&root, CATALOG, &catalog)?;
     if let Some(decision) = &decision {
         for id in &decision.terminals {
-            if let Some(handle) = terminals.get(id) {
-                let mut terminal = handle.lock().unwrap();
-                if !terminal.holder_memory_lost {
-                    let writer = terminal.writer;
-                    terminal.rpc(Request::CaughtUp { writer })?;
-                }
-            }
+            let handle = terminals
+                .get(id)
+                .context("recorded terminal is absent from the catalog")?;
+            let mut terminal = handle.lock().unwrap();
+            let writer = terminal.writer;
+            terminal.rpc(Request::CaughtUp { writer })?;
         }
     }
     if decision.is_some() {
