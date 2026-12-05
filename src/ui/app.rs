@@ -2335,9 +2335,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.open_next_terminal(cwd.as_deref(), shell.as_ref(), window, cx) {
-            self.new_tab_slot(cwd, shell, window, cx);
-        }
+        self.new_tab_slot(cwd, shell, window, cx);
     }
 
     /// [`Self::new_tab_with_cwd`], answering with the pane it opened — `None`
@@ -2352,6 +2350,18 @@ impl LyrelApp {
     ) -> Option<PaneSlot> {
         if !self.guard_local_spawn(window, cx) {
             return None;
+        }
+        if let Some(slot) = Self::next_shell_slot(
+            self.workspace,
+            self.window_workspace(cx).as_ref(),
+            cwd.as_deref(),
+            shell.as_ref(),
+            self.font_size,
+            window,
+            cx,
+        ) {
+            self.insert_terminal_tab(slot.clone(), cwd.as_deref(), window, cx);
+            return Some(slot);
         }
         let group = self.spawn_group(cwd.as_deref(), cx);
         let tab = Self::new_terminal(

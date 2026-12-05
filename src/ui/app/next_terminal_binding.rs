@@ -11,27 +11,21 @@ use crate::ui::session_lifecycle::PendingNextClose;
 const KIND: &str = "terminal-next";
 
 impl LyrelApp {
-    pub(super) fn open_next_terminal(
-        &mut self,
+    pub(in crate::ui) fn next_shell_slot(
+        workspace: WorkspaceId,
+        pane_ws: Option<&lyrel_ui_base::route::PaneWorkspace>,
         cwd: Option<&std::path::Path>,
         requested_shell: Option<&ShellSpec>,
+        font_size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<PaneSlot> {
         if !next_terminal::enabled() {
-            return false;
+            return None;
         }
-        if !self.guard_local_spawn(window, cx) {
-            return true;
-        }
-        let route = match self.window_workspace(cx) {
+        let route = match pane_ws {
             None => Route::Local,
-            Some(ws) => {
-                let Some(route) = ws.spec.as_deref().and_then(managed_route) else {
-                    return false;
-                };
-                route
-            }
+            Some(ws) => managed_route(ws.spec.as_deref()?)?,
         };
         let shell = if matches!(route, Route::Local) {
             requested_shell
@@ -46,8 +40,9 @@ impl LyrelApp {
             Some(("/bin/sh".into(), vec!["-l".into()]))
         };
         let launch = next_terminal::launch(cwd.map(std::path::Path::to_path_buf), shell);
-        self.insert_next_terminal(route, launch, cwd, window, cx);
-        true
+        Some(Self::next_terminal_slot(
+            workspace, route, launch, font_size, window, cx,
+        ))
     }
 
     pub(super) fn open_next_bare_terminal(
@@ -71,21 +66,27 @@ impl LyrelApp {
                 cwd: cwd.map(str::to_owned),
                 size: next_terminal::INITIAL_SIZE,
             });
-        self.insert_next_terminal(Route::Bare(host), launch, None, window, cx);
+        let slot = Self::next_terminal_slot(
+            self.workspace,
+            Route::Bare(host),
+            launch,
+            self.font_size,
+            window,
+            cx,
+        );
+        self.insert_terminal_tab(slot, None, window, cx);
         true
     }
 
-    fn insert_next_terminal(
-        &mut self,
+    pub(in crate::ui) fn next_terminal_slot(
+        workspace: WorkspaceId,
         route: Route,
         launch: anyhow::Result<Launch>,
-        group_cwd: Option<&std::path::Path>,
+        font_size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let group = self.spawn_group(group_cwd, cx);
-        let view = cx.new(|cx| NextTerminal::new(route, launch, None, self.font_size, window, cx));
-        let workspace = self.workspace;
+    ) -> PaneSlot {
+        let view = cx.new(|cx| NextTerminal::new(route, launch, None, font_size, window, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -96,10 +97,21 @@ impl LyrelApp {
             },
         )
         .detach();
+        Self::watch_next_terminal(view, window, cx)
+    }
+
+    pub(super) fn insert_terminal_tab(
+        &mut self,
+        slot: PaneSlot,
+        group_cwd: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = self.spawn_group(group_cwd, cx);
         let insertion = self.new_tab_insert_at(cx);
         self.remember_active_pane(window, cx);
         self.maximized = None;
-        let tab = Tab::new(Pane::leaf(self.watch_next_terminal(view, window, cx)));
+        let tab = Tab::new(Pane::leaf(slot));
         group.seat(&tab);
         self.tabs.insert(insertion, tab);
         self.tabs.select(insertion);
@@ -110,7 +122,6 @@ impl LyrelApp {
     }
 
     fn watch_next_terminal(
-        &self,
         view: Entity<NextTerminal>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -338,7 +349,7 @@ impl LyrelApp {
                     cx,
                 )
             });
-            let slot = self.watch_next_terminal(view, window, cx);
+            let slot = Self::watch_next_terminal(view, window, cx);
             self.tabs.push(Tab::new(Pane::leaf(slot)));
         }
     }
