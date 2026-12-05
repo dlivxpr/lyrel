@@ -455,13 +455,7 @@ pub enum ControlRequest {
         limits: ContentLimits,
     },
 
-    WriteFile {
-        path: String,
-    },
-    WriteDocument {
-        path: String,
-        baseline: crate::host::WriteBaseline,
-    },
+    WriteFile(FileWriteTarget),
     /// Open a streaming write session targeting `path` on the peer. Gated on
     /// [`feature::FILE_WRITE`]; answers [`ReplyOk::WriteOpened`].
     OpenWrite {
@@ -670,13 +664,8 @@ pub enum ControlRequest {
     MachineGet,
     WorkspaceTree {
         workspace: WorkspaceId,
-    },
-    WorkbenchLayout {
-        workspace: WorkspaceId,
-    },
-    WorkbenchChange {
-        workspace: WorkspaceId,
-        change: crate::core::machine::workbench::WorkbenchLayoutChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workbench: Option<WorkbenchCommand>,
     },
     WorkspaceSidecarGet {
         remote: crate::core::session::RemoteRef,
@@ -1041,7 +1030,63 @@ pub struct ServerStatus {
     pub socket: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FileWriteTarget {
+    Unconditional {
+        path: String,
+    },
+    /// An old decoder requires `path`. This form uses a different field so
+    /// a conditional write can never become an unconditional legacy write.
+    Conditional {
+        document_path: String,
+        baseline: crate::host::WriteBaseline,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchCommand {
+    Get,
+    Change(Box<crate::core::machine::workbench::WorkbenchLayoutChange>),
+}
+
 impl ControlRequest {
+    pub fn write_file(path: String) -> Self {
+        Self::WriteFile(FileWriteTarget::Unconditional { path })
+    }
+
+    pub fn write_document(document_path: String, baseline: crate::host::WriteBaseline) -> Self {
+        Self::WriteFile(FileWriteTarget::Conditional {
+            document_path,
+            baseline,
+        })
+    }
+
+    pub fn workspace_tree(workspace: WorkspaceId) -> Self {
+        Self::WorkspaceTree {
+            workspace,
+            workbench: None,
+        }
+    }
+
+    pub fn workbench_layout(workspace: WorkspaceId) -> Self {
+        Self::WorkspaceTree {
+            workspace,
+            workbench: Some(WorkbenchCommand::Get),
+        }
+    }
+
+    pub fn workbench_change(
+        workspace: WorkspaceId,
+        change: crate::core::machine::workbench::WorkbenchLayoutChange,
+    ) -> Self {
+        Self::WorkspaceTree {
+            workspace,
+            workbench: Some(WorkbenchCommand::Change(Box::new(change))),
+        }
+    }
+
     pub fn deadline(&self) -> Duration {
         use ControlRequest::*;
         match self {
@@ -1073,8 +1118,7 @@ impl ControlRequest {
             PaneEndProcessPlan { .. } => Duration::from_secs(10),
             PaneEndProcess { .. } => Duration::from_secs(15),
             ReadFile { .. }
-            | WriteFile { .. }
-            | WriteDocument { .. }
+            | WriteFile(_)
             | ReadChunk { .. }
             | WriteChunk { .. }
             | OpenReadValidated { .. } => Duration::from_secs(30),
@@ -1117,8 +1161,6 @@ impl ControlRequest {
             PreviewOpen { .. } | BrowserOpen { .. } => Duration::from_secs(5),
             MachineGet
             | WorkspaceTree { .. }
-            | WorkbenchLayout { .. }
-            | WorkbenchChange { .. }
             | WorkspaceSidecarGet { .. }
             | WorkspaceSidecarApply { .. }
             | WorkspaceCreate { .. }
@@ -1161,8 +1203,7 @@ impl ControlRequest {
     pub fn takes_blob(&self) -> bool {
         matches!(
             self,
-            ControlRequest::WriteFile { .. }
-                | ControlRequest::WriteDocument { .. }
+            ControlRequest::WriteFile(_)
                 | ControlRequest::WriteChunk { .. }
                 | ControlRequest::StdioWrite { .. }
         )
@@ -1184,8 +1225,7 @@ impl ControlRequest {
             self,
             ControlRequest::ReadFile { .. }
                 | ControlRequest::ReadChunk { .. }
-                | ControlRequest::WriteFile { .. }
-                | ControlRequest::WriteDocument { .. }
+                | ControlRequest::WriteFile(_)
                 | ControlRequest::WriteChunk { .. }
                 | ControlRequest::CopyPath { .. }
                 | ControlRequest::GitBlob { .. }
@@ -1225,7 +1265,6 @@ pub enum ReplyOk {
     DiskUsage(crate::host::disk::DiskUsage),
     Entries(Vec<Entry>),
     Meta(Meta),
-    DocumentWrite(crate::host::DocumentWrite),
     Bool(bool),
     Path(String),
     OptPath(Option<String>),
@@ -2769,9 +2808,7 @@ mod tests {
         let inner = detached_inner();
         let oversize = ControlClientMsg::RequestBlob {
             req_id: 1,
-            req: ControlRequest::WriteFile {
-                path: "/home/me/huge.bin".into(),
-            },
+            req: ControlRequest::write_file("/home/me/huge.bin".into()),
             blob: vec![0u8; MAX_FRAME + 1],
         };
 
@@ -2851,9 +2888,7 @@ mod tests {
                 },
                 limits: ContentLimits::default(),
             },
-            ControlRequest::WriteFile {
-                path: "/home/me/proj/src/main.rs".into(),
-            },
+            ControlRequest::write_file("/home/me/proj/src/main.rs".into()),
             ControlRequest::CreateFileNew {
                 path: "/home/me/new.txt".into(),
             },
@@ -3281,16 +3316,12 @@ mod tests {
             ControlClientMsg::Cancel { req_id: u64::MAX },
             ControlClientMsg::RequestBlob {
                 req_id: 5,
-                req: ControlRequest::WriteFile {
-                    path: "/tmp/x".into(),
-                },
+                req: ControlRequest::write_file("/tmp/x".into()),
                 blob: vec![0x00, 0xff, b'h', b'i'],
             },
             ControlClientMsg::RequestBlob {
                 req_id: 6,
-                req: ControlRequest::WriteFile {
-                    path: "/tmp/empty".into(),
-                },
+                req: ControlRequest::write_file("/tmp/empty".into()),
                 blob: Vec::new(),
             },
         ];
@@ -3347,7 +3378,7 @@ mod tests {
         let mut buf = Vec::new();
         ControlClientMsg::RequestBlob {
             req_id: 0x0102_0304_0506_0708,
-            req: ControlRequest::WriteFile { path: "/x".into() },
+            req: ControlRequest::write_file("/x".into()),
             blob: vec![0xaa, 0xbb],
         }
         .encode(&mut buf)
@@ -3371,7 +3402,7 @@ mod tests {
         let json = &payload[12..12 + json_n];
         assert_eq!(
             serde_json::from_slice::<ControlRequest>(json).unwrap(),
-            ControlRequest::WriteFile { path: "/x".into() }
+            ControlRequest::write_file("/x".into())
         );
         assert_eq!(&payload[12 + json_n..], &[0xaa, 0xbb], "blob is the tail");
         assert_eq!(
@@ -3593,9 +3624,7 @@ mod tests {
         let mut sink = Vec::new();
         let e = ControlClientMsg::RequestBlob {
             req_id: 1,
-            req: ControlRequest::WriteFile {
-                path: "/tmp/huge".into(),
-            },
+            req: ControlRequest::write_file("/tmp/huge".into()),
             blob,
         }
         .encode(&mut sink)
@@ -3614,16 +3643,11 @@ mod tests {
 
     #[test]
     fn a_frame_exactly_at_max_frame_survives() {
-        let json = serde_json::to_vec(&ControlRequest::WriteFile {
-            path: "/tmp/big".into(),
-        })
-        .unwrap();
+        let json = serde_json::to_vec(&ControlRequest::write_file("/tmp/big".into())).unwrap();
         let blob = vec![0x5a; MAX_FRAME - CONTROL_HEADER - json.len()];
         let msg = ControlClientMsg::RequestBlob {
             req_id: 1,
-            req: ControlRequest::WriteFile {
-                path: "/tmp/big".into(),
-            },
+            req: ControlRequest::write_file("/tmp/big".into()),
             blob,
         };
         let mut buf = Vec::new();
@@ -3909,7 +3933,7 @@ mod tests {
     #[test]
     fn blob_shape_is_known_per_request() {
         for req in every_request() {
-            let takes = matches!(req, ControlRequest::WriteFile { .. });
+            let takes = matches!(req, ControlRequest::WriteFile(_));
             let returns = matches!(
                 req,
                 ControlRequest::ReadFile { .. }
@@ -4258,12 +4282,7 @@ mod tests {
         let client = client_with_peer(no_events(), move |mut sock| {
             match ControlClientMsg::read(&mut sock).unwrap() {
                 ControlClientMsg::RequestBlob { req_id, req, blob } => {
-                    assert_eq!(
-                        req,
-                        ControlRequest::WriteFile {
-                            path: "/tmp/f".into()
-                        }
-                    );
+                    assert_eq!(req, ControlRequest::write_file("/tmp/f".into()));
                     assert_eq!(blob, echoed);
                     reply_to(&mut sock, req_id, ReplyOk::Meta(meta()));
                 }
@@ -4285,12 +4304,7 @@ mod tests {
         });
 
         let wrote = client
-            .call_with_blob(
-                ControlRequest::WriteFile {
-                    path: "/tmp/f".into(),
-                },
-                &content,
-            )
+            .call_with_blob(ControlRequest::write_file("/tmp/f".into()), &content)
             .unwrap();
         assert_eq!(wrote, ReplyOk::Meta(meta()));
 

@@ -60,7 +60,7 @@ impl LyrelApp {
         self.tabs.iter().position(|t| t.id() == tab)
     }
 
-    fn buffer_refs(&self, id: BufferId) -> usize {
+    pub(super) fn buffer_refs(&self, id: BufferId) -> usize {
         self.tabs
             .iter()
             .filter_map(|t| t.code.as_deref())

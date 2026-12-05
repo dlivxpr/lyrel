@@ -178,10 +178,7 @@ fn daemon_writer_refuses_standalone_tree_mutations_but_keeps_host_operations() {
         let path = marker.to_str().unwrap().to_owned();
         contender
             .control
-            .call_with_blob(
-                ControlRequest::WriteFile { path: path.clone() },
-                name.as_bytes(),
-            )
+            .call_with_blob(ControlRequest::write_file(path.clone()), name.as_bytes())
             .expect("standalone Host can still write files");
         assert_eq!(std::fs::read(&marker).unwrap(), name.as_bytes());
         let response = contender
@@ -335,7 +332,7 @@ fn create_tab(control: &ControlClient, workspace: WorkspaceId, pane: u64) -> Tab
 
 fn assert_tab_names(control: &ControlClient, workspace: WorkspaceId, expected: &[&str]) {
     let ReplyOk::WorkspaceTree(tree) = control
-        .call(ControlRequest::WorkspaceTree { workspace })
+        .call(ControlRequest::workspace_tree(workspace))
         .expect("read persisted workspace")
     else {
         panic!("expected WorkspaceTree");
@@ -438,9 +435,7 @@ fn the_tree_is_built_by_operations_and_lives_in_the_servers_file() {
 
     let missing = client
         .control
-        .call(ControlRequest::WorkspaceTree {
-            workspace: WorkspaceId::new(),
-        })
+        .call(ControlRequest::workspace_tree(WorkspaceId::new()))
         .unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 }

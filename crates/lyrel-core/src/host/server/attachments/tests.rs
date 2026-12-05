@@ -233,7 +233,7 @@ fn the_machines_own_gui_and_a_remote_client_take_a_workspace_from_each_other() {
 
     // What a restored or reconnected local window reads before claiming:
     // the holder, by name, so it can open taken over instead of grabbing.
-    let (reply, _) = round_trip(&mut gui, 2, ControlRequest::WorkspaceTree { workspace: id });
+    let (reply, _) = round_trip(&mut gui, 2, ControlRequest::workspace_tree(id));
     match reply {
         ControlReply::Ok(ReplyOk::WorkspaceTree(ws)) => {
             assert_eq!(ws.attachment.map(|a| a.hostname).as_deref(), Some("laptop"));

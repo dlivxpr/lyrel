@@ -324,9 +324,7 @@ fn a_write_answers_with_the_new_metadata() {
 
     ControlClientMsg::RequestBlob {
         req_id: 1,
-        req: ControlRequest::WriteFile {
-            path: f.to_string_lossy().into_owned(),
-        },
+        req: ControlRequest::write_file(f.to_string_lossy().into_owned()),
         blob: b"hello".to_vec(),
     }
     .encode(&mut client)
