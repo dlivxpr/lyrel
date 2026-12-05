@@ -640,31 +640,38 @@ impl EditorBuffers {
                 };
                 let indent = config.indent(lyrel_document::text::detect_indent(&text, language));
                 let id = self.create(
-                        host,
-                        path,
-                        None,
-                        BufferKind::Text,
-                        text,
-                        format,
-                        config,
-                        indent,
-                        mtime,
-                        window,
-                        cx,
-                        access,
-                        edited,
+                    host,
+                    path,
+                    None,
+                    BufferKind::Text,
+                    text,
+                    format,
+                    config,
+                    indent,
+                    mtime,
+                    window,
+                    cx,
+                    access,
+                    edited,
                 );
                 self.get_mut(id).unwrap().disk_version = Some(version);
-                super::draft::connect(self.get_mut(id).unwrap(), window, cx, move |editor, id, draft, window, cx| {
-                    let Some(file) = access(editor).get_mut(id) else { return };
-                    let changed = super::draft::apply(file, draft, window, cx);
-                    if changed {
-                        file.edit_seq = file.edit_seq.wrapping_add(1);
-                        file.reload_seq = file.reload_seq.wrapping_add(1);
-                        edited(editor, id, cx);
-                    }
-                    cx.notify();
-                });
+                super::draft::connect(
+                    self.get_mut(id).unwrap(),
+                    window,
+                    cx,
+                    move |editor, id, draft, window, cx| {
+                        let Some(file) = access(editor).get_mut(id) else {
+                            return;
+                        };
+                        let changed = super::draft::apply(file, draft, window, cx);
+                        if changed {
+                            file.edit_seq = file.edit_seq.wrapping_add(1);
+                            file.reload_seq = file.reload_seq.wrapping_add(1);
+                            edited(editor, id, cx);
+                        }
+                        cx.notify();
+                    },
+                );
                 (id, true)
             }
         }
@@ -1665,7 +1672,11 @@ impl EditorBuffers {
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
                 })?;
-                Ok(Reloaded::Text(decoded, mtime, DocumentVersion::of_bytes(&bytes)))
+                Ok(Reloaded::Text(
+                    decoded,
+                    mtime,
+                    DocumentVersion::of_bytes(&bytes),
+                ))
             },
             move |view, result: std::io::Result<Reloaded>, window, cx| {
                 let Some(file) = access(view).get_mut(id) else {
@@ -1725,7 +1736,8 @@ impl EditorBuffers {
                         if let Some(view) = file.input.drawio().cloned() {
                             let LoadedDrawio { bytes, source, .. } = drawio;
                             file.saved = Fingerprint::of_bytes(&bytes);
-                            file.disk_version = source.is_ok().then(|| DocumentVersion::of_bytes(&bytes));
+                            file.disk_version =
+                                source.is_ok().then(|| DocumentVersion::of_bytes(&bytes));
                             let document = view.read(cx).document().clone();
                             document.update(cx, |document, cx| document.replace(bytes, source, cx));
                         }

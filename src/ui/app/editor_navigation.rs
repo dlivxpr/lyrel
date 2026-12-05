@@ -552,8 +552,10 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.code_panel_visible() || (self.tab_code().is_none_or(|code| code.files.is_empty())
-            && !self.editor.read(cx).has_parked_drafts()) {
+        if !self.code_panel_visible()
+            || (self.tab_code().is_none_or(|code| code.files.is_empty())
+                && !self.editor.read(cx).has_parked_drafts())
+        {
             return false;
         }
         if self.editor.read(cx).strip_picker_open() {
@@ -697,8 +699,20 @@ impl LyrelApp {
     fn strip_close_buffer(&mut self, id: BufferId, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.read(cx).is_parked_draft(id) {
             if let Some(tab) = self.nav_tab() {
-                let group = self.tab_code().expect("picker has a code panel").focused_group();
-                self.editor_guard_unsaved(vec![id], lyrel_workbench_editor::code_editor::saving::AfterUnsaved::CloseFiles { tab, ids: vec![id], group }, window, cx);
+                let group = self
+                    .tab_code()
+                    .expect("picker has a code panel")
+                    .focused_group();
+                self.editor_guard_unsaved(
+                    vec![id],
+                    lyrel_workbench_editor::code_editor::saving::AfterUnsaved::CloseFiles {
+                        tab,
+                        ids: vec![id],
+                        group,
+                    },
+                    window,
+                    cx,
+                );
             }
             return;
         }
@@ -734,13 +748,14 @@ impl LyrelApp {
             return None;
         }
         let theme = cx.theme();
-        let hidden_dirty = parked || hidden.iter().any(|id| {
-            self.editor
-                .read(cx)
-                .buffers()
-                .get(*id)
-                .is_some_and(|f| f.dirty)
-        });
+        let hidden_dirty = parked
+            || hidden.iter().any(|id| {
+                self.editor
+                    .read(cx)
+                    .buffers()
+                    .get(*id)
+                    .is_some_and(|f| f.dirty)
+            });
         let button = h_flex()
             .id("editor-strip-more")
             .test_support()
@@ -766,7 +781,11 @@ impl LyrelApp {
                         .bg(theme.muted_foreground),
                 )
             })
-            .child(if hidden.is_empty() { t(L10nKey::EditorStripAllFiles).to_string() } else { format!("+{}", hidden.len()) })
+            .child(if hidden.is_empty() {
+                t(L10nKey::EditorStripAllFiles).to_string()
+            } else {
+                format!("+{}", hidden.len())
+            })
             .child(
                 Icon::new(IconName::ChevronDown)
                     .xsmall()
@@ -904,18 +923,31 @@ impl LyrelApp {
                             let save = owner.clone();
                             let save_as = owner.clone();
                             let close = owner.clone();
-                            menu.item(PopupMenuItem::new(t(L10nKey::Save)).on_click(move |_, window, cx| {
-                                let _ = save.update(cx, |this, cx| this.editor_save_file(id, false, window, cx));
-                            }))
-                            .item(PopupMenuItem::new(t(L10nKey::EditorSaveAsAction)).on_click(move |_, window, cx| {
-                                let _ = save_as.update(cx, |this, cx| {
-                                    this.editor.update(cx, |editor, _| editor.dismiss_strip_picker());
-                                    this.editor_save_as(id, window, cx);
-                                });
-                            }))
-                            .item(PopupMenuItem::new(t(L10nKey::EditorDiscard)).on_click(move |_, window, cx| {
-                                let _ = close.update(cx, |this, cx| this.strip_close_buffer(id, window, cx));
-                            }))
+                            menu.item(PopupMenuItem::new(t(L10nKey::Save)).on_click(
+                                move |_, window, cx| {
+                                    let _ = save.update(cx, |this, cx| {
+                                        this.editor_save_file(id, false, window, cx)
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new(t(L10nKey::EditorSaveAsAction)).on_click(
+                                move |_, window, cx| {
+                                    let _ = save_as.update(cx, |this, cx| {
+                                        this.editor
+                                            .update(cx, |editor, _| editor.dismiss_strip_picker());
+                                        this.editor_save_as(id, window, cx);
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new(t(L10nKey::EditorDiscard)).on_click(
+                                    move |_, window, cx| {
+                                        let _ = close.update(cx, |this, cx| {
+                                            this.strip_close_buffer(id, window, cx)
+                                        });
+                                    },
+                                ),
+                            )
                         }
                     })
                     .child(

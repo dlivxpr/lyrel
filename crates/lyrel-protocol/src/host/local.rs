@@ -17,9 +17,9 @@ use crate::host::read_lease::ReadLease;
 use crate::host::sqlite::SqliteEngine;
 use crate::host::transfer::SEGMENT_BYTES_MAX;
 use crate::host::{
-    ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host, HostId,
-    HostRead, HostWrite, MTime, Meta, Output, SearchHit, SharedHost, ShellInventory, WatchHandle,
-    WatchSub, WriteBaseline, guard_off_ui,
+    ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host,
+    HostId, HostRead, HostWrite, MTime, Meta, Output, SearchHit, SharedHost, ShellInventory,
+    WatchHandle, WatchSub, WriteBaseline, guard_off_ui,
 };
 
 const COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -734,7 +734,8 @@ impl Host for LocalHost {
                     if matches!(baseline, WriteBaseline::Version(_)) {
                         return Ok(DocumentWrite::Conflict { mtime: None });
                     }
-                    let mut file = match fs::File::options().write(true).create_new(true).open(path) {
+                    let mut file = match fs::File::options().write(true).create_new(true).open(path)
+                    {
                         Ok(file) => file,
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                             // A dangling symlink also returns AlreadyExists, and
@@ -752,23 +753,35 @@ impl Host for LocalHost {
                     sync_parent_dir(path);
                     return Ok(DocumentWrite::Saved {
                         version,
-                        mtime: file.metadata()?.modified().ok().map(MTime::from_system_time),
+                        mtime: file
+                            .metadata()?
+                            .modified()
+                            .ok()
+                            .map(MTime::from_system_time),
                     });
                 }
                 Err(error) => return Err(error),
             };
             if matches!(baseline, WriteBaseline::Missing) {
-                return Ok(DocumentWrite::Conflict { mtime: metadata.mtime });
+                return Ok(DocumentWrite::Conflict {
+                    mtime: metadata.mtime,
+                });
             }
             if !fs::metadata(path)?.is_file() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "document target is not a regular file"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "document target is not a regular file",
+                ));
             }
             let mut file = fs::File::options().read(true).write(true).open(path)?;
             file.lock()?;
             let metadata = file.metadata()?;
             let mtime = metadata.modified().ok().map(MTime::from_system_time);
             let opened = FileVersion::of_open_file(&file)?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, "document target has no verifiable file identity")
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "document target has no verifiable file identity",
+                )
             })?;
             if let WriteBaseline::Version(expected) = baseline {
                 if metadata.len() != expected.len {
@@ -786,13 +799,18 @@ impl Host for LocalHost {
                     digest.update(&buffer[..size]);
                     len += size as u64;
                 }
-                let observed = DocumentVersion { len, sha256: digest.finalize().into() };
+                let observed = DocumentVersion {
+                    len,
+                    sha256: digest.finalize().into(),
+                };
                 if observed != expected {
                     return Ok(DocumentWrite::Conflict { mtime });
                 }
             }
             if !opened.matches_path(path)? {
-                return Ok(DocumentWrite::Conflict { mtime: self.stat(path).ok().and_then(|meta| meta.mtime) });
+                return Ok(DocumentWrite::Conflict {
+                    mtime: self.stat(path).ok().and_then(|meta| meta.mtime),
+                });
             }
             file.rewind()?;
             file.write_all(bytes)?;
@@ -800,7 +818,11 @@ impl Host for LocalHost {
             file.sync_all()?;
             return Ok(DocumentWrite::Saved {
                 version,
-                mtime: file.metadata()?.modified().ok().map(MTime::from_system_time),
+                mtime: file
+                    .metadata()?
+                    .modified()
+                    .ok()
+                    .map(MTime::from_system_time),
             });
         }
     }
@@ -1671,21 +1693,32 @@ mod tests {
                 .set_modified(original.modified().unwrap())
                 .unwrap();
             assert!(matches!(
-                loser.write_document(losing_path, b"theirs", baseline).unwrap(),
+                loser
+                    .write_document(losing_path, b"theirs", baseline)
+                    .unwrap(),
                 DocumentWrite::Conflict { .. }
             ));
             assert_eq!(fs::read(&file).unwrap(), b"mine");
             assert_eq!(fs::read(&alias).unwrap(), b"mine");
             assert!(matches!(
-                loser.write_document(losing_path, b"again", WriteBaseline::Version(version)).unwrap(),
+                loser
+                    .write_document(losing_path, b"again", WriteBaseline::Version(version))
+                    .unwrap(),
                 DocumentWrite::Saved { .. }
             ));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt as _;
                 let saved = fs::metadata(&file).unwrap();
-                assert_eq!((saved.mode(), saved.uid(), saved.gid(), saved.ino()),
-                           (original.mode(), original.uid(), original.gid(), original.ino()));
+                assert_eq!(
+                    (saved.mode(), saved.uid(), saved.gid(), saved.ino()),
+                    (
+                        original.mode(),
+                        original.uid(),
+                        original.gid(),
+                        original.ino()
+                    )
+                );
             }
         }
     }

@@ -427,7 +427,9 @@ impl ConnectionIdentity {
     }
 
     pub(super) fn workbench_client(&self) -> &str {
-        self.workbench_client.as_deref().unwrap_or(&self.holder.token)
+        self.workbench_client
+            .as_deref()
+            .unwrap_or(&self.holder.token)
     }
 
     pub(super) fn register_gui(&self) {

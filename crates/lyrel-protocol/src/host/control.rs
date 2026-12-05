@@ -292,9 +292,22 @@ impl Host for ControlHost {
     ) -> io::Result<super::DocumentWrite> {
         guard_off_ui();
         if !self.peer().has_feature(feature::DOCUMENT_WRITE) {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "update lyrel-server to save with a document baseline"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "update lyrel-server to save with a document baseline",
+            ));
         }
-        match self.client.request_full(ControlRequest::WriteDocument { path: wire_path(p), baseline }, bytes)?.reply {
+        match self
+            .client
+            .request_full(
+                ControlRequest::WriteDocument {
+                    path: wire_path(p),
+                    baseline,
+                },
+                bytes,
+            )?
+            .reply
+        {
             ReplyOk::DocumentWrite(write) => Ok(write),
             other => Err(wrong_shape("a document write result", &other)),
         }

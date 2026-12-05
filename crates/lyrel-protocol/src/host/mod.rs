@@ -373,7 +373,10 @@ pub struct DocumentVersion {
 impl DocumentVersion {
     pub fn of_bytes(bytes: &[u8]) -> Self {
         use sha2::{Digest as _, Sha256};
-        Self { len: bytes.len() as u64, sha256: Sha256::digest(bytes).into() }
+        Self {
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
     }
 }
 
@@ -389,8 +392,13 @@ pub enum WriteBaseline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentWrite {
-    Saved { version: DocumentVersion, mtime: Option<MTime> },
-    Conflict { mtime: Option<MTime> },
+    Saved {
+        version: DocumentVersion,
+        mtime: Option<MTime>,
+    },
+    Conflict {
+        mtime: Option<MTime>,
+    },
 }
 
 // Host impls that cannot enforce this contract must refuse before writing.
@@ -652,14 +660,12 @@ pub trait Host: Send + Sync + 'static {
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta>;
 
-    fn write_document(
-        &self,
-        _: &Path,
-        _: &[u8],
-        _: WriteBaseline,
-    ) -> io::Result<DocumentWrite> {
+    fn write_document(&self, _: &Path, _: &[u8], _: WriteBaseline) -> io::Result<DocumentWrite> {
         guard_off_ui();
-        Err(io::Error::new(io::ErrorKind::Unsupported, "host cannot enforce the requested document write baseline"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host cannot enforce the requested document write baseline",
+        ))
     }
 
     /// Open a streaming write session targeting `p` on this Host, or report

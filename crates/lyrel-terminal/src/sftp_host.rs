@@ -216,11 +216,16 @@ impl Host for SftpHost {
     ) -> io::Result<lyrel_core::host::DocumentWrite> {
         use lyrel_core::host::{DocumentVersion, DocumentWrite, WriteBaseline};
         if baseline != WriteBaseline::Overwrite {
-            return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "this SFTP connection cannot enforce the document baseline; use Save As"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this SFTP connection cannot enforce the document baseline; use Save As",
+            ));
         }
         let meta = self.write_file(path, bytes)?;
-        Ok(DocumentWrite::Saved { version: DocumentVersion::of_bytes(bytes), mtime: meta.mtime })
+        Ok(DocumentWrite::Saved {
+            version: DocumentVersion::of_bytes(bytes),
+            mtime: meta.mtime,
+        })
     }
 
     fn create_file_new(&self, p: &Path) -> io::Result<()> {

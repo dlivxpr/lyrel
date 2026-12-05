@@ -292,8 +292,15 @@ impl EditorPanelState {
         let front = code.and_then(TabCode::active_id);
         let roots = code.map_or(&[][..], |code| code.roots.as_slice());
         let mut files = code.map_or_else(Vec::new, TabCode::by_recency);
-        files.extend(self.buffers.iter().filter(|file| file.parked).map(OpenFile::id));
-        files.into_iter().filter_map(|id| {
+        files.extend(
+            self.buffers
+                .iter()
+                .filter(|file| file.parked)
+                .map(OpenFile::id),
+        );
+        files
+            .into_iter()
+            .filter_map(|id| {
                 let f = self.buffers.get(id)?;
                 let dir = if f.untitled.is_some() {
                     String::new()

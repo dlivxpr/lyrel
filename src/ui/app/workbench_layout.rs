@@ -103,44 +103,81 @@ impl LyrelApp {
         if self.code_blocks.contains_key(&view) {
             return;
         }
-        let Some(file) = self.editor.read(cx).buffers().get(view.2)
-            .filter(|file| file.input.code().is_some() && !file.is_untitled()) else { return };
-        let payload = serde_json::json!({"tab": view.0, "host": file.host.id().0, "path": file.path});
+        let Some(file) = self
+            .editor
+            .read(cx)
+            .buffers()
+            .get(view.2)
+            .filter(|file| file.input.code().is_some() && !file.is_untitled())
+        else {
+            return;
+        };
+        let payload =
+            serde_json::json!({"tab": view.0, "host": file.host.id().0, "path": file.path});
         let workspace = self.workspace;
-        let preferred = anchor.and_then(|key| self.code_blocks.get(&key)).map(|block| block.id);
+        let preferred = anchor
+            .and_then(|key| self.code_blocks.get(&key))
+            .map(|block| block.id);
         let id = uuid::Uuid::new_v4();
         let block = WorkbenchBlock::new("code".into(), payload.to_string());
-        if self.edit_workbench_layout(window, cx, move |layout| {
-            Some(WorkbenchLayoutOp::Split {
-                anchor: preferred.filter(|id| layout.layout.blocks.contains_key(id)).or_else(|| first_leaf(layout)),
-                id,
-                block,
-                axis: LayoutAxis::Horizontal,
-                first: false,
-            })
-        }, move |app, window, cx| {
-            let shown = app.tabs.iter().find(|tab| tab.id() == view.0)
-                .and_then(|tab| tab.code.as_deref())
-                .is_some_and(|code| {
-                    (code.group() == view.1 && code.files.contains(&view.2))
-                        || code.split.as_ref().is_some_and(|group| group.id == view.1 && group.files.contains(&view.2))
-                });
-            if !shown {
-                app.remove_code_view(view, window, cx);
-            }
-        }) {
+        if self.edit_workbench_layout(
+            window,
+            cx,
+            move |layout| {
+                Some(WorkbenchLayoutOp::Split {
+                    anchor: preferred
+                        .filter(|id| layout.layout.blocks.contains_key(id))
+                        .or_else(|| first_leaf(layout)),
+                    id,
+                    block,
+                    axis: LayoutAxis::Horizontal,
+                    first: false,
+                })
+            },
+            move |app, window, cx| {
+                let shown = app
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id() == view.0)
+                    .and_then(|tab| tab.code.as_deref())
+                    .is_some_and(|code| {
+                        (code.group() == view.1 && code.files.contains(&view.2))
+                            || code.split.as_ref().is_some_and(|group| {
+                                group.id == view.1 && group.files.contains(&view.2)
+                            })
+                    });
+                if !shown {
+                    app.remove_code_view(view, window, cx);
+                }
+            },
+        ) {
             self.code_blocks.insert(view, CodeBlock { workspace, id });
         }
     }
 
-    pub(super) fn remove_code_view(&mut self, view: CodeView, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(block) = self.code_blocks.remove(&view) else { return };
+    pub(super) fn remove_code_view(
+        &mut self,
+        view: CodeView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = self.code_blocks.remove(&view) else {
+            return;
+        };
         if block.workspace != self.workspace {
             return;
         }
         let id = block.id;
-        self.edit_workbench_layout(window, cx,
-            move |layout| layout.layout.blocks.contains_key(&id).then_some(WorkbenchLayoutOp::Close { id }),
+        self.edit_workbench_layout(
+            window,
+            cx,
+            move |layout| {
+                layout
+                    .layout
+                    .blocks
+                    .contains_key(&id)
+                    .then_some(WorkbenchLayoutOp::Close { id })
+            },
             |_, _, _| {},
         );
     }
@@ -174,9 +211,12 @@ impl LyrelApp {
                         // Only the exact submitted command can recover from a
                         // lost reply. A stale answer is a separate user decision.
                         for _ in 0..50 {
-                            let next = app.update(cx, |app, cx| {
-                                (app.workspace == owner).then(|| authority(cx, owner))
-                            }).ok().flatten();
+                            let next = app
+                                .update(cx, |app, cx| {
+                                    (app.workspace == owner).then(|| authority(cx, owner))
+                                })
+                                .ok()
+                                .flatten();
                             let Some(next) = next else { break };
                             if let Some((peer, remote_workspace)) = next
                                 && remote_workspace == workspace
@@ -215,7 +255,15 @@ impl LyrelApp {
 }
 
 fn link_interrupted(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected | io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut)
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+    )
 }
 
 pub(crate) fn first_leaf(layout: &WorkbenchLayoutSnapshot) -> Option<BlockId> {

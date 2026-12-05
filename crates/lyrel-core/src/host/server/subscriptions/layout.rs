@@ -59,7 +59,10 @@ fn spawn_layout_forwarder(
                 }
                 let event = match delta {
                     machine::LayoutDelta::WorkbenchChanged => ControlEvent::LayoutResync,
-                    delta => ControlEvent::Layout { workspace, delta: Box::new(delta) },
+                    delta => ControlEvent::Layout {
+                        workspace,
+                        delta: Box::new(delta),
+                    },
                 };
                 if sink.send(&ControlServerMsg::Event(event)).is_err() {
                     return;

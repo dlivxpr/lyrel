@@ -30,9 +30,9 @@ pub mod buffers;
 pub mod commands;
 pub mod csv_document;
 pub mod document_input;
+mod draft;
 pub mod drawio_document;
 pub mod drawio_engine;
-mod draft;
 pub mod image_document;
 pub mod json_document;
 pub mod markdown;
@@ -857,7 +857,9 @@ impl EditorPanelState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(file) = self.buffers.get_mut(id) else { return false };
+        let Some(file) = self.buffers.get_mut(id) else {
+            return false;
+        };
         if !draft::history(file, redo, window, cx) {
             return false;
         }
@@ -866,7 +868,9 @@ impl EditorPanelState {
     }
 
     pub fn park_code_draft(&mut self, id: BufferId) -> bool {
-        let Some(file) = self.buffers.get_mut(id) else { return false };
+        let Some(file) = self.buffers.get_mut(id) else {
+            return false;
+        };
         if file.draft.is_some() && file.has_unsaved_changes() {
             file.parked = true;
             true

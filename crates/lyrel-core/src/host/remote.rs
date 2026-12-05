@@ -596,10 +596,22 @@ impl Host for RemoteHost {
         baseline: crate::host::WriteBaseline,
     ) -> io::Result<crate::host::DocumentWrite> {
         guard_off_ui();
-        if !self.peer().has_feature(crate::daemon::control::feature::DOCUMENT_WRITE) {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "update lyrel-server to save with a document baseline"));
+        if !self
+            .peer()
+            .has_feature(crate::daemon::control::feature::DOCUMENT_WRITE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "update lyrel-server to save with a document baseline",
+            ));
         }
-        match self.client.call_with_blob(ControlRequest::WriteDocument { path: wire_path(p), baseline }, bytes)? {
+        match self.client.call_with_blob(
+            ControlRequest::WriteDocument {
+                path: wire_path(p),
+                baseline,
+            },
+            bytes,
+        )? {
             ReplyOk::DocumentWrite(write) => Ok(write),
             other => Err(wrong_shape("a document write result", &other)),
         }

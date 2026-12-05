@@ -187,23 +187,50 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use lyrel_core::core::machine::{Axis, workbench::{WorkbenchBlock, WorkbenchLayoutOp}};
+        use lyrel_core::core::machine::{
+            Axis,
+            workbench::{WorkbenchBlock, WorkbenchLayoutOp},
+        };
 
         if source == DiffSource::Staged {
-            let matching = self.tabs.get(self.tabs.active_index()).and_then(|tab| tab.diff_overlay.as_ref())
-                .is_some_and(|view| view.host_id == host && view.cwd == cwd && view.source == source);
+            let matching = self
+                .tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.diff_overlay.as_ref())
+                .is_some_and(|view| {
+                    view.host_id == host && view.cwd == cwd && view.source == source
+                });
             if !matching {
                 let id = uuid::Uuid::new_v4();
-                let payload = serde_json::json!({"host": host.0, "cwd": cwd, "path": focus}).to_string();
+                let payload =
+                    serde_json::json!({"host": host.0, "cwd": cwd, "path": focus}).to_string();
                 let block = WorkbenchBlock::new("staged-diff".into(), payload);
                 let next_cwd = cwd.clone();
                 let next_focus = focus.clone();
-                if self.edit_workbench_layout(window, cx, move |layout| Some(WorkbenchLayoutOp::Split {
-                    anchor: crate::ui::app::workbench_layout::first_leaf(layout),
-                    id, block, axis: Axis::Horizontal, first: false,
-                }), move |app, window, cx| {
-                    app.open_diff_presentation(Some(id), host, next_cwd, DiffSource::Staged, next_focus, window, cx);
-                }) {
+                if self.edit_workbench_layout(
+                    window,
+                    cx,
+                    move |layout| {
+                        Some(WorkbenchLayoutOp::Split {
+                            anchor: crate::ui::app::workbench_layout::first_leaf(layout),
+                            id,
+                            block,
+                            axis: Axis::Horizontal,
+                            first: false,
+                        })
+                    },
+                    move |app, window, cx| {
+                        app.open_diff_presentation(
+                            Some(id),
+                            host,
+                            next_cwd,
+                            DiffSource::Staged,
+                            next_focus,
+                            window,
+                            cx,
+                        );
+                    },
+                ) {
                     return;
                 }
             }
@@ -380,18 +407,35 @@ impl LyrelApp {
 
     pub(crate) fn close_diff_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use lyrel_core::core::machine::workbench::WorkbenchLayoutOp;
-        let block = self.tabs.get(self.tabs.active_index()).and_then(|tab| tab.diff_overlay.as_ref()).and_then(|diff| diff.block);
+        let block = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.diff_overlay.as_ref())
+            .and_then(|diff| diff.block);
         if let Some(id) = block
-            && self.edit_workbench_layout(window, cx, move |layout| layout.layout.blocks.contains_key(&id).then_some(WorkbenchLayoutOp::Close { id }), move |app, window, cx| {
-                if let Some(ix) = app.tabs.iter().position(|tab| tab.diff_overlay.as_ref().and_then(|diff| diff.block) == Some(id)) {
-                    if ix == app.tabs.active_index() {
-                        app.close_diff_presentation(window, cx);
-                    } else if let Some(tab) = app.tabs.get_mut(ix) {
-                        tab.diff_overlay = None;
-                        cx.notify();
+            && self.edit_workbench_layout(
+                window,
+                cx,
+                move |layout| {
+                    layout
+                        .layout
+                        .blocks
+                        .contains_key(&id)
+                        .then_some(WorkbenchLayoutOp::Close { id })
+                },
+                move |app, window, cx| {
+                    if let Some(ix) = app.tabs.iter().position(|tab| {
+                        tab.diff_overlay.as_ref().and_then(|diff| diff.block) == Some(id)
+                    }) {
+                        if ix == app.tabs.active_index() {
+                            app.close_diff_presentation(window, cx);
+                        } else if let Some(tab) = app.tabs.get_mut(ix) {
+                            tab.diff_overlay = None;
+                            cx.notify();
+                        }
                     }
-                }
-            })
+                },
+            )
         {
             return;
         }

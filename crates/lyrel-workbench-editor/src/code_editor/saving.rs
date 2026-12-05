@@ -522,7 +522,11 @@ impl EditorPanelState {
             || format != file.saved_format
             || representation != file.saved_representation;
         super::draft::publish_disk(file, cx);
-        let submitted = file.draft.as_ref().and_then(|_| file.input.code()).map(|input| input.read(cx).text().clone());
+        let submitted = file
+            .draft
+            .as_ref()
+            .and_then(|_| file.input.code())
+            .map(|input| input.read(cx).text().clone());
         let host = file.host.clone();
         let target = save_as.clone().unwrap_or_else(|| file.path.clone());
         let directory = target.parent().map(Path::to_path_buf);
@@ -531,10 +535,12 @@ impl EditorPanelState {
             window,
             cx,
             move |host| {
-                let baseline = baseline.ok_or_else(|| std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "the original file version is unavailable; reload or use Save As",
-                ))?;
+                let baseline = baseline.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "the original file version is unavailable; reload or use Save As",
+                    )
+                })?;
                 host.write_document(&target, &bytes, baseline)
             },
             move |editor, outcome, window, cx| {
@@ -1395,4 +1401,3 @@ fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
     }
     lyrel_protocol::host::path::file_name(Path::new(path), sep)
 }
-

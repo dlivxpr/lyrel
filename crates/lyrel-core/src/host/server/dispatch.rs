@@ -554,16 +554,25 @@ fn run_request(
             Vec::new(),
         ),
         ControlRequest::WorkbenchLayout { workspace } => (
-            ReplyOk::Path(serde_json::to_string(&conn.machine()?.workbench_layout(workspace)?).map_err(io::Error::other)?),
+            ReplyOk::Path(
+                serde_json::to_string(&conn.machine()?.workbench_layout(workspace)?)
+                    .map_err(io::Error::other)?,
+            ),
             Vec::new(),
         ),
         ControlRequest::WorkbenchChange { workspace, change } => {
             let receipt = conn.machine()?.change_workbench_layout(
-                workspace, conn.identity.workbench_client(), change, conn.machine_origin,
+                workspace,
+                conn.identity.workbench_client(),
+                change,
+                conn.machine_origin,
             )?;
             // Path is the existing string envelope, decodable by old Control
             // readers. The workbench capability gives its contents meaning.
-            (ReplyOk::Path(serde_json::to_string(&receipt).map_err(io::Error::other)?), Vec::new())
+            (
+                ReplyOk::Path(serde_json::to_string(&receipt).map_err(io::Error::other)?),
+                Vec::new(),
+            )
         }
         ControlRequest::WorkspaceSidecarGet { remote } => (
             ReplyOk::WorkspaceSidecar(conn.machine()?.sidecar_snapshot(&remote).map(Box::new)),

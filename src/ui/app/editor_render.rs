@@ -899,7 +899,12 @@ impl LyrelApp {
             editor.dismiss_bar(cx);
         });
         use super::workbench_layout::CodeView;
-        self.publish_code_view(CodeView(tab, group, id), Some(CodeView(tab, other_group, id)), window, cx);
+        self.publish_code_view(
+            CodeView(tab, group, id),
+            Some(CodeView(tab, other_group, id)),
+            window,
+            cx,
+        );
         self.focus_editor(window, cx);
         cx.notify();
         true
@@ -964,26 +969,39 @@ impl LyrelApp {
             gpui_kit::component::input::ReplaceAll,
             gpui_kit::component::input::ShowHover,
         )
-        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
-            this.editor_split_follow_focus(window, cx);
-            if this.apply_shared_code_history(false, window, cx) {
-                cx.stop_propagation();
-            }
-        }))
-        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, window, cx| {
-            this.editor_split_follow_focus(window, cx);
-            if this.apply_shared_code_history(true, window, cx) {
-                cx.stop_propagation();
-            }
-        }))
+        .capture_action(
+            cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
+                this.editor_split_follow_focus(window, cx);
+                if this.apply_shared_code_history(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .capture_action(cx.listener(
+            |this, _: &gpui_kit::component::input::Redo, window, cx| {
+                this.editor_split_follow_focus(window, cx);
+                if this.apply_shared_code_history(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            },
+        ))
     }
 
-    fn apply_shared_code_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn apply_shared_code_history(
+        &mut self,
+        redo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.editor_has_focus(window, cx) {
             return false;
         }
-        let Some(id) = self.tab_code().and_then(TabCode::active_id) else { return false };
-        self.editor.update(cx, |editor, cx| editor.edit_shared_history(id, redo, window, cx))
+        let Some(id) = self.tab_code().and_then(TabCode::active_id) else {
+            return false;
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.edit_shared_history(id, redo, window, cx)
+        })
     }
 
     /// Once a frame while the editor is on screen: make sure the file in
