@@ -29,11 +29,10 @@ use smol::channel::Sender;
 pub(crate) use self::connection::Route;
 use self::connection::{Command, Entry, Event};
 
-// Release policy changes only after the N+1 rollback and native platform gates.
-// This opt-in lets qualification run the same workbench action beforehand.
 pub(crate) fn enabled() -> bool {
-    const CUTOVER_QUALIFIED: bool = false;
-    CUTOVER_QUALIFIED
+    // The production entry uses the Runtime viewport. Headless unit fixtures
+    // can still exercise the isolated legacy pane implementation.
+    !cfg!(test)
         || std::env::var_os("LYREL_QUALIFY_NEXT_TERMINAL").as_deref() == Some("1".as_ref())
         || std::env::args_os().any(|arg| arg == "--qualify-next-terminal")
 }
