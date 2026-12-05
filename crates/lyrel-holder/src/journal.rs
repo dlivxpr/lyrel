@@ -9,6 +9,7 @@ const RESIZE_COST: usize = 64;
 pub(crate) struct Journal {
     records: VecDeque<(Position, Event)>,
     pub(crate) first: Position,
+    pub(crate) first_size: Size,
     pub(crate) head: Position,
     pub(crate) size: Size,
     used: usize,
@@ -21,6 +22,7 @@ impl Journal {
         Self {
             records: VecDeque::new(),
             first: Position::INITIAL,
+            first_size: size,
             head: Position::INITIAL,
             size,
             used: 0,
@@ -76,9 +78,10 @@ impl Journal {
                     self.used -= bytes.len();
                     self.first.next_needed += bytes.len() as u64;
                 }
-                Event::Resize { serial, .. } => {
+                Event::Resize { serial, size, .. } => {
                     self.used -= RESIZE_COST;
                     self.first.last_resize = serial;
+                    self.first_size = size;
                 }
             }
         }

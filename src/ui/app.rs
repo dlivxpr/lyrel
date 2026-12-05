@@ -48,6 +48,7 @@ mod initialization;
 mod pane_binding;
 pub(crate) use pane_binding::PendingTerminalRequest;
 mod settings_bridge;
+pub(crate) mod workbench_layout;
 mod workspace_input;
 use crate::ui::theme::{apply_theme, set_menus};
 
@@ -300,6 +301,7 @@ pub struct LyrelApp {
     /// `right_panel`, shared with Info's Ports section.
     pub(crate) monitor: crate::ui::panel_monitor::MonitorState,
     pub(crate) editor: Entity<lyrel_workbench_editor::code_editor::EditorPanelState>,
+    code_blocks: std::collections::HashMap<workbench_layout::CodeView, workbench_layout::CodeBlock>,
     _editor_events: Subscription,
     _editor_observer: Subscription,
     pub(crate) sidebar_width: Rc<Cell<f32>>,

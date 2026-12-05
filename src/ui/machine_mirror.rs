@@ -427,6 +427,7 @@ fn apply(machine: &mut Machine, workspace: WorkspaceId, delta: &LayoutDelta) -> 
         LayoutDelta::WorkspaceCreated { .. }
         | LayoutDelta::WorkspaceDeleted
         | LayoutDelta::PaneFacts { .. } => unreachable!("handled above"),
+        LayoutDelta::WorkbenchChanged => true,
         LayoutDelta::WorkspaceRenamed { name } => {
             ws.name = name.clone();
             true

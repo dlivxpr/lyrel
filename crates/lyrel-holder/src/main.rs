@@ -139,6 +139,7 @@ impl Holder {
                         initial_size: self.initial_size,
                         current_size: out.journal.size,
                         first_kept: out.journal.first,
+                        first_size: Some(out.journal.first_size),
                         head: out.journal.head,
                     },
                     events: out.journal.page(from),

@@ -60,14 +60,27 @@ fn await_client(state: &Path) -> Client {
     }
 }
 
-fn fixture_state() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
+struct FixtureState {
+    _sandbox: tempfile::TempDir,
+    root: std::path::PathBuf,
+}
+
+impl FixtureState {
+    fn path(&self) -> &Path {
+        &self.root
     }
-    builder.prefix("lyrel-next-test-").tempdir().unwrap()
+}
+
+fn fixture_state() -> FixtureState {
+    let sandbox = tempfile::Builder::new()
+        .prefix("lyrel-next-test-")
+        .tempdir()
+        .unwrap();
+    let root = sandbox.path().join("next-state");
+    FixtureState {
+        _sandbox: sandbox,
+        root,
+    }
 }
 
 fn command() -> Vec<String> {
@@ -123,6 +136,7 @@ fn original_foreground_responds_after_runtime_replacement() {
         .request(ClientRequest::Input(b"fresh\r".to_vec()))
         .unwrap();
     await_text(&mut returning, &format!("reply:{pid}:fresh"));
+    assert_eq!(returning.text().matches("original:").count(), 1);
     returning.request(ClientRequest::Shutdown).unwrap();
     target.wait();
 }
@@ -200,9 +214,11 @@ fn observers_page_history_and_take_over_independently() {
     };
     await_text(&mut first, &format!("original:{pid}"));
     let small = Size { cols: 42, rows: 11 };
+    let before_resize = observer.screen().unwrap().rev;
     observer.request(ClientRequest::Resize(small)).unwrap();
     observer.update().unwrap();
     assert_eq!(observer.screen().unwrap().viewport, small);
+    assert!(observer.screen().unwrap().rev > before_resize);
     first.update().unwrap();
     assert_eq!(first.screen().unwrap().size, SIZE);
     assert_eq!(observer.screen().unwrap().size, SIZE);
@@ -446,6 +462,17 @@ fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
         await_text(client, "answer:1");
         raw_input(client, b"split\n");
         await_text(client, "CUT:");
+    }
+    let before = actual.screen().unwrap().process.clone();
+    actual.request(ClientRequest::Handover).unwrap();
+    runtime.wait();
+    let mut intermediate = Runtime::start(state.path());
+    let mut actual = await_client(state.path());
+    actual.attach(terminal, SIZE).unwrap();
+    assert_eq!(actual.screen().unwrap().process, before);
+    assert!(!actual.screen().unwrap().controlling);
+    actual.request(ClientRequest::TakeControl).unwrap();
+    for client in [&mut actual, &mut expected] {
         let interim = Size { cols: 39, rows: 15 };
         client.request(ClientRequest::Resize(interim)).unwrap();
         client
@@ -454,14 +481,14 @@ fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
         raw_input(client, b"csi\n");
         await_text(client, "CUT:中");
     }
-    let before = actual.screen().unwrap().clone();
+    let before = actual.screen().unwrap().process.clone();
     actual.request(ClientRequest::Handover).unwrap();
-    runtime.wait();
+    intermediate.wait();
     let mut next = Runtime::start(state.path());
     let mut actual = await_client(state.path());
     let size = Size { cols: 48, rows: 18 };
     actual.attach(terminal, size).unwrap();
-    assert_eq!(actual.screen().unwrap().process, before.process);
+    assert_eq!(actual.screen().unwrap().process, before);
     assert_eq!(actual.screen().unwrap().geometry_rev, 2);
     assert_eq!(
         actual.screen().unwrap().precision,
@@ -755,13 +782,14 @@ fn bundled_conpty_drains_sustained_output_and_shuts_down() {
     let state = fixture_state();
     let mut runtime = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::WriteLine("drain-done"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
+    let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::TreatControlCAsInput = $true; [Console]::WriteLine("drain-done"); $key = [Console]::ReadKey($true); if (([int] $key.KeyChar) -ne 3) { exit 19 }; [Console]::WriteLine("cancel-observed"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
     client.attach(terminal, SIZE).unwrap();
     await_text(&mut client, "drain-done");
     assert!(client.screen().unwrap().history.end > 500);
     client.request(ClientRequest::TakeControl).unwrap();
     let moment = Instant::now();
     client.request(ClientRequest::Interrupt).unwrap();
+    await_text(&mut client, "cancel-observed");
     client.request(ClientRequest::Shutdown).unwrap();
     runtime.wait();
     assert!(moment.elapsed() < Duration::from_secs(4));
@@ -773,7 +801,7 @@ fn unavailable_bundled_conpty_reports_restore_instructions() {
     let state = fixture_state();
     let holder = std::path::Path::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
         .with_file_name("lyrel-holder.exe");
-    let isolated_holder = state.path().join("lyrel-holder.exe");
+    let isolated_holder = state._sandbox.path().join("lyrel-holder.exe");
     std::fs::copy(holder, &isolated_holder).unwrap();
     let mut runtime = Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
@@ -799,4 +827,97 @@ fn unavailable_bundled_conpty_reports_restore_instructions() {
     assert!(error.contains("prepare-conpty.ps1"), "{error}");
     client.request(ClientRequest::Shutdown).unwrap();
     runtime.wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn holder_inherits_host_job_without_breakaway_and_survives_runtime_replacement() {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr::null;
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: null inputs create an unnamed, unshared job. Only this fixture's
+    // child processes are assigned, and the handle cleans them up on failure.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the job and correctly sized input are live through the call.
+    assert_ne!(
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let state = fixture_state();
+    let start = || {
+        let runtime = Runtime::start(state.path());
+        // SAFETY: both handles are live and refer to fixture-owned objects. No
+        // terminal can open before the fixture sends its authenticated request.
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), runtime.0.as_raw_handle()) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        runtime
+    };
+    let mut source = start();
+    let mut client = await_client(state.path());
+    let terminal = open(&mut client, command());
+    client.attach(terminal, SIZE).unwrap();
+    let Process::Running { pid } = client.screen().unwrap().process else {
+        panic!("foreground unavailable")
+    };
+    await_text(&mut client, &format!("original:{pid}"));
+    let holder_id = holder_pid(state.path(), terminal);
+    // SAFETY: the PID was returned by the authenticated, fixture-owned Holder.
+    let holder = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, holder_id) };
+    assert!(!holder.is_null(), "{}", std::io::Error::last_os_error());
+    let holder = unsafe { OwnedHandle::from_raw_handle(holder) };
+    let mut inherited_job = 0;
+    // SAFETY: input handles and the output BOOL remain valid through the call.
+    assert_ne!(
+        unsafe {
+            IsProcessInJob(
+                holder.as_raw_handle(),
+                job.as_raw_handle(),
+                &mut inherited_job,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(inherited_job, 0, "Holder did not inherit the host job");
+    client.request(ClientRequest::Handover).unwrap();
+    source.wait();
+
+    let mut target = start();
+    let mut returning = await_client(state.path());
+    returning.attach(terminal, SIZE).unwrap();
+    assert_eq!(
+        returning.screen().unwrap().process,
+        Process::Running { pid }
+    );
+    assert_eq!(holder_pid(state.path(), terminal), holder_id);
+    returning.request(ClientRequest::TakeControl).unwrap();
+    send(&mut returning, "restricted-host-job");
+    await_text(&mut returning, &format!("reply:{pid}:restricted-host-job"));
+    returning.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
 }

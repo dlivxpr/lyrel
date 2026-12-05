@@ -24,6 +24,216 @@ fn tcp_peer(services: Services) -> (TcpStream, std::thread::JoinHandle<io::Resul
     (peer, served)
 }
 
+struct GatedWriter<W> {
+    write: W,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<W: Write> Write for GatedWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        self.write.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.write.flush()
+    }
+}
+
+#[test]
+fn managed_document_writer_rejects_losing_baseline_in_both_orders() {
+    use crate::host::{DocumentVersion, DocumentWrite, WriteBaseline};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("remote.txt");
+    let alias = dir.path().join("alias.txt");
+    let decoy = dir.path().join("other-host");
+    std::fs::create_dir(&decoy).unwrap();
+    std::fs::write(decoy.join("remote.txt"), b"same name on another host").unwrap();
+    std::fs::write(&file, b"base").unwrap();
+    std::fs::hard_link(&file, &alias).unwrap();
+
+    let (a, a_server) = tcp_peer(Services::none());
+    let (b, b_server) = tcp_peer(Services::none());
+    let a = crate::daemon::control::ControlClient::over_tcp(
+        a,
+        &ControlHello::host_rpc("a", "one"),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let b = crate::daemon::control::ControlClient::over_tcp(
+        b,
+        &ControlHello::host_rpc("b", "two"),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    for (winner, loser, first, second, mine, theirs) in [
+        (&a, &b, &file, &alias, b"aaaa", b"bbbb"),
+        (&b, &a, &alias, &file, b"bbbb", b"aaaa"),
+    ] {
+        std::fs::write(&file, b"base").unwrap();
+        let version = DocumentVersion::of_bytes(b"base");
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let write = |client: &crate::daemon::control::ControlClient,
+                     path: &std::path::Path,
+                     bytes: &[u8]| {
+            client
+                .call_with_blob(
+                    ControlRequest::WriteDocument {
+                        path: path.to_str().unwrap().into(),
+                        baseline: WriteBaseline::Version(version),
+                    },
+                    bytes,
+                )
+                .unwrap()
+        };
+        assert!(matches!(
+            write(winner, first, mine),
+            ReplyOk::DocumentWrite(DocumentWrite::Saved { .. })
+        ));
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(matches!(
+            write(loser, second, theirs),
+            ReplyOk::DocumentWrite(DocumentWrite::Conflict { .. })
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), mine);
+        assert_eq!(std::fs::read(&alias).unwrap(), mine);
+        assert_eq!(
+            std::fs::read(decoy.join("remote.txt")).unwrap(),
+            b"same name on another host"
+        );
+    }
+    drop((a, b));
+    let _ = a_server.join().unwrap();
+    let _ = b_server.join().unwrap();
+}
+
+#[test]
+fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
+    use crate::core::machine::workbench::{
+        WorkbenchBlock, WorkbenchLayoutChange, WorkbenchLayoutOp, WorkbenchLayoutSnapshot,
+        WorkbenchReceipt, WorkbenchResult,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.json");
+    let store = MachineStore::open(&path);
+    let workspace = store.workspace_create(None, None, None).unwrap().id;
+    let services = Services::with_machine(store);
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    origin
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let origin_server = {
+        let services = services.clone();
+        let closed = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            let Halves {
+                read,
+                write,
+                shutdown,
+            } = server.split().unwrap();
+            serve_halves_with(
+                read,
+                GatedWriter { write, closed },
+                shutdown,
+                LocalHost::new(),
+                services,
+                "TCP fixture",
+            )
+        })
+    };
+    let (mut observer, observer_server) = tcp_peer(services.clone());
+    hello(
+        &mut origin,
+        ControlHello::host_rpc("origin-link", "one").with_workbench_client("layout-writer"),
+    );
+    hello(
+        &mut observer,
+        ControlHello::host_rpc("layout-observer", "two"),
+    );
+    // Drop every outbound byte after HELLO_OK. The other peer sees the
+    // committed edit before the originator's transport is shut down.
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    let id = uuid::Uuid::new_v4();
+    let change = ControlRequest::WorkbenchChange {
+        workspace,
+        change: WorkbenchLayoutChange {
+            op_id: uuid::Uuid::new_v4(),
+            expected_layout_rev: 0,
+            operation: WorkbenchLayoutOp::Split {
+                anchor: None,
+                id,
+                block: WorkbenchBlock::new("future".into(), "{ \"id\": 7 }".into()),
+                axis: machine::Axis::Horizontal,
+                first: false,
+            },
+            mandatory: vec![],
+        },
+    };
+    ControlClientMsg::Request {
+        req_id: 1,
+        req: change.clone(),
+    }
+    .encode(&mut origin)
+    .unwrap();
+    origin.flush().unwrap();
+    assert!(matches!(
+        ControlServerMsg::read(&mut observer).unwrap(),
+        ControlServerMsg::Event(ControlEvent::LayoutResync)
+    ));
+    let ControlReply::Ok(ReplyOk::Path(snapshot)) = call(
+        &mut observer,
+        1,
+        ControlRequest::WorkbenchLayout { workspace },
+    ) else {
+        panic!("expected a snapshot")
+    };
+    let snapshot: WorkbenchLayoutSnapshot = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot.layout.revision, 1);
+    assert_eq!(snapshot.layout.root.unwrap().pane_ids(), [id]);
+    origin.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(origin);
+    let _ = origin_server.join().unwrap();
+    let (mut resumed, resumed_server) = tcp_peer(services);
+    hello(
+        &mut resumed,
+        ControlHello::host_rpc("resumed-link", "one").with_workbench_client("layout-writer"),
+    );
+    let ControlReply::Ok(ReplyOk::Path(receipt)) = call(&mut resumed, 2, change) else {
+        panic!("expected a v1 receipt")
+    };
+    assert_eq!(
+        serde_json::from_str::<WorkbenchReceipt>(&receipt).unwrap(),
+        WorkbenchReceipt {
+            result: WorkbenchResult::Applied,
+            revision: 1
+        }
+    );
+    let ControlReply::Ok(ReplyOk::Path(snapshot)) = call(
+        &mut resumed,
+        3,
+        ControlRequest::WorkbenchLayout { workspace },
+    ) else {
+        panic!("expected a snapshot")
+    };
+    let snapshot: WorkbenchLayoutSnapshot = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot.layout.revision, 1);
+    assert_eq!(snapshot.layout.blocks.len(), 1);
+    drop((resumed, observer));
+    let _ = resumed_server.join().unwrap();
+    let _ = observer_server.join().unwrap();
+}
+
 fn hello(peer: &mut TcpStream, hello: ControlHello) {
     ControlClientMsg::Hello(hello).encode(peer).unwrap();
     peer.flush().unwrap();

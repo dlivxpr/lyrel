@@ -96,8 +96,12 @@ impl LyrelApp {
     }
 
     pub(crate) fn editor_unsaved(&self, cx: &gpui_kit::App) -> Vec<BufferId> {
-        (0..self.tabs.len())
-            .flat_map(|ix| self.editor_unsaved_in_tab(ix, cx))
+        self.editor
+            .read(cx)
+            .buffers()
+            .iter()
+            .filter(|file| file.has_unsaved_changes())
+            .map(lyrel_workbench_editor::code_editor::OpenFile::id)
             .collect()
     }
 
@@ -321,6 +325,13 @@ impl LyrelApp {
         }
         code.show(id);
         code.visible = true;
+        let group = code.group();
+        self.publish_code_view(
+            super::workbench_layout::CodeView(tab, group, id),
+            None,
+            window,
+            cx,
+        );
         if tab_ix == self.tabs.active_index() {
             self.editor.update(cx, |editor, cx| editor.dismiss_bar(cx));
             self.focus_editor(window, cx);
@@ -1054,8 +1065,8 @@ impl LyrelApp {
 
     // ---- Closing ----
 
-    /// Closes the file at `pos` in the active tab's strip. Asks first only
-    /// when this is the last tab showing a buffer with unsaved changes.
+    /// Closes a code leaf while retaining its draft. Legacy presentations
+    /// and untitled documents ask before closing their last unsaved view.
     pub(crate) fn editor_close_file(
         &mut self,
         pos: usize,
@@ -1072,6 +1083,18 @@ impl LyrelApp {
         self.editor.update(cx, |editor, cx| {
             editor.finish_close_composition(id, shared, tab, group, window, cx);
         });
+        if !shared
+            && self
+                .code_blocks
+                .contains_key(&super::workbench_layout::CodeView(tab, group, id))
+            && self
+                .editor
+                .update(cx, |editor, _| editor.park_code_draft(id))
+        {
+            self.editor_remove_from_tab(tab_ix, id, window, cx);
+            self.focus_editor(window, cx);
+            return;
+        }
         let unsaved = self
             .editor
             .read(cx)
@@ -1079,7 +1102,7 @@ impl LyrelApp {
             .get(id)
             .is_some_and(|file| file.has_unsaved_changes());
         if !unsaved || shared {
-            self.editor_remove_from_tab(tab_ix, id, cx);
+            self.editor_remove_from_tab(tab_ix, id, window, cx);
             self.focus_editor(window, cx);
             return;
         }
@@ -1150,7 +1173,7 @@ impl LyrelApp {
             return;
         }
         for id in ids {
-            self.editor_remove_from_tab(tab_ix, id, cx);
+            self.editor_remove_from_tab(tab_ix, id, window, cx);
         }
     }
 
@@ -1194,7 +1217,13 @@ impl LyrelApp {
 
     /// Takes a buffer out of one tab's strip, and drops it once no tab shows
     /// it any more.
-    fn editor_remove_from_tab(&mut self, tab_ix: usize, id: BufferId, cx: &mut Context<Self>) {
+    fn editor_remove_from_tab(
+        &mut self,
+        tab_ix: usize,
+        id: BufferId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(code) = self
             .tabs
             .get_mut(tab_ix)
@@ -1202,7 +1231,22 @@ impl LyrelApp {
         {
             code.close_in_focused(id);
         }
-        if self.buffer_refs(id) == 0 {
+        if let Some(tab) = self.tabs.get(tab_ix) {
+            let view = self.code_blocks.keys().copied().find(|view| {
+                view.0 == tab.id()
+                    && view.2 == id
+                    && tab.code.as_deref().is_none_or(|code| {
+                        !(code.group() == view.1 && code.files.contains(&id)
+                            || code.split.as_ref().is_some_and(|split| {
+                                split.id == view.1 && split.files.contains(&id)
+                            }))
+                    })
+            });
+            if let Some(view) = view {
+                self.remove_code_view(view, window, cx);
+            }
+        }
+        if self.buffer_refs(id) == 0 && !self.editor.read(cx).is_parked_draft(id) {
             self.editor
                 .update(cx, |editor, cx| editor.drop_buffer(id, cx));
         }
@@ -1405,7 +1449,7 @@ impl LyrelApp {
             .read(cx)
             .buffers()
             .iter()
-            .filter(|b| !shown.contains(&b.id()))
+            .filter(|b| !shown.contains(&b.id()) && !self.editor.read(cx).is_parked_draft(b.id()))
             .map(|b| (b.id(), b.dirty))
             .collect();
         if orphans.is_empty() {
@@ -1615,6 +1659,8 @@ impl LyrelApp {
             EditorPanelEvent::Continue(intent) => self.editor_continue(intent.clone(), window, cx),
             EditorPanelEvent::BuffersDiscarded { ids } => {
                 for id in ids {
+                    self.editor
+                        .update(cx, |editor, cx| editor.discard_code_draft(*id, cx));
                     self.editor_drop_buffer(*id, cx);
                 }
             }

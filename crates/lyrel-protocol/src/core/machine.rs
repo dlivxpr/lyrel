@@ -12,6 +12,7 @@ mod layout;
 mod model;
 pub mod operations;
 mod paths;
+pub mod workbench;
 
 pub use layout::{Axis, PaneNode, PipGeometry, PipPane, Side, Tab, TabId, TabPresentation};
 pub use model::{
