@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::terminal::{Launch, Process, Size, Terminal, WriteOutcome};
+use crate::terminal::{Launch, Process, RecoveryIssue, Size, Terminal, WriteOutcome};
 
 #[derive(Serialize, Deserialize)]
 pub struct Bootstrap {
@@ -26,7 +26,7 @@ impl Position {
     };
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Output {
         start: u64,
@@ -37,6 +37,79 @@ pub enum Event {
         serial: u64,
         size: Size,
     },
+}
+
+pub const CHECKPOINT_BYTES: usize = 1024 * 1024;
+pub const CHECKPOINT_VERSION: u16 = 1;
+
+/// A lossless checkpoint encoded as a replay prefix from the initial state.
+/// The prefix reconstructs the parser as well as both grids, so the endpoint
+/// can be inside an escape sequence without treating it as a safe cut.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub version: u16,
+    pub terminal: Terminal,
+    pub through: Position,
+    pub events: Vec<Event>,
+}
+
+impl Checkpoint {
+    pub fn valid_for(&self, terminal: Terminal) -> bool {
+        let mut at = Position::INITIAL;
+        let mut cost = 0usize;
+        if self.version != CHECKPOINT_VERSION || self.terminal != terminal {
+            return false;
+        }
+        for event in &self.events {
+            if !event.advance(&mut at) {
+                return false;
+            }
+            cost = cost.saturating_add(event.checkpoint_cost());
+            if cost > CHECKPOINT_BYTES {
+                return false;
+            }
+        }
+        at == self.through
+    }
+}
+
+impl Position {
+    pub fn covers(self, other: Self) -> bool {
+        self.next_needed >= other.next_needed && self.last_resize >= other.last_resize
+    }
+}
+
+impl Event {
+    pub fn checkpoint_cost(&self) -> usize {
+        match self {
+            Self::Output { bytes, .. } => bytes.len().saturating_add(64),
+            Self::Resize { .. } => 64,
+        }
+    }
+
+    pub fn advance(&self, at: &mut Position) -> bool {
+        match self {
+            Self::Output { start, bytes } if *start == at.next_needed && !bytes.is_empty() => {
+                let Some(next) = start.checked_add(bytes.len() as u64) else {
+                    return false;
+                };
+                at.next_needed = next;
+                true
+            }
+            Self::Resize {
+                offset,
+                serial,
+                size,
+            } if *offset == at.next_needed
+                && at.last_resize.checked_add(1) == Some(*serial)
+                && size.valid() =>
+            {
+                at.last_resize = *serial;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +123,8 @@ pub struct Evidence {
     #[serde(default)]
     pub first_size: Option<Size>,
     pub head: Position,
+    #[serde(default)]
+    pub rendered: Option<Position>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,9 +148,26 @@ pub enum Request {
         writer: Writer,
         through: u64,
     },
+    MarkRendered {
+        writer: Writer,
+        through: Position,
+    },
     Prepare {
         writer: Writer,
         target: Uuid,
+    },
+    PrepareTransfer {
+        writer: Writer,
+        target: Uuid,
+        checkpoint: Option<Checkpoint>,
+        allow_inexact: bool,
+    },
+    Preparation {
+        writer: Writer,
+        target: Uuid,
+    },
+    ReadCheckpoint {
+        writer: Writer,
     },
     Abort {
         writer: Writer,
@@ -114,6 +206,11 @@ pub enum Response {
         events: Vec<Event>,
     },
     Prepared,
+    Preparation {
+        evidence: Evidence,
+        saturated: bool,
+    },
+    Checkpoint(Option<Checkpoint>),
     Claimed {
         writer: Writer,
         resume_token: String,
@@ -135,4 +232,6 @@ pub struct Decision {
     pub source: Uuid,
     pub target: Uuid,
     pub terminals: Vec<Terminal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<RecoveryIssue>,
 }

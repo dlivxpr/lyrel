@@ -5,17 +5,24 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, bail};
 use lyrel_wire::io::{DRAINING_ENDPOINT, DrainingEndpoint, PUBLIC, Wire};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Precision, Process, Size, SshHost,
-    Terminal, WriteOutcome,
+    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, HistoryRange, Launch, Precision, Process,
+    Size, SshHost, Terminal, WriteOutcome,
 };
 use uuid::Uuid;
 
-use crate::{Runtime, View, bare::{Bare, Command}, grid::Grid, store};
+use crate::{
+    Runtime, View,
+    bare::{Bare, Command},
+    grid::Grid,
+    store,
+};
 
 pub(crate) struct FrameSource<'a> {
     pub grid: &'a Grid,
     pub process: &'a Process,
     pub precision: &'a Precision,
+    pub retained_output: Option<HistoryRange>,
+    pub holder_memory_lost: bool,
     pub controlling: bool,
     pub revision: u64,
     pub geometry: u64,
@@ -29,7 +36,9 @@ impl Runtime {
             bail!("Runtime is transferring ownership");
         }
         if self.active_bare().len() >= self.limit {
-            bail!("Bare SSH terminal quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime.");
+            bail!(
+                "Bare SSH terminal quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime."
+            );
         }
         let connection = Arc::new(Bare::spawn(host, launch)?);
         let id = connection.id;
@@ -42,7 +51,13 @@ impl Runtime {
     }
 
     pub(crate) fn active_bare(&self) -> Vec<Terminal> {
-        self.bare.lock().unwrap().values().filter(|terminal| terminal.running()).map(|terminal| terminal.id).collect()
+        self.bare
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|terminal| terminal.running())
+            .map(|terminal| terminal.id)
+            .collect()
     }
 
     pub(crate) fn drain_record(&self) -> Result<Option<DrainingEndpoint>> {
@@ -56,16 +71,26 @@ impl Runtime {
         match record.endpoint.connect(CLIENT_VERSION, PUBLIC) {
             Ok(wire) => Ok(Some(wire)),
             Err(error) if error.kind() == ErrorKind::ConnectionRefused => Ok(None),
-            Err(error) => Err(error).context("Unable to authenticate a compatible draining Runtime"),
+            Err(error) => {
+                Err(error).context("Unable to authenticate a compatible draining Runtime")
+            }
         }
     }
 
     pub(crate) fn draining_terminals(&self) -> Result<Vec<Terminal>> {
-        let Some(record) = self.drain_record()? else { return Ok(Vec::new()) };
-        let Some(mut wire) = self.drain_wire(&record)? else { return Ok(Vec::new()) };
+        let Some(record) = self.drain_record()? else {
+            return Ok(Vec::new());
+        };
+        let Some(mut wire) = self.drain_wire(&record)? else {
+            return Ok(Vec::new());
+        };
         wire.send(&ClientRequest::DrainingTerminals)?;
         match wire.recv()? {
-            ClientResponse::Listed(terminals) if terminals.iter().all(|id| record.terminals.contains(id)) => Ok(terminals),
+            ClientResponse::Listed(terminals)
+                if terminals.iter().all(|id| record.terminals.contains(id)) =>
+            {
+                Ok(terminals)
+            }
             _ => bail!("incompatible draining Runtime terminal list"),
         }
     }
@@ -73,15 +98,22 @@ impl Runtime {
     pub(crate) fn disconnect_draining(&self, terminals: Vec<Terminal>) -> Result<ClientResponse> {
         let _catalog = self.catalog.lock().unwrap();
         let record = self.drain_record()?.context("no draining Runtime")?;
-        let mut wire = self.drain_wire(&record)?.context("draining Runtime already disconnected")?;
+        let mut wire = self
+            .drain_wire(&record)?
+            .context("draining Runtime already disconnected")?;
         wire.send(&ClientRequest::DisconnectDraining { terminals })?;
         Ok(wire.recv()?)
     }
 
     pub(crate) fn disconnect_bare(&self, terminals: Vec<Terminal>) -> Result<ClientResponse> {
         let active = self.active_bare();
-        let approved = terminals.iter().copied().collect::<std::collections::HashSet<_>>();
-        if !active.iter().all(|id| approved.contains(id)) || !terminals.iter().all(|id| self.bare_terminal(*id).is_some()) {
+        let approved = terminals
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        if !active.iter().all(|id| approved.contains(id))
+            || !terminals.iter().all(|id| self.bare_terminal(*id).is_some())
+        {
             return Ok(ClientResponse::UpdateBlocked { terminals: active });
         }
         for id in active {
@@ -90,11 +122,21 @@ impl Runtime {
         Ok(ClientResponse::Done)
     }
 
-    pub(crate) fn attach_bare(&self, id: Uuid, connection: &Bare, viewport: Size) -> Result<(View, Frame)> {
+    pub(crate) fn attach_bare(
+        &self,
+        id: Uuid,
+        connection: &Bare,
+        viewport: Size,
+    ) -> Result<(View, Frame)> {
         if !viewport.valid() {
             bail!("invalid observer viewport size");
         }
-        let mut view = View { terminal: connection.id, viewport, rev: 0, previous: None };
+        let mut view = View {
+            terminal: connection.id,
+            viewport,
+            rev: 0,
+            previous: None,
+        };
         let frame = bare_frame(&mut view, connection, false, 0);
         let mut controller = connection.controller.lock().unwrap();
         if *controller == Some(id) {
@@ -105,14 +147,46 @@ impl Runtime {
     }
 
     pub(crate) fn handle_bare(
-        &self, id: Uuid, view: &mut View, connection: &Bare, request: ClientRequest,
+        &self,
+        id: Uuid,
+        view: &mut View,
+        connection: &Bare,
+        request: ClientRequest,
     ) -> Result<ClientResponse> {
         let mut controller = connection.controller.lock().unwrap();
         match request {
-            ClientRequest::Update { base_rev } => Ok(ClientResponse::Frame(bare_frame(view, connection, *controller == Some(id), base_rev))),
+            ClientRequest::Update { base_rev } => Ok(ClientResponse::Frame(bare_frame(
+                view,
+                connection,
+                *controller == Some(id),
+                base_rev,
+            ))),
             ClientRequest::History { before, limit } => {
                 let state = connection.state.lock().unwrap();
-                Ok(ClientResponse::History { available: state.grid.history(), rows: state.grid.page(before, limit) })
+                Ok(ClientResponse::History {
+                    available: state.grid.history(),
+                    rows: state.grid.page(before, limit),
+                })
+            }
+            ClientRequest::ReadResource {
+                resource,
+                screen_rev,
+            } => {
+                let state = connection.state.lock().unwrap();
+                if !view
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(rev, source, _)| *rev == screen_rev && *source == state.revision)
+                {
+                    return Ok(Self::error(
+                        "StaleViewport",
+                        "update the viewport before reading terminal resources",
+                    ));
+                }
+                Ok(state.grid.resource(resource).map_or_else(
+                    || Self::error("MissingResource", "the terminal resource is unavailable"),
+                    ClientResponse::Resource,
+                ))
             }
             ClientRequest::TakeControl => {
                 if !connection.running() {
@@ -126,20 +200,31 @@ impl Runtime {
                 if !size.valid() {
                     bail!("invalid terminal viewport size");
                 }
-                if *controller == Some(id) && connection.command(Command::Resize(size))? != WriteOutcome::Applied {
+                if *controller == Some(id)
+                    && connection.command(Command::Resize(size))? != WriteOutcome::Applied
+                {
                     bail!("SSH resize outcome is unknown");
                 }
                 view.viewport = size;
                 view.previous = None;
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(bytes) if *controller == Some(id) => Ok(ClientResponse::Written(connection.command(Command::Input(bytes))?)),
-            ClientRequest::Interrupt if *controller == Some(id) => Ok(ClientResponse::Written(connection.command(Command::Interrupt)?)),
+            ClientRequest::Input(bytes) if *controller == Some(id) => Ok(ClientResponse::Written(
+                connection.command(Command::Input(bytes))?,
+            )),
+            ClientRequest::Interrupt if *controller == Some(id) => Ok(ClientResponse::Written(
+                connection.command(Command::Interrupt)?,
+            )),
             ClientRequest::Close if *controller == Some(id) => {
                 connection.close_locked(&mut controller)?;
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => Ok(Self::error("ReadOnly", "take control before sending terminal input, signals, or closing the terminal")),
+            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => {
+                Ok(Self::error(
+                    "ReadOnly",
+                    "take control before sending terminal input, signals, or closing the terminal",
+                ))
+            }
             _ => unreachable!("terminal operations only"),
         }
     }
@@ -147,13 +232,18 @@ impl Runtime {
 
 fn bare_frame(view: &mut View, connection: &Bare, controlling: bool, base_rev: u64) -> Frame {
     let state = connection.state.lock().unwrap();
-    view.frame_from(FrameSource {
-        grid: &state.grid,
-        process: &state.process,
-        precision: &Precision::Exact,
-        controlling: controlling && matches!(state.process, Process::SshConnected),
-        revision: state.revision,
-        geometry: state.geometry,
-        resume_verified: false,
-    }, base_rev)
+    view.frame_from(
+        FrameSource {
+            grid: &state.grid,
+            process: &state.process,
+            precision: &Precision::Exact,
+            retained_output: None,
+            holder_memory_lost: false,
+            controlling: controlling && matches!(state.process, Process::SshConnected),
+            revision: state.revision,
+            geometry: state.geometry,
+            resume_verified: false,
+        },
+        base_rev,
+    )
 }
