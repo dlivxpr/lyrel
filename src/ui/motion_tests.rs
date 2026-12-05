@@ -367,7 +367,7 @@ fn pending_pane_handoff_focuses_immediately_passes_keystrokes_mid_fade_and_honor
                 .into_iter()
                 .find_map(|slot| match slot {
                     PaneSlot::Connecting(p) => Some(p),
-                    PaneSlot::Ready(_) => None,
+                    _ => None,
                 })
                 .expect("SplitRight must create a PendingPane");
             window.focus(&pending.read(cx).focus_handle(cx), cx);

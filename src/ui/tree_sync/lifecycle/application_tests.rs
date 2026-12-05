@@ -177,6 +177,7 @@ fn agent_split_without_focus_keeps_user_focus_and_explicit_focus_moves_it(
             .find(|slot| match slot {
                 PaneSlot::Ready(v) => v.read(cx).pane_id == 3,
                 PaneSlot::Connecting(p) => p.read(cx).restore_pane() == Some(3),
+                PaneSlot::Next(_) => false,
             })
             .expect("pane 3 must be present");
         assert!(
