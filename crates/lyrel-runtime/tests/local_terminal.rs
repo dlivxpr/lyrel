@@ -247,6 +247,63 @@ fn explicit_hibernation_stops_original_and_wakes_with_saved_history() {
     target.wait();
 }
 
+#[cfg(windows)]
+#[test]
+fn restart_finishes_hibernation_when_the_original_holder_is_still_available() {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+
+    let state = fixture_state();
+    let mut source = Runtime::start(state.path());
+    let mut client = await_client(state.path());
+    let terminal = open(&mut client, command());
+    client.attach(terminal, SIZE).unwrap();
+    let Process::Running { pid } = client.screen().unwrap().process else {
+        panic!("foreground not running");
+    };
+    await_text(&mut client, &format!("original:{pid}"));
+    // SAFETY: the PID belongs to this fixture's authenticated original foreground.
+    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    source.0.kill().unwrap();
+    source.0.wait().unwrap();
+    // Inject the durable part of Hibernate at the crash boundary immediately
+    // before Close. The real Holder still authenticates and owns the original.
+    let file = std::fs::File::create(
+        state
+            .path()
+            .join(format!("terminal-hibernation-{}.json", terminal.id)),
+    )
+    .unwrap();
+    let launch = Launch {
+        argv: command(),
+        cwd: None,
+        size: SIZE,
+    };
+    serde_json::to_writer(&file, &serde_json::json!({"launch": launch, "rows": []})).unwrap();
+    file.sync_all().unwrap();
+    holder_pid(state.path(), terminal);
+
+    let mut target = Runtime::start(state.path());
+    let mut client = await_client(state.path());
+    client.attach(terminal, SIZE).unwrap();
+    let hibernated = client.screen().unwrap().hibernated;
+    // SAFETY: the handle retains the original process object independently of PID reuse.
+    let original_stopped = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+    let wake = client.request(ClientRequest::Wake { terminal });
+    client.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
+    assert!(hibernated);
+    assert_eq!(original_stopped, WAIT_OBJECT_0);
+    let ClientResponse::Opened(replacement) = wake.unwrap() else {
+        panic!("no replacement shell")
+    };
+    assert_ne!(replacement, terminal);
+}
+
 fn await_text(client: &mut Client, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
