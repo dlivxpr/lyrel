@@ -391,8 +391,7 @@ impl Runtime {
                     rows: terminal.grid.hibernation_rows(),
                 };
                 store::write(&self.root, &hibernate_file(attached.terminal), &record)?;
-                terminal.close()?;
-                terminal.mark_hibernated();
+                terminal.finish_hibernation()?;
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Close if controller => {
@@ -610,6 +609,14 @@ fn run() -> Result<()> {
         {
             terminal.grid.restore_history(record.rows);
         }
+        // A persisted hibernation is a decision to stop the original session.
+        // The Holder can still authenticate while its native console drains.
+        if let Some(record) = load_hibernation(&root, entry.terminal)? {
+            terminal.finish_hibernation()?;
+            terminal.grid.restore_history(record.rows);
+            terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
+            continue;
+        }
         let claim = decision
             .as_ref()
             .filter(|decision| decision.terminals.contains(&entry.terminal));
@@ -648,9 +655,6 @@ fn run() -> Result<()> {
                 terminal.lost();
                 report_unavailable(entry.terminal, &error);
             }
-        } else if let Some(record) = load_hibernation(&root, entry.terminal)? {
-            terminal.grid.restore_history(record.rows);
-            terminal.mark_hibernated();
         }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
     }

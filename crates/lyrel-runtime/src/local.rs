@@ -668,6 +668,38 @@ impl Local {
         self.rev += 1;
     }
 
+    pub(crate) fn finish_hibernation(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // The Holder can exit between authentication, Close, and its reply.
+        // A lost Close acknowledgement leaves this idempotent step pending.
+        let mut close_pending = true;
+        loop {
+            let result = (|| {
+                if close_pending {
+                    self.adopt(Request::Owner {
+                        owner: self.writer.owner,
+                    })?;
+                    self.close()?;
+                    close_pending = false;
+                }
+                self.evidence()
+            })();
+            match result {
+                Ok(evidence) if matches!(evidence.process, Process::Exited { .. }) => break,
+                Ok(_) => {}
+                Err(error) if holder_refused(&error) => break,
+                Err(error) if connection_closed(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                bail!("original foreground did not stop during hibernation");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.mark_hibernated();
+        Ok(())
+    }
+
     pub(crate) fn close(&mut self) -> Result<()> {
         self.rpc(Request::Close {
             writer: self.writer,
@@ -675,6 +707,25 @@ impl Local {
         self.closed = true;
         Ok(())
     }
+}
+
+fn holder_refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+fn connection_closed(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        )
+    })
 }
 
 #[cfg(unix)]
