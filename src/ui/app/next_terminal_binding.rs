@@ -17,6 +17,56 @@ struct TerminalBlock {
     terminal: Terminal,
     tab: Option<TabId>,
     anchor: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bare: Option<RecordedBareRoute>,
+}
+
+/// A fixed destination and a local key reference for restoring Files and splits.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecordedBareRoute {
+    host: String,
+    port: u16,
+    user: String,
+    identity_file: String,
+}
+
+impl RecordedBareRoute {
+    fn from_route(route: &Route) -> Option<Self> {
+        let Route::Bare { host, spec } = route else {
+            return None;
+        };
+        Some(Self {
+            host: host.host.clone(),
+            port: host.port,
+            user: host.user.clone(),
+            identity_file: spec.identity_files.first()?.clone(),
+        })
+    }
+
+    fn into_route(self) -> Option<Route> {
+        use lyrel_core::core::ssh_profile::{AuthMode, SshProfile};
+
+        let profile = SshProfile {
+            host: self.host,
+            port: self.port,
+            user: self.user,
+            identity_files: vec![self.identity_file],
+            auth: AuthMode::PublicKey,
+            ..SshProfile::default()
+        };
+        let mut spec = crate::ui::ssh_connect::build_native_ssh_spec(
+            &profile,
+            &[],
+            &crate::core::keychain::OsCredentialStore,
+            true,
+        );
+        spec.profile_id = None;
+        let host = ssh_host(&spec.without_secrets())?;
+        Some(Route::Bare {
+            host,
+            spec: Box::new(spec),
+        })
+    }
 }
 
 fn pane_ids(pane: &Pane) -> Option<PaneNode<gpui_kit::EntityId>> {
@@ -492,23 +542,30 @@ impl LyrelApp {
             return;
         };
         let relationship = pane_ids(&tab.pane).map(|layout| layout.pip_relationship(entity));
-        let anchor = relationship.as_ref().and_then(|placement| {
-            tab.pane.leaves().into_iter().find_map(|slot| {
-                if let PaneSlot::Next(view) = slot
-                    && placement.siblings().contains(&view.entity_id())
+        let mut anchor = None;
+        let mut bare = None;
+        for slot in tab.pane.leaves() {
+            if let PaneSlot::Next(view) = slot {
+                let id = view.entity_id();
+                let view = view.read(cx);
+                if id == entity {
+                    bare = RecordedBareRoute::from_route(view.launch_source().0);
+                } else if anchor.is_none()
+                    && relationship
+                        .as_ref()
+                        .is_some_and(|placement| placement.siblings().contains(&id))
                 {
-                    view.read(cx).identity().map(|terminal| terminal.id)
-                } else {
-                    None
+                    anchor = view.identity().map(|terminal| terminal.id);
                 }
-            })
-        });
+            }
+        }
         let block = WorkbenchBlock::new(
             KIND.into(),
             serde_json::json!(TerminalBlock {
                 terminal,
                 tab: Some(tab.id()),
                 anchor,
+                bare,
             })
             .to_string(),
         );
@@ -600,7 +657,7 @@ impl LyrelApp {
             .iter()
             .filter_map(|block| block.anchor.zip(block.tab))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut tabs = Vec::<(TabId, Vec<Terminal>)>::new();
+        let mut tabs = Vec::<(TabId, Vec<TerminalBlock>)>::new();
         for block in blocks {
             let terminal = block.terminal;
             if hidden.contains(&terminal) {
@@ -612,15 +669,15 @@ impl LyrelApp {
                 .or_else(|| attached.get(&terminal).map(|(tab, _)| *tab))
                 .unwrap_or_default();
             if let Some((_, terminals)) = tabs.iter_mut().find(|(id, _)| *id == tab) {
-                terminals.push(terminal);
+                terminals.push(block);
             } else {
-                tabs.push((tab, vec![terminal]));
+                tabs.push((tab, vec![block]));
             }
         }
         for (tab_id, terminals) in tabs {
             if terminals
                 .iter()
-                .all(|terminal| attached.contains_key(terminal))
+                .all(|block| attached.contains_key(&block.terminal))
             {
                 continue;
             }
@@ -634,30 +691,37 @@ impl LyrelApp {
                         PaneSlot::Next(view) => view
                             .read(cx)
                             .identity()
-                            .is_none_or(|id| !terminals.contains(&id)),
+                            .is_none_or(|id| !terminals.iter().any(|block| block.terminal == id)),
                         _ => true,
                     })
             {
                 continue;
             }
             let mut slots = std::collections::HashMap::with_capacity(terminals.len());
-            for terminal in terminals {
+            for block in terminals {
+                let terminal = block.terminal;
                 let slot = if let Some((_, view)) = attached.get(&terminal) {
                     PaneSlot::Next(view.clone())
                 } else {
-                    let shell = match route {
-                        Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
-                        Route::Local => cx
-                            .global::<Config>()
-                            .shell
-                            .as_ref()
-                            .map(|shell| (shell.program.clone(), shell.args.clone())),
-                        Route::Bare { .. } => None,
+                    let bare = block.bare.and_then(RecordedBareRoute::into_route);
+                    let route = bare.as_ref().unwrap_or(&route);
+                    let launch = match route {
+                        Route::Managed { .. } => {
+                            next_terminal::launch(None, Some(("/bin/sh".into(), vec!["-l".into()])))
+                        }
+                        Route::Local => next_terminal::launch(
+                            None,
+                            cx.global::<Config>()
+                                .shell
+                                .as_ref()
+                                .map(|shell| (shell.program.clone(), shell.args.clone())),
+                        ),
+                        Route::Bare { .. } => bare_launch(None),
                     };
                     let view = cx.new(|cx| {
                         NextTerminal::new(
                             route.clone(),
-                            next_terminal::launch(None, shell),
+                            launch,
                             Some(terminal),
                             self.font_size,
                             window,
@@ -730,4 +794,25 @@ pub(in crate::ui) fn ssh_host(spec: &NativeSshSpec) -> Option<SshHost> {
         identity: identity.into(),
         known_hosts: lyrel_core::daemon::ssh::known_hosts::default_path()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TerminalBlock;
+
+    #[test]
+    fn legacy_terminal_payload_restores_without_bare_route() {
+        let block: TerminalBlock = serde_json::from_str(
+            r#"{
+            "id":"54c3ce95-db53-49ac-9c61-3c7882774b38",
+            "generation":"e457596a-29c2-496a-add8-f753cdca7ef7"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            block.terminal.id.to_string(),
+            "54c3ce95-db53-49ac-9c61-3c7882774b38"
+        );
+        assert!(block.bare.is_none());
+    }
 }
