@@ -402,6 +402,7 @@ static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 pub(super) struct ConnectionIdentity {
     id: u64,
     holder: Holder,
+    workbench_client: Option<String>,
     registry: Arc<AttachRegistry>,
 }
 
@@ -420,12 +421,13 @@ impl ConnectionIdentity {
                 sink: Arc::clone(sink),
                 shutdown: Arc::clone(shutdown),
             },
+            workbench_client: hello.workbench_client.clone(),
             registry,
         }
     }
 
-    pub(super) fn client_token(&self) -> &str {
-        &self.holder.token
+    pub(super) fn workbench_client(&self) -> &str {
+        self.workbench_client.as_deref().unwrap_or(&self.holder.token)
     }
 
     pub(super) fn register_gui(&self) {

@@ -559,7 +559,7 @@ fn run_request(
         ),
         ControlRequest::WorkbenchChange { workspace, change } => {
             let receipt = conn.machine()?.change_workbench_layout(
-                workspace, conn.identity.client_token(), change, conn.machine_origin,
+                workspace, conn.identity.workbench_client(), change, conn.machine_origin,
             )?;
             // Path is the existing string envelope, decodable by old Control
             // readers. The workbench capability gives its contents meaning.

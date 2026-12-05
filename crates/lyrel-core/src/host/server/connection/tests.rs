@@ -76,8 +76,10 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
     let services = Services::with_machine(store);
     let (mut origin, origin_server) = tcp_peer(services.clone());
     let (mut observer, observer_server) = tcp_peer(services.clone());
-    let identity = ControlHello::host_rpc("layout-writer", "one");
-    hello(&mut origin, identity.clone());
+    hello(
+        &mut origin,
+        ControlHello::host_rpc("origin-link", "one").with_workbench_client("layout-writer"),
+    );
     hello(&mut observer, ControlHello::host_rpc("layout-observer", "two"));
     let id = uuid::Uuid::new_v4();
     let change = ControlRequest::WorkbenchChange {
@@ -100,7 +102,10 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
     drop(origin);
     let _ = origin_server.join().unwrap();
     let (mut resumed, resumed_server) = tcp_peer(services);
-    hello(&mut resumed, identity);
+    hello(
+        &mut resumed,
+        ControlHello::host_rpc("resumed-link", "one").with_workbench_client("layout-writer"),
+    );
     let ControlReply::Ok(ReplyOk::Path(receipt)) = call(&mut resumed, 2, change) else { panic!("expected a v1 receipt") };
     assert_eq!(serde_json::from_str::<WorkbenchReceipt>(&receipt).unwrap(), WorkbenchReceipt { result: WorkbenchResult::Applied, revision: 1 });
     let ControlReply::Ok(ReplyOk::Path(snapshot)) = call(&mut resumed, 3, ControlRequest::WorkbenchLayout { workspace }) else { panic!("expected a snapshot") };

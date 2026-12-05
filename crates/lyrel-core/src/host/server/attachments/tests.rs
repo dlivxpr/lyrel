@@ -341,6 +341,7 @@ pub(super) fn hello_for(workspace: &str, token: &str, hostname: &str) -> Control
         control_version: CONTROL_VERSION,
         workspace: Some(workspace.to_string()),
         client_token: token.to_string(),
+        workbench_client: None,
         client_hostname: hostname.to_string(),
         gui: false,
         preview: false,

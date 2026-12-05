@@ -1599,6 +1599,10 @@ pub struct ControlHello {
     pub control_version: u32,
     pub workspace: Option<String>,
     pub client_token: String,
+    /// Stable across this client's transport reconnects. Attachment tokens
+    /// still name individual links and must not be reused on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_client: Option<String>,
     pub client_hostname: String,
     #[serde(default)]
     pub gui: bool,
@@ -1627,6 +1631,7 @@ impl ControlHello {
             control_version: CONTROL_VERSION,
             workspace: None,
             client_token: client_token.into(),
+            workbench_client: None,
             client_hostname: client_hostname.into(),
             gui: false,
             preview: false,
@@ -1643,6 +1648,11 @@ impl ControlHello {
             browser_handoff: true,
             ..Self::host_rpc(client_token, client_hostname)
         }
+    }
+
+    pub fn with_workbench_client(mut self, client: impl Into<String>) -> Self {
+        self.workbench_client = Some(client.into());
+        self
     }
 
     /// Marks a desktop connection that consumes preview requests and remote
@@ -3173,6 +3183,7 @@ mod tests {
             control_version: CONTROL_VERSION,
             workspace: Some("w1".into()),
             client_token: "tok".into(),
+            workbench_client: None,
             client_hostname: "laptop".into(),
             gui: false,
             preview: false,
