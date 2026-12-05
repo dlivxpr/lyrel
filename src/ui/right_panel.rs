@@ -4367,11 +4367,12 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> Option<(u64, String)> {
         use crate::daemon::protocol::{RemoteKind, SshPhase};
-        let leaf = self
-            .tabs
-            .get(self.tabs.active_index())?
-            .detail_pane(window, cx)?;
-        let view = leaf.read(cx);
+        let slot = self.tabs.get(self.tabs.active_index())?.command_target(window, cx)?;
+        if let crate::ui::pane::PaneSlot::Next(view) = &slot {
+            let (_, host) = view.read(cx).bare_files()?;
+            return Some((crate::ui::sftp::next_files_pane_id(view.entity_id()), host.host.clone()));
+        }
+        let view = slot.terminal()?.read(cx);
         let remote = view.remote_context()?;
         if remote.kind != RemoteKind::NativeSsh
             || !matches!(view.ssh_phase(), Some(SshPhase::Connected))

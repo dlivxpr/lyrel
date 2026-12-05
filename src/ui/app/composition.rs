@@ -386,8 +386,8 @@ impl LyrelApp {
         let can_split = self
             .tabs
             .get(self.tabs.active_index())
-            .and_then(|tab| tab.detail_pane(window, cx))
-            .is_some();
+            .and_then(|tab| tab.command_target(window, cx))
+            .is_some_and(|slot| matches!(slot, PaneSlot::Ready(_) | PaneSlot::Next(_)));
         // Use the same fit for painting and sampling the metrics capsule.
         let chrome_fit = self.titlebar_chrome_fit(window, cx);
         let top_chrome = WindowChrome::new(

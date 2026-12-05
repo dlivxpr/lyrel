@@ -15,6 +15,7 @@ pub(super) struct PendingNextClose {
     pub(super) workspace: WorkspaceId,
     pub(super) position: usize,
     pub(super) tab: Tab,
+    pub(super) split: Option<lyrel_core::core::machine::PipPane<gpui_kit::EntityId>>,
     pub(super) when: std::time::Instant,
 }
 

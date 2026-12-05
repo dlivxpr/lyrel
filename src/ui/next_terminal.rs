@@ -127,6 +127,16 @@ impl NextTerminal {
         self.identity
     }
 
+    pub(crate) fn launch_source(&self) -> (&Route, Option<&Launch>) {
+        (&self.route, self.recipe.as_ref())
+    }
+
+    pub(crate) fn bare_files(&self) -> Option<(&crate::daemon::protocol::NativeSshSpec, &lyrel_wire::terminal::SshHost)> {
+        let Route::Bare { spec, host } = &self.route else { return None };
+        let (screen, _) = self.live.as_ref()?;
+        (self.connected && matches!(screen.process, Process::SshConnected)).then_some((spec, host))
+    }
+
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Frame(screen, rows, graphics) => {
@@ -269,7 +279,7 @@ impl NextTerminal {
     }
 
     pub(crate) fn can_hibernate(&self) -> bool {
-        !matches!(self.route, Route::Bare(_))
+        !matches!(self.route, Route::Bare { .. })
             && self.recipe.is_some()
             && self.controller()
             && self

@@ -3,12 +3,65 @@ use super::*;
 use crate::ui::next_terminal::{self, NextTerminal, Route};
 use anyhow::Context as _;
 use lyrel_core::core::machine::workbench::{WorkbenchBlock, WorkbenchLayout, WorkbenchLayoutOp};
+use lyrel_core::core::machine::{Axis as LayoutAxis, PaneNode};
 use lyrel_core::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
 use lyrel_wire::terminal::{Launch, SshHost, Terminal};
 
 use crate::ui::session_lifecycle::PendingNextClose;
 
 const KIND: &str = "terminal-next";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TerminalBlock {
+    #[serde(flatten)]
+    terminal: Terminal,
+    tab: Option<TabId>,
+    anchor: Option<uuid::Uuid>,
+}
+
+fn pane_ids(pane: &Pane) -> Option<PaneNode<gpui_kit::EntityId>> {
+    match pane {
+        Pane::Leaf(slot) => Some(PaneNode::Leaf { pane: slot.entity_id() }),
+        Pane::Split { axis, ratio, a, b, .. } => Some(PaneNode::Split {
+            axis: match axis {
+                Axis::Horizontal => LayoutAxis::Horizontal,
+                Axis::Vertical => LayoutAxis::Vertical,
+            },
+            ratio: ratio.get(),
+            a: Box::new(pane_ids(a)?),
+            b: Box::new(pane_ids(b)?),
+        }),
+        Pane::Empty => None,
+    }
+}
+
+fn restore_panes(
+    node: &PaneNode<uuid::Uuid>,
+    slots: &mut std::collections::HashMap<uuid::Uuid, PaneSlot>,
+) -> Option<Pane> {
+    match node {
+        PaneNode::Leaf { pane } => slots.remove(pane).map(Pane::leaf),
+        PaneNode::Split { axis, ratio, a, b } => {
+            match (restore_panes(a, slots), restore_panes(b, slots)) {
+                (Some(a), Some(b)) => Some(Pane::split_node(
+                    match axis {
+                        LayoutAxis::Horizontal => Axis::Horizontal,
+                        LayoutAxis::Vertical => Axis::Vertical,
+                    },
+                    *ratio,
+                    a,
+                    b,
+                )),
+                (a, b) => a.or(b),
+            }
+        }
+    }
+}
+
+fn bare_launch(cwd: Option<&std::path::Path>) -> anyhow::Result<Launch> {
+    let cwd = cwd.map(|path| path.to_str().context("The SSH directory cannot be represented as UTF-8")).transpose()?;
+    Ok(Launch { argv: Vec::new(), cwd: cwd.map(str::to_owned), size: next_terminal::INITIAL_SIZE })
+}
 
 impl LyrelApp {
     pub(in crate::ui) fn next_shell_slot(
@@ -55,20 +108,13 @@ impl LyrelApp {
         let Some(host) = next_terminal::enabled().then(|| ssh_host(spec)).flatten() else {
             return false;
         };
-        let launch = cwd
-            .map(|path| {
-                path.to_str()
-                    .context("The SSH directory cannot be represented as UTF-8")
-            })
-            .transpose()
-            .map(|cwd| Launch {
-                argv: vec![],
-                cwd: cwd.map(str::to_owned),
-                size: next_terminal::INITIAL_SIZE,
-            });
+        let launch = bare_launch(cwd);
         let slot = Self::next_terminal_slot(
             self.workspace,
-            Route::Bare(host),
+            Route::Bare {
+                spec: Box::new(spec.without_secrets()),
+                host,
+            },
             launch,
             self.font_size,
             window,
@@ -91,13 +137,61 @@ impl LyrelApp {
             &view,
             window,
             move |app, view, opened: &next_terminal::Opened, window, cx| {
-                if app.workspace == workspace && app.tabs.contains_slot(view.entity_id()) {
-                    app.publish_next_terminal(opened.0, window, cx);
+                if app.workspace == workspace {
+                    app.publish_next_terminal(view.entity_id(), opened.0, window, cx);
                 }
             },
         )
         .detach();
         Self::watch_next_terminal(view, window, cx)
+    }
+
+    pub(super) fn split_next_slot(
+        &mut self,
+        tab: TabId,
+        source: Entity<NextTerminal>,
+        axis: Axis,
+        spawn: Option<SpawnAs>,
+        cwd: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneSlot> {
+        let target = source.entity_id();
+        let slot = match spawn {
+            None => {
+                let (route, recipe) = source.read(cx).launch_source();
+                let route = route.clone();
+                let launch = recipe.cloned().context("No launch recipe for this terminal");
+                let launch = launch.and_then(|mut launch| {
+                    if let Some(cwd) = cwd {
+                        launch.cwd = Some(cwd.to_str().context("The terminal directory cannot be represented as UTF-8")?.to_owned());
+                    }
+                    Ok(launch)
+                });
+                Self::next_terminal_slot(self.workspace, route, launch, self.font_size, window, cx)
+            }
+            Some(SpawnAs::Shell(shell)) => Self::next_shell_slot(
+                self.workspace, self.window_workspace(cx).as_ref(), cwd, shell.as_ref(),
+                self.font_size, window, cx,
+            )?,
+            Some(SpawnAs::Ssh(spec)) => {
+                let route = Route::Bare {
+                    host: ssh_host(&spec)?,
+                    spec: Box::new(spec.without_secrets()),
+                };
+                let launch = bare_launch(cwd);
+                Self::next_terminal_slot(self.workspace, route, launch, self.font_size, window, cx)
+            }
+        };
+        let tab = self.tabs.iter_mut().find(|candidate| candidate.id() == tab)?;
+        if !tab.split_pane(target, axis, false, slot.clone()) {
+            return None;
+        }
+        self.maximized = None;
+        self.focus_leaf(&slot, window, cx);
+        self.save_session(cx);
+        cx.notify();
+        Some(slot)
     }
 
     pub(super) fn insert_terminal_tab(
@@ -137,12 +231,9 @@ impl LyrelApp {
                     .iter()
                     .position(|tab| tab.contains_leaf(view.entity_id()));
                 if let Some(index) = index {
-                    app.close_tab_with_mode(index, CloseConfirm::TerminateNow, window, cx);
-                } else if let Some(record) = app.take_closed_next(view.entity_id())
-                    && record.workspace == app.workspace
-                    && let Some(terminal) = view.read(cx).identity()
-                {
-                    app.close_next_terminal(terminal, window, cx);
+                    app.close_next_leaf(index, view.clone(), CloseConfirm::TerminateNow, window, cx);
+                } else {
+                    app.finish_pending_next_leaf(view, window, cx);
                 }
             },
         )
@@ -172,19 +263,57 @@ impl LyrelApp {
         PaneSlot::Next(view)
     }
 
+    pub(super) fn close_next_leaf(
+        &mut self,
+        index: usize,
+        view: Entity<NextTerminal>,
+        mode: CloseConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = &self.tabs[index];
+        if tab.pane.leaves().len() == 1 {
+            self.close_tab_with_mode(index, mode, window, cx);
+            return;
+        }
+        if mode.terminate_now() && view.update(cx, |view, cx| view.close_is_pending(cx)) {
+            return;
+        }
+        let entity = view.entity_id();
+        let relationship = pane_ids(&tab.pane).map(|layout| layout.pip_relationship(entity));
+        let id = tab.id();
+        if !matches!(self.tabs[index].pane.close_leaf(entity), CloseOutcome::Collapsed) {
+            return;
+        }
+        if mode.terminate_now() {
+            if let Some(identity) = view.read(cx).identity() {
+                self.close_next_terminal(identity, window, cx);
+            }
+        } else {
+            let held = Tab::from_foreign(id, None, Pane::leaf(PaneSlot::Next(view)));
+            self.retain_next_close(held, index, relationship, window, cx);
+        }
+        self.maximized = None;
+        self.focus_active(window, cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
     pub(super) fn retain_next_close(
         &mut self,
         tab: Tab,
         position: usize,
+        split: Option<lyrel_core::core::machine::PipPane<gpui_kit::EntityId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = tab.next_terminal().expect("Next terminal tab").entity_id();
+        let first = tab.pane.first_leaf().expect("closed tab has a terminal").entity_id();
         let when = std::time::Instant::now();
         self.session.next_closed.push(PendingNextClose {
             workspace: self.workspace,
             position,
             tab,
+            split,
             when,
         });
         cx.spawn_in(window, async move |app, cx| {
@@ -196,34 +325,43 @@ impl LyrelApp {
                     .session
                     .next_closed
                     .iter()
-                    .find(|r| r.when == when && r.tab.contains_leaf(view))
+                    .find(|r| r.when == when && r.tab.contains_leaf(first))
                 else {
                     return;
                 };
-                let terminal = record
-                    .tab
-                    .next_terminal()
-                    .cloned()
-                    .expect("Next terminal tab");
-                if !terminal.update(cx, |terminal, cx| terminal.close_is_pending(cx))
-                    && let Some(record) = app.take_closed_next(view)
-                    && record.workspace == app.workspace
-                    && let Some(terminal) = terminal.read(cx).identity()
-                {
-                    app.close_next_terminal(terminal, window, cx);
+                let views = record.tab.pane.leaves().into_iter().filter_map(|slot| match slot {
+                    PaneSlot::Next(view) => Some(view),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                for view in views {
+                    if !view.update(cx, |terminal, cx| terminal.close_is_pending(cx)) {
+                        app.finish_pending_next_leaf(&view, window, cx);
+                    }
                 }
             });
         })
         .detach();
     }
 
-    fn take_closed_next(&mut self, view: gpui_kit::EntityId) -> Option<PendingNextClose> {
-        let index = self
-            .session
-            .next_closed
-            .iter()
-            .position(|record| record.tab.contains_leaf(view))?;
-        Some(self.session.next_closed.remove(index))
+    fn finish_pending_next_leaf(
+        &mut self,
+        view: &Entity<NextTerminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = view.entity_id();
+        let Some(index) = self.session.next_closed.iter()
+            .position(|record| record.tab.contains_leaf(entity)) else { return };
+        let record = &mut self.session.next_closed[index];
+        let workspace = record.workspace;
+        if matches!(record.tab.pane.close_leaf(entity), CloseOutcome::RemoveSelf) {
+            self.session.next_closed.remove(index);
+        }
+        if workspace == self.workspace
+            && let Some(identity) = view.read(cx).identity()
+        {
+            self.close_next_terminal(identity, window, cx);
+        }
     }
 
     pub(super) fn undo_next_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -237,17 +375,39 @@ impl LyrelApp {
         }) else {
             return false;
         };
-        let PendingNextClose { tab, position, .. } = self.session.next_closed.remove(index);
-        let terminal = tab
-            .next_terminal()
-            .and_then(|view| view.read(cx).identity());
-        let position = position.min(self.tabs.len());
+        let PendingNextClose { tab, position, split, .. } = self.session.next_closed.remove(index);
         self.remember_active_pane(window, cx);
         self.maximized = None;
+        if let Some(placement) = split
+            && let Some(index) = self.tabs.iter().position(|active| active.id() == tab.id())
+            && let Some(slot) = tab.pane.first_leaf()
+        {
+            let active = &mut self.tabs[index];
+            let anchor = placement.siblings().iter()
+                .copied().find(|id| active.contains_leaf(*id))
+                .or_else(|| active.pane.first_leaf().map(|slot| slot.entity_id()));
+            if let Some(anchor) = anchor {
+                let axis = match placement.axis() {
+                    LayoutAxis::Horizontal => Axis::Horizontal,
+                    LayoutAxis::Vertical => Axis::Vertical,
+                };
+                active.split_pane(anchor, axis, placement.first(), slot.clone());
+                self.tabs.select(index);
+                self.focus_leaf(&slot, window, cx);
+                self.save_session(cx);
+                cx.notify();
+                return true;
+            }
+        }
+        let position = position.min(self.tabs.len());
+        let opened = tab.pane.leaves().into_iter().filter_map(|slot| match slot {
+            PaneSlot::Next(view) => view.read(cx).identity().map(|id| (view.entity_id(), id)),
+            _ => None,
+        }).collect::<Vec<_>>();
         self.tabs.insert(position, tab);
         self.tabs.select(position);
-        if let Some(terminal) = terminal {
-            self.publish_next_terminal(terminal, window, cx);
+        for (entity, terminal) in opened {
+            self.publish_next_terminal(entity, terminal, window, cx);
         }
         self.wake_active_if_asleep(window, cx);
         self.focus_active(window, cx);
@@ -258,22 +418,43 @@ impl LyrelApp {
 
     fn publish_next_terminal(
         &mut self,
+        entity: gpui_kit::EntityId,
         terminal: Terminal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let block = WorkbenchBlock::new(KIND.into(), serde_json::json!(terminal).to_string());
+        let Some(tab) = self.tabs.iter().find(|tab| tab.contains_leaf(entity)) else { return };
+        let relationship = pane_ids(&tab.pane).map(|layout| layout.pip_relationship(entity));
+        let anchor = relationship.as_ref().and_then(|placement| {
+            tab.pane.leaves().into_iter().find_map(|slot| {
+                if let PaneSlot::Next(view) = slot
+                    && placement.siblings().contains(&view.entity_id())
+                {
+                    view.read(cx).identity().map(|terminal| terminal.id)
+                } else {
+                    None
+                }
+            })
+        });
+        let block = WorkbenchBlock::new(KIND.into(), serde_json::json!(TerminalBlock {
+            terminal,
+            tab: Some(tab.id()),
+            anchor,
+        }).to_string());
+        let axis = relationship.as_ref().map_or(LayoutAxis::Horizontal, |placement| placement.axis());
+        let first = relationship.is_some_and(|placement| placement.first());
         if !self.edit_workbench_layout(
             window,
             cx,
             move |layout| {
                 (!layout.layout.blocks.contains_key(&terminal.id)).then(|| {
                     WorkbenchLayoutOp::Split {
-                        anchor: super::workbench_layout::first_leaf(layout),
+                        anchor: anchor.filter(|id| layout.layout.blocks.contains_key(id))
+                            .or_else(|| super::workbench_layout::first_leaf(layout)),
                         id: terminal.id,
                         block,
-                        axis: lyrel_core::core::machine::Axis::Horizontal,
-                        first: false,
+                        axis,
+                        first,
                     }
                 })
             },
@@ -304,53 +485,82 @@ impl LyrelApp {
             }
         };
         let Some(root) = &layout.root else { return };
-        let attached = self
-            .tabs
-            .iter()
-            .chain(
-                self.session
-                    .next_closed
-                    .iter()
-                    .filter(|record| record.workspace == self.workspace)
-                    .map(|record| &record.tab),
-            )
-            .flat_map(|tab| tab.pane.leaves())
+        let attached = self.tabs.iter()
+            .flat_map(|tab| tab.pane.leaves().into_iter().filter_map(move |slot| {
+                match slot {
+                    PaneSlot::Next(view) => Some((tab.id(), view)),
+                    _ => None,
+                }
+            }))
+            .filter_map(|(tab, view)| view.read(cx).identity().map(|id| (id, (tab, view))))
+            .collect::<std::collections::HashMap<_, _>>();
+        let hidden = self.session.next_closed.iter()
+            .filter(|record| record.workspace == self.workspace)
+            .flat_map(|record| record.tab.pane.leaves())
             .filter_map(|slot| match slot {
                 PaneSlot::Next(view) => view.read(cx).identity(),
                 _ => None,
             })
             .collect::<std::collections::HashSet<_>>();
-        for id in root.pane_ids() {
-            let Some(block) = layout.blocks.get(&id).filter(|block| block.kind() == KIND) else {
-                continue;
-            };
-            let Ok(terminal) = serde_json::from_str::<Terminal>(block.raw_payload()) else {
-                continue;
-            };
-            if terminal.id != id || attached.contains(&terminal) {
+        let blocks = root.pane_ids().into_iter().filter_map(|id| {
+            let block = layout.blocks.get(&id).filter(|block| block.kind() == KIND)?;
+            let block = serde_json::from_str::<TerminalBlock>(block.raw_payload()).ok()?;
+            (block.terminal.id == id).then_some(block)
+        }).collect::<Vec<_>>();
+        let anchored = blocks.iter().filter_map(|block| block.anchor.zip(block.tab))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut tabs = Vec::<(TabId, Vec<Terminal>)>::new();
+        for block in blocks {
+            let terminal = block.terminal;
+            if hidden.contains(&terminal) {
                 continue;
             }
-            let shell = match route {
-                Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
-                Route::Local => cx
-                    .global::<Config>()
-                    .shell
-                    .as_ref()
-                    .map(|shell| (shell.program.clone(), shell.args.clone())),
-                Route::Bare(_) => None,
-            };
-            let view = cx.new(|cx| {
-                NextTerminal::new(
-                    route.clone(),
-                    next_terminal::launch(None, shell),
-                    Some(terminal),
-                    self.font_size,
-                    window,
-                    cx,
-                )
-            });
-            let slot = Self::watch_next_terminal(view, window, cx);
-            self.tabs.push(Tab::new(Pane::leaf(slot)));
+            let tab = block.tab.or_else(|| anchored.get(&terminal.id).copied())
+                .or_else(|| attached.get(&terminal).map(|(tab, _)| *tab))
+                .unwrap_or_default();
+            if let Some((_, terminals)) = tabs.iter_mut().find(|(id, _)| *id == tab) {
+                terminals.push(terminal);
+            } else {
+                tabs.push((tab, vec![terminal]));
+            }
+        }
+        for (tab_id, terminals) in tabs {
+            if terminals.iter().all(|terminal| attached.contains_key(terminal)) {
+                continue;
+            }
+            let existing = self.tabs.iter().position(|tab| tab.id() == tab_id);
+            if let Some(index) = existing
+                && self.tabs[index].pane.leaves().iter().any(|slot| match slot {
+                    PaneSlot::Next(view) => view.read(cx).identity().is_none_or(|id| !terminals.contains(&id)),
+                    _ => true,
+                })
+            {
+                continue;
+            }
+            let mut slots = std::collections::HashMap::with_capacity(terminals.len());
+            for terminal in terminals {
+                let slot = if let Some((_, view)) = attached.get(&terminal) {
+                    PaneSlot::Next(view.clone())
+                } else {
+                    let shell = match route {
+                        Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
+                        Route::Local => cx.global::<Config>().shell.as_ref()
+                            .map(|shell| (shell.program.clone(), shell.args.clone())),
+                        Route::Bare { .. } => None,
+                    };
+                    let view = cx.new(|cx| NextTerminal::new(route.clone(), next_terminal::launch(None, shell),
+                        Some(terminal), self.font_size, window, cx));
+                    Self::watch_next_terminal(view, window, cx)
+                };
+                slots.insert(terminal.id, slot);
+            }
+            if let Some(pane) = restore_panes(root, &mut slots) {
+                if let Some(index) = existing {
+                    self.tabs[index].pane = pane;
+                } else {
+                    self.tabs.push(Tab::from_foreign(tab_id, None, pane));
+                }
+            }
         }
     }
 
