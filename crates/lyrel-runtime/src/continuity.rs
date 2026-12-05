@@ -17,6 +17,8 @@ use crate::{
     store,
 };
 
+use lyrel_wire::terminal::DrainingConnection;
+
 pub(crate) struct FrameSource<'a> {
     pub grid: &'a Grid,
     pub process: &'a Process,
@@ -61,6 +63,20 @@ impl Runtime {
             .collect()
     }
 
+    pub(crate) fn name_connections(&self, terminals: &[Terminal]) -> Vec<DrainingConnection> {
+        let bare = self.bare.lock().unwrap();
+        terminals
+            .iter()
+            .filter_map(|terminal| {
+                let connection = bare.get(terminal)?;
+                Some(DrainingConnection {
+                    terminal: *terminal,
+                    destination: connection.destination.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn drain_record(&self) -> Result<Option<DrainingEndpoint>> {
         store::read(&self.root, DRAINING_ENDPOINT)
     }
@@ -78,22 +94,28 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn draining_terminals(&self) -> Result<Vec<Terminal>> {
+    pub(crate) fn draining_connections(&self) -> Result<(Vec<Terminal>, Vec<DrainingConnection>)> {
         let Some(record) = self.drain_record()? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let Some(mut wire) = self.drain_wire(&record)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         wire.send(&ClientRequest::DrainingTerminals)?;
         match wire.recv()? {
             ClientResponse::Listed(terminals)
                 if terminals.iter().all(|id| record.terminals.contains(id)) =>
             {
-                Ok(terminals)
+                let mut connections = record.connections;
+                connections.retain(|connection| terminals.contains(&connection.terminal));
+                Ok((terminals, connections))
             }
             _ => bail!("incompatible draining Runtime terminal list"),
         }
+    }
+
+    pub(crate) fn draining_terminals(&self) -> Result<Vec<Terminal>> {
+        self.draining_connections().map(|(terminals, _)| terminals)
     }
 
     pub(crate) fn disconnect_draining(&self, terminals: Vec<Terminal>) -> Result<ClientResponse> {
@@ -115,7 +137,10 @@ impl Runtime {
         if !active.iter().all(|id| approved.contains(id))
             || !terminals.iter().all(|id| self.bare_terminal(*id).is_some())
         {
-            return Ok(ClientResponse::UpdateBlocked { terminals: active });
+            return Ok(ClientResponse::UpdateBlocked {
+                connections: self.name_connections(&active),
+                terminals: active,
+            });
         }
         for id in active {
             self.bare_terminal(id).unwrap().close()?;

@@ -22,7 +22,7 @@ use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_rele
 use lyrel_terminal::view::PasteText;
 use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_wire::terminal::{
-    Launch, Precision, Process, Row, Screen, Size, Terminal, TerminalModes,
+    DrainingConnection, Launch, Precision, Process, Row, Screen, Size, Terminal, TerminalModes,
 };
 use smol::channel::Sender;
 
@@ -161,7 +161,9 @@ impl NextTerminal {
                     self.history = older.into();
                 }
             }
-            Event::UpdateBlocked(terminals) => self.confirm_disconnect(terminals, window, cx),
+            Event::UpdateBlocked(terminals, connections) => {
+                self.confirm_disconnect(terminals, connections, window, cx);
+            }
             Event::Error(error) => {
                 self.history_pending = false;
                 self.error = Some(error);
@@ -179,6 +181,7 @@ impl NextTerminal {
     fn confirm_disconnect(
         &mut self,
         terminals: Vec<Terminal>,
+        connections: Vec<DrainingConnection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -189,7 +192,14 @@ impl NextTerminal {
             "断开后，下列远程会话将结束。你也可以推迟交接，让它们继续运行。",
         );
         for terminal in &terminals {
-            let _ = write!(detail, "\n{}", terminal.id);
+            if let Some(connection) = connections
+                .iter()
+                .find(|connection| connection.terminal == *terminal)
+            {
+                let _ = write!(detail, "\n{} · {}", connection.destination, terminal.id);
+            } else {
+                let _ = write!(detail, "\n{}", terminal.id);
+            }
         }
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
@@ -573,11 +583,10 @@ pub(crate) fn launch(
     shell: Option<(String, Vec<String>)>,
 ) -> anyhow::Result<Launch> {
     let (program, args) = shell.unwrap_or_else(|| {
-        let program = if cfg!(windows) {
-            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
-        } else {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-        };
+        #[cfg(windows)]
+        let program = lyrel_core::core::shells::windows_default_shell().to_owned();
+        #[cfg(not(windows))]
+        let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (program, Vec::new())
     });
     let cwd = cwd

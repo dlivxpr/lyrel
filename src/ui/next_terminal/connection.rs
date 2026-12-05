@@ -8,8 +8,8 @@ use anyhow::{Context as _, Result, bail};
 use lyrel_client::Client;
 use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Screen, Size, SshHost, Terminal,
-    WriteOutcome,
+    ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, Row, Screen, Size,
+    SshHost, Terminal, WriteOutcome,
 };
 use smol::channel::{Receiver, Sender};
 
@@ -93,7 +93,7 @@ pub(super) enum Event {
     Frame(Screen, Arc<[Row]>, Arc<Graphics>),
     History(Vec<Row>),
     Closed,
-    UpdateBlocked(Vec<Terminal>),
+    UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
     Error(String),
     Disconnected(String),
     Reconnected,
@@ -231,8 +231,11 @@ fn serve(
                                 .into(),
                         ))?,
                     Ok(ClientResponse::Transferred { .. }) => replace = true,
-                    Ok(ClientResponse::UpdateBlocked { terminals }) => {
-                        updates.send_blocking(Event::UpdateBlocked(terminals))?;
+                    Ok(ClientResponse::UpdateBlocked {
+                        terminals,
+                        connections,
+                    }) => {
+                        updates.send_blocking(Event::UpdateBlocked(terminals, connections))?;
                     }
                     Ok(ClientResponse::HandoverBlocked { blockers }) => updates.send_blocking(
                         Event::Error(format!("Runtime handover blocked: {blockers:?}")),

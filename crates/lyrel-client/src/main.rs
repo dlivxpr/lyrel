@@ -188,7 +188,7 @@ fn show(response: ClientResponse) -> Result<()> {
                 println!("{}", serde_json::to_string(&terminal)?);
             }
         }
-        ClientResponse::UpdateBlocked { terminals } => {
+        ClientResponse::UpdateBlocked { terminals, .. } => {
             bail!(
                 "Update deferred. These bare SSH connections are still running: {}. Leave them running or explicitly disconnect them with disconnect-draining.",
                 serde_json::to_string(&terminals)?

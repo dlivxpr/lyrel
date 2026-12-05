@@ -121,10 +121,11 @@ impl Runtime {
                 "The previous terminal transfer could not confirm every Holder; restart this Runtime to retry its recorded claims"
             );
         }
-        let blocking = self.draining_terminals()?;
+        let (blocking, connections) = self.draining_connections()?;
         if !blocking.is_empty() {
             return Ok(ClientResponse::UpdateBlocked {
                 terminals: blocking,
+                connections,
             });
         }
         let mut prior = self.disclosed.lock().unwrap();
@@ -312,6 +313,7 @@ impl Runtime {
         if draining {
             let record = DrainingEndpoint {
                 endpoint: self.endpoint.clone(),
+                connections: self.name_connections(&bare),
                 terminals: bare,
             };
             store::write(&self.root, DRAINING_ENDPOINT, &record)?;

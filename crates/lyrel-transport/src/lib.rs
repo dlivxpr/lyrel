@@ -5,7 +5,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
-use lyrel_wire::{frame, terminal::Terminal};
+use lyrel_wire::{
+    frame,
+    terminal::{DrainingConnection, Terminal},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -26,6 +29,8 @@ pub struct Endpoint {
 pub struct DrainingEndpoint {
     pub endpoint: Endpoint,
     pub terminals: Vec<Terminal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<DrainingConnection>,
 }
 
 impl Endpoint {

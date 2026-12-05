@@ -367,6 +367,8 @@ pub enum ClientResponse {
     },
     UpdateBlocked {
         terminals: Vec<Terminal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connections: Vec<DrainingConnection>,
     },
     File(crate::file::Reply),
     HandoverBlocked {
@@ -376,6 +378,13 @@ pub enum ClientResponse {
         code: String,
         message: String,
     },
+}
+
+/// A display name for a connection whose original Runtime is still draining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainingConnection {
+    pub terminal: Terminal,
+    pub destination: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

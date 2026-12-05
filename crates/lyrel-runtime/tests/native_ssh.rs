@@ -334,15 +334,25 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
             .request(ClientRequest::Input(b"observer\r".to_vec()))
             .is_err()
     );
+    let blocked_by = |terminal| {
+        let host = fixture();
+        ClientResponse::UpdateBlocked {
+            terminals: vec![terminal],
+            connections: vec![lyrel_wire::terminal::DrainingConnection {
+                terminal,
+                destination: format!("{}@{}:{}", host.user, host.host, host.port),
+            }],
+        }
+    };
     assert_eq!(
         current.request(ClientRequest::Handover).unwrap(),
-        ClientResponse::UpdateBlocked { terminals: vec![a] }
+        blocked_by(a)
     );
     assert_eq!(
         current
             .request(ClientRequest::DisconnectDraining { terminals: vec![b] })
             .unwrap(),
-        ClientResponse::UpdateBlocked { terminals: vec![a] }
+        blocked_by(a)
     );
     original
         .request(ClientRequest::Input(b"deferred\r".to_vec()))
@@ -375,7 +385,7 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let mut current = local_client(&state);
     assert_eq!(
         current.request(ClientRequest::Handover).unwrap(),
-        ClientResponse::UpdateBlocked { terminals: vec![b] }
+        blocked_by(b)
     );
     replacement
         .request(ClientRequest::Input(b"still-here\r".to_vec()))

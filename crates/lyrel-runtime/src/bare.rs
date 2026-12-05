@@ -11,6 +11,7 @@ use crate::{grid::Grid, ssh};
 
 pub(crate) struct Bare {
     pub id: Terminal,
+    pub destination: String,
     pub controller: Mutex<Option<Uuid>>,
     pub state: Arc<Mutex<State>>,
     commands: async_mpsc::Sender<(Command, mpsc::SyncSender<Result<()>>)>,
@@ -50,6 +51,7 @@ impl Bare {
         let (commands, mut receive) =
             async_mpsc::channel::<(Command, mpsc::SyncSender<Result<()>>)>(16);
         let (ready, opened) = mpsc::sync_channel(1);
+        let destination = format!("{}@{}:{}", host.user, host.host, host.port);
         std::thread::Builder::new().name("bare-ssh-terminal".into()).spawn(move || {
             let run = || -> Result<Option<u32>> {
                 ssh::reactor()?.block_on(async {
@@ -120,6 +122,7 @@ impl Bare {
                 id: Uuid::new_v4(),
                 generation: Uuid::new_v4(),
             },
+            destination,
             controller: Mutex::new(None),
             state,
             commands,
