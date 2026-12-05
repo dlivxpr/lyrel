@@ -993,19 +993,34 @@ fn cancelled_preparation_keeps_original_terminals_writable() {
     };
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let error = newcomer.request(ClientRequest::Open(invalid_launch.clone())).unwrap_err();
-        if error.to_string().contains("Runtime is preparing a transfer") {
+        let error = newcomer
+            .request(ClientRequest::Open(invalid_launch.clone()))
+            .unwrap_err();
+        if error
+            .to_string()
+            .contains("Runtime is preparing a transfer")
+        {
             break;
         }
-        assert!(Instant::now() < deadline, "preparation never refused open: {error:#}");
+        assert!(
+            Instant::now() < deadline,
+            "preparation never refused open: {error:#}"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    let error = newcomer.request(ClientRequest::Open(Launch {
-        argv: command(),
-        cwd: None,
-        size: SIZE,
-    })).unwrap_err();
-    assert!(error.to_string().contains("Runtime is preparing a transfer"), "{error}");
+    let error = newcomer
+        .request(ClientRequest::Open(Launch {
+            argv: command(),
+            cwd: None,
+            size: SIZE,
+        }))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Runtime is preparing a transfer"),
+        "{error}"
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match first.request(ClientRequest::CancelHandover) {

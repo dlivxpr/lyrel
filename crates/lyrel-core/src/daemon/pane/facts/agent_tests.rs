@@ -926,74 +926,53 @@ fn omp_session_title_updates_from_session_file_and_clears_stale_osc_on_resume() 
 fn user_input_clears_hookless_agent_waiting_status() {
     use crate::core::cli_agent::{AgentStatus, CLIAgent};
 
+    // A real local PTY would probe its foreground process and discard the
+    // simulated agent, independently of how input affects its status.
+    let mut st = test_state(true);
     let (tx, rx) = mpsc::channel();
-    let pane = DaemonPane::spawn(
-        1,
-        PaneSpawnSpec {
-            cwd: Some(PathBuf::from("/")),
-            size: ws(80, 24),
-            shell: Some(ShellSpec {
-                program: "sh".into(),
-                args: vec!["-c".into(), "exec cat".into()],
-                args_are_lyrel_defaults: false,
-            }),
-        },
-        None,
-        None,
-        None,
-        false,
-        || {},
-    )
-    .expect("spawn pane");
-    pane.attach(tx);
-    // Drain initial attach replay.
-    while rx.try_recv().is_ok() {}
+    attach_subscriber(&mut st, tx);
 
-    // Simulate a hookless agent (e.g. Claude Code on an SSH remote without hooks)
-    // emitting an opaque OSC 9 notification, which marks it Waiting.
-    {
-        let mut st = pane.state.lock().unwrap();
-        st.facts.agent = Some(CLIAgent::OhMyPi);
-        let mut sniffer = OscSniffer::new();
-        st.with_facts(|facts, emit| {
-            apply_signals(
-                facts,
-                sniffer.feed(b"\x1b]9;Claude Code finished\x07"),
-                emit,
-            )
-        });
-        let sess = st.facts.agent_session.as_ref().expect("hookless session");
-        assert_eq!(sess.status, AgentStatus::Waiting);
-        assert!(!sess.rich);
-    }
-    while rx.try_recv().is_ok() {}
+    // A hookless agent can signal that it needs attention via an opaque OSC 9.
+    st.facts.agent = Some(CLIAgent::OhMyPi);
+    let mut sniffer = OscSniffer::new();
+    st.with_facts(|facts, emit| {
+        apply_signals(facts, sniffer.feed(b"\x1b]9;Review requested\x07"), emit);
+    });
+    let sess = st.facts.agent_session.as_ref().expect("hookless session");
+    assert_eq!(sess.status, AgentStatus::Waiting);
+    assert!(!sess.rich);
+    drain(&rx);
 
     // Terminal focus reports / query replies are not user responses and must not clear Waiting.
-    pane.write_input(b"\x1b[I");
-    pane.write_input(b"\x1b[O");
-    pane.write_input(b"\x1b[1;1R");
-    pane.write_input(b"\x1b[?62;1c");
-    {
-        let st = pane.state.lock().unwrap();
+    for reply in [
+        b"\x1b[I".as_slice(),
+        b"\x1b[O",
+        b"\x1b[1;1R",
+        b"\x1b[?62;1c",
+    ] {
+        st.with_facts(|facts, emit| facts.note_user_input(reply, emit));
         assert_eq!(
             st.facts.agent_session.as_ref().map(|s| s.status),
             Some(AgentStatus::Waiting),
-            "terminal focus/query replies must not dismiss hookless Waiting"
+            "terminal focus/query reply {reply:?} must not dismiss hookless Waiting"
         );
     }
+    assert!(
+        !rx.try_iter()
+            .any(|msg| matches!(msg, DaemonMsg::AgentStatus(_))),
+        "terminal focus/query replies must not publish an agent status change"
+    );
 
     // Real user input must clear hookless Waiting and notify subscribers.
-    pane.write_input(b"continue\r");
-    let mut emitted_status = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let DaemonMsg::AgentStatus(s) = msg {
-            emitted_status = Some(s);
-        }
-    }
-    let final_session = pane.state.lock().unwrap().facts.agent_session.clone();
-    pane.kill();
-
-    let final_session = final_session.expect("session state remains present");
+    st.with_facts(|facts, emit| facts.note_user_input(b"continue\r", emit));
+    let emitted_status = rx.try_iter().find_map(|msg| match msg {
+        DaemonMsg::AgentStatus(status) => Some(status),
+        _ => None,
+    });
+    let final_session = st
+        .facts
+        .agent_session
+        .expect("session state remains present");
     assert_eq!(
         final_session.status,
         AgentStatus::Idle,
