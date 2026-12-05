@@ -125,6 +125,8 @@ pub struct Evidence {
     pub head: Position,
     #[serde(default)]
     pub rendered: Option<Position>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]

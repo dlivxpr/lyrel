@@ -54,6 +54,7 @@ impl Output {
             first_size: Some(self.journal.first_size),
             head: self.journal.head,
             rendered: Some(self.rendered),
+            pinned: self.journal.pinned.is_some(),
         }
     }
 }

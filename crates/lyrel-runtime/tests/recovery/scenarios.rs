@@ -523,7 +523,10 @@ fn stream_fixture() {
     let background = mode.clone();
     let writer = std::thread::spawn(move || {
         #[cfg(unix)]
-        let (slow, fast) = (b"\x1b[H".repeat(42), b"\x1b[H".repeat(1166));
+        let (slow, fast) = (
+            b"\x1b[Habcdefghijklmnop\r\n".repeat(4),
+            b"\x1b[Habcdefghijklmnop\r\n".repeat(256),
+        );
         #[cfg(windows)]
         let (slow, fast) = (vec![b's'; 128], vec![b'f'; 3500]);
         let pid = std::process::id();
@@ -549,7 +552,7 @@ fn stream_fixture() {
                 }
             }
             previous = current;
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(8));
         }
     });
     let pid = std::process::id();
@@ -598,6 +601,36 @@ fn stream_started(state: &Path, pid: u32, mode: &str) {
     }
 }
 
+fn pin_held(wire: &mut Wire) -> bool {
+    let Response::Read { evidence, .. } = rpc(
+        wire,
+        Request::Read {
+            from: Position {
+                next_needed: u64::MAX,
+                last_resize: u64::MAX,
+            },
+        },
+    ) else {
+        panic!("expected authenticated Holder evidence")
+    };
+    evidence.pinned
+}
+
+fn await_pin(wire: &mut Wire) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !pin_held(wire) {
+        assert!(
+            Instant::now() < deadline,
+            "Holder did not pin the terminal during preparation"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn prepare(mut coordinator: Client) -> std::thread::JoinHandle<ClientResponse> {
+    std::thread::spawn(move || coordinator.request(ClientRequest::Handover).unwrap())
+}
+
 #[test]
 fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
     for (mode, capacity, reason) in [
@@ -610,15 +643,13 @@ fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
         let mut second = await_client(state.path());
         let (quiet, quiet_pid) = foreground(&mut first);
         let (busy, busy_pid) = streaming(&mut second);
-        let (_, quiet_epoch) = holder(state.path(), quiet);
-        let (_, busy_epoch) = holder(state.path(), busy);
-        let coordinator = await_client(state.path());
+        let (mut quiet_holder, quiet_epoch) = holder(state.path(), quiet);
+        let (mut busy_holder, busy_epoch) = holder(state.path(), busy);
+        let handle = prepare(await_client(state.path()));
+        await_pin(&mut busy_holder);
         send(&mut second, mode);
         stream_started(state.path(), busy_pid, mode);
-        let handle = std::thread::spawn(move || {
-            let mut coordinator = coordinator;
-            coordinator.request(ClientRequest::Handover).unwrap()
-        });
+
         send(&mut first, "during-preparation");
         await_text(&mut first, &format!("reply:{quiet_pid}:during-preparation"));
         let ClientResponse::HandoverBlocked { blockers } = handle.join().unwrap() else {
@@ -629,6 +660,8 @@ fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
         assert_eq!(blockers[0].reason, reason);
         assert!(blockers[0].can_continue && blockers[0].retained.is_some());
         assert!(!state.path().join(TRANSFER_FILE).exists());
+        assert!(!pin_held(&mut quiet_holder));
+        assert!(!pin_held(&mut busy_holder));
         send(&mut second, "stop");
         await_text(&mut second, &format!("reply:{busy_pid}:stop"));
         assert_eq!(holder(state.path(), quiet).1, quiet_epoch);
@@ -680,11 +713,11 @@ fn interrupted_group_finishes_the_recorded_decision_with_the_same_epochs() {
         let (mut h1, old1) = holder(state.path(), one);
         let (mut h2, old2) = holder(state.path(), two);
         let (request, disclosed) = if reduced {
+            let preparation = prepare(await_client(state.path()));
+            await_pin(&mut h2);
             send(&mut second, "slow");
             stream_started(state.path(), pid_two, "slow");
-            let ClientResponse::HandoverBlocked { blockers } =
-                first.request(ClientRequest::Handover).unwrap()
-            else {
+            let ClientResponse::HandoverBlocked { blockers } = preparation.join().unwrap() else {
                 panic!("expected a named exception")
             };
             assert_eq!(blockers.len(), 1);

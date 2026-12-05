@@ -15,16 +15,15 @@ use uuid::Uuid;
 use crate::{Runtime, local::Local, store};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_millis(650);
-const QUIET_WINDOW: Duration = Duration::from_millis(60);
+const QUIET_WINDOW: Duration = Duration::from_millis(100);
 
 struct Participant {
     terminal: Terminal,
     endpoint: Endpoint,
     writer: Writer,
     local: Arc<Mutex<Local>>,
-    last: Position,
+    observation: Option<(Position, Instant)>,
     verified: Position,
-    quiet_since: Instant,
     exception: Option<RecoveryIssue>,
 }
 
@@ -162,14 +161,13 @@ impl Runtime {
             ) {
                 continue;
             }
-            let mut participant = Participant {
+            let participant = Participant {
                 terminal: id,
                 endpoint: local.entry.endpoint.clone(),
                 writer: local.writer,
                 local: handle.clone(),
-                last: local.position,
+                observation: None,
                 verified: local.position,
-                quiet_since: Instant::now(),
                 exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
             };
             let known_issue = local.recovery_issue.clone();
@@ -216,7 +214,6 @@ impl Runtime {
                     continue;
                 }
             }
-            participant.last = evidence.head;
             preparation.participants.push(participant);
             let participant = preparation.participants.last().unwrap();
             let request = Request::PrepareTransfer {
@@ -261,9 +258,11 @@ impl Runtime {
                         None,
                     ));
                 } else if participant.exception.is_none() {
-                    if evidence.head != participant.last {
-                        participant.last = evidence.head;
-                        participant.quiet_since = Instant::now();
+                    let now = Instant::now();
+                    let (head, quiet_since) =
+                        participant.observation.get_or_insert((evidence.head, now));
+                    if *head != evidence.head {
+                        (*head, *quiet_since) = (evidence.head, now);
                     }
                     if let Ok(local) = participant.local.try_lock() {
                         if let Some(mut issue) = local.recovery_issue.clone() {
@@ -277,7 +276,7 @@ impl Runtime {
                     let caught_up = participant.verified.covers(evidence.head);
                     let reason = if saturated {
                         Some(RecoveryReason::PinnedQuota)
-                    } else if !caught_up || participant.quiet_since.elapsed() < QUIET_WINDOW {
+                    } else if !caught_up || now.duration_since(*quiet_since) < QUIET_WINDOW {
                         waiting = true;
                         (Instant::now() >= deadline).then_some(RecoveryReason::TimedOut)
                     } else {
