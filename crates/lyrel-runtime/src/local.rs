@@ -1,12 +1,12 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::holder::{Bootstrap, Event, Evidence, Position, Request, Response, Writer};
+use lyrel_wire::holder::{Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence, Position, Request, Response, Writer};
 use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::terminal::{HOLDER_VERSION, Launch, Precision, Process, Size, Terminal};
+use lyrel_wire::terminal::{HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size, Terminal};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -18,6 +18,8 @@ pub(crate) struct Entry {
     pub(crate) endpoint: Endpoint,
     pub(crate) initial_size: Size,
     pub(crate) pid: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) disk_history: bool,
 }
 
 pub(crate) struct Local {
@@ -30,6 +32,13 @@ pub(crate) struct Local {
     pub(crate) position: Position,
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
+    pub(crate) retained_output: Option<HistoryRange>,
+    pub(crate) holder_memory_lost: bool,
+    pub(crate) recovery_issue: Option<RecoveryIssue>,
+    archive: Option<(usize, Vec<Event>)>,
+    disk: Option<(PathBuf, Instant)>,
+    dirty: bool,
+    recovering: bool,
     wire: Option<Wire>,
     pending: Vec<(u64, Vec<u8>)>,
     replay_end: Option<u64>,
@@ -47,6 +56,7 @@ impl Local {
         owner: Uuid,
         launch: Launch,
         retained_bytes: usize,
+        disk_history: bool,
     ) -> Result<Self> {
         let terminal = Terminal {
             id: Uuid::new_v4(),
@@ -114,7 +124,9 @@ impl Local {
                 endpoint,
                 initial_size,
                 pid: 0,
+                disk_history,
             },
+            dir,
             owner,
         );
         if let Err(error) = local
@@ -131,9 +143,12 @@ impl Local {
         Ok(local)
     }
 
-    pub(crate) fn new(entry: Entry, owner: Uuid) -> Self {
+    pub(crate) fn new(entry: Entry, dir: &Path, owner: Uuid) -> Self {
         let size = entry.initial_size;
         let pid = entry.pid;
+        let disk = entry.disk_history.then(|| {
+            (dir.join(format!("terminal-checkpoint-{}-v1.json", entry.terminal.id)), Instant::now())
+        });
         Self {
             entry,
             writer: Writer { owner, epoch: 1 },
@@ -147,6 +162,13 @@ impl Local {
             position: Position::INITIAL,
             rev: 1,
             resume: None,
+            retained_output: None,
+            holder_memory_lost: true,
+            recovery_issue: None,
+            archive: Some((0, Vec::new())),
+            disk,
+            dirty: false,
+            recovering: false,
             wire: None,
             pending: Vec::new(),
             replay_end: None,
@@ -167,6 +189,7 @@ impl Local {
             bail!("invalid Holder ownership response")
         };
         self.writer = writer;
+        self.holder_memory_lost = false;
         self.precision = Precision::Exact;
         self.resume = Some(Resume::new(resume_token, rex_token));
         Ok(())
@@ -191,6 +214,135 @@ impl Local {
         }
     }
 
+    pub(crate) fn checkpoint(&self) -> Option<Checkpoint> {
+        let (_, events) = self.archive.as_ref()?;
+        Some(Checkpoint {
+            version: CHECKPOINT_VERSION,
+            terminal: self.entry.terminal,
+            through: self.position,
+            events: events.clone(),
+        })
+    }
+
+    pub(crate) fn evidence(&mut self) -> Result<Evidence> {
+        let Response::Read { evidence, .. } = self.rpc(Request::Read {
+            from: Position { next_needed: u64::MAX, last_resize: u64::MAX },
+        })? else { bail!("unexpected Holder evidence response") };
+        if evidence.terminal != self.entry.terminal {
+            bail!("Holder terminal generation changed");
+        }
+        Ok(evidence)
+    }
+
+    pub(crate) fn recover(&mut self, visual: bool, exception: Option<&RecoveryIssue>) -> Result<()> {
+        let evidence = self.evidence()?;
+        let Response::Checkpoint(memory) = self.rpc(Request::ReadCheckpoint { writer: self.writer })? else {
+            bail!("unexpected Holder checkpoint response")
+        };
+        let disk = self.disk.as_ref().and_then(|(file, _)| {
+            // A missing or unreadable checkpoint is missing evidence, not a lost Holder.
+            crate::store::read(file.parent()?, file.file_name()?.to_str()?).ok().flatten()
+        });
+        if let Some(checkpoint) = [memory, disk].into_iter().flatten()
+            .filter(|value: &Checkpoint| value.valid_for(self.entry.terminal) && evidence.head.covers(value.through))
+            .max_by_key(|value| (value.through.next_needed, value.through.last_resize))
+        {
+            for event in checkpoint.events {
+                self.apply_event(event, false);
+            }
+        }
+        if let Some(issue) = exception {
+            self.note_issue(issue.reason, issue.missing.clone());
+        }
+        if visual || exception.is_some() {
+            self.replay_end = Some(evidence.head.next_needed);
+        }
+        self.recovering = true;
+        let result = self.catch_up();
+        self.recovering = false;
+        result?;
+        if matches!(self.precision, Precision::Exact) {
+            self.flush_replies()?;
+        } else {
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_issue(&mut self, reason: RecoveryReason, missing: Option<std::ops::Range<u64>>) {
+        if self.recovery_issue.is_none() {
+            self.precision = Precision::Inexact { missing: missing.clone(), reason: reason.message().into() };
+            self.recovery_issue = Some(RecoveryIssue {
+                terminal: self.entry.terminal,
+                reason,
+                missing,
+                retained: self.retained_output,
+                can_continue: matches!(self.process, Process::Running { .. }),
+            });
+            self.rev += 1;
+        }
+    }
+
+    fn apply_event(&mut self, event: Event, live: bool) {
+        match &event {
+            Event::Output { start, bytes } => {
+                self.resources.feed(bytes);
+                if let Some(reason) = self.resources.missing {
+                    self.note_issue(reason, None);
+                }
+                let skip = if live {
+                    self.replay_end.map_or(0, |end| end.saturating_sub(*start).min(bytes.len() as u64) as usize)
+                } else {
+                    bytes.len()
+                };
+                if skip > 0 {
+                    self.grid.feed(*start, &bytes[..skip], false);
+                }
+                if skip < bytes.len() {
+                    if let Some(resume) = &mut self.resume && !self.recovering {
+                        let pid = match self.process {
+                            Process::Running { pid } | Process::Exited { pid, .. } => pid,
+                            Process::HolderLost { last_pid } => last_pid,
+                        };
+                        resume.feed(&bytes[skip..], pid);
+                    }
+                    self.pending.extend(self.grid.feed(*start + skip as u64, &bytes[skip..], true));
+                }
+                self.position.next_needed += bytes.len() as u64;
+                if self.replay_end.is_some_and(|end| self.position.next_needed >= end) {
+                    self.replay_end = None;
+                }
+            }
+            Event::Resize { serial, size, .. } => {
+                self.grid.resize(*size);
+                self.position.last_resize = *serial;
+            }
+        }
+        if let Some((cost, events)) = &mut self.archive {
+            *cost += event.checkpoint_cost();
+            if *cost <= CHECKPOINT_BYTES {
+                events.push(event);
+                self.dirty = true;
+            } else {
+                self.archive = None;
+            }
+        }
+    }
+
+    fn persist_checkpoint(&mut self) {
+        let Some((path, last)) = self.disk.as_ref() else { return };
+        if !self.dirty || last.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        if let Some(checkpoint) = self.checkpoint()
+            && let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
+            && crate::store::write(dir, file, &checkpoint).is_ok()
+        {
+            self.dirty = false;
+        }
+        self.disk.as_mut().unwrap().1 = Instant::now();
+    }
+
     pub(crate) fn catch_up(&mut self) -> Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         self.sync()?;
@@ -210,7 +362,9 @@ impl Local {
         if self.closed {
             return Ok(());
         }
-        self.flush_replies()?;
+        if !self.recovering {
+            self.flush_replies()?;
+        }
         // Bound each pass so an endless producer cannot monopolize the Runtime.
         for _ in 0..8 {
             let Response::Read { evidence, events } = self.rpc(Request::Read {
@@ -224,64 +378,37 @@ impl Local {
             }
             self.observed_head = evidence.head;
             self.mark_evidence(&evidence);
-            let pid = match evidence.process {
-                Process::Running { pid } | Process::Exited { pid, .. } => pid,
-                Process::HolderLost { last_pid } => last_pid,
-            };
+            let retained = Some(HistoryRange { first: evidence.first_kept.next_needed, end: evidence.head.next_needed });
+            if self.retained_output != retained {
+                self.retained_output = retained;
+                self.rev += 1;
+            }
             let changed = !events.is_empty();
             for event in events {
-                match event {
-                    Event::Output { start, bytes } if start == self.position.next_needed => {
-                        self.resources.feed(&bytes);
-                        if let Some(reason) = self.resources.missing
-                            && matches!(self.precision, Precision::Exact)
-                        {
-                            self.precision = Precision::Inexact {
-                                missing: None,
-                                reason: reason.into(),
-                            };
-                        }
-                        if let Some(resume) = &mut self.resume
-                            && self.replay_end.is_none()
-                        {
-                            resume.feed(&bytes, pid);
-                        }
-                        let skip = self.replay_end.map_or(0, |end| {
-                            end.saturating_sub(start).min(bytes.len() as u64) as usize
-                        });
-                        if skip > 0 {
-                            self.grid.feed(start, &bytes[..skip], false);
-                        }
-                        self.pending.extend(self.grid.feed(
-                            start + skip as u64,
-                            &bytes[skip..],
-                            true,
-                        ));
-                        self.position.next_needed += bytes.len() as u64;
-                        if self
-                            .replay_end
-                            .is_some_and(|end| self.position.next_needed >= end)
-                        {
-                            self.replay_end = None;
-                        }
-                    }
-                    Event::Resize {
-                        offset,
-                        serial,
-                        size,
-                    } if offset == self.position.next_needed
-                        && serial == self.position.last_resize + 1 =>
-                    {
-                        self.grid.resize(size);
-                        self.position.last_resize = serial;
-                    }
-                    _ => bail!("Holder event stream violates byte or resize continuity"),
+                if !event.advance(&mut self.position.clone()) {
+                    let reason = match &event {
+                        Event::Output { .. } => RecoveryReason::MissingOutput,
+                        Event::Resize { .. } => RecoveryReason::MissingResize,
+                    };
+                    let missing = match &event {
+                        Event::Output { start, .. } if *start > self.position.next_needed => Some(self.position.next_needed..*start),
+                        _ => None,
+                    };
+                    self.note_issue(reason, missing);
+                    self.archive = None;
+                    self.grid = Grid::new(evidence.current_size);
+                    self.pending.clear();
+                    self.position = evidence.head;
+                    break;
                 }
+                self.apply_event(event, true);
             }
             if changed {
                 self.rev += 1;
             }
-            self.flush_replies()?;
+            if !self.recovering {
+                self.flush_replies()?;
+            }
             if evidence.first_kept.next_needed > self.sealed {
                 self.rpc(Request::Seal {
                     writer: self.writer,
@@ -293,6 +420,7 @@ impl Local {
                 break;
             }
         }
+        self.persist_checkpoint();
         Ok(())
     }
 
@@ -306,10 +434,9 @@ impl Local {
         {
             let missing = (self.position.next_needed < e.first_kept.next_needed)
                 .then_some(self.position.next_needed..e.first_kept.next_needed);
-            self.precision = Precision::Inexact {
-                missing,
-                reason: "Holder no longer retains the terminal event baseline".into(),
-            };
+            self.note_issue(if missing.is_some() { RecoveryReason::MissingOutput } else { RecoveryReason::MissingResize }, missing);
+            self.archive = None;
+            self.pending.clear();
             self.grid = Grid::new(e.current_size);
             self.resources = Default::default();
             self.position = e.first_kept;
@@ -337,6 +464,12 @@ impl Local {
     }
 
     pub(crate) fn lost(&mut self) {
+        self.holder_memory_lost = true;
+        self.retained_output = None;
+        self.note_issue(RecoveryReason::HolderUnavailable, None);
+        if matches!(self.process, Process::Exited { .. }) {
+            return;
+        }
         if !matches!(self.process, Process::HolderLost { .. }) {
             self.process = Process::HolderLost {
                 last_pid: self.entry.pid,

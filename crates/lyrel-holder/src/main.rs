@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::holder::{Bootstrap, Evidence, Position, Request, Response, Writer};
+use lyrel_wire::holder::{Bootstrap, Checkpoint, Evidence, Position, Request, Response, Writer};
 use lyrel_wire::io::{Endpoint, PRIVATE};
 use lyrel_wire::terminal::{HOLDER_VERSION, Process, Size, Terminal, WriteOutcome};
 use native::Native;
@@ -25,6 +25,34 @@ struct Output {
     process: Process,
     drained: bool,
     cancelled: bool,
+    saturated: bool,
+}
+
+struct Transfer {
+    source: Uuid,
+    target: Uuid,
+    expires: Instant,
+    checkpoint: Option<Checkpoint>,
+}
+
+impl Transfer {
+    fn matches(&self, source: Uuid, target: Uuid) -> bool {
+        self.source == source && self.target == target
+    }
+}
+
+impl Output {
+    fn evidence(&self, terminal: Terminal, initial_size: Size) -> Evidence {
+        Evidence {
+            terminal,
+            holder_pid: std::process::id(),
+            process: self.process.clone(),
+            initial_size,
+            current_size: self.journal.size,
+            first_kept: self.journal.first,
+            head: self.journal.head,
+        }
+    }
 }
 
 struct Holder {
@@ -35,7 +63,8 @@ struct Holder {
     state_dir: std::path::PathBuf,
     output: Arc<(Mutex<Output>, Condvar)>,
     writer: Writer,
-    transfer: Option<(Uuid, Uuid, Instant)>,
+    transfer: Option<Transfer>,
+    baseline: Option<Checkpoint>,
     last_claim: Option<(Uuid, Uuid)>,
     receipts: BTreeMap<u64, WriteOutcome>,
     sealed: u64,
@@ -77,13 +106,15 @@ impl Holder {
 
     fn unpin(&mut self) {
         self.transfer = None;
-        self.output.0.lock().unwrap().journal.pinned = false;
+        let mut out = self.output.0.lock().unwrap();
+        out.journal.pinned = false;
+        out.saturated = false;
         self.output.1.notify_all();
     }
 
     fn tick(&mut self) -> bool {
-        if self.transfer.is_some_and(|(source, target, expires)| {
-            Instant::now() >= expires && !self.decided(source, target)
+        if self.transfer.as_ref().is_some_and(|transfer| {
+            Instant::now() >= transfer.expires && !self.decided(transfer.source, transfer.target)
         }) {
             self.unpin();
         }
@@ -114,10 +145,47 @@ impl Holder {
         }
     }
 
+    fn prepare(
+        &mut self,
+        target: Uuid,
+        checkpoint: Option<Checkpoint>,
+        allow_inexact: bool,
+    ) -> Response {
+        let mut out = self.output.0.lock().unwrap();
+        if self.transfer.is_some() {
+            return Self::error("TransferPending", "a transfer already holds the terminal pin");
+        }
+        if !matches!(out.process, Process::Running { .. }) || self.closing.is_some() {
+            return Self::error("Exited", "the original foreground process is unavailable");
+        }
+        let baseline = checkpoint.as_ref().map_or(Position::INITIAL, |value| value.through);
+        if checkpoint.as_ref().is_some_and(|value| !value.valid_for(self.terminal))
+            || !out.journal.head.covers(baseline)
+            || (!allow_inexact && !baseline.covers(out.journal.first))
+        {
+            return Self::error("IncompleteEvidence", "no complete checkpoint and retained event interval");
+        }
+        out.journal.pinned = !allow_inexact;
+        out.saturated = false;
+        self.transfer = Some(Transfer {
+            source: self.writer.owner,
+            target,
+            expires: Instant::now() + Duration::from_secs(8),
+            checkpoint,
+        });
+        Response::Prepared
+    }
+
     fn handle(&mut self, request: Request) -> Response {
         match request {
             Request::Owner { owner } if owner == self.writer.owner => self.material(),
             Request::CaughtUp { writer } if writer == self.writer => {
+                if let Some(transfer) = self.transfer.as_mut()
+                    && transfer.target == writer.owner
+                    && let Some(checkpoint) = transfer.checkpoint.take()
+                {
+                    self.baseline = Some(checkpoint);
+                }
                 self.unpin();
                 Response::Done
             }
@@ -132,39 +200,39 @@ impl Holder {
             Request::Read { from } => {
                 let out = self.output.0.lock().unwrap();
                 Response::Read {
-                    evidence: Evidence {
-                        terminal: self.terminal,
-                        holder_pid: std::process::id(),
-                        process: out.process.clone(),
-                        initial_size: self.initial_size,
-                        current_size: out.journal.size,
-                        first_kept: out.journal.first,
-                        head: out.journal.head,
-                    },
+                    evidence: out.evidence(self.terminal, self.initial_size),
                     events: out.journal.page(from),
                 }
             }
             Request::Prepare { writer, target } if writer == self.writer => {
-                let mut out = self.output.0.lock().unwrap();
-                if out.journal.first != Position::INITIAL {
-                    return Self::error(
-                        "IncompleteEvidence",
-                        "initial terminal state no longer has a complete retained event range; keep the current Runtime or close the terminal",
-                    );
+                self.prepare(target, None, false)
+            }
+            Request::PrepareTransfer { writer, target, checkpoint, allow_inexact }
+                if writer == self.writer => self.prepare(target, checkpoint, allow_inexact),
+            Request::Preparation { writer, target }
+                if writer == self.writer
+                    && self.transfer.as_ref().is_some_and(|t| t.matches(writer.owner, target)) =>
+            {
+                let out = self.output.0.lock().unwrap();
+                Response::Preparation {
+                    evidence: out.evidence(self.terminal, self.initial_size),
+                    saturated: out.saturated,
                 }
-                out.journal.pinned = true;
-                self.transfer = Some((
-                    writer.owner,
-                    target,
-                    Instant::now() + Duration::from_secs(30),
-                ));
-                Response::Prepared
+            }
+            Request::ReadCheckpoint { writer } if writer == self.writer => {
+                let checkpoint = self.transfer.as_ref()
+                    .filter(|t| t.target == writer.owner)
+                    .and_then(|t| t.checkpoint.as_ref())
+                    .or(self.baseline.as_ref());
+                Response::Checkpoint(checkpoint.cloned())
             }
             Request::Abort { writer, target }
                 if writer == self.writer
                     && self
                         .transfer
-                        .is_some_and(|(source, id, _)| source == writer.owner && id == target) =>
+                        .as_ref()
+                        .is_some_and(|t| t.matches(writer.owner, target))
+                    && !self.decided(writer.owner, target) =>
             {
                 self.unpin();
                 Response::Done
@@ -175,7 +243,8 @@ impl Holder {
                         || !self.decided(source, target)
                         || !self
                             .transfer
-                            .is_some_and(|(from, to, _)| from == source && to == target)
+                            .as_ref()
+                            .is_some_and(|t| t.matches(source, target))
                     {
                         return Self::error(
                             "Unprepared",
@@ -231,6 +300,7 @@ impl Holder {
                     return Self::error("Exited", "foreground command has exited");
                 };
                 if !out.journal.can_resize() {
+                    out.saturated = true;
                     return Self::error("PreparationQuota", "handover buffer is full");
                 }
                 match native.master.resize(native::pty_size(size)) {
@@ -297,6 +367,7 @@ fn serve() -> Result<()> {
             process: Process::Running { pid },
             drained: false,
             cancelled: false,
+            saturated: false,
         }),
         Condvar::new(),
     ));
@@ -319,11 +390,11 @@ fn serve() -> Result<()> {
                     }
                     Err(_) => break,
                 };
-                let out = drain.0.lock().unwrap();
-                let mut out = drain
-                    .1
-                    .wait_while(out, |out| !out.cancelled && !out.journal.room(received))
-                    .unwrap();
+                let mut out = drain.0.lock().unwrap();
+                if !out.journal.room(received) {
+                    out.saturated = true;
+                    out = drain.1.wait_while(out, |out| !out.cancelled && !out.journal.room(received)).unwrap();
+                }
                 if out.cancelled {
                     break;
                 }
@@ -346,6 +417,7 @@ fn serve() -> Result<()> {
             epoch: 1,
         },
         transfer: None,
+        baseline: None,
         last_claim: None,
         receipts: BTreeMap::new(),
         sealed: 0,

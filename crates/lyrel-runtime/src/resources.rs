@@ -1,8 +1,10 @@
 //! Recognize clauses that cannot be represented by the cell-only client.
+use lyrel_wire::terminal::RecoveryReason;
+
 #[derive(Default)]
 pub(crate) struct Resources {
     scan: Scan,
-    pub(crate) missing: Option<&'static str>,
+    pub(crate) missing: Option<RecoveryReason>,
 }
 
 #[derive(Default)]
@@ -45,12 +47,11 @@ impl Resources {
                 }
                 Scan::Apc => match byte {
                     b'G' => {
-                        self.missing =
-                            Some("Kitty image resources are unavailable in this client dialect");
+                        self.missing = Some(RecoveryReason::MissingGraphic);
                         break;
                     }
                     b't' => {
-                        self.missing = Some("TSP surfaces are unavailable in this client dialect");
+                        self.missing = Some(RecoveryReason::MissingSurface);
                         break;
                     }
                     b'2' => self.scan = Scan::Glyph,
@@ -58,16 +59,14 @@ impl Resources {
                 },
                 Scan::Glyph => {
                     if byte == b'5' {
-                        self.missing =
-                            Some("terminal glyph resources are unavailable in this client dialect");
+                        self.missing = Some(RecoveryReason::MissingBlob);
                         break;
                     }
                     self.scan = Scan::Ground;
                 }
                 Scan::Dcs => {
                     if byte == b'q' {
-                        self.missing =
-                            Some("Sixel image resources are unavailable in this client dialect");
+                        self.missing = Some(RecoveryReason::MissingGraphic);
                         break;
                     }
                     if !byte.is_ascii_digit() && byte != b';' {
@@ -83,9 +82,7 @@ impl Resources {
                     *len += 1;
                     if *len == name.len() {
                         if name == b"1337;File=" {
-                            self.missing = Some(
-                                "iTerm image resources are unavailable in this client dialect",
-                            );
+                            self.missing = Some(RecoveryReason::MissingGraphic);
                             break;
                         }
                         self.scan = Scan::Ground;

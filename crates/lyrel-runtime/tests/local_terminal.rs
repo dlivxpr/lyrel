@@ -4,6 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "recovery/scenarios.rs"]
+mod recovery;
+
 struct Runtime(Child);
 
 impl Runtime {
@@ -626,6 +629,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         source: old.owner,
         target,
         terminals: vec![terminal],
+        exceptions: Vec::new(),
     };
     let file = std::fs::File::create(state.path().join(TRANSFER_FILE)).unwrap();
     serde_json::to_writer(&file, &decision).unwrap();

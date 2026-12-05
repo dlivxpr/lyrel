@@ -55,6 +55,46 @@ pub struct HistoryRange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryReason {
+    MissingOutput,
+    MissingResize,
+    MissingGraphic,
+    MissingSurface,
+    MissingBlob,
+    CheckpointQuota,
+    PinnedQuota,
+    TimedOut,
+    ProcessUnavailable,
+    HolderUnavailable,
+}
+
+impl RecoveryReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MissingOutput => "terminal output no longer reaches a usable baseline",
+            Self::MissingResize => "an applied terminal resize is missing",
+            Self::MissingGraphic => "terminal graphic data is unavailable",
+            Self::MissingSurface => "terminal surface data is unavailable",
+            Self::MissingBlob => "a terminal blob resource is unavailable",
+            Self::CheckpointQuota => "the complete checkpoint exceeds its memory allowance",
+            Self::PinnedQuota => "the pinned terminal event allowance is exhausted",
+            Self::TimedOut => "terminal output did not settle before the preparation deadline",
+            Self::ProcessUnavailable => "the original foreground process cannot be handed over",
+            Self::HolderUnavailable => "the terminal Holder is unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryIssue {
+    pub terminal: Terminal,
+    pub reason: RecoveryReason,
+    pub missing: Option<std::ops::Range<u64>>,
+    pub retained: Option<HistoryRange>,
+    pub can_continue: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Color {
     Named(u8),
     Indexed(u8),
@@ -98,6 +138,11 @@ pub struct Screen {
     pub process: Process,
     pub precision: Precision,
     pub history: HistoryRange,
+    /// Byte offsets from the Holder, independent of the visible scrollback.
+    #[serde(default)]
+    pub retained_output: Option<HistoryRange>,
+    #[serde(default)]
+    pub holder_memory_lost: bool,
     pub controlling: bool,
     pub rev: u64,
     pub geometry_rev: u64,
@@ -120,6 +165,7 @@ pub struct Frame {
 pub enum ClientRequest {
     List,
     Open(Launch),
+    OpenWithDiskHistory(Launch),
     Attach { terminal: Terminal, viewport: Size },
     Update { base_rev: u64 },
     History { before: u64, limit: u16 },
@@ -129,6 +175,8 @@ pub enum ClientRequest {
     Interrupt,
     Close,
     Handover,
+    HandoverWithExceptions { accept: Vec<RecoveryIssue> },
+    CancelHandover,
     Shutdown,
 }
 
@@ -146,6 +194,7 @@ pub enum ClientResponse {
     Transferred {
         target: Uuid,
     },
+    HandoverBlocked { blockers: Vec<RecoveryIssue> },
     Error {
         code: String,
         message: String,

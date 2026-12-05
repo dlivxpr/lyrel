@@ -8,7 +8,7 @@ use lyrel_client::{Client, render};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, Terminal};
 
 const DEFAULT_SIZE: Size = Size { cols: 80, rows: 24 };
-const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | attach TERMINAL_JSON | handover | shutdown\nIn an attached window: /take, /resize COLS ROWS, /history, /interrupt, /close, /quit";
+const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | attach TERMINAL_JSON | handover | handover-accept ISSUE_JSON [...] | handover-cancel | shutdown\nIn an attached window: /take, /resize COLS ROWS, /history, /interrupt, /close, /quit";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -18,14 +18,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut client = Client::connect(Path::new(&state))?;
-    match args.next().as_deref() {
+    let action = args.next();
+    match action.as_deref() {
         Some("list") => show(client.request(ClientRequest::List)?)?,
-        Some("open") => show(client.request(ClientRequest::Open(Launch {
-            argv: args.collect(),
-            cwd: None,
-            size: DEFAULT_SIZE,
-        }))?)?,
+        Some("open" | "open-with-disk-history") => {
+            let launch = Launch { argv: args.collect(), cwd: None, size: DEFAULT_SIZE };
+            let request = if action.as_deref() == Some("open-with-disk-history") {
+                ClientRequest::OpenWithDiskHistory(launch)
+            } else {
+                ClientRequest::Open(launch)
+            };
+            show(client.request(request)?)?;
+        }
         Some("handover") => show(client.request(ClientRequest::Handover)?)?,
+        Some("handover-accept") => {
+            let accept = args.map(|arg| serde_json::from_str(&arg)).collect::<Result<Vec<_>, _>>()?;
+            if accept.is_empty() {
+                bail!("Pass the reported ISSUE_JSON for each named terminal you accept as Inexact");
+            }
+            show(client.request(ClientRequest::HandoverWithExceptions { accept })?)?;
+        }
+        Some("handover-cancel") => show(client.request(ClientRequest::CancelHandover)?)?,
         Some("shutdown") => show(client.request(ClientRequest::Shutdown)?)?,
         Some("attach") => {
             let terminal = serde_json::from_str::<Terminal>(
@@ -48,6 +61,15 @@ fn show(response: ClientResponse) -> Result<()> {
             for terminal in terminals {
                 println!("{}", serde_json::to_string(&terminal)?);
             }
+        }
+        ClientResponse::HandoverBlocked { blockers } => {
+            for issue in blockers {
+                eprintln!("Terminal {}: {}. Missing bytes {:?}. Retained bytes {:?}.", issue.terminal.id, issue.reason.message(), issue.missing, issue.retained);
+                if issue.can_continue {
+                    println!("{}", serde_json::to_string(&issue)?);
+                }
+            }
+            bail!("Handover preparation stopped. To accept Inexact for a live terminal, pass its ISSUE_JSON to handover-accept");
         }
         other => println!("{}", serde_json::to_string(&other)?),
     }
@@ -87,6 +109,11 @@ fn attach(mut client: Client) -> Result<()> {
                     "Read-only"
                 }
             );
+            match screen.retained_output {
+                Some(range) => println!("Holder output bytes {}..{}", range.first, range.end),
+                None if screen.holder_memory_lost => println!("Holder memory unavailable"),
+                None => {}
+            }
             io::stdout().flush()?;
             painted = Some(screen.rev);
         }

@@ -1,0 +1,223 @@
+use std::collections::HashSet;
+use std::sync::atomic::Ordering::{Acquire, Release};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use lyrel_wire::holder::{Decision, Evidence, Position, Request, Response, TRANSFER_FILE, Writer};
+use lyrel_wire::io::{Endpoint, PRIVATE};
+use lyrel_wire::terminal::{ClientResponse, HOLDER_VERSION, HistoryRange, Process, RecoveryIssue, RecoveryReason, STATE_VERSION, Terminal};
+use uuid::Uuid;
+
+use crate::{Runtime, store};
+
+const PREPARE_TIMEOUT: Duration = Duration::from_millis(650);
+const QUIET_WINDOW: Duration = Duration::from_millis(60);
+
+struct Participant {
+    terminal: Terminal,
+    endpoint: Endpoint,
+    writer: Writer,
+    last: Position,
+    quiet_since: Instant,
+    exception: Option<RecoveryIssue>,
+}
+
+impl Participant {
+    fn rpc(&self, request: &Request) -> Result<Response> {
+        let mut wire = self.endpoint.connect(HOLDER_VERSION, PRIVATE)?;
+        wire.send(request)?;
+        Ok(wire.recv()?)
+    }
+
+    fn status(&self, target: Uuid) -> Result<(Evidence, bool)> {
+        let Response::Preparation { evidence, saturated } = self.rpc(&Request::Preparation { writer: self.writer, target })? else {
+            bail!("Holder no longer has the prepared interval");
+        };
+        Ok((evidence, saturated))
+    }
+
+    fn issue(&self, reason: RecoveryReason, evidence: Option<&Evidence>, missing: Option<std::ops::Range<u64>>) -> RecoveryIssue {
+        RecoveryIssue {
+            terminal: self.terminal,
+            reason,
+            missing,
+            retained: evidence.map(range),
+            can_continue: evidence.is_some_and(|e| matches!(e.process, Process::Running { .. })),
+        }
+    }
+}
+
+fn range(evidence: &Evidence) -> HistoryRange {
+    HistoryRange { first: evidence.first_kept.next_needed, end: evidence.head.next_needed }
+}
+
+struct Preparation {
+    target: Uuid,
+    participants: Vec<Participant>,
+    committed: bool,
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Every attempted prepare is included, including a lost acknowledgement.
+            for participant in &self.participants {
+                let _ = participant.rpc(&Request::Abort { writer: participant.writer, target: self.target });
+            }
+        }
+    }
+}
+
+impl Runtime {
+    pub(crate) fn handover(&self, accept: Vec<RecoveryIssue>) -> Result<ClientResponse> {
+        let Ok(_preparation) = self.preparing.try_lock() else {
+            bail!("a Runtime transfer is already being prepared");
+        };
+        if self.transferred.load(Acquire) || self.stopping.load(Acquire) {
+            bail!("Runtime is stopping");
+        }
+        let mut prior = self.disclosed.lock().unwrap();
+        let mut unique = HashSet::new();
+        if !accept.iter().all(|issue| issue.can_continue && prior.contains(issue) && unique.insert(issue.terminal)) {
+            bail!("allow only the disclosed, live terminals and their reported recovery evidence");
+        }
+        prior.clear();
+        drop(prior);
+
+        self.cancelled.store(false, Release);
+        let (source, mut handles) = {
+            let catalog = self.catalog.lock().unwrap();
+            let handles = self.terminals.lock().unwrap().iter()
+                .map(|(id, handle)| (*id, handle.clone())).collect::<Vec<_>>();
+            (catalog.owner, handles)
+        };
+        handles.sort_by_key(|(id, _)| (id.id, id.generation));
+        let mut preparation = Preparation { target: Uuid::new_v4(), participants: Vec::new(), committed: false };
+        let target = preparation.target;
+        let mut blockers = Vec::new();
+        for (id, handle) in handles {
+            self.check_preparation()?;
+            let mut local = handle.lock().unwrap();
+            if matches!(local.process, Process::Exited { .. } | Process::HolderLost { .. }) {
+                continue;
+            }
+            let mut participant = Participant {
+                terminal: id,
+                endpoint: local.entry.endpoint.clone(),
+                writer: local.writer,
+                last: local.position,
+                quiet_since: Instant::now(),
+                exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
+            };
+            let known_issue = local.recovery_issue.clone();
+            let checkpoint = participant.exception.is_none().then(|| local.checkpoint()).flatten();
+            let at = checkpoint.as_ref().map_or(Position::INITIAL, |checkpoint| checkpoint.through);
+            let evidence = local.evidence();
+            drop(local);
+            let Ok(evidence) = evidence else {
+                blockers.push(participant.issue(RecoveryReason::HolderUnavailable, None, None));
+                continue;
+            };
+            if !matches!(evidence.process, Process::Running { .. }) {
+                blockers.push(participant.issue(RecoveryReason::ProcessUnavailable, Some(&evidence), None));
+                continue;
+            }
+            if participant.exception.is_none() {
+                if let Some(mut issue) = known_issue {
+                    issue.retained = Some(range(&evidence));
+                    issue.can_continue = true;
+                    blockers.push(issue);
+                    continue;
+                }
+                if !at.covers(evidence.first_kept) {
+                    let missing = (at.next_needed < evidence.first_kept.next_needed)
+                        .then_some(at.next_needed..evidence.first_kept.next_needed);
+                    let reason = if checkpoint.is_none() { RecoveryReason::CheckpointQuota }
+                        else if missing.is_some() { RecoveryReason::MissingOutput }
+                        else { RecoveryReason::MissingResize };
+                    blockers.push(participant.issue(reason, Some(&evidence), missing));
+                    continue;
+                }
+            }
+            participant.last = evidence.head;
+            preparation.participants.push(participant);
+            let participant = preparation.participants.last().unwrap();
+            let request = Request::PrepareTransfer {
+                writer: participant.writer, target, checkpoint, allow_inexact: participant.exception.is_some(),
+            };
+            if !matches!(participant.rpc(&request), Ok(Response::Prepared)) {
+                blockers.push(participant.issue(RecoveryReason::HolderUnavailable, Some(&evidence), None));
+            }
+        }
+        if !blockers.is_empty() {
+            return Ok(self.blocked(blockers));
+        }
+        if !accept.iter().all(|issue| preparation.participants.iter().any(|participant| participant.terminal == issue.terminal)) {
+            bail!("an authorized terminal no longer has a viable original process");
+        }
+
+        let deadline = Instant::now() + PREPARE_TIMEOUT;
+        loop {
+            self.check_preparation()?;
+            let mut waiting = false;
+            for participant in &mut preparation.participants {
+                let Ok((evidence, saturated)) = participant.status(target) else {
+                    blockers.push(participant.issue(RecoveryReason::HolderUnavailable, None, None));
+                    continue;
+                };
+                if !matches!(evidence.process, Process::Running { .. }) {
+                    blockers.push(participant.issue(RecoveryReason::ProcessUnavailable, Some(&evidence), None));
+                } else if participant.exception.is_none() {
+                    if evidence.head != participant.last {
+                        participant.last = evidence.head;
+                        participant.quiet_since = Instant::now();
+                    }
+                    let reason = if saturated {
+                        Some(RecoveryReason::PinnedQuota)
+                    } else if participant.quiet_since.elapsed() < QUIET_WINDOW {
+                        waiting = true;
+                        (Instant::now() >= deadline).then_some(RecoveryReason::TimedOut)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        blockers.push(participant.issue(reason, Some(&evidence), None));
+                    }
+                }
+            }
+            if !blockers.is_empty() {
+                return Ok(self.blocked(blockers));
+            }
+            if !waiting {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _catalog = self.catalog.lock().unwrap();
+        self.check_preparation()?;
+        let decision = Decision {
+            version: STATE_VERSION,
+            source,
+            target,
+            terminals: preparation.participants.iter().map(|participant| participant.terminal).collect(),
+            exceptions: accept,
+        };
+        store::write(&self.root, TRANSFER_FILE, &decision)?;
+        preparation.committed = true;
+        self.transferred.store(true, Release);
+        Ok(ClientResponse::Transferred { target })
+    }
+
+    fn check_preparation(&self) -> Result<()> {
+        if self.cancelled.load(Acquire) || self.stopping.load(Acquire) {
+            bail!("Runtime transfer cancelled");
+        }
+        Ok(())
+    }
+
+    fn blocked(&self, blockers: Vec<RecoveryIssue>) -> ClientResponse {
+        *self.disclosed.lock().unwrap() = blockers.clone();
+        ClientResponse::HandoverBlocked { blockers }
+    }
+}
