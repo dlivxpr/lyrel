@@ -136,6 +136,7 @@ fn original_foreground_responds_after_runtime_replacement() {
         .request(ClientRequest::Input(b"fresh\r".to_vec()))
         .unwrap();
     await_text(&mut returning, &format!("reply:{pid}:fresh"));
+    assert_eq!(returning.text().matches("original:").count(), 1);
     returning.request(ClientRequest::Shutdown).unwrap();
     target.wait();
 }
@@ -781,13 +782,14 @@ fn bundled_conpty_drains_sustained_output_and_shuts_down() {
     let state = fixture_state();
     let mut runtime = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::WriteLine("drain-done"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
+    let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::TreatControlCAsInput = $true; [Console]::WriteLine("drain-done"); $key = [Console]::ReadKey($true); if (([int] $key.KeyChar) -ne 3) { exit 19 }; [Console]::WriteLine("cancel-observed"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
     client.attach(terminal, SIZE).unwrap();
     await_text(&mut client, "drain-done");
     assert!(client.screen().unwrap().history.end > 500);
     client.request(ClientRequest::TakeControl).unwrap();
     let moment = Instant::now();
     client.request(ClientRequest::Interrupt).unwrap();
+    await_text(&mut client, "cancel-observed");
     client.request(ClientRequest::Shutdown).unwrap();
     runtime.wait();
     assert!(moment.elapsed() < Duration::from_secs(4));
