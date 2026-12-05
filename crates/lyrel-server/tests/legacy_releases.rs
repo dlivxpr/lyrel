@@ -21,6 +21,7 @@ import os, select, tty
 from pathlib import Path
 tty.setraw(0)
 pid = os.getpid()
+Path('legacy-job-pid').write_text(str(pid))
 print(f'ORIGINAL {pid}\r', flush=True)
 while op := os.read(0, 1):
     if op == b'q':
@@ -77,7 +78,7 @@ fn pane_socket(dir: &Path) -> Stream {
     }
 }
 
-fn launch_job(dir: &Path, dialect: u32) -> (u64, Stream) {
+fn launch_job(dir: &Path, dialect: u32, python: &str) -> (u64, Stream) {
     let mut stream = pane_socket(dir);
     ClientMsg::Negotiate { protocol: dialect }
         .encode(&mut stream)
@@ -96,7 +97,7 @@ fn launch_job(dir: &Path, dialect: u32) -> (u64, Stream) {
         cwd: Some(dir.to_path_buf()),
         size: SIZE,
         shell: Some(ShellSpec {
-            program: "/usr/bin/python3".into(),
+            program: python.into(),
             args: vec!["-u".into(), "-c".into(), JOB.into()],
             args_are_lyrel_defaults: false,
         }),
@@ -118,7 +119,12 @@ fn until(stream: &mut Stream, marker: &str) -> String {
     let mut text = Vec::new();
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
-        match DaemonMsg::read(stream).unwrap() {
+        match DaemonMsg::read(stream).unwrap_or_else(|error| {
+            panic!(
+                "reading original pane until {marker:?}: {error}; received {:?}",
+                String::from_utf8_lossy(&text)
+            )
+        }) {
             DaemonMsg::Output(bytes)
             | DaemonMsg::Snapshot(bytes)
             | DaemonMsg::OutputSeq { bytes, .. } => text.extend(bytes),
@@ -140,6 +146,22 @@ fn until(stream: &mut Stream, marker: &str) -> String {
         "did not receive {marker}: {:?}",
         String::from_utf8_lossy(&text)
     );
+}
+
+fn foreground_pid(receipt: &Path, deadline: Instant) -> u32 {
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(receipt)
+            && let Ok(pid) = pid.parse()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "foreground did not write its PID to {}",
+            receipt.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -211,7 +233,7 @@ impl Drop for NextRuntime {
     }
 }
 
-fn start_next_job(cli_dir: &Path, home: &Path, old_pid: &str) -> NextRuntime {
+fn start_next_job(cli_dir: &Path, home: &Path, old_pid: u32, python: &str) -> NextRuntime {
     let state = home.join("next-runtime-v1");
     let mut runtime = NextRuntime {
         process: Daemon(
@@ -249,7 +271,7 @@ fn start_next_job(cli_dir: &Path, home: &Path, old_pid: &str) -> NextRuntime {
     }
     let receipt = home.join("next-job-pid");
     let opened = Command::new(&client).arg(&state)
-        .args(["open", "/usr/bin/python3", "-c", "import os,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); print('NEXT', os.getpid(), flush=True); time.sleep(10)"])
+        .args(["open", python, "-c", "import os,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text(str(os.getpid())); print('NEXT', os.getpid(), flush=True); time.sleep(10)"])
         .arg(&receipt).output().unwrap();
     assert!(
         opened.status.success(),
@@ -257,16 +279,8 @@ fn start_next_job(cli_dir: &Path, home: &Path, old_pid: &str) -> NextRuntime {
         String::from_utf8_lossy(&opened.stderr)
     );
     let terminal = String::from_utf8(opened.stdout).unwrap();
-    let next_pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&receipt)
-            && let Ok(pid) = pid.parse::<u32>()
-        {
-            break pid;
-        }
-        assert!(Instant::now() < deadline, "Next foreground did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_ne!(next_pid.to_string(), old_pid);
+    let next_pid = foreground_pid(&receipt, deadline);
+    assert_ne!(next_pid, old_pid);
     let output = loop {
         let output = Command::new(&client)
             .arg(&state)
@@ -295,12 +309,14 @@ fn start_next_job(cli_dir: &Path, home: &Path, old_pid: &str) -> NextRuntime {
 fn released_legacy_sessions_survive_beside_next() {
     let artifact_dir = PathBuf::from(std::env::var_os("LYREL_LEGACY_RELEASES").unwrap());
     let cli = PathBuf::from(std::env::var_os("LYREL_NEXT_CLI").unwrap());
+    let python = std::env::var("LYREL_LEGACY_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
     for (tag, pane_version, control_version) in [
         ("v0.5.0", 20, 24),
         ("v0.5.2", 20, 25),
         ("v0.5.4", 21, 29),
         ("v0.5.6", 21, 32),
     ] {
+        eprintln!("{tag}: opening released Pane {pane_version}/Control {control_version}");
         let home = tempfile::tempdir().unwrap();
         let old_dir = home.path().join(".config/lyrel");
         let new_dir = home.path().join(".config/lyrel-next-v1");
@@ -335,13 +351,10 @@ fn released_legacy_sessions_survive_beside_next() {
         assert!(!old_dir.exists() && !new_dir.exists());
 
         let mut old = Daemon::start(&binary, home.path(), &old_dir);
-        let (pane, mut controller) = launch_job(&old_dir, pane_version);
-        let initial = until(&mut controller, "\r");
-        let identity = initial
-            .lines()
-            .find(|line| line.starts_with("ORIGINAL "))
-            .unwrap();
-        let pid = identity.split_whitespace().nth(1).unwrap();
+        let (pane, mut controller) = launch_job(&old_dir, pane_version, &python);
+        let pid = foreground_pid(&old_dir.join("legacy-job-pid"), Instant::now() + WAIT);
+        let identity = format!("ORIGINAL {pid}");
+        until(&mut controller, &format!("{identity}\r"));
         ClientMsg::Input(b"q".to_vec())
             .encode(&mut controller)
             .unwrap();
@@ -388,7 +401,7 @@ fn released_legacy_sessions_survive_beside_next() {
         );
         let capture: serde_json::Value = serde_json::from_slice(&capture.stdout).unwrap();
         assert_eq!(capture["role"], "observer");
-        assert!(capture["text"].as_str().unwrap().contains(identity));
+        assert!(capture["text"].as_str().unwrap().contains(&identity));
         assert!(capture["retained"]["end"].as_u64().unwrap() > 0);
         let backup = std::fs::read_dir(&new_dir)
             .unwrap()
@@ -403,7 +416,7 @@ fn released_legacy_sessions_survive_beside_next() {
             original_workspace
         );
         let mut observer = daemon.observe(pane, SIZE).unwrap();
-        until(&mut observer, identity);
+        until(&mut observer, &identity);
         ClientMsg::Input(b"x".to_vec())
             .encode(&mut observer)
             .unwrap();
@@ -439,7 +452,7 @@ fn released_legacy_sessions_survive_beside_next() {
             2
         );
 
-        let _next = start_next_job(cli.parent().unwrap(), home.path(), pid);
+        let _next = start_next_job(cli.parent().unwrap(), home.path(), pid, &python);
         ClientMsg::Input(b"y".to_vec()).encode(&mut owner).unwrap();
         until(&mut owner, &format!("INPUT {pid} 79"));
         assert!(old.0.try_wait().unwrap().is_none());
