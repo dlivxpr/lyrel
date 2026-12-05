@@ -1270,7 +1270,16 @@ const REAP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub fn stop_for_update(install_dir: &Path, replace_legacy_conpty: bool) -> Result<(), String> {
     use crate::daemon::winproc;
 
-    stop();
+    // The setup helper runs from a staging directory and can resolve a
+    // different config directory. Only stop a recorded daemon when its
+    // executable is inside the installation being replaced.
+    let installed = winproc::processes_running_from(install_dir, replace_legacy_conpty);
+    if pidfile::read()
+        .or_else(crate::daemon::singleton::holder_pid)
+        .is_some_and(|pid| installed.contains(&pid))
+    {
+        stop();
+    }
 
     let deadline = Instant::now() + UPDATE_CLEAR_TIMEOUT;
     let holdouts = winproc::processes_running_from(install_dir, replace_legacy_conpty);

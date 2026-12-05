@@ -46,10 +46,31 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+#[derive(Debug, Args)]
+pub struct LegacyArgs {
+    #[arg(long, value_name = "DIR", help = "v0.5.x configuration directory")]
+    pub legacy_dir: Option<std::path::PathBuf>,
+    #[command(subcommand)]
+    pub command: LegacyCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LegacyCmd {
+    #[command(about = "List surviving terminals")]
+    List,
+    #[command(about = "Show the retained screen of an existing terminal")]
+    Open { pane: u64 },
+    #[command(about = "Take control of an existing terminal and submit one line")]
+    TakeControl { pane: u64, line: String },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
     Ls,
+
+    #[command(about = "Observe an existing v0.5.x terminal without starting a server")]
+    Legacy(LegacyArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]
     Run(RunArgs),

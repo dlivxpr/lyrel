@@ -3841,7 +3841,7 @@ mod tests {
                 },
                 s(15),
             ),
-            (R::WriteFile { path: "/".into() }, s(30)),
+            (R::write_file("/".into()), s(30)),
             (R::CreateFileNew { path: "/".into() }, s(10)),
             (
                 R::CreateDir {

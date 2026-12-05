@@ -38,7 +38,7 @@ use crate::desktop_notification::windows_toast::ACTIVATOR;
 /// The toast/taskbar identity. Keep in sync with the `AppUserModelID` on the
 /// installer shortcuts in `.github/scripts/windows-installer.iss` — a
 /// mismatch silently splits the identity in two.
-pub const AUMID: &str = "io.github.dlivxpr.lyrel";
+pub const AUMID: &str = "io.github.dlivxpr.lyrel.next";
 
 /// How long we keep using the PowerShell identity after writing the shortcut
 /// ourselves. The shell picks a new `.lnk` up asynchronously and silently
@@ -322,12 +322,12 @@ fn programs_dir(env_var: &str) -> Option<PathBuf> {
 /// where Inno's default (non-elevated) install puts `lyrel.lnk` — so refreshing
 /// it adds no entry the uninstaller does not already know how to remove.
 fn start_menu_shortcut_path() -> Option<PathBuf> {
-    Some(programs_dir("APPDATA")?.join("lyrel.lnk"))
+    Some(programs_dir("APPDATA")?.join("Lyrel Next.lnk"))
 }
 
 /// The all-users twin an elevated install writes. Read-only for us.
 fn all_users_shortcut_path() -> Option<PathBuf> {
-    Some(programs_dir("ProgramData")?.join("lyrel.lnk"))
+    Some(programs_dir("ProgramData")?.join("Lyrel Next.lnk"))
 }
 
 #[derive(Default)]
@@ -522,7 +522,10 @@ mod tests {
         let Some(lnk) = super::start_menu_shortcut_path() else {
             return; // no APPDATA in this environment — nothing to assert
         };
-        assert_eq!(lnk.file_name().and_then(|n| n.to_str()), Some("lyrel.lnk"));
+        assert_eq!(
+            lnk.file_name().and_then(|n| n.to_str()),
+            Some("Lyrel Next.lnk")
+        );
         assert_eq!(
             lnk.parent()
                 .and_then(|p| p.file_name())

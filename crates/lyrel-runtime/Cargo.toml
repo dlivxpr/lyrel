@@ -8,7 +8,8 @@ publish = false
 anyhow.workspace = true
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
-rio-vt.workspace = true
+rio-vt = { workspace = true, features = ["graphics"] }
+rio-graphics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1.28.0", features = ["v4", "serde"] }

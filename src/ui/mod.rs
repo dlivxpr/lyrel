@@ -34,6 +34,7 @@ pub(crate) mod host_disk;
 pub(crate) mod host_metrics;
 pub(crate) mod ime;
 pub mod keymap;
+pub(crate) mod legacy_sessions;
 pub mod local_link;
 pub(crate) mod lyrel_usage;
 pub mod machine_mirror;

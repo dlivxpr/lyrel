@@ -1,8 +1,13 @@
-//! Recognize clauses that cannot be represented by the cell-only client.
+//! Inspect applied resource commands at their terminators. Rio owns decoding
+//! and placement. This scanner checks that the referenced state actually exists.
+use lyrel_wire::terminal::RecoveryReason;
+use rio_vt::crosswords::Crosswords;
+use rio_vt::event::EventListener;
+
 #[derive(Default)]
 pub(crate) struct Resources {
     scan: Scan,
-    pub(crate) missing: Option<&'static str>,
+    multipart: Option<Kitty>,
 }
 
 #[derive(Default)]
@@ -10,87 +15,184 @@ enum Scan {
     #[default]
     Ground,
     Escape,
-    Apc,
-    Dcs,
-    Osc {
-        name: [u8; 10],
-        len: usize,
+    Body {
+        kind: u8,
+        header: Vec<u8>,
+        delimiter: bool,
+        escape: bool,
+        atlas_id: u64,
     },
-    Glyph,
+}
+
+pub(crate) enum Requirement {
+    Kitty(Kitty),
+    Glyph(Option<u32>),
+    Atlas(u64),
+    Surface,
+}
+
+pub(crate) struct Kitty {
+    image_id: Option<u32>,
+    image_number: Option<u32>,
+    placement: Option<u32>,
+    show: bool,
 }
 
 impl Resources {
-    pub(crate) fn feed(&mut self, bytes: &[u8]) {
-        if self.missing.is_some() {
-            return;
-        }
-        for &byte in bytes {
-            if byte == 27 {
-                self.scan = Scan::Escape;
-                continue;
+    pub(crate) fn advance(&mut self, byte: u8, atlas_id: u64) -> Option<Requirement> {
+        match &mut self.scan {
+            Scan::Ground if byte == 27 => self.scan = Scan::Escape,
+            Scan::Escape => {
+                self.scan = match byte {
+                    b'_' | b']' | b'P' => Scan::Body {
+                        kind: byte,
+                        header: Vec::new(),
+                        delimiter: false,
+                        escape: false,
+                        atlas_id,
+                    },
+                    27 => Scan::Escape,
+                    _ => Scan::Ground,
+                };
             }
-            match &mut self.scan {
-                Scan::Ground => {}
-                Scan::Escape => {
-                    self.scan = match byte {
-                        b'_' => Scan::Apc,
-                        b'P' => Scan::Dcs,
-                        b']' => Scan::Osc {
-                            name: [0; 10],
-                            len: 0,
-                        },
-                        0x7f => Scan::Escape,
-                        _ => Scan::Ground,
-                    }
+            Scan::Body {
+                kind,
+                header,
+                delimiter,
+                escape,
+                ..
+            } => {
+                if (*escape && byte == b'\\') || (*kind == b']' && byte == 7) {
+                    let Scan::Body {
+                        kind,
+                        header,
+                        atlas_id,
+                        ..
+                    } = std::mem::take(&mut self.scan)
+                    else {
+                        unreachable!()
+                    };
+                    return self.finish(kind, &header, atlas_id);
                 }
-                Scan::Apc => match byte {
-                    b'G' => {
-                        self.missing =
-                            Some("Kitty image resources are unavailable in this client dialect");
-                        break;
-                    }
-                    b't' => {
-                        self.missing = Some("TSP surfaces are unavailable in this client dialect");
-                        break;
-                    }
-                    b'2' => self.scan = Scan::Glyph,
-                    _ => self.scan = Scan::Ground,
-                },
-                Scan::Glyph => {
-                    if byte == b'5' {
-                        self.missing =
-                            Some("terminal glyph resources are unavailable in this client dialect");
-                        break;
-                    }
+                if matches!(byte, 0x18 | 0x1a) {
                     self.scan = Scan::Ground;
-                }
-                Scan::Dcs => {
-                    if byte == b'q' {
-                        self.missing =
-                            Some("Sixel image resources are unavailable in this client dialect");
-                        break;
-                    }
-                    if !byte.is_ascii_digit() && byte != b';' {
-                        self.scan = Scan::Ground;
-                    }
-                }
-                Scan::Osc { name, len } => {
-                    if byte < 0x20 {
-                        self.scan = Scan::Ground;
-                        continue;
-                    }
-                    name[*len] = byte;
-                    *len += 1;
-                    if *len == name.len() {
-                        if name == b"1337;File=" {
-                            self.missing = Some(
-                                "iTerm image resources are unavailable in this client dialect",
-                            );
-                            break;
-                        }
-                        self.scan = Scan::Ground;
+                } else if byte == 27 {
+                    *escape = true;
+                } else {
+                    *escape = false;
+                    if !*delimiter && header.len() < 512 {
+                        header.push(byte);
+                        *delimiter = match *kind {
+                            b'_' if header.starts_with(b"G") => byte == b';',
+                            b'_' => header.iter().filter(|&&b| b == b';').count() >= 10,
+                            b']' => header.len() >= 10,
+                            b'P' => byte.is_ascii_alphabetic(),
+                            _ => true,
+                        };
                     }
                 }
+            }
+            Scan::Ground => {}
+        }
+        None
+    }
+
+    fn finish(&mut self, kind: u8, header: &[u8], atlas_id: u64) -> Option<Requirement> {
+        match (kind, header.first()) {
+            (b'_', Some(b'G')) => {
+                let header =
+                    std::str::from_utf8(header.strip_prefix(b"G")?.strip_suffix(b";")?).ok()?;
+                let mut fields = header.split(',').filter_map(|field| field.split_once('='));
+                let mut action = "t";
+                let mut more = false;
+                let mut command = Kitty {
+                    image_id: None,
+                    image_number: None,
+                    placement: None,
+                    show: false,
+                };
+                for (field, value) in &mut fields {
+                    match field {
+                        "a" => action = value,
+                        "m" => more = value == "1",
+                        "i" => command.image_id = value.parse().ok(),
+                        "I" => command.image_number = value.parse().ok(),
+                        "p" => command.placement = value.parse().ok().filter(|&id| id != 0),
+                        _ => {}
+                    }
+                }
+                if !matches!(action, "T" | "t" | "p") {
+                    return None;
+                }
+                command.show = matches!(action, "T" | "p");
+                let command = self.multipart.take().unwrap_or(command);
+                if more {
+                    self.multipart = Some(command);
+                    return None;
+                }
+                Some(Requirement::Kitty(command))
+            }
+            (b'_', Some(b't')) => Some(Requirement::Surface),
+            (b'_', Some(b'2')) if header.starts_with(b"25") => {
+                if header.starts_with(b"25a1;r;") {
+                    let header = std::str::from_utf8(header).ok()?;
+                    let cp = header
+                        .split(';')
+                        .find_map(|s| s.strip_prefix("cp="))
+                        .and_then(|cp| u32::from_str_radix(cp, 16).ok());
+                    Some(Requirement::Glyph(cp))
+                } else if !header.starts_with(b"25a1;") {
+                    Some(Requirement::Glyph(None))
+                } else {
+                    None
+                }
+            }
+            (b']', _) if header.starts_with(b"1337;File=") => Some(Requirement::Atlas(atlas_id)),
+            (b'P', _) if header.ends_with(b"q") => Some(Requirement::Atlas(atlas_id)),
+            _ => None,
+        }
+    }
+}
+
+impl Requirement {
+    pub(crate) fn missing(
+        self,
+        terminal: &Crosswords<impl EventListener>,
+    ) -> Option<RecoveryReason> {
+        let graphics = &terminal.graphics;
+        match self {
+            Self::Surface => Some(RecoveryReason::MissingSurface),
+            Self::Glyph(cp) => (!cp.is_some_and(|cp| {
+                terminal
+                    .glyph_registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.contains(cp))
+            }))
+            .then_some(RecoveryReason::MissingBlob),
+            Self::Atlas(before) => {
+                (graphics.last_id <= before).then_some(RecoveryReason::MissingGraphic)
+            }
+            Self::Kitty(command) => {
+                let id = command.image_id.or_else(|| {
+                    command
+                        .image_number
+                        .and_then(|number| graphics.kitty_image_numbers.get(&number).copied())
+                });
+                if let Some(id) = id {
+                    if !graphics.kitty_images.contains_key(&id) {
+                        return Some(RecoveryReason::MissingGraphic);
+                    }
+                    if command.show
+                        && let Some(place) = command.placement
+                        && !graphics.kitty_placements.contains_key(&(id, place))
+                        && !graphics.kitty_virtual_placements.contains_key(&(id, place))
+                    {
+                        return Some(RecoveryReason::MissingSurface);
+                    }
+                } else if command.show {
+                    return Some(RecoveryReason::MissingGraphic);
+                }
+                None
             }
         }
     }

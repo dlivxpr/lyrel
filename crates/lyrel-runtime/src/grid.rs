@@ -1,7 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use lyrel_wire::terminal::{Color, Cursor, HistoryRange, Row, Size, Style, StyleRun};
+use lyrel_wire::holder::CHECKPOINT_BYTES;
+use lyrel_wire::terminal::{
+    Color, Cursor, GlyphColors, GlyphLayout, HistoryRange, Placement, RecoveryReason,
+    ResourceContent, ResourceId, Row, Size, Style, StyleRun, ViewportResources,
+};
+use rio_graphics::glyph::glyph_registry::StoredPayload;
+use rio_graphics::{ColorType, GraphicData, atlas_image_key};
 use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions;
@@ -23,14 +31,24 @@ impl Dimensions for DimensionsOf {
     fn columns(&self) -> usize {
         self.0.cols.into()
     }
+    fn square_width(&self) -> f32 {
+        8.0
+    }
+    fn square_height(&self) -> f32 {
+        16.0
+    }
 }
 
 #[derive(Clone, Default)]
-struct Replies(Arc<Mutex<Vec<Vec<u8>>>>);
+struct Replies(Arc<Mutex<Vec<Vec<u8>>>>, Arc<Mutex<Vec<UpdateQueues>>>);
 
 impl EventListener for Replies {
     fn send_event(&self, event: RioEvent, _: WindowId) {
         let reply = match event {
+            RioEvent::UpdateGraphics { queues, .. } => {
+                self.1.lock().unwrap().push(queues);
+                return;
+            }
             RioEvent::PtyWrite(_, text) => text,
             RioEvent::ColorRequest(_, color, format) => {
                 let rgb = if color == 257 {
@@ -54,21 +72,29 @@ pub(crate) struct Grid {
     terminal: Crosswords<Replies>,
     processor: Processor,
     replies: Replies,
+    scanner: crate::resources::Resources,
+    atlas: BTreeMap<u64, GraphicData>,
+    pub(crate) missing: Option<RecoveryReason>,
     pub(crate) size: Size,
 }
 
 impl Grid {
     pub(crate) fn new(size: Size) -> Self {
         let replies = Replies::default();
+        let mut terminal = Crosswords::new(
+            DimensionsOf(size),
+            CursorShape::Block,
+            replies.clone(),
+            WindowId::from(0),
+            0,
+            2048,
+        );
+        terminal.graphics.total_limit = CHECKPOINT_BYTES;
         Self {
-            terminal: Crosswords::new(
-                DimensionsOf(size),
-                CursorShape::Block,
-                replies.clone(),
-                WindowId::from(0),
-                0,
-                2048,
-            ),
+            terminal,
+            scanner: Default::default(),
+            atlas: BTreeMap::new(),
+            missing: None,
             processor: Processor::default(),
             replies,
             size,
@@ -77,21 +103,26 @@ impl Grid {
 
     pub(crate) fn resize(&mut self, size: Size) {
         self.terminal.resize(DimensionsOf(size));
+        self.collect_graphics();
         self.size = size;
     }
 
     pub(crate) fn feed(&mut self, offset: u64, bytes: &[u8], reply: bool) -> Vec<(u64, Vec<u8>)> {
-        if !reply {
-            self.processor.advance(&mut self.terminal, bytes);
-            self.replies.0.lock().unwrap().clear();
-            return Vec::new();
-        }
-        // Observe emissions on the exact byte that completed the query,
-        // independent of stream reads and Runtime generations.
         let mut responses = Vec::new();
-        for (index, byte) in bytes.iter().enumerate() {
-            self.processor
-                .advance(&mut self.terminal, std::slice::from_ref(byte));
+        let mut begin = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let resource = self.scanner.advance(byte, self.terminal.graphics.last_id);
+            if reply || resource.is_some() {
+                self.processor
+                    .advance(&mut self.terminal, &bytes[begin..=index]);
+                begin = index + 1;
+            }
+            if let Some(resource) = resource {
+                self.missing = self.missing.or_else(|| resource.missing(&self.terminal));
+            }
+            if !reply {
+                continue;
+            }
             let mut replies = self.replies.0.lock().unwrap();
             if !replies.is_empty() {
                 responses.push((
@@ -100,7 +131,139 @@ impl Grid {
                 ));
             }
         }
+        if !reply {
+            self.processor.advance(&mut self.terminal, &bytes[begin..]);
+            self.replies.0.lock().unwrap().clear();
+        }
+        self.collect_graphics();
         responses
+    }
+
+    fn collect_graphics(&mut self) {
+        let queues = std::mem::take(&mut *self.replies.1.lock().unwrap());
+        for queued in queues
+            .into_iter()
+            .chain(self.terminal.graphics_take_queues())
+        {
+            for key in queued.remove_queue {
+                self.atlas.remove(&key);
+            }
+            for image in queued.pending {
+                let key = atlas_image_key(image.id.get());
+                if self.terminal.graphics.atlas_key_refs.contains_key(&key) {
+                    self.atlas.insert(key, image);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn viewport_resources(&self, viewport: Size, rows: &[Row]) -> ViewportResources {
+        let graphics = &self.terminal.graphics;
+        let start = self.history().end as i64;
+        let end = start + i64::from(viewport.rows.min(self.size.rows));
+        let columns = usize::from(viewport.cols.min(self.size.cols));
+        let visible = |row: i64, col: usize, height: u32| {
+            row < end && row + i64::from(height) > start && col < columns
+        };
+        let mut placements: Vec<_> = graphics
+            .kitty_placements
+            .values()
+            .filter(|p| visible(p.dest_row, p.dest_col, p.rows))
+            .map(|p| Placement {
+                graphic: ResourceId::Kitty(p.image_id),
+                id: p.placement_id,
+                row: p.dest_row,
+                column: p.dest_col,
+                columns: p.columns,
+                rows: p.rows,
+                source: [p.source_x, p.source_y, p.source_width, p.source_height],
+                pixel_offset: [p.cell_x_offset, p.cell_y_offset],
+                z: p.z_index,
+            })
+            .collect();
+        placements.extend(
+            graphics
+                .atlas_placements
+                .iter()
+                .filter(|p| visible(p.abs_row, p.col, p.rows as u32))
+                .map(|p| Placement {
+                    graphic: ResourceId::Atlas(p.image_key),
+                    id: 0,
+                    row: p.abs_row,
+                    column: p.col,
+                    columns: p.columns as u32,
+                    rows: p.rows as u32,
+                    source: [p.src_x, p.src_y, p.src_width, p.src_height],
+                    pixel_offset: [0; 2],
+                    z: 0,
+                }),
+        );
+        placements.sort_by_key(|p| (p.z, p.row, p.column, p.graphic, p.id));
+        let glyphs = self
+            .terminal
+            .glyph_registry
+            .as_ref()
+            .map_or_else(Vec::new, |registry| {
+                rows.iter()
+                    .flat_map(|row| row.runs.iter())
+                    .flat_map(|run| run.cells.iter())
+                    .flat_map(|cell| cell.chars())
+                    .map(u32::from)
+                    .filter(|cp| registry.contains(*cp))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            });
+        ViewportResources { placements, glyphs }
+    }
+
+    pub(crate) fn resource(&self, id: ResourceId) -> Option<ResourceContent> {
+        let image = match id {
+            ResourceId::Kitty(id) => &self.terminal.graphics.get_kitty_image(id)?.data,
+            ResourceId::Atlas(key) => self.atlas.get(&key)?,
+            ResourceId::Glyph(cp) => {
+                let glyph = self.terminal.glyph_registry.as_ref()?.get(cp)?;
+                let (outlines, colors) = match &*glyph.payload {
+                    StoredPayload::Glyf { glyf } => (vec![glyf.clone()], None),
+                    StoredPayload::ColrV0 { glyphs, colr, cpal }
+                    | StoredPayload::ColrV1 { glyphs, colr, cpal } => (
+                        glyphs.clone(),
+                        Some(GlyphColors {
+                            version: u8::from(matches!(
+                                &*glyph.payload,
+                                StoredPayload::ColrV1 { .. }
+                            )),
+                            colr: colr.clone(),
+                            cpal: cpal.clone(),
+                        }),
+                    ),
+                };
+                return Some(ResourceContent::Glyph {
+                    units_per_em: glyph.upm,
+                    width: glyph.width,
+                    layout: GlyphLayout {
+                        advance: glyph.layout.aw,
+                        height: glyph.layout.lh,
+                        ymin: glyph.layout.ymin,
+                        size: glyph.layout.size as u8,
+                        align_horizontal: glyph.layout.align_h as u8,
+                        align_vertical: glyph.layout.align_v as u8,
+                        padding: glyph.layout.pad.map(f32::to_bits),
+                    },
+                    outlines,
+                    colors,
+                });
+            }
+        };
+        Some(ResourceContent::Pixels {
+            width: image.width,
+            height: image.height,
+            channels: match image.color_type {
+                ColorType::Rgb => 3,
+                ColorType::Rgba => 4,
+            },
+            bytes: image.pixels.clone(),
+        })
     }
 
     pub(crate) fn history(&self) -> HistoryRange {

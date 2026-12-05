@@ -45,6 +45,8 @@ Download a stable build and its `checksums.txt` from [GitHub Releases](https://g
 | **Windows** (x86_64) | `…-setup.exe` or portable ZIP | Unsigned. The side-panel browser and draw.io require the system WebView2 Runtime. |
 | **Linux** | `lyrel-server` / `lyrel` CLI | Headless only. Linux can host remote workspaces over SSH; there is no desktop GUI. |
 
+**Upgrading from v0.5.x on Windows.** The in-app update and installer replacement stop the legacy daemon and end its running terminals. To keep a job running, extract the portable ZIP to a separate folder or run `setup.exe /SIDE-BY-SIDE=1`. Keep the old copy installed. In Next, use **File → Legacy sessions** to see a surviving terminal, then choose **Take control** to type in it. For a legacy installation using its own `data` folder, set `LYREL_LEGACY_DIR` to that folder before launching Next.
+
 See the [installation guide](https://dlivxpr.github.io/lyrel/en/getting-started/installation/) for setup and permissions, or [build Lyrel from source](https://dlivxpr.github.io/lyrel/en/developers/building/).
 
 ## Supported coding agents

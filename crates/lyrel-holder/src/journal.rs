@@ -14,7 +14,7 @@ pub(crate) struct Journal {
     pub(crate) size: Size,
     used: usize,
     limit: usize,
-    pub(crate) pinned: bool,
+    pub(crate) pinned: Option<Position>,
 }
 
 impl Journal {
@@ -27,12 +27,23 @@ impl Journal {
             size,
             used: 0,
             limit,
-            pinned: false,
+            pinned: None,
         }
     }
 
-    pub(crate) fn room(&self, len: usize) -> bool {
-        !self.pinned || self.used.saturating_add(len) <= self.limit
+    pub(crate) fn room(&mut self, len: usize) -> bool {
+        let Some(pin) = self.pinned else { return true };
+        while self.used.saturating_add(len) > self.limit && !self.records.is_empty() {
+            let next = self
+                .records
+                .get(1)
+                .map_or(self.head, |(position, _)| *position);
+            if !pin.covers(next) {
+                break;
+            }
+            self.evict_first();
+        }
+        self.used.saturating_add(len) <= self.limit
     }
 
     pub(crate) fn output(&mut self, data: &[u8]) {
@@ -48,7 +59,7 @@ impl Journal {
         );
     }
 
-    pub(crate) fn can_resize(&self) -> bool {
+    pub(crate) fn can_resize(&mut self) -> bool {
         self.room(RESIZE_COST)
     }
 
@@ -71,18 +82,22 @@ impl Journal {
         self.used += cost;
         self.records.push_back((start, event));
         while self.used > self.limit {
-            let (start, removed) = self.records.pop_front().unwrap();
-            self.first = start;
-            match removed {
-                Event::Output { bytes, .. } => {
-                    self.used -= bytes.len();
-                    self.first.next_needed += bytes.len() as u64;
-                }
-                Event::Resize { serial, size, .. } => {
-                    self.used -= RESIZE_COST;
-                    self.first.last_resize = serial;
-                    self.first_size = size;
-                }
+            self.evict_first();
+        }
+    }
+
+    fn evict_first(&mut self) {
+        let (start, removed) = self.records.pop_front().unwrap();
+        self.first = start;
+        match removed {
+            Event::Output { bytes, .. } => {
+                self.used -= bytes.len();
+                self.first.next_needed += bytes.len() as u64;
+            }
+            Event::Resize { serial, size, .. } => {
+                self.used -= RESIZE_COST;
+                self.first.last_resize = serial;
+                self.first_size = size;
             }
         }
     }

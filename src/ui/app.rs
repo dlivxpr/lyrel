@@ -5636,6 +5636,7 @@ impl LyrelApp {
         self.bump_command_frecency(&kind, cx);
         match kind {
             NewTab => self.new_tab(window, cx),
+            OpenLegacySessions => crate::ui::legacy_sessions::open(cx),
             NewWorkspace => self.open_workspace_form(window, cx),
             NewWindow => self.new_window(cx),
             OpenWorkspacePicker => self.open_switcher(window, cx),
