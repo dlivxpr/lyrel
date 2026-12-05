@@ -172,6 +172,9 @@ impl Local {
         local.entry.pid = match local.process {
             Process::Running { pid } | Process::Exited { pid, .. } => pid,
             Process::HolderLost { .. } => bail!("Holder exited during launch"),
+            Process::SshConnected | Process::SshDisconnected { .. } => {
+                bail!("Holder returned an SSH channel status")
+            }
         };
         Ok(local)
     }
@@ -370,11 +373,12 @@ impl Local {
                     if let Some(resume) = &mut self.resume
                         && self.recovering_to.is_none()
                     {
-                        let pid = match self.process {
-                            Process::Running { pid } | Process::Exited { pid, .. } => pid,
-                            Process::HolderLost { last_pid } => last_pid,
-                        };
-                        resume.feed(&bytes[skip..], pid);
+                        if let Process::Running { pid }
+                        | Process::Exited { pid, .. }
+                        | Process::HolderLost { last_pid: pid } = self.process
+                        {
+                            resume.feed(&bytes[skip..], pid);
+                        }
                     }
                     self.pending
                         .extend(self.grid.feed(*start + skip as u64, &bytes[skip..], true));

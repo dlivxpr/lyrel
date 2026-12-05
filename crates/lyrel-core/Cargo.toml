@@ -13,6 +13,7 @@ publish = false
 # these dependencies.
 [dependencies]
 lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-sftp = { path = "../lyrel-sftp" }
 anyhow.workspace = true
 log.workspace = true
 serde = { workspace = true }
