@@ -202,6 +202,7 @@ fn native_ssh_recovery_child(cx: &mut TestAppContext) {
         match settled {
             PaneSlot::Ready(_) => true,
             PaneSlot::Connecting(pending) => pending.read(cx).is_failed(),
+            PaneSlot::Next(_) => panic!("legacy SSH restore must preserve the pane dialect"),
         }
     });
     if missing {
