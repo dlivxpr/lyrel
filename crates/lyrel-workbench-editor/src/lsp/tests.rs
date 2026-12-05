@@ -2414,23 +2414,24 @@ fn auto_save_saves_persisted_file_skips_untitled_and_skips_disk_conflict(cx: &mu
             });
             let indent = lyrel_document::text::detect_indent("", "rust");
             let (p_id, u_id, c_id) = panel.update(cx, |panel, cx| {
-                let p_id = panel.buffers.create(
-                    host.clone(),
-                    persisted_path.clone(),
-                    None,
-                    BufferKind::Text,
-                    "fn old() {}\n".to_string(),
-                    lyrel_document::text::TextFormat::default(),
-                    lyrel_document::text::EditorConfig::default(),
-                    indent,
-                    persisted_mtime,
-                    window,
-                    cx,
-                    |p: &mut EditorPanelState| &mut p.buffers,
-                    |p: &mut EditorPanelState, id, cx| {
-                        p.schedule_auto_save(id, cx);
-                    },
-                );
+                let p_id = panel
+                    .buffers
+                    .install(
+                        host.clone(),
+                        crate::code_editor::buffers::Loaded::Text {
+                            path: persisted_path.clone(),
+                            text: "fn old() {}\n".to_string(),
+                            format: Default::default(),
+                            config: Default::default(),
+                            mtime: persisted_mtime,
+                            version: lyrel_core::host::DocumentVersion::of_bytes(b"fn old() {}\n"),
+                        },
+                        window,
+                        cx,
+                        |p: &mut EditorPanelState| &mut p.buffers,
+                        |p: &mut EditorPanelState, id, cx| p.schedule_auto_save(id, cx),
+                    )
+                    .0;
                 let u_id = panel.buffers.create(
                     host.clone(),
                     PathBuf::new(),
@@ -2467,7 +2468,7 @@ fn auto_save_saves_persisted_file_skips_untitled_and_skips_disk_conflict(cx: &mu
                 );
                 // Mark conflict.rs as having an unresolved external disk conflict.
                 panel.buffers.get_mut(c_id).unwrap().conflict =
-                    Some(DiskConflict::Changed(conflict_mtime));
+                    Some(DiskConflict::Changed(conflict_mtime, None));
                 (p_id, u_id, c_id)
             });
             (panel, p_id, u_id, c_id)
@@ -2549,7 +2550,7 @@ fn auto_save_saves_persisted_file_skips_untitled_and_skips_disk_conflict(cx: &mu
 fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
     cx: &mut TestAppContext,
 ) {
-    use crate::code_editor::{BufferKind, EditorPanelState};
+    use crate::code_editor::EditorPanelState;
     lyrel_ui_base::config::pin_test_config_dir();
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -2584,25 +2585,25 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
                 p.set_format_on_save_timeout(Duration::from_secs(5));
                 p
             });
-            let indent = lyrel_document::text::detect_indent("fn a(){}\n", "rust");
             let id = panel.update(cx, |panel, cx| {
-                let id = panel.buffers.create(
-                    host.clone(),
-                    file.clone(),
-                    None,
-                    BufferKind::Text,
-                    "fn a(){}\n".to_string(),
-                    lyrel_document::text::TextFormat::default(),
-                    lyrel_document::text::EditorConfig::default(),
-                    indent,
-                    mtime,
-                    window,
-                    cx,
-                    |p: &mut EditorPanelState| &mut p.buffers,
-                    |p: &mut EditorPanelState, id, cx| {
-                        p.schedule_auto_save(id, cx);
-                    },
-                );
+                let id = panel
+                    .buffers
+                    .install(
+                        host.clone(),
+                        crate::code_editor::buffers::Loaded::Text {
+                            path: file.clone(),
+                            text: "fn a(){}\n".to_string(),
+                            format: Default::default(),
+                            config: Default::default(),
+                            mtime,
+                            version: lyrel_core::host::DocumentVersion::of_bytes(b"fn a(){}\n"),
+                        },
+                        window,
+                        cx,
+                        |p: &mut EditorPanelState| &mut p.buffers,
+                        |p: &mut EditorPanelState, id, cx| p.schedule_auto_save(id, cx),
+                    )
+                    .0;
                 panel.lsp_sync_buffers(cx);
                 id
             });

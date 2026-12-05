@@ -409,9 +409,13 @@ fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut T
     b_cx.update(|window, cx| window.click("editor-strip-row-0", cx));
     wait_until(&mut b_cx, |_| block_count(b_workspace) == 1);
     b_cx.update(|window, cx| window.press("secondary-s", cx));
-    wait_until(&mut b_cx, |_| {
-        std::fs::read(&remote_file).unwrap() == b"BCbase\n"
+    wait_until(&mut b_cx, |vcx| {
+        b.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .is_some_and(|file| !file.dirty && !file.saving)
+        })
     });
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"BCbase\n");
     assert_eq!(git(&["show", ":shared.txt"]), b"staged\n");
     assert_eq!(std::fs::read(&local_file).unwrap(), b"local\n");
 
@@ -1403,7 +1407,7 @@ fn external_writes_scenario(cx: &mut TestAppContext, markdown: bool) {
     });
     app.read_with(&vcx, |app, cx| {
         let file = app.active_buffer(cx).unwrap();
-        assert!(matches!(file.conflict, Some(DiskConflict::Changed(_))));
+        assert!(matches!(file.conflict, Some(DiskConflict::Changed(..))));
         assert_eq!(file.input.text().unwrap().read(cx).text().to_string(), text);
         assert!(app.editor.read(cx).is_dirty(HostId::LOCAL, &file.path));
     });
@@ -1546,7 +1550,7 @@ fn text_reload_keeps_a_local_edit_made_during_the_read(cx: &mut TestAppContext) 
         app.read_with(vcx, |app, cx| {
             matches!(
                 app.active_buffer(cx).unwrap().conflict,
-                Some(DiskConflict::Changed(_))
+                Some(DiskConflict::Changed(..))
             )
         })
     });

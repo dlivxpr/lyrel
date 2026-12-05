@@ -666,6 +666,9 @@ impl LyrelApp {
         let Some(input) = self.editor.read(cx).active_editor_input(tab, code) else {
             return false;
         };
+        if !input.is_text() {
+            return false;
+        }
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         handle.dispatch_action(action, window, cx);
