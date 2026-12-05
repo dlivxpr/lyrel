@@ -46,6 +46,8 @@ Shell 与窗格由后台 **Session Daemon** 持有，而不是窗口本身。GUI
 | **Windows**（x86_64） | `…-setup.exe` / 便携 `….zip` | 当前未签名；侧面板浏览器与 draw.io 需系统 WebView2 Runtime |
 | **Linux** | `lyrel-server` / `lyrel` CLI | 不提供桌面 GUI；支持作为 headless 后台服务与 SSH 远程工作区目标 |
 
+**在 Windows 上从 v0.5.x 升级。** 应用内更新和覆盖安装会停止旧版后台服务，结束正在运行的终端进程。若要让任务继续运行，请将便携 ZIP 解压到单独目录，或运行 `setup.exe /SIDE-BY-SIDE=1`，同时保留旧版。打开 Next 后，从 **文件 → 存量会话** 查看仍在运行的终端，再选择 **接管输入**。旧版若使用自己的 `data` 文件夹，请在启动 Next 前将 `LYREL_LEGACY_DIR` 指向该文件夹。
+
 完整安装步骤、权限说明与源码构建指南见[**安装文档**](https://dlivxpr.github.io/lyrel/getting-started/installation/)和[**构建与开发**](https://dlivxpr.github.io/lyrel/developers/building/)。
 
 ## 支持的编程 Agent

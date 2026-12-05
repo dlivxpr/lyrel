@@ -312,7 +312,7 @@ impl OwnedWorkspace {
         let reply = self
             .host
             .client()
-            .call(ControlRequest::WorkspaceTree { workspace: self.id })
+            .call(ControlRequest::workspace_tree(self.id))
             .unwrap();
         let ReplyOk::WorkspaceTree(tree) = reply else {
             panic!("missing remote workspace tree");

@@ -193,6 +193,22 @@ jobs:
         shell: pwsh
         run: '& ./.github/scripts/verify-windows-package.ps1 "x86_64"'
 
+      - name: Verify released Windows installer and portable update routes
+        working-directory: lyrel
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem -LiteralPath dist -Filter '*-setup.exe')
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter '*.zip')
+          if ($setup.Count -ne 1 -or $zip.Count -ne 1) { throw 'Expected one candidate Setup and ZIP' }
+          & ./.github/scripts/verify-legacy-windows-install.ps1 -CandidateSetup $setup[0].FullName -CandidateZip $zip[0].FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'legacy-windows-602')
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: legacy-windows-install-evidence
+          path: ${{ runner.temp }}/legacy-windows-602/
+          if-no-files-found: warn
+
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64

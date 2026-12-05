@@ -1677,7 +1677,7 @@ fn claim_blocking(
     if matches!(claim, Claim::IfFree)
         && let Ok(workspace) = key.parse::<WorkspaceId>()
         && let Ok(ReplyOk::WorkspaceTree(tree)) =
-            client.call(ControlRequest::WorkspaceTree { workspace })
+            client.call(ControlRequest::workspace_tree(workspace))
         && let Some(holder) = tree.attachment
         && !holder.hostname.is_empty()
         && holder.hostname != remote_connect::client_hostname()

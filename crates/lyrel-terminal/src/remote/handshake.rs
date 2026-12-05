@@ -364,6 +364,41 @@ impl PaneHandshake {
         Ok(term)
     }
 
+    /// Open an existing v0.5.x pane on its original daemon. No route here
+    /// resolves the Next server or permits spawning a pane.
+    pub fn open_legacy(
+        daemon: &lyrel_core::client::legacy::LegacyDaemon,
+        pane_id: u64,
+        controller: bool,
+    ) -> anyhow::Result<RemoteTerminal> {
+        let size = TermSize::new(80, 24);
+        let win = win_size(size, 0, 0);
+        let mut stream = if controller {
+            daemon.take_control(pane_id, win)?
+        } else {
+            daemon.observe(pane_id, win)?
+        };
+        let images = crate::images::ImageStore::new();
+        let buffered = attach_reply_prefix_with_images(
+            &mut stream,
+            pane_id,
+            std::time::Duration::from_secs(3),
+            &images,
+        )?;
+        let version = daemon.version();
+        let pty = PtySource::for_handshake(&PaneRoute::Local, Some(version));
+        RemoteTerminal::from_stream_with_replay(
+            stream,
+            size,
+            buffered,
+            pty,
+            true,
+            images,
+            Some(version.clone()),
+            Some(!controller),
+        )
+    }
+
     /// Attach to an existing pane as a read-only observer, optionally
     /// presenting a batched attach ticket and requesting bounded sequence
     /// catch-up from `since_seq` (#569).

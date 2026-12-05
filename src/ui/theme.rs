@@ -37,6 +37,10 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::action(t(L10nKey::AppMenuNewTab), NewTab),
             MenuItem::action(t(L10nKey::AppMenuNewWorkspace), NewWorkspace),
             MenuItem::action(t(L10nKey::AppMenuNewWorktreeTab), NewWorktreeTab),
+            MenuItem::action(
+                crate::ui::legacy_sessions::menu_name(),
+                crate::ui::legacy_sessions::OpenLegacySessions,
+            ),
             MenuItem::separator(),
             // SSH is one of the reasons to pick lyrel and it had no entry in the
             // menu bar at all — the only routes were ⌘P and Settings, both of

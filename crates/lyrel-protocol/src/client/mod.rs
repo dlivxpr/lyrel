@@ -1,4 +1,5 @@
 mod control;
+pub mod legacy;
 mod pane;
 
 pub use control::{ControlClient, ControlEvents};

@@ -270,6 +270,7 @@ impl FrameReader {
             agent_session,
             progress,
             awaiting_replay,
+            legacy_replay,
             exited: exited_flag,
             child_exited,
             zle_reading,
@@ -291,6 +292,9 @@ impl FrameReader {
             resize_reconciler,
         } = signals;
         let mut awaiting_replay = awaiting_replay;
+        let owns_queries = || legacy_replay.is_none() || controlling.load(Ordering::Acquire);
+        let mut have_legacy_size = false;
+        let mut legacy_bytes = 0u64;
         proxy.parse_state.presentation.lock().unwrap().cursor = None;
         color_scheme_updates.store(false, Ordering::Relaxed);
         let trace = std::env::var("LYREL_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -574,6 +578,28 @@ impl FrameReader {
                         break 'main;
                     }
                 };
+                if let Some(range) = &legacy_replay {
+                    match &msg {
+                        DaemonMsg::Size(_) => have_legacy_size = true,
+                        DaemonMsg::Snapshot(bytes) if have_legacy_size => {
+                            legacy_bytes = legacy_bytes.saturating_add(bytes.len() as u64);
+                            *range.lock().unwrap() =
+                                super::LegacyReplayRange::Relative(legacy_bytes);
+                        }
+                        DaemonMsg::ViewportCheckpoint(cp) => {
+                            *range.lock().unwrap() = super::LegacyReplayRange::Sequence {
+                                first: cp.oldest_seq,
+                                end: cp.checkpoint_seq,
+                            };
+                        }
+                        DaemonMsg::Agent(_)
+                        | DaemonMsg::AgentStatus(_)
+                        | DaemonMsg::ProgramNote(_)
+                        | DaemonMsg::ClipboardWrite(_)
+                        | DaemonMsg::Graphics(_) => continue,
+                        _ => (),
+                    }
+                }
                 // Once per replay (a modes Snapshot, then one per
                 // ring segment), at the first frame past the ring —
                 // not when what was read runs out: an 8 MiB ring
@@ -806,7 +832,7 @@ impl FrameReader {
                         // was detached, so say what it is now.
                         crate::color_scheme::fold(&mut modes, &bytes, &color_scheme_updates);
                         modes.take_color_scheme_queries();
-                        report_scheme = true;
+                        report_scheme = legacy_replay.is_none();
                         proxy.send(PaneEvent::Wakeup);
                     }
                     DaemonMsg::ViewportCheckpoint(cp) => {
@@ -944,7 +970,7 @@ impl FrameReader {
                                 .invalidate_reading();
                         }
                         proxy.parse_state.replaying.store(false, Ordering::Relaxed);
-                        report_scheme = true;
+                        report_scheme = legacy_replay.is_none();
                         proxy.send(PaneEvent::Wakeup);
 
                         if cp.has_history && cp.viewport_start_seq > cp.oldest_seq {
@@ -1146,7 +1172,8 @@ impl FrameReader {
                         if std::mem::take(&mut report_scheme) && modes.is_on(COLOR_SCHEME_UPDATES) {
                             proxy.send(crate::color_scheme::query_reply());
                         }
-                        for _ in 0..modes.take_color_scheme_queries() {
+                        let queries = modes.take_color_scheme_queries();
+                        for _ in 0..if owns_queries() { queries } else { 0 } {
                             proxy.send(crate::color_scheme::query_reply());
                         }
                         out_batch.extend_from_slice(&bytes);
@@ -1250,6 +1277,9 @@ impl FrameReader {
                         controlling: is_ctrl,
                         epoch: _,
                     } => {
+                        if legacy_replay.is_some() {
+                            flush_batch!();
+                        }
                         controlling.store(is_ctrl, Ordering::Release);
                         proxy.send(PaneEvent::Wakeup);
                     }
@@ -1282,7 +1312,8 @@ impl FrameReader {
                         if std::mem::take(&mut report_scheme) && modes.is_on(COLOR_SCHEME_UPDATES) {
                             proxy.send(crate::color_scheme::query_reply());
                         }
-                        for _ in 0..modes.take_color_scheme_queries() {
+                        let queries = modes.take_color_scheme_queries();
+                        for _ in 0..if owns_queries() { queries } else { 0 } {
                             proxy.send(crate::color_scheme::query_reply());
                         }
                         out_batch.extend_from_slice(&bytes);

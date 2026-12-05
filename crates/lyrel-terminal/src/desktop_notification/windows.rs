@@ -24,7 +24,7 @@ use crate::aumid::AUMID;
 use lyrel_ui_base::notification_bridge::TerminalHostEvent;
 
 // Keep in sync with windows-installer.iss. Distinct from the install AppId.
-pub const ACTIVATOR: GUID = GUID::from_u128(0x60ef7707_8f84_4911_9443_a7c8053aa5cf);
+pub const ACTIVATOR: GUID = GUID::from_u128(0xe86b3f01_530c_4b00_90b8_41f99b69e6e7);
 
 #[cfg(not(test))]
 struct Toast {

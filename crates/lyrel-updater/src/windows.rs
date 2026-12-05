@@ -871,7 +871,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
     }
 
     log_line(&plan.log, "running the lyrel Windows installer");
-    let status = match run_installer(&plan.installer, &plan.log) {
+    let status = match run_installer(&plan.installer, &plan.log, &plan.install_dir, completion) {
         Ok(status) => status,
         Err(error) => {
             return recover_from_failed_update(plan, error, completion);
@@ -2396,9 +2396,24 @@ fn verify_archive(archive: &Path, checksums: &Path, asset_name: &str) -> Result<
         .map_err(|error| error.to_string())
 }
 
-fn run_installer(installer: &Path, log: &Path) -> Result<ExitStatus, String> {
-    Command::new(installer)
-        .args(installer_arguments(log))
+fn run_installer(
+    installer: &Path,
+    log: &Path,
+    install_dir: &Path,
+    completion: Completion,
+) -> Result<ExitStatus, String> {
+    let mut command = Command::new(installer);
+    command.args(installer_arguments(log));
+    if completion == Completion::ReportToWatcher {
+        command.arg("/ALLUSERS");
+    }
+    if install_dir.join(".lyrel-side-by-side").is_file() {
+        command.arg("/SIDE-BY-SIDE=1");
+    }
+    let mut directory = OsString::from("/DIR=");
+    directory.push(install_dir);
+    command
+        .arg(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

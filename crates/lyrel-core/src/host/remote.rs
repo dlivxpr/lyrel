@@ -582,7 +582,7 @@ impl Host for RemoteHost {
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
         match self
             .client
-            .call_with_blob(ControlRequest::WriteFile { path: wire_path(p) }, bytes)?
+            .call_with_blob(ControlRequest::write_file(wire_path(p)), bytes)?
         {
             ReplyOk::Meta(m) => Ok(m),
             other => Err(wrong_shape("the written file's metadata", &other)),
@@ -606,13 +606,10 @@ impl Host for RemoteHost {
             ));
         }
         match self.client.call_with_blob(
-            ControlRequest::WriteDocument {
-                path: wire_path(p),
-                baseline,
-            },
+            ControlRequest::write_document(wire_path(p), baseline),
             bytes,
         )? {
-            ReplyOk::DocumentWrite(write) => Ok(write),
+            ReplyOk::Path(envelope) => serde_json::from_str(&envelope).map_err(io::Error::other),
             other => Err(wrong_shape("a document write result", &other)),
         }
     }
@@ -3152,9 +3149,7 @@ mod tests {
                 ControlReply::Ok(ReplyOk::FileMeta { meta: meta() }),
                 served.clone(),
             )),
-            ControlRequest::WriteFile { .. } => {
-                Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![]))
-            }
+            ControlRequest::WriteFile(_) => Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![])),
             other => panic!("unexpected request {other:?}"),
         });
         let h: &dyn Host = host.as_ref();

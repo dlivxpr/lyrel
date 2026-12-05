@@ -76,7 +76,7 @@ where
         }
     };
 
-    let machine_sub = subscribe_machine(&services, &sink);
+    let machine_sub = subscribe_machine(&services, &sink, hello.workbench_client.is_some());
 
     let conn = Arc::new(Conn {
         host,

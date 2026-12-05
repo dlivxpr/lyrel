@@ -623,6 +623,30 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
     }
 }
 
+fn isolate_updated_legacy_config() {
+    use lyrel_core::core::config;
+    let Some(source) = std::env::var_os("LYREL_CONFIG_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let next = if config::legacy_default_config_dir().as_deref() == Some(source.as_path()) {
+        config::default_config_dir()
+    } else {
+        std::env::current_exe().ok().and_then(|exe| {
+            let directory = exe.parent()?;
+            (config::portable_data_dir(directory).as_deref() == Some(source.as_path()))
+                .then(|| directory.join("data-next-v1"))
+        })
+    };
+    if let Some(next) = next {
+        if let Err(error) = lyrel_core::client::legacy::LegacyEndpoint::at(source)
+            .and_then(|endpoint| endpoint.backup_workspace(&next))
+        {
+            log::warn!("could not back up the v0.5.x workspace: {error}");
+        }
+        config::set_config_dir(next);
+    }
+}
+
 /// 启动桌面应用，保留平台初始化与进程级命令处理。
 pub fn run() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -661,6 +685,15 @@ pub fn run() {
         }
     }
 
+    // A v0.5.x updater passes its effective configuration directory to the
+    // replacement GUI. Keep the newly installed GUI off the old default or
+    // portable directory, even when the helper inherited that override.
+    let update_health_file = args.windows(2).find_map(|pair| {
+        (pair[0] == lyrel_updater::HEALTH_FILE_ARG).then(|| std::path::PathBuf::from(&pair[1]))
+    });
+    if update_health_file.is_some() && config_dir_from(args.iter().cloned()).is_none() {
+        isolate_updated_legacy_config();
+    }
     apply_config_dir_arg(&args);
 
     let daemon = args
@@ -702,6 +735,30 @@ pub fn run() {
         return;
     }
 
+    if args.iter().any(|arg| arg == "--legacy-sessions") {
+        let legacy_dir = args
+            .windows(2)
+            .find(|pair| pair[0] == "--legacy-dir")
+            .map(|pair| std::path::PathBuf::from(&pair[1]));
+        let config = Config::load();
+        platform_application(config.font_thicken)
+            .with_assets(Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                crate::ui::ime::install(cx);
+                register_bundled_fonts(cx);
+                lyrel_ui_base::i18n::set_locale(&config.gui_language);
+                cx.set_global(config);
+                lyrel_ui_base::host_registry::HostRegistry::insert(
+                    cx,
+                    lyrel_core::host::local::shared(),
+                );
+                crate::ui::theme::refresh_system_appearance(cx);
+                crate::ui::legacy_sessions::open_at(legacy_dir, cx);
+            });
+        return;
+    }
+
     if args
         .iter()
         .any(|arg| arg == std::ffi::OsStr::new("--stop-daemon"))
@@ -735,9 +792,6 @@ pub fn run() {
         return;
     }
 
-    let update_health_file = args.windows(2).find_map(|pair| {
-        (pair[0] == lyrel_updater::HEALTH_FILE_ARG).then(|| std::path::PathBuf::from(&pair[1]))
-    });
     let open_path = open_path_from(args.into_iter());
     if forward_open_path(open_path.as_deref()) {
         return;

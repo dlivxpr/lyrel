@@ -61,7 +61,7 @@ pub(crate) enum DiffLoad {
 }
 
 pub(crate) struct DiffOverlayState {
-    block: Option<lyrel_core::core::machine::workbench::BlockId>,
+    pub(crate) block: Option<lyrel_core::core::machine::workbench::BlockId>,
     pub(crate) host_id: lyrel_ui_base::host_ops::HostId,
     pub(crate) cwd: PathBuf,
     /// Which patch this overlay is showing. Part of its identity, not a
@@ -202,8 +202,10 @@ impl LyrelApp {
                 });
             if !matching {
                 let id = uuid::Uuid::new_v4();
+                let tab = self.tabs.get(self.tabs.active_index()).map(|tab| tab.id());
                 let payload =
-                    serde_json::json!({"host": host.0, "cwd": cwd, "path": focus}).to_string();
+                    serde_json::json!({"tab": tab, "host": host.0, "cwd": cwd, "path": focus})
+                        .to_string();
                 let block = WorkbenchBlock::new("staged-diff".into(), payload);
                 let next_cwd = cwd.clone();
                 let next_focus = focus.clone();
@@ -279,10 +281,28 @@ impl LyrelApp {
             }
             None => {}
         }
-        self.remember_active_pane(window, cx);
+        self.mount_diff_presentation(active, true, block, host, cwd, source, focus, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mount_diff_presentation(
+        &mut self,
+        index: usize,
+        foreground: bool,
+        block: Option<lyrel_core::core::machine::workbench::BlockId>,
+        host: lyrel_ui_base::host_ops::HostId,
+        cwd: PathBuf,
+        source: DiffSource,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if foreground {
+            self.remember_active_pane(window, cx);
+        }
         let focus_handle = cx.focus_handle();
         self.watch_document_status_focus(&focus_handle, window, cx);
-        let Some(tab) = self.tabs.get_mut(active) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         tab.diff_overlay = Some(DiffOverlayState {
@@ -316,8 +336,12 @@ impl LyrelApp {
             measurement: None,
             epoch: None,
         });
-        window.focus(&focus_handle, cx);
-        self.spawn_diff_probe(cx);
+        if foreground {
+            window.focus(&focus_handle, cx);
+        }
+        if index == self.tabs.active_index() {
+            self.spawn_diff_probe(cx);
+        }
         cx.notify();
     }
 
@@ -592,7 +616,7 @@ impl LyrelApp {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
     }
 
-    fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
         let active = self.tabs.active_index();
         let Some(overlay) = self.tabs.get(active).and_then(|t| t.diff_overlay.as_ref()) else {
             return;
@@ -832,6 +856,15 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if !chrome.is_dock()
+            && self
+                .tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.diff_overlay.as_ref())
+                .is_some_and(|diff| diff.block.is_some())
+        {
+            return None;
+        }
         self.spawn_untracked_preview_if_needed(cx);
         self.spawn_content_fetch_if_needed(cx);
         let rem_size = window.rem_size();
@@ -1200,11 +1233,38 @@ impl LyrelApp {
                     .flex_shrink_0()
                     .child(self.diff_view_switch(window, cx)),
             )
-            // Where the panel sits, answered by the same two cells the code panel
-            // offers. This used to be a right-click menu only, so the one surface
-            // whose whole point is showing half a screen of context had no way to
-            // ask for the screen.
-            .child(self.document_layout_switch(chrome, window, cx))
+            .when(overlay.block.is_none(), |bar| {
+                bar.child(self.document_layout_switch(chrome, window, cx))
+            })
+            .when_some(
+                overlay.block.and_then(|id| {
+                    self.workbench_diff_position(id)
+                        .map(|(anchor, before)| (id, anchor, before))
+                }),
+                |bar, (id, anchor, before)| {
+                    let (icon, label) = if before {
+                        (IconName::ArrowRight, L10nKey::WorkbenchMoveDiffRight)
+                    } else {
+                        (IconName::ArrowLeft, L10nKey::WorkbenchMoveDiffLeft)
+                    };
+                    bar.child(
+                        div()
+                            .id("workbench-move-diff")
+                            .test_support()
+                            .debug_selector(|| "workbench-move-diff".into())
+                            .child(
+                                Button::new("move")
+                                    .small()
+                                    .icon(Icon::new(icon))
+                                    .ghost()
+                                    .tooltip(t(label))
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.move_workbench_diff(id, anchor, !before, window, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .child(
                 div().occlude().flex_shrink_0().child(
                     crate::ui::window_chrome::chrome_tile_sized(

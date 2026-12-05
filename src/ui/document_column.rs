@@ -929,6 +929,19 @@ impl LyrelApp {
     /// surface is closed, the user chose fill, or the window is too narrow to
     /// seat both.
     pub(crate) fn document_dock_px(&self, window: &Window, cx: &gpui_kit::App) -> Option<f32> {
+        if self.document_front() == Some(OverlayTop::Diff)
+            && self
+                .tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.diff_overlay.as_ref())
+                .is_some_and(|diff| diff.block.is_some())
+        {
+            let body = self.document_body_px(window, cx);
+            return Some(
+                document_column_px(body, self.document_ratio.get())
+                    .unwrap_or_else(|| (body * 0.75).max(0.)),
+            );
+        }
         if self.document_layout(cx) != DocumentLayout::Dock || self.document_front().is_none() {
             return None;
         }
@@ -1059,13 +1072,51 @@ impl LyrelApp {
     ) -> Option<AnyElement> {
         let body = self.document_body_px(window, cx);
         let front = self.document_front()?;
-        let surface = match front {
-            OverlayTop::Code => self.render_code_overlay(chrome, window, cx),
-            OverlayTop::Diff => self.render_diff_overlay(chrome, width, window, cx),
-            OverlayTop::Github => self.render_github_detail_document(chrome, window, cx),
-            OverlayTop::Browser => self.render_browser_document(chrome, window, cx),
-        }?;
-        let surface = self.wrap_document_stack_surface(front, surface, window, cx);
+        let pair = matches!(front, OverlayTop::Code | OverlayTop::Diff)
+            .then(|| {
+                let tab = self.tabs.get(self.tabs.active_index())?;
+                let block = tab.diff_overlay.as_ref()?.block?;
+                let (_, before) = self.workbench_diff_position(block)?;
+                (tab.code
+                    .as_ref()
+                    .is_some_and(|code| code.visible && code.active_id().is_some()))
+                .then_some(before)
+            })
+            .flatten();
+        let surface = if let Some(diff_first) = pair {
+            let diff = self.render_diff_overlay(chrome, width / 2., window, cx)?;
+            let code = self.render_code_overlay(chrome, window, cx)?;
+            let code = self.wrap_document_stack_surface(OverlayTop::Code, code, window, cx);
+            let diff = self.wrap_document_stack_surface(OverlayTop::Diff, diff, window, cx);
+            let (left, right) = if diff_first {
+                (diff, code)
+            } else {
+                (code, diff)
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(div().flex_1().min_w_0().overflow_hidden().child(left))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .border_l_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .child(right),
+                )
+                .into_any_element()
+        } else {
+            let surface = match front {
+                OverlayTop::Code => self.render_code_overlay(chrome, window, cx),
+                OverlayTop::Diff => self.render_diff_overlay(chrome, width, window, cx),
+                OverlayTop::Github => self.render_github_detail_document(chrome, window, cx),
+                OverlayTop::Browser => self.render_browser_document(chrome, window, cx),
+            }?;
+            self.wrap_document_stack_surface(front, surface, window, cx)
+        };
         let (backing, handle) = self.document_resize(body, cx);
         Some(
             v_flex()
