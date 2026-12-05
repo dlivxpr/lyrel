@@ -343,6 +343,7 @@ rusqlite = { version = "0.42.0", features = ["bundled"] }
 workspace = true
 
 [features]
+next-format-v2 = ["lyrel-core/next-format-v2"]
 default = []
 test-support = [
     "lyrel-core/test-support",

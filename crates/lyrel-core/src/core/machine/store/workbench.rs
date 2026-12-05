@@ -173,8 +173,11 @@ impl MachineStore {
         while stored.receipts.len() > LAYOUT_RECEIPT_LIMIT {
             stored.receipts.pop_front();
         }
-        stored.format = FORMAT_V1;
-        stored.workspace = None;
+        (stored.format, stored.workspace) = if cfg!(feature = "next-format-v2") {
+            (FORMAT_V2, Some(workspace))
+        } else {
+            (FORMAT_V1, None)
+        };
         let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
         crate::core::config::write_atomic_private(&self.workbench_path(workspace), &bytes)?;
         if result == WorkbenchResult::Applied {

@@ -30,16 +30,17 @@ pub(crate) struct Entry {
 
 /// Disk format revision 2 binds the replay prefix to the initial geometry.
 /// Holder RPCs continue to use their existing checkpoint representation.
-#[derive(Deserialize)]
-struct DiskCheckpoint {
+#[derive(Deserialize, Serialize)]
+struct DiskCheckpoint<Events> {
     version: u16,
     terminal: Terminal,
     through: Position,
-    events: Vec<Event>,
+    events: Events,
+    #[serde(skip_serializing_if = "Option::is_none")]
     initial_size: Option<Size>,
 }
 
-impl DiskCheckpoint {
+impl DiskCheckpoint<Vec<Event>> {
     fn into_replay(self, initial_size: Size) -> Option<Checkpoint> {
         match self.version {
             1 if self.initial_size.is_none() => (),
@@ -288,7 +289,7 @@ impl Local {
         };
         let disk = self.disk.as_ref().and_then(|(file, _)| {
             // A missing or unreadable checkpoint is missing evidence, not a lost Holder.
-            crate::store::read::<DiskCheckpoint>(file.parent()?, file.file_name()?.to_str()?)
+            crate::store::read::<DiskCheckpoint<Vec<Event>>>(file.parent()?, file.file_name()?.to_str()?)
                 .ok()
                 .flatten()?
                 .into_replay(evidence.initial_size)
@@ -409,12 +410,23 @@ impl Local {
         if !self.dirty || last.elapsed() < Duration::from_millis(250) {
             return;
         }
-        if let Some(checkpoint) = self.checkpoint()
+        if let Some((_, events)) = &self.archive
             && let (Some(dir), Some(file)) = (
                 path.parent(),
                 path.file_name().and_then(|name| name.to_str()),
             )
-            && crate::store::write(dir, file, &checkpoint).is_ok()
+            && crate::store::write(
+                dir,
+                file,
+                &DiskCheckpoint {
+                    version: if cfg!(feature = "next-format-v2") { 2 } else { 1 },
+                    terminal: self.entry.terminal,
+                    through: self.position,
+                    events,
+                    initial_size: cfg!(feature = "next-format-v2").then_some(self.entry.initial_size),
+                },
+            )
+            .is_ok()
         {
             self.dirty = false;
         }

@@ -12,6 +12,7 @@ name = "lyrel-server"
 path = "src/main.rs"
 
 [features]
+next-format-v2 = ["lyrel-core/next-format-v2"]
 # Gate only the acceptance targets that require a real SSH endpoint.
 native-ssh-tests = []
 
