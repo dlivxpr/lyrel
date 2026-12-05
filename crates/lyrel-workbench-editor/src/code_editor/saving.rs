@@ -494,6 +494,9 @@ impl EditorPanelState {
                 replace_buffer_text(&input, &fixed, window, cx);
             }
         }
+        // A programmatic edit and Save can arrive in the same window update,
+        // before the editor emits its normal text-change notification.
+        super::draft::edit(self.buffers.get_mut(id).unwrap(), cx);
         let captured = match fidelity::SaveContent::capture(self.buffers.get(id).unwrap(), cx) {
             Ok(captured) => captured,
             Err(error) => {
@@ -636,7 +639,7 @@ impl EditorPanelState {
                         }
                     }
                     Ok(DocumentWrite::Conflict { mtime }) => {
-                        file.conflict = Some(DiskConflict::Changed(mtime));
+                        file.conflict = Some(DiskConflict::Changed(mtime, None));
                         super::draft::publish_disk(file, cx);
                         editor.saves_failed(id);
                         if let Some(target) = next_target {
@@ -687,7 +690,7 @@ impl EditorPanelState {
         });
     }
 
-    fn ask_save_strategy(
+    pub(super) fn ask_save_strategy(
         &mut self,
         id: BufferId,
         problem: Option<&str>,
