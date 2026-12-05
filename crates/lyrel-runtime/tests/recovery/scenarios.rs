@@ -322,7 +322,10 @@ fn crash_beyond_one_mib_reports_tail_and_keeps_process_interactive() {
         suffix.drain(..suffix.len().saturating_sub(b"done:flood".len() - 1));
         assert!(
             Instant::now() < deadline,
-            "foreground flood did not finish in the Holder"
+            "foreground flood did not finish in the Holder: process {:?}, head {:?}, retained from {:?}",
+            evidence.process,
+            evidence.head,
+            evidence.first_kept,
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -523,6 +526,10 @@ fn stream_fixture() {
         let (slow, fast) = (b"\x1b[H".repeat(42), b"\x1b[H".repeat(1166));
         #[cfg(windows)]
         let (slow, fast) = (vec![b's'; 128], vec![b'f'; 3500]);
+        let pid = std::process::id();
+        let root =
+            std::path::PathBuf::from(std::env::var_os("LYREL_RECOVERY_FIXTURE_DIR").unwrap());
+        let mut previous = 0;
         loop {
             let current = background.load(Ordering::Acquire);
             if current == 3 {
@@ -535,7 +542,13 @@ fn stream_fixture() {
                 #[cfg(windows)]
                 writeln!(out, "\r").unwrap();
                 out.flush().unwrap();
+                drop(out);
+                if current != previous {
+                    let name = if current == 1 { "slow" } else { "fast" };
+                    std::fs::write(root.join(format!("started-{pid}-{name}")), []).unwrap();
+                }
             }
+            previous = current;
             std::thread::sleep(Duration::from_millis(15));
         }
     });
@@ -550,11 +563,6 @@ fn stream_fixture() {
             _ => {}
         }
         println!("reply:{pid}:{line}");
-        if matches!(line.as_str(), "slow" | "fast") {
-            let root =
-                std::path::PathBuf::from(std::env::var_os("LYREL_RECOVERY_FIXTURE_DIR").unwrap());
-            std::fs::write(root.join(format!("started-{pid}-{line}")), []).unwrap();
-        }
     }
     mode.store(3, Ordering::Release);
     writer.join().unwrap();
