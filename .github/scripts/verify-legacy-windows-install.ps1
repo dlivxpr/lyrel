@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$CandidateSetup,
+    [Parameter(Mandatory)][string]$CandidateZip,
     [Parameter(Mandatory)][string]$EvidenceDir
 )
 
@@ -8,6 +9,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'The v0.5.x installer scenarios require a disposable GitHub-hosted Windows runner.'
 }
 $CandidateSetup = (Resolve-Path -LiteralPath $CandidateSetup).Path
+$CandidateZip = Get-Item -LiteralPath $CandidateZip
 $EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
 $legacyId = '{E57DD2B4-E65D-4F13-9E2E-8D929125780A}_is1'
 $sideId = '{9AD2869D-01BD-46A3-B607-4038FDEAF912}_is1'
@@ -131,6 +133,73 @@ try {
     if (Test-Path -LiteralPath "$oldConfig/daemon.port") { throw 'Opening the ended legacy entry started a replacement endpoint' }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows installer in-place disclosed terminal loss before preflight. Daemon $oldDaemonId and process $($original.Id) ended. Opening the entry reported the missing endpoint."
     Write-Output "Windows Setup in-place: stopped daemon=$oldDaemonId foreground=$($original.Id), independent Next daemon survives"
+
+    $portableZip = Join-Path $fixture 'lyrel-0.5.6-windows-x86_64.zip'
+    Invoke-WebRequest 'https://github.com/dlivxpr/lyrel/releases/download/v0.5.6/lyrel-0.5.6-windows-x86_64.zip' -OutFile $portableZip
+    if ((Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash -ne '2CFBDAC817383A196178B8DDE9BB004B83D9E814F6687B12FBAA1A2BE748B80D') {
+        throw 'Released v0.5.6 portable ZIP digest changed'
+    }
+    $portableDir = Join-Path $fixture 'legacy-portable'
+    $nextPortableDir = Join-Path $fixture 'next-portable'
+    Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir
+    Expand-Archive -LiteralPath $CandidateZip.FullName -DestinationPath $nextPortableDir
+    $portableConfig = Join-Path $portableDir 'data'
+    New-Item -ItemType Directory -Path $portableConfig | Out-Null
+    $portableDaemon = Start-Daemon $portableDir $portableConfig
+    $portableCli = Join-Path $portableDir 'lyrel.exe'
+    $workspace = (Invoke-Cli $portableCli @('--json', 'new', $fixture)) | ConvertFrom-Json
+    $portablePane = [string]$workspace.pane
+    $portableProcessFile = Join-Path $fixture 'portable-foreground-pid.txt'
+    $portableAnswer = Join-Path $fixture 'portable-foreground-response.txt'
+    $command = "[IO.File]::WriteAllText('$portableProcessFile', `$PID); Write-Output ('ORIGINAL ' + `$PID)"
+    $null = Invoke-Cli $portableCli @('send', "%$portablePane", '--enter', $command)
+    Wait-For { Test-Path -LiteralPath $portableProcessFile } 'The released portable foreground did not start'
+    $portableOriginal = Get-Process -Id ([int](Get-Content -LiteralPath $portableProcessFile))
+    $nextPortableConfig = Join-Path $nextPortableDir 'data-next-v1'
+    New-Item -ItemType Directory -Path $nextPortableConfig | Out-Null
+    $nextPortableDaemon = Start-Daemon $nextPortableDir $nextPortableConfig
+    $nextPortableCli = Join-Path $nextPortableDir 'lyrel.exe'
+    $capture = (Invoke-Cli $nextPortableCli @('--json', 'legacy', '--legacy-dir', $portableConfig, 'open', $portablePane)) | ConvertFrom-Json
+    if ($capture.text -notlike "*ORIGINAL $($portableOriginal.Id)*" -or $capture.role -ne 'observer') { throw 'The separate portable package did not observe the released pane' }
+    $command = "[IO.File]::WriteAllText('$portableAnswer', (`$PID.ToString() + ':LEGACY-602'))"
+    $null = Invoke-Cli $nextPortableCli @('legacy', '--legacy-dir', $portableConfig, 'take-control', $portablePane, $command)
+    Wait-For { (Test-Path -LiteralPath $portableAnswer) -and (Get-Content -Raw -LiteralPath $portableAnswer) -eq "$($portableOriginal.Id):LEGACY-602" } 'Original portable process did not accept input'
+    $new = Invoke-Cli $nextPortableCli @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ("NEXT-PORTABLE-602 " + $PID)')
+    if ($new -notmatch 'NEXT-PORTABLE-602 (\d+)' -or [int]$Matches[1] -eq $portableOriginal.Id) { throw 'Separate portable Next terminal did not return a different PID' }
+    $portableNextPid = [int]$Matches[1]
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows portable side-by-side kept foreground PID $($portableOriginal.Id) interactive. Next terminal PID $portableNextPid responded."
+
+    $portableStage = Join-Path $fixture 'portable-update'
+    New-Item -ItemType Directory -Path $portableStage | Out-Null
+    $updater = Join-Path $portableStage 'lyrel-updater.exe'
+    Copy-Item -LiteralPath (Join-Path $portableDir 'lyrel-updater.exe') -Destination $updater
+    $checksums = Join-Path $portableStage 'checksums.txt'
+    $candidateHash = (Get-FileHash -LiteralPath $CandidateZip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath $checksums -Value "$candidateHash  $($CandidateZip.Name)" -Encoding ascii
+    $version = $CandidateZip.Name -replace '^lyrel-(\d+\.\d+\.\d+)-windows-x86_64\.zip$', '$1'
+    $resultFile = Join-Path $EvidenceDir 'portable-update-result.json'
+    $updateLog = Join-Path $EvidenceDir 'portable-in-place.log'
+    $finishedParent = [Diagnostics.Process]::Start($env:ComSpec, '/d /c exit 0')
+    $finishedParent.WaitForExit()
+    $env:LYREL_CONFIG_DIR = $portableConfig
+    Remove-Item Env:LYREL_DATA_DIR -ErrorAction SilentlyContinue
+    $update = [Diagnostics.ProcessStartInfo]::new($updater)
+    $update.UseShellExecute = $false
+    foreach ($arg in @('install-portable', [string]$finishedParent.Id, $CandidateZip.FullName, $checksums, $CandidateZip.Name,
+        $portableDir, $version, $updateLog, $portableStage, '--config-dir', $portableConfig, '--result-file', $resultFile)) {
+        $update.ArgumentList.Add($arg)
+    }
+    $updated = [Diagnostics.Process]::Start($update)
+    if (-not $updated.WaitForExit(90000)) { $updated.Kill($true); throw 'Released portable updater timed out' }
+    if ($updated.ExitCode -ne 0 -or -not ((Get-Content -Raw -LiteralPath $resultFile | ConvertFrom-Json).ok)) { throw 'Released portable updater failed' }
+    Wait-For { $portableDaemon.HasExited -and $portableOriginal.HasExited } 'Portable replacement did not stop the original process'
+    if ($nextDaemon.HasExited -or $nextPortableDaemon.HasExited) { throw 'Portable replacement stopped an independent Next daemon' }
+    $env:LYREL_CONFIG_DIR = $nextPortableConfig
+    $env:LYREL_DATA_DIR = $nextPortableConfig
+    $output = & $nextPortableCli legacy --legacy-dir $portableConfig open $portablePane 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($output -join "`n") -notmatch 'legacy Pane endpoint') { throw 'Portable replacement left the old legacy entry reachable' }
+    if (Test-Path -LiteralPath "$portableConfig/daemon.port") { throw 'Opening the ended portable entry started a replacement endpoint' }
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Released Windows portable updater ended foreground PID $($portableOriginal.Id) and the old daemon. The separate Next daemon survived."
 } finally {
     foreach ($daemon in $started) {
         if (-not $daemon.HasExited) { $daemon.Kill($true); $daemon.WaitForExit(5000) | Out-Null }

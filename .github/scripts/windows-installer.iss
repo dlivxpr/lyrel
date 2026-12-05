@@ -273,6 +273,7 @@ begin
     exit;
   end;
   Args := '--stop-daemon --leave-legacy-conpty --update-install-dir "' + Dir + '"';
+  Log('Starting installation replacement preflight: ' + Args);
   ExtractTemporaryFile('lyrel-app.exe');
   if not Exec(ExpandConstant('{tmp}\lyrel-app.exe'), Args, '',
               SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
