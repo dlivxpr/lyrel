@@ -6702,6 +6702,7 @@ dependencies = [
  "lyrel-client",
  "lyrel-protocol",
  "lyrel-wire",
+ "rio-graphics",
  "rio-vt",
  "serde",
  "serde_json",
@@ -9810,6 +9811,7 @@ version = "0.5.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c703f4df641a46839513225235ff2846fb9ef4fadeeb4f971a8fb0ce375af1d5"
 dependencies = [
+ "image",
  "parking_lot 0.12.5",
  "rustc-hash 2.1.3",
  "skrifa 0.37.0",
@@ -9833,6 +9835,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
  "flate2",
+ "image",
  "libc",
  "memchr",
  "parking_lot 0.12.5",

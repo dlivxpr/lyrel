@@ -55,6 +55,46 @@ pub struct HistoryRange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryReason {
+    MissingOutput,
+    MissingResize,
+    MissingGraphic,
+    MissingSurface,
+    MissingBlob,
+    CheckpointQuota,
+    PinnedQuota,
+    TimedOut,
+    ProcessUnavailable,
+    HolderUnavailable,
+}
+
+impl RecoveryReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MissingOutput => "terminal output no longer reaches a usable baseline",
+            Self::MissingResize => "an applied terminal resize is missing",
+            Self::MissingGraphic => "terminal graphic data is unavailable",
+            Self::MissingSurface => "terminal surface data is unavailable",
+            Self::MissingBlob => "a terminal blob resource is unavailable",
+            Self::CheckpointQuota => "the complete checkpoint exceeds its memory allowance",
+            Self::PinnedQuota => "the pinned terminal event allowance is exhausted",
+            Self::TimedOut => "terminal output did not settle before the preparation deadline",
+            Self::ProcessUnavailable => "the original foreground process cannot be handed over",
+            Self::HolderUnavailable => "the terminal Holder is unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryIssue {
+    pub terminal: Terminal,
+    pub reason: RecoveryReason,
+    pub missing: Option<std::ops::Range<u64>>,
+    pub retained: Option<HistoryRange>,
+    pub can_continue: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Color {
     Named(u8),
     Indexed(u8),
@@ -98,6 +138,11 @@ pub struct Screen {
     pub process: Process,
     pub precision: Precision,
     pub history: HistoryRange,
+    /// Byte offsets from the Holder, independent of the visible scrollback.
+    #[serde(default)]
+    pub retained_output: Option<HistoryRange>,
+    #[serde(default)]
+    pub holder_memory_lost: bool,
     pub controlling: bool,
     pub rev: u64,
     pub geometry_rev: u64,
@@ -114,21 +159,102 @@ pub struct Frame {
     /// None is a complete viewport and resets a mismatching baseline.
     pub base_rev: Option<u64>,
     pub rows: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ViewportResources>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ResourceId {
+    Kitty(u32),
+    Atlas(u64),
+    Glyph(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub graphic: ResourceId,
+    pub id: u32,
+    pub row: i64,
+    pub column: usize,
+    pub columns: u32,
+    pub rows: u32,
+    pub source: [u32; 4],
+    pub pixel_offset: [u32; 2],
+    pub z: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportResources {
+    pub placements: Vec<Placement>,
+    /// Unicode codepoints with application-supplied glyph data.
+    pub glyphs: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceContent {
+    Pixels {
+        width: usize,
+        height: usize,
+        channels: u8,
+        bytes: Vec<u8>,
+    },
+    Glyph {
+        units_per_em: u16,
+        width: u8,
+        layout: GlyphLayout,
+        outlines: Vec<Vec<u8>>,
+        colors: Option<GlyphColors>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphLayout {
+    pub advance: Option<u16>,
+    pub height: Option<u16>,
+    pub ymin: Option<i16>,
+    pub size: u8,
+    pub align_horizontal: u8,
+    pub align_vertical: u8,
+    pub padding: [u32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphColors {
+    pub version: u8,
+    pub colr: Vec<u8>,
+    pub cpal: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientRequest {
     List,
     Open(Launch),
-    Attach { terminal: Terminal, viewport: Size },
-    Update { base_rev: u64 },
-    History { before: u64, limit: u16 },
+    OpenWithDiskHistory(Launch),
+    Attach {
+        terminal: Terminal,
+        viewport: Size,
+    },
+    Update {
+        base_rev: u64,
+    },
+    History {
+        before: u64,
+        limit: u16,
+    },
+    ReadResource {
+        resource: ResourceId,
+        screen_rev: u64,
+    },
     TakeControl,
     Resize(Size),
     Input(Vec<u8>),
     Interrupt,
     Close,
     Handover,
+    HandoverWithExceptions {
+        accept: Vec<RecoveryIssue>,
+    },
+    CancelHandover,
     Shutdown,
 }
 
@@ -141,10 +267,14 @@ pub enum ClientResponse {
         available: HistoryRange,
         rows: Vec<Row>,
     },
+    Resource(ResourceContent),
     Written(WriteOutcome),
     Done,
     Transferred {
         target: Uuid,
+    },
+    HandoverBlocked {
+        blockers: Vec<RecoveryIssue>,
     },
     Error {
         code: String,
