@@ -144,8 +144,12 @@ fn qualify(newer: &Path, older: &Path, format: u64, label: &str, planned: bool) 
         *pid = running;
         await_text(client, &format!("started:{running}"));
         client.request(ClientRequest::TakeControl).unwrap();
-        raw_input(client, b"fill\n");
-        await_text(client, "fill-complete");
+        // Let the Runtime catch up after each sub-quota burst. The whole
+        // transcript outgrows the Holder tail without losing archived bytes.
+        for batch in 1..=4 {
+            raw_input(client, b"fill\n");
+            await_text(client, &format!("fill-complete:{batch}"));
+        }
         raw_input(client, b"query\n");
         await_text(client, "answer:1");
         raw_input(client, b"split\n");

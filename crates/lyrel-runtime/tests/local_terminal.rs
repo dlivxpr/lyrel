@@ -360,6 +360,8 @@ fn byte_fixture() {
     output.flush().unwrap();
     let mut line = Vec::new();
     let mut replies = 0;
+    let mut batch = 0;
+    let wrapping_line = "wrap".repeat(16);
     while input.read_until(b'\n', &mut line).unwrap() > 0 {
         match line.as_slice() {
             b"split\n" => {
@@ -372,10 +374,11 @@ fn byte_fixture() {
                 output.write_all(b"34;56mSTYLE\x1b[0m\x1b[?25lEND").unwrap();
             }
             b"fill\n" => {
-                for index in 0..180 {
-                    writeln!(output, "\r{index:03} {} {}\r", "wrap".repeat(16), "cells").unwrap();
+                for index in 0..45 {
+                    writeln!(output, "\r{index:03} {wrapping_line} cells\r").unwrap();
                 }
-                output.write_all(b"\r\nfill-complete\r\n").unwrap();
+                batch += 1;
+                write!(output, "\r\nfill-complete:{batch}\r\n").unwrap();
             }
             b"query-start\n" => {
                 output.write_all(b"\r\nquery-pending:\x1b[").unwrap();

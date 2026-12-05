@@ -289,10 +289,13 @@ impl Local {
         };
         let disk = self.disk.as_ref().and_then(|(file, _)| {
             // A missing or unreadable checkpoint is missing evidence, not a lost Holder.
-            crate::store::read::<DiskCheckpoint<Vec<Event>>>(file.parent()?, file.file_name()?.to_str()?)
-                .ok()
-                .flatten()?
-                .into_replay(evidence.initial_size)
+            crate::store::read::<DiskCheckpoint<Vec<Event>>>(
+                file.parent()?,
+                file.file_name()?.to_str()?,
+            )
+            .ok()
+            .flatten()?
+            .into_replay(evidence.initial_size)
         });
         if let Some(checkpoint) = [memory, disk]
             .into_iter()
@@ -419,11 +422,16 @@ impl Local {
                 dir,
                 file,
                 &DiskCheckpoint {
-                    version: if cfg!(feature = "next-format-v2") { 2 } else { 1 },
+                    version: if cfg!(feature = "next-format-v2") {
+                        2
+                    } else {
+                        1
+                    },
                     terminal: self.entry.terminal,
                     through: self.position,
                     events,
-                    initial_size: cfg!(feature = "next-format-v2").then_some(self.entry.initial_size),
+                    initial_size: cfg!(feature = "next-format-v2")
+                        .then_some(self.entry.initial_size),
                 },
             )
             .is_ok()
