@@ -2035,8 +2035,10 @@ pub fn machine_config_dir() -> Option<PathBuf> {
     env_config_dir().or_else(default_config_dir)
 }
 
+pub const NEXT_CONFIG_DIR_NAME: &str = "lyrel-next-v1";
+
 pub fn default_config_dir() -> Option<PathBuf> {
-    Some(legacy_default_config_dir()?.with_file_name("lyrel-next-v1"))
+    Some(legacy_default_config_dir()?.with_file_name(NEXT_CONFIG_DIR_NAME))
 }
 
 #[cfg(not(windows))]
