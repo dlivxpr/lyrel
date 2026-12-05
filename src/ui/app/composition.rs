@@ -316,12 +316,8 @@ impl LyrelApp {
                 |this, el| this.child(el),
             );
 
-        // One decision for the whole document surface. Docked, exactly one of
-        // the two surfaces is drawn — a column has one child, and two `flex_1`
-        // siblings would split it and fight — so `overlay_top` stops ordering a
-        // pair and starts choosing between them. Filling, nothing changes: both
-        // are rendered, ordered by `overlay_top`, and the front one wins on
-        // paint order as it always has.
+        // Diffs use the native document column. The remaining document
+        // surfaces can still fill the workspace, with the front one painted last.
         let document_dock_px = self.document_dock_px(window, cx);
         let document_chrome = crate::ui::document_column::DocumentChrome::Dock;
         let (overlays, document_column) = match document_dock_px {
@@ -346,16 +342,6 @@ impl LyrelApp {
                 None,
             ),
             None => {
-                // The fill overlay covers the body area, so its width — not
-                // the window's — is what the paired/single-column decision
-                // reads.
-                let body_width = self.document_body_px(window, cx);
-                let diff_overlay = self.render_diff_overlay(
-                    crate::ui::document_column::DocumentChrome::Fill,
-                    body_width,
-                    window,
-                    cx,
-                );
                 let github_document = self.render_github_detail_document(
                     crate::ui::document_column::DocumentChrome::Fill,
                     window,
@@ -375,7 +361,6 @@ impl LyrelApp {
                 let mut pair: Vec<(OverlayTop, Option<gpui_kit::AnyElement>)> = vec![
                     (OverlayTop::Code, code_overlay),
                     (OverlayTop::Github, github_document),
-                    (OverlayTop::Diff, diff_overlay),
                 ];
                 if let Some(ix) = front.and_then(|surface| {
                     pair.iter().position(|(candidate, _)| *candidate == surface)

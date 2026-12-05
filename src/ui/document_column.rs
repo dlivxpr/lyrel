@@ -929,13 +929,7 @@ impl LyrelApp {
     /// surface is closed, the user chose fill, or the window is too narrow to
     /// seat both.
     pub(crate) fn document_dock_px(&self, window: &Window, cx: &gpui_kit::App) -> Option<f32> {
-        if self.document_front() == Some(OverlayTop::Diff)
-            && self
-                .tabs
-                .get(self.tabs.active_index())
-                .and_then(|tab| tab.diff_overlay.as_ref())
-                .is_some_and(|diff| diff.block.is_some())
-        {
+        if self.document_front() == Some(OverlayTop::Diff) {
             let body = self.document_body_px(window, cx);
             return Some(
                 document_column_px(body, self.document_ratio.get())
@@ -1084,7 +1078,7 @@ impl LyrelApp {
             })
             .flatten();
         let surface = if let Some(diff_first) = pair {
-            let diff = self.render_diff_overlay(chrome, width / 2., window, cx)?;
+            let diff = self.render_diff_overlay(width / 2., window, cx)?;
             let code = self.render_code_overlay(chrome, window, cx)?;
             let code = self.wrap_document_stack_surface(OverlayTop::Code, code, window, cx);
             let diff = self.wrap_document_stack_surface(OverlayTop::Diff, diff, window, cx);
@@ -1111,7 +1105,7 @@ impl LyrelApp {
         } else {
             let surface = match front {
                 OverlayTop::Code => self.render_code_overlay(chrome, window, cx),
-                OverlayTop::Diff => self.render_diff_overlay(chrome, width, window, cx),
+                OverlayTop::Diff => self.render_diff_overlay(width, window, cx),
                 OverlayTop::Github => self.render_github_detail_document(chrome, window, cx),
                 OverlayTop::Browser => self.render_browser_document(chrome, window, cx),
             }?;
