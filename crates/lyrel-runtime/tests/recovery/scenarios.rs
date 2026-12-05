@@ -867,7 +867,8 @@ fn private_checkpoint_recovers_decoded_graphic_placement_and_glyph_blob() {
         returning.screen().unwrap().process,
         Process::Running { pid }
     );
-    assert_eq!(returning.resources(), &resources);
+    assert_eq!(returning.resources().placements, resources.placements);
+    assert_eq!(returning.resources().glyphs, resources.glyphs);
     assert_eq!(returning.resource(place.graphic).unwrap(), pixels);
     assert_eq!(
         returning.resource(ResourceId::Glyph(0x100000)).unwrap(),
@@ -876,6 +877,11 @@ fn private_checkpoint_recovers_decoded_graphic_placement_and_glyph_blob() {
     returning.request(ClientRequest::TakeControl).unwrap();
     raw_input(&mut returning, b"resources-resumed\n");
     await_text(&mut returning, &format!("reply:{pid}:resources-resumed"));
+    let resource_revision = returning.resources().revision;
+    assert!(resource_revision.is_some());
+    raw_input(&mut returning, b"plain-text\n");
+    await_text(&mut returning, &format!("reply:{pid}:plain-text"));
+    assert_eq!(returning.resources().revision, resource_revision);
     returning.request(ClientRequest::Shutdown).unwrap();
     target.wait();
     assert_private(state.path().parent().unwrap(), marker);

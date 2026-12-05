@@ -12,6 +12,7 @@ use lyrel_wire::terminal::{
 };
 use smol::channel::{Receiver, Sender};
 
+use super::graphics::Graphics;
 use super::INITIAL_SIZE;
 
 #[derive(Clone)]
@@ -71,7 +72,7 @@ pub(super) enum Command {
 }
 
 pub(super) enum Event {
-    Frame(Screen, Arc<[Row]>),
+    Frame(Screen, Arc<[Row]>, Arc<Graphics>),
     History(Vec<Row>),
     Closed,
     Error(String),
@@ -116,8 +117,8 @@ fn serve(
         client.request(ClientRequest::TakeControl)?;
         client.update()?;
     }
-    publish(&client, updates, &mut None)?;
-    let mut rev = client.screen().map(|screen| screen.rev);
+    let mut previous = None;
+    publish(&mut client, updates, &mut previous)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
     loop {
@@ -182,17 +183,17 @@ fn serve(
             }
             if replace {
                 pending = None;
-                rev = None;
+                previous = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
                 if let Err(error) = route.connect(true) {
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
             } else if Instant::now() >= next_frame {
                 match client.update() {
-                    Ok(()) => publish(client, updates, &mut rev)?,
+                    Ok(()) => publish(client, updates, &mut previous)?,
                     Err(error) => {
                         pending = None;
-                        rev = None;
+                        previous = None;
                         updates.send_blocking(Event::Disconnected(format!("{error:#}")))?;
                     }
                 }
@@ -206,9 +207,9 @@ fn serve(
                 client.attach(terminal, size)?;
                 Ok(client)
             }) {
-                Ok(client) => {
+                Ok(mut client) => {
                     updates.send_blocking(Event::Reconnected)?;
-                    publish(&client, updates, &mut rev)?;
+                    publish(&mut client, updates, &mut previous)?;
                     pending = Some(client);
                 }
                 Err(_) => {}
@@ -219,14 +220,19 @@ fn serve(
     Ok(())
 }
 
-fn publish(client: &Client, updates: &Sender<Event>, revision: &mut Option<u64>) -> Result<()> {
-    if let Some(screen) = client
-        .screen()
-        .filter(|screen| Some(screen.rev) != *revision)
-    {
-        updates.send_blocking(Event::Frame(screen.clone(), Arc::from(client.rows())))?;
-        *revision = Some(screen.rev);
-    }
+fn publish(
+    client: &mut Client,
+    updates: &Sender<Event>,
+    previous: &mut Option<(u64, Arc<Graphics>)>,
+) -> Result<()> {
+    let Some(screen) = client.screen().filter(|screen| {
+        previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev)
+    }).cloned() else {
+        return Ok(());
+    };
+    let graphics = Graphics::read(client, previous.as_ref().map(|(_, graphics)| graphics));
+    *previous = Some((screen.rev, graphics.clone()));
+    updates.send_blocking(Event::Frame(screen, Arc::from(client.rows()), graphics))?;
     Ok(())
 }
 
