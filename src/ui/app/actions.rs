@@ -20,6 +20,11 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         root.on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(
+                |_, _: &crate::ui::legacy_sessions::OpenLegacySessions, _, cx| {
+                    crate::ui::legacy_sessions::open(cx);
+                },
+            ))
             .on_action(cx.listener(|this, _: &SelectWorkspace1, window, cx| {
                 this.select_workspace_slot(0, window, cx)
             }))

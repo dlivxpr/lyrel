@@ -702,6 +702,30 @@ pub fn run() {
         return;
     }
 
+    if args.iter().any(|arg| arg == "--legacy-sessions") {
+        let legacy_dir = args
+            .windows(2)
+            .find(|pair| pair[0] == "--legacy-dir")
+            .map(|pair| std::path::PathBuf::from(&pair[1]));
+        let config = Config::load();
+        platform_application(config.font_thicken)
+            .with_assets(Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                crate::ui::ime::install(cx);
+                register_bundled_fonts(cx);
+                lyrel_ui_base::i18n::set_locale(&config.gui_language);
+                cx.set_global(config);
+                lyrel_ui_base::host_registry::HostRegistry::insert(
+                    cx,
+                    lyrel_core::host::local::shared(),
+                );
+                crate::ui::theme::refresh_system_appearance(cx);
+                crate::ui::legacy_sessions::open_at(legacy_dir, cx);
+            });
+        return;
+    }
+
     if args
         .iter()
         .any(|arg| arg == std::ffi::OsStr::new("--stop-daemon"))
