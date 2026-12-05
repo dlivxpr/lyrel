@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub mod checksums;
 #[cfg(feature = "remote-install")]
 pub mod download;
+pub(super) mod next;
 #[cfg(feature = "remote-install")]
 pub mod package;
 #[cfg(feature = "remote-install")]
@@ -492,8 +493,7 @@ impl std::fmt::Display for InstallError {
             Self::Checksum(e) => write!(f, "{e}"),
             Self::Package { asset, reason } => write!(
                 f,
-                "the downloaded {asset} is not the Windows server package this release \
-                 promises: {reason}; nothing was installed"
+                "the downloaded {asset} does not match the release package: {reason}; nothing was installed"
             ),
             Self::MissingBundled { asset, searched } => write!(
                 f,
@@ -507,7 +507,7 @@ impl std::fmt::Display for InstallError {
             ),
             Self::Declined { host, path } => write!(
                 f,
-                "installing lyrel-server at {path} on {host} was not confirmed; nothing was written"
+                "installation at {path} on {host} was not confirmed; nothing was written"
             ),
             Self::Write { path, reason } => {
                 write!(f, "could not write {path} on the remote machine: {reason}")

@@ -33,6 +33,447 @@ fn active_id(app: &Entity<LyrelApp>, vcx: &VisualTestContext) -> Option<BufferId
     app.read_with(vcx, |app, _| app.tab_code().and_then(TabCode::active_id))
 }
 
+#[gpui_kit::test]
+fn shared_draft_keeps_fold_scroll_and_focus_local(cx: &mut TestAppContext) {
+    use gpui_kit::{Focusable as _, point, px, size};
+
+    let remote = canonical_tempdir();
+    let path = Path::new("/folded.rs");
+    let mut source = String::from(
+        "fn start() {}\nfn folded() {\n    let nested = 1;\n    let still_nested = nested + 1;\n}\n",
+    );
+    for row in 0..180 {
+        use std::fmt::Write as _;
+        writeln!(source, "fn filler_{row}() {{}}").unwrap();
+    }
+    std::fs::write(remote.path().join("folded.rs"), &source).unwrap();
+    let host = FileHost::mapped(
+        HostId::from_connection_key("workbench-fold-fixture"),
+        remote.path(),
+    );
+    let (a, mut a_view, _a_streams) = harness_with_tabs(cx, 1);
+    let (b, mut b_view, _b_streams) = harness_with_tabs(cx, 1);
+    for (app, view) in [(&a, &mut a_view), (&b, &mut b_view)] {
+        view.simulate_resize(size(px(1150.), px(540.)));
+        app.update_in(view, |app, window, cx| {
+            app.editor_open_on_host(host.clone(), path, window, cx)
+        });
+        wait_until(view, |view| active_id(app, view).is_some());
+    }
+    let input = |app: &Entity<LyrelApp>, view: &VisualTestContext| {
+        app.read_with(view, |app, cx| {
+            app.active_buffer(cx).unwrap().input.code().unwrap().clone()
+        })
+    };
+    let first = input(&a, &a_view);
+    let second = input(&b, &b_view);
+    wait_until(&mut b_view, |view| {
+        view.update(|window, cx| {
+            window.render_frame(cx);
+            !second.read(cx).fold_candidates().is_empty()
+        })
+    });
+    let offset = point(px(0.), px(-240.));
+    b_view.update(|window, cx| {
+        second.update(cx, |input, cx| {
+            input.fold_all(cx);
+            input.set_scroll_offset(offset, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            second
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_none()
+        );
+        assert_eq!(second.read(cx).scroll_offset(), offset);
+    });
+    a_view.update(|window, cx| {
+        assert!(
+            first
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_some()
+        );
+        assert_eq!(first.read(cx).scroll_offset().y, px(0.));
+        window.input("// ", cx);
+    });
+    wait_until(&mut b_view, |view| {
+        view.update(|_, cx| second.read(cx).text().to_string().starts_with("// fn"))
+    });
+    b_view.update(|window, cx| {
+        assert!(
+            second
+                .read(cx)
+                .display_map()
+                .buffer_line_to_display_row_range(2)
+                .is_none()
+        );
+        assert_eq!(second.read(cx).scroll_offset(), offset);
+        assert!(second.read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn shared_code_draft_tracks_both_windows_and_retains_later_save_edits(cx: &mut TestAppContext) {
+    use crate::ui::app::workbench_layout::{prepare, submit};
+    use crate::ui::diff_overlay::DiffLoad;
+    use crate::ui::scm::diff::{DiffSource, LineKind};
+    use lyrel_core::core::machine::MachineStore;
+    use lyrel_core::core::machine::{Axis, LayoutDelta, workbench::WorkbenchLayoutOp};
+    use lyrel_core::daemon::control::{ControlClient, ControlEvent, ControlHello};
+    use lyrel_core::host::{local as local_host, server};
+    use lyrel_ui_base::host_registry::HostRegistry;
+    use std::net::{TcpListener, TcpStream};
+
+    let remote = canonical_tempdir();
+    let local = canonical_tempdir();
+    let remote_file = remote.path().join("shared.txt");
+    let local_file = local.path().join("shared.txt");
+    let path = Path::new("/shared.txt");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(remote.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+        output.stdout
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(&remote_file, b"committed\n").unwrap();
+    git(&["add", "--", "shared.txt"]);
+    git(&[
+        "-c",
+        "user.name=Workbench Test",
+        "-c",
+        "user.email=fixture@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    ]);
+    std::fs::write(&remote_file, b"staged\n").unwrap();
+    git(&["add", "--", "shared.txt"]);
+    std::fs::write(&remote_file, b"base\n").unwrap();
+    std::fs::write(&local_file, b"local\n").unwrap();
+    let host = FileHost::mapped(
+        HostId::from_connection_key("workbench-draft-fixture"),
+        remote.path(),
+    );
+    let (a, mut a_cx, _a_streams) = harness_with_tabs(cx, 1);
+    a_cx.simulate_resize(gpui_kit::size(gpui_kit::px(1900.), gpui_kit::px(860.)));
+    let (b, mut b_cx, _b_streams) = harness_with_tabs(cx, 1);
+    let a_workspace = a.read_with(&a_cx, |app, _| app.workspace);
+    let b_workspace = b.read_with(&b_cx, |app, _| app.workspace);
+    let disk = tempfile::tempdir().unwrap();
+    let store = MachineStore::open(disk.path().join("machine.json"));
+    for workspace in [a_workspace, b_workspace] {
+        store.workspace_create(Some(workspace), None, None).unwrap();
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let wire = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    let shared = Arc::clone(&store);
+    let served = std::thread::spawn(move || {
+        server::serve_with(
+            peer,
+            local_host::new(),
+            server::Services::with_machine(shared),
+        )
+    });
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let hello =
+        ControlHello::host_rpc("workbench-test", "fixture").with_workbench_client("desktop");
+    let client = Arc::new(
+        ControlClient::over_tcp(
+            wire,
+            &hello,
+            Box::new(move |event| {
+                if let ControlEvent::Layout { workspace, delta } = event
+                    && matches!(*delta, LayoutDelta::WorkbenchChanged)
+                {
+                    let _ = events_tx.send(workspace);
+                }
+            }),
+        )
+        .unwrap(),
+    );
+    let second_wire = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (second_peer, _) = listener.accept().unwrap();
+    let shared = Arc::clone(&store);
+    let served_other = std::thread::spawn(move || {
+        server::serve_with(
+            second_peer,
+            local_host::new(),
+            server::Services::with_machine(shared),
+        )
+    });
+    let other = ControlClient::over_tcp(
+        second_wire,
+        &ControlHello::host_rpc("another", "fixture-other"),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    a_cx.update(|_, cx| {
+        crate::ui::local_link::LocalLink::install_client_for_test(cx, client.clone())
+    });
+    let block_count = |workspace| {
+        store
+            .workbench_layout(workspace)
+            .unwrap()
+            .layout
+            .blocks
+            .len()
+    };
+    for (app, vcx, workspace) in [(&a, &mut a_cx, a_workspace), (&b, &mut b_cx, b_workspace)] {
+        app.update_in(vcx, |app, window, cx| {
+            let weak = cx.entity().downgrade();
+            crate::ui::windows::WindowRegistry::register(
+                cx,
+                app.workspace,
+                window.window_handle(),
+                weak,
+            );
+        });
+        app.update_in(vcx, |app, window, cx| {
+            app.editor_open_on_host(host.clone(), path, window, cx);
+        });
+        wait_until(vcx, |vcx| active_id(app, vcx).is_some());
+        wait_until(vcx, |_| block_count(workspace) == 1);
+    }
+    let text = |app: &Entity<LyrelApp>, vcx: &VisualTestContext| {
+        app.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .unwrap()
+                .input
+                .code()
+                .unwrap()
+                .read(cx)
+                .text()
+                .to_string()
+        })
+    };
+    b.update_in(&mut b_cx, |app, _, cx| {
+        let input = app.active_buffer(cx).unwrap().input.code().unwrap().clone();
+        input.update(cx, |input, cx| input.set_selected_range(2..3, cx));
+    });
+    a_cx.update(|window, cx| window.input("A", cx));
+    wait_until(&mut b_cx, |vcx| text(&b, vcx) == "Abase\n");
+    b.read_with(&b_cx, |app, cx| {
+        assert_eq!(
+            app.active_buffer(cx)
+                .unwrap()
+                .input
+                .code()
+                .unwrap()
+                .read(cx)
+                .selected_range(),
+            3..4
+        );
+    });
+    b_cx.update(|window, cx| window.press("secondary-z", cx));
+    wait_until(&mut a_cx, |vcx| text(&a, vcx) == "base\n");
+    a.update_in(&mut a_cx, |app, _, cx| {
+        let input = app.active_buffer(cx).unwrap().input.code().unwrap().clone();
+        input.update(cx, |input, cx| input.set_selected_range(0..0, cx));
+    });
+    a_cx.update(|window, cx| window.input("B", cx));
+    wait_until(&mut b_cx, |vcx| text(&b, vcx) == "Bbase\n");
+    let release = host.pause_next_write();
+    b_cx.update(|window, cx| window.press("secondary-s", cx));
+    wait_until(&mut b_cx, |_| host.entered.load(Ordering::SeqCst));
+    a_cx.update(|window, cx| window.input("C", cx));
+    release.send(()).unwrap();
+    wait_until(&mut b_cx, |vcx| {
+        b.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .is_some_and(|file| file.dirty && !file.saving)
+        })
+    });
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"Bbase\n");
+    assert_eq!(text(&b, &b_cx), "BCbase\n");
+    a.update_in(&mut a_cx, |app, window, cx| {
+        HostRegistry::insert(cx, host.clone());
+        app.open_diff_overlay(
+            host.id(),
+            remote.path().to_path_buf(),
+            DiffSource::Staged,
+            Some("shared.txt".into()),
+            window,
+            cx,
+        );
+    });
+    wait_until(&mut a_cx, |vcx| {
+        a.read_with(vcx, |app, _| {
+            let Some(diff) = app.tabs[0].diff_overlay.as_ref() else {
+                return false;
+            };
+            let DiffLoad::Ready(snapshot) = &diff.load else {
+                return false;
+            };
+            assert_eq!(diff.host_id, host.id());
+            let added: Vec<_> = snapshot
+                .files
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.kind == LineKind::Added)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(added, ["staged"]);
+            true
+        })
+    });
+    assert_eq!(block_count(a_workspace), 2);
+    let leaf = a.read_with(&a_cx, |app, _| {
+        app.tabs[0].diff_overlay.as_ref().unwrap().block.unwrap()
+    });
+    let position =
+        |view: &VisualTestContext| a.read_with(view, |app, _| app.workbench_diff_position(leaf));
+    wait_until(&mut a_cx, |view| {
+        position(view).is_some_and(|(_, before)| !before)
+    });
+    let anchor = position(&a_cx).unwrap().0;
+    a_cx.update(|window, cx| window.click("workbench-move-diff", cx));
+    wait_until(&mut a_cx, |view| position(view) == Some((anchor, true)));
+    let saved_layout = store.workbench_layout(a_workspace).unwrap();
+    assert_eq!(
+        saved_layout.layout.root.as_ref().unwrap().pane_ids(),
+        [leaf, anchor]
+    );
+    submit(
+        &other,
+        a_workspace,
+        prepare(
+            &saved_layout,
+            WorkbenchLayoutOp::Move {
+                id: leaf,
+                anchor,
+                axis: Axis::Horizontal,
+                first: false,
+            },
+        ),
+    )
+    .unwrap();
+    let workspace_key = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(workspace_key, a_workspace.to_string());
+    cx.update(|cx| {
+        crate::ui::tree_sync::on_layout_delta(
+            cx,
+            HostId::LOCAL,
+            &workspace_key,
+            LayoutDelta::WorkbenchChanged,
+        )
+    });
+    wait_until(&mut a_cx, |view| position(view) == Some((anchor, false)));
+    assert_eq!(text(&b, &b_cx), "BCbase\n");
+    a.update_in(&mut a_cx, |app, window, cx| {
+        app.close_diff_overlay(window, cx)
+    });
+    wait_until(&mut a_cx, |_| block_count(a_workspace) == 1);
+    a.update_in(&mut a_cx, |app, window, cx| {
+        app.editor_close_file(0, window, cx)
+    });
+    let b_layout = store.workbench_layout(b_workspace).unwrap();
+    let code_leaf = *b_layout.layout.blocks.keys().next().unwrap();
+    submit(
+        &other,
+        b_workspace,
+        prepare(&b_layout, WorkbenchLayoutOp::Close { id: code_leaf }),
+    )
+    .unwrap();
+    let workspace_key = events_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(workspace_key, b_workspace.to_string());
+    cx.update(|cx| {
+        crate::ui::tree_sync::on_layout_delta(
+            cx,
+            HostId::LOCAL,
+            &workspace_key,
+            LayoutDelta::WorkbenchChanged,
+        )
+    });
+    wait_until(&mut b_cx, |view| {
+        block_count(a_workspace) == 0 && active_id(&b, view).is_none()
+    });
+    b.read_with(&b_cx, |app, cx| {
+        assert!(app.active_buffer(cx).is_none());
+        assert!(app.editor.read(cx).has_parked_drafts());
+    });
+    b_cx.update(|window, cx| window.click("editor-strip-more", cx));
+    b_cx.update(|window, cx| window.click("editor-strip-row-0", cx));
+    wait_until(&mut b_cx, |_| block_count(b_workspace) == 1);
+    b_cx.update(|window, cx| window.press("secondary-s", cx));
+    wait_until(&mut b_cx, |vcx| {
+        b.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .is_some_and(|file| !file.dirty && !file.saving)
+        })
+    });
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"BCbase\n");
+    assert_eq!(git(&["show", ":shared.txt"]), b"staged\n");
+    assert_eq!(std::fs::read(&local_file).unwrap(), b"local\n");
+
+    a_cx.dispatch_action(lyrel_ui_base::actions::CloseWindow);
+    drop(a_cx);
+    cx.run_until_parked();
+    assert_eq!(
+        b_cx.update(|_, cx| crate::ui::windows::WindowRegistry::count(cx)),
+        1
+    );
+    b.update_in(&mut b_cx, |app, _, cx| {
+        let input = app.active_buffer(cx).unwrap().input.code().unwrap().clone();
+        input.update(cx, |input, cx| input.set_selected_range(0..0, cx));
+    });
+    b_cx.update(|window, cx| window.input("D", cx));
+    b_cx.dispatch_action(lyrel_ui_base::actions::EditorSaveAs);
+    b_cx.run_until_parked();
+    b_cx.update(|window, cx| {
+        window.press("secondary-a", cx);
+        window.input("/alternate.txt", cx);
+        window.press("enter", cx);
+    });
+    let alternate = remote.path().join("alternate.txt");
+    wait_until(&mut b_cx, |vcx| {
+        b.read_with(vcx, |app, cx| {
+            app.active_buffer(cx)
+                .is_some_and(|file| file.path == Path::new("/alternate.txt") && !file.saving)
+        })
+    });
+    let saved = std::fs::read(&alternate).unwrap();
+    assert_eq!(saved, b"DBCbase\n");
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"BCbase\n");
+
+    b_cx.update(|window, cx| window.input("do not save", cx));
+    b.update_in(&mut b_cx, |app, window, cx| {
+        app.editor_close_file(0, window, cx)
+    });
+    b_cx.dispatch_action(lyrel_ui_base::actions::CloseWindow);
+    b_cx.run_until_parked();
+    assert!(b_cx.has_pending_prompt());
+    b_cx.simulate_prompt_answer(t(L10nKey::Cancel));
+    b_cx.run_until_parked();
+    b.read_with(&b_cx, |app, cx| {
+        assert!(app.editor.read(cx).has_parked_drafts())
+    });
+    b_cx.dispatch_action(lyrel_ui_base::actions::CloseWindow);
+    b_cx.run_until_parked();
+    b_cx.simulate_prompt_answer(t(L10nKey::EditorDiscard));
+    drop(b_cx);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| crate::ui::windows::WindowRegistry::open_windows(cx).is_empty()));
+    assert_eq!(std::fs::read(&alternate).unwrap(), saved);
+    client.close();
+    other.close();
+    served_other.join().unwrap().unwrap();
+    served.join().unwrap().unwrap();
+}
+
 fn start_active_markdown_in_source(app: &Entity<LyrelApp>, vcx: &mut VisualTestContext) {
     app.update_in(vcx, |app, _window, cx| {
         let view = app
@@ -966,7 +1407,7 @@ fn external_writes_scenario(cx: &mut TestAppContext, markdown: bool) {
     });
     app.read_with(&vcx, |app, cx| {
         let file = app.active_buffer(cx).unwrap();
-        assert!(matches!(file.conflict, Some(DiskConflict::Changed(_))));
+        assert!(matches!(file.conflict, Some(DiskConflict::Changed(..))));
         assert_eq!(file.input.text().unwrap().read(cx).text().to_string(), text);
         assert!(app.editor.read(cx).is_dirty(HostId::LOCAL, &file.path));
     });
@@ -1109,7 +1550,7 @@ fn text_reload_keeps_a_local_edit_made_during_the_read(cx: &mut TestAppContext) 
         app.read_with(vcx, |app, cx| {
             matches!(
                 app.active_buffer(cx).unwrap().conflict,
-                Some(DiskConflict::Changed(_))
+                Some(DiskConflict::Changed(..))
             )
         })
     });

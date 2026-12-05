@@ -1127,6 +1127,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsGroupConnection => "连接",
         L10nKey::SettingsGroupSession => "会话",
         L10nKey::SettingsGroupSecurity => "安全",
+        L10nKey::SettingsSshBestEffortSave => "尽力保护 SFTP 保存",
+        L10nKey::SettingsSshBestEffortSaveDesc => {
+            "替换文件前验证原始字节。独立的远端写入者仍可能在验证与替换之间修改文件。其他硬链接会保留旧内容。"
+        }
         L10nKey::SettingsRemoteClipboardWrite => "远端剪贴板图片",
         L10nKey::SettingsRemoteClipboardWriteDesc => "允许此主机通过 OSC 5522 写入图片到剪贴板。",
         L10nKey::SettingsIdentityFiles => "身份文件",
@@ -1487,7 +1491,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "lyrel {version} 已发布，你现在是 {current}。安装会重启应用。协议兼容时会保留正在运行的会话；若不兼容，会询问你是保留还是重启 lyrel server。"
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} 已发布，你现在是 {current}。安装会重启应用和 lyrel server：窗格中正在运行的进程将被结束，标签页和布局会以全新的 shell 恢复。"
+            "lyrel {version} 已发布，你现在是 {current}。覆盖安装会停止 Lyrel 后台服务，结束正在运行的终端进程。若要保留这些进程，请将便携 ZIP 解压到单独目录，或使用 setup.exe /SIDE-BY-SIDE=1 安装。"
         }
         L10nKey::UpdateDialogDetailManual => "lyrel {version} 已发布，你现在是 {current}。{hint}",
         L10nKey::UpdateDialogCannotSelfUpdate => "当前安装方式不支持自动更新。",
@@ -3124,6 +3128,8 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffNextChange => "下一处更改 (N)",
         L10nKey::DiffMoveBefore => "转到移动前的第 {line} 行",
         L10nKey::DiffMoveAfter => "转到移动后的第 {line} 行",
+        L10nKey::WorkbenchMoveDiffLeft => "向左移动暂存差异",
+        L10nKey::WorkbenchMoveDiffRight => "向右移动暂存差异",
         L10nKey::DiffContentUnknownBinary => "二进制文件 · 不支持预览",
         L10nKey::DiffContentTextBytes => "文本对比的每个版本上限为 2 MiB。",
         L10nKey::DiffSvgCode => "代码",
@@ -3637,6 +3643,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdSelectAll => "全选",
         L10nKey::CmdSshAddConnection => "SSH：添加连接",
         L10nKey::CmdSshManageProfiles => "SSH：管理主机配置",
+        L10nKey::OpenLegacySessions => "存量会话…",
         L10nKey::CmdSshReconnect => "SSH：重新连接",
         L10nKey::CmdSshRemoteFiles => "SSH：远程文件",
         L10nKey::CmdSshPortForwarding => "SSH：端口转发",

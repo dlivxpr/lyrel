@@ -24,8 +24,7 @@ use crate::ui::right_panel::{
     HEADING, META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TAB_ROW_HEIGHT, TEXT, TEXT_INSET,
 };
 use crate::ui::window_chrome::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, tile_trailing_inset};
-use lyrel_terminal::RemoteTerminal;
-use lyrel_terminal::sftp_client::SftpClient;
+use lyrel_terminal::sftp_client::SftpEndpoint;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use lyrel_ui_base::route::SftpRoute;
 
@@ -80,9 +79,16 @@ pub(crate) enum SftpEdit {
 
 type SftpPaneKey = (Option<lyrel_ui_base::session::WorkspaceId>, u64);
 
+// The file-only adapter runs in this GUI, outside the daemon pane ID space.
+pub(super) fn next_files_pane_id(entity: gpui_kit::EntityId) -> u64 {
+    entity.as_u64() | (1 << 63)
+}
+
 pub(crate) struct SftpPanelState {
     pub(crate) open_pane_id: Option<u64>,
     pub(crate) open_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    file_only: Option<SftpEndpoint>,
+    open_host: Option<lyrel_ui_base::host_ops::SharedHost>,
     pub(crate) cwd: String,
     pub(crate) cwds: std::collections::HashMap<SftpPaneKey, String>,
     shell_cwds: std::collections::HashMap<SftpPaneKey, String>,
@@ -163,6 +169,8 @@ impl SftpPanelState {
         Self {
             open_pane_id: None,
             open_workspace: None,
+            file_only: None,
+            open_host: None,
             cwd: "/".to_string(),
             cwds: std::collections::HashMap::new(),
             shell_cwds: std::collections::HashMap::new(),
@@ -383,6 +391,64 @@ struct SftpRowMenuContext<'a> {
     can_paste: bool,
 }
 
+fn shared_sftp_writer(
+    ssh: lyrel_wire::terminal::SshHost,
+) -> Option<
+    impl Fn(
+        String,
+        &[u8],
+        lyrel_core::host::WriteBaseline,
+    ) -> std::io::Result<lyrel_core::host::DocumentWrite>
+    + Send
+    + Sync,
+> {
+    use lyrel_core::host::{DocumentVersion, DocumentWrite, WriteBaseline};
+    use lyrel_wire::file::{Baseline, Host, Reply, Version};
+    use std::io;
+
+    let state = lyrel_core::core::config::config_dir_path()?.join("next-terminal");
+    let writer = lyrel_client::FileWriter::new(state.clone(), Host::Bare(ssh.clone()));
+    Some(move |path, bytes: &[u8], baseline| {
+        let best_effort = lyrel_core::core::config::saved_ssh_profiles().is_some_and(|profiles| {
+            profiles.into_iter().any(|profile| {
+                profile.best_effort_sftp
+                    && profile.host == ssh.host
+                    && profile.port == ssh.port
+                    && profile.user == ssh.user
+            })
+        });
+        let (baseline, kind) = match baseline {
+            WriteBaseline::Version(version) => (
+                Baseline::Version(Version {
+                    len: version.byte_len(),
+                    sha256: version.sha256(),
+                }),
+                io::ErrorKind::Unsupported,
+            ),
+            WriteBaseline::Missing => (Baseline::Missing, io::ErrorKind::Other),
+            WriteBaseline::Overwrite => (Baseline::Overwrite, io::ErrorKind::Other),
+        };
+        crate::ui::next_terminal::connect_local(&state, false).map_err(io::Error::other)?;
+        match writer
+            .save(path, baseline, bytes, best_effort)
+            .map_err(|error| io::Error::new(kind, error))?
+        {
+            Reply::Saved(version) => Ok(DocumentWrite::Saved {
+                version: DocumentVersion::from_digest(version.len, version.sha256),
+                mtime: None,
+            }),
+            Reply::Conflict => Ok(DocumentWrite::Conflict { mtime: None }),
+            Reply::Unchanged => Err(io::Error::other(
+                "The previous save did not change the file. Save again to retry.",
+            )),
+            Reply::Unresolved => Err(io::Error::other(
+                "The save result is unknown. Reconnect and save again to verify the file first.",
+            )),
+            _ => Err(io::Error::other("unexpected document writer reply")),
+        }
+    })
+}
+
 impl LyrelApp {
     pub(crate) fn toggle_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use lyrel_core::core::config::RightPanelTab;
@@ -445,17 +511,22 @@ impl LyrelApp {
         self.sftp_panel.jobs.clear();
         self.sftp_panel.jobs_error = None;
         self.sftp_panel.open_workspace = None;
+        self.sftp_panel.file_only = None;
+        self.sftp_panel.open_host = None;
         self.sftp_panel.nav_gen = self.sftp_panel.nav_gen.wrapping_add(1);
         self.sftp_panel.loading = false;
         self.sftp_panel.poll_gen = self.sftp_panel.poll_gen.wrapping_add(1);
         cx.notify();
     }
 
-    fn sftp_route(&self) -> SftpRoute {
-        SftpRoute::new(
-            self.sftp_panel.open_pane_id.unwrap_or_default(),
-            self.sftp_panel.open_workspace.clone(),
-        )
+    fn sftp_route(&self) -> SftpEndpoint {
+        self.sftp_panel.file_only.clone().unwrap_or_else(|| {
+            SftpRoute::new(
+                self.sftp_panel.open_pane_id.unwrap_or_default(),
+                self.sftp_panel.open_workspace.clone(),
+            )
+            .into()
+        })
     }
 
     fn pane_workspace(
@@ -475,6 +546,44 @@ impl LyrelApp {
     fn sftp_open_at(&mut self, pane_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.sftp_panel.open_pane_id = Some(pane_id);
         self.sftp_panel.open_workspace = self.pane_workspace(pane_id, window, cx);
+        let bare = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.command_target(window, cx))
+            .and_then(|slot| match slot {
+                crate::ui::pane::PaneSlot::Next(view)
+                    if next_files_pane_id(view.entity_id()) == pane_id =>
+                {
+                    view.read(cx)
+                        .bare_files()
+                        .map(|(spec, host)| (Box::new(spec.clone()), host.clone()))
+                }
+                _ => None,
+            });
+        let bare_writer = bare.map(|(spec, host)| {
+            self.sftp_panel.file_only = Some(SftpEndpoint::bare(pane_id, spec));
+            host
+        });
+        if bare_writer.is_none() {
+            self.sftp_panel.file_only = None;
+        }
+        let host = crate::ui::sftp_host::SftpHost::new(self.sftp_route());
+        let writer = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.detail_pane(window, cx))
+            .and_then(|view| {
+                let view = view.read(cx);
+                (view.pane_id == pane_id).then(|| view.ssh_spec()).flatten()
+            })
+            .and_then(|spec| crate::ui::app::next_ssh_host(&spec))
+            .or(bare_writer)
+            .and_then(shared_sftp_writer);
+        let host = match writer {
+            Some(writer) => host.with_document_writer(writer),
+            None => host,
+        };
+        self.sftp_panel.open_host = Some(std::sync::Arc::new(host));
         self.sftp_panel.nav_gen = self.sftp_panel.nav_gen.wrapping_add(1);
         self.sftp_panel.entries.clear();
         self.sftp_panel.clear_tree();
@@ -520,9 +629,7 @@ impl LyrelApp {
         let generation = self.sftp_panel.nav_gen;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    SftpClient::op(&route, SftpOp::Realpath { path: ".".into() })
-                })
+                .background_spawn(async move { route.op(SftpOp::Realpath { path: ".".into() }) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.sftp_panel.navigation_is_current(pane_id, generation) {
@@ -570,7 +677,7 @@ impl LyrelApp {
         let key = (route.workspace().map(|ws| ws.workspace), pane_id);
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { SftpClient::list(&route, &list_path) })
+                .background_spawn(async move { route.list(&list_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.sftp_panel.navigation_is_current(pane_id, generation) {
@@ -702,9 +809,11 @@ impl LyrelApp {
         }) {
             return Some(host);
         }
-        Some(std::sync::Arc::new(crate::ui::sftp_host::SftpHost::new(
-            self.sftp_route(),
-        )))
+        self.sftp_panel.open_host.clone().or_else(|| {
+            Some(std::sync::Arc::new(crate::ui::sftp_host::SftpHost::new(
+                self.sftp_route(),
+            )))
+        })
     }
 
     fn sftp_download_entry(&mut self, entry: tree::SftpTarget, cx: &mut Context<Self>) {
@@ -752,7 +861,7 @@ impl LyrelApp {
             remote,
             recursive,
         };
-        match SftpClient::transfer_start(&self.sftp_route(), spec) {
+        match self.sftp_route().transfer_start(spec) {
             Ok(_) => self.sftp_panel.error = None,
             Err(e) => self.sftp_panel.error = Some(e),
         }
@@ -784,7 +893,7 @@ impl LyrelApp {
         let generation = self.sftp_panel.nav_gen;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { SftpClient::op(&route, SftpOp::Readlink { path }) })
+                .background_spawn(async move { route.op(SftpOp::Readlink { path }) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.sftp_panel.navigation_is_current(pane_id, generation) {
@@ -826,9 +935,7 @@ impl LyrelApp {
     ) {
         let route = self.sftp_route();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { SftpClient::op(&route, op) })
-                .await;
+            let result = cx.background_spawn(async move { route.op(op) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.sftp_panel.open_pane_id != Some(pane_id) {
                     return;
@@ -1038,7 +1145,7 @@ impl LyrelApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let entries = cx
                     .background_spawn(async move {
-                        SftpClient::list(&route, &directory).map(|entries| (directory, entries))
+                        route.list(&directory).map(|entries| (directory, entries))
                     })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -1168,7 +1275,7 @@ impl LyrelApp {
             };
             #[cfg(test)]
             self.sftp_panel.last_upload_specs.push(spec.clone());
-            match SftpClient::transfer_start(&self.sftp_route(), spec) {
+            match self.sftp_route().transfer_start(spec) {
                 Ok(job_id) => {
                     self.sftp_panel.uploads_awaiting_listing.insert(job_id);
                 }
@@ -1183,7 +1290,7 @@ impl LyrelApp {
     }
 
     pub(crate) fn sftp_cancel_job(&mut self, job_id: u64, cx: &mut Context<Self>) {
-        self.sftp_panel.jobs = RemoteTerminal::sftp_transfer_cancel(job_id);
+        self.sftp_panel.jobs = self.sftp_route().cancel(job_id);
         cx.notify();
     }
 
@@ -1211,7 +1318,7 @@ impl LyrelApp {
 
     fn sftp_poll_jobs(&mut self, cx: &mut Context<Self>) {
         if self.sftp_panel.open_pane_id.is_some() {
-            let jobs = SftpClient::transfer_list(&self.sftp_route());
+            let jobs = self.sftp_route().transfer_list();
             self.sftp_apply_jobs(jobs, cx);
         }
     }
@@ -1297,7 +1404,7 @@ impl LyrelApp {
                     .flatten();
                 let Some(route) = pane else { break };
                 let jobs = cx
-                    .background_spawn(async move { SftpClient::transfer_list(&route) })
+                    .background_spawn(async move { route.transfer_list() })
                     .await;
                 let keep = this
                     .update(cx, |this, cx| {
@@ -1334,7 +1441,7 @@ impl LyrelApp {
                 // never a second permanent timer or a queue of directory requests.
                 let (request, entries) = cx
                     .background_spawn(async move {
-                        let entries = SftpClient::list(&route, request.path());
+                        let entries = route.list(request.path());
                         (request, entries)
                     })
                     .await;

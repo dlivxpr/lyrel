@@ -279,10 +279,7 @@ pub(super) fn parked_shells_keep_cli_identity_input_capture_and_close_scope(daem
             restore: None,
         })
         .unwrap();
-    let tree = match client
-        .request(ControlRequest::WorkspaceTree { workspace: ws })
-        .unwrap()
-    {
+    let tree = match client.request(ControlRequest::workspace_tree(ws)).unwrap() {
         ReplyOk::WorkspaceTree(tree) => tree,
         other => panic!("expected WorkspaceTree, got {other:?}"),
     };
@@ -343,10 +340,7 @@ pub(super) fn parked_shells_keep_cli_identity_input_capture_and_close_scope(daem
             fallback: None,
         })
         .unwrap();
-    let chosen = match client
-        .request(ControlRequest::WorkspaceTree { workspace: ws })
-        .unwrap()
-    {
+    let chosen = match client.request(ControlRequest::workspace_tree(ws)).unwrap() {
         ReplyOk::WorkspaceTree(tree) => tree,
         other => panic!("expected WorkspaceTree, got {other:?}"),
     };
@@ -416,10 +410,7 @@ pub(super) fn parked_shells_keep_cli_identity_input_capture_and_close_scope(daem
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let after_close = match client
-        .request(ControlRequest::WorkspaceTree { workspace: ws })
-        .unwrap()
-    {
+    let after_close = match client.request(ControlRequest::workspace_tree(ws)).unwrap() {
         ReplyOk::WorkspaceTree(tree) => tree,
         other => panic!("expected WorkspaceTree, got {other:?}"),
     };

@@ -1,0 +1,14 @@
+[package]
+name = "lyrel-wire"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.1"
+uuid = { version = "1.28.0", features = ["serde"] }
+
+[lints]
+workspace = true

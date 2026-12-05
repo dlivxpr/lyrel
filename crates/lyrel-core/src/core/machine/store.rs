@@ -24,6 +24,7 @@ mod panes;
 mod pending_close;
 mod sidecar;
 mod tabs;
+mod workbench;
 mod workspaces;
 
 pub use pending_close::PENDING_CLOSE_TTL_ENV;

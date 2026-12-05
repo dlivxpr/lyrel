@@ -220,7 +220,7 @@ mod tests {
             match ControlClientMsg::read(&mut r).expect("read WriteFile") {
                 ControlClientMsg::RequestBlob {
                     req_id,
-                    req: ControlRequest::WriteFile { .. },
+                    req: ControlRequest::WriteFile(_),
                     blob,
                 } => {
                     assert_eq!(blob, b"payload", "the request blob rides the frame");
@@ -264,12 +264,7 @@ mod tests {
         ));
 
         let wrote = client
-            .request_full(
-                ControlRequest::WriteFile {
-                    path: "/tmp/x".into(),
-                },
-                b"payload",
-            )
+            .request_full(ControlRequest::write_file("/tmp/x".into()), b"payload")
             .expect("write");
         assert!(matches!(wrote.reply, ReplyOk::Unit));
 
@@ -339,6 +334,7 @@ mod tests {
                 link: Some("unit".into()),
                 action: Some(RouteAction::Forward),
                 error: None,
+                runtime_paths: None,
             })
             .expect("encode the ack");
             write_frame(&mut w, ROUTE_KIND, &ack).expect("send the ack");
@@ -390,6 +386,7 @@ mod tests {
                 link: None,
                 action: None,
                 error: Some("no such distro".into()),
+                runtime_paths: None,
             })
             .expect("encode the refusal");
             write_frame(&mut w, ROUTE_KIND, &ack).expect("send the refusal");

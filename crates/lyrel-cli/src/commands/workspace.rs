@@ -46,7 +46,7 @@ pub(super) fn ws_ls(backend: &mut dyn Backend) -> Result<Outcome> {
 fn ws_tree(explicit: Option<&str>, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let machine = fetch_machine(backend)?;
     let id = resolve_ws(explicit, ctx, &machine)?;
-    match backend.control(ControlRequest::WorkspaceTree { workspace: id })? {
+    match backend.control(ControlRequest::workspace_tree(id))? {
         ReplyOk::WorkspaceTree(ws) => report(
             output::workspace_tree(&ws, &machine),
             serde_json::to_value(&*ws)?,

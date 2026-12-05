@@ -343,18 +343,29 @@ impl LyrelApp {
         let mut startup_error: Option<gpui_kit::SharedString> = None;
         let (tabs, active) = match session {
             None => {
-                let first = Self::new_terminal(
-                    super::PendingTerminalRequest::shell(
-                        pane_ws.clone(),
-                        Some(workspace),
-                        font_size,
-                        initial_cwd,
-                        None,
-                        None,
-                    ),
+                let first = Self::next_shell_slot(
+                    workspace,
+                    pane_ws.as_ref(),
+                    initial_cwd.as_deref(),
+                    None,
+                    font_size,
                     window,
                     cx,
-                );
+                )
+                .unwrap_or_else(|| {
+                    Self::new_terminal(
+                        super::PendingTerminalRequest::shell(
+                            pane_ws.clone(),
+                            Some(workspace),
+                            font_size,
+                            initial_cwd,
+                            None,
+                            None,
+                        ),
+                        window,
+                        cx,
+                    )
+                });
                 (vec![Tab::new(Pane::leaf(first))], 0)
             }
             some => {
@@ -489,6 +500,8 @@ impl LyrelApp {
             panel_search,
             monitor,
             editor,
+            code_blocks: Default::default(),
+            workbench_layout: None,
             _editor_events: editor_events,
             _editor_observer: editor_observer,
             sidebar_width: Rc::new(Cell::new(sidebar_width)),

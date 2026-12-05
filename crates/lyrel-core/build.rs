@@ -1,7 +1,5 @@
 #[cfg(windows)]
-#[allow(dead_code)] // The build script verifies prepared inputs, not installed paths.
-#[path = "src/conpty_files.rs"]
-mod conpty_files;
+use lyrel_conpty as conpty_files;
 
 fn main() {
     #[cfg(windows)]
@@ -28,7 +26,6 @@ fn verify_conpty() -> std::io::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest = root.join("assets/windows/conpty/manifest.json");
     println!("cargo:rerun-if-changed={}", manifest.display());
-    println!("cargo:rerun-if-changed=src/conpty_files.rs");
     println!("cargo:rerun-if-env-changed=LYREL_CONPTY_DIR");
     let source = std::env::var_os("LYREL_CONPTY_DIR")
         .map(PathBuf::from)

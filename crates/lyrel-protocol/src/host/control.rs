@@ -277,10 +277,36 @@ impl Host for ControlHost {
         guard_off_ui();
         let got = self
             .client
-            .request_full(ControlRequest::WriteFile { path: wire_path(p) }, bytes)?;
+            .request_full(ControlRequest::write_file(wire_path(p)), bytes)?;
         match got.reply {
             ReplyOk::Meta(meta) => Ok(meta),
             other => Err(wrong_shape("the written file's metadata", &other)),
+        }
+    }
+
+    fn write_document(
+        &self,
+        p: &Path,
+        bytes: &[u8],
+        baseline: super::WriteBaseline,
+    ) -> io::Result<super::DocumentWrite> {
+        guard_off_ui();
+        if !self.peer().has_feature(feature::DOCUMENT_WRITE) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "update lyrel-server to save with a document baseline",
+            ));
+        }
+        match self
+            .client
+            .request_full(
+                ControlRequest::write_document(wire_path(p), baseline),
+                bytes,
+            )?
+            .reply
+        {
+            ReplyOk::Path(envelope) => serde_json::from_str(&envelope).map_err(io::Error::other),
+            other => Err(wrong_shape("a document write result", &other)),
         }
     }
 
@@ -753,7 +779,10 @@ mod tests {
                     },
                     ControlClientMsg::RequestBlob {
                         req_id,
-                        req: ControlRequest::WriteFile { path },
+                        req:
+                            ControlRequest::WriteFile(
+                                crate::daemon::control::FileWriteTarget::Unconditional { path },
+                            ),
                         blob,
                     } => {
                         assert_eq!(path, "/home/dev/out.txt");

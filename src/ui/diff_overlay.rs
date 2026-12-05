@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Background, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Window, div, prelude::*, px, rems,
+    AnyElement, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, SharedString, Window, div, prelude::*, px, rems,
 };
 
 use crate::core::git::status::DecoStatus;
@@ -41,8 +41,8 @@ use crate::ui::diff_list::{ContentViews, DiffRow, FileHead, RowAt};
 use crate::ui::diff_probe::{DiffProbeKey, ProbeCompletion, ProbeRequest};
 use crate::ui::diff_rows::{DiffSelection, Side, SplitCell, SplitRow, UnifiedRow, expand_tabs};
 use crate::ui::document_column::{
-    DocumentChrome, glyph_content, glyph_split, glyph_unified, switch_cell_sliding, switch_ink,
-    switch_track, switch_track_sliding,
+    glyph_content, glyph_split, glyph_unified, switch_cell_sliding, switch_ink, switch_track,
+    switch_track_sliding,
 };
 use crate::ui::right_panel::{HEADING, META, META_MONO, TEXT, TEXT_MONO, git_badge, info_chip};
 use crate::ui::scm::path::relative_time;
@@ -61,6 +61,7 @@ pub(crate) enum DiffLoad {
 }
 
 pub(crate) struct DiffOverlayState {
+    pub(crate) block: Option<lyrel_core::core::machine::workbench::BlockId>,
     pub(crate) host_id: lyrel_ui_base::host_ops::HostId,
     pub(crate) cwd: PathBuf,
     /// Which patch this overlay is showing. Part of its identity, not a
@@ -140,19 +141,6 @@ impl DiffMeasurement {
     }
 }
 
-/// Paints the full-window diff surface without inheriting workspace opacity.
-/// The preset's solid or gradient design remains intact, but neither it nor
-/// the plain theme fallback may reveal the OS backdrop through diff text.
-fn diff_overlay_background(
-    active: Option<&lyrel_ui_base::presets::ActiveBackground>,
-    fallback: Hsla,
-) -> Background {
-    match active {
-        Some(bg) => crate::ui::theme::window_background_opaque(bg),
-        None => fallback.alpha(1.0).into(),
-    }
-}
-
 impl LyrelApp {
     pub(crate) fn toggle_diff_overlay(
         &mut self,
@@ -179,6 +167,69 @@ impl LyrelApp {
 
     pub(crate) fn open_diff_overlay(
         &mut self,
+        host: lyrel_ui_base::host_ops::HostId,
+        cwd: PathBuf,
+        source: DiffSource,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use lyrel_core::core::machine::{
+            Axis,
+            workbench::{WorkbenchBlock, WorkbenchLayoutOp},
+        };
+
+        if source == DiffSource::Staged {
+            let matching = self
+                .tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.diff_overlay.as_ref())
+                .is_some_and(|view| {
+                    view.host_id == host && view.cwd == cwd && view.source == source
+                });
+            if !matching {
+                let id = uuid::Uuid::new_v4();
+                let tab = self.tabs.get(self.tabs.active_index()).map(|tab| tab.id());
+                let payload =
+                    serde_json::json!({"tab": tab, "host": host.0, "cwd": cwd, "path": focus})
+                        .to_string();
+                let block = WorkbenchBlock::new("staged-diff".into(), payload);
+                let next_cwd = cwd.clone();
+                let next_focus = focus.clone();
+                if self.edit_workbench_layout(
+                    window,
+                    cx,
+                    move |layout| {
+                        Some(WorkbenchLayoutOp::Split {
+                            anchor: crate::ui::app::workbench_layout::first_leaf(layout),
+                            id,
+                            block,
+                            axis: Axis::Horizontal,
+                            first: false,
+                        })
+                    },
+                    move |app, window, cx| {
+                        app.open_diff_presentation(
+                            Some(id),
+                            host,
+                            next_cwd,
+                            DiffSource::Staged,
+                            next_focus,
+                            window,
+                            cx,
+                        );
+                    },
+                ) {
+                    return;
+                }
+            }
+        }
+        self.open_diff_presentation(None, host, cwd, source, focus, window, cx);
+    }
+
+    fn open_diff_presentation(
+        &mut self,
+        block: Option<lyrel_core::core::machine::workbench::BlockId>,
         host: lyrel_ui_base::host_ops::HostId,
         cwd: PathBuf,
         source: DiffSource,
@@ -217,13 +268,32 @@ impl LyrelApp {
             }
             None => {}
         }
-        self.remember_active_pane(window, cx);
+        self.mount_diff_presentation(active, true, block, host, cwd, source, focus, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mount_diff_presentation(
+        &mut self,
+        index: usize,
+        foreground: bool,
+        block: Option<lyrel_core::core::machine::workbench::BlockId>,
+        host: lyrel_ui_base::host_ops::HostId,
+        cwd: PathBuf,
+        source: DiffSource,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if foreground {
+            self.remember_active_pane(window, cx);
+        }
         let focus_handle = cx.focus_handle();
         self.watch_document_status_focus(&focus_handle, window, cx);
-        let Some(tab) = self.tabs.get_mut(active) else {
+        let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
         tab.diff_overlay = Some(DiffOverlayState {
+            block,
             host_id: host,
             cwd,
             source,
@@ -253,8 +323,12 @@ impl LyrelApp {
             measurement: None,
             epoch: None,
         });
-        window.focus(&focus_handle, cx);
-        self.spawn_diff_probe(cx);
+        if foreground {
+            window.focus(&focus_handle, cx);
+        }
+        if index == self.tabs.active_index() {
+            self.spawn_diff_probe(cx);
+        }
         cx.notify();
     }
 
@@ -310,6 +384,7 @@ impl LyrelApp {
     pub(crate) fn mount_test_diff_overlay(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.active_mut() {
             tab.diff_overlay = Some(DiffOverlayState {
+                block: None,
                 host_id: lyrel_ui_base::host_ops::HostId::LOCAL,
                 cwd: PathBuf::from("/repo"),
                 source: DiffSource::Head,
@@ -342,6 +417,43 @@ impl LyrelApp {
     }
 
     pub(crate) fn close_diff_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use lyrel_core::core::machine::workbench::WorkbenchLayoutOp;
+        let block = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.diff_overlay.as_ref())
+            .and_then(|diff| diff.block);
+        if let Some(id) = block
+            && self.edit_workbench_layout(
+                window,
+                cx,
+                move |layout| {
+                    layout
+                        .layout
+                        .blocks
+                        .contains_key(&id)
+                        .then_some(WorkbenchLayoutOp::Close { id })
+                },
+                move |app, window, cx| {
+                    if let Some(ix) = app.tabs.iter().position(|tab| {
+                        tab.diff_overlay.as_ref().and_then(|diff| diff.block) == Some(id)
+                    }) {
+                        if ix == app.tabs.active_index() {
+                            app.close_diff_presentation(window, cx);
+                        } else if let Some(tab) = app.tabs.get_mut(ix) {
+                            tab.diff_overlay = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            )
+        {
+            return;
+        }
+        self.close_diff_presentation(window, cx);
+    }
+
+    fn close_diff_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::ui::tab::OverlayTop;
 
         let Some(tab) = self.tabs.active_mut() else {
@@ -491,7 +603,7 @@ impl LyrelApp {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
     }
 
-    fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
         let active = self.tabs.active_index();
         let Some(overlay) = self.tabs.get(active).and_then(|t| t.diff_overlay.as_ref()) else {
             return;
@@ -726,7 +838,6 @@ impl LyrelApp {
 
     pub(crate) fn render_diff_overlay(
         &mut self,
-        chrome: DocumentChrome,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -766,33 +877,13 @@ impl LyrelApp {
             DiffBody::Rows(snap) => self.diff_rows_list(overlay, snap, cx),
         };
 
-        let header = self.diff_header(overlay, chrome, window, cx);
+        let header = self.diff_header(overlay, window, cx);
         let focus_handle = overlay.focus_handle.clone();
 
-        let shell = v_flex();
-        let shell = match chrome {
-            DocumentChrome::Fill => shell
-                .absolute()
-                .inset_0()
-                .occlude()
-                // Opaque on purpose: this overlay covers the entire workspace,
-                // so window translucency and backdrop material must stop here.
-                .bg(diff_overlay_background(
-                    cx.try_global::<lyrel_ui_base::presets::ActiveBackground>(),
-                    cx.theme().background,
-                ))
-                // The opaque fill above covers the theme background image the
-                // workspace root paints, so the overlay carries its own copy,
-                // dimmed back to the strength it had when this overlay was
-                // itself translucent.
-                .children(crate::ui::app::overlay_surface_layers(cx)),
-            // Docked, the column wrapper has already painted the surface this
-            // sits on — the same one the right panel uses — and nothing behind
-            // it needs stopping.
-            DocumentChrome::Dock => shell.size_full().min_w_0(),
-        };
         Some(
-            shell
+            v_flex()
+                .size_full()
+                .min_w_0()
                 .text_color(cx.theme().foreground)
                 .track_focus(&focus_handle)
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -834,22 +925,19 @@ impl LyrelApp {
     fn diff_header(
         &self,
         overlay: &DiffOverlayState,
-        chrome: DocumentChrome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (branch, files, untracked, added, removed) = match &overlay.load {
+        let (branch, added, removed) = match &overlay.load {
             DiffLoad::Ready(s) => {
-                let stats = s.stats();
-                let (a, r) = stats.totals;
-                (s.branch.clone(), s.files.len(), stats.untracked_count, a, r)
+                let (a, r) = s.stats().totals;
+                (s.branch.clone(), a, r)
             }
-            _ => (String::new(), 0, 0, 0, 0),
+            _ => (String::new(), 0, 0),
         };
         let mono = SharedString::from(self.font_family.clone());
         let subject = source_subject(&overlay.source, branch);
-        let subject_takes_the_slack =
-            chrome.is_dock() && !subject.is_rev && subject.label.is_none();
+        let subject_takes_the_slack = !subject.is_rev && subject.label.is_none();
         let hover = gpui_kit::rgb(cx.global::<lyrel_ui_base::presets::Surfaces>().window.hover);
         let row = h_flex().id("diff-overlay-header").test_support();
         row.flex_shrink_0()
@@ -864,7 +952,6 @@ impl LyrelApp {
                 + (crate::ui::window_chrome::TILE_SIZE - CLOSE_TILE) / 2.))
             .gap_2()
             .items_center()
-            .children(self.render_document_terminal_button(chrome, window, cx))
             .child(
                 gpui_kit::svg()
                     .path(subject.icon)
@@ -1004,29 +1091,7 @@ impl LyrelApp {
             .when(
                 matches!(overlay.load, DiffLoad::Ready(_)) && overlay.focus.is_none(),
                 |bar| {
-                    let mut summary = t_plural(L10nKey::DiffChangedFiles, files, &[]);
-                    if untracked > 0 {
-                        summary.push_str(&t_plural(L10nKey::DiffUntrackedCount, untracked, &[]));
-                    }
-                    // The file count is the first thing a column drops: the
-                    // same number is one line down, at the top of the list.
-                    // The totals stay — they have no second home.
-                    bar.when(!chrome.is_dock(), |bar| {
-                        bar.child(
-                            div()
-                                // Fill can be narrower than this summary's
-                                // intrinsic width. Yield the text slot before
-                                // moving the existing switches offscreen.
-                                .min_w_0()
-                                .flex_shrink(999.)
-                                .truncate()
-                                .text_size(rems(META))
-                                .font_features(tabular())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(summary),
-                        )
-                    })
-                    .when(added > 0, |bar| {
+                    bar.when(added > 0, |bar| {
                         bar.child(
                             div()
                                 .text_size(rems(META))
@@ -1099,11 +1164,35 @@ impl LyrelApp {
                     .flex_shrink_0()
                     .child(self.diff_view_switch(window, cx)),
             )
-            // Where the panel sits, answered by the same two cells the code panel
-            // offers. This used to be a right-click menu only, so the one surface
-            // whose whole point is showing half a screen of context had no way to
-            // ask for the screen.
-            .child(self.document_layout_switch(chrome, window, cx))
+            .when_some(
+                overlay.block.and_then(|id| {
+                    self.workbench_diff_position(id)
+                        .map(|(anchor, before)| (id, anchor, before))
+                }),
+                |bar, (id, anchor, before)| {
+                    let (icon, label) = if before {
+                        (IconName::ArrowRight, L10nKey::WorkbenchMoveDiffRight)
+                    } else {
+                        (IconName::ArrowLeft, L10nKey::WorkbenchMoveDiffLeft)
+                    };
+                    bar.child(
+                        div()
+                            .id("workbench-move-diff")
+                            .test_support()
+                            .debug_selector(|| "workbench-move-diff".into())
+                            .child(
+                                Button::new("move")
+                                    .small()
+                                    .icon(Icon::new(icon))
+                                    .ghost()
+                                    .tooltip(t(label))
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.move_workbench_diff(id, anchor, !before, window, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .child(
                 div().occlude().flex_shrink_0().child(
                     crate::ui::window_chrome::chrome_tile_sized(
@@ -3501,30 +3590,6 @@ mod tests {
     use crate::ui::scm::diff::{AUTO_COLLAPSE_LINES, DiffLine, LineKind, MAX_RENDERED_FILES};
     use lyrel_ui_base::i18n::set_locale;
 
-    #[test]
-    fn full_window_diff_background_is_opaque_with_or_without_a_preset() {
-        let active = lyrel_ui_base::presets::ActiveBackground {
-            fill: lyrel_ui_base::presets::Fill::Solid(0x12_34_56),
-            opacity: Some(0.2),
-            image: None,
-        };
-        let mut fallback: Hsla = gpui_kit::rgb(0x65_43_21).into();
-        fallback.a = 0.3;
-        let mut opaque_fallback = fallback;
-        opaque_fallback.a = 1.0;
-
-        assert_eq!(
-            diff_overlay_background(Some(&active), fallback),
-            crate::ui::theme::window_background_opaque(&active),
-            "the active preset must keep its fill while discarding workspace translucency"
-        );
-        assert_eq!(
-            diff_overlay_background(None, fallback),
-            opaque_fallback.into(),
-            "the theme fallback must also block the window material"
-        );
-    }
-
     fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, text: &str) -> DiffLine {
         DiffLine {
             kind,
@@ -4407,6 +4472,9 @@ mod overlay_gpui_tests {
             label: None,
         };
         show(&app, &mut vcx, source.clone());
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.set_document_layout(DocumentLayout::Fill, cx)
+        });
         let snapshot = app.read_with(&vcx, |app, _| {
             let DiffLoad::Ready(snapshot) = &app.tabs[0].diff_overlay.as_ref().unwrap().load else {
                 panic!("ready fixture patch");
@@ -4419,34 +4487,19 @@ mod overlay_gpui_tests {
                 vcx.simulate_resize(gpui_kit::size(px(width), px(900.)));
                 vcx.run_until_parked();
                 vcx.update(|window, cx| window.render_frame(cx));
-                let layout = vcx
-                    .debug_bounds("document-layout-switch")
-                    .expect("Dock / Fill track");
+                assert!(vcx.debug_bounds("document-layout-switch").is_none());
+                assert!(vcx.debug_bounds("document-back-to-terminal").is_none());
                 let view = vcx
                     .debug_bounds("diff-overlay-view")
                     .expect("Split / Unified track");
-                assert!((layout.center().y - view.center().y).abs() * scale <= px(1.));
-                assert!(view.right() <= layout.left());
-                if let Some(column) = vcx.debug_bounds("document-column") {
-                    let content = vcx
-                        .debug_bounds("document-content")
-                        .expect("docked diff content");
-                    assert!(
-                        (content.size.width - (column.size.width - px(1.))).abs() * scale <= px(1.),
-                        "scale={scale}, width={width}: column={column:?}, content={content:?}"
-                    );
-                }
-                // Native windows and restored bounds have a 720pt floor. Keep
-                // the sub-minimum fallback scenario without claiming its
-                // controls form a supported native surface.
-                if width < 720. {
-                    assert!(vcx.debug_bounds("document-column").is_none());
-                    assert_eq!(
-                        app.read_with(&vcx, |app, cx| app.document_layout(cx)),
-                        DocumentLayout::Dock
-                    );
-                    continue;
-                }
+                let column = vcx.debug_bounds("document-column").expect("Diff is docked");
+                let content = vcx
+                    .debug_bounds("document-content")
+                    .expect("docked diff content");
+                assert!(
+                    (content.size.width - (column.size.width - px(1.))).abs() * scale <= px(1.)
+                );
+                assert!(view.left() >= column.left() && view.right() <= column.right());
                 for (choice, mode) in [
                     (L10nKey::DiffViewUnified, DiffViewMode::Unified),
                     (L10nKey::DiffViewSplit, DiffViewMode::Split),
@@ -4456,122 +4509,33 @@ mod overlay_gpui_tests {
                         .expect("existing diff view choice");
                     assert!(
                         button.left() >= px(0.) && button.right() <= px(width),
-                        "scale={scale}, width={width}, choice={}: button={button:?}, layout={layout:?}, view={view:?}",
+                        "scale={scale}, width={width}, choice={}: button={button:?}, view={view:?}",
                         t(choice)
                     );
                     vcx.simulate_click(button.center(), gpui_kit::Modifiers::none());
                     vcx.run_until_parked();
                     assert_eq!(vcx.update(|_, cx| cx.global::<Config>().diff_view), mode);
                 }
-                for (choice, intended) in [
-                    (L10nKey::DocumentFill, DocumentLayout::Fill),
-                    (L10nKey::DocumentDock, DocumentLayout::Dock),
-                ] {
-                    let button = vcx
-                        .debug_bounds(t(choice))
-                        .expect("existing document layout choice");
-                    assert!(button.left() >= px(0.) && button.right() <= px(width));
-                    vcx.update(|window, _| {
-                        let close = window.find("diff-overlay-close").bounds();
-                        assert!(close.left() >= px(0.) && close.right() <= px(width));
-                    });
-                    vcx.simulate_click(button.center(), gpui_kit::Modifiers::none());
-                    vcx.run_until_parked();
-                    app.read_with(&vcx, |app, cx| {
-                        assert_eq!(app.document_layout(cx), intended);
-                        let overlay = app.tabs[0].diff_overlay.as_ref().unwrap();
-                        assert_eq!(overlay.source, source);
-                        assert_eq!(overlay.expanded.get("a.rs"), Some(&true));
-                        let DiffLoad::Ready(current) = &overlay.load else {
-                            panic!("layout and view choices retain the patch");
-                        };
-                        assert!(Arc::ptr_eq(current, &snapshot));
-                    });
-                }
+                vcx.update(|window, _| {
+                    let close = window.find("diff-overlay-close").bounds();
+                    assert!(close.left() >= column.left() && close.right() <= column.right());
+                });
+                app.read_with(&vcx, |app, cx| {
+                    assert_eq!(app.document_layout(cx), DocumentLayout::Fill);
+                    let overlay = app.tabs[0].diff_overlay.as_ref().unwrap();
+                    assert_eq!(overlay.source, source);
+                    assert_eq!(overlay.expanded.get("a.rs"), Some(&true));
+                    let DiffLoad::Ready(current) = &overlay.load else {
+                        panic!("resizing and switching views retain the patch");
+                    };
+                    assert!(Arc::ptr_eq(current, &snapshot));
+                });
             }
         }
         vcx.simulate_resize(gpui_kit::size(px(720.), px(900.)));
         vcx.update(|window, cx| window.click("diff-overlay-close", cx));
         vcx.run_until_parked();
         assert!(app.read_with(&vcx, |app, _| app.tabs[0].diff_overlay.is_none()));
-    }
-
-    /// Returning to the terminal docks the current diff instead of closing or
-    /// reloading it. The same button the editor uses must preserve a focused
-    /// file and the view mode, and change only this tab's document layout.
-    #[gpui_kit::test]
-    fn the_filled_diffs_terminal_button_docks_without_losing_the_patch(cx: &mut TestAppContext) {
-        use lyrel_core::core::config::DocumentLayout;
-
-        let (app, mut vcx, _panes) = test_window::harness_with_tabs(cx, 2);
-        vcx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
-        // A supplied patch has no background git probe that can replace the
-        // fixture while the simulated click pumps the executor.
-        let source = DiffSource::Patch {
-            id: "terminal-return-test".into(),
-            label: None,
-        };
-        show(&app, &mut vcx, source.clone());
-        let snapshot = app.update_in(&mut vcx, |app, _, cx| {
-            app.set_document_layout(DocumentLayout::Fill, cx);
-            app.update_config(cx, |cfg| cfg.diff_view = DiffViewMode::Unified);
-            let overlay = app
-                .tabs
-                .active_mut()
-                .expect("active tab exists")
-                .diff_overlay
-                .as_mut()
-                .unwrap();
-            overlay.focus = Some("a.rs".into());
-            let DiffLoad::Ready(snapshot) = &overlay.load else {
-                panic!("the fixture has a ready patch");
-            };
-            snapshot.clone()
-        });
-        vcx.executor()
-            .advance_clock(std::time::Duration::from_millis(300));
-        vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            window.render_frame(cx);
-        });
-        let button = vcx
-            .debug_bounds("document-back-to-terminal")
-            .expect("a filled diff exposes the terminal button");
-        vcx.simulate_click(button.center(), gpui_kit::Modifiers::none());
-
-        app.update_in(&mut vcx, |app, _, cx| {
-            assert_eq!(app.document_layout(cx), DocumentLayout::Dock);
-            assert_eq!(
-                app.tabs[1].document_layout(),
-                None,
-                "other tabs keep their layout"
-            );
-            assert_eq!(cx.global::<Config>().diff_view, DiffViewMode::Unified);
-            let overlay = app.tabs[app.tabs.active_index()]
-                .diff_overlay
-                .as_ref()
-                .unwrap();
-            assert_eq!(overlay.source, source);
-            assert_eq!(overlay.focus.as_deref(), Some("a.rs"));
-            assert_eq!(overlay.expanded.get("a.rs"), Some(&true));
-            let DiffLoad::Ready(current) = &overlay.load else {
-                panic!("docking keeps the ready patch");
-            };
-            assert!(
-                Arc::ptr_eq(current, &snapshot),
-                "docking does not reload the patch"
-            );
-        });
-        vcx.executor()
-            .advance_clock(std::time::Duration::from_millis(300));
-        vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            window.render_frame(cx);
-        });
-        assert!(
-            vcx.debug_bounds("document-back-to-terminal").is_none(),
-            "a docked diff already has the terminal beside it"
-        );
     }
 
     /// Every header branch, every row renderer, once each. A missing icon, an
@@ -5068,6 +5032,7 @@ mod selection_gpui_tests {
                 ))));
             app.tabs.select(0);
             app.tabs[0].diff_overlay = Some(DiffOverlayState {
+                block: None,
                 host_id: lyrel_ui_base::host_ops::HostId::LOCAL,
                 cwd: PathBuf::from("/repo"),
                 source: DiffSource::Head,
@@ -8589,6 +8554,7 @@ mod highlight_gpui_tests {
                     ContentState::Ready(Arc::clone(&content_file)),
                 );
                 this.tabs[active].diff_overlay = Some(DiffOverlayState {
+                    block: None,
                     host_id: HostId::LOCAL,
                     cwd: PathBuf::from("/virtual-content"),
                     source: DiffSource::Head,

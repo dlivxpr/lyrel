@@ -363,6 +363,57 @@ pub trait HostWrite: Send {
     fn cancel(self: Box<Self>);
 }
 
+/// A version covers the original encoded bytes, including any BOM and line endings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentVersion {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl DocumentVersion {
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        use sha2::{Digest as _, Sha256};
+        Self {
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+
+    pub fn from_digest(len: u64, sha256: [u8; 32]) -> Self {
+        Self { len, sha256 }
+    }
+
+    pub fn byte_len(self) -> u64 {
+        self.len
+    }
+
+    pub fn sha256(self) -> [u8; 32] {
+        self.sha256
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteBaseline {
+    Version(DocumentVersion),
+    Missing,
+    /// Reserved for a write whose caller explicitly chose to replace the target.
+    Overwrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentWrite {
+    Saved {
+        version: DocumentVersion,
+        mtime: Option<MTime>,
+    },
+    Conflict {
+        mtime: Option<MTime>,
+    },
+}
+
+// Host impls that cannot enforce this contract must refuse before writing.
 pub trait Host: Send + Sync + 'static {
     fn id(&self) -> HostId;
 
@@ -620,6 +671,14 @@ pub trait Host: Send + Sync + 'static {
     ) -> io::Result<ContentResults>;
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta>;
+
+    fn write_document(&self, _: &Path, _: &[u8], _: WriteBaseline) -> io::Result<DocumentWrite> {
+        guard_off_ui();
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host cannot enforce the requested document write baseline",
+        ))
+    }
 
     /// Open a streaming write session targeting `p` on this Host, or report
     /// that this transport does not support chunked writes. Never falls back

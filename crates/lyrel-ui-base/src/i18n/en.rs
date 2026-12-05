@@ -1264,6 +1264,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsGroupConnection => "Connection",
         L10nKey::SettingsGroupSession => "Session",
         L10nKey::SettingsGroupSecurity => "Security",
+        L10nKey::SettingsSshBestEffortSave => "Best-effort SFTP saves",
+        L10nKey::SettingsSshBestEffortSaveDesc => {
+            "Check the original bytes before replacing a file. An independent remote writer can still change it between the check and replacement. Other hard links retain the old content."
+        }
         L10nKey::SettingsRemoteClipboardWrite => "Remote clipboard images",
         L10nKey::SettingsRemoteClipboardWriteDesc => {
             "Let this host put images on your clipboard (OSC 5522)."
@@ -1684,7 +1688,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "lyrel {version} is available — you're on {current}. Installing restarts the app. Running sessions are kept when the protocol is compatible; if it is incompatible, you will be asked whether to keep or restart lyrel server."
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} is available — you're on {current}. Installing restarts the app and lyrel server: running processes in your panes will end, and your tabs and layout will come back with fresh shells."
+            "lyrel {version} is available — you're on {current}. Installing in place stops the Lyrel background service and ends its running terminal processes. To keep them running, install to a separate folder using the portable ZIP or setup.exe /SIDE-BY-SIDE=1."
         }
         L10nKey::UpdateDialogDetailManual => {
             "lyrel {version} is available — you're on {current}. {hint}"
@@ -3497,6 +3501,8 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::DiffNextChange => "Next change (N)",
         L10nKey::DiffMoveBefore => "Go to original line {line}",
         L10nKey::DiffMoveAfter => "Go to moved line {line}",
+        L10nKey::WorkbenchMoveDiffLeft => "Move Staged Diff Left",
+        L10nKey::WorkbenchMoveDiffRight => "Move Staged Diff Right",
         L10nKey::DiffContentUnknownBinary => "Binary file · No supported preview",
         L10nKey::DiffContentTextBytes => "Text comparison is limited to 2 MiB per version.",
         L10nKey::DiffSvgCode => "Code",
@@ -4092,6 +4098,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdSelectAll => "Select All",
         L10nKey::CmdSshAddConnection => "SSH: Add Connection",
         L10nKey::CmdSshManageProfiles => "SSH: Manage Profiles",
+        L10nKey::OpenLegacySessions => "Legacy sessions…",
         L10nKey::CmdSshReconnect => "SSH: Reconnect",
         L10nKey::CmdSshRemoteFiles => "SSH: Remote Files",
         L10nKey::CmdSshPortForwarding => "SSH: Port Forwarding",

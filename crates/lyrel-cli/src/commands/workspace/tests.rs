@@ -131,7 +131,7 @@ fn ws_tree_asks_for_the_resolved_workspace() {
         backend.control_calls,
         vec![
             ControlRequest::MachineGet,
-            ControlRequest::WorkspaceTree { workspace: api.id },
+            ControlRequest::workspace_tree(api.id),
         ]
     );
 }

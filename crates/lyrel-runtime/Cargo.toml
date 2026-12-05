@@ -1,0 +1,39 @@
+[package]
+name = "lyrel-runtime"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+default = ["next-format-v2"]
+next-format-v2 = []
+
+[dependencies]
+anyhow.workspace = true
+lyrel-transport = { path = "../lyrel-transport" }
+lyrel-wire = { path = "../lyrel-wire" }
+lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-sftp = { path = "../lyrel-sftp" }
+rio-vt = { workspace = true, features = ["graphics"] }
+rio-graphics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { version = "1.28.0", features = ["v4", "serde"] }
+tempfile = "3"
+sha2 = "0.11.1"
+base64 = "0.22"
+subtle = "2"
+russh = "=0.65.1"
+tokio = { version = "1.53.3", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+lyrel-client = { path = "../lyrel-client" }
+
+[lints]
+workspace = true

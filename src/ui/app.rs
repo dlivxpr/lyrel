@@ -45,9 +45,12 @@ mod editor_panel;
 mod editor_render;
 mod file_tree_bridge;
 mod initialization;
+mod next_terminal_binding;
+pub(in crate::ui) use next_terminal_binding::ssh_host as next_ssh_host;
 mod pane_binding;
 pub(crate) use pane_binding::PendingTerminalRequest;
 mod settings_bridge;
+pub(crate) mod workbench_layout;
 mod workspace_input;
 use crate::ui::theme::{apply_theme, set_menus};
 
@@ -300,6 +303,11 @@ pub struct LyrelApp {
     /// `right_panel`, shared with Info's Ports section.
     pub(crate) monitor: crate::ui::panel_monitor::MonitorState,
     pub(crate) editor: Entity<lyrel_workbench_editor::code_editor::EditorPanelState>,
+    code_blocks: std::collections::HashMap<workbench_layout::CodeView, workbench_layout::CodeBlock>,
+    workbench_layout: Option<(
+        WorkspaceId,
+        lyrel_core::core::machine::workbench::WorkbenchLayout,
+    )>,
     _editor_events: Subscription,
     _editor_observer: Subscription,
     pub(crate) sidebar_width: Rc<Cell<f32>>,
@@ -905,6 +913,10 @@ impl LyrelApp {
     /// starts. Only a workspace with no daemon entry uses the window's list.
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.session.begin_reopen() {
+            return;
+        }
+        if self.undo_next_close(window, cx) {
+            self.session.finish_reopen();
             return;
         }
         let Some((client, machine_ws)) = crate::ui::tree_sync::closed_tabs_link(cx, self.workspace)
@@ -2339,6 +2351,18 @@ impl LyrelApp {
         if !self.guard_local_spawn(window, cx) {
             return None;
         }
+        if let Some(slot) = Self::next_shell_slot(
+            self.workspace,
+            self.window_workspace(cx).as_ref(),
+            cwd.as_deref(),
+            shell.as_ref(),
+            self.font_size,
+            window,
+            cx,
+        ) {
+            self.insert_terminal_tab(slot.clone(), cwd.as_deref(), window, cx);
+            return Some(slot);
+        }
         let group = self.spawn_group(cwd.as_deref(), cx);
         let tab = Self::new_terminal(
             PendingTerminalRequest::shell(
@@ -2378,6 +2402,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_next_bare_terminal(&spec, remote_start_dir.as_deref(), window, cx) {
+            return;
+        }
         let view = Self::new_terminal_native(
             self.font_size,
             self.workspace,
@@ -2816,27 +2843,30 @@ impl LyrelApp {
         let cards = tab
             .into_iter()
             .flat_map(|tab| tab.parked_slots(cx))
-            .map(|slot| match &slot {
-                PaneSlot::Ready(view) => {
-                    let view = view.read(cx);
-                    let cwd = view
-                        .cwd()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_default();
-                    let title = Self::parked_pane_title(view, &cwd);
-                    let card = ParkedCard::new(
-                        slot.entity_id().as_u64(),
-                        title,
-                        cwd,
-                        !view.terminal.exited,
-                    );
-                    if view.ssh_disconnected() && !view.terminal.exited {
-                        card.with_status(t(L10nKey::SwitcherStatusNotConnected))
-                    } else {
-                        card
+            .filter_map(|slot| {
+                Some(match &slot {
+                    PaneSlot::Ready(view) => {
+                        let view = view.read(cx);
+                        let cwd = view
+                            .cwd()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default();
+                        let title = Self::parked_pane_title(view, &cwd);
+                        let card = ParkedCard::new(
+                            slot.entity_id().as_u64(),
+                            title,
+                            cwd,
+                            !view.terminal.exited,
+                        );
+                        if view.ssh_disconnected() && !view.terminal.exited {
+                            card.with_status(t(L10nKey::SwitcherStatusNotConnected))
+                        } else {
+                            card
+                        }
                     }
-                }
-                PaneSlot::Connecting(pending) => pending.read(cx).parked_card(slot.entity_id()),
+                    PaneSlot::Connecting(pending) => pending.read(cx).parked_card(slot.entity_id()),
+                    PaneSlot::Next(_) => return None,
+                })
             })
             .collect();
         let tab_id = tab.map(|tab| tab.id());
@@ -3053,6 +3083,7 @@ impl LyrelApp {
             PaneSlot::Connecting(_) => {
                 tab.set_pending_pip(new.entity_id());
             }
+            PaneSlot::Next(_) => return,
         }
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
@@ -3088,6 +3119,14 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneSlot> {
+        let active = self.tabs.get(self.tabs.active_index())?;
+        if let Some(PaneSlot::Next(source)) = active.command_target(window, cx) {
+            let tab = active.id();
+            if !self.guard_local_spawn(window, cx) {
+                return None;
+            }
+            return self.split_next_slot(tab, source, axis, spawn, cwd.as_deref(), window, cx);
+        }
         let workspace_override = cwd.as_ref().map(|_| self.window_workspace(cx));
         let request = self.tabs.get(self.tabs.active_index())?.prepare_split(
             spawn,
@@ -3183,6 +3222,10 @@ impl LyrelApp {
         }
         if !confirmed && let Some(reason) = self.focused_pane_close_reason(window, cx) {
             self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx);
+            return;
+        }
+        if let PaneSlot::Next(view) = slot {
+            self.close_next_leaf(self.tabs.active_index(), view, mode, window, cx);
             return;
         }
         self.maximized = None;
@@ -4088,6 +4131,9 @@ impl LyrelApp {
     /// the window has to have something on screen, and looking at a tab is
     /// what wakes it.
     pub(crate) fn can_hibernate_tab(&self, index: usize, cx: &App) -> bool {
+        if let Some(view) = self.tabs.get(index).and_then(Tab::next_terminal) {
+            return self.tabs.awake_besides(index).is_some() && view.read(cx).can_hibernate();
+        }
         SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_some()
     }
 
@@ -4103,6 +4149,12 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(view) = self.tabs.get(index).and_then(Tab::next_terminal).cloned() {
+            if self.can_hibernate_tab(index, cx) {
+                view.update(cx, |view, cx| view.hibernate(cx));
+            }
+            return;
+        }
         if SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_none() {
             return;
         }
@@ -4235,6 +4287,12 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(tab) = self.tabs.get(index)
+            && tab.next_asleep
+            && let Some(view) = tab.next_terminal().cloned()
+        {
+            return view.update(cx, |view, cx| view.wake(cx));
+        }
         if self.tabs.get(index).and_then(Tab::asleep_layout).is_none() {
             return true;
         }
@@ -4422,6 +4480,25 @@ impl LyrelApp {
             self.ask_before_closing(CloseTarget::Tab(id), reason, window, cx);
             return;
         }
+        let next = self.tabs[index]
+            .pane
+            .leaves()
+            .into_iter()
+            .filter_map(|slot| match slot {
+                PaneSlot::Next(view) => Some(view),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let retain_next = !mode.terminate_now()
+            && !next.is_empty()
+            && next.len() == self.tabs[index].pane.leaves().len();
+        if !retain_next
+            && next
+                .iter()
+                .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
+        {
+            return;
+        }
         self.maximized = None;
         for leaf in self.tabs[index].pane.terminals() {
             self.program_attention
@@ -4430,6 +4507,11 @@ impl LyrelApp {
         let closing = self.tabs[index].id();
         self.editor_close_tab_files(index, cx);
         self.editor_forget_tab(closing, cx);
+        for view in next.iter().filter(|_| !retain_next) {
+            if let Some(terminal) = view.read(cx).identity() {
+                self.close_next_terminal(terminal, window, cx);
+            }
+        }
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
         let leaves: Vec<(u64, lyrel_ui_base::route::PaneRoute, bool)> = self.tabs[index]
@@ -4447,10 +4529,15 @@ impl LyrelApp {
         // `save_session` below runs, once the tab is gone from the window.
         // Selecting "Terminate now" bypasses pending-close retention and kills
         // processes immediately (#547).
-        crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
-        let pending = !mode.terminate_now()
+        if next.is_empty() {
+            self.session.note_legacy_close();
+            crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
+        }
+        let pending = next.is_empty()
+            && !mode.terminate_now()
             && crate::ui::tree_sync::retains_pending_tab(cx, self.workspace, closing);
-        let remembered = !mode.terminate_now()
+        let remembered = next.is_empty()
+            && !mode.terminate_now()
             && (pending || crate::ui::tree_sync::remembers_closed_tab(cx, self.workspace, closing));
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
@@ -4466,7 +4553,7 @@ impl LyrelApp {
                 pending,
             };
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
-        } else if !mode.terminate_now() {
+        } else if !mode.terminate_now() && next.is_empty() {
             self.session.remember_close(snapshot.clone());
         }
         for (pane, route) in match remembered {
@@ -4485,7 +4572,10 @@ impl LyrelApp {
             .then(|| self.sidebar_nav_successor_after_close(closing, cx))
             .flatten();
         let sidebar_had_focus = self.sidebar_nav_focus.is_focused(window);
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        if retain_next {
+            self.retain_next_close(removed, index, None, window, cx);
+        }
         // The closed tab's Working agents went with it; automatic mode
         // re-evaluates once this update unwinds.
         crate::ui::caffeine::CaffeineState::agents_changed(cx);
@@ -5630,6 +5720,7 @@ impl LyrelApp {
         self.bump_command_frecency(&kind, cx);
         match kind {
             NewTab => self.new_tab(window, cx),
+            OpenLegacySessions => crate::ui::legacy_sessions::open(cx),
             NewWorkspace => self.open_workspace_form(window, cx),
             NewWindow => self.new_window(cx),
             OpenWorkspacePicker => self.open_switcher(window, cx),

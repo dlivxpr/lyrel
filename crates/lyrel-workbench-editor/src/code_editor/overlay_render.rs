@@ -83,7 +83,7 @@ impl EditorPanelState {
             );
         let message = |key| div().flex_1().min_w_0().truncate().child(t(key));
         match conflict {
-            DiskConflict::Changed(observed) => row
+            DiskConflict::Changed(observed, version) => row
                 .child(message(L10nKey::FileChangedOnDisk))
                 .child(dialog::button(
                     "editor-conflict-reload",
@@ -104,14 +104,24 @@ impl EditorPanelState {
                         true,
                         rungs,
                         cx,
-                        cx.listener(move |this, _, _w, cx| {
-                            if let Some(f) = this.buffers.get_mut(id) {
-                                // The version seen on disk is now the one a
-                                // save is allowed to replace.
-                                f.disk_mtime = observed;
-                                f.conflict = None;
-                                cx.notify();
-                            }
+                        cx.listener(move |this, _, window, cx| {
+                            let Some(f) = this
+                                .buffers
+                                .get_mut(id)
+                                .filter(|file| file.conflict == Some(conflict))
+                            else {
+                                return;
+                            };
+                            let Some(version) = version else {
+                                this.ask_save_strategy(id, None, window, cx);
+                                return;
+                            };
+                            // Only the observed file version may be replaced.
+                            f.disk_mtime = observed;
+                            f.disk_version = Some(version);
+                            f.conflict = None;
+                            super::draft::publish_disk(f, cx);
+                            cx.notify();
                         }),
                     ))
                 })

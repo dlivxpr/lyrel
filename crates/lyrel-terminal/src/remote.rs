@@ -133,6 +133,7 @@ pub struct EventProxy {
 
 struct ParseState {
     replaying: AtomicBool,
+    legacy_controller: Option<Arc<AtomicBool>>,
     history_limit: AtomicUsize,
     /// Cursor compensation and copy tab stops, sampled under the VT guard.
     presentation: Mutex<super::presentation::ParsePresentation>,
@@ -229,7 +230,12 @@ impl EventListener for EventProxy {
             | RioEvent::GlyphProtocolQuery { .. } => return,
             _ => return,
         };
-        if self.parse_state.replaying.load(Ordering::Relaxed)
+        if (self.parse_state.replaying.load(Ordering::Relaxed)
+            || self
+                .parse_state
+                .legacy_controller
+                .as_ref()
+                .is_some_and(|role| !role.load(Ordering::Acquire)))
             && matches!(
                 event,
                 PaneEvent::PtyWrite(_)
@@ -238,6 +244,14 @@ impl EventListener for EventProxy {
                     | PaneEvent::ClipboardStore(..)
                     | PaneEvent::ClipboardLoad(..)
                     | PaneEvent::Bell
+            )
+        {
+            return;
+        }
+        if self.parse_state.legacy_controller.is_some()
+            && matches!(
+                event,
+                PaneEvent::ClipboardStore(..) | PaneEvent::ClipboardLoad(..)
             )
         {
             return;
@@ -279,6 +293,19 @@ struct AgentSlot {
 /// only loses intermediate notification frames, never the current state.
 pub const PROGRAM_STATUS_PENDING_LIMIT: usize = 64;
 
+#[derive(Clone, Debug, Default)]
+pub enum LegacyReplayRange {
+    #[default]
+    Pending,
+    Relative(u64),
+    Sequence {
+        first: u64,
+        end: u64,
+    },
+}
+
+type LegacyReplay = Arc<Mutex<LegacyReplayRange>>;
+
 struct ReaderSignals {
     cwd: Arc<Mutex<Option<PathBuf>>>,
     shell: Arc<Mutex<ShellState>>,
@@ -290,6 +317,7 @@ struct ReaderSignals {
     /// as a plain local: a link's replay is a property of that link's stream
     /// position, and nothing outside the reader thread ever needs to read it.
     awaiting_replay: bool,
+    legacy_replay: Option<LegacyReplay>,
     exited: Arc<AtomicBool>,
     child_exited: Arc<AtomicBool>,
     zle_reading: Arc<AtomicBool>,
@@ -557,6 +585,7 @@ pub struct RemoteTerminal {
     clipboard_write_busy: Arc<AtomicBool>,
     controlling: Arc<AtomicBool>,
     last_output_seq: Arc<AtomicU64>,
+    legacy_replay: Option<LegacyReplay>,
     proxy: EventProxy,
     connection: PaneConnection,
     /// Whether this pane's pty is a ConPTY, for input encoding and repairing
@@ -775,6 +804,7 @@ impl RemoteTerminal {
             agent_session: self.agent_session.clone(),
             progress: self.progress.clone(),
             awaiting_replay,
+            legacy_replay: self.legacy_replay.clone(),
             exited: self.exited_flag.clone(),
             child_exited: self.child_exited.clone(),
             zle_reading: self.zle_reading.clone(),
@@ -807,6 +837,14 @@ impl RemoteTerminal {
         self.connection.send(ClientMsg::TakeControl {
             allow_remote_clipboard_write,
         });
+    }
+
+    pub fn legacy_replay_range(&self) -> Option<LegacyReplayRange> {
+        Some(self.legacy_replay.as_ref()?.lock().unwrap().clone())
+    }
+
+    pub fn link_closed(&self) -> bool {
+        self.exited_flag.load(Ordering::Acquire)
     }
 
     /// Latest monotonic output sequence applied by this link, for bounded
@@ -891,8 +929,32 @@ impl RemoteTerminal {
         images: crate::images::ImageStore,
         version: Option<DaemonVersion>,
     ) -> anyhow::Result<Self> {
+        Self::from_stream_with_replay(
+            stream,
+            size,
+            buffered,
+            pty,
+            awaiting_replay,
+            images,
+            version,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_stream_with_replay(
+        stream: Stream,
+        size: TermSize,
+        buffered: Vec<u8>,
+        pty: PtySource,
+        awaiting_replay: bool,
+        images: crate::images::ImageStore,
+        version: Option<DaemonVersion>,
+        legacy_observer: Option<bool>,
+    ) -> anyhow::Result<Self> {
         let user_config = lyrel_ui_base::config::Config::load();
         let (tx, rx) = smol::channel::unbounded();
+        let controlling = Arc::new(AtomicBool::new(!legacy_observer.unwrap_or(false)));
         let mut presentation = super::presentation::ParsePresentation::new(size.cols);
         presentation.endpoint_sixel = version.as_ref().is_some_and(|version| {
             version.has_feature(lyrel_core::daemon::protocol::FEATURE_STATIC_SIXEL)
@@ -907,6 +969,7 @@ impl RemoteTerminal {
             tx,
             parse_state: Arc::new(ParseState {
                 replaying: AtomicBool::new(false),
+                legacy_controller: legacy_observer.map(|_| controlling.clone()),
                 history_limit: AtomicUsize::new(user_config.scrollback_limit),
                 presentation: Mutex::new(presentation),
                 prompt_marks: Mutex::new(super::prompt_marks::PromptMarkIndex::default()),
@@ -947,7 +1010,8 @@ impl RemoteTerminal {
         let color_overrides = Arc::new(Mutex::new(
             lyrel_core::core::pane_colors::PaneColors::default(),
         ));
-        let controlling = Arc::new(AtomicBool::new(true));
+        let legacy_replay =
+            legacy_observer.map(|_| Arc::new(Mutex::new(LegacyReplayRange::Pending)));
         let last_output_seq = Arc::new(AtomicU64::new(u64::MAX));
         let resize_reconciler = Arc::new(Mutex::new(ResizeReconciler::new(size)));
         let connection = PaneConnection::start(
@@ -964,6 +1028,7 @@ impl RemoteTerminal {
                 agent_session: agent_session.clone(),
                 progress: progress.clone(),
                 awaiting_replay,
+                legacy_replay: legacy_replay.clone(),
                 exited: exited_flag.clone(),
                 child_exited: child_exited.clone(),
                 zle_reading: zle_reading.clone(),
@@ -1019,6 +1084,7 @@ impl RemoteTerminal {
             clipboard_write_busy,
             controlling,
             last_output_seq,
+            legacy_replay,
             proxy,
             connection,
             local_conpty,

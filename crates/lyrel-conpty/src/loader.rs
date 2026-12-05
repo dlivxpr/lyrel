@@ -11,23 +11,23 @@ use windows_sys::Win32::System::LibraryLoader::{
     LoadLibraryW,
 };
 
-use crate::conpty_files;
+use crate as conpty_files;
 
-pub(crate) type CreatePseudoConsoleFn = unsafe extern "system" fn(
+type CreatePseudoConsoleFn = unsafe extern "system" fn(
     size: COORD,
     h_input: HANDLE,
     h_output: HANDLE,
     dw_flags: u32,
     ph_pc: *mut HPCON,
 ) -> i32;
-pub(crate) type ResizePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON, size: COORD) -> i32;
-pub(crate) type ClosePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON);
+type ResizePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON, size: COORD) -> i32;
+type ClosePseudoConsoleFn = unsafe extern "system" fn(h_pc: HPCON);
 
 #[derive(Clone, Copy)]
-pub(crate) struct ConPtyApi {
-    pub(crate) create: CreatePseudoConsoleFn,
-    pub(crate) resize: ResizePseudoConsoleFn,
-    pub(crate) close: ClosePseudoConsoleFn,
+pub struct ConPtyApi {
+    pub create: CreatePseudoConsoleFn,
+    pub resize: ResizePseudoConsoleFn,
+    pub close: ClosePseudoConsoleFn,
 }
 
 static SERVER_RUNTIME: OnceLock<PathBuf> = OnceLock::new();
@@ -40,7 +40,7 @@ fn executable_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("ConPTY executable directory is unavailable"))
 }
 
-pub(super) fn select_server_runtime() -> io::Result<()> {
+pub fn select_server_runtime() -> io::Result<()> {
     let directory = executable_directory()?;
     // Remote Windows server ZIPs are flat. Development binaries instead use
     // Cargo's private staging layout. A damaged private layout never falls back.
@@ -54,7 +54,7 @@ pub(super) fn select_server_runtime() -> io::Result<()> {
         .map_err(|_| io::Error::other("ConPTY server runtime was already selected"))
 }
 
-pub(crate) fn ensure_prepared() -> io::Result<()> {
+pub fn ensure_prepared() -> io::Result<()> {
     static LOADED: LazyLock<Result<(), String>> = LazyLock::new(|| {
         let directory = match SERVER_RUNTIME.get() {
             Some(directory) => directory.clone(),
@@ -75,7 +75,7 @@ pub(crate) fn ensure_prepared() -> io::Result<()> {
     })
 }
 
-pub(crate) fn api() -> io::Result<ConPtyApi> {
+pub fn api() -> io::Result<ConPtyApi> {
     ensure_prepared()?;
     CONPTY_API
         .get()

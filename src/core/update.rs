@@ -1288,7 +1288,7 @@ pub(crate) fn retire_conpty() {
         return;
     };
     let install_dir = layout.directory();
-    let active = lyrel_core::conpty_files::runtime_directory(install_dir);
+    let active = lyrel_conpty::runtime_directory(install_dir);
     let runtime_root = active.parent().expect("versioned ConPTY directory");
     let Some(active_version) = version(&active) else {
         return;
@@ -3793,7 +3793,8 @@ mod tests {
         assert!(
             win_all
                 .iter()
-                .any(|s| s.contains("running processes") && s.contains("will end")),
+                .any(|s| s.contains("ends its running terminal processes")
+                    && s.contains("/SIDE-BY-SIDE=1")),
             "Windows EN update prompt must state running processes will end: {win_all:?}"
         );
         assert!(

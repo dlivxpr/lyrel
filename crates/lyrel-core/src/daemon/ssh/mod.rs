@@ -252,6 +252,18 @@ impl SshManager {
         });
     }
 
+    /// Authenticate a file-only consumer without requesting a shell or accepting prompts.
+    pub fn connect_sftp(&self, spec: &NativeSshSpec) -> anyhow::Result<Arc<SshConnection>> {
+        anyhow::ensure!(
+            spec.verify_host_keys,
+            "SFTP requires SSH host key verification"
+        );
+        let broker = declining_broker(Arc::new(Mutex::new(None)));
+        self.runtime
+            .block_on(self.open_connection_for(spec, &broker, ConnectionUse::Probe))
+            .map(|(connection, _)| connection)
+    }
+
     /// Open the connection this spec describes, report what happened, and let
     /// it go. The whole path is the real one — proxy, jump host, host-key
     /// check, authentication — so a pass means the next Connect will work and a
@@ -585,6 +597,20 @@ impl SshManager {
             .blocking(move || crate::daemon::install::update_remote_server(&conn))
             .await??;
         Ok(())
+    }
+
+    pub(crate) async fn ensure_remote_runtime(
+        &self,
+        spec: &NativeSshSpec,
+        setup: &RouteSetup,
+    ) -> anyhow::Result<(String, String)> {
+        // A deployment never borrows a session opened with weaker host trust.
+        let (conn, _) = self
+            .open_connection_for(spec, &setup.broker, ConnectionUse::Probe)
+            .await?;
+        Ok(setup
+            .blocking(move || crate::daemon::install::next::ensure(&conn))
+            .await??)
     }
 
     pub fn open_remote_link_blocking(

@@ -258,8 +258,21 @@ fn run_request(
             (ReplyOk::ContentHits(found), Vec::new())
         }
 
-        ControlRequest::WriteFile { path } => {
-            (ReplyOk::Meta(h.write_file(&p(&path), &blob)?), Vec::new())
+        ControlRequest::WriteFile(target) => {
+            use lyrel_protocol::daemon::control::FileWriteTarget;
+            let reply = match target {
+                FileWriteTarget::Unconditional { path } => {
+                    ReplyOk::Meta(h.write_file(&p(&path), &blob)?)
+                }
+                FileWriteTarget::Conditional {
+                    document_path,
+                    baseline,
+                } => {
+                    let result = h.write_document(&p(&document_path), &blob, baseline)?;
+                    ReplyOk::Path(serde_json::to_string(&result).map_err(io::Error::other)?)
+                }
+            };
+            (reply, Vec::new())
         }
         ControlRequest::OpenWrite { path } => {
             let writer = h.open_write(&p(&path))?;
@@ -545,10 +558,30 @@ fn run_request(
             ReplyOk::MachineTree(Box::new(machine_with_live_panes(conn)?)),
             Vec::new(),
         ),
-        ControlRequest::WorkspaceTree { workspace } => (
-            ReplyOk::WorkspaceTree(Box::new(conn.machine()?.workspace(workspace)?)),
-            Vec::new(),
-        ),
+        ControlRequest::WorkspaceTree {
+            workspace,
+            workbench,
+        } => {
+            use lyrel_protocol::daemon::control::WorkbenchCommand;
+            let machine = conn.machine()?;
+            let reply = match workbench {
+                None => ReplyOk::WorkspaceTree(Box::new(machine.workspace(workspace)?)),
+                Some(WorkbenchCommand::Get) => ReplyOk::Path(
+                    serde_json::to_string(&machine.workbench_layout(workspace)?)
+                        .map_err(io::Error::other)?,
+                ),
+                Some(WorkbenchCommand::Change(change)) => {
+                    let receipt = machine.change_workbench_layout(
+                        workspace,
+                        conn.identity.workbench_client(),
+                        *change,
+                        conn.machine_origin,
+                    )?;
+                    ReplyOk::Path(serde_json::to_string(&receipt).map_err(io::Error::other)?)
+                }
+            };
+            (reply, Vec::new())
+        }
         ControlRequest::WorkspaceSidecarGet { remote } => (
             ReplyOk::WorkspaceSidecar(conn.machine()?.sidecar_snapshot(&remote).map(Box::new)),
             Vec::new(),

@@ -168,6 +168,7 @@ impl Tab {
             PaneSlot::Ready(view) if remote && view.read(cx).pane_route().is_local() => None,
             PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
             PaneSlot::Connecting(view) => view.read(cx).restore_pane(),
+            PaneSlot::Next(_) => None,
         };
         if let Some(old_id) = old_id {
             let new_id = slot_pane_id(new, cx);

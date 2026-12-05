@@ -216,6 +216,7 @@ pub enum CommandKind {
     QuickConnect(String),
     SaveQuickConnect(String),
     OpenSshProfiles,
+    OpenLegacySessions,
 }
 
 impl CommandKind {
@@ -373,6 +374,7 @@ impl CommandKind {
             SearchHosts => "ssh-add-connection",
             QuickOpenFile => "go-to-file",
             OpenSshProfiles => "ssh-manage-profiles",
+            OpenLegacySessions => "legacy-sessions",
             SaveSshSessionAsHost => "ssh-save-connection",
             OpenSshConnect(_)
             | SetTheme(_)
@@ -518,6 +520,7 @@ impl CommandKind {
             EditorDocumentOverflow => "EditorDocumentOverflow",
             RestartSshSession => "RestartSshSession",
             OpenSshProfiles => "OpenSshProfiles",
+            OpenLegacySessions => "OpenLegacySessions",
             ScmCommit => "ScmCommit",
             ScmStageAll => "ScmStageAll",
             ScmUnstageAll => "ScmUnstageAll",
@@ -895,6 +898,7 @@ impl Item {
             Item::localized(L10nKey::CmdClearScrollback, ClearTerminal),
             Item::localized(L10nKey::PaneClearScreen, ClearPaneScreen),
             Item::localized(L10nKey::PaneOpenScrollback, OpenScrollbackInEditor),
+            Item::localized(L10nKey::OpenLegacySessions, OpenLegacySessions),
             Item::localized(L10nKey::PaneRestartShell, RestartPaneShell),
             Item::localized(L10nKey::CmdJumpToPreviousPrompt, JumpToPreviousPrompt),
             Item::localized(L10nKey::CmdJumpToNextPrompt, JumpToNextPrompt),

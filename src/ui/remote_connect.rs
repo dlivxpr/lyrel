@@ -139,7 +139,9 @@ pub fn connect_blocking(
 
     // This machine's desktop consumes agent previews from the remote server;
     // `gui` stays false because no GUI runs on that Host (#393).
-    let hello = ControlHello::host_rpc(new_session_token(), client_hostname()).with_preview();
+    let hello = ControlHello::host_rpc(new_session_token(), client_hostname())
+        .with_preview()
+        .with_workbench_client(workbench_client());
     let host = handshake(stream, &target.connection_key(), &hello).map_err(|e| {
         t_fmt(
             L10nKey::RemoteHostNotLyrel,
@@ -225,6 +227,11 @@ fn new_session_token() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+pub(crate) fn workbench_client() -> &'static str {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(new_session_token);
+    &TOKEN
+}
+
 pub(crate) fn client_hostname() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
@@ -308,6 +315,7 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PendingInstall {
     pub request: InstallRequest,
     reply: std::sync::mpsc::SyncSender<InstallDecision>,
+    deadline: std::time::Instant,
 }
 
 impl PendingInstall {
@@ -318,21 +326,24 @@ impl PendingInstall {
 
 static MAILBOX: Mutex<Vec<PendingInstall>> = Mutex::new(Vec::new());
 
+pub(super) fn enqueue_install(
+    request: InstallRequest,
+) -> Option<std::sync::mpsc::Receiver<InstallDecision>> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    MAILBOX.lock().ok()?.push(PendingInstall {
+        request,
+        reply,
+        deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
+    });
+    Some(result)
+}
+
 pub struct GuiInstallConfirm;
 
 impl InstallConfirm for GuiInstallConfirm {
     fn confirm(&self, request: &InstallRequest) -> InstallDecision {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        {
-            let Ok(mut mailbox) = MAILBOX.lock() else {
-                return InstallDecision::Decline;
-            };
-            mailbox.push(PendingInstall {
-                request: request.clone(),
-                reply: tx,
-            });
-        }
-        rx.recv_timeout(CONSENT_TIMEOUT)
+        enqueue_install(request.clone())
+            .and_then(|result| result.recv_timeout(CONSENT_TIMEOUT).ok())
             .unwrap_or(InstallDecision::Decline)
     }
 }
@@ -376,7 +387,26 @@ pub fn register(cx: &mut App) {
 }
 
 pub fn take_pending_install() -> Option<PendingInstall> {
-    MAILBOX.lock().ok()?.pop()
+    take_install_matching(|request| !is_next_install(request))
+}
+
+pub(crate) fn take_next_pending_install(host: HostId) -> Option<PendingInstall> {
+    take_install_matching(|request| {
+        is_next_install(request) && origin_host(&request.host) == Some(host)
+    })
+}
+
+fn is_next_install(request: &InstallRequest) -> bool {
+    request.asset.starts_with("lyrel-next-")
+}
+
+fn take_install_matching(matches: impl Fn(&InstallRequest) -> bool) -> Option<PendingInstall> {
+    let mut mailbox = MAILBOX.lock().ok()?;
+    mailbox.retain(|pending| pending.deadline > std::time::Instant::now());
+    let index = mailbox
+        .iter()
+        .position(|pending| matches(&pending.request))?;
+    Some(mailbox.remove(index))
 }
 
 pub struct PendingAuth {
@@ -730,6 +760,7 @@ mod tests {
         let pending = PendingInstall {
             request: request(),
             reply: tx,
+            deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
         };
         drop(pending);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -741,6 +772,7 @@ mod tests {
         PendingInstall {
             request: request(),
             reply: tx,
+            deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
         }
         .answer(InstallDecision::Approve);
         assert_eq!(rx.recv().unwrap(), InstallDecision::Approve);

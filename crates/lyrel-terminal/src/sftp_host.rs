@@ -3,10 +3,9 @@
 //! The built-in editor speaks `Host` and nothing else — that is how it opens
 //! and saves files on the local machine and over a remote workspace. An SSH
 //! pane's files come over SFTP instead, which had no `Host`, so double-click
-//! could only download (#656). This adapter closes that gap: the file
-//! operations map one-to-one onto [`SftpOp`]s, and everything a bare SFTP
-//! channel cannot do — git, search, shells, watching — says so honestly
-//! instead of pretending.
+//! could only download (#656). Browsing and transfers use the pane's SFTP
+//! channel. Editor saves use the shared writer when the desktop has routed
+//! this connection to it.
 //!
 //! Calls block on a daemon round trip, so they must stay off the UI thread;
 //! `HostOps` already guarantees that for every `Host`.
@@ -16,28 +15,44 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use lyrel_core::daemon::protocol::{SftpEntry, SftpEntryKind, SftpOp, SftpOpResult};
-use lyrel_core::host::ShellInventory;
+use lyrel_core::host::{DocumentWrite, ShellInventory, WriteBaseline};
 use lyrel_ui_base::host_ops::{Entry, Host, HostId, MTime, Meta, Output, SearchHit, WatchSub};
-use lyrel_ui_base::route::SftpRoute;
 
-use crate::sftp_client::SftpClient;
+use crate::sftp_client::SftpEndpoint;
+
+type DocumentWriter =
+    dyn Fn(String, &[u8], WriteBaseline) -> io::Result<DocumentWrite> + Send + Sync;
 
 pub struct SftpHost {
     id: HostId,
-    route: SftpRoute,
+    route: SftpEndpoint,
+    writer: Option<Box<DocumentWriter>>,
     /// Detected remote path separator (`b'/'` by default; latches to `b'\\'`
     /// as soon as a Windows path is observed from the server or caller).
     separator: AtomicU8,
 }
 
 impl SftpHost {
-    pub fn new(route: SftpRoute) -> Self {
+    pub fn new(route: impl Into<SftpEndpoint>) -> Self {
+        let route = route.into();
         let id = HostId::from_connection_key(&route.connection_key());
         SftpHost {
             id,
             route,
+            writer: None,
             separator: AtomicU8::new(b'/'),
         }
+    }
+
+    pub fn with_document_writer(
+        mut self,
+        writer: impl Fn(String, &[u8], WriteBaseline) -> io::Result<DocumentWrite>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.writer = Some(Box::new(writer));
+        self
     }
 
     pub fn observe_path(&self, path: &str) {
@@ -47,7 +62,7 @@ impl SftpHost {
     }
 
     fn op(&self, op: SftpOp) -> io::Result<SftpOpResult> {
-        match SftpClient::op(&self.route, op) {
+        match self.route.op(op) {
             SftpOpResult::Error(e) => Err(sftp_io(e)),
             other => Ok(other),
         }
@@ -125,7 +140,7 @@ impl Host for SftpHost {
     fn read_dir(&self, dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
         let raw = rpath(dir);
         self.observe_path(&raw);
-        let entries = SftpClient::list(&self.route, &raw).map_err(sftp_io)?;
+        let entries = self.route.list(&raw).map_err(sftp_io)?;
         Ok(entries
             .iter()
             .map(|e| Entry {
@@ -205,6 +220,34 @@ impl Host for SftpHost {
         })? {
             SftpOpResult::Stat(entry) => Ok(meta_from_entry(&entry)),
             _ => Err(unexpected("WriteFile")),
+        }
+    }
+
+    fn write_document(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        baseline: lyrel_core::host::WriteBaseline,
+    ) -> io::Result<lyrel_core::host::DocumentWrite> {
+        if let Some(writer) = &self.writer {
+            return writer(rpath(path), bytes, baseline);
+        }
+        if matches!(baseline, WriteBaseline::Version(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The shared file writer cannot authenticate this SFTP connection. Use Save As or explicitly overwrite to keep your draft.",
+            ));
+        }
+        match self.op(SftpOp::WriteDocument {
+            path: rpath(path),
+            bytes: bytes.to_vec(),
+            baseline,
+        })? {
+            SftpOpResult::DocumentWrite(outcome) => Ok(outcome),
+            SftpOpResult::DocumentSaveUnavailable(message) => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, message))
+            }
+            _ => Err(unexpected("WriteDocument")),
         }
     }
 
@@ -319,6 +362,7 @@ impl Host for SftpHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyrel_ui_base::route::SftpRoute;
 
     #[test]
     fn the_host_id_is_stable_and_never_local() {

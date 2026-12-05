@@ -178,10 +178,7 @@ fn daemon_writer_refuses_standalone_tree_mutations_but_keeps_host_operations() {
         let path = marker.to_str().unwrap().to_owned();
         contender
             .control
-            .call_with_blob(
-                ControlRequest::WriteFile { path: path.clone() },
-                name.as_bytes(),
-            )
+            .call_with_blob(ControlRequest::write_file(path.clone()), name.as_bytes())
             .expect("standalone Host can still write files");
         assert_eq!(std::fs::read(&marker).unwrap(), name.as_bytes());
         let response = contender
@@ -335,7 +332,7 @@ fn create_tab(control: &ControlClient, workspace: WorkspaceId, pane: u64) -> Tab
 
 fn assert_tab_names(control: &ControlClient, workspace: WorkspaceId, expected: &[&str]) {
     let ReplyOk::WorkspaceTree(tree) = control
-        .call(ControlRequest::WorkspaceTree { workspace })
+        .call(ControlRequest::workspace_tree(workspace))
         .expect("read persisted workspace")
     else {
         panic!("expected WorkspaceTree");
@@ -438,9 +435,7 @@ fn the_tree_is_built_by_operations_and_lives_in_the_servers_file() {
 
     let missing = client
         .control
-        .call(ControlRequest::WorkspaceTree {
-            workspace: WorkspaceId::new(),
-        })
+        .call(ControlRequest::workspace_tree(WorkspaceId::new()))
         .unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 }
@@ -745,23 +740,23 @@ fn seed_legacy_tree(home: &Path) -> PathBuf {
     file
 }
 
-/// The upgrade, end to end: the daemon moves the tree the old build left in the
-/// data directory into the config directory before it opens the store, so a
-/// machine's workspaces survive the release that changed where they live.
+/// Move the tree from the historical data directory into Next's config
+/// directory while preserving the separate v0.5 workspace.
 #[test]
 fn a_server_started_after_the_upgrade_carries_the_legacy_tree_in() {
     let home = tempfile::TempDir::new().unwrap();
     let legacy = seed_legacy_tree(home.path());
+    let historical_tree = std::fs::read(&legacy).unwrap();
+    let v05_tree = home.path().join(".config/lyrel").join(MACHINE_FILE);
+    let v05_bytes = b"{\"workspaces\":[],\n\"panes\":[]}";
+    std::fs::create_dir_all(v05_tree.parent().unwrap()).unwrap();
+    std::fs::write(&v05_tree, v05_bytes).unwrap();
 
     started_once(home.path(), &[]);
 
-    assert!(
-        home.path()
-            .join(".config/lyrel")
-            .join(MACHINE_FILE)
-            .exists(),
-        "the tree must arrive beside the rest of the config directory"
-    );
+    let next_tree = home.path().join(".config/lyrel-next-v1").join(MACHINE_FILE);
+    assert_eq!(std::fs::read(next_tree).unwrap(), historical_tree);
+    assert_eq!(std::fs::read(v05_tree).unwrap(), v05_bytes);
     assert!(
         !legacy.exists(),
         "a move leaves nothing to be adopted twice"

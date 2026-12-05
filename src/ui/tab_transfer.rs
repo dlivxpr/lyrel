@@ -74,6 +74,7 @@ pub(crate) fn pane_owner_host(slot: &PaneSlot, cx: &App) -> Option<HostId> {
                     .map_or(HostId::LOCAL, |ws| ws.target.host_id()),
             )
         }
+        PaneSlot::Next(_) => None,
     }
 }
 

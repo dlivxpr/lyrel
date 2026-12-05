@@ -2079,9 +2079,9 @@ mod gpui_tests {
     fn file_fill_keeps_search_available_and_returns_input_to_the_document(cx: &mut TestAppContext) {
         use lyrel_ui_base::actions::ToggleDocumentFill;
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("navigation.txt");
-        std::fs::write(&path, "").unwrap();
         for collapsed in [false, true] {
+            let path = dir.path().join(format!("navigation-{collapsed}.txt"));
+            std::fs::write(&path, "").unwrap();
             let (app, mut vcx, mut streams) = harness_with_tabs(cx, 1);
             vcx.simulate_resize(size(px(1000.), px(800.)));
             app.update_in(&mut vcx, |app, window, cx| {

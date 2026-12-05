@@ -1492,6 +1492,7 @@ fn pump_tick(cx: &mut gpui_kit::App) -> bool {
         if suspended.contains(&host) {
             continue;
         }
+        present_next_install(cx, host);
         let live =
             desktop_lookups::HostLinks::get(cx, host).is_some_and(|h| h.client().is_connected());
         let attempting = cx
@@ -1677,7 +1678,7 @@ fn claim_blocking(
     if matches!(claim, Claim::IfFree)
         && let Ok(workspace) = key.parse::<WorkspaceId>()
         && let Ok(ReplyOk::WorkspaceTree(tree)) =
-            client.call(ControlRequest::WorkspaceTree { workspace })
+            client.call(ControlRequest::workspace_tree(workspace))
         && let Some(holder) = tree.attachment
         && !holder.hostname.is_empty()
         && holder.hostname != remote_connect::client_hostname()
@@ -1872,6 +1873,34 @@ fn workspaces_on(cx: &gpui_kit::App, host: HostId) -> Vec<(WorkspaceId, String)>
             (remote.host_id() == host).then(|| (w.id, remote.store_key()))
         })
         .collect()
+}
+
+fn present_next_install(cx: &mut gpui_kit::App, host: HostId) {
+    use crate::ui::windows::WindowRegistry;
+
+    if !cx.has_global::<WindowRegistry>() {
+        return;
+    }
+    for (workspace, _) in workspaces_on(cx, host) {
+        let Some(handle) = WindowRegistry::window_for(cx, workspace) else {
+            continue;
+        };
+        let Some(app) = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade()) else {
+            continue;
+        };
+        if handle
+            .update(cx, |_, window, cx| {
+                if let Some(pending) = remote_connect::take_next_pending_install(host) {
+                    app.update(cx, |app, cx| {
+                        app.prompt_install_consent(pending, window, cx)
+                    });
+                }
+            })
+            .is_ok()
+        {
+            break;
+        }
+    }
 }
 
 /// Reveals one agent preview in the window that already holds its workspace
@@ -2667,6 +2696,75 @@ pub(crate) fn workspace_is_preempted(cx: &gpui_kit::App, workspace: WorkspaceId)
 mod tests {
     use super::*;
     use crate::ui::desktop_lookups::HostChoice;
+
+    #[gpui_kit::test]
+    fn managed_install_waits_for_a_registered_workspace_window(cx: &mut gpui_kit::TestAppContext) {
+        use crate::daemon::install::InstallRequest;
+        use crate::daemon::router::RouteTarget;
+        use crate::ui::windows::WindowRegistry;
+        use gpui_kit::VisualContext as _;
+        use lyrel_ui_base::session::{WindowView, WindowViews};
+
+        let alias = format!("install-consent-{}", uuid::Uuid::new_v4());
+        let target = RemoteTarget::Alias {
+            alias: alias.clone(),
+        };
+        let route = RouteTarget::Wsl { distro: alias };
+        remote_connect::note_origin(&route, &target);
+        let host = target.host_id();
+        let mut pending = WindowView::on_remote(RemoteRef::new(target.clone(), WorkspaceId::new()));
+        pending.open = true;
+        let request = InstallRequest {
+            host: route.origin_key(),
+            version: "fixture-version".into(),
+            asset: "lyrel-next-linux-x86_64-musl.zip",
+            source_url: "fixture://next-bundle".into(),
+            remote_path: "/fixture/runtime".into(),
+            size_bytes: 4096,
+            sha256: "a".repeat(64),
+        };
+        let result = remote_connect::enqueue_install(request).unwrap();
+        cx.update(|cx| {
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![pending.clone()],
+                    active: None,
+                },
+            );
+            present_next_install(cx, host);
+        });
+        assert!(matches!(
+            result.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let (app, mut window) = crate::ui::app::test_window::harness(cx);
+        let handle = window.window_handle();
+        window.update(|_, cx| {
+            let workspace = app.read(cx).workspace;
+            let mut shown = WindowView::on_remote(RemoteRef::new(target, WorkspaceId::new()));
+            shown.id = workspace;
+            shown.open = true;
+            WorkspaceStore::install_for_test(
+                cx,
+                WindowViews {
+                    views: vec![pending, shown],
+                    active: Some(workspace),
+                },
+            );
+            WindowRegistry::register(cx, workspace, handle, app.downgrade());
+            cx.defer(move |cx| present_next_install(cx, host));
+        });
+        window.background_executor.run_until_parked();
+        let (_, detail) = window
+            .pending_prompt()
+            .expect("the registered window asks for consent");
+        assert!(detail.contains("/fixture/runtime"));
+        window.simulate_prompt_answer(t(L10nKey::Cancel));
+        window.background_executor.run_until_parked();
+        assert_eq!(result.try_recv(), Ok(InstallDecision::Decline));
+    }
 
     /// The per-workspace relink clock: a miss puts the workspace on the next
     /// backoff step, panes all found their way back retires the entry — so a

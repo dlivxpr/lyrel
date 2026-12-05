@@ -28,6 +28,10 @@ EXPECTED=(
   lyrel-server-linux-x86_64-musl
   lyrel-server-macos-aarch64
   lyrel-server-windows-x86_64.zip
+  lyrel-next-linux-aarch64-musl.zip
+  lyrel-next-linux-x86_64-musl.zip
+  lyrel-next-macos-aarch64.zip
+  lyrel-next-windows-x86_64.zip
 )
 printf '%s\n' "${EXPECTED[@]}" | LC_ALL=C sort > "$SCRATCH/expected-assets.txt"
 # checksums.txt 由同一入口重新生成，允许安全重跑本次组装。
@@ -112,7 +116,7 @@ for NAME in "${EXPECTED[@]}" checksums.txt; do
   echo "Uploaded draft asset: $NAME"
 done
 
-# 远端必须恰好九件资产，且逐件 SHA-256 与本次产物一致。
+# 远端资产集合及每件资产的 SHA-256 必须与本次产物一致。
 require_draft "$(gh api "$RELEASE_API")"
 ASSETS="$(gh api --paginate --slurp "$RELEASE_API/assets?per_page=100" | jq 'add')"
 jq -r '.[].name' <<<"$ASSETS" | LC_ALL=C sort > "$SCRATCH/uploaded-assets.txt"

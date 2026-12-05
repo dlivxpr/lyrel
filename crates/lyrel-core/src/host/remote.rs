@@ -582,10 +582,35 @@ impl Host for RemoteHost {
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
         match self
             .client
-            .call_with_blob(ControlRequest::WriteFile { path: wire_path(p) }, bytes)?
+            .call_with_blob(ControlRequest::write_file(wire_path(p)), bytes)?
         {
             ReplyOk::Meta(m) => Ok(m),
             other => Err(wrong_shape("the written file's metadata", &other)),
+        }
+    }
+
+    fn write_document(
+        &self,
+        p: &Path,
+        bytes: &[u8],
+        baseline: crate::host::WriteBaseline,
+    ) -> io::Result<crate::host::DocumentWrite> {
+        guard_off_ui();
+        if !self
+            .peer()
+            .has_feature(crate::daemon::control::feature::DOCUMENT_WRITE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "update lyrel-server to save with a document baseline",
+            ));
+        }
+        match self.client.call_with_blob(
+            ControlRequest::write_document(wire_path(p), baseline),
+            bytes,
+        )? {
+            ReplyOk::Path(envelope) => serde_json::from_str(&envelope).map_err(io::Error::other),
+            other => Err(wrong_shape("a document write result", &other)),
         }
     }
 
@@ -3124,9 +3149,7 @@ mod tests {
                 ControlReply::Ok(ReplyOk::FileMeta { meta: meta() }),
                 served.clone(),
             )),
-            ControlRequest::WriteFile { .. } => {
-                Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![]))
-            }
+            ControlRequest::WriteFile(_) => Some((ControlReply::Ok(ReplyOk::Meta(meta())), vec![])),
             other => panic!("unexpected request {other:?}"),
         });
         let h: &dyn Host = host.as_ref();

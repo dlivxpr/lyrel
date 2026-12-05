@@ -1307,10 +1307,7 @@ fn pip_restore_keeps_intervening_splits_without_adopting_a_later_move() {
             restore: None,
         })
         .unwrap();
-    let tree = match control
-        .request(ControlRequest::WorkspaceTree { workspace: ws })
-        .unwrap()
-    {
+    let tree = match control.request(ControlRequest::workspace_tree(ws)).unwrap() {
         ReplyOk::WorkspaceTree(ws) => ws,
         other => panic!("{other:?}"),
     };
@@ -2127,7 +2124,7 @@ fn parking_tree(
     workspace: lyrel_core::core::session::WorkspaceId,
 ) -> lyrel_core::core::machine::Workspace {
     match client
-        .request(ControlRequest::WorkspaceTree { workspace })
+        .request(ControlRequest::workspace_tree(workspace))
         .unwrap()
     {
         ReplyOk::WorkspaceTree(workspace) => *workspace,

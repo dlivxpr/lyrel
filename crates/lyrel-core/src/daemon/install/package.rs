@@ -37,19 +37,24 @@ fn reject(asset: &'static str, reason: impl Into<String>) -> InstallError {
     }
 }
 
-/// The fixed layout name `name` spells, or `None` when the package contains
-/// something the release never puts in it.
-fn expected_name(name: &str) -> Option<&'static str> {
-    if name == asset::WINDOWS_PACKAGE_EXE {
-        return Some(asset::WINDOWS_PACKAGE_EXE);
-    }
-    asset::WINDOWS_PACKAGE_COMPANIONS
-        .iter()
-        .copied()
-        .find(|companion| *companion == name)
+pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackage, InstallError> {
+    let mut names = Vec::from(asset::WINDOWS_PACKAGE_COMPANIONS);
+    names.push(asset::WINDOWS_PACKAGE_EXE);
+    let mut files = unpack_flat(asset, bytes, &names)?;
+    let (_, server) = files
+        .pop()
+        .expect("the expected set contains the executable");
+    Ok(WindowsServerPackage {
+        server,
+        companions: files,
+    })
 }
 
-pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackage, InstallError> {
+pub(super) fn unpack_flat(
+    asset: &'static str,
+    bytes: Vec<u8>,
+    names: &[&'static str],
+) -> Result<Vec<(&'static str, Vec<u8>)>, InstallError> {
     let mut archive = smol::block_on(async_zip::base::read1::seek::ZipArchiveReader::open(
         smol::io::Cursor::new(bytes),
     ))
@@ -58,8 +63,7 @@ pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackag
     // central directory cannot be read lazily out of it mid-loop.
     let cdrs = archive.cdrs().to_vec();
 
-    let mut server: Option<Vec<u8>> = None;
-    let mut companions: Vec<Option<Vec<u8>>> = vec![None; asset::WINDOWS_PACKAGE_COMPANIONS.len()];
+    let mut files: Vec<Option<Vec<u8>>> = vec![None; names.len()];
     let mut expanded_bytes = 0u64;
 
     for (index, cdr) in cdrs.iter().enumerate() {
@@ -75,7 +79,7 @@ pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackag
                 format!("the package path is not a flat file name: {name:?}"),
             ));
         }
-        let Some(expected) = expected_name(name) else {
+        let Some(position) = names.iter().position(|expected| *expected == name) else {
             return Err(reject(
                 asset,
                 format!("the package contains a file the release never ships: {name:?}"),
@@ -101,15 +105,7 @@ pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackag
                 format!("the package contains a symbolic link: {name}"),
             ));
         }
-        let slot = if expected == asset::WINDOWS_PACKAGE_EXE {
-            &mut server
-        } else {
-            let position = asset::WINDOWS_PACKAGE_COMPANIONS
-                .iter()
-                .position(|companion| *companion == expected)
-                .expect("expected_name only returns layout names");
-            &mut companions[position]
-        };
+        let slot = &mut files[position];
 
         let declared = cdr
             .uncompressed_size()
@@ -167,19 +163,17 @@ pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackag
         }
     }
 
-    let server = server
-        .ok_or_else(|| reject(asset, format!("{} is missing", asset::WINDOWS_PACKAGE_EXE)))?;
-    let mut files = Vec::with_capacity(asset::WINDOWS_PACKAGE_COMPANIONS.len());
-    for (position, companion) in asset::WINDOWS_PACKAGE_COMPANIONS.iter().enumerate() {
-        let bytes = companions[position]
-            .take()
-            .ok_or_else(|| reject(asset, format!("{companion} is missing")))?;
-        files.push((*companion, bytes));
-    }
-    Ok(WindowsServerPackage {
-        server,
-        companions: files,
-    })
+    names
+        .iter()
+        .copied()
+        .zip(files)
+        .map(|(name, bytes)| {
+            let bytes = bytes
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| reject(asset, format!("{name} is missing or empty")))?;
+            Ok((name, bytes))
+        })
+        .collect()
 }
 
 #[cfg(test)]

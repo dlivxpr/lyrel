@@ -1,0 +1,354 @@
+//! The independently built Next terminal client.
+
+mod file_writer;
+pub use file_writer::FileWriter;
+
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PUBLIC, Wire};
+use lyrel_wire::terminal::{
+    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process,
+    ResourceContent, ResourceId, Row, Screen, Size, Style, Terminal, ViewportResources,
+};
+
+pub struct Client {
+    wire: Wire,
+    save_wire: Option<SaveConnection>,
+    screen: Option<Screen>,
+    rows: Vec<Row>,
+    resources: ViewportResources,
+    state: Option<std::path::PathBuf>,
+    draining: bool,
+    _tunnel: Option<Tunnel>,
+}
+
+enum SaveConnection {
+    Managed,
+    Current(Wire),
+}
+
+struct Tunnel(Child);
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn dial(endpoint: &Endpoint) -> Result<Wire> {
+    endpoint
+        .connect(CLIENT_VERSION, PUBLIC)
+        .context("Runtime endpoint unavailable, unauthenticated, or incompatible")
+}
+
+fn managed_tunnel(runtime: &Path, spec: &ManagedSsh) -> Result<(Wire, Tunnel)> {
+    let child = Command::new(runtime)
+        .arg("--managed-ssh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("launching the managed SSH transport")?;
+    let mut tunnel = Tunnel(child);
+    let mut input = tunnel
+        .0
+        .stdin
+        .take()
+        .context("missing managed SSH transport input")?;
+    serde_json::to_writer(&mut input, spec)?;
+    input.flush()?;
+    drop(input);
+    let mut output = BufReader::new(
+        tunnel
+            .0
+            .stdout
+            .take()
+            .context("missing managed SSH transport output")?,
+    );
+    let mut line = Vec::new();
+    output.read_until(b'\n', &mut line)?;
+    let endpoint: Endpoint = serde_json::from_slice(&line)
+        .context("managed Runtime endpoint unavailable or incompatible")?;
+    Ok((dial(&endpoint)?, tunnel))
+}
+
+impl Client {
+    pub fn connect(state: &Path) -> Result<Self> {
+        Ok(Self {
+            wire: dial(&Endpoint::runtime(state)?)?,
+            save_wire: None,
+            screen: None,
+            rows: Vec::new(),
+            state: Some(state.to_path_buf()),
+            draining: false,
+            _tunnel: None,
+            resources: ViewportResources::default(),
+        })
+    }
+
+    pub fn connect_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Self> {
+        let (wire, tunnel) = managed_tunnel(runtime, spec)?;
+        Ok(Self {
+            wire,
+            save_wire: None,
+            screen: None,
+            rows: Vec::new(),
+            resources: ViewportResources::default(),
+            state: None,
+            draining: false,
+            _tunnel: Some(tunnel),
+        })
+    }
+
+    /// Begin a write without waiting for its reply. A user can reconnect and
+    /// reconcile this ID if the connection ends before the confirmation.
+    pub fn begin_save(
+        &mut self,
+        id: impl Into<lyrel_wire::file::OperationId>,
+        target: lyrel_wire::file::Target,
+        baseline: lyrel_wire::file::Baseline,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        if self.save_wire.is_some() {
+            bail!("await the outstanding document save first");
+        }
+        let writer = self.current_file_writer()?;
+        let request = ClientRequest::File(lyrel_wire::file::Request::Save {
+            id: id.into(),
+            target,
+            baseline,
+            bytes,
+        });
+        self.save_wire = Some(if let Some(mut wire) = writer {
+            wire.send(&request)?;
+            SaveConnection::Current(wire)
+        } else {
+            self.wire.send(&request)?;
+            SaveConnection::Managed
+        });
+        Ok(())
+    }
+
+    pub fn finish_save(&mut self) -> Result<lyrel_wire::file::Reply> {
+        let response = match self.save_wire.take().context("no outstanding save")? {
+            SaveConnection::Current(mut wire) => Self::receive(&mut wire)?,
+            SaveConnection::Managed => Self::receive(&mut self.wire)?,
+        };
+        match response {
+            ClientResponse::File(reply) => Ok(reply),
+            _ => bail!("unexpected document writer reply"),
+        }
+    }
+
+    pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        let mut writer = if matches!(request, ClientRequest::File(_)) {
+            self.current_file_writer()?
+        } else {
+            None
+        };
+        if writer.is_none() && matches!(self.save_wire, Some(SaveConnection::Managed)) {
+            bail!("await the outstanding managed save before reusing its connection");
+        }
+        let wire = writer.as_mut().unwrap_or(&mut self.wire);
+        wire.send(&request)?;
+        Self::receive(wire)
+    }
+
+    fn current_file_writer(&self) -> Result<Option<Wire>> {
+        self.state
+            .as_ref()
+            .map(|state| dial(&Endpoint::runtime(state)?))
+            .transpose()
+    }
+
+    fn receive(wire: &mut Wire) -> Result<ClientResponse> {
+        let response = wire.recv()?;
+        match response {
+            ClientResponse::Error { code, message } => bail!("{code}: {message}"),
+            response => Ok(response),
+        }
+    }
+
+    pub fn attach(&mut self, terminal: Terminal, viewport: Size) -> Result<()> {
+        if let Some(state) = &self.state {
+            let endpoint = match std::fs::read(state.join(DRAINING_ENDPOINT)) {
+                Ok(bytes) => Some(serde_json::from_slice::<DrainingEndpoint>(&bytes)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(endpoint) = endpoint.filter(|owner| owner.terminals.contains(&terminal)) {
+                self.wire = dial(&endpoint.endpoint)
+                    .context("bare SSH terminal disconnected from its original Runtime")?;
+                self.draining = true;
+            } else if self.draining {
+                self.wire = dial(&Endpoint::runtime(state)?)?;
+                self.draining = false;
+            }
+        }
+        let response = self.request(ClientRequest::Attach { terminal, viewport })?;
+        self.accept(response)
+    }
+
+    pub fn update(&mut self) -> Result<()> {
+        let base_rev = self.screen.as_ref().map_or(0, |screen| screen.rev);
+        let response = match self.request(ClientRequest::Update { base_rev }) {
+            Ok(response) => response,
+            Err(error)
+                if self.screen.as_ref().is_some_and(|screen| {
+                    matches!(
+                        screen.process,
+                        Process::SshConnected | Process::SshDisconnected { .. }
+                    )
+                }) && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionAborted
+                    )
+                }) =>
+            {
+                let screen = self.screen.as_mut().unwrap();
+                if screen.process == Process::SshConnected {
+                    screen.process = Process::SshDisconnected { exit_code: None };
+                    screen.controlling = false;
+                    screen.rev += 1;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if matches!(&response, ClientResponse::Frame(Frame { base_rev: Some(base), .. }) if *base != base_rev)
+        {
+            let response = self.request(ClientRequest::Update { base_rev: 0 })?;
+            return self.accept(response);
+        }
+        self.accept(response)
+    }
+
+    fn accept(&mut self, response: ClientResponse) -> Result<()> {
+        let ClientResponse::Frame(frame) = response else {
+            bail!("expected a terminal viewport")
+        };
+        if frame.base_rev.is_none() {
+            self.rows = frame.rows;
+        } else {
+            for row in frame.rows {
+                let Some(slot) = self.rows.get_mut(usize::from(row.index)) else {
+                    bail!("invalid viewport update row")
+                };
+                *slot = row;
+            }
+        }
+        if let Some(resources) = frame.resources {
+            self.resources = resources;
+        } else if frame.base_rev.is_none() {
+            self.resources = ViewportResources::default();
+        }
+        self.screen = Some(frame.screen);
+        Ok(())
+    }
+
+    pub fn screen(&self) -> Option<&Screen> {
+        self.screen.as_ref()
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn resources(&self) -> &ViewportResources {
+        &self.resources
+    }
+
+    pub fn resource(&mut self, resource: ResourceId) -> Result<ResourceContent> {
+        let screen_rev = self.screen.as_ref().map_or(0, |screen| screen.rev);
+        match self.request(ClientRequest::ReadResource {
+            resource,
+            screen_rev,
+        })? {
+            ClientResponse::Resource(data) => Ok(data),
+            _ => bail!("expected a terminal resource"),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        render(&self.rows, false)
+    }
+}
+
+pub fn render(rows: &[Row], styled: bool) -> String {
+    let mut output = String::new();
+    for row in rows {
+        for run in &row.runs {
+            if styled {
+                render_style(&mut output, run.style);
+            }
+            for cell in &run.cells {
+                output.push_str(cell);
+            }
+        }
+        if styled {
+            output.push_str("\x1b[0m");
+        }
+        output.push('\n');
+    }
+    output
+}
+
+fn render_style(output: &mut String, style: Style) {
+    output.push_str("\x1b[0m");
+    for (flag, sgr) in [
+        (1, 1),
+        (2, 2),
+        (4, 3),
+        (8, 4),
+        (16, 5),
+        (32, 7),
+        (64, 8),
+        (128, 9),
+    ] {
+        if style.flags & flag != 0 {
+            let _ = write!(output, "\x1b[{sgr}m");
+        }
+    }
+    for (color, foreground) in [(style.fg, true), (style.bg, false)] {
+        let prefix = if foreground { 38 } else { 48 };
+        match color {
+            Color::Named(0..=7) => {
+                let Color::Named(index) = color else {
+                    unreachable!()
+                };
+                let _ = write!(
+                    output,
+                    "\x1b[{}m",
+                    (if foreground { 30 } else { 40 }) + index
+                );
+            }
+            Color::Named(8..=15) => {
+                let Color::Named(index) = color else {
+                    unreachable!()
+                };
+                let _ = write!(
+                    output,
+                    "\x1b[{}m",
+                    (if foreground { 90 } else { 100 }) + index - 8
+                );
+            }
+            Color::Named(_) => {
+                let _ = write!(output, "\x1b[{}m", prefix + 1);
+            }
+            Color::Indexed(index) => {
+                let _ = write!(output, "\x1b[{prefix};5;{index}m");
+            }
+            Color::Rgb(red, green, blue) => {
+                let _ = write!(output, "\x1b[{prefix};2;{red};{green};{blue}m");
+            }
+        }
+    }
+}

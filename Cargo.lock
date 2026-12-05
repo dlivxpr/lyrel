@@ -6399,6 +6399,8 @@ dependencies = [
  "libc",
  "log",
  "lsp-types",
+ "lyrel-client",
+ "lyrel-conpty",
  "lyrel-content-diff",
  "lyrel-core",
  "lyrel-document",
@@ -6406,8 +6408,10 @@ dependencies = [
  "lyrel-markdown-editor",
  "lyrel-terminal",
  "lyrel-test-support",
+ "lyrel-transport",
  "lyrel-ui-base",
  "lyrel-updater",
+ "lyrel-wire",
  "lyrel-workbench-editor",
  "notify",
  "objc2 0.6.5",
@@ -6456,6 +6460,27 @@ dependencies = [
  "rio-vt",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-client"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "lyrel-transport",
+ "lyrel-wire",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "lyrel-conpty"
+version = "0.5.6"
+dependencies = [
+ "log",
+ "serde_json",
+ "sha2 0.11.1",
  "windows-sys 0.61.2",
 ]
 
@@ -6528,8 +6553,10 @@ dependencies = [
  "libc",
  "libgssapi",
  "log",
+ "lyrel-conpty",
  "lyrel-core",
  "lyrel-protocol",
+ "lyrel-sftp",
  "lyrel-test-support",
  "md5",
  "memchr",
@@ -6584,6 +6611,21 @@ dependencies = [
  "xmlparser",
  "yaml-edit",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "lyrel-holder"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "libc",
+ "lyrel-conpty",
+ "lyrel-transport",
+ "lyrel-wire",
+ "portable-pty",
+ "serde_json",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6669,6 +6711,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyrel-runtime"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "libc",
+ "lyrel-client",
+ "lyrel-protocol",
+ "lyrel-sftp",
+ "lyrel-transport",
+ "lyrel-wire",
+ "rio-graphics",
+ "rio-vt",
+ "russh",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lyrel-server"
 version = "0.5.6"
 dependencies = [
@@ -6683,7 +6750,20 @@ dependencies = [
  "socket2",
  "sysinfo 0.40.4",
  "tempfile",
+ "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-sftp"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "lyrel-protocol",
+ "russh-sftp",
+ "sha2 0.11.1",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -6705,6 +6785,7 @@ dependencies = [
  "lyrel-protocol",
  "lyrel-test-support",
  "lyrel-ui-base",
+ "lyrel-wire",
  "memchr",
  "notify-rust",
  "objc2 0.6.5",
@@ -6733,12 +6814,25 @@ version = "0.5.6"
 dependencies = [
  "fs2",
  "libc",
+ "lyrel-conpty",
  "lyrel-core",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-transport"
+version = "0.5.6"
+dependencies = [
+ "hmac 0.13.0",
+ "lyrel-wire",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -6768,6 +6862,7 @@ version = "0.5.6"
 dependencies = [
  "async_zip",
  "libc",
+ "lyrel-conpty",
  "lyrel-core",
  "serde",
  "serde_json",
@@ -6775,6 +6870,16 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "lyrel-wire"
+version = "0.5.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -9755,6 +9860,7 @@ version = "0.5.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c703f4df641a46839513225235ff2846fb9ef4fadeeb4f971a8fb0ce375af1d5"
 dependencies = [
+ "image",
  "parking_lot 0.12.5",
  "rustc-hash 2.1.3",
  "skrifa 0.37.0",
@@ -9778,6 +9884,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
  "flate2",
+ "image",
  "libc",
  "memchr",
  "parking_lot 0.12.5",

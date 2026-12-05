@@ -59,6 +59,7 @@ uuid = { version = "1.28.0", features = ["v4"] }
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+lyrel-conpty = { path = "../lyrel-conpty" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Memory"] }
 
 [build-dependencies]

@@ -23,6 +23,7 @@ const DIVIDER_THICKNESS: f32 = 5.;
 #[derive(Clone)]
 pub enum PaneSlot {
     Ready(Entity<TerminalView>),
+    Next(Entity<crate::ui::next_terminal::NextTerminal>),
     Connecting(Entity<PendingPane>),
 }
 
@@ -40,13 +41,14 @@ impl PaneSlot {
         match self {
             PaneSlot::Ready(v) => v.entity_id(),
             PaneSlot::Connecting(v) => v.entity_id(),
+            PaneSlot::Next(v) => v.entity_id(),
         }
     }
 
     pub fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             PaneSlot::Ready(v) => Some(v),
-            PaneSlot::Connecting(_) => None,
+            PaneSlot::Connecting(_) | PaneSlot::Next(_) => None,
         }
     }
 
@@ -54,6 +56,7 @@ impl PaneSlot {
         match self {
             PaneSlot::Ready(v) => v.read(cx).focus_handle.contains_focused(window, cx),
             PaneSlot::Connecting(v) => v.read(cx).focus_handle(cx).contains_focused(window, cx),
+            PaneSlot::Next(v) => v.read(cx).focus().contains_focused(window, cx),
         }
     }
 
@@ -61,6 +64,7 @@ impl PaneSlot {
         match self {
             PaneSlot::Ready(v) => v.read(cx).focus_handle.clone(),
             PaneSlot::Connecting(v) => v.read(cx).focus_handle(cx),
+            PaneSlot::Next(v) => v.read(cx).focus().clone(),
         }
     }
 }
@@ -1256,6 +1260,7 @@ impl Pane<PaneSlot> {
                         PaneSlot::Connecting(p) => {
                             d.when(dim < 1., |d| d.opacity(dim)).child(p.clone())
                         }
+                        PaneSlot::Next(p) => d.when(dim < 1., |d| d.opacity(dim)).child(p.clone()),
                     })
                     .when_some(
                         v.terminal().and_then(|_| {

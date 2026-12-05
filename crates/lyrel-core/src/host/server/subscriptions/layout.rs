@@ -11,6 +11,7 @@ use super::super::{LAYOUT_EVENT_QUEUE, Services};
 pub(in super::super) fn subscribe_machine(
     services: &Services,
     sink: &Arc<Sink>,
+    workbench: bool,
 ) -> Option<machine::Subscription> {
     let store = services.machine.as_ref()?;
     let (tx, rx) = smol::channel::bounded::<(String, machine::LayoutDelta)>(LAYOUT_EVENT_QUEUE);
@@ -27,7 +28,7 @@ pub(in super::super) fn subscribe_machine(
             }
         },
     ));
-    spawn_layout_forwarder(rx, Arc::clone(sink), lagged);
+    spawn_layout_forwarder(rx, Arc::clone(sink), lagged, workbench);
     Some(subscription)
 }
 
@@ -35,6 +36,7 @@ fn spawn_layout_forwarder(
     rx: smol::channel::Receiver<(String, machine::LayoutDelta)>,
     sink: Arc<Sink>,
     lagged: Arc<std::sync::atomic::AtomicBool>,
+    workbench: bool,
 ) {
     let spawned = std::thread::Builder::new()
         .name("lyrel-control-layout".into())
@@ -57,9 +59,14 @@ fn spawn_layout_forwarder(
                     }
                     continue;
                 }
-                let event = ControlEvent::Layout {
-                    workspace,
-                    delta: Box::new(delta),
+                let event = match delta {
+                    machine::LayoutDelta::WorkbenchChanged if !workbench => {
+                        ControlEvent::LayoutResync
+                    }
+                    delta => ControlEvent::Layout {
+                        workspace,
+                        delta: Box::new(delta),
+                    },
                 };
                 if sink.send(&ControlServerMsg::Event(event)).is_err() {
                     return;

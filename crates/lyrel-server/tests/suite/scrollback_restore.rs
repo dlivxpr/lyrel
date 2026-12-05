@@ -481,7 +481,7 @@ fn a_reopening_split_keeps_each_screen_while_other_tabs_close() {
         }
     }
     let ReplyOk::WorkspaceTree(tree) = second
-        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .request(ControlRequest::workspace_tree(ws.id))
         .unwrap()
     else {
         panic!("expected a fresh workspace tree");
@@ -611,7 +611,7 @@ fn interrupted_reopen_after_restart_retries_the_accepted_tab() {
     let unread = send_unread(accept.clone());
     let tree = |client: &ControlClient| {
         let ReplyOk::WorkspaceTree(tree) = client
-            .request(ControlRequest::WorkspaceTree { workspace })
+            .request(ControlRequest::workspace_tree(workspace))
             .unwrap()
         else {
             panic!("expected the current workspace tree");
@@ -1580,7 +1580,7 @@ fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on
 
     // Tab must remain awake in the machine tree.
     let ReplyOk::WorkspaceTree(after_fail) = control
-        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .request(ControlRequest::workspace_tree(ws.id))
         .expect("read workspace tree after failed hibernate")
     else {
         panic!("expected workspace tree");
@@ -1615,7 +1615,7 @@ fn two_phase_tab_hibernation_preserves_live_panes_on_save_fault_and_completes_on
     assert_eq!(panes, vec![pane_a, pane_b]);
 
     let ReplyOk::WorkspaceTree(after_retry) = control
-        .request(ControlRequest::WorkspaceTree { workspace: ws.id })
+        .request(ControlRequest::workspace_tree(ws.id))
         .expect("read workspace tree after retry")
     else {
         panic!("expected workspace tree");

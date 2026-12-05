@@ -11,14 +11,28 @@ use lyrel_ui_base::session::{
     Session, SessionAxis, SessionPane, SessionTab, WorkspaceId, WorkspaceStore,
 };
 
+pub(super) struct PendingNextClose {
+    pub(super) workspace: WorkspaceId,
+    pub(super) position: usize,
+    pub(super) tab: Tab,
+    pub(super) split: Option<lyrel_core::core::machine::PipPane<gpui_kit::EntityId>>,
+    pub(super) when: std::time::Instant,
+}
+
 /// Client-local recovery records. Live shells and durable layouts remain daemon-owned.
 #[derive(Default)]
 pub(crate) struct SessionLifecycle {
     closed: Vec<SessionTab>,
+    pub(super) next_closed: Vec<PendingNextClose>,
+    pub(super) legacy_close: Option<std::time::Instant>,
     reopening: bool,
 }
 
 impl SessionLifecycle {
+    pub(crate) fn note_legacy_close(&mut self) {
+        self.legacy_close = Some(std::time::Instant::now());
+    }
+
     pub(crate) fn remember_close(&mut self, snapshot: SessionTab) {
         const MAX_CLOSED_TABS: usize = 20;
         self.closed.push(snapshot);
@@ -301,7 +315,7 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
             a: Box::new(pane_to_session(a, cx)),
             b: Box::new(pane_to_session(b, cx)),
         },
-        Pane::Empty => SessionPane::Leaf {
+        Pane::Empty | Pane::Leaf(PaneSlot::Next(_)) => SessionPane::Leaf {
             cwd: None,
             pane_id: None,
             shell: None,
@@ -558,6 +572,7 @@ fn remap_presentation_slot(
     let new = match slot {
         PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
         PaneSlot::Connecting(view) => view.read(cx).restore_pane(),
+        PaneSlot::Next(_) => None,
     };
     presentation.remap_panes(|pane| if pane == old { new } else { Some(pane) });
 }

@@ -13,18 +13,25 @@ const contentDiff = 'lyrel-content-diff';
 const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, contentDiff];
 const workspaceMembers = new Set([
   'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
+  'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client',
+  'lyrel-conpty', 'lyrel-sftp',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
 ]);
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
-const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol']);
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client']);
 const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
 const forbidden = {
   'lyrel-cli': ['lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
   'lyrel-server': ['lyrel-insights', contentDiff],
   'lyrel-core': [],
   'lyrel-protocol': [contentDiff],
+  'lyrel-wire': ['lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty', 'hmac'],
+  'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty'],
+  'lyrel-client': ['lyrel-runtime', 'lyrel-holder', 'lyrel-core', 'lyrel-protocol', 'lyrel-conpty', 'rio-vt', 'portable-pty'],
+  'lyrel-holder': ['lyrel-runtime', 'lyrel-client', 'lyrel-protocol', 'lyrel-core', 'rio-vt'],
+  'lyrel-runtime': ['lyrel-holder', 'lyrel-client', 'lyrel-core', 'portable-pty'],
   [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
   'lyrel-ui-base': ['lyrel', 'lyrel-core', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
   [terminal]: ['lyrel', editor, ...editorEngines],

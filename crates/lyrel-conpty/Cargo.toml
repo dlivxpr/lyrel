@@ -1,0 +1,16 @@
+[package]
+name = "lyrel-conpty"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+sha2 = "0.11.1"
+
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader"] }
+
+[lints]
+workspace = true

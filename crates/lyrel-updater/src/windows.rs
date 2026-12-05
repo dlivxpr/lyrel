@@ -871,7 +871,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
     }
 
     log_line(&plan.log, "running the lyrel Windows installer");
-    let status = match run_installer(&plan.installer, &plan.log) {
+    let status = match run_installer(&plan.installer, &plan.log, &plan.install_dir, completion) {
         Ok(status) => status,
         Err(error) => {
             return recover_from_failed_update(plan, error, completion);
@@ -2151,7 +2151,7 @@ struct PrivateConpty {
 }
 
 fn verify_portable_conpty_layout(payload: &Path) -> Result<Option<PrivateConpty>, String> {
-    let arch = lyrel_core::conpty_files::architecture(std::env::consts::ARCH)
+    let arch = lyrel_conpty::architecture(std::env::consts::ARCH)
         .ok_or_else(|| "unsupported portable ConPTY architecture".to_string())?;
     let text = fs::read_to_string(payload.join(PORTABLE_CONPTY_MANIFEST)).map_err(|error| {
         format!("reading target ConPTY-manifest.json: {error}; {PORTABLE_CONPTY_REMEDY}")
@@ -2215,7 +2215,7 @@ fn verify_portable_conpty_layout(payload: &Path) -> Result<Option<PrivateConpty>
             parts.next().is_none().then_some(version)
         })
         .ok_or_else(|| "invalid target ConPTY manifest fileVersion".to_string())?;
-    let files = lyrel_core::conpty_files::read_verified_manifest_with_remedy(
+    let files = lyrel_conpty::read_verified_manifest_with_remedy(
         runtime,
         arch,
         false,
@@ -2309,11 +2309,11 @@ fn check_private_conpty_entries(directory: &Path) -> Result<(), String> {
 impl PrivateConpty {
     fn verify_directory(&self, directory: &Path) -> Result<(), String> {
         check_private_conpty_entries(directory)?;
-        let arch = lyrel_core::conpty_files::architecture(std::env::consts::ARCH)
+        let arch = lyrel_conpty::architecture(std::env::consts::ARCH)
             .ok_or_else(|| "unsupported portable ConPTY architecture".to_string())?;
         // The authenticated hashes also pin the PE architecture and version
         // already verified in the extracted release.
-        lyrel_core::conpty_files::read_verified_manifest_with_remedy(
+        lyrel_conpty::read_verified_manifest_with_remedy(
             directory,
             arch,
             false,
@@ -2396,9 +2396,24 @@ fn verify_archive(archive: &Path, checksums: &Path, asset_name: &str) -> Result<
         .map_err(|error| error.to_string())
 }
 
-fn run_installer(installer: &Path, log: &Path) -> Result<ExitStatus, String> {
-    Command::new(installer)
-        .args(installer_arguments(log))
+fn run_installer(
+    installer: &Path,
+    log: &Path,
+    install_dir: &Path,
+    completion: Completion,
+) -> Result<ExitStatus, String> {
+    let mut command = Command::new(installer);
+    command.args(installer_arguments(log));
+    if completion == Completion::ReportToWatcher {
+        command.arg("/ALLUSERS");
+    }
+    if install_dir.join(".lyrel-side-by-side").is_file() {
+        command.arg("/SIDE-BY-SIDE=1");
+    }
+    let mut directory = OsString::from("/DIR=");
+    directory.push(install_dir);
+    command
+        .arg(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3614,7 +3629,7 @@ mod tests {
     fn staged_conpty_files() -> [(&'static str, Vec<u8>); 3] {
         let executable = std::env::current_exe().unwrap();
         let directory = executable.parent().unwrap();
-        let runtime = lyrel_core::conpty_files::runtime_directory(directory);
+        let runtime = lyrel_conpty::runtime_directory(directory);
         PORTABLE_CONPTY_FILES.map(|name| {
             let bytes = fs::read(runtime.join(name)).expect(
                 "the Windows Cargo wrapper stages the pinned ConPTY files beside test executables",
@@ -3706,7 +3721,7 @@ mod tests {
     }
 
     fn pin_target_conpty_files(entries: &mut [(&str, Vec<u8>)]) {
-        let arch = lyrel_core::conpty_files::architecture(std::env::consts::ARCH).unwrap();
+        let arch = lyrel_conpty::architecture(std::env::consts::ARCH).unwrap();
         let digests: Vec<_> = entries
             .iter()
             .filter(|(name, _)| {
@@ -3831,7 +3846,7 @@ mod tests {
             fixed_file_version(&runtime.join("OpenConsole.exe")).unwrap()
         );
         let current = std::env::current_exe().unwrap();
-        let pinned = lyrel_core::conpty_files::runtime_directory(current.parent().unwrap());
+        let pinned = lyrel_conpty::runtime_directory(current.parent().unwrap());
         assert_ne!(
             dll_version,
             fixed_file_version(&pinned.join(CONPTY_DLL)).unwrap()
@@ -3977,7 +3992,7 @@ mod tests {
             .path()
             .join("conpty")
             .join(source.file_name().unwrap());
-        let previous = lyrel_core::conpty_files::runtime_directory(install.path());
+        let previous = lyrel_conpty::runtime_directory(install.path());
         fs::create_dir_all(&previous).unwrap();
         let old_manifest = install.path().join(PORTABLE_CONPTY_MANIFEST);
         let original_manifest = include_bytes!("../../../assets/windows/conpty/manifest.json");
