@@ -222,6 +222,14 @@ impl Local {
             if self.entry.terminal != evidence.terminal {
                 bail!("Holder terminal generation changed")
             }
+            if evidence.first_kept.next_needed > evidence.head.next_needed
+                || evidence.first_kept.last_resize > evidence.head.last_resize
+                || self.position.next_needed > evidence.head.next_needed
+                || self.position.last_resize > evidence.head.last_resize
+            {
+                self.degrade("Holder replay evidence is out of order");
+                return Ok(());
+            }
             self.observed_head = evidence.head;
             self.mark_evidence(&evidence);
             let pid = match evidence.process {
@@ -231,7 +239,11 @@ impl Local {
             let changed = !events.is_empty();
             for event in events {
                 match event {
-                    Event::Output { start, bytes } if start == self.position.next_needed => {
+                    Event::Output { start, bytes }
+                        if start == self.position.next_needed
+                            && !bytes.is_empty()
+                            && bytes.len() as u64 <= evidence.head.next_needed - start =>
+                    {
                         self.resources.feed(&bytes);
                         if let Some(reason) = self.resources.missing
                             && matches!(self.precision, Precision::Exact)
@@ -270,12 +282,17 @@ impl Local {
                         serial,
                         size,
                     } if offset == self.position.next_needed
-                        && serial == self.position.last_resize + 1 =>
+                        && serial == self.position.last_resize + 1
+                        && serial <= evidence.head.last_resize
+                        && size.valid() =>
                     {
                         self.grid.resize(size);
                         self.position.last_resize = serial;
                     }
-                    _ => bail!("Holder event stream violates byte or resize continuity"),
+                    _ => {
+                        self.degrade("Holder event stream violates byte or resize continuity");
+                        return Ok(());
+                    }
                 }
             }
             if changed {
@@ -296,6 +313,17 @@ impl Local {
         Ok(())
     }
 
+    fn degrade(&mut self, reason: &str) {
+        let next = Precision::Inexact {
+            missing: None,
+            reason: reason.into(),
+        };
+        if self.precision != next {
+            self.precision = next;
+            self.rev += 1;
+        }
+    }
+
     fn mark_evidence(&mut self, e: &Evidence) {
         if self.process != e.process {
             self.process = e.process.clone();
@@ -310,7 +338,7 @@ impl Local {
                 missing,
                 reason: "Holder no longer retains the terminal event baseline".into(),
             };
-            self.grid = Grid::new(e.current_size);
+            self.grid = Grid::new(e.first_size.unwrap_or(e.current_size));
             self.resources = Default::default();
             self.position = e.first_kept;
             self.replay_end = Some(e.head.next_needed);

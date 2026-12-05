@@ -60,14 +60,27 @@ fn await_client(state: &Path) -> Client {
     }
 }
 
-fn fixture_state() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
+struct FixtureState {
+    _sandbox: tempfile::TempDir,
+    root: std::path::PathBuf,
+}
+
+impl FixtureState {
+    fn path(&self) -> &Path {
+        &self.root
     }
-    builder.prefix("lyrel-next-test-").tempdir().unwrap()
+}
+
+fn fixture_state() -> FixtureState {
+    let sandbox = tempfile::Builder::new()
+        .prefix("lyrel-next-test-")
+        .tempdir()
+        .unwrap();
+    let root = sandbox.path().join("next-state");
+    FixtureState {
+        _sandbox: sandbox,
+        root,
+    }
 }
 
 fn command() -> Vec<String> {
@@ -200,9 +213,11 @@ fn observers_page_history_and_take_over_independently() {
     };
     await_text(&mut first, &format!("original:{pid}"));
     let small = Size { cols: 42, rows: 11 };
+    let before_resize = observer.screen().unwrap().rev;
     observer.request(ClientRequest::Resize(small)).unwrap();
     observer.update().unwrap();
     assert_eq!(observer.screen().unwrap().viewport, small);
+    assert!(observer.screen().unwrap().rev > before_resize);
     first.update().unwrap();
     assert_eq!(first.screen().unwrap().size, SIZE);
     assert_eq!(observer.screen().unwrap().size, SIZE);
@@ -446,6 +461,17 @@ fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
         await_text(client, "answer:1");
         raw_input(client, b"split\n");
         await_text(client, "CUT:");
+    }
+    let before = actual.screen().unwrap().process.clone();
+    actual.request(ClientRequest::Handover).unwrap();
+    runtime.wait();
+    let mut intermediate = Runtime::start(state.path());
+    let mut actual = await_client(state.path());
+    actual.attach(terminal, SIZE).unwrap();
+    assert_eq!(actual.screen().unwrap().process, before);
+    assert!(!actual.screen().unwrap().controlling);
+    actual.request(ClientRequest::TakeControl).unwrap();
+    for client in [&mut actual, &mut expected] {
         let interim = Size { cols: 39, rows: 15 };
         client.request(ClientRequest::Resize(interim)).unwrap();
         client
@@ -454,14 +480,14 @@ fn exact_replay_matches_continuous_grid_and_answers_queries_once() {
         raw_input(client, b"csi\n");
         await_text(client, "CUT:中");
     }
-    let before = actual.screen().unwrap().clone();
+    let before = actual.screen().unwrap().process.clone();
     actual.request(ClientRequest::Handover).unwrap();
-    runtime.wait();
+    intermediate.wait();
     let mut next = Runtime::start(state.path());
     let mut actual = await_client(state.path());
     let size = Size { cols: 48, rows: 18 };
     actual.attach(terminal, size).unwrap();
-    assert_eq!(actual.screen().unwrap().process, before.process);
+    assert_eq!(actual.screen().unwrap().process, before);
     assert_eq!(actual.screen().unwrap().geometry_rev, 2);
     assert_eq!(
         actual.screen().unwrap().precision,
@@ -773,7 +799,7 @@ fn unavailable_bundled_conpty_reports_restore_instructions() {
     let state = fixture_state();
     let holder = std::path::Path::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
         .with_file_name("lyrel-holder.exe");
-    let isolated_holder = state.path().join("lyrel-holder.exe");
+    let isolated_holder = state._sandbox.path().join("lyrel-holder.exe");
     std::fs::copy(holder, &isolated_holder).unwrap();
     let mut runtime = Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
