@@ -76,6 +76,7 @@ pub enum RouteAction {
     /// header, so a client asks for it only where the local daemon advertises
     /// [`super::protocol::FEATURE_UPDATE_SERVER`].
     UpdateServer,
+    EnsureRuntime,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +99,8 @@ pub struct RouteAck {
     pub action: Option<RouteAction>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_paths: Option<(String, String)>,
 }
 
 impl RouteHeader {
@@ -127,6 +130,11 @@ impl RouteHeader {
 
     pub fn update_server(mut self) -> RouteHeader {
         self.action = RouteAction::UpdateServer;
+        self
+    }
+
+    pub fn ensure_runtime(mut self) -> RouteHeader {
+        self.action = RouteAction::EnsureRuntime;
         self
     }
 
@@ -333,6 +341,7 @@ impl RouteAck {
             link: Some(link_label.to_string()),
             action: Some(RouteAction::Forward),
             error: None,
+            runtime_paths: None,
         }
     }
 
@@ -344,6 +353,7 @@ impl RouteAck {
             link: None,
             action: Some(action),
             error: None,
+            runtime_paths: None,
         }
     }
 
@@ -353,11 +363,23 @@ impl RouteAck {
             link: None,
             action: None,
             error: Some(error),
+            runtime_paths: None,
         }
     }
 
     pub fn performed(&self, action: RouteAction) -> bool {
         self.ok && self.action == Some(action)
+    }
+
+    pub fn runtime(self) -> io::Result<(String, String)> {
+        if self.performed(RouteAction::EnsureRuntime)
+            && let Some(paths) = self.runtime_paths
+        {
+            return Ok(paths);
+        }
+        Err(io::Error::other(
+            "the local router did not provide a managed Runtime",
+        ))
     }
 
     pub fn write<W: Write>(&self, w: &mut W) -> io::Result<()> {

@@ -334,6 +334,7 @@ mod tests {
                 link: Some("unit".into()),
                 action: Some(RouteAction::Forward),
                 error: None,
+                runtime_paths: None,
             })
             .expect("encode the ack");
             write_frame(&mut w, ROUTE_KIND, &ack).expect("send the ack");
@@ -385,6 +386,7 @@ mod tests {
                 link: None,
                 action: None,
                 error: Some("no such distro".into()),
+                runtime_paths: None,
             })
             .expect("encode the refusal");
             write_frame(&mut w, ROUTE_KIND, &ack).expect("send the refusal");

@@ -502,6 +502,9 @@ fn run() -> Result<()> {
     if mode.as_deref() == Some(std::ffi::OsStr::new("--endpoint")) {
         return ssh::endpoint(&root);
     }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--managed-probe")) {
+        return ssh::probe(&root);
+    }
     let holder = mode.map(PathBuf::from).unwrap_or(
         std::env::current_exe()?
             .with_file_name(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)),

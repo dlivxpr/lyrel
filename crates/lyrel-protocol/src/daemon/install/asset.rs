@@ -18,6 +18,22 @@ pub const ASSET_MACOS_AARCH64: &str = "lyrel-server-macos-aarch64";
 /// exactly this name.
 pub const ASSET_WINDOWS_X86_64: &str = "lyrel-server-windows-x86_64.zip";
 
+const NEXT_LINUX_X86_64: &str = "lyrel-next-linux-x86_64-musl.zip";
+const NEXT_LINUX_AARCH64: &str = "lyrel-next-linux-aarch64-musl.zip";
+const NEXT_MACOS_AARCH64: &str = "lyrel-next-macos-aarch64.zip";
+const NEXT_WINDOWS_X86_64: &str = "lyrel-next-windows-x86_64.zip";
+
+/// A checked release package containing the matching Next Runtime and Holder.
+pub fn next_runtime_asset(server_asset: &str) -> Option<&'static str> {
+    match server_asset {
+        ASSET_LINUX_X86_64 => Some(NEXT_LINUX_X86_64),
+        ASSET_LINUX_AARCH64 => Some(NEXT_LINUX_AARCH64),
+        ASSET_MACOS_AARCH64 => Some(NEXT_MACOS_AARCH64),
+        ASSET_WINDOWS_X86_64 => Some(NEXT_WINDOWS_X86_64),
+        _ => None,
+    }
+}
+
 /// The server's own name inside the Windows ZIP. On the far end it is renamed
 /// to the dialect-named `lyrel-server-c{control}p{protocol}.exe`; the ZIP name
 /// only has to be stable between the release workflow and `install::package`'s
@@ -187,6 +203,10 @@ pub fn interned(name: &str) -> &'static str {
         _ if name == ASSET_LINUX_AARCH64 => ASSET_LINUX_AARCH64,
         _ if name == ASSET_MACOS_AARCH64 => ASSET_MACOS_AARCH64,
         _ if name == ASSET_WINDOWS_X86_64 => ASSET_WINDOWS_X86_64,
+        NEXT_LINUX_X86_64 => NEXT_LINUX_X86_64,
+        NEXT_LINUX_AARCH64 => NEXT_LINUX_AARCH64,
+        NEXT_MACOS_AARCH64 => NEXT_MACOS_AARCH64,
+        NEXT_WINDOWS_X86_64 => NEXT_WINDOWS_X86_64,
         _ => Box::leak(name.to_string().into_boxed_str()),
     }
 }

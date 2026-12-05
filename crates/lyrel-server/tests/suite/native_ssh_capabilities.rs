@@ -146,6 +146,102 @@ fn native_ssh_progress_survives_eviction_and_a_fresh_consumer_without_resending(
 }
 
 #[test]
+#[ignore = "requires an isolated pinned Linux SSH fixture with an empty Next release directory and a checksummed fixture bundle"]
+fn managed_ssh_requires_consent_to_deploy_and_reuses_the_running_runtime() {
+    use lyrel_core::daemon::protocol::AuthResponse;
+    use lyrel_core::daemon::router::{
+        RouteAction, RouteHeader, RoutePrompt, RouteReply, negotiate_with,
+    };
+    use lyrel_core::daemon::transport;
+    use std::process::Command;
+
+    fn required(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("real managed SSH requires {name}"))
+    }
+
+    let fixture = NativeSshFixture::start(Path::new(env!("CARGO_BIN_EXE_lyrel-server")));
+    let spec = fixture.spec();
+    let route = RouteHeader::ssh(fixture.spec()).ensure_runtime();
+    let terminal_runtime = required("LYREL_TEST_SSH_LOCAL_RUNTIME");
+    let client = required("LYREL_TEST_SSH_LOCAL_CLIENT");
+    let mut prompts = 0;
+    let mut negotiate = |approve| {
+        let endpoint = fixture.local_config_dir().join(if cfg!(windows) {
+            "daemon.port"
+        } else {
+            "daemon.sock"
+        });
+        let mut stream = transport::connect_endpoint_at(&endpoint).unwrap();
+        stream
+            .set_read_timeout(Some(fixture::STREAM_WITHIN))
+            .unwrap();
+        negotiate_with(&mut stream, &route, |_, prompt| match prompt {
+            RoutePrompt::Auth { request_id, .. } => Some(RouteReply::Auth {
+                request_id,
+                response: AuthResponse::Cancelled,
+            }),
+            RoutePrompt::Install {
+                request_id,
+                request,
+            } => {
+                assert_eq!(request.asset, "lyrel-next-linux-x86_64-musl.zip");
+                assert!(request.remote_path.starts_with(fixture.remote_home()));
+                assert_eq!(request.sha256.len(), 64);
+                prompts += 1;
+                Some(RouteReply::Install {
+                    request_id,
+                    approve,
+                })
+            }
+            _ => None,
+        })
+    };
+
+    let denied = negotiate(false).unwrap_err();
+    assert!(denied.to_string().contains("not confirmed"), "{denied}");
+    let deployed = negotiate(true).expect("approved managed deployment");
+    assert!(
+        deployed.performed(RouteAction::EnsureRuntime),
+        "{deployed:?}"
+    );
+    let reused = negotiate(false).expect("reuse without new approval");
+    assert_eq!(
+        prompts, 2,
+        "the already deployed Runtime needs no new consent"
+    );
+    assert!(reused.performed(RouteAction::EnsureRuntime));
+    assert_eq!(deployed.runtime_paths, reused.runtime_paths);
+    let (binary, state) = deployed.runtime_paths.unwrap();
+    let remote = |args: &[&str]| {
+        let output = Command::new(&client)
+            .args([
+                "managed",
+                &terminal_runtime,
+                &spec.host,
+                &spec.port.to_string(),
+                &spec.user,
+                &spec.identity_files[0],
+                &required("LYREL_TEST_SSH_KNOWN_HOSTS"),
+                &binary,
+                &state,
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let opened = remote(&["open", "/bin/sh", "-c", "exec sleep 30"]);
+    assert!(!opened.trim().is_empty());
+    assert!(remote(&["list"]).lines().any(|id| id == opened.trim()));
+    remote(&["shutdown"]);
+}
+
+#[test]
 #[ignore = "requires the isolated pinned Linux SSH fixture and a matching lyrel-server; run alone"]
 fn managed_ssh_ends_only_the_confirmed_pane_process_scope() {
     use lyrel_core::daemon::protocol::{EndProcessState, ProcIdentity, ShellSpec};

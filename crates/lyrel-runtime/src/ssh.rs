@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_wire::io::Endpoint;
-use lyrel_wire::terminal::{Launch, ManagedSsh, SshHost};
+use lyrel_wire::io::{Endpoint, PUBLIC};
+use lyrel_wire::terminal::{
+    CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost,
+};
 use russh::{Channel, ChannelMsg, client, keys};
 use tokio::net::TcpListener;
 
@@ -131,15 +133,57 @@ pub(crate) fn endpoint(state: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn probe(state: &Path) -> Result<()> {
+    let wire =
+        Endpoint::runtime(state).and_then(|endpoint| endpoint.connect(CLIENT_VERSION, PUBLIC));
+    let mut wire = match wire {
+        Ok(wire) => wire,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            println!("lyrel-next: offline");
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error)
+                .context("managed Runtime endpoint is incompatible or could not be authenticated");
+        }
+    };
+    wire.send(&ClientRequest::List)?;
+    match wire.recv::<ClientResponse>()? {
+        ClientResponse::Listed(_) => println!("lyrel-next: ready"),
+        ClientResponse::Error { .. } => println!("lyrel-next: transferring"),
+        _ => bail!("incompatible managed Runtime response"),
+    }
+    Ok(())
+}
+
+fn endpoint_command(runtime: &str, state: &str) -> String {
+    if runtime.as_bytes().get(1) == Some(&b':') || runtime.starts_with("\\\\") {
+        use base64::Engine as _;
+        let literal = |value: &str| value.replace(['\'', '‘', '’', '‚', '‛'], "''");
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '{}' '{}' --endpoint; exit $LASTEXITCODE",
+            literal(runtime),
+            literal(state)
+        );
+        let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
+    } else {
+        format!("{} {} --endpoint", quote(runtime), quote(state))
+    }
+}
+
 pub(crate) fn managed(spec: ManagedSsh) -> Result<()> {
     reactor()?.block_on(async {
         let session = connect(spec.host).await?;
         let mut lookup = session.channel_open_session().await?;
         lookup
-            .exec(
-                true,
-                format!("{} {} --endpoint", quote(&spec.runtime), quote(&spec.state)),
-            )
+            .exec(true, endpoint_command(&spec.runtime, &spec.state))
             .await?;
         accepted(&mut lookup, "managed endpoint discovery").await?;
         let mut output = Vec::new();

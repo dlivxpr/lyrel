@@ -291,8 +291,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             asset: lyrel-server-linux-x86_64-musl
+            next_asset: lyrel-next-linux-x86_64-musl.zip
           - target: aarch64-unknown-linux-musl
             asset: lyrel-server-linux-aarch64-musl
+            next_asset: lyrel-next-linux-aarch64-musl.zip
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: -C strip=symbols
@@ -368,9 +370,18 @@ jobs:
           # 与 CI 使用同一上游 SIMD 配置，不修改 registry 源码或全局启用 AVX-512。
           CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
 
+      - name: Build static Next Runtime and Holder
+        working-directory: lyrel
+        run: cargo zigbuild --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}
+        env:
+          CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
+
       - name: Assert the binary is static
         working-directory: lyrel
-        run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-server"
+        run: |
+          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+            bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/$tool"
+          done
 
       # Flat, version-free asset name — the tag in the download URL carries the
       # version. See `install::asset` for the contract the client
@@ -383,11 +394,18 @@ jobs:
           cp "target/${{ matrix.target }}/release/lyrel-server" \
              "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}"
+          cp LICENSE dist/LICENSE.txt
+          zip -j "dist/${{ matrix.next_asset }}" dist/LICENSE.txt \
+            "target/${{ matrix.target }}/release/lyrel-runtime" \
+            "target/${{ matrix.target }}/release/lyrel-holder"
+          rm dist/LICENSE.txt
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: lyrel/dist/${{ matrix.asset }}
+          path: |
+            lyrel/dist/${{ matrix.asset }}
+            lyrel/dist/${{ matrix.next_asset }}
           if-no-files-found: error
 
   # The same server for remote Macs, published under the same contract: flat,
@@ -407,6 +425,7 @@ jobs:
           - target: aarch64-apple-darwin
             arch: arm64
             asset: lyrel-server-macos-aarch64
+            next_asset: lyrel-next-macos-aarch64.zip
     runs-on: macos-15
     env:
       RUSTFLAGS: -C strip=symbols
@@ -460,16 +479,24 @@ jobs:
         working-directory: lyrel
         run: cargo build --release --locked -p lyrel-server --target ${{ matrix.target }}
 
+      - name: Build Next Runtime and Holder
+        working-directory: lyrel
+        run: cargo build --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}
+
       # 明确保留 ad-hoc 签名；不依赖 Apple secrets。
       - name: Ad-hoc sign the binary
         working-directory: lyrel
-        run: codesign --force --sign - "target/${{ matrix.target }}/release/lyrel-server"
+        run: |
+          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+            codesign --force --sign - "target/${{ matrix.target }}/release/$tool"
+          done
 
       - name: Assert the binary is self-contained
         working-directory: lyrel
         run: |
-          bash .github/scripts/assert-macho.sh \
-            "target/${{ matrix.target }}/release/lyrel-server" "${{ matrix.arch }}"
+          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+            bash .github/scripts/assert-macho.sh "target/${{ matrix.target }}/release/$tool" "${{ matrix.arch }}"
+          done
 
       - name: Stage the asset
         working-directory: lyrel
@@ -479,11 +506,18 @@ jobs:
           cp "target/${{ matrix.target }}/release/lyrel-server" \
              "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}"
+          cp LICENSE dist/LICENSE.txt
+          zip -j "dist/${{ matrix.next_asset }}" dist/LICENSE.txt \
+            "target/${{ matrix.target }}/release/lyrel-runtime" \
+            "target/${{ matrix.target }}/release/lyrel-holder"
+          rm dist/LICENSE.txt
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: lyrel/dist/${{ matrix.asset }}
+          path: |
+            lyrel/dist/${{ matrix.asset }}
+            lyrel/dist/${{ matrix.next_asset }}
           if-no-files-found: error
 
   # The server for remote Windows hosts (Windows OpenSSH), under the same
@@ -509,6 +543,7 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             asset: lyrel-server-windows-x86_64.zip
+            next_asset: lyrel-next-windows-x86_64.zip
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_STRIP: symbols
@@ -537,15 +572,18 @@ jobs:
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'
 
-      - name: Build lyrel-server
+      - name: Build lyrel-server and Next terminal binaries
         working-directory: lyrel
         shell: pwsh
-        run: '& ./scripts/cargo-windows.ps1 build --release --locked -p lyrel-server --target ${{ matrix.target }}'
+        run: '& ./scripts/cargo-windows.ps1 build --release --locked -p lyrel-server -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}'
 
       - name: Assert the binary needs no VC++ redistributable
         working-directory: lyrel
         shell: pwsh
-        run: '& ./.github/scripts/assert-no-vcruntime.ps1 "target/${{ matrix.target }}/release/lyrel-server.exe"'
+        run: |
+          foreach ($Tool in @('lyrel-server', 'lyrel-runtime', 'lyrel-holder')) {
+            & ./.github/scripts/assert-no-vcruntime.ps1 "target/${{ matrix.target }}/release/$Tool.exe"
+          }
 
       # The remote installer unpacks an explicitly flat ZIP
       # (`daemon::install::package`). Only this isolated stage uses that layout.
@@ -561,12 +599,17 @@ jobs:
           Copy-Item -LiteralPath "$Release/lyrel-server.exe" -Destination "$Stage/lyrel-server.exe"
           Copy-Item -LiteralPath 'LICENSE' -Destination "$Stage/LICENSE.txt"
           Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.asset }}" -Force
+          Remove-Item -LiteralPath "$Stage/lyrel-server.exe"
+          Copy-Item -LiteralPath "$Release/lyrel-runtime.exe", "$Release/lyrel-holder.exe" -Destination $Stage
+          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.next_asset }}" -Force
           Remove-Item -LiteralPath $Stage -Recurse -Force
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: lyrel/dist/${{ matrix.asset }}
+          path: |
+            lyrel/dist/${{ matrix.asset }}
+            lyrel/dist/${{ matrix.next_asset }}
           compression-level: 0
           if-no-files-found: error
 
