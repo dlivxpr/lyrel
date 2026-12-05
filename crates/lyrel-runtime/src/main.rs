@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -43,7 +43,8 @@ struct Runtime {
     clients: AtomicUsize,
     operations: AtomicUsize,
     transferred: AtomicBool,
-    preparing: Mutex<()>,
+    // A transfer is exclusive. Regular terminal operations can share this gate.
+    preparing: RwLock<()>,
     cancelled: AtomicBool,
     disclosed: Mutex<Vec<RecoveryIssue>>,
 }
@@ -69,11 +70,13 @@ impl Runtime {
         disk_history: bool,
         history: Option<Terminal>,
     ) -> Result<Terminal> {
+        // Match the transfer's lock order. Concurrent opens serialize on the
+        // catalog without being mistaken for a transfer in progress.
+        let mut catalog = self.catalog.lock().unwrap();
         let _preparation = self
             .preparing
-            .try_lock()
+            .try_read()
             .map_err(|_| anyhow::anyhow!("Runtime is preparing a transfer"))?;
-        let mut catalog = self.catalog.lock().unwrap();
         if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             bail!("Runtime is transferring ownership")
         }
@@ -250,7 +253,7 @@ impl Runtime {
                 if self.transferred.load(Ordering::Acquire) {
                     bail!("Runtime transfer is already committed");
                 }
-                if self.preparing.try_lock().is_ok() {
+                if self.preparing.try_read().is_ok() {
                     return Ok(Self::error(
                         "NotPreparing",
                         "no terminal transfer is being prepared",
@@ -379,7 +382,7 @@ impl Runtime {
                 if controller && matches!(terminal.process, Process::Running { .. }) =>
             {
                 validate_launch(&launch)?;
-                let _preparation = self.preparing.try_lock().map_err(|_| {
+                let _preparation = self.preparing.try_read().map_err(|_| {
                     anyhow::anyhow!("cancel the group transfer before hibernating a participant")
                 })?;
                 terminal.sync()?;
@@ -393,7 +396,7 @@ impl Runtime {
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Close if controller => {
-                let _preparation = self.preparing.try_lock().map_err(|_| {
+                let _preparation = self.preparing.try_read().map_err(|_| {
                     anyhow::anyhow!("cancel the group transfer before closing a participant")
                 })?;
                 terminal.close()?;
@@ -683,7 +686,7 @@ fn run() -> Result<()> {
         terminals: Mutex::new(terminals),
         stopping: AtomicBool::new(false),
         transferred: AtomicBool::new(false),
-        preparing: Mutex::new(()),
+        preparing: RwLock::new(()),
         cancelled: AtomicBool::new(false),
         disclosed: Mutex::new(Vec::new()),
         clients: AtomicUsize::new(0),

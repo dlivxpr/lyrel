@@ -8,14 +8,14 @@ use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 #[path = "rollback.rs"]
 mod rollback;
 
-struct RecoveryState(FixtureState);
+pub(super) struct RecoveryState(FixtureState);
 
-fn fixture_state() -> RecoveryState {
+pub(super) fn fixture_state() -> RecoveryState {
     RecoveryState(super::fixture_state())
 }
 
 impl RecoveryState {
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         self.0.path()
     }
 }
@@ -689,6 +689,14 @@ fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
         await_pin(&mut busy_holder);
         send(&mut second, mode);
         stream_started(state.path(), busy_pid, mode);
+        let error = await_client(state.path())
+            .request(ClientRequest::Open(Launch {
+                argv: command(),
+                cwd: None,
+                size: SIZE,
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains("Runtime is preparing a transfer"), "{error}");
 
         send(&mut first, "during-preparation");
         await_text(&mut first, &format!("reply:{quiet_pid}:during-preparation"));

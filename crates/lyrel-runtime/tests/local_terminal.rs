@@ -94,6 +94,39 @@ fn command() -> Vec<String> {
 }
 
 #[test]
+fn simultaneous_opens_start_two_independent_foreground_processes() {
+    let state = recovery::fixture_state();
+    let mut runtime = Runtime::start(state.path());
+    let mut first = await_client(state.path());
+    let mut second = await_client(state.path());
+    let gate = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            gate.wait();
+            open(&mut first, command())
+        });
+        gate.wait();
+        let b = open(&mut second, command());
+        (a.join().unwrap(), b)
+    });
+    assert_ne!(a, b);
+    let mut pids = Vec::new();
+    for (client, id, label) in [(&mut first, a, "first"), (&mut second, b, "second")] {
+        client.attach(id, SIZE).unwrap();
+        client.request(ClientRequest::TakeControl).unwrap();
+        let Process::Running { pid } = client.screen().unwrap().process else {
+            panic!("foreground unavailable");
+        };
+        send(client, label);
+        await_text(client, &format!("reply:{pid}:{label}"));
+        pids.push(pid);
+    }
+    assert_ne!(pids[0], pids[1]);
+    first.request(ClientRequest::Shutdown).unwrap();
+    runtime.wait();
+}
+
+#[test]
 fn original_foreground_responds_after_runtime_replacement() {
     let state = fixture_state();
     let mut source = Runtime::start(state.path());
