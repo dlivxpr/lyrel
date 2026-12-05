@@ -24,6 +24,7 @@ function graph() {
       { name: 'lyrel-client', dependencies: [workspaceDep('lyrel-wire')] },
       { name: 'lyrel-holder', dependencies: [workspaceDep('lyrel-wire'), dep('portable-pty')] },
       { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-wire'), dep('rio-vt')] },
+      { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-protocol'), dep('russh-sftp')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
       { name: 'lyrel-insights', dependencies: [dep('lyrel-protocol')] },

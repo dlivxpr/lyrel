@@ -642,16 +642,24 @@ impl EditorPanelState {
                         if let Some(target) = next_target {
                             editor.save_to(id, target, window, cx);
                         } else if explicit || pending {
-                            editor.ask_overwrite(id, window, cx);
+                            editor.ask_save_strategy(id, None, window, cx);
                         }
                     }
                     Err(error) => {
                         super::draft::publish_disk(file, cx);
                         let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &file.label())]);
-                        HostOps::notify_err(window, cx, &context, &error);
-                        editor.saves_failed(id);
                         if let Some(target) = next_target {
+                            editor.saves_failed(id);
                             editor.save_to(id, target, window, cx);
+                        } else if explicit
+                            && !force
+                            && error.kind() == std::io::ErrorKind::Unsupported
+                        {
+                            editor.saves_failed(id);
+                            editor.ask_save_strategy(id, Some(&error.to_string()), window, cx);
+                        } else {
+                            HostOps::notify_err(window, cx, &context, &error);
+                            editor.saves_failed(id);
                         }
                     }
                 }
@@ -679,19 +687,31 @@ impl EditorPanelState {
         });
     }
 
-    fn ask_overwrite(&mut self, id: BufferId, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_save_strategy(
+        &mut self,
+        id: BufferId,
+        problem: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(identity) = self.save_identity(id, cx) else {
             return;
         };
         let name = self.buffers.get(id).unwrap().label();
+        let title = if problem.is_some() {
+            L10nKey::EditorSaveFailed
+        } else {
+            L10nKey::EditorSaveConflictTitle
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &t_fmt(L10nKey::EditorSaveConflictTitle, &[("name", &name)]),
-            Some(t(L10nKey::EditorSaveConflictBody)),
-            &lyrel_ui_base::dialog::confirm_answers(
-                t(L10nKey::EditorOverwrite),
-                t(L10nKey::Cancel),
-            ),
+            &t_fmt(title, &[("name", &name)]),
+            Some(problem.unwrap_or_else(|| t(L10nKey::EditorSaveConflictBody))),
+            &[
+                gpui_kit::PromptButton::new(t(L10nKey::EditorOverwrite)),
+                gpui_kit::PromptButton::new(t(L10nKey::EditorSaveAsAction)),
+                gpui_kit::PromptButton::cancel(t(L10nKey::Cancel)),
+            ],
             cx,
         );
         cx.spawn_in(window, async move |view, cx| {
@@ -700,10 +720,10 @@ impl EditorPanelState {
                 if !editor.accepts_prompt(&identity, cx) {
                     return;
                 }
-                if matches!(choice, Ok(0)) {
-                    editor.save(id, true, Path::new(""), window, cx);
-                } else {
-                    cx.emit(EditorPanelEvent::FocusDocument);
+                match choice {
+                    Ok(0) => editor.save(id, true, Path::new(""), window, cx),
+                    Ok(1) => editor.save_as(id, Path::new(""), window, cx),
+                    _ => cx.emit(EditorPanelEvent::FocusDocument),
                 }
             });
         })

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use lyrel_wire::holder::{Decision, Evidence, Position, Request, Response, TRANSFER_FILE, Writer};
-use lyrel_wire::io::{Endpoint, PRIVATE};
+use lyrel_wire::io::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PRIVATE};
 use lyrel_wire::terminal::{
     ClientResponse, HOLDER_VERSION, HistoryRange, Process, RecoveryIssue, RecoveryReason,
     STATE_VERSION, Terminal,
@@ -116,6 +116,12 @@ impl Runtime {
         };
         if self.transferred.load(Acquire) || self.stopping.load(Acquire) {
             bail!("Runtime is stopping");
+        }
+        let blocking = self.draining_terminals()?;
+        if !blocking.is_empty() {
+            return Ok(ClientResponse::UpdateBlocked {
+                terminals: blocking,
+            });
         }
         let mut prior = self.disclosed.lock().unwrap();
         let mut unique = HashSet::new();
@@ -291,8 +297,21 @@ impl Runtime {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // Keep the current writer until outstanding saves finish. Once the
+        // decision commits, this endpoint is only allowed to serve SSH grids.
+        let _saves = self.saves.lock().unwrap();
         let _catalog = self.catalog.lock().unwrap();
         self.check_preparation()?;
+        let bare = self.active_bare();
+        let draining = !bare.is_empty();
+        let previous = if draining { self.drain_record()? } else { None };
+        if draining {
+            let record = DrainingEndpoint {
+                endpoint: self.endpoint.clone(),
+                terminals: bare,
+            };
+            store::write(&self.root, DRAINING_ENDPOINT, &record)?;
+        }
         let decision = Decision {
             version: STATE_VERSION,
             source,
@@ -304,7 +323,16 @@ impl Runtime {
                 .collect(),
             exceptions: accept,
         };
-        store::write(&self.root, TRANSFER_FILE, &decision)?;
+        if let Err(error) = store::write(&self.root, TRANSFER_FILE, &decision) {
+            if draining {
+                if let Some(previous) = previous {
+                    store::write(&self.root, DRAINING_ENDPOINT, &previous)?;
+                } else {
+                    std::fs::remove_file(self.root.join(DRAINING_ENDPOINT))?;
+                }
+            }
+            return Err(error);
+        }
         preparation.committed = true;
         self.transferred.store(true, Release);
         Ok(ClientResponse::Transferred { target })

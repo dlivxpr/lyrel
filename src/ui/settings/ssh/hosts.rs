@@ -820,6 +820,18 @@ impl SettingsWindow {
             .map(|e| e.message());
         let can_save = errors.is_empty() && (dirty || !saved);
 
+        let best_effort_sftp = self.settings_switch(
+            "ssh-host-best-effort-sftp",
+            form.best_effort_sftp,
+            cx,
+            |this, enabled, _, cx| {
+                if let Some(form) = this.ssh_form_mut() {
+                    form.best_effort_sftp = enabled;
+                    cx.notify();
+                }
+            },
+        );
+
         let field = |label: &'static str, input: &Entity<InputState>, bad: bool| {
             let focused = self.settings_input_focused(input, cx);
             h_flex()
@@ -897,6 +909,12 @@ impl SettingsWindow {
                 }
             }))
             .child(fields)
+            .child(self.settings_row(
+                t(L10nKey::SettingsSshBestEffortSave),
+                t(L10nKey::SettingsSshBestEffortSaveDesc),
+                best_effort_sftp,
+                cx,
+            ))
             .when_some(error, |v, e| {
                 v.child(div().text_size(fs(12.)).text_color(tk.danger).child(e))
             })

@@ -1264,6 +1264,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsGroupConnection => "Connection",
         L10nKey::SettingsGroupSession => "Session",
         L10nKey::SettingsGroupSecurity => "Security",
+        L10nKey::SettingsSshBestEffortSave => "Best-effort SFTP saves",
+        L10nKey::SettingsSshBestEffortSaveDesc => {
+            "Check the original bytes before replacing a file. An independent remote writer can still change it between the check and replacement. Other hard links retain the old content."
+        }
         L10nKey::SettingsRemoteClipboardWrite => "Remote clipboard images",
         L10nKey::SettingsRemoteClipboardWriteDesc => {
             "Let this host put images on your clipboard (OSC 5522)."

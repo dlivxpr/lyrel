@@ -10,6 +10,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 pub const ENDPOINT: &str = "terminal-runtime-v1.json";
+pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -17,6 +18,12 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Endpoint {
     pub address: SocketAddr,
     pub key: [Uuid; 2],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DrainingEndpoint {
+    pub endpoint: Endpoint,
+    pub terminals: Vec<crate::terminal::Terminal>,
 }
 
 impl Endpoint {

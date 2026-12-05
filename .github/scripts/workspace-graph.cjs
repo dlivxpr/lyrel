@@ -14,6 +14,7 @@ const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdo
 const workspaceMembers = new Set([
   'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
   'lyrel-wire', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client',
+  'lyrel-sftp',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
 ]);
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];

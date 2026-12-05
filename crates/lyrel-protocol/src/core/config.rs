@@ -775,6 +775,16 @@ struct ServersFileRef<'a> {
     ssh_profile_frecency: &'a HashMap<uuid::Uuid, ProfileUsage>,
 }
 
+/// Reads saved SSH hosts without modifying or migrating the settings files.
+pub fn saved_ssh_profiles() -> Option<Vec<crate::core::ssh_profile::SshProfile>> {
+    let text = std::fs::read_to_string(config_path(SERVERS_FILE)?).ok()?;
+    Some(
+        serde_json::from_str::<ServersFile>(strip_bom(&text))
+            .ok()?
+            .ssh_profiles,
+    )
+}
+
 /// Whether a `config.json` still carries the keys that moved to
 /// [`SERVERS_FILE`] — the cue for the one-time move.
 #[derive(Deserialize)]

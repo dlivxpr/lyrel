@@ -1008,6 +1008,8 @@ l10n_keys! {
     SettingsGroupSecurity,
     SettingsRemoteClipboardWrite,
     SettingsRemoteClipboardWriteDesc,
+    SettingsSshBestEffortSave,
+    SettingsSshBestEffortSaveDesc,
     SettingsIdentityFiles,
     SettingsIdentityFilesDesc,
     SettingsAgentForwarding,
