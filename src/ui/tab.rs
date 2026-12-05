@@ -331,7 +331,7 @@ impl Tab {
         !leaves.is_empty()
             && leaves.iter().all(|leaf| match leaf {
                 PaneSlot::Ready(view) => !(remote && view.read(cx).ssh_spec().is_some()),
-                PaneSlot::Connecting(_) => false,
+                PaneSlot::Connecting(_) | PaneSlot::Next(_) => false,
             })
     }
 
@@ -487,6 +487,7 @@ impl Tab {
         let matches = |slot: &&PaneSlot| match slot {
             PaneSlot::Ready(view) => view.read(cx).pane_id == pane,
             PaneSlot::Connecting(view) => view.read(cx).restore_pane() == Some(pane),
+            PaneSlot::Next(_) => false,
         };
         // A remote workspace may also contain client-local native SSH panes.
         // Their daemon IDs are not identities in the owning machine's tree.
@@ -541,6 +542,7 @@ impl Tab {
         let pane = match slot {
             PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
             PaneSlot::Connecting(view) => view.read(cx).restore_pane(),
+            PaneSlot::Next(_) => None,
         };
         pane.filter(|pane| self.presentation.is_parked(*pane))
             .and_then(|pane| self.presentation_slot(pane, cx))

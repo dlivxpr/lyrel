@@ -56,6 +56,10 @@ chmod +x "$APP/Contents/MacOS/lyrel-app"
 # relative to its own executable.
 cp "$BIN_DIR/lyrel" "$APP/Contents/MacOS/lyrel"
 chmod +x "$APP/Contents/MacOS/lyrel"
+for bin in lyrel-runtime lyrel-holder; do
+    cp "$BIN_DIR/$bin" "$APP/Contents/MacOS/$bin"
+    chmod +x "$APP/Contents/MacOS/$bin"
+done
 if [[ "$PACKAGE_UPDATE_ZIP" != "0" ]]; then
     # A focused out-of-process updater can replace the bundle after the GUI
     # exits, then relaunch or roll back without teaching the GUI to mutate
@@ -255,8 +259,10 @@ ENT
     # entitlements: the JIT and library-validation exemptions exist for gpui's
     # Metal path, and a CLI that never renders anything has no business holding
     # them.
-    codesign --force --options runtime "$TIMESTAMP" \
-        --sign "$SIGN_ID" "$APP/Contents/MacOS/lyrel"
+    for bin in lyrel lyrel-runtime lyrel-holder; do
+        codesign --force --options runtime "$TIMESTAMP" \
+            --sign "$SIGN_ID" "$APP/Contents/MacOS/$bin"
+    done
     if [[ "$PACKAGE_UPDATE_ZIP" != "0" ]]; then
         codesign --force --options runtime "$TIMESTAMP" \
             --sign "$SIGN_ID" "$APP/Contents/MacOS/lyrel-updater"
@@ -312,7 +318,7 @@ fi
 # cheap next to carrying a second copy of this block inside each branch.
 BUNDLE_FAIL=0
 ASSERT_MACHO="$(dirname "$0")/assert-macho.sh"
-BUNDLED_BINS=(lyrel-app lyrel)
+BUNDLED_BINS=(lyrel-app lyrel lyrel-runtime lyrel-holder)
 if [[ "$PACKAGE_UPDATE_ZIP" != "0" ]]; then
     BUNDLED_BINS+=(lyrel-updater)
 fi

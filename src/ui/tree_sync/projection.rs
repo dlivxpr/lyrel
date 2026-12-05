@@ -11,6 +11,7 @@ pub(crate) fn slot_pane_id(slot: &PaneSlot, cx: &App) -> Option<u64> {
     match slot {
         PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
         PaneSlot::Connecting(pending) => pending.read(cx).restore_pane(),
+        PaneSlot::Next(_) => None,
     }
 }
 
@@ -167,7 +168,7 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
 fn every_leaf_is_native_ssh(pane: &Pane, cx: &App) -> bool {
     match pane {
         Pane::Leaf(PaneSlot::Ready(view)) => view.read(cx).ssh_spec().is_some(),
-        Pane::Leaf(PaneSlot::Connecting(_)) | Pane::Empty => false,
+        Pane::Leaf(PaneSlot::Connecting(_) | PaneSlot::Next(_)) | Pane::Empty => false,
         Pane::Split { a, b, .. } => {
             every_leaf_is_native_ssh(a, cx) && every_leaf_is_native_ssh(b, cx)
         }
@@ -218,6 +219,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
                 }),
             })
         }
+        Pane::Leaf(PaneSlot::Next(_)) => None,
         Pane::Leaf(PaneSlot::Connecting(pending)) => {
             pending.read(cx).restore_pane()?;
             let lyrel_ui_base::session::SessionPane::Leaf {

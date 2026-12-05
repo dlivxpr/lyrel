@@ -253,6 +253,7 @@ impl LyrelApp {
                 ))
             })
             .collect();
+        self.restore_next_terminals(&layout, window, cx);
         let old = self.workbench_layout.replace((self.workspace, layout));
         let departed: Vec<_> = self
             .code_blocks

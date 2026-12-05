@@ -1,0 +1,188 @@
+use std::sync::Arc;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{
+    App, Bounds, FontWeight, Hsla, IntoElement, Pixels, SharedString, StrikethroughStyle,
+    Styled as _, TextAlign, TextRun, UnderlineStyle, Window, canvas as gpui_canvas, fill, font,
+    point, px, rgb, size,
+};
+use lyrel_wire::terminal::{Color, Cursor, Row, Size};
+
+pub(super) fn canvas(
+    rows: Arc<[Row]>,
+    cursor: Option<Cursor>,
+    font_size: f32,
+    cx: &App,
+    resize: impl FnOnce(Size, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let bg = theme.background;
+    let font = font(
+        cx.global::<lyrel_ui_base::config::Config>()
+            .font_family
+            .clone(),
+    );
+    let font_size = px(font_size);
+    gpui_canvas(
+        move |bounds, window, cx| {
+            let line = window.text_system().shape_line(
+                "M".into(),
+                font_size,
+                &[TextRun {
+                    len: 1,
+                    font: font.clone(),
+                    color: fg,
+                    ..Default::default()
+                }],
+                None,
+            );
+            let cell = size(line.width().max(px(1.)), font_size * 1.25);
+            resize(
+                Size {
+                    cols: ((bounds.size.width / cell.width).floor() as u16).clamp(2, 400),
+                    rows: ((bounds.size.height / cell.height).floor() as u16).clamp(1, 200),
+                },
+                window,
+                cx,
+            );
+            (font, cell)
+        },
+        move |bounds, (font, cell), window, cx| {
+            window.paint_quad(fill(bounds, bg));
+            for (row_ix, row) in rows.iter().enumerate() {
+                let y = bounds.origin.y + cell.height * row_ix as f32;
+                if y >= bounds.bottom() {
+                    break;
+                }
+                for run in &row.runs {
+                    let mut foreground = color(run.style.fg, fg, bg);
+                    let mut background = color(run.style.bg, fg, bg);
+                    let flags = run.style.flags;
+                    if flags & 32 != 0 {
+                        std::mem::swap(&mut foreground, &mut background);
+                    }
+                    if flags & 2 != 0 {
+                        foreground = foreground.opacity(0.65);
+                    }
+                    let x = bounds.origin.x + cell.width * f32::from(run.column);
+                    if background != bg {
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(x, y),
+                                size: size(cell.width * run.cells.len() as f32, cell.height),
+                            },
+                            background,
+                        ));
+                    }
+                    if flags & 64 != 0 {
+                        continue;
+                    }
+                    let mut font = font.clone();
+                    if flags & 1 != 0 {
+                        font.weight = FontWeight::BOLD;
+                    }
+                    if flags & 4 != 0 {
+                        font.style = gpui_kit::FontStyle::Italic;
+                    }
+                    // Each cell is anchored independently. Empty entries are wide-glyph continuations.
+                    for (column, text) in run.cells.iter().enumerate() {
+                        if text.is_empty() || (text == " " && flags & (8 | 128 | 0xf00) == 0) {
+                            continue;
+                        }
+                        let text: SharedString = text.clone().into();
+                        let line = window.text_system().shape_line(
+                            text.clone(),
+                            font_size,
+                            &[TextRun {
+                                len: text.len(),
+                                font: font.clone(),
+                                color: foreground,
+                                underline: (flags & (8 | 0xf00) != 0).then_some(UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                    wavy: flags & 512 != 0,
+                                }),
+                                strikethrough: (flags & 128 != 0).then_some(StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                }),
+                                ..Default::default()
+                            }],
+                            None,
+                        );
+                        let _ = line.paint(
+                            point(x + cell.width * column as f32, y),
+                            cell.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+            if let Some(cursor) = cursor.filter(|cursor| cursor.visible) {
+                let (x, y) = (
+                    bounds.origin.x + cell.width * f32::from(cursor.col),
+                    bounds.origin.y + cell.height * f32::from(cursor.row),
+                );
+                let height: Pixels = if cursor.shape == 2 {
+                    px(2.)
+                } else {
+                    cell.height
+                };
+                let width: Pixels = if cursor.shape == 3 {
+                    px(2.)
+                } else {
+                    cell.width
+                };
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(x, y + cell.height - height),
+                        size: size(width, height),
+                    },
+                    fg.opacity(0.45),
+                ));
+            }
+        },
+    )
+    .flex_1()
+    .min_h_0()
+    .w_full()
+}
+
+fn color(color: Color, fg: Hsla, bg: Hsla) -> Hsla {
+    let index = match color {
+        Color::Rgb(r, g, b) => return rgb(u32::from_be_bytes([0, r, g, b])).into(),
+        Color::Named(16..=u8::MAX) => {
+            return if matches!(color, Color::Named(255)) {
+                bg
+            } else {
+                fg
+            };
+        }
+        Color::Named(index) | Color::Indexed(index) => index,
+    };
+    let value = match index {
+        0..=15 => [
+            0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+            0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+        ][usize::from(index)],
+        16..=231 => {
+            let index = index - 16;
+            let channel = |step: u8| if step == 0 { 0 } else { 55 + step * 40 };
+            u32::from_be_bytes([
+                0,
+                channel(index / 36),
+                channel(index / 6 % 6),
+                channel(index % 6),
+            ])
+        }
+        232..=255 => {
+            let level = 8 + (index - 232) * 10;
+            u32::from_be_bytes([0, level, level, level])
+        }
+    };
+    rgb(value).into()
+}
