@@ -489,6 +489,7 @@ impl LyrelApp {
             panel_search,
             monitor,
             editor,
+            code_blocks: Default::default(),
             _editor_events: editor_events,
             _editor_observer: editor_observer,
             sidebar_width: Rc::new(Cell::new(sidebar_width)),

@@ -835,3 +835,96 @@ fn unavailable_bundled_conpty_reports_restore_instructions() {
     client.request(ClientRequest::Shutdown).unwrap();
     runtime.wait();
 }
+
+#[cfg(windows)]
+#[test]
+fn holder_inherits_host_job_without_breakaway_and_survives_runtime_replacement() {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr::null;
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: null inputs create an unnamed, unshared job. Only this fixture's
+    // child processes are assigned, and the handle cleans them up on failure.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the job and correctly sized input are live through the call.
+    assert_ne!(
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let state = fixture_state();
+    let start = || {
+        let runtime = Runtime::start(state.path());
+        // SAFETY: both handles are live and refer to fixture-owned objects. No
+        // terminal can open before the fixture sends its authenticated request.
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), runtime.0.as_raw_handle()) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        runtime
+    };
+    let mut source = start();
+    let mut client = await_client(state.path());
+    let terminal = open(&mut client, command());
+    client.attach(terminal, SIZE).unwrap();
+    let Process::Running { pid } = client.screen().unwrap().process else {
+        panic!("foreground unavailable")
+    };
+    await_text(&mut client, &format!("original:{pid}"));
+    let holder_id = holder_pid(state.path(), terminal);
+    // SAFETY: the PID was returned by the authenticated, fixture-owned Holder.
+    let holder = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, holder_id) };
+    assert!(!holder.is_null(), "{}", std::io::Error::last_os_error());
+    let holder = unsafe { OwnedHandle::from_raw_handle(holder) };
+    let mut inherited_job = 0;
+    // SAFETY: input handles and the output BOOL remain valid through the call.
+    assert_ne!(
+        unsafe {
+            IsProcessInJob(
+                holder.as_raw_handle(),
+                job.as_raw_handle(),
+                &mut inherited_job,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(inherited_job, 0, "Holder did not inherit the host job");
+    client.request(ClientRequest::Handover).unwrap();
+    source.wait();
+
+    let mut target = start();
+    let mut returning = await_client(state.path());
+    returning.attach(terminal, SIZE).unwrap();
+    assert_eq!(
+        returning.screen().unwrap().process,
+        Process::Running { pid }
+    );
+    assert_eq!(holder_pid(state.path(), terminal), holder_id);
+    returning.request(ClientRequest::TakeControl).unwrap();
+    send(&mut returning, "restricted-host-job");
+    await_text(&mut returning, &format!("reply:{pid}:restricted-host-job"));
+    returning.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
+}

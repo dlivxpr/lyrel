@@ -61,6 +61,7 @@ pub(crate) enum DiffLoad {
 }
 
 pub(crate) struct DiffOverlayState {
+    block: Option<lyrel_core::core::machine::workbench::BlockId>,
     pub(crate) host_id: lyrel_ui_base::host_ops::HostId,
     pub(crate) cwd: PathBuf,
     /// Which patch this overlay is showing. Part of its identity, not a
@@ -186,6 +187,67 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use lyrel_core::core::machine::{
+            Axis,
+            workbench::{WorkbenchBlock, WorkbenchLayoutOp},
+        };
+
+        if source == DiffSource::Staged {
+            let matching = self
+                .tabs
+                .get(self.tabs.active_index())
+                .and_then(|tab| tab.diff_overlay.as_ref())
+                .is_some_and(|view| {
+                    view.host_id == host && view.cwd == cwd && view.source == source
+                });
+            if !matching {
+                let id = uuid::Uuid::new_v4();
+                let payload =
+                    serde_json::json!({"host": host.0, "cwd": cwd, "path": focus}).to_string();
+                let block = WorkbenchBlock::new("staged-diff".into(), payload);
+                let next_cwd = cwd.clone();
+                let next_focus = focus.clone();
+                if self.edit_workbench_layout(
+                    window,
+                    cx,
+                    move |layout| {
+                        Some(WorkbenchLayoutOp::Split {
+                            anchor: crate::ui::app::workbench_layout::first_leaf(layout),
+                            id,
+                            block,
+                            axis: Axis::Horizontal,
+                            first: false,
+                        })
+                    },
+                    move |app, window, cx| {
+                        app.open_diff_presentation(
+                            Some(id),
+                            host,
+                            next_cwd,
+                            DiffSource::Staged,
+                            next_focus,
+                            window,
+                            cx,
+                        );
+                    },
+                ) {
+                    return;
+                }
+            }
+        }
+        self.open_diff_presentation(None, host, cwd, source, focus, window, cx);
+    }
+
+    fn open_diff_presentation(
+        &mut self,
+        block: Option<lyrel_core::core::machine::workbench::BlockId>,
+        host: lyrel_ui_base::host_ops::HostId,
+        cwd: PathBuf,
+        source: DiffSource,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.tabs.active_index();
         let was_front = self
             .tabs
@@ -224,6 +286,7 @@ impl LyrelApp {
             return;
         };
         tab.diff_overlay = Some(DiffOverlayState {
+            block,
             host_id: host,
             cwd,
             source,
@@ -310,6 +373,7 @@ impl LyrelApp {
     pub(crate) fn mount_test_diff_overlay(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.active_mut() {
             tab.diff_overlay = Some(DiffOverlayState {
+                block: None,
                 host_id: lyrel_ui_base::host_ops::HostId::LOCAL,
                 cwd: PathBuf::from("/repo"),
                 source: DiffSource::Head,
@@ -342,6 +406,43 @@ impl LyrelApp {
     }
 
     pub(crate) fn close_diff_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use lyrel_core::core::machine::workbench::WorkbenchLayoutOp;
+        let block = self
+            .tabs
+            .get(self.tabs.active_index())
+            .and_then(|tab| tab.diff_overlay.as_ref())
+            .and_then(|diff| diff.block);
+        if let Some(id) = block
+            && self.edit_workbench_layout(
+                window,
+                cx,
+                move |layout| {
+                    layout
+                        .layout
+                        .blocks
+                        .contains_key(&id)
+                        .then_some(WorkbenchLayoutOp::Close { id })
+                },
+                move |app, window, cx| {
+                    if let Some(ix) = app.tabs.iter().position(|tab| {
+                        tab.diff_overlay.as_ref().and_then(|diff| diff.block) == Some(id)
+                    }) {
+                        if ix == app.tabs.active_index() {
+                            app.close_diff_presentation(window, cx);
+                        } else if let Some(tab) = app.tabs.get_mut(ix) {
+                            tab.diff_overlay = None;
+                            cx.notify();
+                        }
+                    }
+                },
+            )
+        {
+            return;
+        }
+        self.close_diff_presentation(window, cx);
+    }
+
+    fn close_diff_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::ui::tab::OverlayTop;
 
         let Some(tab) = self.tabs.active_mut() else {
@@ -5068,6 +5169,7 @@ mod selection_gpui_tests {
                 ))));
             app.tabs.select(0);
             app.tabs[0].diff_overlay = Some(DiffOverlayState {
+                block: None,
                 host_id: lyrel_ui_base::host_ops::HostId::LOCAL,
                 cwd: PathBuf::from("/repo"),
                 source: DiffSource::Head,
@@ -8589,6 +8691,7 @@ mod highlight_gpui_tests {
                     ContentState::Ready(Arc::clone(&content_file)),
                 );
                 this.tabs[active].diff_overlay = Some(DiffOverlayState {
+                    block: None,
                     host_id: HostId::LOCAL,
                     cwd: PathBuf::from("/virtual-content"),
                     source: DiffSource::Head,
