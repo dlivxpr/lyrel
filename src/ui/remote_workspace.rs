@@ -1492,18 +1492,7 @@ fn pump_tick(cx: &mut gpui_kit::App) -> bool {
         if suspended.contains(&host) {
             continue;
         }
-        if let Some((workspace, _)) = workspaces_on(cx, host).into_iter().next()
-            && let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace)
-            && let Some(app) = crate::ui::windows::WindowRegistry::app_for(cx, workspace)
-                .and_then(|app| app.upgrade())
-            && let Some(pending) = remote_connect::take_next_pending_install(host)
-        {
-            let _ = handle.update(cx, |_, window, cx| {
-                app.update(cx, |app, cx| {
-                    app.prompt_install_consent(pending, window, cx)
-                });
-            });
-        }
+        present_next_install(cx, host);
         let live =
             desktop_lookups::HostLinks::get(cx, host).is_some_and(|h| h.client().is_connected());
         let attempting = cx
@@ -1885,6 +1874,28 @@ fn workspaces_on(cx: &gpui_kit::App, host: HostId) -> Vec<(WorkspaceId, String)>
         })
         .collect()
 }
+
+fn present_next_install(cx: &mut gpui_kit::App, host: HostId) {
+    use crate::ui::windows::WindowRegistry;
+
+    if !cx.has_global::<WindowRegistry>() {
+        return;
+    }
+    for (workspace, _) in workspaces_on(cx, host) {
+        let Some(handle) = WindowRegistry::window_for(cx, workspace) else {
+            continue;
+        };
+        let Some(app) = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade()) else {
+            continue;
+        };
+        if handle.update(cx, |_, window, cx| {
+            if let Some(pending) = remote_connect::take_next_pending_install(host) {
+                app.update(cx, |app, cx| app.prompt_install_consent(pending, window, cx));
+            }
+        }).is_ok() {
+            break;
+        }
+    }
 
 /// Reveals one agent preview in the window that already holds its workspace
 /// (#393). Deliberately no activation: a preview that runs while the agent
