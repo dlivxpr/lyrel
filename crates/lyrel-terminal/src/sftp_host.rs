@@ -232,7 +232,7 @@ impl Host for SftpHost {
         if let Some(writer) = &self.writer {
             return writer(rpath(path), bytes, baseline);
         }
-        if baseline != WriteBaseline::Overwrite {
+        if matches!(baseline, WriteBaseline::Version(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "The shared file writer cannot authenticate this SFTP connection. Use Save As or explicitly overwrite to keep your draft.",
