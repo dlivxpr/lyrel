@@ -28,6 +28,33 @@ pub(crate) struct Entry {
     pub(crate) disk_history: bool,
 }
 
+/// Disk format revision 2 binds the replay prefix to the initial geometry.
+/// Holder RPCs continue to use their existing checkpoint representation.
+#[derive(Deserialize)]
+struct DiskCheckpoint {
+    version: u16,
+    terminal: Terminal,
+    through: Position,
+    events: Vec<Event>,
+    initial_size: Option<Size>,
+}
+
+impl DiskCheckpoint {
+    fn into_replay(self, initial_size: Size) -> Option<Checkpoint> {
+        match self.version {
+            1 if self.initial_size.is_none() => (),
+            2 if self.initial_size == Some(initial_size) => (),
+            _ => return None,
+        }
+        Some(Checkpoint {
+            version: CHECKPOINT_VERSION,
+            terminal: self.terminal,
+            through: self.through,
+            events: self.events,
+        })
+    }
+}
+
 pub(crate) struct Local {
     pub(crate) entry: Entry,
     pub(crate) writer: Writer,
@@ -261,9 +288,10 @@ impl Local {
         };
         let disk = self.disk.as_ref().and_then(|(file, _)| {
             // A missing or unreadable checkpoint is missing evidence, not a lost Holder.
-            crate::store::read(file.parent()?, file.file_name()?.to_str()?)
+            crate::store::read::<DiskCheckpoint>(file.parent()?, file.file_name()?.to_str()?)
                 .ok()
-                .flatten()
+                .flatten()?
+                .into_replay(evidence.initial_size)
         });
         if let Some(checkpoint) = [memory, disk]
             .into_iter()

@@ -15,11 +15,15 @@ use crate::core::machine::workbench::{
 use crate::core::machine::{LayoutDelta, PaneNode, SubscriberId, unix_now};
 use crate::core::session::WorkspaceId;
 
-const FORMAT: u32 = 1;
+const FORMAT_V1: u32 = 1;
+const FORMAT_V2: u32 = 2;
 
 #[derive(Deserialize, Serialize)]
 struct StoredLayout {
     format: u32,
+    /// Revision 2 binds the layout and its receipt ledger to this workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceId>,
     layout: WorkbenchLayout,
     receipts: VecDeque<StoredReceipt>,
     /// A tombstone contains no result. Retaining the operation binding keeps a
@@ -30,7 +34,8 @@ struct StoredLayout {
 impl Default for StoredLayout {
     fn default() -> Self {
         Self {
-            format: FORMAT,
+            format: FORMAT_V1,
+            workspace: None,
             layout: WorkbenchLayout::default(),
             receipts: VecDeque::new(),
             seen: BTreeMap::new(),
@@ -62,11 +67,15 @@ impl MachineStore {
             Err(error) => return Err(error),
         };
         let stored: StoredLayout = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if stored.format != FORMAT {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported workbench layout format",
-            ));
+        match (stored.format, stored.workspace) {
+            (FORMAT_V1, None) => (),
+            (FORMAT_V2, Some(id)) if id == workspace => (),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported workbench layout format or mismatching workspace identity",
+                ));
+            }
         }
         Ok(stored)
     }
@@ -164,6 +173,8 @@ impl MachineStore {
         while stored.receipts.len() > LAYOUT_RECEIPT_LIMIT {
             stored.receipts.pop_front();
         }
+        stored.format = FORMAT_V1;
+        stored.workspace = None;
         let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
         crate::core::config::write_atomic_private(&self.workbench_path(workspace), &bytes)?;
         if result == WorkbenchResult::Applied {
