@@ -349,6 +349,7 @@ impl EditorPanelState {
                     return;
                 };
                 self.buffers.get_mut(id).unwrap().saving = true;
+                super::draft::publish_disk(self.buffers.get(id).unwrap(), cx);
                 let timeout = self.format_on_save_timeout;
                 let request = doc.client.request_within::<lsp_types::request::Formatting>(
                     lsp_types::DocumentFormattingParams {
@@ -377,6 +378,7 @@ impl EditorPanelState {
                         });
                         if let Some(file) = editor.buffers.get_mut(id) {
                             file.saving = false;
+                            super::draft::publish_disk(file, cx);
                         }
                         if !valid {
                             editor.saves_failed(id);
@@ -503,9 +505,11 @@ impl EditorPanelState {
         let file = self.buffers.get_mut(id).unwrap();
         file.saving = true;
         let conflict = file.conflict;
-        let expect = match (save_as.is_some(), force, conflict) {
-            (true, _, _) | (_, true, _) | (_, _, Some(DiskConflict::Deleted)) => None,
-            _ => Some(file.disk_mtime),
+        use lyrel_core::host::{DocumentWrite, WriteBaseline};
+        let baseline = match (save_as.is_some(), force, conflict, file.disk_version) {
+            (true, _, _, _) | (_, true, _, _) => Some(WriteBaseline::Overwrite),
+            (_, _, Some(DiskConflict::Deleted), _) => Some(WriteBaseline::Missing),
+            (_, _, _, version) => version.map(WriteBaseline::Version),
         };
         let fidelity::SaveContent {
             bytes,
@@ -517,6 +521,8 @@ impl EditorPanelState {
         file.saving_changes = written != file.saved
             || format != file.saved_format
             || representation != file.saved_representation;
+        super::draft::publish_disk(file, cx);
+        let submitted = file.draft.as_ref().and_then(|_| file.input.code()).map(|input| input.read(cx).text().clone());
         let host = file.host.clone();
         let target = save_as.clone().unwrap_or_else(|| file.path.clone());
         let directory = target.parent().map(Path::to_path_buf);
@@ -524,7 +530,13 @@ impl EditorPanelState {
             host,
             window,
             cx,
-            move |host| write_checked(host, &target, &bytes, expect),
+            move |host| {
+                let baseline = baseline.ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "the original file version is unavailable; reload or use Save As",
+                ))?;
+                host.write_document(&target, &bytes, baseline)
+            },
             move |editor, outcome, window, cx| {
                 let Some(file) = editor.buffers.get_mut(id) else {
                     return;
@@ -547,7 +559,7 @@ impl EditorPanelState {
                     return;
                 }
                 match outcome {
-                    SaveOutcome::Saved(mtime) => {
+                    Ok(DocumentWrite::Saved { version, mtime }) => {
                         if let Some(target) = save_as.as_ref() {
                             // Adopt the target only after a successful write. A
                             // cancelled/failed Save As keeps the original identity.
@@ -577,6 +589,7 @@ impl EditorPanelState {
                         // Retire any disk observation that started before this write completed.
                         file.reload_seq = file.reload_seq.wrapping_add(1);
                         file.disk_mtime = mtime;
+                        file.disk_version = Some(version);
                         file.saved = written;
                         file.saved_format = format;
                         file.saved_representation = representation;
@@ -584,6 +597,9 @@ impl EditorPanelState {
                             file.conflict = None;
                         }
                         buffers::EditorBuffers::refresh_dirty(file, cx);
+                        if let Some(submitted) = submitted {
+                            super::draft::note_saved(file, submitted, cx);
+                        }
                         if editor.buffers.get(id).is_some_and(|file| {
                             file.dirty
                                 || revision.is_some_and(|saved_revision| {
@@ -613,8 +629,9 @@ impl EditorPanelState {
                             editor.schedule_auto_save(id, cx);
                         }
                     }
-                    SaveOutcome::Conflict(observed) => {
-                        file.conflict = Some(DiskConflict::Changed(observed));
+                    Ok(DocumentWrite::Conflict { mtime }) => {
+                        file.conflict = Some(DiskConflict::Changed(mtime));
+                        super::draft::publish_disk(file, cx);
                         editor.saves_failed(id);
                         if let Some(target) = next_target {
                             editor.save_to(id, target, window, cx);
@@ -622,7 +639,8 @@ impl EditorPanelState {
                             editor.ask_overwrite(id, window, cx);
                         }
                     }
-                    SaveOutcome::Failed(error) => {
+                    Err(error) => {
+                        super::draft::publish_disk(file, cx);
                         let context = t_fmt(L10nKey::EditorSaveFailed, &[("name", &file.label())]);
                         HostOps::notify_err(window, cx, &context, &error);
                         editor.saves_failed(id);
@@ -850,6 +868,7 @@ impl EditorPanelState {
             .buffers
             .at(file.host.id(), &path)
             .is_some_and(|other| other != id)
+            || super::draft::is_open_elsewhere(file, &path, cx)
         {
             self.saves_failed(id);
             window.notify_app(
@@ -1377,32 +1396,3 @@ fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
     lyrel_protocol::host::path::file_name(Path::new(path), sep)
 }
 
-enum SaveOutcome {
-    Saved(Option<MTime>),
-    Conflict(Option<MTime>),
-    Failed(std::io::Error),
-}
-
-fn write_checked(
-    host: &dyn lyrel_core::host::Host,
-    target: &Path,
-    bytes: &[u8],
-    expect: Option<Option<MTime>>,
-) -> SaveOutcome {
-    if let Some(expected) = expect {
-        match host.stat(target) {
-            Ok(meta) if meta.mtime != expected => return SaveOutcome::Conflict(meta.mtime),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if expected.is_some() {
-                    return SaveOutcome::Conflict(None);
-                }
-            }
-            Err(error) => return SaveOutcome::Failed(error),
-        }
-    }
-    match host.write_file(target, bytes) {
-        Ok(meta) => SaveOutcome::Saved(meta.mtime),
-        Err(error) => SaveOutcome::Failed(error),
-    }
-}

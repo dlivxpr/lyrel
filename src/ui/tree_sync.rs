@@ -2196,6 +2196,7 @@ impl LyrelApp {
             LayoutDelta::WorkspaceCreated { .. }
             | LayoutDelta::WorkspaceTouched { .. }
             | LayoutDelta::WorkspaceRenamed { .. }
+            | LayoutDelta::WorkbenchChanged
             | LayoutDelta::PaneFacts { .. } => true,
             // Unreachable: `on_layout_delta` hands a deletion to
             // `on_workspace_deleted` and returns before any window is asked. A

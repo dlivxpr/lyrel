@@ -268,6 +268,7 @@ pub mod feature {
     /// The peer answers [`ControlRequest::DirectoryScan`] on the owning host.
     pub const DISK_USAGE: &str = "disk-usage-v1";
     pub const MACHINE_TREE: &str = "machine-tree";
+    pub const WORKBENCH_LAYOUT: &str = "workbench-layout-v1";
     pub const STDIO_BRIDGE: &str = "stdio-bridge";
     /// The peer can say what is running inside one of its panes, and what that
     /// is listening on. Without it a remote pane's processes and ports are
@@ -334,6 +335,7 @@ pub mod feature {
     /// `CancelWrite`), removing the single-frame ceiling (#530). A peer without
     /// it is never asked; callers see `Unsupported`.
     pub const FILE_WRITE: &str = "host-file-write-v1";
+    pub const DOCUMENT_WRITE: &str = "document-write-v1";
     /// ETag-validated conditional reads (`OpenReadValidated`) and isolated bulk
     /// transport scheduling (#550). A peer without it is never sent
     /// `OpenReadValidated`; callers see `Unsupported`.
@@ -455,6 +457,10 @@ pub enum ControlRequest {
 
     WriteFile {
         path: String,
+    },
+    WriteDocument {
+        path: String,
+        baseline: crate::host::WriteBaseline,
     },
     /// Open a streaming write session targeting `path` on the peer. Gated on
     /// [`feature::FILE_WRITE`]; answers [`ReplyOk::WriteOpened`].
@@ -664,6 +670,13 @@ pub enum ControlRequest {
     MachineGet,
     WorkspaceTree {
         workspace: WorkspaceId,
+    },
+    WorkbenchLayout {
+        workspace: WorkspaceId,
+    },
+    WorkbenchChange {
+        workspace: WorkspaceId,
+        change: crate::core::machine::workbench::WorkbenchLayoutChange,
     },
     WorkspaceSidecarGet {
         remote: crate::core::session::RemoteRef,
@@ -1061,6 +1074,7 @@ impl ControlRequest {
             PaneEndProcess { .. } => Duration::from_secs(15),
             ReadFile { .. }
             | WriteFile { .. }
+            | WriteDocument { .. }
             | ReadChunk { .. }
             | WriteChunk { .. }
             | OpenReadValidated { .. } => Duration::from_secs(30),
@@ -1103,6 +1117,8 @@ impl ControlRequest {
             PreviewOpen { .. } | BrowserOpen { .. } => Duration::from_secs(5),
             MachineGet
             | WorkspaceTree { .. }
+            | WorkbenchLayout { .. }
+            | WorkbenchChange { .. }
             | WorkspaceSidecarGet { .. }
             | WorkspaceSidecarApply { .. }
             | WorkspaceCreate { .. }
@@ -1146,6 +1162,7 @@ impl ControlRequest {
         matches!(
             self,
             ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteDocument { .. }
                 | ControlRequest::WriteChunk { .. }
                 | ControlRequest::StdioWrite { .. }
         )
@@ -1168,6 +1185,7 @@ impl ControlRequest {
             ControlRequest::ReadFile { .. }
                 | ControlRequest::ReadChunk { .. }
                 | ControlRequest::WriteFile { .. }
+                | ControlRequest::WriteDocument { .. }
                 | ControlRequest::WriteChunk { .. }
                 | ControlRequest::CopyPath { .. }
                 | ControlRequest::GitBlob { .. }
@@ -1207,6 +1225,7 @@ pub enum ReplyOk {
     DiskUsage(crate::host::disk::DiskUsage),
     Entries(Vec<Entry>),
     Meta(Meta),
+    DocumentWrite(crate::host::DocumentWrite),
     Bool(bool),
     Path(String),
     OptPath(Option<String>),

@@ -32,6 +32,7 @@ pub mod csv_document;
 pub mod document_input;
 pub mod drawio_document;
 pub mod drawio_engine;
+mod draft;
 pub mod image_document;
 pub mod json_document;
 pub mod markdown;
@@ -266,6 +267,9 @@ pub struct OpenFile {
     pub config: EditorConfig,
     pub indent: Indent,
     pub disk_mtime: Option<MTime>,
+    disk_version: Option<lyrel_core::host::DocumentVersion>,
+    draft: Option<draft::DraftView>,
+    parked: bool,
     pub saving: bool,
     saving_changes: bool,
     pub save_pending: bool,
@@ -844,6 +848,45 @@ impl EditorPanelState {
     #[cfg(test)]
     pub fn set_format_on_save_timeout(&mut self, timeout: std::time::Duration) {
         self.format_on_save_timeout = timeout;
+    }
+
+    pub fn edit_shared_history(
+        &mut self,
+        id: BufferId,
+        redo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = self.buffers.get_mut(id) else { return false };
+        if !draft::history(file, redo, window, cx) {
+            return false;
+        }
+        self.buffer_edited(id, cx);
+        true
+    }
+
+    pub fn park_code_draft(&mut self, id: BufferId) -> bool {
+        let Some(file) = self.buffers.get_mut(id) else { return false };
+        if file.draft.is_some() && file.has_unsaved_changes() {
+            file.parked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_parked_drafts(&self) -> bool {
+        self.buffers.iter().any(|file| file.parked)
+    }
+
+    pub fn is_parked_draft(&self, id: BufferId) -> bool {
+        self.buffers.get(id).is_some_and(|file| file.parked)
+    }
+
+    pub fn discard_code_draft(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        if let Some(file) = self.buffers.get(id) {
+            draft::discard(file, cx);
+        }
     }
 
     fn buffer_edited(&mut self, id: BufferId, cx: &mut Context<Self>) {
@@ -2130,6 +2173,9 @@ impl EditorPanelState {
     /// navigation history, and the buffer itself. The shell has already
     /// removed it from every tab that showed it.
     pub fn drop_buffer(&mut self, id: BufferId, cx: &mut Context<Self>) {
+        if let Some(file) = self.buffers.get(id) {
+            draft::detach(file, cx);
+        }
         self.forget_saved_buffer(id);
         self.buffers.remove(id);
         self.nav.forget_buffer(id);

@@ -2,6 +2,7 @@ use super::pdf_document::{PdfDocument, PdfLoaded, PdfView};
 use super::sqlite_document::{SqliteDocument, SqliteView};
 use super::*;
 use lyrel_core::core::session::WorkspaceId;
+use lyrel_core::host::DocumentVersion;
 use lyrel_core::host::read::{is_file_changed, read_file_segmented};
 use lyrel_core::host::sqlite::{SqliteCancel, SqliteOpened};
 use lyrel_core::host::transfer::CancelToken;
@@ -284,12 +285,13 @@ impl EditorBuffers {
             .unwrap_or_default()
     }
 
-    pub fn note_edit(&mut self, id: BufferId, cx: &gpui_kit::App) {
+    pub fn note_edit(&mut self, id: BufferId, cx: &mut gpui_kit::App) {
         let Some(file) = self.get_mut(id) else { return };
         if file.input.is_savable() {
             file.edit_seq = file.edit_seq.wrapping_add(1);
             file.reload_seq = file.reload_seq.wrapping_add(1);
             Self::refresh_dirty(file, cx);
+            super::draft::edit(file, cx);
         }
     }
 
@@ -627,6 +629,7 @@ impl EditorBuffers {
                 text,
                 format,
                 mtime,
+                version,
                 config,
             } => {
                 let by_path = language_for_path(&path);
@@ -636,8 +639,7 @@ impl EditorBuffers {
                     super::detect_language_from_shebang(&text).unwrap_or("text")
                 };
                 let indent = config.indent(lyrel_document::text::detect_indent(&text, language));
-                (
-                    self.create(
+                let id = self.create(
                         host,
                         path,
                         None,
@@ -651,9 +653,19 @@ impl EditorBuffers {
                         cx,
                         access,
                         edited,
-                    ),
-                    true,
-                )
+                );
+                self.get_mut(id).unwrap().disk_version = Some(version);
+                super::draft::connect(self.get_mut(id).unwrap(), window, cx, move |editor, id, draft, window, cx| {
+                    let Some(file) = access(editor).get_mut(id) else { return };
+                    let changed = super::draft::apply(file, draft, window, cx);
+                    if changed {
+                        file.edit_seq = file.edit_seq.wrapping_add(1);
+                        file.reload_seq = file.reload_seq.wrapping_add(1);
+                        edited(editor, id, cx);
+                    }
+                    cx.notify();
+                });
+                (id, true)
             }
         }
     }
@@ -700,6 +712,9 @@ impl EditorBuffers {
             config: EditorConfig::default(),
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
+            disk_version: None,
+            draft: None,
+            parked: false,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -744,6 +759,7 @@ impl EditorBuffers {
             .editor_soft_wrap;
         let id = BufferId::new();
         let saved = Fingerprint::of_bytes(&bytes);
+        let version = source.is_ok().then(|| DocumentVersion::of_bytes(&bytes));
         let document = cx.new(|cx| DrawioDocument::new(bytes, source, cx));
         let view = cx.new(|cx| DrawioView::new(document, cx));
         let sub = cx.observe(&view, |_, _, cx| cx.notify());
@@ -765,6 +781,9 @@ impl EditorBuffers {
             config: EditorConfig::default(),
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
+            disk_version: version,
+            draft: None,
+            parked: false,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -834,6 +853,9 @@ impl EditorBuffers {
             config: EditorConfig::default(),
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
+            draft: None,
+            parked: false,
+            disk_version: None,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -894,6 +916,9 @@ impl EditorBuffers {
             config: EditorConfig::default(),
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
+            disk_version: None,
+            draft: None,
+            parked: false,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -954,6 +979,9 @@ impl EditorBuffers {
             config: EditorConfig::default(),
             indent: lyrel_document::text::detect_indent("", "text"),
             disk_mtime: mtime,
+            disk_version: None,
+            draft: None,
+            parked: false,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -1278,6 +1306,9 @@ impl EditorBuffers {
             config,
             indent,
             disk_mtime: mtime,
+            disk_version: None,
+            draft: None,
+            parked: false,
             saving: false,
             saving_changes: false,
             edit_seq: 0,
@@ -1634,7 +1665,7 @@ impl EditorBuffers {
                 .ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "no longer text")
                 })?;
-                Ok(Reloaded::Text(decoded, mtime))
+                Ok(Reloaded::Text(decoded, mtime, DocumentVersion::of_bytes(&bytes)))
             },
             move |view, result: std::io::Result<Reloaded>, window, cx| {
                 let Some(file) = access(view).get_mut(id) else {
@@ -1675,8 +1706,8 @@ impl EditorBuffers {
                         return;
                     }
                 };
-                let (decoded, mtime) = match reloaded {
-                    Reloaded::Text(decoded, mtime) => (decoded, mtime),
+                let (decoded, mtime, version) = match reloaded {
+                    Reloaded::Text(decoded, mtime, version) => (decoded, mtime, version),
                     // A diagram is read-only in this ticket, so the freshest
                     // bytes are the document. The old engine session is retired
                     // by the document revision change.
@@ -1694,6 +1725,7 @@ impl EditorBuffers {
                         if let Some(view) = file.input.drawio().cloned() {
                             let LoadedDrawio { bytes, source, .. } = drawio;
                             file.saved = Fingerprint::of_bytes(&bytes);
+                            file.disk_version = source.is_ok().then(|| DocumentVersion::of_bytes(&bytes));
                             let document = view.read(cx).document().clone();
                             document.update(cx, |document, cx| document.replace(bytes, source, cx));
                         }
@@ -1786,6 +1818,7 @@ impl EditorBuffers {
                 // This is the timestamp of the bytes we are installing. A new
                 // stat could observe a replacement that this read never saw.
                 file.disk_mtime = Some(mtime);
+                file.disk_version = Some(version);
                 file.conflict = None;
                 file.saved_format = decoded.format;
                 let input = file.input.clone();
@@ -1807,6 +1840,7 @@ impl EditorBuffers {
                     file.saved = Fingerprint::of_chunks(value.text().len(), value.text().chunks());
                 }
                 file.saved_representation = file.representation_fingerprint(cx);
+                super::draft::publish_disk(file, cx);
                 access(view).note_edit(id, cx);
                 edited(view, id, cx);
             },
@@ -1866,6 +1900,7 @@ pub enum Loaded {
         text: String,
         format: TextFormat,
         mtime: Option<MTime>,
+        version: DocumentVersion,
         config: EditorConfig,
     },
     /// An image: the bytes arrived, but whether they decode is part of the
@@ -1925,7 +1960,7 @@ impl Loaded {
 
 /// 一次重新读取在 Host 线程上得到的东西。
 enum Reloaded {
-    Text(lyrel_document::text::Decoded, MTime),
+    Text(lyrel_document::text::Decoded, MTime, DocumentVersion),
     Image(Box<LoadedImage>),
     Drawio(LoadedDrawio),
     Sqlite(LoadedSqlite),
@@ -2027,6 +2062,7 @@ fn load_file(
         text: decoded.text,
         format: decoded.format,
         mtime: meta.mtime,
+        version: DocumentVersion::of_bytes(&bytes),
         config,
     })
 }

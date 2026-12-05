@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +17,9 @@ use crate::host::read_lease::ReadLease;
 use crate::host::sqlite::SqliteEngine;
 use crate::host::transfer::SEGMENT_BYTES_MAX;
 use crate::host::{
-    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, HostWrite, MTime,
-    Meta, Output, SearchHit, SharedHost, ShellInventory, WatchHandle, WatchSub, guard_off_ui,
+    ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host, HostId,
+    HostRead, HostWrite, MTime, Meta, Output, SearchHit, SharedHost, ShellInventory, WatchHandle,
+    WatchSub, WriteBaseline, guard_off_ui,
 };
 
 const COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -709,6 +710,99 @@ impl Host for LocalHost {
         guard_off_ui();
         write_replacing(p, bytes, &mut |f| io::Write::write_all(f, bytes))?;
         self.stat(p)
+    }
+
+    /// Locks the underlying file, so aliases and separate desktop/server
+    /// processes enter the same critical section. Keeping this inode also
+    /// preserves permissions, ownership, and every link. These in-place writes
+    /// have no crash-atomic replacement guarantee. External programs that do
+    /// not participate in this lock may still change the path or its contents.
+    fn write_document(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        baseline: WriteBaseline,
+    ) -> io::Result<DocumentWrite> {
+        use sha2::{Digest as _, Sha256};
+
+        guard_off_ui();
+        let version = DocumentVersion::of_bytes(bytes);
+        loop {
+            let metadata = match self.stat(path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if matches!(baseline, WriteBaseline::Version(_)) {
+                        return Ok(DocumentWrite::Conflict { mtime: None });
+                    }
+                    let mut file = match fs::File::options().write(true).create_new(true).open(path) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            // A dangling symlink also returns AlreadyExists, and
+                            // must never be replaced or repeatedly retried.
+                            if let Err(missing) = fs::metadata(path) {
+                                return Err(missing);
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    file.lock()?;
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    sync_parent_dir(path);
+                    return Ok(DocumentWrite::Saved {
+                        version,
+                        mtime: file.metadata()?.modified().ok().map(MTime::from_system_time),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if matches!(baseline, WriteBaseline::Missing) {
+                return Ok(DocumentWrite::Conflict { mtime: metadata.mtime });
+            }
+            if !fs::metadata(path)?.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "document target is not a regular file"));
+            }
+            let mut file = fs::File::options().read(true).write(true).open(path)?;
+            file.lock()?;
+            let metadata = file.metadata()?;
+            let mtime = metadata.modified().ok().map(MTime::from_system_time);
+            let opened = FileVersion::of_open_file(&file)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "document target has no verifiable file identity")
+            })?;
+            if let WriteBaseline::Version(expected) = baseline {
+                if metadata.len() != expected.len {
+                    return Ok(DocumentWrite::Conflict { mtime });
+                }
+                let mut digest = Sha256::new();
+                let mut limited = (&mut file).take(expected.len.saturating_add(1));
+                let mut len = 0;
+                let mut buffer = [0; 64 * 1024];
+                loop {
+                    let size = limited.read(&mut buffer)?;
+                    if size == 0 {
+                        break;
+                    }
+                    digest.update(&buffer[..size]);
+                    len += size as u64;
+                }
+                let observed = DocumentVersion { len, sha256: digest.finalize().into() };
+                if observed != expected {
+                    return Ok(DocumentWrite::Conflict { mtime });
+                }
+            }
+            if !opened.matches_path(path)? {
+                return Ok(DocumentWrite::Conflict { mtime: self.stat(path).ok().and_then(|meta| meta.mtime) });
+            }
+            file.rewind()?;
+            file.write_all(bytes)?;
+            file.set_len(bytes.len() as u64)?;
+            file.sync_all()?;
+            return Ok(DocumentWrite::Saved {
+                version,
+                mtime: file.metadata()?.modified().ok().map(MTime::from_system_time),
+            });
+        }
     }
 
     fn open_write(&self, p: &Path) -> io::Result<Box<dyn HostWrite>> {
@@ -1539,6 +1633,62 @@ fn notify_to_io(e: notify::Error) -> io::Error {
 mod tests {
     use super::*;
     use crate::host::sqlite::SqliteCancel;
+
+    #[test]
+    fn document_writer_compares_complete_bytes_and_preserves_links() {
+        use crate::host::{DocumentVersion, DocumentWrite, WriteBaseline};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let alias = dir.path().join("alias");
+        let first = LocalHost::new();
+        let second = LocalHost::new();
+        let baseline = WriteBaseline::Version(DocumentVersion::of_bytes(b"base"));
+        for (winner, loser, winning_path, losing_path) in [
+            (&first, &second, &file, &alias),
+            (&second, &first, &alias, &file),
+        ] {
+            fs::write(&file, b"base").unwrap();
+            if !alias.exists() {
+                fs::hard_link(&file, &alias).unwrap();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let original = fs::metadata(&file).unwrap();
+            let DocumentWrite::Saved { version, .. } = winner
+                .write_document(winning_path, b"mine", baseline)
+                .unwrap()
+            else {
+                panic!("the first writer should save");
+            };
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(original.modified().unwrap())
+                .unwrap();
+            assert!(matches!(
+                loser.write_document(losing_path, b"theirs", baseline).unwrap(),
+                DocumentWrite::Conflict { .. }
+            ));
+            assert_eq!(fs::read(&file).unwrap(), b"mine");
+            assert_eq!(fs::read(&alias).unwrap(), b"mine");
+            assert!(matches!(
+                loser.write_document(losing_path, b"again", WriteBaseline::Version(version)).unwrap(),
+                DocumentWrite::Saved { .. }
+            ));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let saved = fs::metadata(&file).unwrap();
+                assert_eq!((saved.mode(), saved.uid(), saved.gid(), saved.ino()),
+                           (original.mode(), original.uid(), original.gid(), original.ino()));
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]

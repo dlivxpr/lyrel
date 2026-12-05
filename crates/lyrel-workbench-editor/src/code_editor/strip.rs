@@ -25,7 +25,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, SharedString, Subscription, Window};
 
-use super::{BufferId, EditorPanelState, StripNav, TabCode};
+use super::{BufferId, EditorPanelState, OpenFile, StripNav, TabCode};
 use lyrel_core::core::machine::TabId;
 use lyrel_ui_base::host_ops::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
@@ -289,14 +289,11 @@ impl EditorPanelState {
         local_host: HostId,
         _cx: &gpui_kit::App,
     ) -> Vec<PickerRow> {
-        let Some(code) = code else {
-            return Vec::new();
-        };
-        let front = code.active_id();
-        let roots = code.roots.as_slice();
-        code.by_recency()
-            .into_iter()
-            .filter_map(|id| {
+        let front = code.and_then(TabCode::active_id);
+        let roots = code.map_or(&[][..], |code| code.roots.as_slice());
+        let mut files = code.map_or_else(Vec::new, TabCode::by_recency);
+        files.extend(self.buffers.iter().filter(|file| file.parked).map(OpenFile::id));
+        files.into_iter().filter_map(|id| {
                 let f = self.buffers.get(id)?;
                 let dir = if f.untitled.is_some() {
                     String::new()
@@ -429,6 +426,10 @@ impl EditorPanelState {
             .strip_picker
             .as_ref()
             .is_some_and(|picker| picker.restore_strip);
+        if let Some(file) = self.buffers.get_mut(id).filter(|file| file.parked) {
+            file.parked = false;
+            code.show(id);
+        }
         self.strip_picker = None;
         if restore_strip {
             // Selection changes the front document, not the keyboard owner.

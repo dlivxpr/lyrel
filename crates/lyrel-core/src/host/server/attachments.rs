@@ -424,6 +424,10 @@ impl ConnectionIdentity {
         }
     }
 
+    pub(super) fn client_token(&self) -> &str {
+        &self.holder.token
+    }
+
     pub(super) fn register_gui(&self) {
         self.registry
             .register_gui(self.id, Arc::clone(&self.holder.sink));

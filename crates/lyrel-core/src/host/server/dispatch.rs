@@ -261,6 +261,10 @@ fn run_request(
         ControlRequest::WriteFile { path } => {
             (ReplyOk::Meta(h.write_file(&p(&path), &blob)?), Vec::new())
         }
+        ControlRequest::WriteDocument { path, baseline } => (
+            ReplyOk::DocumentWrite(h.write_document(&p(&path), &blob, baseline)?),
+            Vec::new(),
+        ),
         ControlRequest::OpenWrite { path } => {
             let writer = h.open_write(&p(&path))?;
             let session = conn.write_sessions.open(writer)?;
@@ -549,6 +553,18 @@ fn run_request(
             ReplyOk::WorkspaceTree(Box::new(conn.machine()?.workspace(workspace)?)),
             Vec::new(),
         ),
+        ControlRequest::WorkbenchLayout { workspace } => (
+            ReplyOk::Path(serde_json::to_string(&conn.machine()?.workbench_layout(workspace)?).map_err(io::Error::other)?),
+            Vec::new(),
+        ),
+        ControlRequest::WorkbenchChange { workspace, change } => {
+            let receipt = conn.machine()?.change_workbench_layout(
+                workspace, conn.identity.client_token(), change, conn.machine_origin,
+            )?;
+            // Path is the existing string envelope, decodable by old Control
+            // readers. The workbench capability gives its contents meaning.
+            (ReplyOk::Path(serde_json::to_string(&receipt).map_err(io::Error::other)?), Vec::new())
+        }
         ControlRequest::WorkspaceSidecarGet { remote } => (
             ReplyOk::WorkspaceSidecar(conn.machine()?.sidecar_snapshot(&remote).map(Box::new)),
             Vec::new(),
