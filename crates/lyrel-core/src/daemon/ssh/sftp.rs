@@ -13,6 +13,7 @@ use crate::daemon::protocol::{
     SftpEntry, SftpEntryKind, SftpJobProgress, SftpJobState, SftpOp, SftpOpResult,
     SftpTransferKind, SftpTransferSpec,
 };
+use crate::host::{DocumentVersion, DocumentWrite, WriteBaseline};
 
 use super::{ConnectionKey, SshConnection, SshManager};
 
@@ -257,6 +258,7 @@ struct CachedSession {
 
 pub struct SftpManager {
     sessions: Mutex<HashMap<ConnectionKey, Arc<SessionSlot>>>,
+    document_writer: Mutex<()>,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     next_job: AtomicU64,
 }
@@ -266,6 +268,7 @@ impl SftpManager {
         static MANAGER: OnceLock<SftpManager> = OnceLock::new();
         MANAGER.get_or_init(|| SftpManager {
             sessions: Mutex::new(HashMap::new()),
+            document_writer: Mutex::new(()),
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
         })
@@ -310,6 +313,14 @@ impl SftpManager {
         if let SftpOp::Git { cwd, args } = op {
             return run_git(conn, cwd, args);
         }
+        if let SftpOp::WriteDocument {
+            path,
+            bytes,
+            baseline,
+        } = op
+        {
+            return self.write_document(conn, path, bytes, *baseline);
+        }
         let result = SshManager::global().handle().block_on(async {
             self.with_session(conn, |sftp| async move { run_op(&sftp, op).await })
                 .await
@@ -318,6 +329,51 @@ impl SftpManager {
             Ok(r) => r,
             Err(e) => SftpOpResult::Error(e),
         }
+    }
+
+    fn write_document(
+        &self,
+        conn: &Arc<SshConnection>,
+        path: &str,
+        bytes: &[u8],
+        baseline: WriteBaseline,
+    ) -> SftpOpResult {
+        if matches!(baseline, WriteBaseline::Version(_)) && !best_effort_sftp(conn.key()) {
+            return SftpOpResult::DocumentSaveUnavailable("Best-effort SFTP saves are disabled for this host. Enable them in SSH settings, use Save As, or explicitly overwrite.".into());
+        }
+        let _writer = self.document_writer.lock().unwrap();
+        SshManager::global().handle().block_on(async {
+            let open = || async {
+                let channel = open_sftp_channel(conn).await?;
+                lyrel_sftp::Session::open(channel.into_stream())
+                    .await
+                    .map_err(|error| error.to_string())
+            };
+            let sftp = match open().await {
+                Ok(sftp) => sftp,
+                Err(error) => return SftpOpResult::DocumentSaveUnavailable(error),
+            };
+            match sftp.write(path, bytes, baseline).await {
+                Ok(outcome) => SftpOpResult::DocumentWrite(outcome),
+                Err(error) if error.is::<lyrel_sftp::OutcomeUnknown>() => {
+                    // A fresh channel never retries a write. Recover only if the
+                    // actual on-host bytes prove the submitted revision exists.
+                    if let Ok(reopened) = open().await
+                        && let Ok(Some(remote)) = reopened.read(path, bytes.len() as u64).await
+                        && remote == bytes
+                    {
+                        return SftpOpResult::DocumentWrite(DocumentWrite::Saved {
+                            version: DocumentVersion::of_bytes(bytes),
+                            mtime: None,
+                        });
+                    }
+                    SftpOpResult::DocumentSaveUnavailable(format!(
+                        "{error}. The draft is still available."
+                    ))
+                }
+                Err(error) => SftpOpResult::DocumentSaveUnavailable(format!("{error:#}")),
+            }
+        })
     }
 
     pub fn start_transfer(
@@ -424,6 +480,19 @@ impl SftpManager {
     }
 }
 
+fn best_effort_sftp(key: &ConnectionKey) -> bool {
+    let Some(profiles) = crate::core::config::saved_ssh_profiles() else {
+        return false;
+    };
+    profiles
+        .iter()
+        .filter(|profile| profile.best_effort_sftp)
+        .any(|profile| {
+            let spec = super::link::build_native_ssh_spec_from_profile(profile, &profiles, true);
+            ConnectionKey::from_spec(&spec) == *key
+        })
+}
+
 fn is_transport_failure(msg: &str) -> bool {
     const MARKERS: &[&str] = &[
         "I/O:",
@@ -451,7 +520,9 @@ const SFTP_EXITED: &str = "the server's SFTP program exited before it answered â
 /// has its own cause on the server and its own fix, so each is told apart
 /// here: the subsystem request's answer is read instead of ignored, and the
 /// first bytes back are checked to be an SFTP version reply.
-async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
+async fn open_sftp_channel(
+    conn: &Arc<SshConnection>,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
     let mut channel = conn
         .open_session_channel()
         .await
@@ -464,6 +535,11 @@ async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String
         Ok(reply) => reply?,
         Err(_) => return Err("sftp subsystem request got no answer: Timeout".into()),
     }
+    Ok(channel)
+}
+
+async fn open_sftp(conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
+    let channel = open_sftp_channel(conn).await?;
     let (verdict_tx, verdict_rx) = tokio::sync::oneshot::channel();
     let stream = FirstPacketProbe::new(channel.into_stream(), verdict_tx);
     // Biased, verdict first: a rejected probe hands the library an end of
@@ -761,6 +837,7 @@ async fn run_op(sftp: &SftpSession, op: &SftpOp) -> Result<SftpOpResult, String>
                 .map_err(|e| format!("written, but stat after failed: {e}"))?;
             SftpOpResult::Stat(entry_from_attrs(&remote_basename(path), &attrs))
         }
+        SftpOp::WriteDocument { .. } => return Err("document writes use the SFTP writer".into()),
         SftpOp::Git { .. } => {
             return Err("git op is handled outside SFTP subsystem".to_string());
         }

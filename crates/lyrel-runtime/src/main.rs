@@ -1,8 +1,12 @@
+mod bare;
+mod continuity;
 mod grid;
 mod group;
 mod local;
 mod resources;
 mod resume;
+mod saves;
+mod ssh;
 mod store;
 
 use std::collections::HashMap;
@@ -14,6 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use bare::Bare;
 use local::Local;
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
 use lyrel_wire::io::{ENDPOINT, Endpoint, PUBLIC};
@@ -30,9 +35,13 @@ struct Runtime {
     limit: usize,
     retained_bytes: usize,
     catalog: Mutex<Catalog>,
+    endpoint: Endpoint,
+    bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
+    saves: Mutex<saves::Saves>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
     stopping: AtomicBool,
     clients: AtomicUsize,
+    operations: AtomicUsize,
     transferred: AtomicBool,
     preparing: Mutex<()>,
     cancelled: AtomicBool,
@@ -121,15 +130,68 @@ impl Runtime {
         view: &mut Option<View>,
         request: ClientRequest,
     ) -> Result<ClientResponse> {
-        if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+        if self.stopping.load(Ordering::Acquire) {
             bail!("Runtime unavailable while transferring ownership")
+        }
+        let draining = self.transferred.load(Ordering::Acquire);
+        if let ClientRequest::Attach { terminal, viewport } = request
+            && let Some(connection) = self.bare_terminal(terminal)
+        {
+            self.release(id, view.as_ref());
+            let (attached, frame) = self.attach_bare(id, &connection, viewport)?;
+            *view = Some(attached);
+            return Ok(ClientResponse::Frame(frame));
+        }
+        match request {
+            ClientRequest::DrainingTerminals if draining => {
+                return Ok(ClientResponse::Listed(self.active_bare()));
+            }
+            ClientRequest::DrainingTerminals => {
+                return Ok(ClientResponse::Listed(self.draining_terminals()?));
+            }
+            ClientRequest::DisconnectDraining { terminals } if draining => {
+                return self.disconnect_bare(terminals);
+            }
+            ClientRequest::DisconnectDraining { terminals } => {
+                return self.disconnect_draining(terminals);
+            }
+            _ => {}
+        }
+        if let Some(attached) = view.as_mut()
+            && let Some(connection) = self.bare_terminal(attached.terminal)
+            && matches!(
+                request,
+                ClientRequest::Update { .. }
+                    | ClientRequest::History { .. }
+                    | ClientRequest::ReadResource { .. }
+                    | ClientRequest::TakeControl
+                    | ClientRequest::Resize(_)
+                    | ClientRequest::Input(_)
+                    | ClientRequest::Interrupt
+                    | ClientRequest::Close
+            )
+        {
+            return self.handle_bare(id, attached, &connection, request);
+        }
+        if draining {
+            return Ok(Self::error(
+                "DrainingRuntime",
+                "Only its original bare SSH terminals are available on this Runtime",
+            ));
         }
         let disk_history = matches!(request, ClientRequest::OpenWithDiskHistory(_));
         match request {
             ClientRequest::List => {
-                return Ok(ClientResponse::Listed(
-                    self.terminals.lock().unwrap().keys().copied().collect(),
-                ));
+                let mut terminals = self
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>();
+                terminals.extend(self.bare.lock().unwrap().keys().copied());
+                terminals.extend(self.draining_terminals()?);
+                return Ok(ClientResponse::Listed(terminals));
             }
             ClientRequest::Open(launch) | ClientRequest::OpenWithDiskHistory(launch) => {
                 return Ok(match self.open(launch, disk_history) {
@@ -137,6 +199,13 @@ impl Runtime {
                     Err(error) => Self::error("TerminalCreationFailed", format!("{error:#}")),
                 });
             }
+            ClientRequest::OpenSsh { host, launch } => {
+                return Ok(match self.open_bare(host, launch) {
+                    Ok(id) => ClientResponse::Opened(id),
+                    Err(error) => Self::error("TerminalCreationFailed", format!("{error:#}")),
+                });
+            }
+            ClientRequest::File(request) => return self.file(request),
             ClientRequest::Handover => return self.handover(Vec::new()),
             ClientRequest::HandoverWithExceptions { accept } => return self.handover(accept),
             ClientRequest::CancelHandover => {
@@ -154,11 +223,15 @@ impl Runtime {
                 return Ok(ClientResponse::Done);
             }
             ClientRequest::Shutdown => {
+                let _saves = self.saves.lock().unwrap();
                 let _catalog = self.catalog.lock().unwrap();
                 if self.transferred.load(Ordering::Acquire) {
                     bail!("Runtime transfer is already committed");
                 }
                 self.cancelled.store(true, Ordering::Release);
+                for connection in self.bare.lock().unwrap().values() {
+                    connection.close()?;
+                }
                 let terminals = self
                     .terminals
                     .lock()
@@ -269,6 +342,14 @@ impl Runtime {
     }
 
     fn release(&self, client: Uuid, view: Option<&View>) {
+        if let Some(connection) = view.and_then(|view| self.bare_terminal(view.terminal)) {
+            let mut controller = connection.controller.lock().unwrap();
+            if *controller == Some(client) {
+                *controller = None;
+                connection.state.lock().unwrap().revision += 1;
+            }
+            return;
+        }
         if let Some(view) = view
             && let Ok(handle) = self.terminal(view.terminal)
         {
@@ -283,11 +364,31 @@ impl Runtime {
 
 impl View {
     fn frame(&mut self, terminal: &Local, id: Uuid, requested: u64) -> Frame {
+        self.frame_from(
+            continuity::FrameSource {
+                grid: &terminal.grid,
+                process: &terminal.process,
+                precision: &terminal.precision,
+                retained_output: terminal.retained_output,
+                holder_memory_lost: terminal.holder_memory_lost,
+                controlling: terminal.controller == Some(id),
+                revision: terminal.rev,
+                geometry: terminal.position.last_resize,
+                resume_verified: terminal
+                    .resume
+                    .as_ref()
+                    .is_some_and(|resume| resume.verified),
+            },
+            requested,
+        )
+    }
+
+    fn frame_from(&mut self, terminal: continuity::FrameSource<'_>, requested: u64) -> Frame {
         let prior = self.previous.as_ref();
         let base_rev =
             prior.and_then(|(frame_rev, _, _)| (*frame_rev == requested).then_some(requested));
         let unchanged =
-            base_rev.is_some() && prior.is_some_and(|(_, source, _)| *source == terminal.rev);
+            base_rev.is_some() && prior.is_some_and(|(_, source, _)| *source == terminal.revision);
         if !unchanged {
             self.rev += 1;
         }
@@ -299,17 +400,14 @@ impl View {
             history: terminal.grid.history(),
             retained_output: terminal.retained_output,
             holder_memory_lost: terminal.holder_memory_lost,
-            controlling: terminal.controller == Some(id),
+            controlling: terminal.controlling,
             rev: frame_rev,
-            geometry_rev: terminal.position.last_resize,
+            geometry_rev: terminal.geometry,
             size: terminal.grid.size,
             viewport: self.viewport,
             cursor: terminal.grid.cursor(self.viewport),
             modes: terminal.grid.modes(),
-            resume_verified: terminal
-                .resume
-                .as_ref()
-                .is_some_and(|resume| resume.verified),
+            resume_verified: terminal.resume_verified,
         };
         if unchanged {
             return Frame {
@@ -338,7 +436,7 @@ impl View {
             (base_rev, rows)
         };
         let resources = Some(terminal.grid.viewport_resources(self.viewport, &viewport));
-        self.previous = Some((frame_rev, terminal.rev, viewport));
+        self.previous = Some((frame_rev, terminal.revision, viewport));
         Frame {
             screen,
             base_rev,
@@ -364,14 +462,15 @@ fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
         loop {
             let request = wire.recv::<ClientRequest>()?;
             let shutdown = matches!(request, ClientRequest::Shutdown);
+            runtime.operations.fetch_add(1, Ordering::AcqRel);
             let response = runtime
                 .handle(id, &mut view, request)
                 .unwrap_or_else(|error| {
                     Runtime::error("TerminalOperationFailed", format!("{error:#}"))
                 });
-            let stop = matches!(response, ClientResponse::Transferred { .. })
-                || shutdown && matches!(response, ClientResponse::Done);
+            let stop = shutdown && matches!(response, ClientResponse::Done);
             let result = wire.send(&response);
+            runtime.operations.fetch_sub(1, Ordering::AcqRel);
             if stop {
                 runtime.stopping.store(true, Ordering::Release);
             }
@@ -396,11 +495,18 @@ fn run() -> Result<()> {
         println!("Usage: lyrel-runtime STATE_DIR [HOLDER_BINARY]");
         return Ok(());
     }
-    let holder = args.next().map(PathBuf::from).unwrap_or(
+    if root == std::path::Path::new("--managed-ssh") {
+        return ssh::managed(serde_json::from_reader(std::io::stdin().lock())?);
+    }
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--endpoint")) {
+        return ssh::endpoint(&root);
+    }
+    let holder = mode.map(PathBuf::from).unwrap_or(
         std::env::current_exe()?
             .with_file_name(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)),
     );
-    let _lock = store::lock(&root)?;
+    let mut lock = Some(store::lock(&root)?);
     let root = root.canonicalize()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
@@ -473,11 +579,15 @@ fn run() -> Result<()> {
         16 * 1024 * 1024,
         8192..=64 * 1024 * 1024,
     )?;
+    let saves = saves::Saves::load(&root)?;
     let runtime = Arc::new(Runtime {
         root,
         holder,
         limit,
         retained_bytes,
+        endpoint: endpoint.clone(),
+        bare: Mutex::new(HashMap::new()),
+        saves: Mutex::new(saves),
         catalog: Mutex::new(catalog),
         terminals: Mutex::new(terminals),
         stopping: AtomicBool::new(false),
@@ -486,12 +596,23 @@ fn run() -> Result<()> {
         cancelled: AtomicBool::new(false),
         disclosed: Mutex::new(Vec::new()),
         clients: AtomicUsize::new(0),
+        operations: AtomicUsize::new(0),
     });
     for terminal in runtime.terminals.lock().unwrap().values() {
         track(terminal)?;
     }
     store::write(&runtime.root, ENDPOINT, &endpoint)?;
     while !runtime.stopping.load(Ordering::Acquire) {
+        if runtime.transferred.load(Ordering::Acquire) {
+            if lock.is_some() {
+                std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+                drop(lock.take());
+                runtime.terminals.lock().unwrap().clear();
+            }
+            if runtime.operations.load(Ordering::Acquire) == 0 && runtime.active_bare().is_empty() {
+                break;
+            }
+        }
         match listener.accept() {
             Ok((stream, _)) if runtime.clients.load(Ordering::Acquire) < 32 => {
                 let shared = Arc::clone(&runtime);
@@ -512,7 +633,9 @@ fn run() -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+    if lock.is_some() {
+        std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+    }
     Ok(())
 }
 

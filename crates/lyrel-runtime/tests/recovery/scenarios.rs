@@ -1,13 +1,8 @@
 use super::*;
-use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
-
-#[cfg(unix)]
-use lyrel_wire::holder::Position;
-use lyrel_wire::holder::{Request, Response, TRANSFER_FILE, Writer};
+use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
 use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
-#[cfg(unix)]
-use lyrel_wire::terminal::WriteOutcome;
-use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason};
+use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason, WriteOutcome};
+use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 
 struct RecoveryState(FixtureState);
 
@@ -165,9 +160,9 @@ fn crash_restores_complete_evidence_and_resumes_original_job() {
 
 fn print_more() -> Vec<String> {
     #[cfg(unix)]
-    return ["/bin/sh", "-c", r#"stty -echo; while IFS= read -r line; do case "$line" in flood) yes '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -c 1120000 ;; small) for i in 1 2 3 4 5 6; do yes '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -c 3000; sleep .04; done ;; *) printf 'reply:%s:%s\n' "$$" "$line" ;; esac; printf '\ndone:%s\n' "$line"; done"#].map(str::to_owned).to_vec();
+    return ["/bin/sh", "-c", r#"stty -echo; while IFS= read -r line; do case "$line" in small) for i in 1 2 3 4 5 6; do yes '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -c 3000; sleep .04; done ;; *) printf 'reply:%s:%s\n' "$$" "$line" ;; esac; printf '\ndone:%s\n' "$line"; done"#].map(str::to_owned).to_vec();
     #[cfg(windows)]
-    return ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"while ($null -ne ($line = [Console]::ReadLine())) { if ($line -in 'flood','small') { $count = if ($line -eq 'flood') { 30000 } else { 600 }; $block = ('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' + "`r`n") * 100; for ($i=0; $i -lt $count; $i+=100) { [Console]::Write($block); if ($line -eq 'small') { Start-Sleep -Milliseconds 40 } } } else { [Console]::WriteLine(('reply:{0}:{1}' -f $PID, $line)) }; [Console]::WriteLine("done:$line") }"#].map(str::to_owned).to_vec();
+    return ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"while ($null -ne ($line = [Console]::ReadLine())) { if ($line -eq 'small') { $block = ('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' + "`r`n") * 100; for ($i=0; $i -lt 6; $i++) { [Console]::Write($block); Start-Sleep -Milliseconds 40 } } else { [Console]::WriteLine(('reply:{0}:{1}' -f $PID, $line)) }; [Console]::WriteLine("done:$line") }"#].map(str::to_owned).to_vec();
 }
 
 #[test]
@@ -240,22 +235,99 @@ fn assert_private(path: &Path, marker: &str) {
 }
 
 #[test]
+#[ignore = "started as a foreground process by the crash tail integration test"]
+fn flood_fixture() {
+    use std::io::Write as _;
+
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "flood-ready").unwrap();
+    out.flush().unwrap();
+    let block = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n".repeat(128);
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        if line == "flood" {
+            for _ in 0..240 {
+                out.write_all(&block).unwrap();
+            }
+        }
+        writeln!(out, "done:{line}").unwrap();
+        out.flush().unwrap();
+    }
+}
+
+#[test]
 fn crash_beyond_one_mib_reports_tail_and_keeps_process_interactive() {
     let state = fixture_state();
     let mut source = start(state.path(), 1024 * 1024);
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, print_more());
+    let terminal = open(
+        &mut client,
+        vec![
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            "recovery::flood_fixture".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ],
+    );
     client.attach(terminal, SIZE).unwrap();
-    client.request(ClientRequest::TakeControl).unwrap();
-    send(&mut client, "flood");
-    await_text(&mut client, "done:flood");
+    await_text(&mut client, "flood-ready");
     let process = client.screen().unwrap().process.clone();
+    let (mut link, writer) = holder(state.path(), terminal);
     stop(&mut source);
+    assert!(matches!(
+        rpc(
+            &mut link,
+            Request::Input {
+                writer,
+                bytes: b"flood\r".to_vec()
+            }
+        ),
+        Response::Written(WriteOutcome::Applied)
+    ));
+    // The Holder keeps draining while the Runtime is dead. Wait for the
+    // foreground completion marker in its retained journal before restarting.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut from = Position::INITIAL;
+    let mut suffix = Vec::new();
+    loop {
+        let Response::Read { evidence, events } = rpc(&mut link, Request::Read { from }) else {
+            panic!("missing Holder output evidence");
+        };
+        if !from.covers(evidence.first_kept) {
+            from = evidence.first_kept;
+            suffix.clear();
+        }
+        for event in events {
+            assert!(
+                event.advance(&mut from),
+                "Holder delivered discontinuous retained output"
+            );
+            if let Event::Output { bytes, .. } = event {
+                suffix.extend(bytes);
+            }
+        }
+        if suffix
+            .windows(b"done:flood".len())
+            .any(|bytes| bytes == b"done:flood")
+        {
+            assert!(evidence.first_kept.next_needed > 0);
+            assert!(evidence.head.next_needed > 1024 * 1024);
+            break;
+        }
+        suffix.drain(..suffix.len().saturating_sub(b"done:flood".len() - 1));
+        assert!(
+            Instant::now() < deadline,
+            "foreground flood did not finish in the Holder"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let mut target = start(state.path(), 1024 * 1024);
     let mut client = await_client(state.path());
     client.attach(terminal, SIZE).unwrap();
     assert_eq!(client.screen().unwrap().process, process);
     assert_inexact(&client, RecoveryReason::MissingOutput);
+    await_text(&mut client, "done:flood");
     let retained = client.screen().unwrap().retained_output.unwrap();
     assert!(retained.first > 0 && retained.end > 1024 * 1024);
     assert_eq!(
@@ -516,21 +588,21 @@ fn stream_started(state: &Path, pid: u32, mode: &str) {
 
 #[test]
 fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
-    for (mode, reason) in [
-        ("fast", RecoveryReason::PinnedQuota),
-        ("slow", RecoveryReason::TimedOut),
+    for (mode, capacity, reason) in [
+        ("fast", 8192, RecoveryReason::PinnedQuota),
+        ("slow", 32768, RecoveryReason::TimedOut),
     ] {
         let state = fixture_state();
-        let mut source = start(state.path(), 32768);
+        let mut source = start(state.path(), capacity);
         let mut first = await_client(state.path());
         let mut second = await_client(state.path());
         let (quiet, quiet_pid) = foreground(&mut first);
         let (busy, busy_pid) = streaming(&mut second);
         let (_, quiet_epoch) = holder(state.path(), quiet);
         let (_, busy_epoch) = holder(state.path(), busy);
+        let coordinator = await_client(state.path());
         send(&mut second, mode);
         stream_started(state.path(), busy_pid, mode);
-        let coordinator = await_client(state.path());
         let handle = std::thread::spawn(move || {
             let mut coordinator = coordinator;
             coordinator.request(ClientRequest::Handover).unwrap()

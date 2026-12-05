@@ -191,16 +191,17 @@ pub fn remote_control_socket(env: &RemoteEnv) -> Option<String> {
         return Some(explicit.to_string());
     }
 
-    // The remote server is launched with `--stdio` and no `--config-dir`, so it
-    // opens its control socket in the config dir — `$LYREL_CONFIG_DIR` if the
-    // remote sets one, otherwise `$HOME/.config/lyrel`. This has to mirror
-    // `host::server::control_socket_path` exactly: it is the same rule applied
-    // to an environment we probed instead of our own.
+    // The remote server is launched with no `--config-dir`, so it uses
+    // `$LYREL_CONFIG_DIR` or `$HOME/.config/<Next config dir>`. Apply the
+    // server's rule to the probed POSIX environment even on Windows clients.
     let dir = match env.config_dir.as_deref().filter(|d| !d.is_empty()) {
         Some(cfg) => cfg.to_string(),
         None => {
             let home = env.home.as_deref().filter(|h| !h.is_empty())?;
-            posix_join(&posix_join(home, ".config"), "lyrel")
+            posix_join(
+                &posix_join(home, ".config"),
+                crate::core::config::NEXT_CONFIG_DIR_NAME,
+            )
         }
     };
     let runtime = env.xdg_runtime_dir.as_deref().filter(|d| !d.is_empty());
@@ -536,8 +537,8 @@ mod tests {
         };
         assert_eq!(
             remote_control_socket(&home_only).as_deref(),
-            Some("/home/me/.config/lyrel/control.sock"),
-            "with no $LYREL_CONFIG_DIR the remote server uses $HOME/.config/lyrel"
+            Some("/home/me/.config/lyrel-next-v1/control.sock"),
+            "the default remote endpoint belongs to Next"
         );
 
         assert_eq!(remote_control_socket(&RemoteEnv::default()), None);

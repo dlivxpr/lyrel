@@ -708,6 +708,12 @@ pub enum SftpOp {
         #[serde(with = "crate::host::b64")]
         bytes: Vec<u8>,
     },
+    WriteDocument {
+        path: String,
+        #[serde(with = "crate::host::b64")]
+        bytes: Vec<u8>,
+        baseline: crate::host::WriteBaseline,
+    },
     /// Run a non-interactive `git` command in `cwd` over an SSH exec channel
     /// on the pane's native-SSH connection, powering the SCM panel without a
     /// full remote workspace server.
@@ -723,6 +729,8 @@ pub enum SftpOpResult {
     Done,
     Stat(SftpEntry),
     Link(String),
+    DocumentWrite(crate::host::DocumentWrite),
+    DocumentSaveUnavailable(String),
     Error(String),
     /// Reply to [`SftpOp::ReadFile`]: the bytes, plus the stat they were
     /// actually read under. The stat costs nothing — the size check before
