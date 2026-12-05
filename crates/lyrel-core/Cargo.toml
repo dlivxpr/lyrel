@@ -241,9 +241,8 @@ lyrel-core = { path = ".", features = ["remote-install", "test-support"] }
 # from the GUI package, so a feature-gated test looks green there and silently
 # vanishes the moment anyone narrows to `-p lyrel-core`.
 [features]
-# Explicit N+2 qualification artifact. Production keeps writing revision 1.
 next-format-v2 = []
-default = []
+default = ["next-format-v2"]
 # Paused clocks belong to test graphs, never the default server/GUI graph.
 test-support = ["tokio/test-util"]
 gssapi = ["dep:libgssapi"]

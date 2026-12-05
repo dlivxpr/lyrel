@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
-# Explicit N+2 qualification artifact. Production keeps writing revision 1.
+default = ["next-format-v2"]
 next-format-v2 = []
 
 [dependencies]
