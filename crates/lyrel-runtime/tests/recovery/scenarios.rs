@@ -4,6 +4,10 @@ use lyrel_wire::io::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason, WriteOutcome};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 
+#[cfg(unix)]
+#[path = "rollback.rs"]
+mod rollback;
+
 struct RecoveryState(FixtureState);
 
 fn fixture_state() -> RecoveryState {

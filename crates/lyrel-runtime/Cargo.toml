@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Explicit N+2 qualification artifact. Production keeps writing revision 1.
+next-format-v2 = []
+
 [dependencies]
 anyhow.workspace = true
 lyrel-wire = { path = "../lyrel-wire" }
