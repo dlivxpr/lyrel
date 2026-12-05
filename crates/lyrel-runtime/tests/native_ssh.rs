@@ -452,6 +452,60 @@ fn assert_remote(client: &mut Client, target: &Target, expected: &[u8]) {
     );
 }
 
+fn pause_next_sftp(dir: &str, id: uuid::Uuid) -> (String, String) {
+    let paused = format!("{dir}/{id}-sftp-paused");
+    let listening = format!("{dir}/{id}-sftp-listening");
+    let resume = format!("{dir}/{id}-sftp-resume");
+    // The test account has no existing SFTP processes. Only stop a single
+    // new process of that account, and resume it even on fixture timeout.
+    remote_shell(&format!(
+        r#"nohup timeout 15 sh -c '
+            uid=$(id -u)
+            while pgrep -u "$uid" -x sftp-server >/dev/null; do sleep 0.02; done
+            touch {listening}
+            while :; do
+                p=$(pgrep -u "$uid" -x sftp-server)
+                case "$p" in
+                    ""|*[!0-9]*) ;;
+                    *) if kill -STOP "$p" 2>/dev/null; then break; fi ;;
+                esac
+                sleep 0.01
+            done
+            release() {{ kill -CONT "$p" 2>/dev/null || :; }}
+            trap release EXIT HUP INT TERM
+            touch {paused}
+            while test ! -e {resume}; do sleep 0.02; done
+        ' </dev/null >'{dir}/{id}-sftp-fault.log' 2>&1 &"#
+    ));
+    await_remote_marker(&listening);
+    (paused, resume)
+}
+
+fn await_remote_marker(path: &str) {
+    remote_shell(&format!(
+        "timeout 5 sh -c 'while test ! -e {path}; do sleep 0.02; done'"
+    ));
+}
+
+fn request_handover(state: &Path) -> std::thread::JoinHandle<ClientResponse> {
+    let mut coordinator = local_client(state);
+    std::thread::spawn(move || coordinator.request(ClientRequest::Handover).unwrap())
+}
+
+fn release_sftp_and_wait_for_handover(
+    state: &Path,
+    resume: &str,
+    transfer: std::thread::JoinHandle<ClientResponse>,
+) {
+    assert!(!transfer.is_finished());
+    remote_shell(&format!("touch '{resume}'"));
+    assert!(matches!(
+        transfer.join().unwrap(),
+        ClientResponse::Transferred { .. }
+    ));
+    same_host_wait(|| (!state.join(lyrel_wire::io::ENDPOINT).exists()).then_some(()));
+}
+
 #[test]
 #[ignore = "requires the isolated native SSH fixture"]
 fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
@@ -567,6 +621,7 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
 
     let candidate = vec![b'x'; 800_000];
     let id = uuid::Uuid::new_v4();
+    let (paused, resume) = pause_next_sftp(&dir, id);
     let mut saving = local_client(&state);
     saving
         .begin_save(
@@ -581,8 +636,13 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
             .ok()
             .filter(|journal| journal.contains(&id.to_string()))
     });
+    await_remote_marker(&paused);
+    let transfer = request_handover(&state);
+    job.request(ClientRequest::Input(b"while-sftp-paused\r".to_vec()))
+        .unwrap();
+    let mut job = ready(job, &format!("reply:{pid}:while-sftp-paused"));
     drop(saving);
-    handover(&state);
+    release_sftp_and_wait_for_handover(&state, &resume, transfer);
     let mut replacement = LocalRuntime::start(&state);
     let mut current = local_client(&state);
     assert_eq!(
@@ -611,6 +671,7 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
     let (_terminal, mut job, pid) = bare_job(&state);
 
     let other_id = uuid::Uuid::new_v4();
+    let (paused, resume) = pause_next_sftp(&dir, other_id);
     let mut saving = local_client(&state);
     saving
         .begin_save(
@@ -625,12 +686,14 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
             .ok()
             .filter(|journal| journal.contains(&other_id.to_string()))
     });
+    await_remote_marker(&paused);
+    let transfer = request_handover(&state);
     drop(saving);
-    // Reading takes the same writer lock, so the subsequent external edit is
-    // known to follow completion of the unconfirmed save.
-    assert_remote(&mut current, &target, b"complete unsaved draft\n");
+    release_sftp_and_wait_for_handover(&state, &resume, transfer);
+    remote_shell(&format!(
+        "test \"$(cat '{dir}/file')\" = 'complete unsaved draft'"
+    ));
     remote_shell(&format!("printf outside > '{dir}/file'"));
-    handover(&state);
     let mut latest = LocalRuntime::start(&state);
     let mut current = local_client(&state);
     assert_eq!(
@@ -662,6 +725,9 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
         &target_at("recovered"),
         b"complete unsaved draft\n",
     );
+    job.request(ClientRequest::Input(b"after-conflict-transfer\r".to_vec()))
+        .unwrap();
+    let mut job = ready(job, &format!("reply:{pid}:after-conflict-transfer"));
     job.request(ClientRequest::Input(b"quit\r".to_vec()))
         .unwrap();
     replacement.wait();
