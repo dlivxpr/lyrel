@@ -38,19 +38,23 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct Opened(pub(crate) Terminal);
 impl EventEmitter<Opened> for NextTerminal {}
 
+pub(crate) struct Closed;
+impl EventEmitter<Closed> for NextTerminal {}
+
 pub struct NextTerminal {
     focus: FocusHandle,
     commands: Sender<Command>,
     identity: Option<Terminal>,
     route: Route,
     live: Option<(Screen, Arc<[Row]>)>,
-    history: Vec<Row>,
+    history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
     font_size: f32,
     error: Option<String>,
     marked_text: String,
     connected: bool,
+    closed: bool,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -87,13 +91,14 @@ impl NextTerminal {
             identity,
             route,
             live: None,
-            history: Vec::new(),
+            history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
             font_size,
             error,
             marked_text: String::new(),
             connected: false,
+            closed: false,
         }
     }
 
@@ -115,11 +120,15 @@ impl NextTerminal {
                 self.connected = true;
                 self.live = Some((screen, rows));
             }
-            Event::History(mut older) => {
+            Event::Closed => {
+                self.closed = true;
+                self.connected = false;
+                cx.emit(Closed);
+            }
+            Event::History(older) => {
                 self.history_pending = false;
                 if !older.is_empty() {
-                    older.append(&mut self.history);
-                    self.history = older;
+                    self.history = older.into();
                 }
             }
             Event::Error(error) => {
@@ -190,8 +199,30 @@ impl NextTerminal {
         }
     }
 
-    pub(crate) fn terminate(&mut self, cx: &mut Context<Self>) {
-        self.send(Command::Close, cx);
+    /// Ask the controller to end the original process before its layout is removed.
+    pub(crate) fn close_is_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.closed
+            || self.live.as_ref().is_some_and(|(screen, _)| {
+                matches!(
+                    screen.process,
+                    Process::Exited { .. }
+                        | Process::HolderLost { .. }
+                        | Process::SshDisconnected { .. }
+                )
+            })
+        {
+            return false;
+        }
+        if self.controller() {
+            self.send(Command::Close, cx);
+        } else {
+            self.error = Some(message(
+                "Take control before closing this terminal.",
+                "请先接管控制权，再关闭终端。",
+            ));
+            cx.notify();
+        }
+        true
     }
 }
 
@@ -256,7 +287,7 @@ impl Render for NextTerminal {
             t(L10nKey::PaneReadOnlyObserver).to_string()
         };
         let rows = if viewing_history {
-            Arc::from(&self.history[..self.history.len().min(usize::from(self.size.rows))])
+            self.history.clone()
         } else {
             self.live
                 .as_ref()
@@ -356,7 +387,7 @@ impl Render for NextTerminal {
                 if delta.y > gpui_kit::px(0.) {
                     this.read_history(cx);
                 } else if delta.y < gpui_kit::px(0.) && !this.history.is_empty() {
-                    this.history.clear();
+                    this.history = Arc::from([]);
                     cx.notify();
                 }
             }))
@@ -414,7 +445,7 @@ impl Render for NextTerminal {
                                 .xsmall()
                                 .label(message("Return to live", "返回实时画面"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.history.clear();
+                                    this.history = Arc::from([]);
                                     window.focus(&this.focus, cx);
                                     cx.notify();
                                 })),
