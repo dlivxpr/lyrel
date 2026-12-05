@@ -1081,7 +1081,10 @@ fn a_deferred_save_flushes_every_presentation_and_writes_once(tcx: &mut TestAppC
     });
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     wait_for_save(&app, &mut cx, id, &target);
-    assert_eq!(std::fs::read(&target).unwrap().as_slice(), committed.as_ref());
+    assert_eq!(
+        std::fs::read(&target).unwrap().as_slice(),
+        committed.as_ref()
+    );
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     // The committer wrote without a second sync; the sibling reloaded to the
     // newer document, which retires its old engine session instead of asking
