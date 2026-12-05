@@ -11,6 +11,9 @@ use lyrel_wire::terminal::STATE_VERSION;
 
 pub(crate) const CATALOG: &str = "terminal-catalog-v1.json";
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Catalog {
     pub(crate) version: u16,
@@ -33,6 +36,7 @@ impl Catalog {
 }
 
 pub(crate) fn lock(dir: &Path) -> Result<File> {
+    #[cfg(unix)]
     if !dir.exists() {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -42,16 +46,26 @@ pub(crate) fn lock(dir: &Path) -> Result<File> {
         }
         builder.recursive(true).create(dir)?;
     }
+    #[cfg(windows)]
+    if !dir.exists() {
+        windows::create_private(dir)?;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = std::fs::metadata(dir)?;
+        // SAFETY: geteuid reads the process identity and does not dereference memory.
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.permissions().mode() & 0o077 != 0
+        {
             bail!(
                 "Next state directory must be private (mode 0700): {}",
                 dir.display()
             );
         }
     }
+    #[cfg(windows)]
+    windows::check_private(dir)?;
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
