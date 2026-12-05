@@ -172,6 +172,8 @@ pub struct Screen {
     pub retained_output: Option<HistoryRange>,
     #[serde(default)]
     pub holder_memory_lost: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernated: bool,
     pub controlling: bool,
     pub rev: u64,
     pub geometry_rev: u64,
@@ -282,6 +284,8 @@ pub enum ClientRequest {
     Input(Vec<u8>),
     Interrupt,
     Close,
+    Hibernate(Launch),
+    Wake { terminal: Terminal },
     Handover,
     HandoverWithExceptions {
         accept: Vec<RecoveryIssue>,

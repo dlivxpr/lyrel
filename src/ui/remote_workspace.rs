@@ -1492,6 +1492,16 @@ fn pump_tick(cx: &mut gpui_kit::App) -> bool {
         if suspended.contains(&host) {
             continue;
         }
+        if let Some((workspace, _)) = workspaces_on(cx, host).into_iter().next()
+            && let Some(handle) = crate::ui::windows::WindowRegistry::window_for(cx, workspace)
+            && let Some(app) = crate::ui::windows::WindowRegistry::app_for(cx, workspace)
+                .and_then(|app| app.upgrade())
+            && let Some(pending) = remote_connect::take_next_pending_install(host)
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.prompt_install_consent(pending, window, cx));
+            });
+        }
         let live =
             desktop_lookups::HostLinks::get(cx, host).is_some_and(|h| h.client().is_connected());
         let attempting = cx

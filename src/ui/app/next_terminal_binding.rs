@@ -4,7 +4,9 @@ use crate::ui::next_terminal::{self, NextTerminal, Route};
 use anyhow::Context as _;
 use lyrel_core::core::machine::workbench::{WorkbenchBlock, WorkbenchLayout, WorkbenchLayoutOp};
 use lyrel_core::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
-use lyrel_wire::terminal::{Launch, ManagedSsh, SshHost, Terminal};
+use lyrel_wire::terminal::{Launch, SshHost, Terminal};
+
+use crate::ui::session_lifecycle::PendingNextClose;
 
 const KIND: &str = "terminal-next";
 
@@ -124,12 +126,89 @@ impl LyrelApp {
                     .iter()
                     .position(|tab| tab.contains_leaf(view.entity_id()));
                 if let Some(index) = index {
-                    app.close_tab_with_mode(index, CloseConfirm::Retain, window, cx);
+                    app.close_tab_with_mode(index, CloseConfirm::TerminateNow, window, cx);
+                } else if let Some(record) = app.take_closed_next(view.entity_id())
+                    && record.workspace == app.workspace
+                    && let Some(terminal) = view.read(cx).identity()
+                {
+                    app.close_next_terminal(terminal, window, cx);
                 }
             },
         )
         .detach();
+        cx.subscribe_in(
+            &view,
+            window,
+            |app, view, change: &next_terminal::SleepChanged, window, cx| {
+                let Some(index) = app.tabs.iter().position(|tab| tab.contains_leaf(view.entity_id())) else {
+                    return;
+                };
+                app.tabs[index].next_asleep = change.0;
+                if change.0 && index == app.tabs.active_index()
+                    && let Some(next) = app.tabs.awake_besides(index)
+                {
+                    app.activate(next, window, cx);
+                }
+                cx.notify();
+            },
+        ).detach();
         PaneSlot::Next(view)
+    }
+
+    pub(super) fn retain_next_close(
+        &mut self,
+        tab: Tab,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = tab.next_terminal().expect("Next terminal tab").entity_id();
+        let when = std::time::Instant::now();
+        self.session.next_closed.push(PendingNextClose { workspace: self.workspace, position, tab, when });
+        cx.spawn_in(window, async move |app, cx| {
+            cx.background_executor().timer(lyrel_core::core::machine::PENDING_CLOSE_TTL).await;
+            let _ = app.update_in(cx, |app, window, cx| {
+                let Some(record) = app.session.next_closed.iter().find(|r| {
+                    r.when == when && r.tab.contains_leaf(view)
+                }) else { return };
+                let terminal = record.tab.next_terminal().cloned().expect("Next terminal tab");
+                if !terminal.update(cx, |terminal, cx| terminal.close_is_pending(cx))
+                    && let Some(record) = app.take_closed_next(view)
+                    && record.workspace == app.workspace
+                    && let Some(terminal) = terminal.read(cx).identity()
+                {
+                    app.close_next_terminal(terminal, window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn take_closed_next(&mut self, view: gpui_kit::EntityId) -> Option<PendingNextClose> {
+        let index = self.session.next_closed.iter().position(|record| record.tab.contains_leaf(view))?;
+        Some(self.session.next_closed.remove(index))
+    }
+
+    pub(super) fn undo_next_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.session.next_closed.iter().rposition(|record| {
+            record.workspace == self.workspace
+                && record.when.elapsed() < lyrel_core::core::machine::PENDING_CLOSE_TTL
+                && self.session.legacy_close.is_none_or(|legacy| legacy <= record.when)
+        }) else { return false };
+        let PendingNextClose { tab, position, .. } = self.session.next_closed.remove(index);
+        let terminal = tab.next_terminal().and_then(|view| view.read(cx).identity());
+        let position = position.min(self.tabs.len());
+        self.remember_active_pane(window, cx);
+        self.maximized = None;
+        self.tabs.insert(position, tab);
+        self.tabs.select(position);
+        if let Some(terminal) = terminal {
+            self.publish_next_terminal(terminal, window, cx);
+        }
+        self.wake_active_if_asleep(window, cx);
+        self.focus_active(window, cx);
+        self.save_session(cx);
+        cx.notify();
+        true
     }
 
     fn publish_next_terminal(
@@ -183,6 +262,7 @@ impl LyrelApp {
         let attached = self
             .tabs
             .iter()
+            .chain(self.session.next_closed.iter().filter(|record| record.workspace == self.workspace).map(|record| &record.tab))
             .flat_map(|tab| tab.pane.leaves())
             .filter_map(|slot| match slot {
                 PaneSlot::Next(view) => view.read(cx).identity(),
@@ -199,10 +279,16 @@ impl LyrelApp {
             if terminal.id != id || attached.contains(&terminal) {
                 continue;
             }
+            let shell = match route {
+                Route::Managed { .. } => Some(("/bin/sh".into(), vec!["-l".into()])),
+                Route::Local => cx.global::<Config>().shell.as_ref()
+                    .map(|shell| (shell.program.clone(), shell.args.clone())),
+                Route::Bare(_) => None,
+            };
             let view = cx.new(|cx| {
                 NextTerminal::new(
                     route.clone(),
-                    next_terminal::launch(None, None),
+                    next_terminal::launch(None, shell),
                     Some(terminal),
                     self.font_size,
                     cx,
@@ -235,16 +321,10 @@ impl LyrelApp {
 }
 
 fn managed_route(spec: &NativeSshSpec) -> Option<Route> {
-    let host = ssh_host(spec)?;
-    let runtime = std::env::var("LYREL_NEXT_MANAGED_RUNTIME")
-        .unwrap_or_else(|_| "./.local/share/lyrel-next/lyrel-runtime".into());
-    let state = std::env::var("LYREL_NEXT_MANAGED_STATE")
-        .unwrap_or_else(|_| "./.local/share/lyrel-next/terminal".into());
-    Some(Route::Managed(ManagedSsh {
-        host,
-        runtime,
-        state,
-    }))
+    Some(Route::Managed {
+        spec: Box::new(spec.clone()),
+        host: ssh_host(spec)?,
+    })
 }
 
 fn ssh_host(spec: &NativeSshSpec) -> Option<SshHost> {

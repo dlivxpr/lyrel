@@ -23,6 +23,7 @@ pub(crate) struct FrameSource<'a> {
     pub precision: &'a Precision,
     pub retained_output: Option<HistoryRange>,
     pub holder_memory_lost: bool,
+    pub hibernated: bool,
     pub controlling: bool,
     pub revision: u64,
     pub geometry: u64,
@@ -225,6 +226,7 @@ impl Runtime {
                     "take control before sending terminal input, signals, or closing the terminal",
                 ))
             }
+            ClientRequest::Hibernate(_) => bail!("bare SSH terminals cannot hibernate"),
             _ => unreachable!("terminal operations only"),
         }
     }
@@ -239,6 +241,7 @@ fn bare_frame(view: &mut View, connection: &Bare, controlling: bool, base_rev: u
             precision: &Precision::Exact,
             retained_output: None,
             holder_memory_lost: false,
+            hibernated: false,
             controlling: controlling && matches!(state.process, Process::SshConnected),
             revision: state.revision,
             geometry: state.geometry,

@@ -74,6 +74,7 @@ pub(crate) struct Grid {
     replies: Replies,
     scanner: crate::resources::Resources,
     atlas: BTreeMap<u64, GraphicData>,
+    previous_history: Vec<Row>,
     pub(crate) missing: Option<RecoveryReason>,
     pub(crate) size: Size,
 }
@@ -94,6 +95,7 @@ impl Grid {
             terminal,
             scanner: Default::default(),
             atlas: BTreeMap::new(),
+            previous_history: Vec::new(),
             missing: None,
             processor: Processor::default(),
             replies,
@@ -159,7 +161,8 @@ impl Grid {
 
     pub(crate) fn viewport_resources(&self, viewport: Size, rows: &[Row]) -> ViewportResources {
         let graphics = &self.terminal.graphics;
-        let start = self.history().end as i64;
+        let offset = self.previous_history.len() as i64;
+        let start = self.history().end as i64 - offset;
         let end = start + i64::from(viewport.rows.min(self.size.rows));
         let columns = usize::from(viewport.cols.min(self.size.cols));
         let visible = |row: i64, col: usize, height: u32| {
@@ -172,7 +175,7 @@ impl Grid {
             .map(|p| Placement {
                 graphic: ResourceId::Kitty(p.image_id),
                 id: p.placement_id,
-                row: p.dest_row,
+                row: p.dest_row + offset,
                 column: p.dest_col,
                 columns: p.columns,
                 rows: p.rows,
@@ -189,7 +192,7 @@ impl Grid {
                 .map(|p| Placement {
                     graphic: ResourceId::Atlas(p.image_key),
                     id: 0,
-                    row: p.abs_row,
+                    row: p.abs_row + offset,
                     column: p.col,
                     columns: p.columns as u32,
                     rows: p.rows as u32,
@@ -271,10 +274,11 @@ impl Grid {
     }
 
     pub(crate) fn history(&self) -> HistoryRange {
-        let first = self.terminal.grid.lines_evicted() as u64;
+        let evicted = self.terminal.grid.lines_evicted() as u64;
+        let previous = self.previous_history.len() as u64;
         HistoryRange {
-            first,
-            end: first + self.terminal.grid.history_size() as u64,
+            first: if evicted == 0 { 0 } else { previous + evicted },
+            end: previous + evicted + self.terminal.grid.history_size() as u64,
         }
     }
 
@@ -293,17 +297,31 @@ impl Grid {
         let first = history
             .first
             .max(end.saturating_sub(u64::from(limit.min(64))));
-        (first..end)
-            .enumerate()
-            .map(|(index, anchor)| {
-                self.row(
-                    -((history.end - anchor) as i32),
-                    index as u16,
-                    anchor,
-                    self.size.cols,
-                )
-            })
-            .collect()
+        self.history_rows(first..end).collect()
+    }
+
+    fn history_rows(&self, range: std::ops::Range<u64>) -> impl Iterator<Item = Row> + '_ {
+        let end = self.history().end;
+        range.enumerate().map(move |(index, anchor)| {
+            if let Some(row) = self.previous_history.get(anchor as usize) {
+                let mut row = row.clone();
+                row.index = index as u16;
+                row.anchor = anchor;
+                row
+            } else {
+                self.row(-((end - anchor) as i32), index as u16, anchor, self.size.cols)
+            }
+        })
+    }
+
+    pub(crate) fn hibernation_rows(&self) -> Vec<Row> {
+        let history = self.history();
+        let first = history.first.max(history.end.saturating_sub(2048));
+        self.history_rows(first..history.end).chain(self.rows(self.size)).collect()
+    }
+
+    pub(crate) fn restore_history(&mut self, rows: Vec<Row>) {
+        self.previous_history = rows;
     }
 
     fn row(&self, row: i32, index: u16, anchor: u64, cols: u16) -> Row {

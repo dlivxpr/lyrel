@@ -42,11 +42,15 @@ impl EventEmitter<Opened> for NextTerminal {}
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for NextTerminal {}
 
+pub(crate) struct SleepChanged(pub(crate) bool);
+impl EventEmitter<SleepChanged> for NextTerminal {}
+
 pub struct NextTerminal {
     focus: FocusHandle,
     commands: Sender<Command>,
     identity: Option<Terminal>,
     route: Route,
+    recipe: Option<Launch>,
     live: Option<(Screen, Arc<[Row]>)>,
     graphics: Arc<graphics::Graphics>,
     history: Arc<[Row]>,
@@ -71,6 +75,7 @@ impl NextTerminal {
     ) -> Self {
         let (commands, receive) = smol::channel::bounded(64);
         let (send, events) = smol::channel::bounded(2);
+        let recipe = launch.as_ref().ok().cloned();
         let start = match identity {
             Some(terminal) => Ok(Entry::Attach(terminal)),
             None => launch.map(Entry::Open),
@@ -94,6 +99,7 @@ impl NextTerminal {
             commands,
             identity,
             route,
+            recipe,
             live: None,
             graphics: Arc::default(),
             history: Arc::from([]),
@@ -127,6 +133,12 @@ impl NextTerminal {
                     cx.emit(Opened(screen.terminal));
                 }
                 self.connected = true;
+                let was_hibernated = self.live.as_ref().is_some_and(|(screen, _)| screen.hibernated);
+                if screen.hibernated != was_hibernated {
+                    self.history = Arc::from([]);
+                    self.history_pending = false;
+                    cx.emit(SleepChanged(screen.hibernated));
+                }
                 self.live = Some((screen, rows));
             }
             Event::Closed => {
@@ -208,6 +220,22 @@ impl NextTerminal {
         }
     }
 
+    pub(crate) fn can_hibernate(&self) -> bool {
+        !matches!(self.route, Route::Bare(_)) && self.recipe.is_some() && self.controller()
+            && self.live.as_ref().is_some_and(|(screen, _)| matches!(screen.process, Process::Running { .. }))
+    }
+
+    pub(crate) fn hibernate(&mut self, cx: &mut Context<Self>) {
+        if self.can_hibernate() && let Some(mut recipe) = self.recipe.clone() {
+            recipe.size = self.size;
+            self.send(Command::Hibernate(recipe), cx);
+        }
+    }
+
+    pub(crate) fn wake(&mut self, cx: &mut Context<Self>) -> bool {
+        self.send(Command::Wake, cx)
+    }
+
     /// Ask the controller to end the original process before its layout is removed.
     pub(crate) fn close_is_pending(&mut self, cx: &mut Context<Self>) -> bool {
         if self.closed
@@ -259,7 +287,9 @@ impl Render for NextTerminal {
         let (status, precision) = screen.map_or_else(
             || (message("Connecting…", "正在连接…"), String::new()),
             |screen| {
-                let process = match screen.process {
+                let process = if screen.hibernated {
+                    message("Hibernated", "已休眠")
+                } else { match screen.process {
                     Process::Running { pid } => message(
                         &format!("Running · PID {pid}"),
                         &format!("运行中 · PID {pid}"),
@@ -273,7 +303,7 @@ impl Render for NextTerminal {
                     }
                     Process::SshConnected => message("SSH connected", "SSH 已连接"),
                     Process::SshDisconnected { .. } => message("SSH disconnected", "SSH 已断开"),
-                };
+                }};
                 let precision = match &screen.precision {
                     Precision::Exact => message("Exact screen", "画面精确"),
                     Precision::Inexact { reason, .. } => message(
@@ -429,8 +459,17 @@ impl Render for NextTerminal {
                                 })),
                         )
                     })
+                    .when(screen.is_some_and(|screen| screen.hibernated), |bar| {
+                        bar.child(
+                            Button::new("next-wake")
+                                .ghost()
+                                .xsmall()
+                                .label(message("Wake terminal", "唤醒终端"))
+                                .on_click(cx.listener(|this, _, _, cx| { this.wake(cx); })),
+                        )
+                    })
                     .when(
-                        alive && controlling && self.route.supports_handover(),
+                        alive && controlling,
                         |bar| {
                             bar.child(
                                 Button::new("next-handover")

@@ -315,6 +315,7 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
 pub struct PendingInstall {
     pub request: InstallRequest,
     reply: std::sync::mpsc::SyncSender<InstallDecision>,
+    deadline: std::time::Instant,
 }
 
 impl PendingInstall {
@@ -337,6 +338,7 @@ impl InstallConfirm for GuiInstallConfirm {
             mailbox.push(PendingInstall {
                 request: request.clone(),
                 reply: tx,
+                deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
             });
         }
         rx.recv_timeout(CONSENT_TIMEOUT)
@@ -383,7 +385,24 @@ pub fn register(cx: &mut App) {
 }
 
 pub fn take_pending_install() -> Option<PendingInstall> {
-    MAILBOX.lock().ok()?.pop()
+    take_install_matching(|request| !is_next_install(request))
+}
+
+pub(crate) fn take_next_pending_install(host: HostId) -> Option<PendingInstall> {
+    take_install_matching(|request| {
+        is_next_install(request) && origin_host(&request.host) == Some(host)
+    })
+}
+
+fn is_next_install(request: &InstallRequest) -> bool {
+    request.asset.starts_with("lyrel-next-")
+}
+
+fn take_install_matching(matches: impl Fn(&InstallRequest) -> bool) -> Option<PendingInstall> {
+    let mut mailbox = MAILBOX.lock().ok()?;
+    mailbox.retain(|pending| pending.deadline > std::time::Instant::now());
+    let index = mailbox.iter().position(|pending| matches(&pending.request))?;
+    Some(mailbox.remove(index))
 }
 
 pub struct PendingAuth {
@@ -737,6 +756,7 @@ mod tests {
         let pending = PendingInstall {
             request: request(),
             reply: tx,
+            deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
         };
         drop(pending);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -748,6 +768,7 @@ mod tests {
         PendingInstall {
             request: request(),
             reply: tx,
+            deadline: std::time::Instant::now() + CONSENT_TIMEOUT,
         }
         .answer(InstallDecision::Approve);
         assert_eq!(rx.recv().unwrap(), InstallDecision::Approve);

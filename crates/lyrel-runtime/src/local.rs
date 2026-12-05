@@ -26,6 +26,8 @@ pub(crate) struct Entry {
     pub(crate) pid: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disk_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hibernated_from: Option<Terminal>,
 }
 
 /// Disk format revision 2 binds the replay prefix to the initial geometry.
@@ -69,6 +71,7 @@ pub(crate) struct Local {
     pub(crate) retained_output: Option<HistoryRange>,
     pub(crate) holder_memory_lost: bool,
     pub(crate) recovery_issue: Option<RecoveryIssue>,
+    pub(crate) hibernated: bool,
     archive: Option<(usize, Vec<Event>)>,
     disk: Option<(PathBuf, Instant)>,
     dirty: bool,
@@ -158,6 +161,7 @@ impl Local {
                 initial_size,
                 pid: 0,
                 disk_history,
+                hibernated_from: None,
             },
             dir,
             owner,
@@ -204,6 +208,7 @@ impl Local {
             retained_output: None,
             holder_memory_lost: true,
             recovery_issue: None,
+            hibernated: false,
             archive: Some((0, Vec::new())),
             disk,
             dirty: false,
@@ -648,6 +653,16 @@ impl Local {
             };
             self.rev += 1;
         }
+    }
+
+    pub(crate) fn mark_hibernated(&mut self) {
+        self.closed = true;
+        self.hibernated = true;
+        self.holder_memory_lost = false;
+        self.retained_output = None;
+        self.controller = None;
+        self.process = Process::Exited { pid: self.entry.pid, code: 0 };
+        self.rev += 1;
     }
 
     pub(crate) fn close(&mut self) -> Result<()> {

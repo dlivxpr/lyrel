@@ -63,14 +63,7 @@ impl Runtime {
         }
     }
 
-    fn open(&self, launch: Launch, disk_history: bool) -> Result<Terminal> {
-        if !launch.size.valid()
-            || launch.argv.is_empty()
-            || launch.argv.iter().any(|arg| arg.contains('\0'))
-            || launch.cwd.as_ref().is_some_and(|s| s.contains('\0'))
-        {
-            bail!("invalid size or foreground command")
-        }
+    fn open(&self, launch: Option<Launch>, disk_history: bool, history: Option<Terminal>) -> Result<Terminal> {
         let _preparation = self
             .preparing
             .try_lock()
@@ -79,6 +72,26 @@ impl Runtime {
         if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             bail!("Runtime is transferring ownership")
         }
+        let hibernated = if let Some(source) = history {
+            let handle = self.terminal(source)?;
+            if !handle.lock().unwrap().hibernated {
+                bail!("terminal is not hibernated");
+            }
+            let record = load_hibernation(&self.root, source)?
+                .context("hibernated terminal history is missing")?;
+            if let Some(next) = catalog.entries.iter().find(|entry| entry.hibernated_from == Some(source)) {
+                return Ok(next.terminal);
+            }
+            Some((source, record))
+        } else {
+            None
+        };
+        let launch = match (&hibernated, launch) {
+            (Some((_, record)), None) => record.launch.clone(),
+            (None, Some(launch)) => launch,
+            _ => unreachable!("new or hibernated terminal"),
+        };
+        validate_launch(&launch)?;
         let active = self
             .terminals
             .lock()
@@ -91,7 +104,7 @@ impl Runtime {
                 "Holder quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime."
             )
         }
-        let terminal = Local::spawn(
+        let mut terminal = Local::spawn(
             &self.root,
             self.holder.clone(),
             catalog.owner,
@@ -100,6 +113,10 @@ impl Runtime {
             disk_history,
         )?;
         let id = terminal.entry.terminal;
+        if let Some((source, record)) = hibernated {
+            terminal.entry.hibernated_from = Some(source);
+            terminal.grid.restore_history(record.rows);
+        }
         let terminal = Arc::new(Mutex::new(terminal));
         if let Err(error) = track(&terminal) {
             let _ = terminal.lock().unwrap().close();
@@ -194,10 +211,16 @@ impl Runtime {
                 return Ok(ClientResponse::Listed(terminals));
             }
             ClientRequest::Open(launch) | ClientRequest::OpenWithDiskHistory(launch) => {
-                return Ok(match self.open(launch, disk_history) {
+                return Ok(match self.open(Some(launch), disk_history, None) {
                     Ok(id) => ClientResponse::Opened(id),
                     Err(error) => Self::error("TerminalCreationFailed", format!("{error:#}")),
                 });
+            }
+            ClientRequest::Wake { terminal } => {
+                if view.as_ref().is_none_or(|attached| attached.terminal != terminal) {
+                    bail!("attach the hibernated terminal first");
+                }
+                return self.open(None, false, Some(terminal)).map(ClientResponse::Opened);
             }
             ClientRequest::OpenSsh { host, launch } => {
                 return Ok(match self.open_bare(host, launch) {
@@ -251,6 +274,11 @@ impl Runtime {
                 if !viewport.valid() {
                     bail!("invalid observer viewport size")
                 }
+                // A workspace attachment names the original terminal. Each explicit
+                // wake adds a fresh generation without changing that layout block.
+                let terminal = self.catalog.lock().unwrap().entries.iter().fold(terminal, |current, entry| {
+                    if entry.hibernated_from == Some(current) { entry.terminal } else { current }
+                });
                 let new = self.terminal(terminal)?;
                 self.release(id, view.as_ref());
                 let mut attached = View {
@@ -323,6 +351,21 @@ impl Runtime {
             ClientRequest::Interrupt if controller => {
                 written(terminal.rpc(Request::Interrupt { writer })?)
             }
+            ClientRequest::Hibernate(launch) if controller && matches!(terminal.process, Process::Running { .. }) => {
+                validate_launch(&launch)?;
+                let _preparation = self.preparing.try_lock().map_err(|_| {
+                    anyhow::anyhow!("cancel the group transfer before hibernating a participant")
+                })?;
+                terminal.sync()?;
+                let record = HibernateRecord {
+                    launch,
+                    rows: terminal.grid.hibernation_rows(),
+                };
+                store::write(&self.root, &hibernate_file(attached.terminal), &record)?;
+                terminal.close()?;
+                terminal.mark_hibernated();
+                Ok(ClientResponse::Done)
+            }
             ClientRequest::Close if controller => {
                 let _preparation = self.preparing.try_lock().map_err(|_| {
                     anyhow::anyhow!("cancel the group transfer before closing a participant")
@@ -331,7 +374,7 @@ impl Runtime {
                 terminal.lost();
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => {
+            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close | ClientRequest::Hibernate(_) => {
                 Ok(Self::error(
                     "ReadOnly",
                     "take control before sending terminal input, signals, or closing the terminal",
@@ -371,6 +414,7 @@ impl View {
                 precision: &terminal.precision,
                 retained_output: terminal.retained_output,
                 holder_memory_lost: terminal.holder_memory_lost,
+                hibernated: terminal.hibernated,
                 controlling: terminal.controller == Some(id),
                 revision: terminal.rev,
                 geometry: terminal.position.last_resize,
@@ -400,6 +444,7 @@ impl View {
             history: terminal.grid.history(),
             retained_output: terminal.retained_output,
             holder_memory_lost: terminal.holder_memory_lost,
+            hibernated: terminal.hibernated,
             controlling: terminal.controlling,
             rev: frame_rev,
             geometry_rev: terminal.geometry,
@@ -528,6 +573,11 @@ fn run() -> Result<()> {
     let mut terminals = HashMap::new();
     for entry in &catalog.entries {
         let mut terminal = Local::new(entry.clone(), &root, owner);
+        if let Some(source) = entry.hibernated_from
+            && let Some(record) = load_hibernation(&root, source)?
+        {
+            terminal.grid.restore_history(record.rows);
+        }
         let claim = decision
             .as_ref()
             .filter(|decision| decision.terminals.contains(&entry.terminal));
@@ -557,6 +607,9 @@ fn run() -> Result<()> {
                         writer: terminal.writer,
                     })?;
                 }
+            } else if let Some(record) = load_hibernation(&root, entry.terminal)? {
+                terminal.grid.restore_history(record.rows);
+                terminal.mark_hibernated();
             }
         }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
@@ -640,6 +693,31 @@ fn run() -> Result<()> {
         std::fs::remove_file(runtime.root.join(ENDPOINT))?;
     }
     Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HibernateRecord {
+    launch: Launch,
+    rows: Vec<Row>,
+}
+
+fn hibernate_file(terminal: Terminal) -> String {
+    format!("terminal-hibernation-{}.json", terminal.id)
+}
+
+fn validate_launch(launch: &Launch) -> Result<()> {
+    if !launch.size.valid()
+        || launch.argv.is_empty()
+        || launch.argv.iter().any(|arg| arg.contains('\0'))
+        || launch.cwd.as_ref().is_some_and(|cwd| cwd.contains('\0'))
+    {
+        bail!("invalid size or foreground command");
+    }
+    Ok(())
+}
+
+fn load_hibernation(root: &std::path::Path, terminal: Terminal) -> Result<Option<HibernateRecord>> {
+    store::read(root, &hibernate_file(terminal))
 }
 
 fn track(terminal: &Arc<Mutex<Local>>) -> Result<()> {
