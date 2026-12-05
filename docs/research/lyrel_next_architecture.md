@@ -69,26 +69,32 @@
 flowchart LR
     APP["lyrel-app / lyrel-cli"] <-->|"11B 多通道帧流 (UDS / russh stdio / QUIC)"| RT["lyrel-runtime"]
     APP -->|"本机文件读写直通快路"| LOCALFS["Host::Local (进程内)"]
-    RT <-->|"代次围栏 (writer_epoch) + AF_UNIX"| H1["lyrel-holder (Unix/Win PTY 保活)"]
+    RT <-->|"代次围栏 (writer_epoch) + AF_UNIX"| H1["lyrel-holder（每个 PTY/ConPTY 一个进程）"]
     RT <-->|"独立工作线程"| LUA["Host Luau VM (Block / Lens)"]
     RT <-->|"页索引交接 + 加密页文件"| SWAP["冷历史跨平台换出"]
 ```
 
-1. **极简无状态 `lyrel-holder` 与写入代次围栏（`writer_epoch`）**：
-   - Holder 不链接 VT 解析器或业务模块，仅持有本机/托管主机 PTY（Windows 加载随包锁定的 `conpty.dll` + `OpenConsole.exe` 并绑定可脱离 Job Object，单独记录并上报受限外层 Job 环境、Holder 自身退出与操作系统重启）。
-   - **唯一写入者围栏**：每次新 `lyrel-runtime` 认领（`CLAIM`）时，Holder 原子递增并签发 `writer_epoch: u64`；旧 Runtime 迟到的任何输入、尺寸变更、信号或查询回复在 Holder 处一律按过期代次直接丢弃；发送中途遭遇崩溃的变更操作向调用方显式返回 `OutcomeUnknown`。
+1. **`lyrel-holder` 的 PTY 所有权与写入代次围栏（`writer_epoch`）**
+   - 每个活跃的本机或托管终端实例由一个独立 Holder 进程持有其 PTY/ConPTY。多个窗口附着同一终端时共用这个 Holder。单个 Holder 退出时，Runtime 向附着窗口报告该终端可核实的进程与连接状态，其他终端继续接受输入。Holder 进程数随活跃终端实例数增长。VT 解析与业务模块归 Runtime 所有。
+   - Windows 加载随包锁定的 `conpty.dll` 和 `OpenConsole.exe`，绑定可脱离的 Job Object，分别记录并上报受限外层 Job 环境、Holder 退出与操作系统重启。
+   - **唯一写入者围栏**。每个 Holder 在实际转移写权时原子递增并签发该终端的 `writer_epoch: u64`。旧 Runtime 迟到的输入、尺寸变更、信号或查询回复均按过期代次拒绝。发送中途发生崩溃且结果未决时，向调用方返回 `OutcomeUnknown`。
 2. **三偏移数学不变量与资源完整性证明（超越 Herdr 的 `Exact` 契约）**：
-   - Holder 对同一会话代次显式维护单调字节偏移 **`first_kept`**（缓冲区仍可读的首字节）与 **`head`**（下一待产出的字节偏移）；Runtime 权威检查点记录 **`next_needed`**（安全切点或连同未完成 UTF-8/CSI/OSC/APC 解析器残余状态一并落盘后的下一字节偏移）。
-   - **计划交接钉住与回退保底**：计划升级执行 `PREPARE_HANDOVER` 期间，Holder 临时将自 `next_needed` 起的增量钉住/溢写至有界交接缓冲（如 `16 MiB` `handover_spill`），或由新 Runtime 追平增量后再原子切换 `writer_epoch`；若必需检查点写入失败或暂存额度耗尽，**立即中止升级并让旧 Runtime 继续无损服务**（绝不半途丢数据切换）。
-   - **`Exact` 判定充要条件**：唯有同时满足 **`first_kept <= next_needed <= head`**、权威网格与 `TSP` 表面/样式/Blob 资源可读、同代图像与冷历史换出密钥已移交时，才标记 `screen = "exact"`，且仅对 `[next_needed, head)` 新增区间正常应答一次终端查询（`next_needed` 之前的旧查询已在快照内，绝不二次应答）。
-   - **`Inexact` 诚实降级与副作用全抑制**：一旦崩溃或溢出导致 `next_needed < first_kept` 或外部资源缺失，精确计算缺口 `[next_needed, first_kept)` 并分别上报**进程存活状态、画面精度（`inexact`）与历史保留范围**；历史尾部重放全程**硬性禁止重新触发任何终端查询应答（`DA1`/`OSC`/`XTGETTCAP`）、`TSP` 事件、插件动作与 Agent 投递**。
+   - Holder 对同一终端实例代次维护单调字节偏移 `first_kept`（仍可读的首字节）与 `head`（下一个输出字节的偏移）。M1 的 `next_needed` 指向最近一份完整 VT 检查点之后的首字节。该检查点位于安全切点，`[0, next_needed)` 中的 UTF-8 字符和控制序列均已结束。在实验二已读到 `3,025` 的时刻发起交接，新 Runtime 从首字节 `0xE4` 之前的完整检查点起读，整个「中」字由同一个解析器处理。未闭合的 CSI、OSC 或 APC 同理。
+   - Holder 逐次记录实际生效的尺寸变更及其相对输出的顺序。同一字节偏移可能有多次尺寸变更，检查点同时标明已应用到哪一次。接管时，新 Runtime 将后续尺寸变更按原序作用于恢复中的 VT。
+   - **计划交接的准备范围**。同一源 Runtime 管理的全部本机或托管终端共同准备一次切换，其他主机独立升级，裸 SSH 连接按下述规则排空。`PREPARE_HANDOVER` 期间，各 Holder 在有界交接缓冲（如 `16 MiB` `handover_spill`）中钉住自 `next_needed` 起的连续输出与尺寸记录，旧 Runtime 保有写权。提交切换决定前，任一终端的必需检查点写入失败或交接额度耗尽，整次准备中止，所有参与终端解除本次钉住并由旧 Runtime 继续服务。
+   - **切换决定与中断恢复**。新 Runtime 追平并复核全部参与终端就绪后，先记录能在协调进程退出后读回的同一份切换决定，再逐个 Holder 执行 `CLAIM`。决定标明参与的终端实例和目标 Runtime 代次，终端内容按各自的检查点策略保管。若协调进程在部分认领成功后退出，恢复时核对各 Holder 的实际归属，沿已提交的决定完成剩余认领。已完成认领的终端沿用其 `writer_epoch`。全部写权到位后才报告本次切换完成，画面精度仍逐终端判定。
+   - **关闭磁盘历史时的检查点**。从 M1 起，`disk_history = false` 时由 Runtime 生成完整终端检查点，交给 Holder 按原样保管。每个终端保留最近一份完整提交的检查点，与交接缓冲一起受内存额度约束。检查点、交接缓冲和随附的终端内容均只使用内存。仅 Runtime 退出时，继任者可从存活的 Holder 取回检查点，按下述条件判定 `Exact`。Holder 也退出时，这份内存状态随之释放。
+   - **`Exact` 判定与查询应答**。唯有同时满足 `first_kept <= next_needed <= head`、检查点之后的尺寸记录完整、权威网格与 `TSP` 表面/样式/Blob 资源可读、同代图像与冷历史换出密钥已移交时，才标记 `screen = "exact"`。恢复时从 `next_needed` 续读，Runtime 识别查询，Holder 按终端实例代次和查询结束偏移记录回复的 PTY 写入结果。该标识跨 `writer_epoch` 有效。若写入成功后确认丢失，继任 Runtime 重试取得原结果，子进程只收到一份回复。部分写入且结果未决时返回 `OutcomeUnknown` 并抑制自动重发。
+   - **`Inexact` 与重放期间的副作用**。输出截断至 `next_needed < first_kept` 时，报告缺失字节区间 `[next_needed, first_kept)`。尺寸记录或必需资源缺失时，报告相应缺失项。分别上报进程存活状态、画面精度（`inexact`）与历史保留范围。历史尾部重放只恢复视觉状态，全程抑制终端查询应答（`DA1`/`OSC`/`XTGETTCAP`）、`TSP` 事件、插件动作与 Agent 投递。
    - **运行中令牌移交**：通过受保护的本机/同宿主交接信封移交存活窗格的 `LYREL_RESUME_TOKEN` / `OSC7577_TOKEN` 校验材料，确保升级前已启动的子进程在升级后发出的新报告继续通过验签。
-3. **托管远端与零安装裸 SSH 边界明晰**：托管远端运行 `lyrel-runtime + lyrel-holder` 享有完整保活；零安装裸 SSH（`core.ssh_terminal`）由本机 `lyrel-runtime` 持有 `russh` 会话（远端免装二进制），本机 Runtime 计划升级可通过本地套接字热移交保活，若本机 Runtime 被 `kill -9` 强杀则诚实报告裸 SSH 连接终止。
+3. **托管远端与零安装裸 SSH 的保活边界**。托管远端运行 `lyrel-runtime + lyrel-holder`，计划升级时由新 Runtime 接管 Holder，旧 Runtime 退出，原终端进程继续运行。零安装裸 SSH（`core.ssh_terminal`）的 `russh` 连接由发起它的本机 Runtime 持有。计划升级时，该 Runtime 进入 `DRAIN`，仅服务存量连接。新 Runtime 接收新连接，通过本机通道访问存量连接。排空的 Runtime 在最后一条连接结束后退出。持有连接的 Runtime 被强杀时，报告对应裸 SSH 连接已终止。
+   - 同一 Next 实例最多保留一个为裸 SSH 排空的旧 Runtime。如果本次升级会产生第二个排空中的 Runtime，在切换前列出阻塞升级的裸 SSH 终端，继续由当前版本服务。待其中一代的连接排空后即可重试升级。
 
 ### 支柱二：三缝独立版本化、公平分片调度与自适应流控线协议（`lyrel-wire`）
 
 1. **三道协议缝独立版本化与客户端物理隔离**：
    - `lyrel-wire` 仅暴露帧信封、方法表与版本化纯数据类型（零异步运行时、零平台代码，`OSC` 最终执行授权归属 `lyrel-runtime`）；严格独立版本化三条演进边界：**① `Client ↔ Runtime` 公开线协议**、**② `Runtime ↔ 存量 Holder` 接管协议**、**③ 支持相邻版本 `N+1 → N` 回滚的持久化工作区/检查点格式**。
+   - **相邻版本分两版启用必需字段**。若新增字段影响精确恢复，`N+1` 先发布其读取能力，继续写 `N` 能精确恢复的格式，`N+2` 才启用新写法。回滚验收使用两个相邻版本的真实 Next 二进制，由旧版读新版刚写出的检查点、接管存活终端，并与连续运行的终端逐格比对。
    - 清除桌面端 `133` 处 `lyrel-core` 生产依赖，本机编辑器文件读写与 `notify` 监视保留进程内 `Host::Local` 零 IPC 快路。
 2. **11 字节单流多路复用、批量分片量子与 RTT 自适应帧信用**：
    - 采用 `[length: u32 LE][version: u16 LE][channel: u32 LE][kind: u8]` 11 字节帧头，一条二进制管道即可穿透本机 `AF_UNIX`（Unix 与 Win11 SID-DACL）、`russh` 一次启动的远端 `--stdio`、`--via "wsl.exe ..."` 与容器管道；在 QUIC 传输下直接将逻辑通道映射至独立底层 QUIC 流以彻底消除队头阻塞。
@@ -115,7 +121,9 @@ flowchart LR
 
 1. **统一 `Block` 身份、文档归属与多窗口无冲突布局修订**：
    - `BlockId` 标识工作区内容节点，底层文档由 **`(HostId, DocumentKey)`** 唯一确定，每个窗口独立持有本地视图状态（焦点、选区、折叠、滚动位置）；未识别的新增块类型装入 `UnknownBlock { kind, raw_payload }` 保真容器。
-   - **按操作修订替代整树覆盖**：彻底消除 `machine_mirror.rs:13` 的整树快照覆盖竞态——多窗口并发修改布局必须提交带 `expected_layout_rev` 与 `op_id` 的原子增量操作（如 `SplitBlock`、`MoveBlock`、`CloseBlockLeaf`），服务端按修订号校验合并并广播增量。
+   - **窗口草稿**。同一窗口内，同一 `(HostId, DocumentKey)` 的代码视图共享未保存修改，各窗口独立持有草稿。甲关闭乙正在编辑的最后一个共享代码分屏时，布局操作正常提交。乙仍可从「已打开文件」找到该草稿，保存至原 Host、另存或放弃。
+   - **条件保存**。同一 Host 的 Lyrel 窗口通过同一个写入端核对基线版本并提交。两份草稿从同一文件版本并发保存时，先提交的一方成功，另一方收到版本冲突并保留修改。后端无法验证版本时，普通保存停止写入并保留草稿。远端提示「无法验证远端版本」，由用户选择另存或显式覆盖。
+   - **按布局修订提交操作**。为避免 `machine_mirror.rs` 中整树拉取与本地修改交错的竞态，每个工作区维护一个 `layout_rev`。窗口提交 `SplitBlock`、`MoveBlock`、`CloseBlockLeaf` 等原子操作。服务端先按 `op_id` 查回同一请求的原结果，再对新请求校验 `expected_layout_rev`。修订相符时，将布局变更、新修订与操作回执作为一次持久化提交，成功后再广播增量并向发起窗口确认。修订过期时返回冲突和当前修订，窗口刷新后由用户决定是否重做。若甲在乙看到变更后、收到自己的回包前断线，即使随后回滚到上一版，甲在回执保留期内重试也能取得首次结果及当时的修订号。
    - **核心定稿验收场景**：窗口甲查看远端主机已暂存的 AST Diff（`core.diff`，承接 `diff_overlay.rs:5814` 的远端索引隔离能力），窗口乙同时编辑同一远端路径且持有未保存草稿（`core.code`，承接 `saving.rs:54` 的 `SaveIdentity { host, path, epoch }`）；当甲移动或关闭其分屏叶子时，乙的编辑会话、草稿与远端保存目标毫发无损，随后正式删除 `8,850 LOC` 的全屏模态 `diff_overlay.rs`。流内或分屏 AST Diff 审批按钮点击时强绑定 `(HostId, base_oid, patch_sha256)`，底层文件一旦变更即拒绝陈旧补丁并要求重新审阅。
 2. **100% 对齐公开 `TSP v1` 规范的三项核心契约**：
    - **`hello.kinds` 节点协商**：将 Lyrel 扩展的 `lyrel.ast_diff` 与 `lyrel.markdown` 放入 `hello` 回复的 **`kinds`** 数组声明（`features` 仅声明 `blobs`、`settle`、`adopt`、`dock`、`flow`、`font` 等行为特性）；生产者遇不支持的 `kind` 自动回退标准节点或 `rows`，未收到 `tsp;r` 先收到 `DA1` 时回退自身 ANSI 渲染。
@@ -170,10 +178,14 @@ flowchart TD
 
 ### 从 `v0.5.x` 切入 Next 的平滑过渡与四阶段硬门禁
 
-- **双轨共存零伤存量**：从 `v0.5.x` 升级至首个 Next 版本时，使用独立本地端点与版本化状态目录（保留 `v0.5.x` 工作区备份以支持随时回滚）；存量正在运行的 `v0.5.x` 会话留在原持有者直至自然退出，新建会话直接进入 Next 三层架构；`UnknownBlock` 跨版本读写保真承诺自首个 Next 版本正式生效。
+- **首个 Next 版本与 `v0.5.x` 共存**。两代使用独立本地端点与版本化状态目录，保留 `v0.5.x` 工作区备份以支持回滚。Next 的「存量会话」入口启动配套旧客户端，由它连接原端点，用户可以继续查看输出和输入命令。旧客户端及其运行文件保留至最后一条存量终端会话自然结束。新建终端直接进入 Next 三层架构。`UnknownBlock` 跨版本读写保真承诺自首个 Next 版本生效。
 - **里程碑 1（端到端权威立柱 + 并行通用 `Block` 破壁）**：
-  - **内核线**：直接以现有 `rio-vt` 在服务端建立唯一权威网格与 `StyleRun` 推送，打通 macOS / Linux / Windows / 跨 SSH 托管远端的 `lyrel-holder`；用持续输出 + 跨切点 `DA1` 查询 + 跨切点 UTF-8 + 尺寸调整的前台任务分别注入**计划升级、越过 `1 MiB` 尾部的强杀崩溃与 `N+1 → N` 版本回滚**，验证原进程存活、旧查询不双答、新查询必单答、旧控制端迟到输入被 `writer_epoch` 拒绝，达标后立即退役 `handoff.rs` 与 GUI 字节回放。
-  - **工作台并行线**：落地 `BlockId` + `(HostId, DocKey)` + 按修订号布局同步，跑通“窗口甲关闭远端 Staged Diff 分屏、窗口乙同文件未保存草稿继续安全保存至远端 Host”端到端用例，提前让用户用上多模态自由分屏并退役 `diff_overlay.rs`。
+  - **建议开发顺序**。先在 `lyrel-wire` 定下终端实例身份、控制权和布局操作的共享契约，再并行打通两条可运行路径。内核线先用一个真实前台程序贯通 Holder、Runtime 和薄客户端，再在同一程序上注入交接故障并扩展到各平台。工作台线先让两个窗口通过同一工作区提交布局操作、查回回执，再把远端 Diff 和编辑草稿接入这条路径。
+  - **内核线**。以现有 `rio-vt` 建立服务端唯一权威网格与 `StyleRun` 推送，打通 macOS / Linux / Windows / 跨 SSH 托管远端的 Holder。在持续输出、跨切点 `DA1` 查询与 UTF-8 字符的前台任务上，分别注入计划升级、越过 `1 MiB` 尾部的 Runtime 强杀及 `N+1 → N` 回滚。核对原进程存活、旧 `writer_epoch` 的迟到输入被拒。`Exact` 接管时由前台程序计数，旧查询累计只收到一次回复，交接期间的新查询也收到一次。`Inexact` 历史重放期间回复计数保持原值。另在两次尺寸变更之间保持输出静默，核对接管后的光标、软换行与历史行和连续运行一致。达标后退役 `handoff.rs` 与 GUI 字节回放。
+  - **Holder 故障隔离验收**。启动甲、乙两个终端，核对它们分别由两个不同的 Holder 进程持有。在第二个窗口也附着甲，核对两个窗口看到同一终端实例及同一 Holder。结束甲的 Holder 后，检查两个窗口对甲报告的状态，并让乙的原前台进程回显一笔新输入。
+  - **多终端计划交接验收**。甲准备就绪、乙耗尽交接额度时，检查两个 `writer_epoch` 均保持原值，旧 Runtime 仍可向两个原进程输入。另在两者就绪并提交切换决定后，选在甲已认领、乙尚未认领时结束协调进程。恢复后检查甲沿用已签发的代次、乙完成认领、两个原进程均能交互，且两个 Holder 均拒绝旧代次的迟到写入。
+  - **工作台并行线**。以 `BlockId`、`(HostId, DocumentKey)` 与布局修订跑通两窗远端用例。甲关闭远端 Staged Diff 分屏后，乙仍可将同文件的草稿保存至原 Host。甲关闭最后一个共享代码分屏后，乙仍可从「已打开文件」完成保存。再让两窗基于同一版本同时保存，核对一次成功、一次版本冲突，以及冲突方保留的草稿内容。达标后退役 `diff_overlay.rs`。
+  - **过渡验收**。从旧版启动一个仍在运行的终端任务，再启动首个 Next。从「存量会话」打开该任务，验证原进程继续输出并接受输入，同时在 Next 端点新建终端。相邻 Next 版本的回滚则以新版已经产生的终端检查点和布局回执为验收输入。
 - **里程碑 2（`lyrel-vt` 净室紧凑换芯与网络流控加固）**：上线净室 `8-byte Cell`、行页压缩、可移交密钥的跨平台加密换出（含 `disk_history = false` 全链路隐私一致性）与同机认证共享内存图像；以双核逐格等价测试与受限链路（并发传大文件 + `60 Hz` 重绘 + 慢观察者接入）下的按键回显 `p95` 及队列峰值作为放行门禁。
 - **里程碑 3（`TSP v1` 全互操作 + 声明式 Luau 壳 + Agent 收件箱编排）**：跑通未经修改的上游 `tern-sdk` 在本机、SSH、Windows `ConPTY`（`OSC 877` + 随包 `conpty.dll`）及非 TSP 终端回退下的完整互操作，交付命令透镜、`layouts/*.json`、`--safe-mode`、双半区沙箱 Luau 与默认收件箱的 `lyrel wait/send` + 双栈 `OSC 7577` + 分权 MCP。
 - **里程碑 4（完全体汇合与旧包清退）**：打通流内交互式 `lyrel.ast_diff` 补丁哈希绑定审批卡、可编程多模态 Block 与多端无缝漫游，完成相邻发布二进制双向兼容门禁后彻底清退全部一代遗留胶水代码。
