@@ -208,14 +208,14 @@ impl NextTerminal {
                 "SSH 连接正在阻止交接",
             ),
             Some(&detail),
-            &crate::ui::confirm_answers(
-                &message("Disconnect and hand over", "断开并交接"),
-                &message("Postpone", "推迟"),
-            ),
+            &[
+                gpui_kit::PromptButton::cancel(&message("Postpone", "推迟")),
+                gpui_kit::PromptButton::ok(&message("Disconnect and hand over", "断开并交接")),
+            ],
             cx,
         );
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(0)) {
+            if matches!(answer.await, Ok(1)) {
                 let _ = view.update(cx, |view, cx| {
                     view.send(Command::DisconnectDraining(terminals), cx);
                 });

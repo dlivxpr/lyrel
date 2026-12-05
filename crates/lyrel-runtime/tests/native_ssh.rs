@@ -398,7 +398,6 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
             .unwrap(),
         ClientResponse::Done
     );
-    second.wait();
     independent
         .request(ClientRequest::Input(b"unaffected-by-disconnect\r".to_vec()))
         .unwrap();
@@ -407,6 +406,7 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
         &format!("reply:{pid_c}:unaffected-by-disconnect"),
     );
     handover(&state);
+    second.wait();
     let mut fourth = LocalRuntime::start(&state);
     let mut current = local_client(&state);
     let mut returning = local_client(&state);

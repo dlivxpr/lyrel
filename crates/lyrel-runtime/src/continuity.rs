@@ -125,7 +125,13 @@ impl Runtime {
             .drain_wire(&record)?
             .context("draining Runtime already disconnected")?;
         wire.send(&ClientRequest::DisconnectDraining { terminals })?;
-        Ok(wire.recv()?)
+        let response = wire.recv()?;
+        if response == ClientResponse::Done {
+            // The old owner confirmed that it closed every approved session.
+            // Retire its descriptor before the caller starts the next handover.
+            std::fs::remove_file(self.root.join(DRAINING_ENDPOINT))?;
+        }
+        Ok(response)
     }
 
     pub(crate) fn disconnect_bare(&self, terminals: Vec<Terminal>) -> Result<ClientResponse> {
