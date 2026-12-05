@@ -1888,11 +1888,16 @@ fn present_next_install(cx: &mut gpui_kit::App, host: HostId) {
         let Some(app) = WindowRegistry::app_for(cx, workspace).and_then(|app| app.upgrade()) else {
             continue;
         };
-        if handle.update(cx, |_, window, cx| {
-            if let Some(pending) = remote_connect::take_next_pending_install(host) {
-                app.update(cx, |app, cx| app.prompt_install_consent(pending, window, cx));
-            }
-        }).is_ok() {
+        if handle
+            .update(cx, |_, window, cx| {
+                if let Some(pending) = remote_connect::take_next_pending_install(host) {
+                    app.update(cx, |app, cx| {
+                        app.prompt_install_consent(pending, window, cx)
+                    });
+                }
+            })
+            .is_ok()
+        {
             break;
         }
     }

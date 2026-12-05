@@ -7,11 +7,11 @@
 use crate::RemoteTerminal;
 use std::sync::{Arc, Mutex};
 
-use lyrel_core::daemon::ssh::{SshConnection, SshManager, sftp::SftpManager};
 use lyrel_core::daemon::protocol::{
-    DaemonMsg, SftpEntry, SftpJobProgress, SftpOp, SftpOpResult, SftpTransferSpec, WorkspaceOp,
-    NativeSshSpec,
+    DaemonMsg, NativeSshSpec, SftpEntry, SftpJobProgress, SftpOp, SftpOpResult, SftpTransferSpec,
+    WorkspaceOp,
 };
+use lyrel_core::daemon::ssh::{SshConnection, SshManager, sftp::SftpManager};
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
 use lyrel_ui_base::route::SftpRoute;
 
@@ -37,7 +37,11 @@ impl From<SftpRoute> for SftpEndpoint {
 
 impl SftpEndpoint {
     pub fn bare(pane: u64, spec: Box<NativeSshSpec>) -> Self {
-        Self::Bare(Arc::new(BareSftp { pane, spec, connection: Mutex::new(None) }))
+        Self::Bare(Arc::new(BareSftp {
+            pane,
+            spec,
+            connection: Mutex::new(None),
+        }))
     }
 
     pub fn connection_key(&self) -> String {
@@ -96,10 +100,15 @@ impl SftpEndpoint {
 impl BareSftp {
     fn connection(&self) -> Result<Arc<SshConnection>, String> {
         let mut connection = self.connection.lock().unwrap();
-        if let Some(active) = connection.as_ref().filter(|connection| connection.is_alive()) {
+        if let Some(active) = connection
+            .as_ref()
+            .filter(|connection| connection.is_alive())
+        {
             return Ok(active.clone());
         }
-        let active = SshManager::global().connect_sftp(&self.spec).map_err(|error| format!("{error:#}"))?;
+        let active = SshManager::global()
+            .connect_sftp(&self.spec)
+            .map_err(|error| format!("{error:#}"))?;
         *connection = Some(active.clone());
         Ok(active)
     }

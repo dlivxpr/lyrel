@@ -254,9 +254,13 @@ impl SshManager {
 
     /// Authenticate a file-only consumer without requesting a shell or accepting prompts.
     pub fn connect_sftp(&self, spec: &NativeSshSpec) -> anyhow::Result<Arc<SshConnection>> {
-        anyhow::ensure!(spec.verify_host_keys, "SFTP requires SSH host key verification");
+        anyhow::ensure!(
+            spec.verify_host_keys,
+            "SFTP requires SSH host key verification"
+        );
         let broker = declining_broker(Arc::new(Mutex::new(None)));
-        self.runtime.block_on(self.open_connection_for(spec, &broker, ConnectionUse::Probe))
+        self.runtime
+            .block_on(self.open_connection_for(spec, &broker, ConnectionUse::Probe))
             .map(|(connection, _)| connection)
     }
 
