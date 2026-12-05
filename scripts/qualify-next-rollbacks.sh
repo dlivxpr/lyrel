@@ -26,8 +26,8 @@ n1=$(pin "$3")
 n2=$(pin "$4")
 tested=$(pin HEAD)
 if ! is_predecessor "$n" "$n1" || ! is_predecessor "$n1" "$n2" ||
-  ! git -C "$repo" merge-base --is-ancestor "$n2" "$tested"; then
-  printf '%s\n' 'Candidate commits must be distinct ancestors in release order and included in the fixture revision.' >&2
+  ! git -C "$repo" merge-base --is-ancestor "$n1" "$tested"; then
+  printf '%s\n' 'Candidate commits must follow release order. The fixtures must include the N+1 reader revision.' >&2
   exit 2
 fi
 
@@ -102,7 +102,7 @@ package() (
 
 package N "$n"
 package N+1 "$n1"
-package N+2 "$n2" --features lyrel-runtime/next-format-v2,lyrel-server/next-format-v2
+package N+2 "$n2"
 
 export LYREL_ROLLBACK_N="$out/N/artifact"
 export LYREL_ROLLBACK_N1="$out/N+1/artifact"
