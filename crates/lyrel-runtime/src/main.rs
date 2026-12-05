@@ -42,6 +42,7 @@ struct Runtime {
 struct View {
     terminal: Terminal,
     viewport: Size,
+    rev: u64,
     previous: Option<(u64, u64, Vec<Row>)>,
 }
 
@@ -174,6 +175,7 @@ impl Runtime {
                 let mut attached = View {
                     terminal,
                     viewport,
+                    rev: 0,
                     previous: None,
                 };
                 let frame = attached.frame(&new.lock().unwrap(), id, 0);
@@ -257,7 +259,10 @@ impl View {
             prior.and_then(|(frame_rev, _, _)| (*frame_rev == requested).then_some(requested));
         let unchanged =
             base_rev.is_some() && prior.is_some_and(|(_, source, _)| *source == terminal.rev);
-        let frame_rev = prior.map_or(1, |(rev, _, _)| rev + u64::from(!unchanged));
+        if !unchanged {
+            self.rev += 1;
+        }
+        let frame_rev = self.rev;
         let screen = Screen {
             terminal: self.terminal,
             process: terminal.process.clone(),

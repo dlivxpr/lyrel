@@ -50,6 +50,7 @@ impl Output {
             initial_size,
             current_size: self.journal.size,
             first_kept: self.journal.first,
+            first_size: Some(self.journal.first_size),
             head: self.journal.head,
         }
     }

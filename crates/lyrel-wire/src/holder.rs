@@ -115,6 +115,8 @@ pub struct Evidence {
     pub initial_size: Size,
     pub current_size: Size,
     pub first_kept: Position,
+    #[serde(default)]
+    pub first_size: Option<Size>,
     pub head: Position,
 }
 

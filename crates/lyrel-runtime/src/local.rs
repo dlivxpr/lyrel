@@ -376,6 +376,14 @@ impl Local {
             if self.entry.terminal != evidence.terminal {
                 bail!("Holder terminal generation changed")
             }
+            if evidence.first_kept.next_needed > evidence.head.next_needed
+                || evidence.first_kept.last_resize > evidence.head.last_resize
+                || self.position.next_needed > evidence.head.next_needed
+                || self.position.last_resize > evidence.head.last_resize
+            {
+                self.degrade("Holder replay evidence is out of order");
+                return Ok(());
+            }
             self.observed_head = evidence.head;
             self.mark_evidence(&evidence);
             let retained = Some(HistoryRange { first: evidence.first_kept.next_needed, end: evidence.head.next_needed });
@@ -385,7 +393,8 @@ impl Local {
             }
             let changed = !events.is_empty();
             for event in events {
-                if !event.advance(&mut self.position.clone()) {
+                let mut next = self.position;
+                if !event.advance(&mut next) || !evidence.head.covers(next) {
                     let reason = match &event {
                         Event::Output { .. } => RecoveryReason::MissingOutput,
                         Event::Resize { .. } => RecoveryReason::MissingResize,
@@ -424,6 +433,17 @@ impl Local {
         Ok(())
     }
 
+    fn degrade(&mut self, reason: &str) {
+        let next = Precision::Inexact {
+            missing: None,
+            reason: reason.into(),
+        };
+        if self.precision != next {
+            self.precision = next;
+            self.rev += 1;
+        }
+    }
+
     fn mark_evidence(&mut self, e: &Evidence) {
         if self.process != e.process {
             self.process = e.process.clone();
@@ -437,7 +457,7 @@ impl Local {
             self.note_issue(if missing.is_some() { RecoveryReason::MissingOutput } else { RecoveryReason::MissingResize }, missing);
             self.archive = None;
             self.pending.clear();
-            self.grid = Grid::new(e.current_size);
+            self.grid = Grid::new(e.first_size.unwrap_or(e.current_size));
             self.resources = Default::default();
             self.position = e.first_kept;
             self.replay_end = Some(e.head.next_needed);
