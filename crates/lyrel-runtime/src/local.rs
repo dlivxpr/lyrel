@@ -55,7 +55,7 @@ impl Local {
         let initial_size = launch.size;
         let mut command = Command::new(holder);
         detach(&mut command)?;
-        let mut process = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting Holder; install lyrel-holder alongside lyrel-runtime, or free a process quota slot")?;
+        let mut process = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting Holder. Check the lyrel-holder installation, available process slots, and host job child-process policy")?;
         let boot = Bootstrap {
             terminal,
             owner,
@@ -401,7 +401,10 @@ fn detach(command: &mut Command) -> Result<()> {
 #[cfg(windows)]
 fn detach(command: &mut Command) -> Result<()> {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess,
     };
@@ -410,14 +413,31 @@ fn detach(command: &mut Command) -> Result<()> {
     if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    command.creation_flags(
-        DETACHED_PROCESS
-            | CREATE_NEW_PROCESS_GROUP
-            | if in_job != 0 {
-                CREATE_BREAKAWAY_FROM_JOB
-            } else {
-                0
-            },
-    );
+    let mut flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if in_job != 0 {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: null selects the calling process's immediate job. The
+        // output buffer matches the selected information class and size.
+        if unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("reading the Windows host job policy");
+        }
+        // Explicit breakaway is rejected by a restrictive job. Ordinary child
+        // creation inherits that job and remains independent of this Runtime
+        // until the host itself closes the job. Silent breakaway needs no flag.
+        if limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0 {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+    }
+    command.creation_flags(flags);
     Ok(())
 }
