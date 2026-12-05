@@ -263,6 +263,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Resolve the system shim while the runner's selected Xcode is still in scope.
+          LYREL_LEGACY_PYTHON="$(command -v python3)"
+          if [[ "$LYREL_LEGACY_PYTHON" == /usr/bin/python3 ]]; then
+            LYREL_LEGACY_PYTHON="$(xcrun --find python3)"
+          fi
+          env -i PATH=/usr/bin:/bin "$LYREL_LEGACY_PYTHON" --version
+          export LYREL_LEGACY_PYTHON
           export LYREL_LEGACY_RELEASES="$RUNNER_TEMP/lyrel-legacy-releases"
           for version in 0.5.0 0.5.2 0.5.4 0.5.6; do
             fixture="$LYREL_LEGACY_RELEASES/v$version"
