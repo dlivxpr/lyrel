@@ -81,17 +81,23 @@ fn managed_document_writer_rejects_losing_baseline_in_both_orders() {
                      bytes: &[u8]| {
             client
                 .call_with_blob(
-                    ControlRequest::WriteDocument {
-                        path: path.to_str().unwrap().into(),
-                        baseline: WriteBaseline::Version(version),
-                    },
+                    ControlRequest::write_document(
+                        path.to_str().unwrap().into(),
+                        WriteBaseline::Version(version),
+                    ),
                     bytes,
                 )
+                .map(|reply| match reply {
+                    ReplyOk::Path(envelope) => {
+                        serde_json::from_str::<DocumentWrite>(&envelope).unwrap()
+                    }
+                    other => panic!("expected a Control v32 result envelope, got {other:?}"),
+                })
                 .unwrap()
         };
         assert!(matches!(
             write(winner, first, mine),
-            ReplyOk::DocumentWrite(DocumentWrite::Saved { .. })
+            DocumentWrite::Saved { .. }
         ));
         std::fs::File::options()
             .write(true)
@@ -101,7 +107,7 @@ fn managed_document_writer_rejects_losing_baseline_in_both_orders() {
             .unwrap();
         assert!(matches!(
             write(loser, second, theirs),
-            ReplyOk::DocumentWrite(DocumentWrite::Conflict { .. })
+            DocumentWrite::Conflict { .. }
         ));
         assert_eq!(std::fs::read(&file).unwrap(), mine);
         assert_eq!(std::fs::read(&alias).unwrap(), mine);
@@ -165,9 +171,9 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
     // committed edit before the originator's transport is shut down.
     gate.store(true, std::sync::atomic::Ordering::Release);
     let id = uuid::Uuid::new_v4();
-    let change = ControlRequest::WorkbenchChange {
+    let change = ControlRequest::workbench_change(
         workspace,
-        change: WorkbenchLayoutChange {
+        WorkbenchLayoutChange {
             op_id: uuid::Uuid::new_v4(),
             expected_layout_rev: 0,
             operation: WorkbenchLayoutOp::Split {
@@ -179,7 +185,7 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
             },
             mandatory: vec![],
         },
-    };
+    );
     ControlClientMsg::Request {
         req_id: 1,
         req: change.clone(),
@@ -194,7 +200,7 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
     let ControlReply::Ok(ReplyOk::Path(snapshot)) = call(
         &mut observer,
         1,
-        ControlRequest::WorkbenchLayout { workspace },
+        ControlRequest::workbench_layout(workspace),
     ) else {
         panic!("expected a snapshot")
     };
@@ -219,11 +225,9 @@ fn layout_receipts_replay_after_observer_sees_commit_and_origin_disconnects() {
             revision: 1
         }
     );
-    let ControlReply::Ok(ReplyOk::Path(snapshot)) = call(
-        &mut resumed,
-        3,
-        ControlRequest::WorkbenchLayout { workspace },
-    ) else {
+    let ControlReply::Ok(ReplyOk::Path(snapshot)) =
+        call(&mut resumed, 3, ControlRequest::workbench_layout(workspace))
+    else {
         panic!("expected a snapshot")
     };
     let snapshot: WorkbenchLayoutSnapshot = serde_json::from_str(&snapshot).unwrap();

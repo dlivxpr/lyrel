@@ -528,8 +528,7 @@ fn claim_blocking(client: &ControlClient, ws: WorkspaceId, claim: Claim) -> Clai
         // and harmless: that client is told it was taken over, and keeps its
         // Take Back.
         let me = crate::ui::remote_connect::client_hostname();
-        if let Ok(ReplyOk::WorkspaceTree(tree)) =
-            client.call(ControlRequest::WorkspaceTree { workspace: ws })
+        if let Ok(ReplyOk::WorkspaceTree(tree)) = client.call(ControlRequest::workspace_tree(ws))
             && let Some(holder) = tree.attachment
             && !holder.hostname.is_empty()
             && holder.hostname != me

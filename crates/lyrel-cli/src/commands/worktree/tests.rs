@@ -247,7 +247,12 @@ fn worktree_with_machine_flag_operates_via_remote_control_host() {
                 },
                 ControlClientMsg::RequestBlob {
                     req_id,
-                    req: ControlRequest::WriteFile { path },
+                    req:
+                        ControlRequest::WriteFile(
+                            lyrel_protocol::daemon::control::FileWriteTarget::Unconditional {
+                                path,
+                            },
+                        ),
                     blob,
                 } => {
                     let reply = match local.write_file(Path::new(&path), &blob) {

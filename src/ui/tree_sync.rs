@@ -980,9 +980,7 @@ fn pull_or_create(
     machine_ws: WorkspaceId,
     fresh: String,
 ) -> io::Result<(WsMirror, Option<String>, Arrival)> {
-    match client.call(ControlRequest::WorkspaceTree {
-        workspace: machine_ws,
-    }) {
+    match client.call(ControlRequest::workspace_tree(machine_ws)) {
         // The tree answered, so nothing was created here — this window walked
         // into a workspace that was already on the machine.
         Ok(ReplyOk::WorkspaceTree(ws)) => Ok(primed(*ws, Arrival::Adopted)),

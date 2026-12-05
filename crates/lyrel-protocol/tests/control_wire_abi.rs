@@ -60,3 +60,80 @@ fn control_wire_variants_match_versioned_snapshot() {
          After bumping it, record the new snapshot:\n{actual}",
     );
 }
+
+#[test]
+fn workbench_extensions_preserve_legacy_decoding_and_fail_closed_for_writes() {
+    use lyrel_protocol::host::WriteBaseline;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyRequest {
+        WriteFile { path: String },
+        WorkspaceTree { workspace: uuid::Uuid },
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyReply {
+        Path(String),
+    }
+
+    let path = "/a.txt";
+    let write = ControlRequest::write_file(path.into());
+    let legacy_bytes = br#"{"write_file":{"path":"/a.txt"}}"#;
+    assert_eq!(serde_json::to_vec(&write).unwrap(), legacy_bytes);
+    assert_eq!(
+        serde_json::from_slice::<ControlRequest>(legacy_bytes).unwrap(),
+        write
+    );
+    assert_eq!(
+        serde_json::from_slice::<LegacyRequest>(legacy_bytes).unwrap(),
+        LegacyRequest::WriteFile { path: path.into() }
+    );
+
+    let conditional = ControlRequest::write_document(path.into(), WriteBaseline::Missing);
+    let encoded = serde_json::to_vec(&conditional).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ControlRequest>(&encoded).unwrap(),
+        conditional
+    );
+    assert!(
+        serde_json::from_slice::<LegacyRequest>(&encoded)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `path`")
+    );
+
+    let workspace = uuid::Uuid::nil();
+    let id = workspace.to_string().parse().unwrap();
+    let tree = ControlRequest::workspace_tree(id);
+    let legacy_bytes = format!(r#"{{"workspace_tree":{{"workspace":"{workspace}"}}}}"#);
+    assert_eq!(serde_json::to_vec(&tree).unwrap(), legacy_bytes.as_bytes());
+    assert_eq!(
+        serde_json::from_str::<ControlRequest>(&legacy_bytes).unwrap(),
+        tree
+    );
+
+    let layout = ControlRequest::workbench_layout(id);
+    let encoded = serde_json::to_vec(&layout).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<LegacyRequest>(&encoded).unwrap(),
+        LegacyRequest::WorkspaceTree { workspace }
+    );
+    assert_eq!(
+        serde_json::from_slice::<ControlRequest>(&encoded).unwrap(),
+        layout
+    );
+
+    let receipt = lyrel_protocol::core::machine::workbench::WorkbenchReceipt {
+        result: lyrel_protocol::core::machine::workbench::WorkbenchResult::Applied,
+        revision: 3,
+    };
+    let receipt = serde_json::to_string(&receipt).unwrap();
+    let encoded = serde_json::to_vec(&ReplyOk::Path(receipt.clone())).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<LegacyReply>(&encoded).unwrap(),
+        LegacyReply::Path(receipt)
+    );
+}

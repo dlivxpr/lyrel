@@ -40,8 +40,7 @@ pub(crate) fn snapshot(
     client: &ControlClient,
     workspace: WorkspaceId,
 ) -> io::Result<WorkbenchLayoutSnapshot> {
-    let ReplyOk::Path(envelope) = client.call(ControlRequest::WorkbenchLayout { workspace })?
-    else {
+    let ReplyOk::Path(envelope) = client.call(ControlRequest::workbench_layout(workspace))? else {
         return Err(io::Error::other(
             "the workspace did not return a layout snapshot",
         ));
@@ -67,7 +66,7 @@ pub(crate) fn submit(
     change: WorkbenchLayoutChange,
 ) -> io::Result<u64> {
     let ReplyOk::Path(envelope) =
-        client.call(ControlRequest::WorkbenchChange { workspace, change })?
+        client.call(ControlRequest::workbench_change(workspace, change))?
     else {
         return Err(io::Error::other(
             "the workspace did not return a layout receipt",
