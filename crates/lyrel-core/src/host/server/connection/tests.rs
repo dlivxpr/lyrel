@@ -24,6 +24,102 @@ fn tcp_peer(services: Services) -> (TcpStream, std::thread::JoinHandle<io::Resul
     (peer, served)
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a v0.5.6 release client built independently of this checkout"]
+fn preceding_release_tab_edit_preserves_opaque_workbench_block() {
+    use crate::core::machine::workbench::{
+        WorkbenchBlock, WorkbenchLayoutChange, WorkbenchLayoutOp, WorkbenchResult,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let binary = std::env::var_os("LYREL_TEST_PREVIOUS_CLIENT").expect("v0.5.6 client path");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.json");
+    let socket = dir.path().join("control.sock");
+    let store = MachineStore::open(&path);
+    let workspace = store.workspace_create(None, None, None).unwrap().id;
+    let tab = store
+        .tab_create(workspace, None, machine::PaneSeed::bare(1), None, None)
+        .unwrap()
+        .id;
+    let id = uuid::Uuid::new_v4();
+    let block = WorkbenchBlock::new(
+        "future-card".into(),
+        "{ \"arbitrary\": [null, 8, \"opaque\"] }".into(),
+    );
+    let receipt = store
+        .change_workbench_layout(
+            workspace,
+            "seed",
+            WorkbenchLayoutChange {
+                op_id: uuid::Uuid::new_v4(),
+                expected_layout_rev: 0,
+                operation: WorkbenchLayoutOp::Split {
+                    anchor: None,
+                    id,
+                    block: block.clone(),
+                    axis: machine::Axis::Horizontal,
+                    first: false,
+                },
+                mandatory: vec![],
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt.result, WorkbenchResult::Applied);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let services = Services::with_machine(Arc::clone(&store));
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((peer, _)) => {
+                    peer.set_nonblocking(false).unwrap();
+                    return serve_with(peer, LocalHost::new(), services);
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    let output = std::process::Command::new(binary)
+        .env("LYREL_CONTROL_SOCK", &socket)
+        .env("LYREL_CONFIG_DIR", dir.path())
+        .env_remove("LYREL_PANE")
+        .env_remove("LYREL_WS")
+        .args([
+            "tab",
+            "rename",
+            &tab.to_string(),
+            "renamed by the older client",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap().unwrap();
+    store.flush();
+    drop(store);
+    let store = MachineStore::open(&path);
+    assert_eq!(
+        store.workspace(workspace).unwrap().tabs[0].name.as_deref(),
+        Some("renamed by the older client")
+    );
+    let layout = store.workbench_layout(workspace).unwrap().layout;
+    assert_eq!(layout.root.unwrap().pane_ids(), [id]);
+    assert_eq!(layout.blocks[&id], block);
+}
+
 struct GatedWriter<W> {
     write: W,
     closed: Arc<std::sync::atomic::AtomicBool>,
