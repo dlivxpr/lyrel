@@ -31,6 +31,7 @@ $ServerAsset = @{
     'x86_64' = 'lyrel-server-linux-x86_64-musl'
 }[$Arch]
 if (-not $ServerAsset) { throw "unsupported Windows package architecture: $Arch" }
+$nextTools = @('server/next/lyrel-runtime.exe', 'server/next/lyrel-holder.exe')
 $ExpectedMachine = @{ 'x86_64' = 0x8664 }[$Arch]
 # The PE fixed-version resource carries only numeric components, so the updater
 # compares the release version's numeric core against it. Keep the same split.
@@ -254,7 +255,7 @@ if (-not (Test-Path -LiteralPath $Zip)) {
         # `verify_portable_payload`: every required member, then the marker
         # content, then the complete version of both executables.
         foreach ($required in @('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe',
-                                '.lyrel-portable', 'LICENSE.txt', 'README.md', "server/$ServerAsset")) {
+                                '.lyrel-portable', 'LICENSE.txt', 'README.md', "server/$ServerAsset") + $nextTools) {
             if (-not (Test-Path -LiteralPath (Join-Path $unzipped $required) -PathType Leaf)) {
                 Fail "the portable archive is missing the required file $required"
             }
@@ -276,7 +277,7 @@ if (-not (Test-Path -LiteralPath $Zip)) {
         Assert-BinaryVersion (Join-Path $unzipped 'lyrel-updater.exe') 'the portable lyrel-updater.exe'
         Assert-ProductMetadata (Join-Path $unzipped 'lyrel-app.exe') 'the portable lyrel-app.exe'
         Assert-ProductMetadata (Join-Path $unzipped 'lyrel-updater.exe') 'the portable lyrel-updater.exe'
-        foreach ($binary in 'lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') {
+        foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $nextTools)) {
             Assert-BinaryArchitecture (Join-Path $unzipped $binary) "the portable $binary"
         }
         Assert-ConptyPair $unzipped 'the portable archive'
@@ -309,7 +310,7 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
         Fail "the Inno payload carries the portable marker, which would misroute the updater"
     }
     foreach ($required in @('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe',
-                            'LICENSE.txt', 'README.md', "server/$ServerAsset")) {
+                            'LICENSE.txt', 'README.md', "server/$ServerAsset") + $nextTools) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $required) -PathType Leaf)) {
             Fail "the Inno payload is missing the required file $required"
         }
@@ -321,7 +322,7 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
     Assert-BinaryVersion (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-app.exe') 'the installed lyrel-app.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
-    foreach ($binary in 'lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') {
+    foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $nextTools)) {
         Assert-BinaryArchitecture (Join-Path $Stage $binary) "the installed $binary"
     }
     Assert-ConptyPair $Stage 'the Inno payload'

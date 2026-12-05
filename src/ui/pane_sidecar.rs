@@ -48,6 +48,7 @@ pub(crate) fn scoped_pane(slot: &PaneSlot, cx: &App) -> Option<ScopedPane> {
                 ScopedPane::client_local(pane)
             })
         }
+        PaneSlot::Next(_) => None,
     }
 }
 

@@ -2357,6 +2357,7 @@ impl LyrelApp {
             tab.pane.leaves().into_iter().find(|slot| match slot {
                 PaneSlot::Ready(view) => view.read(cx).pane_id == pane_id,
                 PaneSlot::Connecting(pending) => pending.read(cx).restore_pane() == Some(pane_id),
+                PaneSlot::Next(_) => false,
             })
         });
         if let Some(slot) = target {
@@ -2417,6 +2418,7 @@ impl LyrelApp {
                 }
                 PaneSlot::Ready(view) => Some(view.read(cx).pane_id),
                 PaneSlot::Connecting(pending) => pending.read(cx).restore_pane(),
+                PaneSlot::Next(_) => None,
             };
             if let Some(id) = id {
                 existing.insert(id, slot);

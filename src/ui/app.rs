@@ -45,6 +45,7 @@ mod editor_panel;
 mod editor_render;
 mod file_tree_bridge;
 mod initialization;
+mod next_terminal_binding;
 mod pane_binding;
 pub(crate) use pane_binding::PendingTerminalRequest;
 mod settings_bridge;
@@ -2329,7 +2330,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.new_tab_slot(cwd, shell, window, cx);
+        if !self.open_next_terminal(cwd.as_deref(), shell.as_ref(), window, cx) {
+            self.new_tab_slot(cwd, shell, window, cx);
+        }
     }
 
     /// [`Self::new_tab_with_cwd`], answering with the pane it opened — `None`
@@ -2384,6 +2387,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_next_bare_terminal(&spec, remote_start_dir.as_deref(), window, cx) {
+            return;
+        }
         let view = Self::new_terminal_native(
             self.font_size,
             self.workspace,
@@ -2822,27 +2828,30 @@ impl LyrelApp {
         let cards = tab
             .into_iter()
             .flat_map(|tab| tab.parked_slots(cx))
-            .map(|slot| match &slot {
-                PaneSlot::Ready(view) => {
-                    let view = view.read(cx);
-                    let cwd = view
-                        .cwd()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_default();
-                    let title = Self::parked_pane_title(view, &cwd);
-                    let card = ParkedCard::new(
-                        slot.entity_id().as_u64(),
-                        title,
-                        cwd,
-                        !view.terminal.exited,
-                    );
-                    if view.ssh_disconnected() && !view.terminal.exited {
-                        card.with_status(t(L10nKey::SwitcherStatusNotConnected))
-                    } else {
-                        card
+            .filter_map(|slot| {
+                Some(match &slot {
+                    PaneSlot::Ready(view) => {
+                        let view = view.read(cx);
+                        let cwd = view
+                            .cwd()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default();
+                        let title = Self::parked_pane_title(view, &cwd);
+                        let card = ParkedCard::new(
+                            slot.entity_id().as_u64(),
+                            title,
+                            cwd,
+                            !view.terminal.exited,
+                        );
+                        if view.ssh_disconnected() && !view.terminal.exited {
+                            card.with_status(t(L10nKey::SwitcherStatusNotConnected))
+                        } else {
+                            card
+                        }
                     }
-                }
-                PaneSlot::Connecting(pending) => pending.read(cx).parked_card(slot.entity_id()),
+                    PaneSlot::Connecting(pending) => pending.read(cx).parked_card(slot.entity_id()),
+                    PaneSlot::Next(_) => return None,
+                })
             })
             .collect();
         let tab_id = tab.map(|tab| tab.id());
@@ -3059,6 +3068,7 @@ impl LyrelApp {
             PaneSlot::Connecting(_) => {
                 tab.set_pending_pip(new.entity_id());
             }
+            PaneSlot::Next(_) => return,
         }
         self.maximized = None;
         self.pane_drag.borrow_mut().take();
@@ -4428,6 +4438,21 @@ impl LyrelApp {
             self.ask_before_closing(CloseTarget::Tab(id), reason, window, cx);
             return;
         }
+        let next = self.tabs[index]
+            .pane
+            .leaves()
+            .into_iter()
+            .filter_map(|slot| match slot {
+                PaneSlot::Next(view) => Some(view),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if next
+            .iter()
+            .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
+        {
+            return;
+        }
         self.maximized = None;
         for leaf in self.tabs[index].pane.terminals() {
             self.program_attention
@@ -4436,6 +4461,11 @@ impl LyrelApp {
         let closing = self.tabs[index].id();
         self.editor_close_tab_files(index, cx);
         self.editor_forget_tab(closing, cx);
+        for view in &next {
+            if let Some(terminal) = view.read(cx).identity() {
+                self.close_next_terminal(terminal, window, cx);
+            }
+        }
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
         let leaves: Vec<(u64, lyrel_ui_base::route::PaneRoute, bool)> = self.tabs[index]
@@ -4472,7 +4502,7 @@ impl LyrelApp {
                 pending,
             };
             crate::ui::tree_sync::retire_tab(cx, self.workspace, retiring);
-        } else if !mode.terminate_now() {
+        } else if !mode.terminate_now() && next.is_empty() {
             self.session.remember_close(snapshot.clone());
         }
         for (pane, route) in match remembered {

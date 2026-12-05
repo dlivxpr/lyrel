@@ -35,6 +35,7 @@ pub(crate) mod host_metrics;
 pub(crate) mod ime;
 pub mod keymap;
 pub(crate) mod legacy_sessions;
+mod next_terminal;
 pub mod local_link;
 pub(crate) mod lyrel_usage;
 pub mod machine_mirror;

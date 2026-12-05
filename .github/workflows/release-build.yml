@@ -91,6 +91,8 @@ jobs:
             target/x86_64-pc-windows-msvc/release/lyrel-app.exe \
             target/x86_64-pc-windows-msvc/release/lyrel.exe \
             target/x86_64-pc-windows-msvc/release/lyrel-updater.exe \
+            target/x86_64-pc-windows-msvc/release/lyrel-runtime.exe \
+            target/x86_64-pc-windows-msvc/release/lyrel-holder.exe \
             Cargo.toml LICENSE README.md assets/completions \
             assets/windows/conpty/manifest.json .conpty/x64/conpty.dll \
             .conpty/x64/OpenConsole.exe .conpty/LICENSE-ConPTY.txt
@@ -144,6 +146,8 @@ jobs:
             target/aarch64-apple-darwin/release/lyrel-app \
             target/aarch64-apple-darwin/release/lyrel \
             target/aarch64-apple-darwin/release/lyrel-updater \
+            target/aarch64-apple-darwin/release/lyrel-runtime \
+            target/aarch64-apple-darwin/release/lyrel-holder \
             Cargo.toml LICENSE README.md assets/completions assets/lyrel.icns
 
       - uses: actions/upload-artifact@v7

@@ -115,7 +115,7 @@ impl LyrelApp {
                     title
                 }
             }
-            PaneSlot::Connecting(_) => "Terminal".to_owned(),
+            PaneSlot::Connecting(_) | PaneSlot::Next(_) => "Terminal".to_owned(),
         }
     }
 

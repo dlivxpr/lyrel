@@ -76,6 +76,12 @@ if (-not (Test-Path -LiteralPath $ServerSrc -PathType Leaf)) {
 }
 New-Item -ItemType Directory -Force -Path "$Stage/server" | Out-Null
 Copy-Item $ServerSrc "$Stage/server/$ServerAsset"
+# Keep the helpers under the existing managed server tree. The preceding
+# portable updater already recognizes that root.
+New-Item -ItemType Directory -Force -Path "$Stage/server/next" | Out-Null
+foreach ($Helper in 'lyrel-runtime.exe', 'lyrel-holder.exe') {
+    Copy-Item "target/$Target/release/$Helper" "$Stage/server/next/$Helper"
+}
 Write-Host "OK bundled $ServerAsset"
 
 # The marker tells the in-app updater which of the two Windows layouts it is

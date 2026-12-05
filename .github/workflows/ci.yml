@@ -329,7 +329,9 @@ jobs:
             "target/${{ matrix.target }}/debug/lyrel-app.exe" `
             "target/${{ matrix.target }}/debug/lyrel.exe" `
             "target/${{ matrix.target }}/debug/lyrel-server.exe" `
-            "target/${{ matrix.target }}/debug/lyrel-updater.exe"
+            "target/${{ matrix.target }}/debug/lyrel-updater.exe" `
+            "target/${{ matrix.target }}/debug/lyrel-runtime.exe" `
+            "target/${{ matrix.target }}/debug/lyrel-holder.exe"
 
       # 统一单次编译桌面受影响测试图（PR 按 Crate DAG 收敛，main/manifest 变更跑全量 --workspace），
       # 合并原先拆分的 --lib / --lib --bins --tests 两轮编译，消除重复调度。
