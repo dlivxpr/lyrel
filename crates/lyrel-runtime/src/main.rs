@@ -1,0 +1,525 @@
+mod grid;
+mod local;
+mod resources;
+mod resume;
+mod store;
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use local::Local;
+use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
+use lyrel_wire::io::{ENDPOINT, Endpoint, PUBLIC};
+use lyrel_wire::terminal::{
+    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, Row, STATE_VERSION,
+    Screen, Size, Terminal,
+};
+use store::{CATALOG, Catalog};
+use uuid::Uuid;
+
+struct Runtime {
+    root: PathBuf,
+    holder: PathBuf,
+    limit: usize,
+    retained_bytes: usize,
+    catalog: Mutex<Catalog>,
+    terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
+    stopping: AtomicBool,
+    clients: AtomicUsize,
+    transferred: AtomicBool,
+}
+
+struct View {
+    terminal: Terminal,
+    viewport: Size,
+    previous: Option<(u64, u64, Vec<Row>)>,
+}
+
+impl Runtime {
+    fn error(code: &str, message: impl Into<String>) -> ClientResponse {
+        ClientResponse::Error {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    fn open(&self, launch: Launch) -> Result<Terminal> {
+        if !launch.size.valid()
+            || launch.argv.is_empty()
+            || launch.argv.iter().any(|arg| arg.contains('\0'))
+            || launch.cwd.as_ref().is_some_and(|s| s.contains('\0'))
+        {
+            bail!("invalid size or foreground command")
+        }
+        let mut catalog = self.catalog.lock().unwrap();
+        if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+            bail!("Runtime is transferring ownership")
+        }
+        let active = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|terminal| matches!(terminal.lock().unwrap().process, Process::Running { .. }))
+            .count();
+        if active >= self.limit {
+            bail!(
+                "Holder quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime."
+            )
+        }
+        let terminal = Local::spawn(
+            &self.root,
+            self.holder.clone(),
+            catalog.owner,
+            launch,
+            self.retained_bytes,
+        )?;
+        let id = terminal.entry.terminal;
+        let terminal = Arc::new(Mutex::new(terminal));
+        if let Err(error) = track(&terminal) {
+            let _ = terminal.lock().unwrap().close();
+            return Err(error);
+        }
+        catalog.entries.push(terminal.lock().unwrap().entry.clone());
+        if let Err(error) = store::write(&self.root, CATALOG, &*catalog) {
+            catalog.entries.pop();
+            let _ = terminal.lock().unwrap().close();
+            return Err(error);
+        }
+        self.terminals.lock().unwrap().insert(id, terminal);
+        Ok(id)
+    }
+
+    fn handover(&self) -> Result<Uuid> {
+        let catalog = self.catalog.lock().unwrap();
+        if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+            bail!("a Runtime transfer is already committed")
+        }
+        let participants = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let source = catalog.owner;
+        let target = Uuid::new_v4();
+        let mut prepared = Vec::new();
+        let result = (|| {
+            for handle in participants {
+                let mut terminal = handle.lock().unwrap();
+                if matches!(terminal.process, Process::HolderLost { .. }) {
+                    continue;
+                }
+                let writer = terminal.writer;
+                match terminal
+                    .rpc(Request::Prepare { writer, target })
+                    .with_context(|| format!("preparing terminal {}", terminal.entry.terminal.id))?
+                {
+                    Response::Prepared => {
+                        prepared.push((Arc::clone(&handle), terminal.entry.terminal))
+                    }
+                    _ => bail!("invalid Holder preparation response"),
+                }
+            }
+            let decision = Decision {
+                version: STATE_VERSION,
+                source,
+                target,
+                terminals: prepared.iter().map(|(_, id)| *id).collect(),
+            };
+            store::write(&self.root, TRANSFER_FILE, &decision)
+        })();
+        if let Err(error) = result {
+            for (handle, _) in prepared {
+                let mut terminal = handle.lock().unwrap();
+                let writer = terminal.writer;
+                let _ = terminal.rpc(Request::Abort { writer, target });
+            }
+            return Err(error);
+        }
+        self.transferred.store(true, Ordering::Release);
+        Ok(target)
+    }
+
+    fn terminal(&self, terminal: Terminal) -> Result<Arc<Mutex<Local>>> {
+        self.terminals
+            .lock()
+            .unwrap()
+            .get(&terminal)
+            .cloned()
+            .context("unknown terminal instance or generation")
+    }
+
+    fn handle(
+        &self,
+        id: Uuid,
+        view: &mut Option<View>,
+        request: ClientRequest,
+    ) -> Result<ClientResponse> {
+        if self.transferred.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+            bail!("Runtime unavailable while transferring ownership")
+        }
+        match request {
+            ClientRequest::List => {
+                return Ok(ClientResponse::Listed(
+                    self.terminals.lock().unwrap().keys().copied().collect(),
+                ));
+            }
+            ClientRequest::Open(launch) => {
+                return Ok(match self.open(launch) {
+                    Ok(id) => ClientResponse::Opened(id),
+                    Err(error) => Self::error("TerminalCreationFailed", format!("{error:#}")),
+                });
+            }
+            ClientRequest::Handover => {
+                return self
+                    .handover()
+                    .map(|target| ClientResponse::Transferred { target });
+            }
+            ClientRequest::Shutdown => {
+                let _catalog = self.catalog.lock().unwrap();
+                let terminals = self
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for handle in terminals {
+                    let mut terminal = handle.lock().unwrap();
+                    if !matches!(terminal.process, Process::HolderLost { .. }) {
+                        let _ = terminal.close();
+                    }
+                }
+                return Ok(ClientResponse::Done);
+            }
+            ClientRequest::Attach { terminal, viewport } => {
+                if !viewport.valid() {
+                    bail!("invalid observer viewport size")
+                }
+                let new = self.terminal(terminal)?;
+                self.release(id, view.as_ref());
+                let mut attached = View {
+                    terminal,
+                    viewport,
+                    previous: None,
+                };
+                let frame = attached.frame(&new.lock().unwrap(), id, 0);
+                *view = Some(attached);
+                return Ok(ClientResponse::Frame(frame));
+            }
+            _ => {}
+        }
+        let attached = view.as_mut().context("attach to a terminal first")?;
+        let handle = self.terminal(attached.terminal)?;
+        let mut terminal = handle.lock().unwrap();
+        let writer = terminal.writer;
+        let controller = terminal.controller == Some(id);
+        match request {
+            ClientRequest::Update { base_rev } => Ok(ClientResponse::Frame(
+                attached.frame(&terminal, id, base_rev),
+            )),
+            ClientRequest::History { before, limit } => Ok(ClientResponse::History {
+                available: terminal.grid.history(),
+                rows: terminal.grid.page(before, limit),
+            }),
+            ClientRequest::TakeControl => {
+                if !matches!(terminal.process, Process::Running { .. }) {
+                    bail!("original foreground process is unavailable")
+                }
+                terminal.controller = Some(id);
+                terminal.rev += 1;
+                Ok(ClientResponse::Done)
+            }
+            ClientRequest::Resize(size) => {
+                if !size.valid() {
+                    bail!("invalid terminal viewport size")
+                }
+                if controller {
+                    terminal.rpc(Request::Resize { writer, size })?;
+                    terminal.sync()?;
+                }
+                attached.viewport = size;
+                attached.previous = None;
+                Ok(ClientResponse::Done)
+            }
+            ClientRequest::Input(bytes) if controller => {
+                written(terminal.rpc(Request::Input { writer, bytes })?)
+            }
+            ClientRequest::Interrupt if controller => {
+                written(terminal.rpc(Request::Interrupt { writer })?)
+            }
+            ClientRequest::Close if controller => {
+                terminal.close()?;
+                terminal.lost();
+                Ok(ClientResponse::Done)
+            }
+            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => {
+                Ok(Self::error(
+                    "ReadOnly",
+                    "take control before sending terminal input, signals, or closing the terminal",
+                ))
+            }
+            _ => unreachable!("handled connection requests"),
+        }
+    }
+
+    fn release(&self, client: Uuid, view: Option<&View>) {
+        if let Some(view) = view
+            && let Ok(handle) = self.terminal(view.terminal)
+        {
+            let mut terminal = handle.lock().unwrap();
+            if terminal.controller == Some(client) {
+                terminal.controller = None;
+                terminal.rev += 1;
+            }
+        }
+    }
+}
+
+impl View {
+    fn frame(&mut self, terminal: &Local, id: Uuid, requested: u64) -> Frame {
+        let prior = self.previous.as_ref();
+        let base_rev =
+            prior.and_then(|(frame_rev, _, _)| (*frame_rev == requested).then_some(requested));
+        let unchanged =
+            base_rev.is_some() && prior.is_some_and(|(_, source, _)| *source == terminal.rev);
+        let frame_rev = prior.map_or(1, |(rev, _, _)| rev + u64::from(!unchanged));
+        let screen = Screen {
+            terminal: self.terminal,
+            process: terminal.process.clone(),
+            precision: terminal.precision.clone(),
+            history: terminal.grid.history(),
+            controlling: terminal.controller == Some(id),
+            rev: frame_rev,
+            geometry_rev: terminal.position.last_resize,
+            size: terminal.grid.size,
+            viewport: self.viewport,
+            cursor: terminal.grid.cursor(self.viewport),
+            modes: terminal.grid.modes(),
+            resume_verified: terminal
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.verified),
+        };
+        if unchanged {
+            return Frame {
+                screen,
+                base_rev,
+                rows: Vec::new(),
+            };
+        }
+        let viewport = terminal.grid.rows(self.viewport);
+        let rows = if let (Some(_), Some((_, _, previous))) = (base_rev, prior) {
+            viewport
+                .iter()
+                .filter(|row| previous.get(usize::from(row.index)) != Some(row))
+                .cloned()
+                .collect()
+        } else {
+            viewport.clone()
+        };
+        // A smaller authoritative geometry needs a full reset to discard old rows.
+        let (base_rev, rows) = if base_rev.is_some()
+            && prior.is_some_and(|(_, _, previous)| previous.len() != viewport.len())
+        {
+            (None, viewport.clone())
+        } else {
+            (base_rev, rows)
+        };
+        self.previous = Some((frame_rev, terminal.rev, viewport));
+        Frame {
+            screen,
+            base_rev,
+            rows,
+        }
+    }
+}
+
+fn written(response: Response) -> Result<ClientResponse> {
+    let Response::Written(outcome) = response else {
+        bail!("invalid Holder write result")
+    };
+    Ok(ClientResponse::Written(outcome))
+}
+
+fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
+    let id = Uuid::new_v4();
+    let mut view = None;
+    let serve = || -> Result<()> {
+        let mut wire = endpoint.accept(stream, CLIENT_VERSION, PUBLIC)?;
+        wire.idle_read()?;
+        loop {
+            let request = wire.recv::<ClientRequest>()?;
+            let shutdown = matches!(request, ClientRequest::Shutdown);
+            let response = runtime
+                .handle(id, &mut view, request)
+                .unwrap_or_else(|error| {
+                    Runtime::error("TerminalOperationFailed", format!("{error:#}"))
+                });
+            let stop = matches!(response, ClientResponse::Transferred { .. })
+                || shutdown && matches!(response, ClientResponse::Done);
+            let result = wire.send(&response);
+            if stop {
+                runtime.stopping.store(true, Ordering::Release);
+            }
+            result?;
+            if stop {
+                return Ok(());
+            }
+        }
+    };
+    let _ = (serve)();
+    runtime.release(id, view.as_ref());
+    runtime.clients.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(
+        args.next()
+            .context("usage: lyrel-runtime STATE_DIR [HOLDER_BINARY]")?,
+    );
+    if root == std::path::Path::new("--help") {
+        println!("Usage: lyrel-runtime STATE_DIR [HOLDER_BINARY]");
+        return Ok(());
+    }
+    let holder = args.next().map(PathBuf::from).unwrap_or(
+        std::env::current_exe()?
+            .with_file_name(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)),
+    );
+    let _lock = store::lock(&root)?;
+    let root = root.canonicalize()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let endpoint = Endpoint::new(listener.local_addr()?);
+    let mut catalog = Catalog::load(&root)?;
+    let decision = store::read::<Decision>(&root, TRANSFER_FILE)?;
+    if let Some(decision) = &decision
+        && (decision.version != STATE_VERSION
+            || catalog.owner != decision.source && catalog.owner != decision.target)
+    {
+        bail!("terminal transfer decision does not match the catalog owner")
+    }
+    let owner = decision
+        .as_ref()
+        .map_or(catalog.owner, |decision| decision.target);
+    let mut terminals = HashMap::new();
+    for entry in &catalog.entries {
+        let mut terminal = Local::new(entry.clone(), owner);
+        let claim = decision
+            .as_ref()
+            .filter(|decision| decision.terminals.contains(&entry.terminal));
+        if let Some(decision) = claim {
+            terminal.adopt(Request::Claim {
+                source: decision.source,
+                target: decision.target,
+            })?;
+            terminal.catch_up()?;
+        } else if terminal.adopt(Request::Owner { owner }).is_ok() {
+            terminal.catch_up()?;
+        }
+        terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
+    }
+    catalog.owner = owner;
+    store::write(&root, CATALOG, &catalog)?;
+    if let Some(decision) = &decision {
+        for id in &decision.terminals {
+            if let Some(handle) = terminals.get(id) {
+                let mut terminal = handle.lock().unwrap();
+                let writer = terminal.writer;
+                terminal.rpc(Request::CaughtUp { writer })?;
+            }
+        }
+    }
+    if decision.is_some() {
+        std::fs::remove_file(root.join(TRANSFER_FILE))?;
+    }
+    let limit = env_limit("LYREL_NEXT_HOLDER_LIMIT", 32, 1..=128)?;
+    let retained_bytes = env_limit(
+        "LYREL_NEXT_EVENT_BYTES",
+        16 * 1024 * 1024,
+        8192..=64 * 1024 * 1024,
+    )?;
+    let runtime = Arc::new(Runtime {
+        root,
+        holder,
+        limit,
+        retained_bytes,
+        catalog: Mutex::new(catalog),
+        terminals: Mutex::new(terminals),
+        stopping: AtomicBool::new(false),
+        transferred: AtomicBool::new(false),
+        clients: AtomicUsize::new(0),
+    });
+    for terminal in runtime.terminals.lock().unwrap().values() {
+        track(terminal)?;
+    }
+    store::write(&runtime.root, ENDPOINT, &endpoint)?;
+    while !runtime.stopping.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) if runtime.clients.load(Ordering::Acquire) < 32 => {
+                let shared = Arc::clone(&runtime);
+                let endpoint = endpoint.clone();
+                runtime.clients.fetch_add(1, Ordering::AcqRel);
+                if thread::Builder::new()
+                    .name("terminal-client".into())
+                    .spawn(move || connection(shared, endpoint, stream))
+                    .is_err()
+                {
+                    runtime.clients.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+    Ok(())
+}
+
+fn track(terminal: &Arc<Mutex<Local>>) -> Result<()> {
+    let terminal = Arc::downgrade(terminal);
+    thread::Builder::new()
+        .name("terminal-grid-poller".into())
+        .spawn(move || {
+            while let Some(handle) = terminal.upgrade() {
+                if let Ok(mut terminal) = handle.try_lock()
+                    && terminal.sync().is_err()
+                {
+                    terminal.lost();
+                }
+                drop(handle);
+                thread::sleep(Duration::from_millis(12));
+            }
+        })
+        .context(
+            "Runtime thread quota exhausted; close a terminal or raise the host thread limit",
+        )?;
+    Ok(())
+}
+
+fn env_limit(name: &str, default: usize, range: std::ops::RangeInclusive<usize>) -> Result<usize> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(default);
+    };
+    let count = value.to_string_lossy().parse::<usize>()?;
+    if !range.contains(&count) {
+        bail!("{name} is outside the supported range {range:?}")
+    }
+    Ok(count)
+}
+
+fn main() -> Result<()> {
+    run()
+}
