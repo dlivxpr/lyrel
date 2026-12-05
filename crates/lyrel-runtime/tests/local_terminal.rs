@@ -144,6 +144,50 @@ fn original_foreground_responds_after_runtime_replacement() {
     target.wait();
 }
 
+#[test]
+fn explicit_hibernation_stops_original_and_wakes_with_saved_history() {
+    let state = fixture_state();
+    let mut source = Runtime::start(state.path());
+    let mut client = await_client(state.path());
+    let terminal = open(&mut client, command());
+    client.attach(terminal, SIZE).unwrap();
+    let Process::Running { pid } = client.screen().unwrap().process else {
+        panic!("foreground not running");
+    };
+    client.request(ClientRequest::TakeControl).unwrap();
+    client.request(ClientRequest::Input(b"before-hibernate\r".to_vec())).unwrap();
+    let saved = format!("reply:{pid}:before-hibernate");
+    await_text(&mut client, &saved);
+    assert_eq!(client.request(ClientRequest::Hibernate(Launch {
+        argv: command(), cwd: None, size: SIZE,
+    })).unwrap(), ClientResponse::Done);
+    await_client(state.path()).request(ClientRequest::Shutdown).unwrap();
+    source.wait();
+
+    let mut target = Runtime::start(state.path());
+    let mut client = await_client(state.path());
+    client.attach(terminal, SIZE).unwrap();
+    assert!(client.screen().unwrap().hibernated);
+    let next = client.request(ClientRequest::Wake { terminal }).unwrap();
+    assert_eq!(client.request(ClientRequest::Wake { terminal }).unwrap(), next);
+    let ClientResponse::Opened(replacement) = next else { panic!("no replacement shell") };
+    assert_ne!(replacement, terminal);
+    client.attach(terminal, SIZE).unwrap();
+    let screen = client.screen().unwrap();
+    assert_eq!(screen.terminal, replacement);
+    let Process::Running { pid: next_pid } = screen.process else { panic!("replacement not running") };
+    assert_ne!(pid, next_pid);
+    let ClientResponse::History { rows, .. } = client.request(ClientRequest::History {
+        before: screen.history.end, limit: 64,
+    }).unwrap() else { panic!("no history returned") };
+    assert!(lyrel_client::render(&rows, false).contains(&saved));
+    client.request(ClientRequest::TakeControl).unwrap();
+    client.request(ClientRequest::Input(b"after-wake\r".to_vec())).unwrap();
+    await_text(&mut client, &format!("reply:{next_pid}:after-wake"));
+    client.request(ClientRequest::Shutdown).unwrap();
+    target.wait();
+}
+
 fn await_text(client: &mut Client, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {

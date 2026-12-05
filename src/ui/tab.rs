@@ -77,6 +77,7 @@ pub(crate) struct Tab {
     /// is `Pane::Empty`. What is kept instead is what it takes to bring them
     /// back — see [`Asleep`].
     asleep: Option<Asleep>,
+    pub(crate) next_asleep: bool,
     /// The program states this tab currently presents, summarized from every
     /// logical leaf (parked and hidden included) and rebuilt only when those
     /// projections move. See [`crate::ui::program_summary`].
@@ -146,6 +147,7 @@ impl Tab {
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
             asleep: None,
+            next_asleep: false,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
             muted: false,
@@ -179,6 +181,7 @@ impl Tab {
             last_used: std::cell::Cell::new(0),
             focus_origin: Default::default(),
             asleep: None,
+            next_asleep: false,
             program_summary_cache: Default::default(),
             pip_interaction: Default::default(),
             muted: false,
@@ -617,7 +620,14 @@ impl Tab {
     }
 
     pub(crate) fn is_asleep(&self) -> bool {
-        self.asleep.is_some()
+        self.asleep.is_some() || self.next_asleep
+    }
+
+    pub(crate) fn next_terminal(&self) -> Option<&Entity<crate::ui::next_terminal::NextTerminal>> {
+        match &self.pane {
+            Pane::Leaf(PaneSlot::Next(view)) => Some(view),
+            _ => None,
+        }
     }
 
     /// The layout a sleeping tab will wake into; `None` for a tab that is awake.

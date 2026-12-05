@@ -914,6 +914,10 @@ impl LyrelApp {
         if !self.session.begin_reopen() {
             return;
         }
+        if self.undo_next_close(window, cx) {
+            self.session.finish_reopen();
+            return;
+        }
         let Some((client, machine_ws)) = crate::ui::tree_sync::closed_tabs_link(cx, self.workspace)
         else {
             self.session.finish_reopen();
@@ -4104,6 +4108,9 @@ impl LyrelApp {
     /// the window has to have something on screen, and looking at a tab is
     /// what wakes it.
     pub(crate) fn can_hibernate_tab(&self, index: usize, cx: &App) -> bool {
+        if let Some(view) = self.tabs.get(index).and_then(Tab::next_terminal) {
+            return self.tabs.awake_besides(index).is_some() && view.read(cx).can_hibernate();
+        }
         SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_some()
     }
 
@@ -4119,6 +4126,12 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(view) = self.tabs.get(index).and_then(Tab::next_terminal).cloned() {
+            if self.can_hibernate_tab(index, cx) {
+                view.update(cx, |view, cx| view.hibernate(cx));
+            }
+            return;
+        }
         if SessionLifecycle::hibernate_successor(&self.tabs, index, self.workspace, cx).is_none() {
             return;
         }
@@ -4251,6 +4264,12 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(tab) = self.tabs.get(index)
+            && tab.next_asleep
+            && let Some(view) = tab.next_terminal().cloned()
+        {
+            return view.update(cx, |view, cx| view.wake(cx));
+        }
         if self.tabs.get(index).and_then(Tab::asleep_layout).is_none() {
             return true;
         }
@@ -4447,8 +4466,8 @@ impl LyrelApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if next
-            .iter()
+        let retain_next = !mode.terminate_now() && self.tabs[index].next_terminal().is_some();
+        if !retain_next && next.iter()
             .any(|view| view.update(cx, |view, cx| view.close_is_pending(cx)))
         {
             return;
@@ -4461,7 +4480,7 @@ impl LyrelApp {
         let closing = self.tabs[index].id();
         self.editor_close_tab_files(index, cx);
         self.editor_forget_tab(closing, cx);
-        for view in &next {
+        for view in next.iter().filter(|_| !retain_next) {
             if let Some(terminal) = view.read(cx).identity() {
                 self.close_next_terminal(terminal, window, cx);
             }
@@ -4483,10 +4502,13 @@ impl LyrelApp {
         // `save_session` below runs, once the tab is gone from the window.
         // Selecting "Terminate now" bypasses pending-close retention and kills
         // processes immediately (#547).
-        crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
-        let pending = !mode.terminate_now()
+        if next.is_empty() {
+            self.session.note_legacy_close();
+            crate::ui::tree_sync::intend_close(cx, self.workspace, closing);
+        }
+        let pending = next.is_empty() && !mode.terminate_now()
             && crate::ui::tree_sync::retains_pending_tab(cx, self.workspace, closing);
-        let remembered = !mode.terminate_now()
+        let remembered = next.is_empty() && !mode.terminate_now()
             && (pending || crate::ui::tree_sync::remembers_closed_tab(cx, self.workspace, closing));
         let remote = WorkspaceStore::all(cx)
             .get(self.workspace)
@@ -4521,7 +4543,10 @@ impl LyrelApp {
             .then(|| self.sidebar_nav_successor_after_close(closing, cx))
             .flatten();
         let sidebar_had_focus = self.sidebar_nav_focus.is_focused(window);
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        if retain_next {
+            self.retain_next_close(removed, index, window, cx);
+        }
         // The closed tab's Working agents went with it; automatic mode
         // re-evaluates once this update unwinds.
         crate::ui::caffeine::CaffeineState::agents_changed(cx);

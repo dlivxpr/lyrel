@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::Client;
+use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Screen, Size, SshHost, Terminal,
     WriteOutcome,
@@ -19,7 +20,10 @@ use super::INITIAL_SIZE;
 pub(crate) enum Route {
     Local,
     Bare(SshHost),
-    Managed(ManagedSsh),
+    Managed {
+        spec: Box<NativeSshSpec>,
+        host: SshHost,
+    },
 }
 
 impl Route {
@@ -27,19 +31,31 @@ impl Route {
         cfg!(windows) && matches!(self, Self::Local)
     }
 
-    pub(super) fn supports_handover(&self) -> bool {
-        !matches!(self, Self::Managed(_))
-    }
 
-    fn connect(&self, after_transfer: bool) -> Result<Client> {
+    fn connect(
+        &self,
+        after_transfer: bool,
+        managed: &mut Option<ManagedSsh>,
+    ) -> Result<Client> {
         let state = lyrel_core::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
         match self {
             Self::Local | Self::Bare(_) => connect_local(&state, after_transfer),
-            Self::Managed(spec) => {
+            Self::Managed { spec, host } => {
+                if after_transfer || managed.is_none() {
+                    crate::daemon::spawn::ensure_running()
+                        .context("Starting the local SSH route daemon")?;
+                    let mut stream = crate::daemon::transport::connect()
+                        .context("Connecting to the local SSH route daemon")?;
+                    let header = RouteHeader::ssh((**spec).clone()).ensure_runtime();
+                    let ack = crate::daemon::router::negotiate(&mut stream, &header)
+                        .context("Preparing the managed terminal Runtime")?;
+                    let (runtime, state) = ack.runtime()?;
+                    *managed = Some(ManagedSsh { host: host.clone(), runtime, state });
+                }
                 let (runtime, _) = helpers(&state)?;
-                Client::connect_managed(&runtime, spec)
+                Client::connect_managed(&runtime, managed.as_ref().unwrap())
                     .context("Connecting to the managed Next terminal Runtime")
             }
         }
@@ -51,7 +67,7 @@ impl Route {
                 host: host.clone(),
                 launch,
             },
-            Self::Local | Self::Managed(_) => ClientRequest::Open(launch),
+            Self::Local | Self::Managed { .. } => ClientRequest::Open(launch),
         }
     }
 }
@@ -69,6 +85,8 @@ pub(super) enum Command {
     TakeControl,
     Handover,
     Close,
+    Hibernate(Launch),
+    Wake,
 }
 
 pub(super) enum Event {
@@ -103,7 +121,8 @@ fn serve(
     commands: Receiver<Command>,
     updates: &Sender<Event>,
 ) -> Result<()> {
-    let mut client = route.connect(false)?;
+    let mut managed = None;
+    let mut client = route.connect(false, &mut managed)?;
     let (terminal, fresh) = match entry {
         Entry::Open(launch) => match client.request(route.open(launch))? {
             ClientResponse::Opened(terminal) => (terminal, true),
@@ -159,11 +178,23 @@ fn serve(
                     }
                     Command::Handover => ClientRequest::Handover,
                     Command::Close => ClientRequest::Close,
+                    Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
+                    Command::Wake => ClientRequest::Wake {
+                        terminal: client.screen().context("attach the hibernated terminal first")?.terminal,
+                    },
                 };
                 match client.request(request) {
                     Ok(ClientResponse::Done) if closing => {
                         updates.send_blocking(Event::Closed)?;
                         return Ok(());
+                    }
+                    Ok(ClientResponse::Opened(replacement)) => {
+                        client.attach(replacement, size)?;
+                        client.request(ClientRequest::TakeControl)?;
+                        client.request(ClientRequest::Resize(size))?;
+                        client.update()?;
+                        previous = None;
+                        publish(client, updates, &mut previous)?;
                     }
                     Ok(ClientResponse::History { rows, .. }) => {
                         updates.send_blocking(Event::History(rows))?
@@ -185,7 +216,7 @@ fn serve(
                 pending = None;
                 previous = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
-                if let Err(error) = route.connect(true) {
+                if let Err(error) = route.connect(true, &mut managed) {
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
             } else if Instant::now() >= next_frame {
@@ -203,7 +234,7 @@ fn serve(
             if let Some(Command::Resize(next)) = command {
                 size = next;
             }
-            match route.connect(false).and_then(|mut client| {
+            match route.connect(false, &mut managed).and_then(|mut client| {
                 client.attach(terminal, size)?;
                 Ok(client)
             }) {
