@@ -255,7 +255,7 @@ function isPreflightOnly(file) {
     file === '.github/workflows/docs.yml' ||
     /^scripts\/bench\/[^/]+\.md$/.test(file) ||
     /^[^/]+\.md$/.test(file) ||
-    /^\.agent\//.test(file) ||
+    /^\.agent\/skills\/[^/]+\/.+\.md$/.test(file) ||
     /^\.github\/ISSUE_TEMPLATE\//.test(file) ||
     /^crates\/[^/]+\/[A-Z_]+\.md$/.test(file) ||
     /^\.github\/scripts\/[^/]+\.test\.cjs$/.test(file) ||

@@ -33,7 +33,7 @@ Linux provides the headless server and CLI only, not a desktop GUI or AppImage.
 
 ### Portable data
 
-The ZIP edition uses `%APPDATA%\lyrel` by default. To keep settings and sessions beside the program, retain the bundled `.lyrel-portable` marker and adjacent `data` directory. Before migrating, choose **Quit and stop server** in the tray, then copy your existing configuration into `data`.
+The ZIP edition uses `%APPDATA%\lyrel` by default. To store settings and sessions beside the program, keep the bundled `.lyrel-portable` marker and create a `data/` directory next to it. To migrate your existing configuration, first choose **Quit and stop server** in the tray, then copy your configuration into `data/`.
 
 Directory precedence is `--config-dir` → `LYREL_CONFIG_DIR` → portable `data` → the platform default. Portable mode does not prevent Start-menu entries or PATH changes.
 

@@ -1,0 +1,790 @@
+path	lines	class	statement	evidence_or_gap
+AGENTS.md	5	R	Lyrel 从 l0ng-ai Apache-2.0 源码独立开发并使用 Rust/GPUI	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。根简介可删复述，保留正式署名。
+AGENTS.md	5	J	服务桌面本地与远程开发	GLOSSARY.md:3 说明工作台范围，根保留简短产品边界。
+AGENTS.md	5	J	Markdown/editor 为辅助能力，不扩建成写作产品或手机网关	docs/agents/domain.md:32 只复述手机边界。保留根的范围约束。
+AGENTS.md	5	J	保留原始版权和许可证	LICENSE、NOTICE 与正式架构来源清单承担具体声明，根保留许可义务。
+AGENTS.md	5	J	保留真实第三方来源	正式架构「上游源码复用与适配」及逐文件 UPSTREAM.toml。留义务，迁走历史清单细节。
+AGENTS.md	7	R	根包、GUI/CLI/core/server/updater 名称	Cargo.toml 及成员 manifest、正式架构。删包名缓存，保留入口。
+AGENTS.md	7	J	产品维持独立 stable 版本线	发布 Skill:15 和 release.yml 仅 stable；独立品牌的版本连续性仍属产品边界。
+AGENTS.md	7	J	LYREL_*、数据、凭据均与外部产品隔离，不自动读取、迁移或接管	根规则独有的反迁移边界，保留。
+AGENTS.md	7	J	产品更名不重置 IPC 版本	ADR-0006 与 control.rs/protocol.rs 可约束版本变更；更名情境仍须显式保留。
+AGENTS.md	7	R	GitHub 仓库地址	Cargo.toml 的 repository 与 remote 为现成入口，可删地址缓存。
+AGENTS.md	9	R	GUI/CLI 经协议接入 Session Daemon	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。架构入口保留，删文字复述。
+AGENTS.md	9	R	core 重导出协议并拥有 daemon、PTY、shell/coding agent 与远端接线	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。合并至正式架构。
+AGENTS.md	9	J	窗体退出不能结束守护会话	正式架构和 CLI 文档跨消费者均依赖这条产品行为。根可缩成不破坏会话边界的约束。
+AGENTS.md	9	M	GUI --daemon 与 headless server 复用 daemon 实现	src/daemon.rs 和 crates/lyrel-server/src/main.rs；可查依赖、入口和共享实现，保留架构入口。
+AGENTS.md	15	J	保持平台 subsystem 入口薄	src/main.rs 和正式架构。职责不宜由文件名猜测，可移架构综述。
+AGENTS.md	15	R	GUI/daemon/agent-hook 分发与注册位置	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删路径逐项缓存。
+AGENTS.md	16	R	src/ui/ 负责窗口功能装配	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删路径缓存。
+AGENTS.md	16	J	跨能力事件在 LyrelApp 接线	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。边界可迁正式架构，别只删接线职责。
+AGENTS.md	17	R	UI base 承担共享配置、快捷键、主题、通知、状态与 Host 适配	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删包职责复述。
+AGENTS.md	17	M	UI base 不依赖终端、文档引擎或窗口 shell	.github/scripts/workspace-graph.cjs 与依赖清单，迁至检查和架构。
+AGENTS.md	18	R	terminal 承担 pane 客户端、输入绘制、缓存和局部测试	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删包职责复述。
+AGENTS.md	19	R	workbench editor 的状态、生命周期、呈现、LSP、draw.io 职责	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删包职责复述。
+AGENTS.md	19	J	编辑能力只通过 EditorPanelEvent 进入窗体	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。保留接线边界或集中到架构。
+AGENTS.md	20	M	protocol 无 GPUI	.github/scripts/workspace-graph.cjs 可执行，保留架构入口。
+AGENTS.md	20	R	protocol 承担 wire、IPC 客户端、配置、会话值与 Host 契约	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删职责复述。
+AGENTS.md	20	M	CLI LocalHost 无 SQLite 引擎	.github/scripts/workspace-graph.cjs 与两个 crate manifest 支持检查，可去根重复。
+AGENTS.md	21	R	core 持有 daemon、持久化、PTY、SSH、RemoteHost 与注入式只读 SQLite	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。删包职责缓存，约束收敛到正式架构。
+AGENTS.md	22	R	server 是无 GUI 的 daemon/stdio 入口	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。删包职责复述。
+AGENTS.md	22	M	server 生产只依赖 core	.github/scripts/workspace-graph.cjs 有生产依赖断言，根 38 同义。
+AGENTS.md	23	R	src/daemon.rs 与 src/core/ 重导出并提供 GUI/系统适配	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。删导航重复。
+AGENTS.md	23	J	不要复制共享实现	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。把职责禁区留在架构或根的简短边界。
+AGENTS.md	24	R	cli.rs 与 backend.rs 是 CLI 契约入口	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可删导航重复。
+AGENTS.md	24	J	替换 CLI backend 时沿用 Backend trait seam	crates/lyrel-cli/src/backend.rs 是明确代码契约，迁架构或 CLI 开发入口。
+AGENTS.md	25	R	document 区分 GUI-free codec 与 formats	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。清单可去根。
+AGENTS.md	25	M	Markdown editor 仅用 codec 且不可反向依赖工作台	crate manifest 与 workspace-graph。可交依赖检查和架构。
+AGENTS.md	26	R	insights 经 Host 执行 skills 与统计并拥有 GitHub/用量数据	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。可去导航重复。
+AGENTS.md	26	J	设置呈现和系统凭据留在 GUI	安全归属，架构可保留具体路径，根仍留边界。
+AGENTS.md	27	R	updater 负责 Windows/macOS 更新、布局与安装计划	website/src/content/docs/reference/updates.mdx 是正式入口。可去职责复述。
+AGENTS.md	28	R	protocol 做配置解析覆盖，UI base 做 GPUI 包装和测试写盘守卫	源码路径与开发测试文档可追溯，移走列表复述。
+AGENTS.md	29	R	test-support 提供 PTY/协议/SSH 夹具和真实图形夹具	crates/lyrel-test-support/Cargo.toml 与正式测试指南，移走导航缓存。
+AGENTS.md	29	M	复用夹具作为 dev-dependency	Cargo manifest 可验证依赖种类。保留测试指南入口。
+AGENTS.md	30	R	Cargo.toml、Cargo.lock、.cargo/config.toml 各自职责	文件本身可查。删平凡索引。
+AGENTS.md	31	R	脚本、工作流、独立双语网站的目录导航	仓库目录和 ADR-0005 可查。保留网站本地规则入口若测试需要。
+AGENTS.md	33	R	workspace 有 14 个包	Cargo.toml workspace.members 是实时值，删固定数量。
+AGENTS.md	33	M	七个桌面包仅 Windows/macOS，Linux 显式选 headless	website/src/content/docs/developers/building.mdx（正式构建页）。:63-69 与 CI 选包提供执行入口，保留指针。
+AGENTS.md	33	M	终端与编辑工作台不相互依赖	workspace-graph.cjs 与正式构建指南 111-116，删重复文字。
+AGENTS.md	37	J	工作区路径可属于远端，不能以本地解释	Host 边界扫描只防部分结构性违规，需保留此语义。
+AGENTS.md	37	M	文件/Git/监视经 Host 或 SharedHost 注入	.github/scripts/check-host-boundary.sh 检查桌面绕行，保留入口和检查未覆盖的语义。
+AGENTS.md	37	J	GUI 通过 HostOps 线程池，不在 UI 线程阻塞 Host	正式架构仍需要此行为要求，现有静态扫描不判断线程。
+AGENTS.md	38	M	protocol/core 不依赖 GPUI	.github/scripts/workspace-graph.cjs 与正式构建指南 111-116，删复述或浓缩为入口。
+AGENTS.md	38	M	CLI 只依赖 protocol，不链接 SSH/Tokio/SQLite/PTY	.github/scripts/workspace-graph.cjs 管生产层，根 20 已重复局部。
+AGENTS.md	38	M	server 生产仅依赖 core	同文件 22 与 workspace-graph.cjs，合并。
+AGENTS.md	38	J	系统凭据保留 GUI	同文件 26 复述，可在根状态与权限约束保留一次。
+AGENTS.md	38	J	保留 Windows/macOS 到 Linux 的 SSH/SFTP、Host/PTY 与 WSL 接线	正式架构和 remote/ssh.mdx；跨平台不退化需保留并用对应运行验收。
+AGENTS.md	39	J	daemon 持有并持久化机器/工作区/标签页/pane 树	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。保留这一所有权边界，路径细节迁架构。
+AGENTS.md	39	J	拉取快照时重放本地写，防旧快照覆盖操作	src/ui/machine_mirror.rs。缺静态证明，保留局部警示和消费者回归路径。
+AGENTS.md	40	J	GPUI 沿用 Entity/Global/cx.spawn/background_executor	gpui-kit 技能加仓库代码约定，根 63 已有领域触发。可归并。
+AGENTS.md	40	J	GUI 只使用 gpui-kit 官方 Fast 类型	正式架构与既有 UI 代码，保留工程决策直至可检查覆盖。
+AGENTS.md	40	J	daemon std 线程及 channel 与 SSH Tokio runtime 分开	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。保留跨执行环境边界。
+AGENTS.md	41	J	Host/文件边界用 io::Result	Host trait 提供具体签名，根可合并错误边界。
+AGENTS.md	41	J	二进制错误用 anyhow 上下文	成员入口代码为既有约定，适合错误边界指针。
+AGENTS.md	41	J	GUI 经 HostOps 展示错误通知	HostOps::run_in/notify_err 与 GUI 调用，保留可见失败策略。
+AGENTS.md	41	J	CLI 保留错误链	CLI 入口和错误实现可追；无全流程 gate，保留用户可见约定。
+AGENTS.md	41	M	CLI 透传子进程退出码	crates/lyrel-cli/src/commands/execution.rs 和 CLI E2E。属于公开契约，由用例或命令参考持有。
+AGENTS.md	42	J	不可见终端输出不得触发全窗重绘	正式 developers/testing.mdx:77 同步保留隐藏 pane 的行为和验证。根可缩为性能检查触发，局部门控与实验证据须可达。
+AGENTS.md	43	J	配色取 UI base 语义角色	docs/design-system.md 有正式视觉约束，合并根与 UI 触发器。
+AGENTS.md	43	M	L10nKey 文案同步 en/zh-CN	crates/lyrel-ui-base/src/i18n/{en,zh}.rs。可编译检查键覆盖，语义对齐仍需人工。
+AGENTS.md	43	J	system 是配置模式而非第三种翻译	正式 settings.mdx，保留在本地化指针目标。
+AGENTS.md	43	J	OS UI 语言不由 PTY locale 替代	正式 settings.mdx，同一语言约束需保留。
+AGENTS.md	44	J	改 IPC 先读 control.rs 和 protocol.rs	ADR-0006 和正式架构，保留触发与两个入口。
+AGENTS.md	44	M	增删 control 变体须提升 CONTROL_VERSION	.github/workflows/docs.yml 因协议文件触发，未等同检查变体与版本；可对相对基线增删做检查后再减文。
+AGENTS.md	44	J	可忽略字段按 feature 协商	ADR-0006 与协议源，字段是否可忽略须判断，保留。
+AGENTS.md	44	J	pane 协议独立版本化	ADR-0006 与 protocol.rs，合并版本规则时保持区别。
+AGENTS.md	45	M	第三方 Rust 依赖不从 Git、自定义 path、patch 或改下载源码	website/src/content/docs/developers/building.mdx（正式构建页）。:17 和 Cargo.toml；前三区可静态检查，下载树修改需额外证据。保持约束与例外表入口。
+AGENTS.md	45	J	批准的 #236 #241 #279 固定源码与许可范围	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。「上游源码复用与适配」是权威列表，根留指针，删历史编号和列表复述。
+AGENTS.md	45	J	清单内优先复用真实实现	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。正式架构需保留该判断。
+AGENTS.md	45	M	逐文件记录来源、原摘要、许可及本地适配	crate 的 UPSTREAM.toml 可查字段完整性，许可/来源真实性仍须核验。
+AGENTS.md	45	J	不可扩展到 GPL 应用或清单外资源	website/src/content/docs/developers/architecture.mdx（正式开发者架构页）。保留许可底线和批准边界。
+AGENTS.md	46	M	ConPTY/Windows server 仅 x86_64，远端 ARM64 明确拒绝	website/src/content/docs/developers/building.mdx（正式构建页）。:24 与安装/运行实现。可去根具体值，保留平台指针。
+AGENTS.md	46	M	固定文件对、许可、架构、版本和摘要 fail-closed	assets/windows/conpty/manifest.json、脚本、core/build.rs 与发行检查。留原则，细节交开发及发布 Skill。
+AGENTS.md	46	J	不能回退系统 ConPTY	website/src/content/docs/developers/building.mdx（正式构建页）。:26,43 和初始化实现，属关键行为边界，合并同义。
+AGENTS.md	46	M	build.rs 不隐式联网下载	crates/lyrel-core/build.rs 和 prepare-conpty.ps1 分工，交专项指针。
+AGENTS.md	47	R	平台默认配置目录和覆盖顺序	website/src/content/docs/developers/building.mdx（正式构建页）。:83-85 与 protocol 配置源，删常量缓存。
+AGENTS.md	47	J	测试与调试必须隔离安装实例	website/src/content/docs/developers/building.mdx（正式构建页）。:85 及 .cargo/config.toml 的 dev 别名，保留根底线。
+AGENTS.md	47	M	TERM_PROGRAM=lyrel	可查环境装配与正式 shell integration 文档，保留产品影响测试。
+AGENTS.md	47	J	保留标准环境变量键	配置/进程环境兼容义务，不能因参数可查而删该规范。
+AGENTS.md	47	J	#248 特殊身份只限已知 coding agent 且作用域在命令	正式 shell integration 与实现是迁移目标，保留范围条件。
+AGENTS.md	47	M	显式环境优先、结束恢复 pane 基线	可用消费者测试验证优先级和恢复，根可指向局部契约。
+AGENTS.md	51	J	构建、测试与运行验收先选开发 Skill	四项技能已发现，根 65 同义，保留一处触发，命令见 building.mdx。
+AGENTS.md	51	R	Windows wrapper 和 macOS build 常用命令	website/src/content/docs/developers/building.mdx（正式构建页）。:34-55，保留 Windows 启动前必经 wrapper 的前提或强指针。
+AGENTS.md	51	M	cargo dev 使用 .lyrel-dev	.cargo/config.toml:5。根 47 保留隔离决策，删别名实参复述。
+AGENTS.md	53	M	Rust 2024、stable、锁文件	Cargo.toml、.github/workflows/ci.yml、正式构建指南 14-16。直接由配置/CI核对，根可缩写。
+AGENTS.md	53	J	不把本机版本定为 MSRV	website/src/content/docs/developers/building.mdx（正式构建页）。:14，经验判断留一次。
+AGENTS.md	53	M	采用 rustfmt，Clippy 禁止 dbg!/todo!	website/src/content/docs/developers/building.mdx（正式构建页）。:16 与 Cargo.toml lints，机械配置优先。
+AGENTS.md	54	J	零 warning，基线 warning 要逐条说明	开发 Skill 68 重复。保留根质量底线，待诊断采集接手后再去复述。
+AGENTS.md	54	J	按改动选最小检查；行为变更真实运行	开发 Skill 15、68；常驻保留质量标准，专项留命令和缺口。
+AGENTS.md	54	J	纯规则/文档不启动无关产品构建	开发 Skill 6、15，.github/scripts/ci-changes.cjs 仅覆盖 CI 拣选；根需保留本地判断。
+AGENTS.md	55	J	桌面单元测试用 library，不接受 binary 零用例	开发 Skill 65 与 cargo t-lib，有针对性检查入口后删重复。
+AGENTS.md	55	J	配置、socket、子进程隔离	开发 Skill 67 有具体方法，根可合并 47 的隔离原则。
+AGENTS.md	55	J	native 字形测试在 OS 主线程	Cargo.toml 测试目标与开发 Skill 66；保留专项前提，不把 harness 设定当完整证明。
+AGENTS.md	55	J	缺运行时/平台/工具的跳过不能算通过	根 56 与开发 Skill 70，同义收敛到验收底线。
+AGENTS.md	56	J	报告实际命令、退出码、日志与已运行/跳过/未验证	开发 Skill 68、70、全局质量规则。根可保留更短的证据要求。
+AGENTS.md	56	J	Windows 不替代 Unix 验证	开发 Skill 60 的 Unix 测试和正式 testing.mdx，迁专项。
+AGENTS.md	56	J	CI/headless/截图不能替代 UI、SSH、IME、安装及更新	开发 Skill 70 和发布 Skill 27，保留根或专项完整枚举一次。
+AGENTS.md	56	J	桌面交互优先后台自动化	开发 Skill 69 与桌面工具契约，根可去泛复述，保留专项例外。
+AGENTS.md	62	J	代码或领域探索按需读领域文档	docs/agents/domain.md 由根直接路由。可精炼触发并指向现存 glossary 与 ADR。
+AGENTS.md	63	J	UI/布局/交互/文案加载两 GPUI Skill 和设计规范	项目视觉约束确有独立来源，保留一处触发。
+AGENTS.md	63	R	语言解析读 settings.mdx	正式配置页仍是权威，随 UI 指针简写或按语言任务路由。
+AGENTS.md	64	J	修改 Markdown editor 前读 HOST_CAPABILITIES.md	开发 Skill 17 重复触发。只保留一处可达路径并验证正例。
+AGENTS.md	65	J	Windows/ConPTY、平台与运行验收加载开发 Skill	实际发现见开发 Skill 2-6 对应行，根 51 重复。
+AGENTS.md	66	J	issue/PR、分诊、依赖、分支和清理加载 GitHub Skill	实际发现见 GitHub Skill 2-5，依 GitHub 任务边界保留指针。
+AGENTS.md	67	J	获准实施多工单时加载实施 Skill	实际发现见实施 Skill 2-5，独立于发布规划。
+AGENTS.md	68	J	版本、打包、发行与资产核验加载发布 Skill	实际发现见发布 Skill 2-6，保留触发词。
+AGENTS.md	69	J	CLI 操作现有 Lyrel 与可见外部委派加载产品技能	协议 crate 内嵌和 CLI/UI 分发；omp 本地 discovery 只命中四个仓库技能，保留产品路径与委派分支。
+AGENTS.md	71	J	仓库工程 Skill 存放在 .agent/skills，避免工具专用或全局复制	omp 列表与官方 docs/skills.md 已确认通用目录被发现；仍是项目存放政策。
+AGENTS.md	71	J	产品技能须独立留在 skills/lyrel，不搬迁/复制	lyrel_skill.rs:31-44 的编译期嵌入与产品分发，保留。
+AGENTS.md	71	R	发现机制支持时用工具入口，否则走路径，omp 有 skill://lyrel-*	四项实际发现和根触发表。可删除解释性缓存，留跨工具可用路径。
+AGENTS.md	71	J	内置委派遵守当下契约、使用可用 agent 与隔离、模型 role 不等于名称	实施 Skill 22-23 与工具契约；可迁实施 Skill，保留专门的委派判断。
+AGENTS.md	71	J	向受委派者显式传递工程约束	实施 Skill 22 与缺少自动继承风险。保留该处流程即可。
+AGENTS.md	75	J	AGENTS、Skill、内部 docs 用简体中文，技术名原文	全局规则覆盖一部分；产品发布技能为中文，根可合并为语言分流政策。
+AGENTS.md	75	J	GitHub issue/PR 标题、正文、评论、提交用英文	全局要求遵项目约定，根是权威；保留。
+AGENTS.md	76	M	根 README 英文，双 README 对齐并互链	README.md/README.zh-CN.md 可查互链，语义一致仍人工。放贡献指南或根短句。
+AGENTS.md	76	J	Release 标题只用 tag，英文先、中文后且内容一致	assemble-release.sh:68-69 检查模板，语义一致属人工。根或发布 Skill 留一处。
+AGENTS.md	77	J	工单和规格走 GitHub Issues	docs/agents/issue-tracker.md:3 同义，根维护权威指针。
+AGENTS.md	77	J	未明确要求不新建规格、工单或文档目录	同 issue-tracker 48 与工具授权；根保留项目范围。
+AGENTS.md	77	J	编号、调研、实现、发布规划不授额外 GitHub 写权限	GitHub Skill 16 同义，保留根授权，专项举例可减。
+AGENTS.md	78	J	本地任务完成并验证即可交付	GitHub Skill 35 同义，保留常驻范围。
+AGENTS.md	78	J	提交、推送、合并、发布、改写、删除均需授权	同上与全局安全边界，根短句保留关键授权。
+AGENTS.md	78	J	分支策略与清理边界由 GitHub Skill 负责	根 66 已触发，合并双指针。
+AGENTS.md	78	J	保留用户改动和必需构建资产	开发 Skill 29 与 GitHub Skill 36，根保留防损坏原则。
+website/AGENTS.md	3	R	网站为独立 Astro/Starlight npm 工程	website/package.json 与 ADR-0005:9-12；可删架构复述。
+website/AGENTS.md	3	M	公开内容仅来自 src/content/docs，根 docs 为内部材料	website/src/content.config.ts、verify-build.mjs、ADR-0005。保留发布边界。
+website/AGENTS.md	3	R	站点决策入口 ADR-0005	ADR 是人用正式决策；保留单个指针与触发。
+website/AGENTS.md	7	M	安装使用 npm ci	.github/workflows/docs.yml:54-56；锁安装由 workflow 保证，留短开发入口。
+website/AGENTS.md	7	R	npm run dev 启开发服务	website/package.json:8；删命令复述可保留脚本入口。
+website/AGENTS.md	7	R	npm run preview 预览生产产物	website/package.json:10；保留 Pagefind 场景指针。
+website/AGENTS.md	8	M	交付运行 npm run check	.github/workflows/docs.yml:58-60；与网站本地前提合并。
+website/AGENTS.md	8	J	网站检查须零警告和错误	命令返回码与警告不必等价，根质量条款主要管 Cargo；本地保留或加 warning gate。
+website/AGENTS.md	8	M	运行 npm test 并在构建后验产物	website/package.json:11-13、verify-build.mjs；既有命令，不必复制算法。
+website/AGENTS.md	8	M	验证公开页面清单和双语路由	verify-build.mjs 与 site-structure.mjs；可浓缩成入口。
+website/AGENTS.md	8	M	验证同语内链、锚点和栏目隔离	verify-build.mjs；可浓缩成入口。
+website/AGENTS.md	8	M	验证搜索产物并排除内部资料	verify-build.mjs；可浓缩成入口。
+website/AGENTS.md	9	J	用生产预览实测 Pagefind，开发服务器索引不足	verify-build.mjs 检查产物，本地交互运行仍有价值，保留前提。
+website/AGENTS.md	9	J	布局改动检查亮暗主题、语言切换和窄屏	静态脚本不替代浏览器交互或视觉。保留。
+website/AGENTS.md	10	M	允许缺自定义 404 的提示且仍生成默认产物	verify-build.mjs 应核 404 产物；历史日志措辞版本相关，留条件，别把提示当 check warning 豁免。
+website/AGENTS.md	10	J	不要添加冲突 src/content/docs/404.mdx	默认 404 由站点构建生成；保留本地维护边界或改成路由断言。
+website/AGENTS.md	11	M	站点改动无需 Cargo	.github/scripts/ci-changes.cjs 与独立 Docs workflow；本地范围仍以跨文件实际改动为准。
+website/AGENTS.md	11	M	独立 Docs workflow 验 PR，main 合入后 Pages 发布	.github/workflows/docs.yml:9-23,54-95 也允许手动 dispatch 和协议文件触发，删流程复述改指针。
+website/AGENTS.md	11	J	首次发布前由维护者设置 Pages source	.github/workflows/docs.yml:5-7 只读配置，不能以自动化替代授权。可迁 ADR 或发布入口。
+website/AGENTS.md	15	J	面向当前使用/开发任务，优先短段落、表格、步骤和示例	公开人用写作政策，保留。
+website/AGENTS.md	15	J	删重复背景、内部实现、历史验收及逐版本日志，链接 GitHub issue/ADR	ADR-0005 划分内部资料；内容剪裁需人工，保留。
+website/AGENTS.md	16	M	中文在内容根，英文位于 en 同 slug	verify-build.mjs；正式双语政策来自 ADR-0005:11，保留最小约束。
+website/AGENTS.md	16	J	标题层级、示例、行为限制、显式锚点语义对齐	verify-build.mjs 可检锚点存在，不能检语义对齐。保留。
+website/AGENTS.md	16	J	术语用 GLOSSARY.md	真实 glossary 存在。保留可达入口，与根领域指针一致。
+website/AGENTS.md	17	M	frontmatter 使用 title、description、sidebar.order	内容 schema 与生成器覆盖部分，先确认 order/description 是否强制再删。
+website/AGENTS.md	17	J	栏目概览排首位	栏目顺序政策，可由具体输出断言替代后减文。
+website/AGENTS.md	17	M	固定目录分组自动收录，无需逐页维护导航	site-structure.mjs:8-11 与 astro.config.mjs；留新增页面的简短指针。
+website/AGENTS.md	18	R	四栏目及目录映射	site-structure.mjs:34-83 是当前配置；可去固定栏目名缓存。
+website/AGENTS.md	18	J	仅新增栏目或目录分组才编辑共享映射	site-structure.mjs 顶注释与生成配置，保留一次政策。
+website/AGENTS.md	18	R	公开路由清单位于 verify-build.mjs	真实可执行入口；留链接即可。
+website/AGENTS.md	19	J	内部内容链接根相对、不带 base，英文显式 /en/	rehype-lyrel-links.mjs 与 verify-build.mjs，保留作者侧写法，因构建可能自动容错。
+website/AGENTS.md	19	M	插件追加 base、映射旧 slug，不猜语言	website/src/plugins/rehype-lyrel-links.mjs 可执行事实，删实现缓存。
+website/AGENTS.md	19	J	常规组件用 siteUrl，首页用 homeHref	src/lib/site-structure.mjs:21-24 与 src/components/home/home-links.mjs:8-10，代码例现存，规范合并。
+website/AGENTS.md	20	M	公开资产 public/assets 与 /assets/ 引用	siteUrl 和产物验证有入口，保留资产来源布局约定。
+website/AGENTS.md	20	R	品牌几何源在 docs/brand，纸墨色板遵设计规范	ADR-0005:11 明确设计权威，合并为指针。
+website/AGENTS.md	21	J	保留既有显式锚点、翻译后核对生成 ID 与深链	脚本可检现存链接，历史外链不在本地扫描；保留作者约束。
+website/AGENTS.md	21	R	架构页面现址与两个旧重定向	site-structure.mjs:91-94 是配置权威；可删 slug 缓存，保持重定向承诺。
+website/AGENTS.md	22	R	原生 Starlight 组件导入路径及 Card/Steps/Tabs/Aside 语法	网站现存 MDX 提供样例和类型检查，保留范例指针即可。
+website/AGENTS.md	22	J	折叠用 details/summary、Card 链接放正文、图标用受支持名称	公开内容组件约定，部分由类型检查；需要保留实际模板或规范。
+website/AGENTS.md	23	J	站头与 Hero 通过官方组件入口	website/astro.config.mjs 与首页模板，保留避免私有覆盖的设计约束。
+website/AGENTS.md	23	M	首页 hero: {} 避免重复 PageTitle	中英首页现成配置。可对缺失或重复标题建立断言。
+website/AGENTS.md	23	J	not-content 隔离 Markdown 排版	实际组件模式可查，适合迁首页 README。
+website/AGENTS.md	23	R	真实截图替换读首页 README	website/src/components/home/README.md:43-48 是实际操作入口，保留指针。
+website/AGENTS.md	24	R	UI 翻译放 src/content/i18n	当前资源目录与生产消耗入口可查，保留指针。
+website/AGENTS.md	24	J	中文 Pagefind 独立维护 pagefind.*	现有翻译资源与产物验证；默认 Starlight 翻译无法覆盖，保留这一独特前提。
+website/AGENTS.md	26	M	内部 ADR、研究、分诊、工作台基线不发布	ADR-0005、build 输出验证及当前内容根；合并 3 的发布边界。
+website/AGENTS.md	26	J	对内部材料需要时链接 GitHub 原文	人用网站政策，保留。
+website/AGENTS.md	26	J	保留历史 CHANGELOG 与基准验收报告原样	ADR 没授权改历史，根保留用户改动原则不能完全覆盖维护约束，保留或迁内部贡献约定。
+.agent/skills/lyrel-development/SKILL.md	2	M	技能名 lyrel-development	omp skill list --json 解析至本文件，skill://lyrel-development 实读可达。需保留身份。
+.agent/skills/lyrel-development/SKILL.md	4	J	构建、测试、开发实例或产品验收触发	根 AGENTS.md:51,65 和 skill 元信息自动提示。留正例主触发。
+.agent/skills/lyrel-development/SKILL.md	5-6	J	ConPTY/Windows、桌面/headless、Linux 容器/WSL、native glyph 为不同分支	不同依赖和调用路径，保留精简分支。正文通过正式指南分流。
+.agent/skills/lyrel-development/SKILL.md	6	J	只读规则审计不触发产品构建	根 AGENTS.md:54 已规范，保留相邻反例的短词。
+.agent/skills/lyrel-development/SKILL.md	11	R	路径按根，根指南先读	通常已加载。保留指摘平台前提的独立正式入口。
+.agent/skills/lyrel-development/SKILL.md	11	J	平台前提看安装页、Cargo 与 CI	当前正式有 developers/building.mdx 与 testing.mdx，可追加权威位置，避免只查历史说明。
+.agent/skills/lyrel-development/SKILL.md	15	J	按改动选最小检查和真实运行，不默认全 workspace	根:54；根保留底线，技能留选择方式。
+.agent/skills/lyrel-development/SKILL.md	15	J	纯文档、规则与 Skill 只验引用、加载、行为边界	根:54 不要求引用测试，这一验收清单有增量，应留在审计相关入口。
+.agent/skills/lyrel-development/SKILL.md	16	M	Rust 2024、stable	Cargo.toml 与正式 building.mdx:14，删参数缓存。
+.agent/skills/lyrel-development/SKILL.md	16	J	仓库无固定 MSRV，不以本机版本强加	正式 building.mdx:14，重复可删，权威须可达。
+.agent/skills/lyrel-development/SKILL.md	16	M	用现有 lockfile 并带 --locked	.cargo/config.toml:8-15 与 building.mdx:15；根或专项留政策，命令由 alias/CI 持有。
+.agent/skills/lyrel-development/SKILL.md	17	R	UI 与 Markdown editor 走既有专门入口	根:63-64；删除重复入口前验证两分支仍可达。
+.agent/skills/lyrel-development/SKILL.md	18	J	先备隔离配置、平台运行时与外部工具	正式 testing 与根:47。隔离策略保留，细项按平台上移。
+.agent/skills/lyrel-development/SKILL.md	18	J	缺前提不能算完整通过	根:55-56 和本 Skill 70，合并。
+.agent/skills/lyrel-development/SKILL.md	22	M	首次/失效用 prepare-conpty.ps1	assets/windows/conpty/README.md 与 building.mdx:26-43，保留首构建的短前提。
+.agent/skills/lyrel-development/SKILL.md	22	R	固定包、摘要、配对、更新由 ConPTY README 说明	资产 manifest 和 README 是权威；可删复述，仅留指针。
+.agent/skills/lyrel-development/SKILL.md	22	M	build.rs 只核验，不联网下载	core/build.rs 与 prepare-conpty.ps1 职责分离。留 fail-closed 入口。
+.agent/skills/lyrel-development/SKILL.md	23	M	Windows build/test 用 wrapper，保留原参数	正式 building.mdx:34-41,105；脚本是真入口，留最短强提示。
+.agent/skills/lyrel-development/SKILL.md	24	M	wrapper 取 compiler-artifact.executable 后暂存三件资产	scripts/cargo-windows.ps1 和正式 building.mdx:41，删实现细节复述。
+.agent/skills/lyrel-development/SKILL.md	24	J	不依赖固定 deps/OUT_DIR 深度	脚本与正式 building.mdx:41 已承接，保留触发性诊断即可。
+.agent/skills/lyrel-development/SKILL.md	24	J	dev/run 前同配置同目标 wrapper build	building.mdx:41,87-89；不可仅用裸 cargo 别名，保留紧邻命令的前提。
+.agent/skills/lyrel-development/SKILL.md	25	R	默认 .conpty、LYREL_CONPTY_DIR 覆盖、离线缓存语义	assets/windows/conpty/README.md 与 building.mdx:32；查得到，去复述。
+.agent/skills/lyrel-development/SKILL.md	25	M	Windows MSVC +crt-static	.cargo/config.toml:41-42 与 assert-no-vcruntime.ps1，删参数缓存。
+.agent/skills/lyrel-development/SKILL.md	25	J	避免 RUSTFLAGS 整体覆盖 Windows 配置	.cargo/config.toml:37-40 与 building.mdx:45，保留专项警示或正式文档强指针。
+.agent/skills/lyrel-development/SKILL.md	26	M	Win ConPTY/server x86_64，拒绝远端 ARM64	building.mdx:24、根:46 与平台代码。同一权威处保留即可。
+.agent/skills/lyrel-development/SKILL.md	26	J	安装器 x64 仿真不等同发布 ARM64 目标	building.mdx:24 有完整语义，可删重复并保留平台入口。
+.agent/skills/lyrel-development/SKILL.md	27	M	daemon pane 前核验文件对、许可、架构、版本	building.mdx:43 与 ConPTY 实现；机械检查，保留 fail-closed 关键词。
+.agent/skills/lyrel-development/SKILL.md	27	J	缺失或损坏不可静默回到系统 ConPTY	building.mdx:43 与根:46，保留一次安全边界和可达流程。
+.agent/skills/lyrel-development/SKILL.md	27	J	发行必须验证包内清单，拒绝安装旁清单替换	building.mdx:43 与发布 Skill:23；专项阶段留信任来源。
+.agent/skills/lyrel-development/SKILL.md	28	J	非标准 Git Bash 显式 LYREL_TEST_GIT_BASH	正式 developers/testing.mdx:50 承接失败条件，可留精简指针。
+.agent/skills/lyrel-development/SKILL.md	28	M	自定义产物路径用 wrapper 构建 fixture 并显式设实际 BIN	LYREL_GRAPHICS_FIXTURE_BIN 对应消费者和 fixture crate。保留分支并让已有脚本负责选择。
+.agent/skills/lyrel-development/SKILL.md	28	M	显式 fixture 仍校验源码身份	正式 developers/testing.mdx:49 与 crates/lyrel-test-support/src/graphics_fixture.rs 证明前提与源码身份守卫可追。保留专项指针。
+.agent/skills/lyrel-development/SKILL.md	29	J	保留 .conpty 构建资产	根:78/GitHub Skill:36 泛化，专项必须保留具体不可清理目标。
+.agent/skills/lyrel-development/SKILL.md	35	R	Debug/Release cargo build	正式 building.mdx:95 已有，删表重复，保留 Windows wrapper 前提。
+.agent/skills/lyrel-development/SKILL.md	36	R	cargo dev 启隔离桌面	.cargo/config.toml:5、building.mdx:83。可删表复述。
+.agent/skills/lyrel-development/SKILL.md	37	R	cargo run CLI --help	building.mdx:97，保留单指针。
+.agent/skills/lyrel-development/SKILL.md	38	R	隔离 headless daemon 命令	building.mdx:98，保留单指针。
+.agent/skills/lyrel-development/SKILL.md	39	R	默认成员与全成员测试命令	building.mdx:99；宽范围只作为检索项，默认策略保留最小。
+.agent/skills/lyrel-development/SKILL.md	40	M	同步 wire/Host 用 t-protocol	.cargo/config.toml:9、building.mdx:105，迁 alias 入口。
+.agent/skills/lyrel-development/SKILL.md	41	M	core 和 CLI E2E 用选包命令	.cargo/config.toml:10,13 还显式启用 test-support，表命令更窄。改权威 alias 指针，勿保留两个易漂移的版本。
+.agent/skills/lyrel-development/SKILL.md	42	M	文档 codec/no-default 与格式引擎/all-features 分测	crate features 与 CI 选包。保留两种消费者的独立验证条件。
+.agent/skills/lyrel-development/SKILL.md	43	M	桌面库只跑四包的 --lib 测试	.cargo/config.toml:11 还要求两 feature；删旧命令缓存，保留 library 与 feature 边界。
+.agent/skills/lyrel-development/SKILL.md	44	M	updater 测试选单包	crates/lyrel-updater/Cargo.toml 与正式 testing 指南；可并入按 crate 选验流程。
+.agent/skills/lyrel-development/SKILL.md	45	M	native 两目标及 feature 必须分别执行	.cargo/config.toml:14-15 还带 test-support；以别名代替复制命令并保留二者独立验收。
+.agent/skills/lyrel-development/SKILL.md	46	R	rustfmt 检查与写回命令	building.mdx:100，删表重复。
+.agent/skills/lyrel-development/SKILL.md	47	R	Host 边界检查命令	building.mdx:101 和可执行脚本，删表重复。
+.agent/skills/lyrel-development/SKILL.md	48	R	workspace 依赖图检查命令	building.mdx:102 和可执行脚本，删表重复。
+.agent/skills/lyrel-development/SKILL.md	49	R	补充 Clippy 命令	building.mdx:103，删表重复。
+.agent/skills/lyrel-development/SKILL.md	51	R	Windows/macOS 默认构建成员和 GUI 支撑分层	Cargo.toml 与正式架构，删重复角色枚举。
+.agent/skills/lyrel-development/SKILL.md	51	J	默认测试不能替代两个 native glyph 消费者	Cargo.toml native-markdown-tests 和 testing.mdx 证实不同目标，保留验收硬边界。
+.agent/skills/lyrel-development/SKILL.md	51	R	CI 范围超时看 ci.yml	真实执行权威，留入口。
+.agent/skills/lyrel-development/SKILL.md	51	J	Clippy 为补充检查，不冒称 CI 必跑	ci.yml 与正式 building.mdx:103，保留声明边界或凭真实 CI 作答。
+.agent/skills/lyrel-development/SKILL.md	51	R	仓库无覆盖率百分比门槛	ci.yml 没明确 gate，负面快照随时间变化；删表述或指向真实流水线。
+.agent/skills/lyrel-development/SKILL.md	53	J	Host 脚本要求 LF，CR 报错先查行尾，不扩 allowlist	building.mdx:107 同义；保留正式入口和诊断分支。
+.agent/skills/lyrel-development/SKILL.md	53	J	补全与基准按各 README，基准依赖 macOS/zsh	scripts/fig-convert/README.md 与 scripts/bench/README.md 是按需入口。不要删平台前提的路由。
+.agent/skills/lyrel-development/SKILL.md	57	J	优先与目标 libc/依赖兼容 Linux Docker	building.mdx:74 同义；保留专项环境选择，避免以任何容器替代目标。
+.agent/skills/lyrel-development/SKILL.md	57	J	仅 Docker 不可用或 WSL 专项回退并记原因	building.mdx:74 同义。合并一次。
+.agent/skills/lyrel-development/SKILL.md	58	M	Linux 构建测试排除七桌面包并显式 opt-in feature	building.mdx:63-69、安装指南、ci.yml；删易漂移清单，保留实际选包入口。
+.agent/skills/lyrel-development/SKILL.md	58	M	头部引擎、insights 子功能、夹具可在 headless 验证	Cargo features、crate manifest、CI；按现行 CI 与 testing 查证。
+.agent/skills/lyrel-development/SKILL.md	58	M	用量账户与浏览器读取器仅桌面	lyrel-insights feature/调用层；不要把 headless 通过当该行为验收。
+.agent/skills/lyrel-development/SKILL.md	59	M	完整 features 要 MIT Kerberos 与 LIBGSSAPI_IMPL=mit	building.mdx:72 与 CI 准备，保留指针。
+.agent/skills/lyrel-development/SKILL.md	59	J	pi 桥要本机平台 Node 22.19+，不可代用 Windows node.exe	building.mdx:73 完整接手，保留关键陷阱路由。
+.agent/skills/lyrel-development/SKILL.md	60	J	cfg(unix) server 用例需 Unix	正式 testing 文档和真实 cfg；保留 Windows 结果边界。
+.agent/skills/lyrel-development/SKILL.md	60	J	联网与真实 SSH/LSP ignored 用例仅有前提才显式开	保持授权和前提保护，细节交测试指南。
+.agent/skills/lyrel-development/SKILL.md	61	M	三个 native SSH 目标需 native-ssh-tests/features 和 --ignored	crates/lyrel-server/Cargo.toml:19-31 与 remote/ssh.mdx；可简成权威入口。
+.agent/skills/lyrel-development/SKILL.md	61	J	常规 headless 不用 --all-features 拖入 SSH native 前提	正式 building 和 testing 按需选 feature，保留两轨区别。
+.agent/skills/lyrel-development/SKILL.md	65	J	桌面普通单元测试跑 library，binary 零用例不计	根:55 及 t-lib；留测试路径选择，根可去细节。
+.agent/skills/lyrel-development/SKILL.md	65	J	GUI 采用 gpui_kit::test/TestAppContext	既有仓库测试和 gpui-kit 编码指南，保留架构入口或正式测试指南。
+.agent/skills/lyrel-development/SKILL.md	65	J	异步集成用 tokio::test	既有测试示例；保留在具体适用测试路径。
+.agent/skills/lyrel-development/SKILL.md	66	M	CLI E2E/native glyph harness=false	CLI/root Cargo.toml；机械检查可覆盖设置。
+.agent/skills/lyrel-development/SKILL.md	66	J	native 平台必须在 OS 主线程初始化	静态 harness 值不能证明线程约束，保留故障前提。
+.agent/skills/lyrel-development/SKILL.md	66	J	测试 feature 不进入默认产品 feature	Cargo feature 检查具备机械化条件。保留分层目标。
+.agent/skills/lyrel-development/SKILL.md	67	M	Host conformance 由 cfg(test)/test-support 开启	crates/lyrel-core/src/host/conformance.rs 与配置，保留入口。
+.agent/skills/lyrel-development/SKILL.md	67	M	insights 本地/真实 stdio 回归在 lyrel-server insights_conformance，stdio 限 Unix	相关测试文件及 cfg 是确定入口，删复述须保留针对消费者的定位。
+.agent/skills/lyrel-development/SKILL.md	67	J	集成用真实 CARGO_BIN_EXE、临时目录、隔离 socket/config 并清理子进程	正式 testing 文档可承接通用夹具模式，不省略隔离。
+.agent/skills/lyrel-development/SKILL.md	67	J	GUI 写配置前 pin_test_config_dir()	lyrel-ui-base 守卫及写盘风险；保留局部测试前提。
+.agent/skills/lyrel-development/SKILL.md	68	J	零警告，已有警告逐条说明	根:54，按唯一权威合并。
+.agent/skills/lyrel-development/SKILL.md	68	J	行为变更真实运行，记录命令、退出码、日志	根:54,56 重复，保留流程触发与证据清单一份。
+.agent/skills/lyrel-development/SKILL.md	69	J	终端/CLI/headless 走可复现脚本或后台进程	正式测试场景可承接，保留这个默认路由。
+.agent/skills/lyrel-development/SKILL.md	69	J	桌面优先后台操作，前台焦点或后台不可达才申请授权	根:56 和实际 computer 工具权限，技能可只保平台验收分支。
+.agent/skills/lyrel-development/SKILL.md	70	J	截图/headless 不证明 UI、SSH、IME、安装及更新	根:56 和正式 testing 文档，保留验收边界的一处完整枚举。
+.agent/skills/lyrel-development/SKILL.md	70	J	报告已跑、跳过、缺前提和未验证	根:56 及全局验证契约；可去重复不去证据要求。
+.agent/skills/lyrel-github/SKILL.md	2	M	技能名 lyrel-github	omp skill list --json 解析至本文件，skill:// 实读可达，保留身份。
+.agent/skills/lyrel-github/SKILL.md	4	J	issue、PR、分诊、依赖、分支与清理触发	根 AGENTS.md:66 的跨工具入口。保留各独立分支。
+.agent/skills/lyrel-github/SKILL.md	5	J	只读不可推导发布，开发不可推导 GitHub 或删除权限	根:77-78 权威，描述保留简短相邻反例。
+.agent/skills/lyrel-github/SKILL.md	10	R	路径相对根，文案与边界遵根	已加载常驻规则，可删重复话。
+.agent/skills/lyrel-github/SKILL.md	10	J	工单和分诊分别读 issue-tracker 与 triage-labels	两份内部文档有实际技能入口。若合并仍须保留路由和真实标签。
+.agent/skills/lyrel-github/SKILL.md	14	J	有任务需要才读取相关 GitHub 对象与正文、评论、关系	GitHub 查询是本技能实际操作，继续保留最小范围。
+.agent/skills/lyrel-github/SKILL.md	14	M	从当前 remote 确认仓库再用 gh	docs/agents/issue-tracker.md:3 复述，可用只读入口交接。
+.agent/skills/lyrel-github/SKILL.md	15	J	issue/PR 共用编号并先识别类型	issue-tracker.md:25，保留认证与网络故障分支。
+.agent/skills/lyrel-github/SKILL.md	15	J	认证或网络错误不是编号不存在	工具报错语义不可由空结果代推，留独立保护。
+.agent/skills/lyrel-github/SKILL.md	15	J	依赖和数量用当次回读，不照抄记忆	保留现态证据标准；同文件 23 仅验写后结果。
+.agent/skills/lyrel-github/SKILL.md	16	J	GitHub 写入须明确范围，编号或调研不足以授权	根:77-78。保留授权底线和 GitHub 特定操作入口。
+.agent/skills/lyrel-github/SKILL.md	16	J	发布规格不授权实施	实施 Skill 的触发反例，可集中后保留短指针。
+.agent/skills/lyrel-github/SKILL.md	20	J	仅应要求创建 issue、规格或工单树	根:77 与 issue-tracker.md:48，合并授权规范。
+.agent/skills/lyrel-github/SKILL.md	20	J	采用批准正文和目标，不附带改父票标题/状态/标签	是实际写操作边界，保留。
+.agent/skills/lyrel-github/SKILL.md	21	J	优先建立原生 parent/sub-issue 与 blocking edges	issue-tracker.md:10,41 已承接命令。保留图构造决策。
+.agent/skills/lyrel-github/SKILL.md	21	M	blocker 使用数字数据库 id，不用编号/node_id	issue-tracker.md:41 机械字段依据，合并重复，留指针。
+.agent/skills/lyrel-github/SKILL.md	21	J	原生 API 不可用时按工单文档退化表示	issue-tracker.md:10,40-41，保留仅能力缺失时退化，不误吞权限失败。
+.agent/skills/lyrel-github/SKILL.md	22	J	使用现存分诊映射，不建第二套标签	实测五个规范标签均存在。保留项目规范或入口。
+.agent/skills/lyrel-github/SKILL.md	22	M	就绪仅计算未关闭 blocker	issue-tracker.md:41-42 与实施 Skill:20。可只读图检查，现无本地脚本。
+.agent/skills/lyrel-github/SKILL.md	22	M	就绪排除已认领任务	issue-tracker.md:42 与实施 Skill:20；关联 assignee 可机械检查。
+.agent/skills/lyrel-github/SKILL.md	23	M	写完回读正文、标签、parent、children、blocking edges、无环性	gh 可读图，未发现项目专用 gate，集中回读步骤后再删重复。
+.agent/skills/lyrel-github/SKILL.md	23	J	核对规格覆盖、只报当轮已核数量	覆盖需语义判断，数量可脚本；保留交付标准。
+.agent/skills/lyrel-github/SKILL.md	24	J	达到验收且获准才闭票	根写权限加 GitHub 个案，需保留。
+.agent/skills/lyrel-github/SKILL.md	24	J	评论提供实际证据，部分/缺前提/未验证不算完成	issue-tracker.md:50 与根:56 合并证据要求。
+.agent/skills/lyrel-github/SKILL.md	28	J	授权长任务走集成分支与 PR，简单获准提交可直走主分支	项目特有分流不可丢，区分分支布局与写授权。
+.agent/skills/lyrel-github/SKILL.md	28	J	分支策略不授提交、推送、合并权限	根:78 同义，保留唯一授权句。
+.agent/skills/lyrel-github/SKILL.md	29	J	#279 指定历史分支和后续功能分支同步时 rebase origin/main，不反复互 merge	后半线性策略仍有作用，历史特例名字可移出当期流程。
+.agent/skills/lyrel-github/SKILL.md	29	J	共享分支改写前协调	保持授权和保护其他协作者。
+.agent/skills/lyrel-github/SKILL.md	30	J	远端分支更新用 force-with-lease，拒绝先查新提交	危险操作边界，保留，需同时满足改写授权。
+.agent/skills/lyrel-github/SKILL.md	30	M	PR squash 合入，不制造 merge commit 或重写主分支	可查 GitHub merge 设置/提交图；本审计未读取设置，保留仓库策略。
+.agent/skills/lyrel-github/SKILL.md	30	J	旧已合入分支不承载后续工作	避免恢复陈旧上下文，留可操作策略。
+.agent/skills/lyrel-github/SKILL.md	31	J	其他任务从明确策略，不从历史票推广改写权限	可与 29-30 合为分支授权判断。
+.agent/skills/lyrel-github/SKILL.md	31	J	选择性提交，仅纳入本次拥有改动	当前宿主 commit namespace 提供工具，保留跨环境约定。
+.agent/skills/lyrel-github/SKILL.md	35	J	本地完成与相关验证即验收	根:78，合并。
+.agent/skills/lyrel-github/SKILL.md	35	J	授权远程交付时确保已合入，或推送且对应 CI 通过	保留证据条件与交付分支。
+.agent/skills/lyrel-github/SKILL.md	36	J	清理先查归属、未提交内容与共享引用	关闭/删除有后果，留点前核验。
+.agent/skills/lyrel-github/SKILL.md	36	J	仅授权清理本次临时文件、分支和 worktree	根:78，保留删除具体范围。
+.agent/skills/lyrel-github/SKILL.md	36	J	保留主检出、既有分支、他人工作、构建资产	开发 Skill:29 对 .conpty 特化，按 GitHub 清理留一处。
+.agent/skills/lyrel-github/SKILL.md	37	J	Docker 仅清本轮独占镜像	Docker 正在使用/共享的资产风险独立，留真实范围。
+.agent/skills/lyrel-github/SKILL.md	37	J	WSL 仅清理本次冗余文件	与镜像不同文件系统和权限，保留具体边界。
+.agent/skills/lyrel-github/SKILL.md	37	J	虚拟磁盘收缩独立确认目标、范围、授权	不属于普通交付，保留明确分支。
+.agent/skills/lyrel-github/SKILL.md	38	J	GitHub 交付报告 PR、具体提交/推送 HEAD、CI、工单和清理	实施 Skill:31 复述，保留 GitHub 的交付表述。
+.agent/skills/lyrel-github/SKILL.md	38	J	本地不伪造远程字段或以凑报告为由发布	根:78 与此文件 35，合并一处。
+.agent/skills/lyrel-implement-spec/SKILL.md	2	M	技能名 lyrel-implement-spec	omp skill list --json 解析至本文件，skill:// 实读可达，保留身份。
+.agent/skills/lyrel-implement-spec/SKILL.md	4	J	明确授权实施多票或有依赖的规格才触发	根:67 与 GitHub Skill:16，触发必须保持授权和任务形状。
+.agent/skills/lyrel-implement-spec/SKILL.md	5	J	依赖图指导隔离实施、集成评审与验收	这是独立多任务流程，保留简明描述。
+.agent/skills/lyrel-implement-spec/SKILL.md	5	J	仅规划或发布工单不触发实施	5/14 同义，留触发元信息和开始条件之一的最短表述。
+.agent/skills/lyrel-implement-spec/SKILL.md	10	R	根规则为权威	已加载说明，可删复述。
+.agent/skills/lyrel-implement-spec/SKILL.md	10	J	GitHub 策略与产品验证分别转交两个技能	两文件实际发现，留触发明确的指针。
+.agent/skills/lyrel-implement-spec/SKILL.md	14	J	取得实施授权，调研拆票发布规划不够	根:77-78、GitHub Skill:16，作为开工闸保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	15	J	实读父规格、子票、评论和实时 blocker	GitHub Skill:14-15；实施开始需要完整图，保留输出条件。
+.agent/skills/lyrel-implement-spec/SKILL.md	15	J	明确验收边界、平台和 fixture 前提	开发 Skill 支持实际准备，独有多票验收前提需保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	15	J	不虚构票号或使用过时图快照	GitHub Skill:15 同义，可删泛重复。
+.agent/skills/lyrel-implement-spec/SKILL.md	16	J	核对用户改动与集成基线，禁止为清洁重置	根:78 一般原则，集成测试需要具体基线与隔离。
+.agent/skills/lyrel-implement-spec/SKILL.md	20	M	按图求无未关闭 blocker 的前沿	issue-tracker.md:41-42，条件可读当次 API，现无本地 gate。
+.agent/skills/lyrel-implement-spec/SKILL.md	20	M	排除已认领工作	issue-tracker.md:42，留一份条件。
+.agent/skills/lyrel-implement-spec/SKILL.md	20	J	依图决策，不按票号顺序线性实施	动态重算见 26 是独立动作。保留图流程。
+.agent/skills/lyrel-implement-spec/SKILL.md	21	J	本次实施用单一集成分支	GitHub Skill:28、任务管线共有约束，留执行提示。
+.agent/skills/lyrel-implement-spec/SKILL.md	21	J	主智能体先界定切片和共享接口	独有集成职责，保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	21	J	只委派真正独立且有收益任务	需要语义判断，不机械套并行。
+.agent/skills/lyrel-implement-spec/SKILL.md	22	J	写入委派要 fresh context + 独立 worktree/分支及正确基线	根:71 有泛约束，此处接手具体工作机制。
+.agent/skills/lyrel-implement-spec/SKILL.md	22	J	优先工具的隔离，显式传递规格/工单/边界/约束/契约/可观察验收	不依赖上下文继承；保留实质性交接项。
+.agent/skills/lyrel-implement-spec/SKILL.md	23	J	按实际可用实现或只读 agent 分流，模型 role 不是 agent 名	根:71 同义。集中到实施 Skill 或当前工具契约。
+.agent/skills/lyrel-implement-spec/SKILL.md	23	J	内置 task 跟随工具契约，只有外部可见 CLI 委派才用产品技能	两条实现路径真实区别，保留相邻反例。
+.agent/skills/lyrel-implement-spec/SKILL.md	24	J	消费者可见与不确定边界用 tdd	独立测试分支，保留可达入口。
+.agent/skills/lyrel-implement-spec/SKILL.md	24	J	构建、测试与格式化时机由实际委派工具决定	防多 worktree 并发重型验证，保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	24	J	子任务交付前依据最新集成基线并记录证据/缺口	不能虚报未运行 red/green，保留成果验收。
+.agent/skills/lyrel-implement-spec/SKILL.md	25	J	集成负责人审共享接口/整套改动，仅按分支策略和授权整合	独有角色与整合边界，保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	25	M	整合后重算就绪任务	可用实时 blocker 状态计算，保留时点。
+.agent/skills/lyrel-implement-spec/SKILL.md	25	J	及时处理结果、不轮询或无必要照管内部代理	现行工具有自动投递，本处可去重复，勿扩到产品外部窗格等待。
+.agent/skills/lyrel-implement-spec/SKILL.md	26	J	对整个集成分支用 code-review，处理结果再验收	区别于分片审查，保留整体验证。
+.agent/skills/lyrel-implement-spec/SKILL.md	26	J	沿开发 Skill 验受影响路径，原生 UI/SSH/IME/打包不能由 CI/headless 代替	根:56 与开发 Skill:70 重复，只留开发入口。
+.agent/skills/lyrel-implement-spec/SKILL.md	27	J	获发布 PR 权限才在首个集成提交后开草稿	保留授权和首个提交的流程顺序。
+.agent/skills/lyrel-implement-spec/SKILL.md	27	J	审查、验收、授权齐备才 ready	明确晋级闸，保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	27	J	改工单状态、合入与清理交 GitHub Skill 且不扩权	根权限原则与本 Skill:31 重复，留转接。
+.agent/skills/lyrel-implement-spec/SKILL.md	31	J	规格逐项可追溯实现和实跑证据，缺前提/桩/TODO/收窄测试不算完成	独有逐项集成验收，保留。
+.agent/skills/lyrel-implement-spec/SKILL.md	31	J	按授权交付远程字段或本地证据，不自动推送闭票	GitHub Skill:35,38 已承接；留简短交付分流。
+.agent/skills/lyrel-release/SKILL.md	2	M	技能名 lyrel-release	omp skill list --json 解析至本文件，skill:// 实读可达，保留身份。
+.agent/skills/lyrel-release/SKILL.md	4-5	J	版本、打包、发行、资产、ConPTY、打包冒烟及回读触发	根:68 指向专项。不在常驻重复编排。
+.agent/skills/lyrel-release/SKILL.md	6	J	查询版本或草稿不授权 tag、推送、发布、覆盖资产	根:78 底线与发行高风险反例，保留短触发边界。
+.agent/skills/lyrel-release/SKILL.md	11	R	路径相对根	可去重复通告。
+.agent/skills/lyrel-release/SKILL.md	11	J	构建/ConPTY 前提与 GitHub 权限转相应 Skill	两入口实读可达，保留指针。
+.agent/skills/lyrel-release/SKILL.md	11	M	以 release 工作流及打包脚本查目标/资产，不固定历史数量或最新版本	release.yml:184,207-240 调用实际工作流，assemble-release.sh:33-43 生成清单。保留权威指针。
+.agent/skills/lyrel-release/SKILL.md	15	J	确认版本、提交、范围、授权，保留用户改动	根:78 的发布点风险确认，保留阶段闸。
+.agent/skills/lyrel-release/SKILL.md	15	M	只发 stable	assemble-release.sh:76-83 断言 stable draft，发布手工步骤仍需保留约束。
+.agent/skills/lyrel-release/SKILL.md	15	J	标题与双语正文走根发布语言规范	根:76 与模板证实，保留指针不复述。
+.agent/skills/lyrel-release/SKILL.md	16	M	workspace 版本升档同步 Cargo.lock，用 cargo update --workspace --offline	manifest/lock 与 --locked 可核，release.yml 有版本来源。保留同提交准备步骤。
+.agent/skills/lyrel-release/SKILL.md	16	J	Cargo.toml/Cargo.lock 同一已获准提交	CI 只见目标状态，需保证授权边界和原子性。
+.agent/skills/lyrel-release/SKILL.md	17	J	创建或推送 v<version> tag 需权限	独立外部副作用，留点前确认。
+.agent/skills/lyrel-release/SKILL.md	17	M	tag、目标 SHA、workspace 版本一致	release.yml 执行可检查，留入口与核对项。
+.agent/skills/lyrel-release/SKILL.md	17	M	target_commitish 使用真实 SHA	assemble-release.sh:68 的 SOURCE_SHA 已是权威；保留短输入约束。
+.agent/skills/lyrel-release/SKILL.md	18	M	工作流组装草稿，不公开发布	release.yml:207-240、assemble-release.sh:76-83 自动控制，删工作流细节复述。
+.agent/skills/lyrel-release/SKILL.md	18	J	成功的草稿流水线仍需核查同提交 CI、构建、资产和校验	人工正式发布门槛，保留。
+.agent/skills/lyrel-release/SKILL.md	18	J	草稿中英含本版变化、升级提示、限制且对应	模板只给语种，不能确认真实语义，需保留审核。
+.agent/skills/lyrel-release/SKILL.md	18	M	发布前无模板占位	assemble-release.sh:69 提供已知占位，可自动拒绝匹配再减文。
+.agent/skills/lyrel-release/SKILL.md	22	M	目标草稿每个资产查大小、SHA-256、可用服务端 digest	assemble-release.sh 做草稿上传校验，本地下载再对照是独立证据；保留真实入口与全量范围。
+.agent/skills/lyrel-release/SKILL.md	22	J	不用历史数量或抽样替代完整性	工作流实时矩阵和精确名单已有，保留验收标准。
+.agent/skills/lyrel-release/SKILL.md	23	M	Windows 归档含 ConPTY 组件、许可、清单及架构/版本/摘要	.github/scripts/verify-windows-package.ps1 和 bundle-windows.ps1 负责可执行检查；留指针和审核关卡。
+.agent/skills/lyrel-release/SKILL.md	23	J	打包显式暂存和断言，不依赖可缓存 build.rs 副作用	CI 打包脚本具体入口，保留缓存失效陷阱。
+.agent/skills/lyrel-release/SKILL.md	24	J	隔离解包并运行分发二进制，target/ 不作替代	验证对象必须是真实资产，保留。
+.agent/skills/lyrel-release/SKILL.md	24	M	Windows CLI/server 版本与安装器 X.Y.Z.0 同版本	可运行分发二进制和读文件属性，未实跑。保留核对项。
+.agent/skills/lyrel-release/SKILL.md	25	J	Linux server 用匹配 libc/依赖 Docker 冒烟，只在适用时 WSL 并记录	开发 Skill:57 同义，发行保留分发物特化。
+.agent/skills/lyrel-release/SKILL.md	25	M	检查静态链接及 AArch64 静态 ELF64	.github/scripts/assert-static.sh 及 release-build.yml 是可执行入口，不凭文件名。
+.agent/skills/lyrel-release/SKILL.md	26	M	核对 macOS 两个 BundleVersion 字段和真实签名	bundle-macos.sh 与 assert-macho.sh 可查部分；真实签名需按资产核验。
+.agent/skills/lyrel-release/SKILL.md	26	J	历史 ad-hoc/unsigned 不能当当前事实	签名状态实时判定，合并成保留的核验规则。
+.agent/skills/lyrel-release/SKILL.md	27	J	记录安装、原生窗口、中文 IME、SSH、在线更新是否实测	根:56 及开发 Skill:70 同义，但发行资产验收留明细。
+.agent/skills/lyrel-release/SKILL.md	27	J	归档、版本及 checksum 只证明对应检查	保留证据边界，合并到发布验收。
+.agent/skills/lyrel-release/SKILL.md	28	J	验证不足保持 draft，不先公开再补	release 工作流只 draft，手工公开需要独立约束，保留。
+.agent/skills/lyrel-release/SKILL.md	32	J	公开发布要授权覆盖具体版本和操作，未授权交付草稿证据	高影响外部操作，保留本技能关卡。
+.agent/skills/lyrel-release/SKILL.md	32	M	发布后核验 tag/SHA、draft、prerelease、Latest、完整资产和 checksum	可通过只读 API 和下载核查，保留时点。
+.agent/skills/lyrel-release/SKILL.md	32	J	不得重跑覆盖已发布资产	assemble-release.sh:76-104 自动防护，人工同样遵守，保留。
+.agent/skills/lyrel-release/SKILL.md	36	J	停止本轮测试 daemon/app，仅清自建隔离配置和临时文件	GitHub Skill:36 一般清理，发行保留明确对象与归属。
+.agent/skills/lyrel-release/SKILL.md	36	J	留证据与构建资产，分支/镜像/磁盘另按 GitHub Skill	开发 Skill:29、GitHub Skill:36-37 保留真实入口。
+.agent/skills/lyrel-release/SKILL.md	37	M	Unix PowerShell 分隔符用 IO.Path.PathSeparator	crates/lyrel-core/src/daemon/shell_integration/agent_scope.ps1:56 有真实用法，迁相邻脚本或跨平台开发约束。
+.agent/skills/lyrel-release/SKILL.md	37	M	Windows 跨盘 fixture 用 copy，不依赖 rename/hard-link	平台文件系统可重现，迁测试夹具及正式 testing 指南。
+.agent/skills/lyrel-release/SKILL.md	38	J	macOS cross-daemon graphics-budget 关注 viewport 发布及事件泵顺序	属专项历史诊断，迁特定测试或故障参考，待查是否仍需运行。
+.agent/skills/lyrel-release/SKILL.md	38	J	重试成功不能证明竞态已修复	判断需保留在并发验证说明，发行技能可删泛重复。
+docs/agents/domain.md	3	J	领域探索前消费项目领域文档	根 AGENTS.md:62 实际入口。内部人/agent 双用途索引，还需保留独有术语和迁移目标。
+docs/agents/domain.md	7	R	读根和任务涉及正式文档	AGENTS.md 已加载，保留面向主题的正式入口。
+docs/agents/domain.md	7	J	以源码配置和实际运行核对文档约束	指南与源码漂移已见 CLI 公布契约，保留冲突处理。
+docs/agents/domain.md	8	J	使用 GLOSSARY.md 定义术语	真实 glossary 存在，留唯一指针。
+docs/agents/domain.md	9	J	按改动范围读相关 ADR	docs/adr/ 共 8 份当前 ADR，有实际复用价值，保留。
+docs/agents/domain.md	11	R	没有词表/ADR 时静默继续	基线已同时存在二者，泛模板可删。
+docs/agents/domain.md	11	J	术语或决策落定后才由 domain-modeling 创建	与根:77 的建规格授权一起保留；当前没有创建缺文件的需要。
+docs/agents/domain.md	15-23	R	单上下文目录示意	现有目录布局可查，删模板树。
+docs/agents/domain.md	25	R	将来出现 GLOSSARY-MAP 切多上下文并读子域文档	基线无 GLOSSARY-MAP，真实架构未采用；可删假设性模板，待实际结构变化时更新。
+docs/agents/domain.md	29	R	lyrel 是桌面本机/远程开发终端工作台	根 AGENTS.md:5 与 GLOSSARY.md:3 同义，去重复。
+docs/agents/domain.md	30	J	桌面本地开发在桌面应用所在机器执行	根不含精确定义，术语使用时保留简明释义或随词表迁移。
+docs/agents/domain.md	31	J	桌面远程开发由桌面应用连接另一主机并在其执行	明确定义与手机边界相关；可向词表合并。
+docs/agents/domain.md	32	R	手机操作不是桌面远程开发，产品不涵盖	根 AGENTS.md:5 是边界权威，去重复。
+docs/agents/domain.md	33	J	待关闭保留约 60 秒及原进程/PID，可撤销	ADR-0007 与正式会话文档是深入依据，GLOSSARY.md 没有术语条目；先补入口再删本定义。
+docs/agents/domain.md	33	J	立即终止和 CLI 终止不进入待关闭	ADR-0007 具独立行为例外，保留可达性。
+docs/agents/domain.md	34	J	休眠必须先保存全标签页再停止，任一失败保持运行可重试	ADR-0007 收录两阶段故障语义，当前词表未涵盖，迁术语或指向正式定义。
+docs/agents/domain.md	35	J	空闲回收读线程与可回收终端状态但保留原进程、PTY/SSH	ADR-0007；属局部技术词，保留按任务的 ADR 入口。
+docs/agents/domain.md	35	J	元数据查询不可触发唤醒	ADR-0007 按需访问语义，不能仅保词名。
+docs/agents/domain.md	36	J	优先附着 viewport checkpoint 与单调 seq，之后按序后台拼历史	ADR-0008；同术语需与协议和正式架构对齐。
+docs/agents/domain.md	37	J	只有控制端能输入和调整尺寸，观察者只读	ADR-0008；产品安全语义保留。
+docs/agents/domain.md	37	J	显式接管才移交控制，断开不隐式移交	ADR-0008；保留故障边界。
+docs/agents/domain.md	38	J	程序经 OSC 7577 提交恢复记录、daemon 依 TOML 信任验证	正式产品恢复文档与协议；保留可达术语及其安全条件。
+docs/agents/domain.md	38	M	每条程序恢复记录最多自动尝试一次	可用恢复消费者测试固定，文本删前需兼顾负向分支。
+docs/agents/domain.md	39	J	自适应分屏按长宽比向右/向下对半且不自动全局均衡	正式终端分屏文档可查行为，现词表无条目，保留条件或迁定义。
+docs/agents/domain.md	40	J	PiP 归当前标签，与停放共用浮动模型	website/src/content/docs/cli/reference.mdx:35-52 描述产品契约。移词时仍保留所有权关系。
+docs/agents/domain.md	41	J	远端拖放或 cp 原子替换确认丢失明确显示 Result Unknown	正式传输与 CLI 契约可索引，当前 glossary 无词；保留后迁。
+docs/agents/domain.md	41	J	结果未知不算成功，也不向终端注入未确认路径	关键失败行为，不应与文字复述一起删。
+docs/agents/domain.md	45	J	issue、提案、假设、测试名用术语表且避禁用同义词	GLOSSARY.md:55-61 确有禁用词，留术语门槛。
+docs/agents/domain.md	46	J	区分自造词与真实缺口，后者转 domain-modeling	技能存在，保留决策路由。
+docs/agents/domain.md	47	J	输出和 ADR 冲突时显式说明	保留领域治理，示例中 ADR-0007 实为会话生命周期，可删不相关例子或换真实示例。
+docs/agents/domain.md	51	J	产品行为回写正式使用文档	正式站是人用/双用途的实际入口。留维护去向。
+docs/agents/domain.md	51	J	依赖/平台/工程约束由安装指南或仓库规则承接	building.mdx/testing.mdx 能接手命令和验收，根保留底线。
+docs/agents/domain.md	51	J	视觉约束写到设计规范	docs/design-system.md 权威，保留按任务入口。
+docs/agents/domain.md	52	J	文档/术语/代码冲突指位置和影响，查证后处置	保留查证与产品范围保护。
+docs/agents/domain.md	53	J	只保当前约束与验收缺口，历史试验不冒充现状	正式文档维护政策，保留或与 52 合并。
+docs/agents/domain.md	54	J	确认结论收敛到正式来源，不擅建词表/ADR/规格/工单树	根 AGENTS.md:77 已管授权，留术语内容合并去向。
+docs/agents/issue-tracker.md	3	J	工单与规格存放 GitHub Issues	根 AGENTS.md:77 权威。内部双用途操作参考可合并常驻复述。
+docs/agents/issue-tracker.md	3	M	操作用 gh，按 remote 识别 checkout 仓库	GitHub Skill:14；本机 gh 2.106.1 可读计划内仓库，保留明确目标。
+docs/agents/issue-tracker.md	7	R	创建 issue 的 title/body 与多行正文	gh 命令帮助和当前工具契约可查。删通用命令示例，保留授权和正文批准。
+docs/agents/issue-tracker.md	8	M	读取工单的 number/title/body/labels/comments	是必要读取字段清单，能一条命令收集，可与 GitHub Skill 合并。
+docs/agents/issue-tracker.md	9	M	列工单读状态、标签、评论字段，按需筛选	gh list 实际入口，格式可调用 --help，默认不可全扫。
+docs/agents/issue-tracker.md	10	M	创建/更新子票走 --parent 或 --add-sub-issue	本机 gh 2.106.1 两个帮助项已实际读到。具体起始 2.94+ 未独立证实，删硬编码版本或以功能探测替代。
+docs/agents/issue-tracker.md	10	M	旧 gh 用 REST sub_issues 与 child 数字 db id	历史版本仍可能适用，需要保留字段差异。未执行写操作。
+docs/agents/issue-tracker.md	10	J	无原生子票能力才降级 Part of #parent	独立兼容决策，合并 40；权限错误不等于功能缺失。
+docs/agents/issue-tracker.md	11	R	评论命令语法	gh help 可查，删通用命令复述。
+docs/agents/issue-tracker.md	12	R	增删标签命令语法	gh help 可查，保留标签映射和写授权。
+docs/agents/issue-tracker.md	13	R	关闭命令语法	gh help 可查，保留关单验收。
+docs/agents/issue-tracker.md	17	J	PR 当前不作为请求入口	项目标记与流程，保留当前策略。
+docs/agents/issue-tracker.md	17	J	将来把外部 PR 当请求才设 yes，声称 /triage 读标记	基线仓库没有 /triage 实现，外部技能消费未确定；删模板注释前要验证消费者，保留现态标记。
+docs/agents/issue-tracker.md	19	J	只有 yes 才让 PR 共用 issue 标签状态	当前 false，隔离作为将来分支，不应当现行规则。
+docs/agents/issue-tracker.md	21	R	PR 读取与 diff 语法	现行 GitHub Skill 有实际 PR 阅读；命令查帮助，不需在禁用分支重复。
+docs/agents/issue-tracker.md	22	M	排除 OWNER/MEMBER/COLLABORATOR 后列外部 PR	专用于当前禁用分支，可移至按需参考；依赖外部 /triage 前先验证。
+docs/agents/issue-tracker.md	23	R	PR 评论/标签/关闭命令语法	通用 gh help 可查，删除分支文字仍要保留 PR 授权。
+docs/agents/issue-tracker.md	25	J	裸编号先区分 PR/issue，先查 PR 再回退 issue	GitHub Skill:15 有故障语义；合并时保留非 404 不得回退为不存在。
+docs/agents/issue-tracker.md	29	J	技能提到发布不足以授创建权限，须明确批准范围	根 AGENTS.md:77、GitHub Skill:16,20 同义，保留统一权限。
+docs/agents/issue-tracker.md	33	R	获取相关票读取本文件的命令	内部指针可归并到必读字段。
+docs/agents/issue-tracker.md	37	J	/wayfinder 的 map 是 issue，child 是票	项目树可用，当前基线无外部技能实证和可加载名称，现行项目依赖图用途仍保留。
+docs/agents/issue-tracker.md	39	J	map 用 wayfinder:map 标签并保存 Notes/Decisions/Fog	只读标签枚举实际见五个标准标签，未出现 wayfinder 前缀。当前接入缺口，不依据未加载就删除整段。
+docs/agents/issue-tracker.md	40	M	child 用 native sub-issue 或互链正文降级	与 10 同义，原生路径真实可用。保留 Map 回链条件。
+docs/agents/issue-tracker.md	40	J	wayfinder research/prototype/grilling/task 标签与认领指派	前缀标签实际未出现，迁为条件模板或经批准接入，别自动创建。
+docs/agents/issue-tracker.md	41	M	原生阻塞 REST 使用数字数据库 id	GitHub Skill:21 同义，命令和字段只留一份，未执行写。
+docs/agents/issue-tracker.md	41	M	读取 blocked_by 计未关闭阻塞者	GitHub Skill:22 和实施 Skill:20 实际消费此条件。字段变化要以同轮图查询核验。
+docs/agents/issue-tracker.md	41	J	无原生依赖时在 child 顶部写 Blocked by，关闭所有 blocker 才解除	保留独立降级语义，不能按标签或未核对缓存判定。
+docs/agents/issue-tracker.md	42	M	前沿只从父 map 内取 open child、无 open blocker 且无 assignee	可机械化查询，目前未见本地自动解析，保留计算输入和范围。
+docs/agents/issue-tracker.md	42	J	按 map 顺序取首个	外部 Wayfinding 顺序策略，实施 Skill:20 依图并行区别。明确此处分支。
+docs/agents/issue-tracker.md	43	J	认领用 add-assignee 并视为首次写操作	必须先获写权限，命令可由 gh help 接手，具体权限拟合根规则。
+docs/agents/issue-tracker.md	44	J	解决顺序评论、关闭、追加 map 决议上下文	GitHub Skill:24 有真实验收点。外部 gist 写为单独副作用，若未来采用需授权。
+docs/agents/issue-tracker.md	48	J	只在明确要求时创 issue/规格，不自动开工单树或文档目录	根:77 权威，删同义复述。
+docs/agents/issue-tracker.md	49	J	用户给工单号/规格/链接先读取真实内容	GitHub Skill:14 与实施 Skill:15；保留可达入口。
+docs/agents/issue-tracker.md	50	J	完结凭实际证据，部分或缺前提不能写完成	GitHub Skill:24 与根:56 权威，合并。
+docs/agents/triage-labels.md	3	J	五个规范角色映射到项目实际标签	GitHub Skill:10 实际入口。gh label list 实见全五名，内部维护者与智能体均消费，保留映射权威。
+docs/agents/triage-labels.md	7	M	needs-triage 用同名标签	已读远端标签；可比对映射漂移。
+docs/agents/triage-labels.md	7	J	needs-triage 等维护者评估	标签策略语义需保留。
+docs/agents/triage-labels.md	8	M	needs-info 用同名标签	已读远端标签；可比对映射漂移。
+docs/agents/triage-labels.md	8	J	needs-info 等报告者补资料	标签策略语义需保留。
+docs/agents/triage-labels.md	9	M	ready-for-agent 用同名标签	已读远端标签；可比对映射漂移。
+docs/agents/triage-labels.md	9	J	ready-for-agent 需完整规格且适合无人值守	这是队列选择标准，保留人工判断。
+docs/agents/triage-labels.md	10	M	ready-for-human 用同名标签	已读远端标签；可比对映射漂移。
+docs/agents/triage-labels.md	10	J	ready-for-human 需要人工实施	角色区别须保留。
+docs/agents/triage-labels.md	11	M	wontfix 用同名标签	已读远端标签；可比对映射漂移。
+docs/agents/triage-labels.md	11	J	wontfix 不处理	现行分诊状态，应保留。
+docs/agents/triage-labels.md	13	J	按角色映射用真实标签字符串	GitHub Skill:22 重复，保留可读映射入口。
+docs/agents/triage-labels.md	13	R	用 gh issue edit --add-label 应用	issue-tracker.md:12 与 CLI 帮助冗余，删命令示例。
+docs/agents/triage-labels.md	15	J	改名时同步 GitHub 仓库标签	保留协同约束，远端写操作仍需明确授权。
+skills/lyrel/SKILL.md	2	M	产品技能名 lyrel	crates/lyrel-protocol/src/core/lyrel_skill.rs:31-44,71-80 内嵌三文件并纳入 bundle hash。crates/lyrel-cli/src/commands/skill.rs:20-26,55-81,145-156 提供 show --file/setup/status/remove。src/ui/settings/skills/lyrel_guide.rs:218-221,491-507 通过设置的 Skills 页消费。公开 npx 入口见双 README 和 /cli/agent-skill/。本机 PATH 上的 0.5.4 运行 skill show 报 unexpected argument 'show'，基线分发路径由源码与既有测试确认，未安装或运行本基线打包产物。保留产品身份与路径。
+skills/lyrel/SKILL.md	4	J	Lyrel 终端基本操作时触发	保留现成 workspaces、pane、ID 与执行分支。
+skills/lyrel/SKILL.md	4	J	外部可见 agent 委派与并行结果收集触发	保留对 delegation.md 的专门路由，避免误匹配内置 task 委派。
+skills/lyrel/SKILL.md	4	J	长期运行、交互、有状态、真实 PTY 程序可用 pane	正文 32-37 提供选择依据，description 去同义场景串但保留各分支。
+skills/lyrel/SKILL.md	4	J	查看已有终端、agents、ports 时触发	保留只读 branch 与符号触发。
+skills/lyrel/SKILL.md	4	J	任何提及 Lyrel、另一个智能体或工作区都触发	根工程、内置 task、泛工作区均有相邻反例，缩触发后盲测避免误命中。
+skills/lyrel/SKILL.md	4	M	LYREL_PANE 设置表示在窗格内且所有命令无需准备	远端 -m 忽略本地 env，preview 需 GUI，doctor socket/hook 仍需核验；绝对承诺需改。
+skills/lyrel/SKILL.md	10	R	CLI 为轻量非交互 server 客户端	CLI overview 与 architecture.mdx，删纯身份复述。
+skills/lyrel/SKILL.md	10	M	--json 可机器读取	cli.rs 与各 subcommand 实现，保留没有 stdout 混流的现行契约。
+skills/lyrel/SKILL.md	10	J	GUI 退出后 daemon 窗格仍可访问	公开 overview 与根:9，留操作上的生命周期区分。
+skills/lyrel/SKILL.md	10	J	preview 需窗口消费	cli/preview 实现及正式参考，留 GUI 前提。
+skills/lyrel/SKILL.md	15-19	M	doctor 检查可达、协议、hooks 与配置/WS/pane env	commands/diagnostics.rs 与 commands.md:224-228，留入口，删长复述。
+skills/lyrel/SKILL.md	21	M	省目标用 LYREL_PANE，run --keep 用 LYREL_WS	commands.md:35-36、address.rs，保留默认与目标安全语义。
+skills/lyrel/SKILL.md	21	M	外部 shell 缺显式目标报错	commands.md:39-40 复述。远端也必须显式，需补现行 -m caveat。
+skills/lyrel/SKILL.md	23	J	外部委派前查 hooks，缺失可能无法匹配状态	commands/diagnostics.rs 和 delegation:179；全称「只会超时」忽略 exit/free，改为状态不可依赖。
+skills/lyrel/SKILL.md	25	J	无法连接就告知用户，不擅启其 server	产品重要授权边界，公开 agent-skill:64 同义，保留安装包离线可达。
+skills/lyrel/SKILL.md	30	R	正文用四个任务分支组织	32-35 才是触发条件，去引子不影响路由。
+skills/lyrel/SKILL.md	32	J	运行真实 TTY/耗时不应阻塞的命令分支	留路由，具体调用按 run 的等待分支修正。
+skills/lyrel/SKILL.md	33	J	有状态程序用 send/read 循环	留路由，工具例子可缩。
+skills/lyrel/SKILL.md	34	J	查别的窗格、agent、端口默认只读	保留产品安全 operative text。
+skills/lyrel/SKILL.md	35	J	外部委派先读 delegation.md	安装包强指针，35/191/249 可合为一处触发加尾部索引。
+skills/lyrel/SKILL.md	37	J	不用 PTY 或观看需求的一次性任务走普通 shell	相邻反例决定触发边界，保留。
+skills/lyrel/SKILL.md	37	J	持续超出轮次、真实 PTY 或用户观看选择 pane	开运行器前需语义判断，保留压缩后的决策。
+skills/lyrel/SKILL.md	44	M	%pane ID 生命周期稳定	CLI address 和 pane 列表，行为示例可交 reference。
+skills/lyrel/SKILL.md	45	M	@数字全机树顺序，增删会改变	commands.md:254 与 resolve 代码，保留高风险地址 caveat。
+skills/lyrel/SKILL.md	46	M	@UUID 稳定指定 tab	commands.md:254，保留替代途径。
+skills/lyrel/SKILL.md	47	M	workspace 用名称、唯一前缀或 UUID	commands.md:233。名称可重命名、前缀可新增歧义，只有完整 ID 可承诺稳定。
+skills/lyrel/SKILL.md	49	J	@N 使用前重解；跨步骤存稳定 ID	由 address 风险导出的操作要求，留一句。
+skills/lyrel/SKILL.md	51	M	裸数字 pane/tab 一般可解析，JSON ID 可复用	commands.md:121 和 send 拒绝歧义裸数字，需要显式前缀；别留全称「任何」。
+skills/lyrel/SKILL.md	53	M	省地址用环境，显式目标优先	address.rs 与 dispatch_tests.rs:36，补 -m 忽略本地 env，不需和 21 重复。
+skills/lyrel/SKILL.md	63-68	M	run 创建可见 PTY、流输出并返回子进程退出码	commands/execution.rs、execution/tests.rs:17，保留对 Bash 与 exec 的分支区别。
+skills/lyrel/SKILL.md	64	M	run --cwd 控制 cwd	CLI help 与 commands.md:80 复述，可删单独示例。
+skills/lyrel/SKILL.md	65	M	run --keep 把窗格保留成标签	commands.md:79 与运行实现。留工作区前提。
+skills/lyrel/SKILL.md	70	M	--keep 需 --ws 或 LYREL_WS	CLI 实现与 commands.md:79，同义去重。
+skills/lyrel/SKILL.md	70	M	run --json 流混合只能取最后一行	基线 execution.rs:46,84 与 execution/tests.rs:368-401 已改成 child→stderr，stdout 单独 JSON。删除过期做法并纠正同源表格和正式 docs。
+skills/lyrel/SKILL.md	70	M	run 新 pane 宽度固定 120，长行可能折	backend/real.rs:23 尺寸常量能证实默认值，新增可见布局和异步用例需区分初始与永久宽度。
+skills/lyrel/SKILL.md	75-79	M	exec 在已有 shell prompt 原地执行并返回输出与真实退出码	commands/execution.rs 与对应 tests；保留相对 run 的选择。
+skills/lyrel/SKILL.md	79	M	沿用 cwd、环境、历史，raw 保留转义	commands.md:88-104 详述，可缩至一句，不能误导为子进程 argv。
+skills/lyrel/SKILL.md	81	M	exec 要集成 prompt marker 且当前 shell 可输入	commands/execution.rs:128 与 execution tests，保留硬前提及自 pane 正忙 caveat。
+skills/lyrel/SKILL.md	81	M	-- 后由 shell 解析，运算符按单行正确引用	commands.md:88 与解析 tests。保留一个例子。
+skills/lyrel/SKILL.md	81	J	无人值守设置 timeout，超时 124 且不停止命令	保留实质性失败语义和收尾办法。
+skills/lyrel/SKILL.md	86	R	非阻塞 pane 可先发后查	89-104 已说明步骤，删过渡复述。
+skills/lyrel/SKILL.md	89-93	M	split 输出 %ID，--v 下、--h 右且方向必填	commands.md:116、pane tests。只留实际惯用路径或转引用。
+skills/lyrel/SKILL.md	95	J	split 当前 pane 改用户可见布局，告知并清理自建资源	与 221-227 权限配套，留资源归属条件。
+skills/lyrel/SKILL.md	97-102	M	无上下文时 new --json 一次得 id、pane，避免搜索树	commands.md:109 与 workspace 实现。示例可留一次，delegation 引用。
+skills/lyrel/SKILL.md	104	M	send 模拟输入，--enter 补回车，可单独 Enter	send/tests；保留勿对其他 pane 写与新 pane 复核。
+skills/lyrel/SKILL.md	104	J	send 不等待或确认执行，另读或 wait	独立于已回 ACK 的语义，需保留。
+skills/lyrel/SKILL.md	106	M	--key 支持命名键、Ctrl/Alt 与有序重复，先文本	commands.md:129-137 与 send/tests，正文去长键名列表，保 C-c。
+skills/lyrel/SKILL.md	106	J	^C 文本不是 Ctrl-C，应使用 --key C-c	三处同义。保留主技能快捷说明，引用委派操作。
+skills/lyrel/SKILL.md	108	J	秘密不放 argv 或历史，必要输入用 stdin/file	send 实现的安全限制，产品体系应本地保留，举例避免未经授权发送秘密。
+skills/lyrel/SKILL.md	108	M	stdin/file 原字节不在 JSON 回显	commands.md:125 与 send/tests；与 --paste 同用时可变换，保留条件。
+skills/lyrel/SKILL.md	108	J	对端是否回显由接收程序决定	命令不应替用户推断凭据安全，产品保留 caveat。
+skills/lyrel/SKILL.md	109	J	多行文本默认换行能触发执行，检查 bracketed before paste	send/tests:378 与 commands.md:127，保留模式未开就逐行执行的危险分支。
+skills/lyrel/SKILL.md	109	M	--paste 用模式边界并在 JSON 报 bracketed	send.rs 与测试，细节放 command reference。
+skills/lyrel/SKILL.md	113-118	J	预览网页可送到当前工作区侧面板	产品动作会改可见状态，依照任务授权，保留分支和最小示例。
+skills/lyrel/SKILL.md	120	M	preview 接 http(s) 或 HTML 路径，cwd/--pane/LYREL_PANE 定位	正式 CLI reference:211-213、commands/preview.rs 保留可执行入口。
+skills/lyrel/SKILL.md	120	M	同 pane 复用预览、保留终端焦点	正式 reference 相应语义与 GUI 消费，待运行验证，保持产品约定。
+skills/lyrel/SKILL.md	120	M	远程 loopback 由所属 Host 转发	正式 CLI reference 与 GUI Host，保留远程前提。
+skills/lyrel/SKILL.md	122	J	成功仅表示请求投递，截图反馈由用户明确分享	正式参考与权限边界，保留。
+skills/lyrel/SKILL.md	124	J	新 pane 初始化可能吞 Enter	delegation:58,62 同义，保留用户可见失败模式。
+skills/lyrel/SKILL.md	124-131	J	首次 send 后读屏，仍停 prompt 才补 Enter	只在新窗格首次发送，避免重复执行，不可删边界。
+skills/lyrel/SKILL.md	139-143	M	capture 默认原输出，--plain 模拟网格含折行、覆盖与光标	commands.md:146-154 与 capture/tests，主技能保留便于读取的选择。
+skills/lyrel/SKILL.md	145	M	capture 是快照，默认最近分段；scrollback 全环	commands.md:142-144,160。留快照/尺寸变更风险，具体参数可转参考。
+skills/lyrel/SKILL.md	150	J	屏幕不能证明完整结果或退出码，优先 exec 或文件	委派 reference 119-123 的独立 git 交付同理念，保主技能输出选择。
+skills/lyrel/SKILL.md	153-158	J	发送命令时用日志和真实退出码，完成后读文件	示例固定 /tmp 文件不隔离任务，需采用本轮唯一路径并明确 shell 可写/同宿主前提。
+skills/lyrel/SKILL.md	163-169	J	等待命令用 wait free 而非屏幕轮询	wait 实现和 orchestration.mdx:73-100。保留实质路径。
+skills/lyrel/SKILL.md	169	M	free 依赖可用证据，changed 要观测忙碌	wait/tests 的假空闲与变化检查，保留独有结果与快捷命令 caveat。
+skills/lyrel/SKILL.md	171-177	R	send、wait、读结果、关闭示例	153-166 重复。仅合并成一份可关联本次结果的示例和自建清理。
+skills/lyrel/SKILL.md	180	M	wait 成功 0、超时 124、失败查 JSON exit/unknown/free_unknown	commands.md:202 与 wait.rs，详表参考，保关键状态。
+skills/lyrel/SKILL.md	182	J	短命令可能错过采样，优先 run/exec 或唯一产出	orchestration.mdx:94-100 同义但安装包可能离线，保留操作短警示。
+skills/lyrel/SKILL.md	184	M	procs 显进程树、前台星号、监听端口	commands.md:166-169 与 capture/procs，去表格式复述。
+skills/lyrel/SKILL.md	184	J	procs 没进程不证明 agent 结束，结合 agents	orchestration 与 delegation:60，保留诊断边界，勿断言永远看不到 agent。
+skills/lyrel/SKILL.md	189	R	代理报告 working/waiting/done，wait 等代理状态	commands.md 与 delegation.md 状态表，主技能只保委派触发。
+skills/lyrel/SKILL.md	191	J	启动委派前读六步专门指南	读路径有真实 bundle 消费，与 35 同义可合并。
+skills/lyrel/SKILL.md	193	J	委派关键操作规则在启动前生效	194-198 与 191 指针可精简，但不能弱化启动前必读。
+skills/lyrel/SKILL.md	195	J	使用已证实原生交互入口；失败保留错误和任务	集成产品能力不同，保留独有跨 agent 路由及正式 overview 指针。
+skills/lyrel/SKILL.md	195	R	列 omp、Kimi Code、pi、OpenCode 2.x、Hermes、agy	website/src/content/docs/agents/overview.mdx 能力表是实时权威，别复制易漂移名录，不能用产品同能力替代。
+skills/lyrel/SKILL.md	196	J	写入委派独占 worktree	delegation:18 同义。主技能精简仍必须在动手前可达。
+skills/lyrel/SKILL.md	197	J	约定授权提交，从 diff/git 收交付	delegation:48,114-123 是权威步骤。保留 git 与屏幕的证据边界。
+skills/lyrel/SKILL.md	198	J	新窗格首次发送后复核启动	124-131、delegation:58，合并复述但保流程内时点。
+skills/lyrel/SKILL.md	204	R	lyrel ls 查看工作区、tab/pane 数量与附着方	commands.md:69-72 有字段细节，主技能可用概况短标签。
+skills/lyrel/SKILL.md	205	R	ws tree 查看一个工作区的布局和 cwd	commands.md:238,249 已有，主技能只保选择指针。
+skills/lyrel/SKILL.md	206	R	pane ls 查看 pane 所属 WS/tab、cwd 与存活	commands.md:273 已有，可合并轻量导航。
+skills/lyrel/SKILL.md	207	R	pane ls --all 可看 orphan	commands.md:274,279-280 已有，保只读排查与不要自动清理的边界。
+skills/lyrel/SKILL.md	208	R	agents 查看本机编程智能体及状态	commands.md:176-178，主技能可只保操作前检查。
+skills/lyrel/SKILL.md	209	R	status 给出 server PID、uptime 与连接信息	commands.md:219 已有，保看概况路线。
+skills/lyrel/SKILL.md	210	R	machine ls 查看机器连接	commands.md:291-292 已有，主技能可只保 remote 路由。
+skills/lyrel/SKILL.md	211	J	events 持续输出直至中断	commands.md:214 已有，移格式细节，保长阻塞警示。
+skills/lyrel/SKILL.md	214	M	agents 列已识别状态和消息、自身也列、hooks diagnostics	commands.md:176-178 和 agents 实现，删详细格式复述。
+skills/lyrel/SKILL.md	216	M	--json 可解析，-q 抑制成功而不抑制错误	Commands.md:25-26 与实际 output，保必要旗标。
+skills/lyrel/SKILL.md	221	J	非自建真实会话默认只读	产品安装包的总权限边界，正式 agent-skill.mdx:54-65 仅人用镜像，不去离线保护。
+skills/lyrel/SKILL.md	223	J	不向非自开 pane 执行 send/exec，写前核对 agents，慎用 C-c	保留不可自动推导写权和错 pane 中断警示。
+skills/lyrel/SKILL.md	224	J	不关闭非自建 pane/tab/workspace	commands.md 的终止语义不等于权限，安装包须留授权边界。
+skills/lyrel/SKILL.md	225	J	orphan 批量清理留用户处理	commands.md:284 重复，可合成一份核心禁区并留参考警示。
+skills/lyrel/SKILL.md	226	J	不得擅自 stop/restart，故障交用户	手工 restart 仍有 handoff/fallback，保授权禁区。
+skills/lyrel/SKILL.md	226	M	stop/restart 一概终止所有窗格	commands.md:305 和 CLI server.rs 的 handoff 显示 restart 可尝试原位保留，本句须纠正为可能终止，不删保护。
+skills/lyrel/SKILL.md	227	J	只清自建临时资源	GitHub/外部用户的安全路径不同，产品包保留授权和归属。
+skills/lyrel/SKILL.md	227	M	close 可多 ID，ws rm 挂断自有 pane	commands.md:241,276,282。正文可缩写，保清理影响。
+skills/lyrel/SKILL.md	227	M	中断 run 可能留下仍在运行 orphan，使用 pane ls --all 可见	commands.md:81,245,279 更准确。删「真正会造成」排他因果。
+skills/lyrel/SKILL.md	232	M	-m 经本地既有连接路由命令	commands.md:24 与 dispatch，部分本机命令不接受。改「任意」为命令支持范围。
+skills/lyrel/SKILL.md	235	M	示例用 -m 在已连接远程读取 workspace 列表	CLI dispatch 与正式参考，保无写只读例。
+skills/lyrel/SKILL.md	236	M	示例用 -m 在已连接远程执行真实 PTY 命令	CLI dispatch 与执行实现，保执行前授权与配置隔离。
+skills/lyrel/SKILL.md	239	M	按完整连接键或主机名，不自行连接	CLI resolve_route 与正式 reference:17，保已有连接前提。
+skills/lyrel/SKILL.md	239	J	断线和跳板/代理受限反馈给用户，从 GUI 连接	权限与当前支持范围不能互相代替，保留实情报告。
+skills/lyrel/SKILL.md	244	M	ws stop、machine connect/disconnect 已解析但拒绝	commands.md:314-315 与 workspace/server dispatch。可改单指针，由实际可用子命令验证。
+skills/lyrel/SKILL.md	249	J	delegation 指南用于外部委派前按需读取	编译 bundle 与产品页公开承诺，路径不可直接删除。
+skills/lyrel/SKILL.md	250	J	未覆盖操作或编排 JSON 时读 commands	公开分发的两参考之一。命令契约先由实现校准，不能仅替换为缺 exec/老 run 的网页。
+skills/lyrel/references/commands.md	4	J	安装包提供按需命令、标志与 JSON 参考	协议 lyrel_skill.rs:36-42 编译内嵌、CLI skill show --file、CLI 和设置 Skills 页安装以及公开 agent-skill.mdx:19-21 都消费该接口。正式命令页缺 exec 并保留旧 run JSON。修正并统一可生成来源前保留此离线参考。
+skills/lyrel/references/commands.md	6-15	R	章节目录与锚点导航	与局部标题重复但方便按需加载。短表可保，改标题须保留显式锚点。
+skills/lyrel/references/commands.md	20	M	全局标志可位于子命令前后	cli.rs 与 CLI parser tests，生成参考可接手。
+skills/lyrel/references/commands.md	24	M	-m 用已有连接且可匹配全键或主机名	CLI backend 与正式 reference:17 交叉证据。可减同义，保兼容输入。
+skills/lyrel/references/commands.md	24	M	-m 仅支持既有 SSH，不重连，断线和跳板代理受限	产品 skill:239 重复。逐命令能力与错误仍保留，加入忽略本机 env 条件。
+skills/lyrel/references/commands.md	25	M	--json 用机器 JSON 代替表格	events 是 NDJSON，run 的 stdout 单独 JSON。改表为默认行为加例外。
+skills/lyrel/references/commands.md	26	M	quiet 禁成功输出，错误仍 stderr	CLI 输出实现与正式 reference:19，适合机械生成但语义保留。
+skills/lyrel/references/commands.md	31	M	窗格进程继承环境变量	shell 环境装配及正式 reference，区分孤立 pane 无 WS 情况。
+skills/lyrel/references/commands.md	35	M	LYREL_PANE 可为裸数字或 % 前缀并给 pane 命令默认目标	address.rs 与 dispatch_tests.rs:36，补 -m 不采用本地环境。
+skills/lyrel/references/commands.md	36	M	LYREL_WS 默认用于 run --keep/tab new/tab ls/ws tree	address.rs 与 CLI 实现，补 `-m` 参数规则。
+skills/lyrel/references/commands.md	37	M	LYREL_CONFIG_DIR 定位实例，未设走 portable/default	正式 building.mdx:83-89 与 config.rs；查找顺序仅维护一处。
+skills/lyrel/references/commands.md	37	M	--config-dir 属 GUI/server，开发路径 .lyrel-dev	.cargo/config.toml:5 和命令入口，把开发值移开发指针。
+skills/lyrel/references/commands.md	39-40	M	非窗格上下文无默认目标时错误	address.rs 的可执行错误合同，可生成简述。
+skills/lyrel/references/commands.md	47	R	0 成功	退出码标准，可同其余行简并。
+skills/lyrel/references/commands.md	48	M	1 失败，stderr 前缀 lyrel:	CLI 入口与正式参考，机器调用确实消费。
+skills/lyrel/references/commands.md	49	M	2 为解析用法错误	CLI parser/非法热键测试，可检查。
+skills/lyrel/references/commands.md	50	M	wait/exec 超时 124	wait 与 execution 测试，网页暂只写 wait，保本地语义。
+skills/lyrel/references/commands.md	51	M	Unix broken pipe 返回 141，Windows 返回 0	CLI output 与平台实现；保跨平台差异，不拓展其他错误。
+skills/lyrel/references/commands.md	52	M	run/exec 透传不同子进程码	execution/tests.rs:17,201，保机器语义。
+skills/lyrel/references/commands.md	54	M	run/exec 未知退出码返回 1 加 exit_code_known:false 与提示	execution/tests.rs:122,324，不能以 stdout 文案替代字段。
+skills/lyrel/references/commands.md	60-62	M	无子命令打开路径或激活 GUI，无窗口时启 app	commands/launch.rs 与 launch/tests.rs，可生成执行契约。
+skills/lyrel/references/commands.md	62	M	此入口只管本机，不接受 -m	CLI dispatch 与正式 reference:81，留实质性范围。
+skills/lyrel/references/commands.md	62	M	GUI 启动 JSON path/delivered/launched	正式 reference:78-79 有字段含义，身为离线包仍需可取。
+skills/lyrel/references/commands.md	64	M	不像路径的输入按未知子命令拒绝	cli.rs 解析验证，留失败语义。
+skills/lyrel/references/commands.md	69-70	M	ls 等同 ws ls，表格与 workspaces JSON	commands/workspace.rs；可由共享参考生成。
+skills/lyrel/references/commands.md	72	J	ATTACHED 显示工作区持有主机或空闲	正式 reference:89-90 与 CLI 输出，保字段可解释性。
+skills/lyrel/references/commands.md	72	J	所有权 token 绝不由列表泄漏	协议与输出检查可考证，保敏感字段边界。
+skills/lyrel/references/commands.md	75-77	M	run 使用 -- 后 argv、建 pane/流输出/等待/透传退出	execution tests 有阻塞和 detach，两种分支都要按现实能力描述。
+skills/lyrel/references/commands.md	79	M	--keep 将 pane 保留为新 tab，需要 --ws/env，缺则拒绝	execution.rs、实测用例结构，保失败前提。
+skills/lyrel/references/commands.md	80	M	--cwd 设路径，--ws 同时设 LYREL_WS	execution.rs 与 backend，保可编排行为。
+skills/lyrel/references/commands.md	81	M	中断 run 可留下 pane ls --all 可见 orphan	execution/close 实现，保资源安全。
+skills/lyrel/references/commands.md	83	M	run JSON 与输出混流、仅末行可解析及旧 schema	execution.rs:46,84 与 execution/tests.rs:368-401 已证明静态契约漂移，stdout 单独 JSON，补 pane_id、focus、waiting 和非阻塞分支后再删旧。
+skills/lyrel/references/commands.md	86-88	M	exec 已有 shell 等 prompt，-- 后用空格连接并由目标 shell 解释	execution/tests.rs:201，区别 run 直接 argv，保正确引用示例。
+skills/lyrel/references/commands.md	88	M	exec 沿用目标 cwd/环境/历史并回传输出和退出码	execution.rs 与测试，保于离线表。
+skills/lyrel/references/commands.md	90	M	OSC 133 的 C/D 划输出范围，D 带退出码	shell integration 文档及 execution.rs，留局部诊断依据。
+skills/lyrel/references/commands.md	92	M	无 shell 提示符标记拒绝且不输入，必要时 send/wait	execution tests；doctor 不保检测目标 pane 的集成情况，明确回退前提。
+skills/lyrel/references/commands.md	93	M	不在 prompt 或在调用者自己的 pane 时拒绝	execution.rs:128 与拒绝误写测试。保明显危险分支。
+skills/lyrel/references/commands.md	94	M	含控制字符会拒绝，使用单行 shell 操作符	execution.rs 过程校验，保消费者可见错误。
+skills/lyrel/references/commands.md	98	M	exec 超时 124、子命令继续，未设一直等待	execution.rs 与 tests。C-c 仅可中断已确认本次启动的任务。
+skills/lyrel/references/commands.md	99	M	--raw 保留转义，默认网格回放并处理 PROMPT_SP	execution/tests.rs:243，保渲染选择，删 zsh 细节可迁故障边界。
+skills/lyrel/references/commands.md	101	M	目标 shell 卡续行可能没开始，超时提示	execution.rs 超时文字，主技能有相同 caveat，留一份。
+skills/lyrel/references/commands.md	101	M	shell 语法拒绝返回 1/unknown 并保留错误输出	execution/tests.rs:324。机制和一般非零需区分。
+skills/lyrel/references/commands.md	101	M	exec 输出超过 8 MiB 截首部，stderr 提示	核验实际缓冲上限再生成精确值，保功能性警示。
+skills/lyrel/references/commands.md	103-104	M	exec JSON 的 pane/command/exit/exit_code_known/timed_out/pane_exited/output/bytes/elapsed_ms 与原始 bytes	execution.rs 是格式权威，网页当前没 exec，不能直接删表转页。
+skills/lyrel/references/commands.md	107-109	M	new 创建工作区首 tab/shell，PATH 作 cwd，JSON id/pane/opened	workspace.rs 与正式 reference:109-113，可从同一源维护。
+skills/lyrel/references/commands.md	111	M	--open 在 GUI 打开，未指定仍在切换器	正式 reference:112 还含远端 GUI 回传 feature，迁移需保消费者范围。
+skills/lyrel/references/commands.md	111	J	用户需要直接观察时选 --open	涉及可见窗口，按明确任务需要保决策。
+skills/lyrel/references/commands.md	114-116	M	split alias 使用相同 cwd，默认本 pane	pane/tests.rs:163,202，保调用契约。
+skills/lyrel/references/commands.md	116	M	只准 v/h 一个，分别下/右	cli.rs 与 pane 实现，已有测试依据。
+skills/lyrel/references/commands.md	116	M	ratio 为原 pane，占比默认 0.5 且约束 0.05–0.95	CLI 与 pane 实现，极端案例适合机械断言。
+skills/lyrel/references/commands.md	116	M	split 人读 %ID、JSON pane	pane 实现供脚本，保机器格式。
+skills/lyrel/references/commands.md	119-121	M	send 的文本与 --enter，Enter 是 CR 且可单独发送	send tests，主技能已有短执行提示。
+skills/lyrel/references/commands.md	121	M	单位置参数默认文本，但裸/带符号数字需消除目标歧义	send parser 与 CLI tests。保非误输入约束与实例。
+skills/lyrel/references/commands.md	121	M	单裸数字配 --enter 拒绝，显式 % 数字可按 Enter	send parser tests，避免把用户文本写错 panes，保。
+skills/lyrel/references/commands.md	121	M	无效 %数字前缀是地址错误，其他字面 %s/%! 或非纯数可作文本	send parser/tests，罕见但副作用高，存离线边界。
+skills/lyrel/references/commands.md	121	J	发送看似地址的文本需显式目标	从歧义实现导出的安全用法，留一句。
+skills/lyrel/references/commands.md	122-123	M	send JSON pane/sent/source/bytes/paste/bracketed/bracketed_paste_mode/enter/keys，source 可能为 argument/stdin/file/none	send.rs 序列化可生成；官网旧语法只列 TEXT，先补契约。
+skills/lyrel/references/commands.md	125	J	不通过 argv 传秘密，stdin/file 避免 ps/history，接收侧自行控制回显	保束缚和副作用范围，产品包不能只引用公网。
+skills/lyrel/references/commands.md	125	M	stdin/file 原字节可非 UTF-8，sent:null，有效地址是唯一位置参数	send.rs 与 tests；显式 paste 可能变换，留条件。
+skills/lyrel/references/commands.md	125	J	printf %s 不加换行，换行在 PTY 可能提交	主技能 108-109 同义，保误执行警示。
+skills/lyrel/references/commands.md	127	M	2004 阶段包 ESC 边界，CRLF→LF，去 ESC，可按 enter 提交	send/tests.rs:378 及实现，保执行语义。
+skills/lyrel/references/commands.md	127	J	模式没开从逐行 Enter fallback 并提示，不能假定是安全粘贴	保高风险条件，短正文重复可以接受，详细由此处持有。
+skills/lyrel/references/commands.md	127	M	JSON 区分实际 bracketed 和模式状态，旧 server 可能 null	send.rs 的三态机器格式，保。
+skills/lyrel/references/commands.md	129	M	key 按次序发送，可重复，先文本	send/tests.rs:36 与实现，主技能概念重复可去。
+skills/lyrel/references/commands.md	133	M	命名键列表	CLI parser 与正式 reference，适合生成避免漏项。
+skills/lyrel/references/commands.md	134	M	Ctrl 字符别名和 Meta ESC 前缀	CLI parser tests，保编码契约或让帮助输出。
+skills/lyrel/references/commands.md	135	M	return/cr/esc/del/bs/shift-tab/pgup/pgdn/pgdown 别名	CLI parser，适合生成。
+skills/lyrel/references/commands.md	137	M	普通键无视大小写但 Meta 保字面大小写	CLI parser，保意外组合分支。
+skills/lyrel/references/commands.md	137	M	未知键解析以 2 退出且不会半写	send parser 和非写入回归，保负向契约。
+skills/lyrel/references/commands.md	137	M	离散按键间隔 200ms，首次不延迟	send 实现，常量可生成，首事件时机对中断有意义。
+skills/lyrel/references/commands.md	140-142	M	capture 具范围、渲染和行裁剪三独立维度	capture.rs:15-53，保总结，具体后续各项不复述。
+skills/lyrel/references/commands.md	142	M	默认最近尺寸分段，scrollback 读全环	capture 实现与 E2E，保前提。
+skills/lyrel/references/commands.md	144	J	resize 会把早期输出留旧段并可能只重绘 prompt，GUI 用 scrollback 加 tail	真实 E2E 采集与 backend replay 语义，保故障诊断。
+skills/lyrel/references/commands.md	146	M	原始解码保 ANSI，坏 UTF-8 变 U+FFFD	capture.rs:23-32。不要承诺二进制完全相等。
+skills/lyrel/references/commands.md	148	M	plain 使用终端网格重放	capture/tests.rs:31 与 screen.rs；与 GUI 解析器版本完全一致须核 Cargo，保用户可见效果。
+skills/lyrel/references/commands.md	150	M	plain 合并终端软折行	screen.rs 与回归断言，保。
+skills/lyrel/references/commands.md	151	M	CR 覆盖更新进度而非换行	screen.rs 与回归断言，保。
+skills/lyrel/references/commands.md	152	M	终端光标定位影响渲染文字位置	screen.rs 与回归断言，保。
+skills/lyrel/references/commands.md	153	M	宽字保一字、组合符随单元格	screen.rs，可机械测试，保持兼容。
+skills/lyrel/references/commands.md	154	M	分段按各自宽度渲染并去空白网格行	screen.rs，保数据含义。
+skills/lyrel/references/commands.md	156	J	人读用 plain；完整日志或退出码用文件/exec	产品 SKILL:143,150 同义，可留主技能一次、参考链接。
+skills/lyrel/references/commands.md	158	M	--tail 正整数，在渲染后只保 N 行	capture.rs:44-49 与 capture/tests.rs:77。保经过软折行后的计数条件。
+skills/lyrel/references/commands.md	158	M	tail 不减少后台回放范围或网络传输	capture.rs:16,46-49，改「整个环」为请求范围，默认仅最近段。
+skills/lyrel/references/commands.md	160	M	capture 返回快照，等约 300ms	backend/real.rs 回放等待；新协议有 replay end，不把稳定等待固定为契约。
+skills/lyrel/references/commands.md	161	M	capture JSON pane/text/bytes，bytes 为渲染裁剪前量	capture.rs:23,44-52，测试有相同断言。
+skills/lyrel/references/commands.md	161	M	空 text+正 bytes 为网格无可见内容，stderr 提示；0 仅说明未重放字节	capture.rs:33-42，不能由请求最近段推出 pane 从未输出。
+skills/lyrel/references/commands.md	166	M	procs 为进程树、前台星号与监听端口，空则提示	capture.rs:75-82 与输出实现，保人读字段。
+skills/lyrel/references/commands.md	168-169	M	procs JSON 的 procs/ports/context 以及 addr 局部形式	daemon pane 协议和输出使用真实序列化，保机器格式。
+skills/lyrel/references/commands.md	169	M	context 含本地/远端/prompt/远端集成/括号粘贴证据	用于 exec 与空闲决策，保来源和值的缺失语义。
+skills/lyrel/references/commands.md	171	J	根 shell 下无进程不足以普遍证明空闲，优先 wait	wait tests:483 与正式 orchestration:85-87。原断言应删或限定，保远端/根命令 caveat。
+skills/lyrel/references/commands.md	176	M	agents 列已识别 pane、agent、status、message 四种状态	agents.rs 与消费者，主技能无需重复字段。
+skills/lyrel/references/commands.md	177-178	M	agents JSON agents 与可选 diagnostics schema	agents 实现与官网。保 diagnostics 的欠缺/过期条件。
+skills/lyrel/references/commands.md	181-183	M	wait 阻塞匹配状态之一	wait.rs 与测试；留命令提示。
+skills/lyrel/references/commands.md	187	M	默认 waiting,done,exit 且以逗号分隔	cli.rs 与 wait/tests，适合生成。
+skills/lyrel/references/commands.md	188	M	changed 比状态/活动与首次样本，free 须先忙碌	wait/tests.rs:143,348，保边界。
+skills/lyrel/references/commands.md	189	M	timeout 默认无，超时 124	wait.rs 与 tests，保实际返回码和默认。
+skills/lyrel/references/commands.md	190	M	轮询默认 500ms 与允许范围	cli.rs parser 可生成，避免固定值漂移。
+skills/lyrel/references/commands.md	194	M	idle/working/waiting/done 由 agent hook 报告	wait/agents 实现和 orchestration.mdx 复述，保状态源。
+skills/lyrel/references/commands.md	195	M	no-agent 表示无报告，可能 shell 或钩子缺失	wait/tests.rs:249，保失败分支。
+skills/lyrel/references/commands.md	196	M	free 是证据支持的空闲	wait/tests.rs，原绝对定义需覆盖 unknown 与远端。
+skills/lyrel/references/commands.md	197	M	窗格消失 exit 会结束 wait	wait/tests.rs:216，未被请求退出按失败解释。
+skills/lyrel/references/commands.md	199	M	wait JSON pane/status/matched/stale/activity/message/session_id	wait.rs 另含条件 free_unknown，机器参考加可选字段。
+skills/lyrel/references/commands.md	200	J	stale 或 changed 样本仍须结合本轮观察	产品操作安全要保，官网也有，不单依赖公网。
+skills/lyrel/references/commands.md	202	M	wait 返回 0 匹配、124 超时、1 查退出/unknown/free_unknown	wait.rs:223,294 与运行测试，保条件。
+skills/lyrel/references/commands.md	204	R	下文总结 wait 循环的行为条件	206-209 才载约束，删过渡句。
+skills/lyrel/references/commands.md	206	J	idle 为 agent 不表示命令完成，普通任务用 free	wait/tests.rs:292 与 orchestration:75-90，主技能和参考可合并相同文句。
+skills/lyrel/references/commands.md	207	M	free 只在要求且具名状态不匹配时额外查	wait/tests.rs:450，保组合状态优先级。
+skills/lyrel/references/commands.md	208	J	changed free 可能漏短命令，准确退出码用 exec/run	同产品 SKILL:182，可合并主要决策。
+skills/lyrel/references/commands.md	209	M	空闲证据为进程与 prompt；SSH 需要远端 marker，缺证据 unknown	wait/tests 与 orchestration.mdx:86，保远程限定。
+skills/lyrel/references/commands.md	214	M	events 每行持续、JSON 为 NDJSON，事件种类	CLI dispatch/output，保与全局 JSON 默认的例外。
+skills/lyrel/references/commands.md	214	J	events 长阻塞，安排 timeout 或后台	主技能的只读概况不等于立即返回，保操作警示。
+skills/lyrel/references/commands.md	219	M	status 别名与 ServerStatus 字段	protocol 结构及 CLI 两路径，可生成机器格式，保持兼容。
+skills/lyrel/references/commands.md	224	M	doctor 检测上下文、server、build、路由与 hook	diagnostics.rs，主技能 19 已有使用入口。
+skills/lyrel/references/commands.md	225-226	M	doctor JSON context/server/hooks，context 为布尔值，hooks 以 slug 列表	实际 diagnostics 输出可做契约。保解析信息。
+skills/lyrel/references/commands.md	228	J	钩子缺失状态不可依赖，-m 不猜远端安装状态	diagnostics.rs 与 delegation:179，厘清 wait 可因 exit 结束。
+skills/lyrel/references/commands.md	233	M	workspace 名称、完整 ID、唯一前缀和歧义诊断	address.rs，保可重名/前缀变化。
+skills/lyrel/references/commands.md	233	R	ls 通常展示 8 字符前缀	CLI 输出代码是权威；可删固定数缓存。
+skills/lyrel/references/commands.md	237	M	ws ls 列全部工作区与 JSON workspaces	workspace.rs，和 ls 同源生成。
+skills/lyrel/references/commands.md	238	M	ws tree 树显示 split/ratio/cwd 与完整数据 JSON	workspace.rs 与协议结构，保给脚本的契约。
+skills/lyrel/references/commands.md	239	M	ws new 建空工作区，JSON id/name	workspace.rs，和 top-level new 区别保留。
+skills/lyrel/references/commands.md	240	M	ws rename 及 id/name	workspace.rs，机械生成。
+skills/lyrel/references/commands.md	241	M	ws rm 删除并挂断窗格，JSON removed	workspace.rs，保危险操作语义。
+skills/lyrel/references/commands.md	242	M	ws attach 成为控制客户端，JSON attached/took_over_from	workspace.rs，保接管影响。
+skills/lyrel/references/commands.md	243	M	ws detach 释放控制而不终止，JSON detached	workspace.rs，保生命周期契约。
+skills/lyrel/references/commands.md	245	M	ws rm 局部失败或 run 中断可留孤立路径	workspace.rs、pane ls --all，保不能批量自清用户资源。
+skills/lyrel/references/commands.md	247	J	可用工作区用 top-level new，空对象用 ws new	避免多步与漏尚未分配的 pane，保选择。
+skills/lyrel/references/commands.md	249	M	ws tree root 为外标记 Leaf/Split，Split 子树 a/b	协议序列化实际格式，保给编排脚本。
+skills/lyrel/references/commands.md	254	M	@N 全机从 1 按树顺序，增删会改变	address.rs 与 product SKILL:45,49，保同时提供 @UUID 稳定途径。
+skills/lyrel/references/commands.md	258	M	tab ls 和 workspace/tabs 字段	commands/tab.rs 机器格式，可生成。
+skills/lyrel/references/commands.md	259	M	tab new 带 shell，可指定 cwd，输出 tab/pane	commands/tab.rs，保默认定位。
+skills/lyrel/references/commands.md	260	M	tab close 终止标签页及全部 pane	commands/tab.rs，危险操作边界须保。
+skills/lyrel/references/commands.md	261	M	tab rename 名称及 JSON tab/name	commands/tab.rs，可生成。
+skills/lyrel/references/commands.md	262	M	tab move 仅在所属 workspace 并回 tab/to	commands/tab.rs，可生成。
+skills/lyrel/references/commands.md	264	M	group 显示末路径，JSON 全值	commands/tab.rs 与 UI sidebar，保显示和持久值区别。
+skills/lyrel/references/commands.md	264	J	group 外部写入可能被 GUI 重算覆盖	GUI 生成逻辑，参考保只读消费边界。
+skills/lyrel/references/commands.md	266	R	几乎没有用户设置 name 的使用推测	无遥测依据，删用量普遍判断，留显示 fallback 实际规则。
+skills/lyrel/references/commands.md	266	M	name/label 不同，display 回退 name→agent→cwd→process	commands/tab.rs，保脚本兼容，OSC 与持久树解释可精简。
+skills/lyrel/references/commands.md	273	M	pane ls 列 workspace/tab/cwd/live	pane.rs，机器格式可生成。
+skills/lyrel/references/commands.md	274	M	--all 包括 orphan 与计数	pane.rs，保安全清理参考。
+skills/lyrel/references/commands.md	275	R	pane split 为顶层 split 同一行为	116 行已有，保 alias 索引。
+skills/lyrel/references/commands.md	276	M	pane close 会挂断 shell，接受多个 ID	pane.rs，勿和有撤销窗口的 GUI close 混用。
+skills/lyrel/references/commands.md	277	M	--orphans 对无 workspace 持有的全部 pane 批量关闭	pane.rs，保全机副作用描述。
+skills/lyrel/references/commands.md	279-280	M	--all JSON pane/workspace/orphan/owner/title/cwd/live，owner 非 workspace 同义且可缺	pane.rs，保独立 run 与附着权语义。
+skills/lyrel/references/commands.md	280	M	中断 run 可能遗留 orphan	81/245 同义，合一并保危险提示。
+skills/lyrel/references/commands.md	282	M	多 ID 部分失败继续并以 1 及 closed/failed 报告	pane.rs，有部分成功契约，不能只留成功输出。
+skills/lyrel/references/commands.md	282	M	--orphans 无匹配返回空列表	pane.rs 空批次行为，保机器兼容。
+skills/lyrel/references/commands.md	284	J	agent 不自动使用 --orphans，可能中断其它用户命令	主产品安全节已列，参考保紧贴危险命令的警示。
+skills/lyrel/references/commands.md	286	J	title 是当前标题，适合只读找可能运行的进程	title 是提示而非可信身份，具体证据可再用 agents/procs。
+skills/lyrel/references/commands.md	291-292	M	machine ls 与 MACHINE/KIND/CONNECTED 表和 JSON	commands/server.rs，保字段。
+skills/lyrel/references/commands.md	294	M	machine connect/disconnect 已解析未实现，由 GUI 管理	315 与产品 SKILL:244 同义，留一处可达的使用边界。
+skills/lyrel/references/commands.md	301	R	server status 等价顶层 status	219 已定义，表保 alias 索引。
+skills/lyrel/references/commands.md	302	M	server logs 路径和最多 40 行，默认 info，可 LYREL_LOG=off	commands/server.rs:10,47-98 与本机 server.rs，保读日志条件。
+skills/lyrel/references/commands.md	303	M	server start 是本机启动	commands/server.rs:22，权限见 307。
+skills/lyrel/references/commands.md	304	M	server stop 终止管理的 panes	server.rs 停止实现与安装包主安全节，保风险紧邻命令。
+skills/lyrel/references/commands.md	305	M	restart 默认支持则 handoff，--hard/不支持时可能终止并重启	crates/lyrel-cli/src/server.rs:139-236，远端路径不同。纠正主技能一概终止的说法。
+skills/lyrel/references/commands.md	307	J	agent 无授权不得启动/停止/重启 daemon	用户实际会话边界，保离线包防误操作。
+skills/lyrel/references/commands.md	312	M	若命令存在未实现，返回 1 并说明	commands/workspace.rs 与 server.rs，按实现生成表可接手。
+skills/lyrel/references/commands.md	314	M	ws stop 无相应 control 请求	workspace 实现可验证，主技能如缩仅留 `--help` 不足以识别已解析但不可用。
+skills/lyrel/references/commands.md	315	R	machine connect/disconnect 由 GUI	294 同义，合并索引和未实现记录。
+skills/lyrel/references/delegation.md	4	J	选择真实用户可观察、中断、接管的外部 agent 会话	协议 lyrel_skill.rs:40-42 编译内嵌。CLI show --file 与 setup、设置 Skills 页安装、公开 cli/agent-skill.mdx:86 和根 AGENTS.md:69 实际引用。保与 API/内置 task 路径区别，保离线参考。
+skills/lyrel/references/delegation.md	6-11	R	六步骤目录为 worktree、交接、启动、等待、git 收集、清理	与正文标题复述，保导航便利，锚点由安装包和引用使用。
+skills/lyrel/references/delegation.md	13	R	并行沿用单 worker 六步骤	本文件 139 同义。合并为单一按需指针。
+skills/lyrel/references/delegation.md	18	J	写入 worker 按任务隔离 worktree 和分支，避免相互污染及争用	实施 Skill:22 仅规内部代理。此处分发包安全边界仍要独立保留。
+skills/lyrel/references/delegation.md	18	R	整个并行智能体领域都用同一方案	没有证据支持普遍断言，可删宣传句，保具体风险。
+skills/lyrel/references/delegation.md	20-26	M	git worktree add 加分支，lyrel new --json 提取 WS 和 %PANE	由真实 CLI new 合同与命令参考:109 支撑，保一份按工作目录隔离的可用示例。
+skills/lyrel/references/delegation.md	28	J	默认独立 Lyrel 工作区以隔离用户布局	保该流程选择，工作树和工作区并非同一对象。
+skills/lyrel/references/delegation.md	28	J	短期且用户希望看时才 split 自有 pane	保适用条件，固定三层感受不是机制阈值，可删。
+skills/lyrel/references/delegation.md	30	J	只读研究/审阅可共用检出，但还是要选安全 pane	保只读例外，不能从通用产品介绍推断共享写入。
+skills/lyrel/references/delegation.md	30	J	用户明确要求工作 worker 操作当前检出时解释风险	保授权例外并核对正在编辑内容，不覆盖源文件。
+skills/lyrel/references/delegation.md	35	J	真实可见委派走经核实原生交互入口	产品 SKILL:195 按产品分流。-p 禁令只适用于已知语义，不当跨产品全称。
+skills/lyrel/references/delegation.md	37-42	J	示例任务包含获授权当前分支交付与不推送	保最小交付示例，用户未准提交时改为收 diff，不自动授权。
+skills/lyrel/references/delegation.md	37-42	J	用交互命令投递 prompt	现示例多行参数经双引号拼接，需考虑 shell 引号、多行及提交方式。保动作并让可靠、已验证的产品接口提供命令。
+skills/lyrel/references/delegation.md	44	J	交互模式可观测 TUI 并持续追问，管道模式无同等保证	正式 agents/overview 按产品能力分流。删「两种都会运行一轮」「一定空白」跨产品绝对事实。
+skills/lyrel/references/delegation.md	44	J	只要字符串而无需用户观察用普通运行入口	产品 SKILL:37 的相邻反例，合并可留一处选择。
+skills/lyrel/references/delegation.md	46	R	每份委派提示包含交付和边界两类信息	48-49 的具体内容已承接，去引子可保正文。
+skills/lyrel/references/delegation.md	48	J	在 prompt 约定可审查 git 产出	区别于要求无授权提交。删固定 40 行推测，保交付证据。
+skills/lyrel/references/delegation.md	49	J	显式交接范围、禁推送、删除权限	外部 worker 不应假定继承控制者上下文。操作边界保留。
+skills/lyrel/references/delegation.md	54	R	启动失败排查有三种情况	表 58-60 已完整解释，删引子。
+skills/lyrel/references/delegation.md	58	J	新 shell 可能吃 Enter，读末行，确定仍在 prompt 才补按键	产品 SKILL:124-131 同义，可留主技能唯一说明并就近引用，不省确定性条件。
+skills/lyrel/references/delegation.md	59	J	agents 可能陈旧，启动阶段结合真实末尾画面判断	独立于 Enter 风险，保状态与观察证据区别。
+skills/lyrel/references/delegation.md	60	J	procs 为空不证明外部 agent 结束	产品 SKILL:184 重复，删「procs 总看不到 agent」绝对断言，保诊断分支。
+skills/lyrel/references/delegation.md	62	J	首次 send 后在开始阻塞 wait 前做复核	把检查时点集中到启动步骤，删 30/900 秒修辞。
+skills/lyrel/references/delegation.md	67-69	M	使用 wait waiting,done --changed 与有限 timeout	命令参考和实装消费者。首次已启动的单轮可用现态，样例应指出这一区别。
+skills/lyrel/references/delegation.md	76	M	working 是当前轮执行中	commands.md:194 与正式 orchestration:67，适合共享状态表。
+skills/lyrel/references/delegation.md	77	J	waiting 需介入，例如权限或问题	按介入权限处理，保语义与判断。
+skills/lyrel/references/delegation.md	78	M	done 是当前轮已完成，仍需证据	hook 状态是持久报告，保换轮区别。
+skills/lyrel/references/delegation.md	79	M	idle 是尚未开始该轮的 agent 状态	commands.md:206，不能当普通 shell 结束。
+skills/lyrel/references/delegation.md	80	M	free 依进程/提示符证据，前台退出才空闲	参考 209 与 wait/tests，原定义「没有智能体」易混 no-agent，改为证据约束。
+skills/lyrel/references/delegation.md	81	M	no-agent 即没有状态来源，可能普通 shell 或无 hook	commands.md:195，保诊断含义。
+skills/lyrel/references/delegation.md	82	M	exit 为 pane 消失，无论等待目标都结束	commands.md:197，保状态和退出码区别。
+skills/lyrel/references/delegation.md	84	M	默认 waiting,done,exit；组合 free 仅在未匹配 agent 状态时查	commands.md:187,207 和测试，去重复表可留本地离线链接。
+skills/lyrel/references/delegation.md	84	J	普通 build 等 free，不等 idle	commands.md:206 重复，保 agent 与命令两类分支。
+skills/lyrel/references/delegation.md	89	M	done/waiting 持续，changed 以首次轮询 status/activity 作基线	commands.md:188,200 与 wait/tests，保很快转换可能漏采样及同状态活动变化。
+skills/lyrel/references/delegation.md	89	J	超时先查当前状态、画面和本轮产物；确认新窗格首次单轮可读现态	具体编排策略，保留避免漏收结果。
+skills/lyrel/references/delegation.md	94	J	waiting 时仅在任务授权允许且可安全处理时答复	102 说明实际边界，合集中一份。
+skills/lyrel/references/delegation.md	96-100	J	先 capture 看提示，选择按键或文本回应	保举例及真实授权前提；示例不要把方向键/Enter 写成默认允许批准权限。
+skills/lyrel/references/delegation.md	102	J	任务内可答，破坏性、范围变更、凭据等交给用户并提供窗格 ID	产品分发必须保持升级授权和接管路径。
+skills/lyrel/references/delegation.md	104	J	停止本轮失控 worker 使用 C-c 键，^C 文本不是中断	主技能 106 与命令参考已有；保目标归属和显式停止判断。
+skills/lyrel/references/delegation.md	106	M	wait 成功 0、超时 124、失败 1 按 JSON exit/unknown 诊断	commands.md:202 同义，保依状态区别。
+skills/lyrel/references/delegation.md	111-117	J	核对本轮 git log/diff/status，查看未提交工作	示例 main 基线不一定可信，记住派发 SHA 才能评估本轮 diff。保命令思路。
+skills/lyrel/references/delegation.md	119	J	集成负责人先审查并按需验证，获授权才合并	实施 Skill:25-26 与这里场景不同，保集成归属以及不会把 git 输出当验收。
+skills/lyrel/references/delegation.md	121	J	画面只用于故障诊断，不作完整交付	产品主技能 197 同义。删固定 120 列泛化，保交付证据规则。
+skills/lyrel/references/delegation.md	123	J	done 无提交时检查屏幕查因	只读任务可按事先约定文本交付，写任务仍检查未提交 diff。删「唯一」过度泛化。
+skills/lyrel/references/delegation.md	128-129	J	清理已获授权的临时工作区会挂断 pane	commands.md:241，先确认归属和用户仍需进程的状态。
+skills/lyrel/references/delegation.md	130	J	删除工作树前确保干净，失败先查原因	保资源清理准入和故障尾项，拒绝并非一律脏工作树。
+skills/lyrel/references/delegation.md	131	J	示例强删分支在合并或决定不采用后	存在未合并用户改动丢失风险。需显式清理授权，默认用可拒绝策略，强制条件点前核验。
+skills/lyrel/references/delegation.md	134	J	worktree 删除失败读变更并询问，不直接 force	保防数据损失边界。
+skills/lyrel/references/delegation.md	134	J	split 路径只关闭自建的 worker pane	对象是自有 pane，保清理分流。
+skills/lyrel/references/delegation.md	139	J	并行每 worker 独立 worktree/branch，完成收集不能被单个卡住	待遇同单 worker 的隔离原则，可精炼重述为并行入口。
+skills/lyrel/references/delegation.md	142-150	J	示例逐任务建独立 workspace/worktree 并登记身份	固定 /tmp 文件可串轮并重用旧状态，保每任务唯一登记与真实目标 ID。
+skills/lyrel/references/delegation.md	151	J	每 worker 实际启动后才开始等	启动验证是并行分支的先决步骤，保。
+skills/lyrel/references/delegation.md	153-167	M	轮转 wait 示例按 0/124/1 分支	0 时只有空语句，没有处理 waiting 或重新入队。1 不是只有 pane 消失。须修正状态解析再作为可执行例，或以流程说明替代。
+skills/lyrel/references/delegation.md	170	J	有限短等待避免一个 worker 无限阻塞整个收集	每 worker 顺序 120 秒累积，不能称全轮固定周期。保避免饥饿原则，示例勿兜售固定秒数。
+skills/lyrel/references/delegation.md	170	J	连续多轮无进展报告用户	阈值 3 是示范而非事实。保通知与用户接管点。
+skills/lyrel/references/delegation.md	172	J	读取持续状态，回应 waiting 后先确认提示消失或有结果再入队	短暂 working --changed 会漏过转换，保恢复动作和重新入队条件。
+skills/lyrel/references/delegation.md	174	J	星形协作，每人分支无相互合并，集成负责人逐差异审查和解冲突	项目内和独立产品不同授权环境，此操作原则保留。
+skills/lyrel/references/delegation.md	179	J	wait 超时无变化时检查屏幕、错误及 doctor/hooks，安装指引进入设置	正式 orchestration 117-119 同义为人用文档，产品包保离线诊断。
+skills/lyrel/references/delegation.md	181	M	状态 hook 优先 socket，控制终端回退	实现和正式智能体状态说明可查。OSC 出现与否不能证明活性，保多来源核对。
+skills/lyrel/references/delegation.md	186	J	API/连接错误可能无轮次边界而停旧 working，应 capture 查实际开始与错误	产品诊断分支，保错误与进展的区分，不绝对承诺「永远」停。
+skills/lyrel/references/delegation.md	188-194	J	可用仍存活交互会话继续当前任务	保默认先确认可再次投递及本轮未重复执行。保留上下文受原生产品支持限制。
+skills/lyrel/references/delegation.md	199	J	TUI 末几行可能只见输入框，读够范围找进度与错误	不把 tail -15 当通用阈值。保 shell prompt 检查和 TUI 状态证据的区别。

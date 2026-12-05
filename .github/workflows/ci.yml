@@ -143,7 +143,15 @@ jobs:
             console.log((walk("src") || walk("crates")) ? "true" : "false");
           ')"
           echo "has_doctests=${has_doctests}" >> "$GITHUB_OUTPUT"
-          wait $pid_node $pid_sh $pid_ps1 $pid_fmt $pid_host
+          status=0
+          for pid in "$pid_node" "$pid_sh" "$pid_ps1" "$pid_fmt" "$pid_host"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
+      - name: Check Cargo dependency sources
+        run: |
+          python3 -B .github/scripts/check_cargo_sources.py
+          python3 -B .github/scripts/check_cargo_sources_test.py
       - name: Validate workflow syntax
         if: steps.diff.outputs.workflow_changed == 'true'
         uses: docker://rhysd/actionlint:1.7.12

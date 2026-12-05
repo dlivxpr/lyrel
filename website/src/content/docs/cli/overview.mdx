@@ -29,9 +29,10 @@ lyrel doctor
 |---|---|---|
 | `%42` | 窗格 | **是**——窗格在整个生命周期内保持同一 id |
 | `@7` | 标签页，按树形顺序在整台机器范围内编号 | **否**——任何工作区或标签页出现或消失时，编号都会变化 |
-| `api` · `76698a44` · 完整 UUID | 通过名称、唯一 id 前缀或 id 指定的工作区 | 是 |
+| `@<完整 UUID>` | 通过 ID 指定标签页 | 是 |
+| `api` · `76698a44` · 完整 UUID | 通过名称、唯一前缀或 ID 指定工作区 | 保存完整 ID |
 
-使用 `@N` 前应立即重新解析。窗格和工作区的 id 可以放心保存。
+使用 `@N` 前应立即重新解析。跨步骤保存完整 ID。使用 `-m` 时，显式传入远端目标。
 
 <a id="two-ways-to-run-something"></a>
 ## 运行任务的两种方式
@@ -45,17 +46,21 @@ lyrel run --cwd /path -- make
 lyrel run --keep -- cargo build   # 将窗格保留为新标签页
 ```
 
-这最接近你亲自运行命令的体验——区别在于，它会获得真正的 PTY（因此颜色、进度条和 TUI 都能正常工作），而且你可以在窗口中观察执行过程。
+`run` 默认等待真实 PTY 中的程序结束。加 `--json` 后 stdout 只有结果 JSON，终端输出走 stderr。指定 `--wait=false` 则立即返回 pane ID。参见[运行命令参考](/cli/reference/#lyrel-run---keep---cwd-dir---ws-workspace----cmd)。
 
 <Aside type="note">
   `--` 后的所有内容都属于子进程：`lyrel run -- cargo test --keep`
   会将 `--keep` 传给 cargo，而不是 lyrel。
 </Aside>
 
+#### 在现有 shell 中阻塞运行
+
+用 `lyrel exec %3 --timeout 90 -- cargo test` 复用已有窗格的工作目录和环境，并获取输出与退出码。目标 shell 必须启用 Lyrel shell 集成，并且当前处于提示符。参见[执行命令参考](/cli/reference/#lyrel-exec-pane---timeout-secs---raw----cmd)。
+
 <a id="non-blocking-a-pane-you-talk-to-over-time"></a>
 ### 非阻塞运行：可持续交互的窗格
 
-这种方式值得优先考虑。获取一个窗格，给它分配任务，稍后再回来查看。
+需要随时发送输入和查看画面时，创建一个自己的交互窗格。
 
 ```bash
 PANE=$(lyrel split --v)                    # 也可使用 --h；输出 "%83"
@@ -95,11 +100,7 @@ lyrel capture %83 --plain --tail 5
 `--tail N` 保留结果的最后 N 行，行数在 `--plain` 处理完折行后计算——因此无需通过管道传给 `tail(1)`，PATH 中也就少了一项必备工具。
 
 <Aside type="caution">
-  屏幕是一个矩形区域。滚出顶部的内容就消失了，而退出码从来就不在屏幕上。如果你想要的是*结果*而不是*画面*，请让 shell 将结果写到单独的位置：
-
-  ```bash
-  lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-  ```
+  `capture` 提供终端画面。用 `run` 获取新命令的实际退出码，或用 `exec` 在已有 shell 中取得输出和退出码。需要分开启动与收集时，让目标 shell 把日志和退出码写入本次命令专用的文件。
 </Aside>
 
 <a id="knowing-when-something-finished"></a>
@@ -109,7 +110,7 @@ lyrel capture %83 --plain --tail 5
 lyrel procs %83
 ```
 
-这会显示窗格内的进程树，按深度缩进，以 `*` 标记前台进程，并列出这些进程正在监听的端口。**当只剩下深度为 0 的 shell 这一项时，命令就已完成。** 这比在屏幕中用 grep 查找可能折行或重复回显的哨兵标记可靠得多。
+这会显示窗格内的进程树、前台进程（`*`）和监听端口。用 `wait --until free` 等待已有交互 shell 回到空闲状态，尤其是只能观察到连接本地端的 SSH 窗格。用 `run` 或 `exec` 取得本次命令的实际退出码。
 
 对于智能体，请使用 [lyrel wait](/agents/orchestration/)，而不是轮询。
 

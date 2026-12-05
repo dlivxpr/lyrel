@@ -72,12 +72,10 @@ Four of these are the agent's own [states](/en/agents/status/). The other three 
 <a id="waiting-on-a-command-instead-of-an-agent"></a>
 ### Waiting on a command instead of an agent
 
-An agent reports when it is done. `cargo test` does not—so for an ordinary pane, what you need to know is whether the shell still has a program in the foreground, and that is exactly what `free` answers:
+Ordinary commands do not report agent state. If a command is already running in an interactive shell, you can wait for the pane to become idle.
 
 ```bash
-lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-lyrel wait "$PANE" --until free --changed --timeout 900
-cat /tmp/t.rc /tmp/t.log
+lyrel wait "$PANE" --until free --timeout 900
 ```
 
 Checking `free` adds one polling request. Lyrel only queries whether a pane is idle when `free` was explicitly requested and that poll read none of the listed agent states.
@@ -131,11 +129,7 @@ If you are an agent yourself, you will appear in that list too.
 <a id="teaching-an-agent-to-do-this"></a>
 ## Teaching an agent to do this
 
-Lyrel does not install anything into agents' skill directories for this—no toggle in **Settings → Integrations** writes a skill, now or later. What an agent needs to know ships with the repository as a skill that you install yourself:
-
-```bash
-npx skills add dlivxpr/lyrel
-```
+Install the currently bundled guide from **Settings → Skills → Lyrel usage guide** or with `lyrel skill setup`. You can also install the repository's skill with `npx skills add dlivxpr/lyrel`.
 
 That skill covers the pane-operations part—where panes are, how to open one, how to send to a pane, how to read a pane, and the rules below—see the [agent skill](/en/cli/agent-skill/). The `wait` step is covered on this page.
 

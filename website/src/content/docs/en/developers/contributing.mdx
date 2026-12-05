@@ -58,7 +58,7 @@ Not every selected element on screen can be painted as a primary button: each ta
 - **Terminal hot path**: changes to terminal output must preserve the hidden-pane notification gating — invisible output must not trigger whole-window redraws.
 - **GPUI idioms**: stick to `Entity`, `Global`, `cx.spawn`, and `background_executor`; the GUI uses only `gpui-kit`'s official Fast types. The daemon's std threads/channels and the SSH engine's Tokio runtime are not one shared async environment.
 - **IPC changes**: read `control.rs` and `protocol.rs` first, then bump a version or add a feature per [Protocol & IPC](/en/developers/protocol/).
-- **Documentation sync**: when you change behavior that `AGENTS.md` documents, update that file in the same change. Internal repository documents (`docs/`, `AGENTS.md`, Skills) are written in Simplified Chinese; the public product site (`website/`) is bilingual Chinese/English, 1:1.
+- **Documentation sync**: update the Chinese and English user guides when product behavior changes. Write internal engineering documents in Simplified Chinese.
 
 ## PR and commit conventions
 
@@ -66,8 +66,8 @@ Not every selected element on screen can be painted as a primary button: each ta
 - Final PRs merge by squash — no merge-commit bubbles, no rewriting the main branch; update published branches only with `--force-with-lease`.
 - Delivery is held to a zero-warning checkout; behavior changes come with real-run evidence (commands, exit codes, key logs), distinguishing ran / skipped / unverified.
 - Desktop interaction acceptance prefers background automation; CI, headless runs, and screenshots do not replace native UI, SSH, Chinese IME, installation, and online-update acceptance. Evidence is recorded per platform — a Windows pass does not substitute for Unix or macOS.
-- Branch strategy and cleanup boundaries follow the repository's GitHub working guide; local tasks finish when implemented and verified, while committing, pushing, merging, and public releases require explicit authorization.
+- Local tasks finish when implemented and verified. Commits, pushes, merges and public releases require authorization for that operation. See the [issue tracker guide](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/issue-tracker.md) for issue relationships and branch cleanup.
 
 <Aside type="tip">
-The documentation site's own contribution contract (bilingual 1:1, component mapping, link and asset rules) lives in the repository's [`website/AGENTS.md`](https://github.com/dlivxpr/lyrel/blob/main/website/AGENTS.md); the architectural decision behind the docs site is [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md).
+When updating the docs, preserve the steps, limitations and existing deep links in both languages. From `website/`, run `npm run check` and `npm test` to verify the built pages. For layout changes, inspect the pages in both themes, on a narrow screen and after switching languages. See [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md) for the architecture decision.
 </Aside>

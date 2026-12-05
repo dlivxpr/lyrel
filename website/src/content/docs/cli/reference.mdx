@@ -15,7 +15,7 @@ import { Aside } from '@astrojs/starlight/components';
 | 标志 | 效果 |
 |---|---|
 | `-m, --machine <MACHINE>` | 通过本地服务器已有的连接，将请求路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或仅主机名（`devbox`）。仅支持已建立的机器连接；连接断开时拒绝请求并说明原因，不会自行拨号。传入 `-m` 时会自动忽略本机终端的 `$LYREL_PANE` 和 `$LYREL_WS`，需要目标地址的命令须显式传入 `%pane`、`@tab` 或工作区。 |
-| `--json` | 在 stdout 上输出一个 JSON 对象，而不是供人阅读的表格。 |
+| `--json` | 将结构化结果写入 stdout。`events` 输出 NDJSON。 |
 | `-q, --quiet` | 成功时不输出任何内容。错误仍输出到 stderr。 |
 
 <a id="environment"></a>
@@ -25,7 +25,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 | 变量 | 含义 |
 |---|---|
-| `LYREL_PANE` | 当前窗格的 id，例如 `71` 或 `%71`（两种形式均可接受）。作为 `split`、`send`、`capture`、`procs`、`wait`、`pane close` 的默认目标。 |
+| `LYREL_PANE` | 当前窗格的 ID，例如 `71` 或 `%71`。支持地址的窗格命令可以从这里取默认目标。 |
 | `LYREL_WS` | 当前窗格的工作区 id。作为 `run --keep`、`tab new`、`tab ls`、`ws tree` 的默认工作区。 |
 | `LYREL_CONFIG_DIR` | 服务器的配置目录，CLI 据此找到正确的服务器。无需传入套接字路径。 |
 
@@ -59,13 +59,11 @@ control 客户端使用 `PaneSetPresentation { workspace, pane, pip, fallback, r
 | `0` | 成功 |
 | `1` | 命令失败；在 stderr 上输出一行信息，以 `lyrel:` 为前缀 |
 | `2` | 用法错误：未知命令、缺少参数或类型错误 |
-| `124` | `lyrel wait` 超时（遵循 `timeout(1)` 的约定） |
+| `124` | `lyrel wait` 或 `lyrel exec` 超时 |
 | `141` | 仅限 Unix：读取端已关闭，例如通过管道传给 `head -1` 时，SIGPIPE 会终止进程，与终止 `cat` 的方式完全相同。这不算失败。Windows 没有对应的信号可模拟，因此在相同情况下返回 0。 |
-| *其他* | 仅来自 `lyrel run`，它会原样传递子进程的退出码 |
+| *其他* | `lyrel run` 和 `lyrel exec` 可以透传子进程的退出码 |
 
-如果 `run` 无法获知子进程的退出码，它会在 stderr 上输出说明并以 1 退出，
-同时在 JSON 中包含 `"exit_code_known": false`，据此可以区分真正的退出码 1
-和代用值。
+如果 `run` 或 `exec` 无法获取真实退出码，将以 1 退出并在 JSON 中返回 `"exit_code_known": false`。
 
 <a id="top-level-verbs"></a>
 ## 顶层命令
@@ -90,18 +88,24 @@ JSON：`{"workspaces":[{"id","name","tabs","panes","attached"}]}`。
 无人占用时为 `-`。
 
 <a id="lyrel-run---keep---cwd-dir---ws-workspace----cmd"></a>
-### `lyrel run [--keep] [--cwd DIR] [--ws WORKSPACE] -- CMD...`
+### `lyrel run [OPTIONS] -- CMD...`
 
-创建运行 `CMD` 的窗格，将其输出流式传输到 stdout，等待命令结束，
-并使用其退出码退出。命令必须放在 `--` 之后。
+在新 PTY 中直接运行 `--` 后的命令及参数。默认流式输出到 stdout，等待并透传退出码。加 `--json` 时，终端输出送到 stderr，stdout 只包含一个结果对象。
 
-- `--keep` 会在结束后将窗格保留为新标签页。此选项需要工作区，因此必须提供
-  `--ws` 或 `$LYREL_WS`；缺少工作区会报错，不会静默回退。
-- `--cwd` 设置工作目录。`--ws` 还会设置窗格的 `LYREL_WS`。
-- 中断 `run` 可能会留下孤立窗格，参见 `pane ls --all`。
+- `--keep` 需要 `--ws` 或 `LYREL_WS`，会把窗格放入工作区的标签页。`--focus` 可请求附着的 GUI 聚焦新标签页，默认不抢焦点。
+- `--wait=false` 立即返回 pane ID，命令继续运行。需要在 GUI 中找到该窗格时同时用 `--keep`。
+- `--cwd` 设置工作目录。中断 `run` 可能留下仍在运行的孤立窗格，可用 `pane ls --all` 查看。
 
-JSON：`{"pane","exit","exit_code_known","kept"}`，在流式输出**之后**打印。
-合并后的输出流不是有效的 JSON，请读取最后一行。
+JSON 字段为 `pane`、`pane_id`（如 `"%6"`）、`kept`、`focus`、`waiting`。等待模式另有 `exit`、`exit_code_known`。`waiting: false` 表示命令退出码须另行获取。
+
+<a id="lyrel-exec-pane---timeout-secs---raw----cmd"></a>
+### `lyrel exec [%PANE] [--timeout SECS] [--raw] -- CMD...`
+
+在现有窗格中执行命令，复用该 shell 的工作目录、环境和历史。目标需要已启用 shell 集成并处于提示符处。`--` 后的参数会拼成一行交给目标 shell，因此带运算符的命令应引用，例如 `lyrel exec %3 --timeout 90 -- 'make && ./run'`。
+
+输出默认渲染为终端文本。`--raw` 保留转义序列。命令完成时透传其退出码。超时返回 124，目标命令或 shell 中未提交的续行会留在窗格中。
+
+JSON 字段为 `pane`、`command`、`exit`、`exit_code_known`、`timed_out`、`pane_exited`、`output`、`bytes`、`elapsed_ms`。`bytes` 是保留的原始输出字节数。
 
 <a id="lyrel-new-path---open"></a>
 ### `lyrel new [PATH] [--open]`
@@ -123,7 +127,7 @@ JSON：`{"pane","exit","exit_code_known","kept"}`，在流式输出**之后**打
 打印 `%NN`。JSON：`{"pane"}`。
 
 <a id="lyrel-send-pane-text---enter---key-key"></a>
-### `lyrel send [%PANE] [TEXT] [--enter] [--key KEY]…`
+### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
 
 以按键输入的方式向窗格输入 `TEXT`；`--enter` 是 `--key enter` 的简写，
 会在文本末尾追加 CR，没有文本时则单独按下 Enter。因此
@@ -159,7 +163,9 @@ JSON：`{"pane","exit","exit_code_known","kept"}`，在流式输出**之后**打
 每次按键都会作为独立事件发送，间隔 200 毫秒，
 使原始模式下的 TUI 将序列识别为按键序列，而不是粘贴内容。
 
-JSON：`{"pane","sent","enter","keys"}`。
+获准传入的秘密可用 `--stdin` 或 `--from-file`，以免写入 argv 或 shell 历史。先确认接收程序不会回显。`--paste` 仅在目标启用括号粘贴时把多行文字作为一块发送，未启用时换行仍可能逐行提交。
+
+JSON 字段为 `pane`、`sent`、`source`、`bytes`、`paste`、`bracketed`、`bracketed_paste_mode`、`enter`、`keys`。使用标准输入或文件来源时 `sent` 为 `null`。
 
 <a id="lyrel-capture-pane---plain---scrollback---tail-n"></a>
 ### `lyrel capture [%PANE] [--plain] [--scrollback] [--tail N]`
@@ -196,13 +202,13 @@ JSON：`{"pane","sent","enter","keys"}`。
 自动折行的逻辑行在网格中仍算一行，因此 `--plain --tail 1`
 会返回完整的最后一行，而不是它最后显示的那一行。
 `N` 必须至少为 1，否则不返回任何内容会被误认为空白窗格。
-守护进程仍会完整回放环形缓冲区；节省的是管道处理，不是网络传输量。
+裁剪不会改变向 daemon 请求的回放范围。
 
 返回的是订阅时的快照。 支持回放结束标记的守护进程向 CLI 回放终端字节和窗格状态，无需等待图像回放。 连接在确认快照完成前中断时，CLI 报告失败。
 
 JSON：`{"pane","text","bytes"}`。`text` 是打印的内容，已应用 `--tail`；
 `bytes` 是回放携带的字节数，在 `--plain` 渲染或 `--tail` 裁剪之前计数。
-它可以帮助区分 `text` 为空的情况：`0` 表示窗格从未输出任何内容；
+它可以帮助区分 `text` 为空的情况。`0` 表示本次回放未收到任何字节。
 字节数非零但没有文本，则表示这些字节未在屏幕上产生可见内容
 （例如窗格已被清屏）。后一种情况还会在 stderr 上打印一行信息，
 因此即使脚本从不读取 JSON，也能看到提示。
@@ -486,7 +492,7 @@ lyrel worktree new --agent opencode --task "修复不稳定的登录测试"
 | `server stop` | 停止服务器：**本机上的所有窗格都会终止**（仅限本机，不接受 `-m`） |
 | `server restart [--hard]` | 端点支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话；`--hard` 或端点不支持 handoff 时会停止再启动，结束原会话。支持配合 `-m` 重启已连接的远程 `lyrel-server` |
 
-自动化应检查 JSON 的 `sessions_kept`。原位重启被拒绝时会报告错误。如果 daemon 在 handoff 期间退出，CLI 会尝试启动新的 daemon。
+本机 daemon 已在运行时，重启结果中的 `sessions_kept` 表示是否保留会话。远端重启结果报告 `restarted` 和 `machine`。原位重启被拒绝会报错。
 
 <Aside type="caution">
   不要代替他人运行 `start`、`stop` 或 `restart`。

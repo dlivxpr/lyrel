@@ -18,9 +18,12 @@ const workspaceMembers = new Set([
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol']);
+const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
 const forbidden = {
   'lyrel-cli': ['lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
   'lyrel-server': ['lyrel-insights', contentDiff],
+  'lyrel-core': [],
   'lyrel-protocol': [contentDiff],
   [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
   'lyrel-ui-base': ['lyrel', 'lyrel-core', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
@@ -48,14 +51,31 @@ function graphViolations(packages, normal, headless) {
       violations.push(`${name} declares a non-dev dependency on lyrel-test-support`);
     }
   }
-  // Check declarations independently of the selected Cargo target matrix.
-  const cli = directNormal('lyrel-cli');
-  for (const dependency of forbidden['lyrel-cli']) {
-    if (cli.has(dependency)) violations.push(`lyrel-cli declares a direct production dependency on ${dependency}`);
+  // Check declarations independently of the selected Cargo target matrix. A
+  // registry or foreign path can advertise the same name as a workspace crate.
+  const isWorkspaceEdge = (dependency, name) => dependency.name === name && dependency.source === null &&
+    dependency.path != null && path.relative(path.dirname(byName.get(name).manifest_path), dependency.path) === '';
+  const cli = byName.get('lyrel-cli').dependencies.filter(dep => dep.kind === null);
+  if (!cli.some(dep => isWorkspaceEdge(dep, 'lyrel-protocol'))) {
+    violations.push('lyrel-cli must depend on workspace lyrel-protocol in production');
   }
-  const server = directNormal('lyrel-server');
-  if (server.size !== 1 || !server.has('lyrel-core')) {
-    violations.push(`lyrel-server must depend only on lyrel-core in production; found: ${[...server].join(', ') || '(none)'}`);
+  for (const dep of cli) {
+    if (forbidden['lyrel-cli'].includes(dep.name)) {
+      violations.push(`lyrel-cli declares a direct production dependency on ${dep.name}`);
+    } else if ((dep.path != null || workspaceMembers.has(dep.name)) && !isWorkspaceEdge(dep, 'lyrel-protocol')) {
+      violations.push(`lyrel-cli declares a production dependency on ${dep.name} outside its workspace protocol boundary`);
+    }
+  }
+  const server = byName.get('lyrel-server').dependencies.filter(dep => dep.kind === null);
+  if (server.length === 0 || !server.every(dep => isWorkspaceEdge(dep, 'lyrel-core'))) {
+    violations.push(`lyrel-server must depend only on workspace lyrel-core in production; found: ${server.map(dep => dep.name).join(', ') || '(none)'}`);
+  }
+  for (const name of guiFreeRoots) {
+    for (const dep of byName.get(name).dependencies) {
+      if (gpuiFrameworks.has(dep.name) && (dep.kind === null || name === 'lyrel-core' || name === 'lyrel-protocol')) {
+        violations.push(`${name} declares a dependency on GPUI framework ${dep.name}`);
+      }
+    }
   }
   const { features: shellFeatures, dependencies: shellDependencies } = byName.get('lyrel');
   const nativeHarness = 'native-markdown-tests';
@@ -94,8 +114,11 @@ function graphViolations(packages, normal, headless) {
   for (const [name, denied] of Object.entries(forbidden)) {
     const dependencies = normal.get(name);
     if (!dependencies) throw Error(`Missing resolved production graph: ${name}`);
-    for (const dependency of denied) {
-      if (dependencies.has(dependency)) violations.push(`${name} reaches ${dependency} through normal dependencies`);
+    for (const dependency of dependencies) {
+      const violatesCliBoundary = name === 'lyrel-cli' && workspaceMembers.has(dependency) && dependency !== 'lyrel-protocol';
+      if (denied.includes(dependency) || violatesCliBoundary || (guiFreeRoots.has(name) && gpuiFrameworks.has(dependency))) {
+        violations.push(`${name} reaches ${dependency} through normal dependencies`);
+      }
     }
   }
   for (const name of desktopMembers) {
@@ -120,7 +143,7 @@ function main() {
   // direct checks. cargo tree selects a package's resolved normal edges, so a
   // dev-only fixture doesn't masquerade as part of a shipped binary.
   const normal = new Map(Object.keys(forbidden).map((name) => {
-    const targets = ['lyrel-cli', 'lyrel-server', 'lyrel-protocol'].includes(name) ? [...desktopTargets, ...headlessTargets] : desktopTargets;
+    const targets = guiFreeRoots.has(name) ? [...desktopTargets, ...headlessTargets] : desktopTargets;
     const names = normalNames(targets, '-p', name);
     if (!names.delete(name)) throw Error(`Cargo did not resolve the package ${name}`);
     return [name, names];

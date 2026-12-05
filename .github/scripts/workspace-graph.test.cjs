@@ -1,18 +1,23 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { test } = require('node:test');
 const { graphViolations } = require('./workspace-graph.cjs');
 
 // Cargo metadata uses package names here, including for renamed dependencies.
 const dep = (name, kind = null, rename = null) => ({ name, kind, rename });
+const manifestPath = name => path.resolve('fixture', name, 'Cargo.toml');
+const workspaceDep = (name, kind = null, rename = null) => ({
+  ...dep(name, kind, rename), source: null, path: path.dirname(manifestPath(name)),
+});
 
 function graph() {
   return {
     packages: [
       { name: 'lyrel', features: {}, dependencies: [dep('rusqlite', 'dev'), dep('lyrel-updater')] },
-      { name: 'lyrel-server', dependencies: [dep('lyrel-core'), dep('lyrel-insights', 'dev')] },
-      { name: 'lyrel-cli', dependencies: [dep('lyrel-protocol'), dep('lyrel-core', 'dev')] },
+      { name: 'lyrel-server', dependencies: [workspaceDep('lyrel-core'), workspaceDep('lyrel-insights', 'dev')] },
+      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-protocol', dependencies: [] },
       { name: 'lyrel-document', dependencies: [] },
@@ -24,10 +29,11 @@ function graph() {
       { name: 'lyrel-ui-base', dependencies: [] },
       { name: 'lyrel-terminal', dependencies: [dep('lyrel-ui-base')] },
       { name: 'lyrel-workbench-editor', dependencies: [dep('lyrel-ui-base'), dep('lyrel-document'), dep('lyrel-core')] },
-    ],
+    ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
       ['lyrel-cli', new Set(['lyrel-protocol'])],
       ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'rusqlite'])],
+      ['lyrel-core', new Set(['lyrel-protocol', 'rusqlite'])],
       ['lyrel-protocol', new Set()],
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-protocol', 'lsp-types'])],
@@ -87,6 +93,50 @@ test('rejects a forbidden CLI dependency declared outside the selected targets',
   const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
   cli.dependencies.push({ ...dep('rusqlite', null, 'db'), target: 'cfg(target_arch = "riscv64")' });
   assert.deepEqual(check(input), ['lyrel-cli declares a direct production dependency on rusqlite']);
+});
+
+test('ordinary CLI registry dependencies and renamed workspace edges pass', () => {
+  const input = graph();
+  const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
+  cli.dependencies[0].rename = 'wire';
+  const server = input.packages.find(pkg => pkg.name === 'lyrel-server');
+  server.dependencies[0].rename = 'daemon';
+  assert.deepEqual(check(input), []);
+});
+
+test('a same-name external crate cannot replace either workspace production edge', () => {
+  const input = graph();
+  const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
+  cli.dependencies[0] = { ...workspaceDep('lyrel-protocol'), path: path.resolve('elsewhere', 'lyrel-protocol') };
+  const server = input.packages.find(pkg => pkg.name === 'lyrel-server');
+  server.dependencies[0] = { ...dep('lyrel-core'), source: 'registry+https://github.com/rust-lang/crates.io-index' };
+  assert.deepEqual(check(input), [
+    'lyrel-cli must depend on workspace lyrel-protocol in production',
+    'lyrel-cli declares a production dependency on lyrel-protocol outside its workspace protocol boundary',
+    'lyrel-server must depend only on workspace lyrel-core in production; found: lyrel-core',
+  ]);
+});
+
+test('CLI cannot acquire another workspace crate even through an optional or transitive edge', () => {
+  const input = graph();
+  const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
+  cli.dependencies.push({ ...workspaceDep('lyrel-insights', null, 'extra'), optional: true, target: 'cfg(target_arch = "riscv64")' });
+  input.normal.get('lyrel-cli').add('lyrel-document');
+  assert.deepEqual(check(input), [
+    'lyrel-cli declares a production dependency on lyrel-insights outside its workspace protocol boundary',
+    'lyrel-cli reaches lyrel-document through normal dependencies',
+  ]);
+});
+
+test('core and protocol remain free of GPUI independently of the CLI and server feature selections', () => {
+  const input = graph();
+  input.normal.get('lyrel-core').add('gpui-fast');
+  const protocol = input.packages.find(pkg => pkg.name === 'lyrel-protocol');
+  protocol.dependencies.push({ ...dep('gpui-kit', 'dev', 'ui'), target: 'cfg(target_arch = "riscv64")' });
+  assert.deepEqual(check(input), [
+    'lyrel-protocol declares a dependency on GPUI framework gpui-kit',
+    'lyrel-core reaches gpui-fast through normal dependencies',
+  ]);
 });
 
 test('only the workbench owns the document engines in production', () => {

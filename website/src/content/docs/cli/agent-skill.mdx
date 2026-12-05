@@ -18,17 +18,17 @@ npx skills add dlivxpr/lyrel
 
 源文件位于仓库的
 [`skills/lyrel/`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel)
-目录中：包含一个 `SKILL.md` 和两份参考文档——完整的命令表，以及智能体在将工作交给另一个智能体之前需要阅读的委派操作指南。
+目录中，包含 `SKILL.md`、离线命令参考和外部委派指南。
 
 <Aside type="note">
-  这是 lyrel 唯一的技能——**设置 → 集成** 中没有任何选项会替你安装技能。使用 CLI 运行*其他*智能体的流程——创建工作智能体窗格、使用 `lyrel wait`、收集结果——在另一篇文档中介绍。
+  如果当前版本包含内置指南，可在「设置 → 技能 → Lyrel 使用指南」选择安装目标，或使用 `lyrel skill setup`。用 `lyrel skill show` 读取内置技能正文。以 `lyrel skill --help` 核对当前二进制是否提供这些命令。
   [编排 →](/agents/orchestration/)
 </Aside>
 
 <a id="updating-it"></a>
 ## 更新技能
 
-`add` 不会刷新已经安装的技能——更新有单独的命令，技能名称为 `lyrel`：
+内置指南可在设置中更新，也可再次运行 `lyrel skill setup`。如果用 `npx skills` 安装，使用它自己的更新命令。
 
 ```bash
 npx skills update lyrel    # 更新此技能
@@ -58,9 +58,9 @@ CLI 会记录每项技能的来源，因此 `update` 只会重新下载有变化
   这台机器上的窗格承载着用户的实际工作，其中一些窗格里还有正在执行任务的其他编程智能体。凡是并非由该智能体创建的窗格，都只能读取。
 </Aside>
 
-- **绝不要向并非由你打开的窗格执行 `send`。** 按键输入会直接落入那里正在进行的操作中。先检查 `lyrel agents`。
+- **把非自建窗格视为只读。** `send` 和 `exec` 会把输入写进正在工作的会话。操作前用 `lyrel agents` 核对目标。
 - **绝不要关闭并非由你创建的窗格、标签页或工作区。**
-- **不要擅自执行 `server stop` 或 `server restart`。** 这两条命令会改变服务器状态。停止或非原位重启会终止它管理的窗格。
+- **服务器的停止和重启由用户决定。** 支持原位重启时会尝试保留会话。停止、硬重启或不支持原位重启的情况会终止窗格。
 - 当 `doctor` 报告无法连接到服务器时，**绝不要自行执行 `lyrel server start`**——启动一个用户并未要求启动的服务器，会改变其 GUI 所连接的对象。应当告知用户。
 - **清理你自己创建的资源。** 临时窗格使用完毕后，执行 `lyrel pane close %83`。
 
@@ -73,8 +73,8 @@ CLI 会记录每项技能的来源，因此 `update` 只会重新下载有变化
 # 查看进程树。判断命令是否结束时，还需结合 Shell 提示符或退出码
 lyrel procs %83 --json
 
-# 获取结果，而不是屏幕画面
-lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
+# 在新的 PTY 中取得退出结果。JSON 写到 stdout，终端输出走 stderr
+lyrel run --json -- cargo test
 
 # 等待首次采样后的状态或活动变化，再核对本轮结果
 lyrel wait %3 --until waiting,done --changed --timeout 600

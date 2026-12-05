@@ -1,7 +1,7 @@
 <a id="lyrel-command-reference"></a>
 # `lyrel` 命令参考
 
-本文列出所有子命令、各自的标志，以及使用 `--json` 时输出的 JSON。按需阅读相应章节；目录与顶层命令语法一致。
+用 `lyrel <命令> --help` 核对当前二进制的语法、标志和默认值。本离线参考补充 JSON 字段、边界及组合用法。
 
 - [全局标志](#global-flags)
 - [环境变量](#environment)
@@ -21,8 +21,8 @@
 
 | 标志 | 作用 |
 |---|---|
-| `-m, --machine <MACHINE>` | 通过本地服务器的现有连接，将命令路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或单独的主机名（`devbox`）。仅支持 SSH 连接；如果连接已断开，或涉及跳板机/代理链，则拒绝操作并说明原因，不会重新发起连接。 |
-| `--json` | 在 stdout 上输出一个 JSON 对象，代替供人阅读的表格。 |
+| `-m, --machine <MACHINE>` | 经本地 daemon 的已有远程连接路由受支持的请求。完整连接键或主机名均可。不会自行连接，且会忽略本机的 `LYREL_PANE` 和 `LYREL_WS`，目标须显式指定。 |
+| `--json` | 结构化结果写入 stdout。`events` 输出 NDJSON。 |
 | `-q, --quiet` | 成功时不输出任何内容。错误仍输出到 stderr。 |
 
 <a id="environment"></a>
@@ -72,15 +72,15 @@ JSON：`{"workspaces":[{"id","name","tabs","panes","attached"}]}`。
 ATTACHED 表示持有工作区的主机——可能是 GUI 窗口，也可能是其他客户端——无人持有时为 `-`。这里只显示主机名；用于证明持有权的令牌绝不会离开拥有它的连接。
 
 <a id="lyrel-run---keep---cwd-dir---ws-workspace----cmd"></a>
-### `lyrel run [--keep] [--cwd DIR] [--ws WORKSPACE] -- CMD...`
+### `lyrel run [OPTIONS] -- CMD...`
 
-创建一个运行 `CMD` 的窗格，将其输出流式传送到 stdout，等待命令结束，并以该命令的退出码退出。命令必须放在 `--` 之后；`--` 之后的所有内容都属于子进程，因此 `lyrel run -- cargo test --keep` 会把 `--keep` 传给 cargo。
+在新 PTY 中直接运行 `--` 后的 argv。默认等待命令，流式输出到 stdout 并透传退出码。加 `--json` 时，终端输出走 stderr，stdout 只有一个结果对象。
 
-- `--keep` 会在命令结束后将窗格保留为一个新标签页。此操作需要工作区，因此必须提供 `--ws` 或 `$LYREL_WS`；缺少工作区会报错，不会静默使用替代值。
-- `--cwd` 设置工作目录。`--ws` 还会设置窗格的 `LYREL_WS`。
-- 中断 `run` 可能留下一个孤立窗格——可通过 `pane ls --all` 查看。
+- `--keep` 需要 `--ws` 或 `LYREL_WS`，将窗格放入工作区的标签页。`--focus` 可以请求附着的 GUI 聚焦该标签页，默认不抢焦点。
+- `--wait=false` 立即返回 pane ID，命令继续运行。需要在 GUI 中找到该窗格时同时用 `--keep`。
+- `--cwd` 设置工作目录。`--ws` 指定窗格的工作区上下文。中断 `run` 可能留下仍在运行的孤立窗格，用 `pane ls --all` 检查。
 
-JSON：`{"pane","exit","exit_code_known","kept"}`，在流式输出**之后**打印。合并后的输出流不是有效的 JSON；请读取最后一行。
+JSON 字段为 `pane`、`pane_id`（如 `"%6"`）、`kept`、`focus`、`waiting`。等待模式另有 `exit` 和 `exit_code_known`。`waiting: false` 表示仅创建了窗格。
 
 <a id="lyrel-exec-pane---timeout-secs---raw----cmd"></a>
 ### `lyrel exec [%PANE] [--timeout SECS] [--raw] -- CMD...`
@@ -118,11 +118,11 @@ JSON：`{"pane","command","exit","exit_code_known","timed_out","pane_exited","ou
 <a id="lyrel-send-pane-text----stdin----from-file-path---paste---enter---key-key"></a>
 ### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
 
-以按键形式将 `TEXT` 输入窗格；`--enter` 是 `--key enter` 的简写——它会在文本后附加 CR；没有文本时则单独按 Enter，因此 `lyrel send %42 --enter` 会执行窗格 42 中已经输入的内容。只有一个参数时，该参数作为文本，窗格取自 `$LYREL_PANE`——但单独的 `%42`（或不带前缀的 `42`，即 `pane ls --json` 输出的形式）会被拒绝并报告缺少文本，而不是被输入；除非同时有 `--key` 指定要执行的动作。只有带 `%` 标记的写法才会把 `--enter` 视为满足这一条件的按键：`lyrel send 83 --enter` 会被拒绝，因为它既可能表示向自己的窗格输入 `83`，也可能表示在窗格 83 中按 Enter；错误消息会给出明确表达这两种意图的方法（`send %83 --enter`、`send %PANE 83 --enter`）。如果 `%` 后紧跟数字，但整体仍无法解析（`%3x`），则属于地址错误，绝不会作为文本输入自己的窗格——而仅以 `%` 开头的文本（`%s/foo/bar/`、`%!sort`）会按原样输入；不带标记且不是纯数字的内容（`3x`、`+5`）也是如此。若要输入形似地址的字符串，还需明确指定窗格：`lyrel send %42 %3x`。
+`--enter` 在文本后按 Enter，也可单独使用。单个位置参数通常是发给当前窗格的文本。数字和 `%数字` 会优先按目标地址处理。用 `lyrel send %83 --enter` 按 Enter，用 `lyrel send %83 42 --enter` 发送数字文本。无效的数字地址（如 `%3x`）不会回退为向当前窗格发文本。
 JSON：`{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mode","enter","keys"}`
 ——`source` 为 `argument`、`stdin`、`file` 或 `none`。
 
-`--stdin` / `--from-file PATH` 从相应来源读取文本，而不是使用参数——适合传递机密信息，因为作为参数的机密会出现在 `ps` 中，供所有本地用户查看，也会进入 shell 历史记录。字节会完全按读取时的原样发送到窗格（不解释转义、不转换换行、不要求 UTF-8），且 JSON 中的 `sent` 为 `null`，因此也不会被回显到日志。使用其中任一选项时，唯一的位置参数是窗格，且必须为有效地址。请使用 `printf %s`，而不是 `echo`，除非你确实需要末尾的换行符——在 pty 上，该换行符就是 Enter。对端是否回显机密取决于读取它的程序，而非 lyrel：`docker login --password-stdin`、`ssh-add` 和 `gpg` 都会关闭回显。
+`--stdin` 或 `--from-file` 从相应来源读取字节，唯一的位置参数是窗格地址，JSON 的 `sent` 为 `null`。这能让获准传入的秘密避开 argv 和 shell 历史。先确认接收程序不会回显。用 `printf %s` 可避免附带换行提交。与 `--paste` 组合时遵循下述粘贴转换规则。
 
 `--paste` 按 GUI 粘贴的方式发送文本。如果窗格已启用括号粘贴模式（模式 2004——处于提示符的 shell 和大多数 TUI 都会启用），文本会被包裹在 `ESC[200~ … ESC[201~` 中，CRLF 会转换为 LF，且每个 ESC 字节都会被移除，以防文本提前结束粘贴；这样，多行文本会作为一个整体落入窗格，而不是逐行执行。如果窗格未启用该模式，则不添加包裹标记，每个换行都作为 Enter 发送——这与向此类窗格粘贴时一贯的行为相同——同时会向 stderr 输出提示。`bracketed` 表示实际采用哪种发送方式；`bracketed_paste_mode` 表示窗格报告的模式状态（服务器过旧、无法报告时为 `null`）。在 `--paste` 之后使用 `--enter` 会提交粘贴的文本块。
 
@@ -155,10 +155,11 @@ JSON：`{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mod
 
 只要是为了让人阅读输出，就应使用它。不过，它仍然只是屏幕：滚出顶部的内容已经消失，退出码也从未显示在屏幕上——如果你需要的是结果而不是画面，请重定向到文件。
 
-`--tail N` 只保留结果的最后 N 行，丢弃其余内容——无需通过管道调用 Windows 上没有的 `tail(1)`，就能查看“上一条命令是如何结束的”。它在最后执行裁剪，即先由 `--plain` 确定什么算一行，因此 shell 自动折行的一行只计一次：`--plain --tail 1` 返回完整的最后一行，而不只是它在屏幕上的最后一排。`N` 必须至少为 1——不保留任何行会让结果看起来像空白窗格。服务器仍会回放整个环形缓冲区，因此省去的是管道处理，而不是网络传输。
+`--tail N` 至少保留一行，在渲染后裁剪。它不改变向 daemon 请求的回放范围。
 
-无论哪种形式，它都是快照，不是流：先收集服务器发送的回放，等待约 300 ms 让数据稳定，然后返回。再次调用即可获取更新的快照。
-JSON：`{"pane","text","bytes"}`，其中 `text` 是请求的形式，包含 `--tail` 的处理结果；`bytes` 则是回放携带的数据量，在 `--plain` 渲染或 `--tail` 裁剪之前计数。`bytes` 可用于区分空 `text` 的不同情况：`0` 表示窗格从未打印任何内容；字节数非零但没有文本，则表示这些字节未产生可见内容——例如窗格被清空。这第二种情况还会向 stderr 打印一行提示，因此即使脚本只读取 stdout，这一情况也仍会被提示出来。
+返回的是订阅时的快照。支持 replay-end 标记时，终端字节与窗格状态无需等待图像回放。确认完成前断开连接会报错。
+
+JSON：`{"pane","text","bytes"}`。`bytes` 是本次回放携带的字节数，在渲染或裁剪之前计数。`bytes: 0` 表示本次未回放任何字节。按 `--plain` 渲染后画面为空但字节数大于零时，stderr 会提示该情况。
 
 <a id="lyrel-procs-pane"></a>
 ### `lyrel procs [%PANE]`
@@ -168,7 +169,7 @@ JSON：`{"pane","text","bytes"}`，其中 `text` 是请求的形式，包含 `--
 JSON：`{"procs":[{"pid","name","depth","foreground"}],"ports":[{"port","pid","name","addr"}],"context":{…}}`，
 其中 `addr` 是套接字绑定的地址（`*`、`0.0.0.0`、`127.0.0.1`、`[::1]` 或某个特定接口）。`context` 是窗格报告的自身信息：`local_pty`、`remote`（其指向的主机）、`at_prompt`（来自 shell 集成的标记；首个标记到达之前不存在）、`remote_prompt_seen`，以及 `bracketed_paste`（窗格是否开启模式 2004——即 `send --paste` 读取的状态）。
 
-深度为 0 的 shell 下没有任何进程，意味着前台命令已退出——但通常不必手动检查，因为这正是 `lyrel wait --until free` 阻塞等待的条件。
+空进程列表不足以判断命令是否结束，尤其是 SSH 窗格和命令本身就是根进程时。用 `wait --until free` 判断交互 shell 是否空闲，用 `run` 或 `exec` 获取本次命令结果。
 
 <a id="lyrel-agents"></a>
 ### `lyrel agents`
@@ -193,7 +194,7 @@ JSON：`{"agents":[...]}`；如果某个运行中的智能体缺少状态钩子�
 |---|---|
 | `idle` `working` `waiting` `done` | 智能体通过自身钩子报告的状态 |
 | `no-agent` | 此处没有程序报告状态——可能是普通 shell，也可能未安装钩子 |
-| `free` | 前台命令已退出；窗格回到只有 shell 的状态 |
+| `free` | 进程树或 shell 提示符等证据表明窗格已回到空闲 shell |
 | `exit` | 窗格已消失。无论是否指定，都会结束所有等待 |
 
 JSON：`{"pane","status","matched","stale","activity","message","session_id"}`。
@@ -263,7 +264,7 @@ JSON：`{"context":{"config_dir","workspace","pane"},"server":{"reachable","dial
 
 GROUP 是 GUI 侧边栏用于归类标签页的分组标题，显示其最后一个路径段（JSON 中的 `group` 是完整值）。此处只读：使用默认的仓库分组方式时，GUI 会根据标签页的工作目录重新计算它，因此从外部写入的任何内容都会在下一次渲染时被覆盖。
 
-几乎没有标签页设置了 `name`：GUI 的标签栏读取 OSC 标题，而机器树无法看到这些标题。因此 NAME 列以及 JSON 中的 `label` 会依次选择可获得的最佳信息：如果有人设置过名称，就使用该名称；否则使用标签页中运行的智能体（如“omp”）；再否则使用工作目录的最后一个路径段；最后使用前台进程。JSON 中的 `name` 仍保留其实际值，因此脚本仍能区分真正的名称与替代显示值。
+NAME 列与 JSON 的 `label` 优先使用设置的名称，再使用运行中的智能体、工作目录最后一段或前台进程。JSON 的 `name` 保留实际名称，不包含替代值。
 
 <a id="pane--panes"></a>
 ## `pane` — 窗格
@@ -302,7 +303,7 @@ GROUP 是 GUI 侧边栏用于归类标签页的分组标题，显示其最后一
 | `server logs` | 一次输出日志路径和末尾最多 40 行。默认日志级别为 `info`，`LYREL_LOG=off` 可禁用 |
 | `server start` | 在本机启动服务器 |
 | `server stop` | 停止服务器——**机器上的所有窗格都会终止** |
-| `server restart [--hard]` | 支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话。`--hard` 或不支持 handoff 时会停止再启动，结束原会话 |
+| `server restart [--hard]` | 本机支持 handoff 时默认尝试原位重启，可能保留 PTY。`--hard` 或本机不支持 handoff 时会停止再启动。`-m` 可重启已连接的远程 `lyrel-server`。 |
 
 不要擅自运行 `start`、`stop` 或 `restart`。它们会改变或销毁用户 GUI 当前附加的服务器状态。
 

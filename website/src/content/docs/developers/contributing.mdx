@@ -58,7 +58,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **终端热路径**：修改终端输出路径时保留隐藏 pane 通知门控，不因不可见输出触发整窗重绘。
 - **GPUI 惯例**：沿用 `Entity`、`Global`、`cx.spawn`、`background_executor`；GUI 只经 `gpui-kit` 官方 Fast 类型。daemon 的 std 线程／channel 与 SSH 引擎的 Tokio runtime 不混作同一个异步环境。
 - **IPC 修改**：先读 `control.rs` 与 `protocol.rs`，按[协议与 IPC](/developers/protocol/)的规则提版本或加 feature。
-- **文档同步**：修改了 `AGENTS.md` 记录的行为时同步更新该文件；仓库内部文档（`docs/`、`AGENTS.md`、Skill）使用简体中文，对外产品站（`website/`）中英双语 1:1。
+- **文档同步**：产品行为变更同步更新对应的中英文使用页。仓库内部工程文档使用简体中文。
 
 ## PR 与提交约定
 
@@ -66,8 +66,8 @@ import { Aside } from '@astrojs/starlight/components';
 - 最终 PR 以 squash 合入，不制造 merge-commit 气泡、不重写主分支；更新已发布分支只用 `--force-with-lease`。
 - 交付以当前检出的 zero-warning 为标准；行为变更附带真实运行证据（命令、退出码、关键日志），并区分已运行、跳过和未验证项。
 - 桌面交互验收优先后台自动化；CI／headless／截图不替代原生 UI、SSH、中文 IME、安装与在线更新验收。各平台证据分别记录，Windows 通过不替代 Unix 或 macOS。
-- 分支策略与清理边界遵循仓库的 GitHub 工作指南；本地任务完成并验证即可，提交、推送、合并与公开发布以任务授权为准。
+- 本地任务完成并验证即可。提交、推送、合并与公开发布以任务授权为准，工单关系和分支清理约定见[工单指南](https://github.com/dlivxpr/lyrel/blob/main/docs/agents/issue-tracker.md)。
 
 <Aside type="tip">
-文档站本身的贡献契约（双语 1:1、组件映射、链接与资产规则）见仓库的 [`website/AGENTS.md`](https://github.com/dlivxpr/lyrel/blob/main/website/AGENTS.md)；文档站点的架构决策见 [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)。
+更新文档站时，保留中英文页面的操作步骤、行为限制和既有深链。在 `website/` 下运行 `npm run check` 和 `npm test` 验证生产页面。布局变更还需在亮暗主题、窄屏和语言切换后查看实际页面。站点架构见 [ADR 0005](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)。
 </Aside>

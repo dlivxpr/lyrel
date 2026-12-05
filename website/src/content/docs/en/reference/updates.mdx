@@ -112,7 +112,9 @@ With the default config directory, no configuration migration is needed.
 
 The new portable updater uses a target manifest verified against the whole release ZIP to check paired digests, architecture, and file versions, and prepares the target runtime before replacing program files. After relaunch, the GUI reports its own version and the local daemon's protocol compatibility.
 
-A portable package contains at most 4096 ZIP entries; the directory metadata, each entry's compressed and uncompressed size, and the cumulative uncompressed size of all entries must each stay under 1 GiB. Before parsing the full directory, the updater checks the declared and actual resource bounds of the directory records, and also examines ZIP64 metadata; forging a smaller entry count cannot bypass the limits. These limits do not change how downloads work: the updater still reads the whole ZIP into memory.
+A portable package contains at most 4096 ZIP entries; the directory metadata, each entry's compressed and uncompressed size, and the cumulative uncompressed size of all entries must each stay under 1 GiB. Before parsing the full directory, the updater checks the declared and actual resource bounds of the directory records, and also examines ZIP64 metadata; forging a smaller entry count cannot bypass the limits.
+
+The app buffers the entire ZIP download in memory before verifying and staging the package. The limits above apply when parsing the ZIP.
 
 </details>
 

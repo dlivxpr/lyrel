@@ -1,0 +1,1151 @@
+path	lines	class	statement	evidence_or_gap
+GLOSSARY.md	3	J	工作台统一组织本地与远端，右侧提供当前窗格工具	产品定位供人理解。按任务查阅即可。
+GLOSSARY.md	7-8	J	侧面板与左侧边栏术语互不替代	人用及智能体共用命名权威。界面文案可用 L10nKey 映射校验。
+GLOSSARY.md	10-11	J	工具表示可在右栏打开的能力，入口不改变工作区工具身份	docs/design-system.md:94 定义同区单实例。术语与具体行为分别保留。
+GLOSSARY.md	13-14	J	工具页签只关展示位置	docs/design-system.md:95 有关闭保留状态及对象合同。
+GLOSSARY.md	16-17	M	上下文窗格为最后有效终端，文档/菜单/面板焦点不覆盖	docs/design-system.md:95。消费者组合打开文档、菜单，验证右栏和底部 Git 同对象。
+GLOSSARY.md	19-20	J	窗格进程树定义为 Shell 及后裔	panel_monitor_tests.rs 可校验只取上下文身份。词义仍依术语表。
+GLOSSARY.md	22-23	M	会话历史按 host/cwd，默认跟随，可单选同仓库工作树	docs/workbench-ui.md:11 与 session_history_resume_tests.rs。保留词条的产品入口区别。
+GLOSSARY.md	25-26	M	会话身份由主机、智能体、原生存储、原生 ID 组合	docs/workbench-ui.md:12。测试两个存储同名 ID 仍分离。
+GLOSSARY.md	28-29	J	已保存会话标题和终端标签名称独立	人用术语，产品消费者可验证两者分别改名。
+GLOSSARY.md	28-29	M	缺原生标题时可用来源回退名	按 provider 未命名 fixture 校验，不以终端标签替代。
+GLOSSARY.md	31-32	J	隐藏可重新显示且保留原生会话	docs/workbench-ui.md:51。术语边界保留，设置消费者验证存储未动。
+GLOSSARY.md	34-35	J	原生删除修改所属智能体存储	docs/workbench-ui.md:52 公示确认与核验，区别于隐藏的判断须可达。
+GLOSSARY.md	37-38	J	咖啡因只负责桌面电脑空闲系统睡眠，并给三种模式	docs/workbench-ui.md:74-78。术语表与人用简释保留。
+GLOSSARY.md	40-41	J	工具栏设置管理窗口顶栏及状态栏组件显隐	docs/workbench-ui.md:84-86 的入口和状态转换。
+GLOSSARY.md	43-44	J	工作树是 Git 检出，工作区组织终端标签页和窗格	概念区分保留，docs/design-system.md:96 有动作语义。
+GLOSSARY.md	46-47	J	主工作树是非裸仓库原始检出，并非默认分支同义词	以 Git worktree 列表与非默认分支 fixture 防止误判，术语保留。
+GLOSSARY.md	49-50	J	linked worktree 身份与创建者无关	以外部创建及工具创建可见身份一致的行为测试辅助术语。
+GLOSSARY.md	52-53	J	内容感知 Diff 按结构显示修改、移动、新增、删除	保留产品概念，测试用已知结构移动样本检验四类。
+GLOSSARY.md	52-53	M	差异项能定位相关版本源码位置	src/ui/diff_overlay.rs 消费者入口，可覆盖左右源位置。
+GLOSSARY.md	55-57	J	侧面板工具名「浏览器」，操作统一「在浏览器中打开」	审查用户文案，不把避用词扩到第三方引句。用产品 L10nKey 词条校验。
+GLOSSARY.md	55-56	M	文档区显示当前工作区网页或 HTML 预览	src/ui/browser.rs 工作区页面归属，且 html_preview_tests.rs 有生产操作证据。
+GLOSSARY.md	59-61	J	系统浏览器是 OS 默认外部浏览器，操作文案「在系统浏览器中打开」	术语保留，中文本地化一致性可机械对照。
+GLOSSARY.md	63-64	M	HTML 三种扩展与同目录静态资源只读预览，本机/远端一致	ADR 0002 与 src/ui/browser/html_preview_tests.rs。
+GLOSSARY.md	63-64	M	SVG 走独立原生预览	crates/lyrel-workbench-editor/src/code_editor/buffers.rs:1051 与 svg_document.rs。
+GLOSSARY.md	66-67	J	结构着色按数据节点种类，语法高亮另有含义	ADR 0003 记载用户体验差异。保留用词因果。
+GLOSSARY.md	69-70	M	即时导航按当前缓冲及工作区提供定义、用法、符号，LSP 就绪后取代	ADR 0004:11 提供状态与顺序，生产导航 fixture 冻结可见行为。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	5	M	Markdown 两扩展走唯一 Zorite-derived live，MDX source-only，无旧设置/fallback/测试内核	crates/lyrel-workbench-editor/src/code_editor/buffers.rs 与 :168-171 的真实调用和 MDX selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	5	R	#237—#244 生产接入与分票未执行为历史状态	最终证据去 website/src/content/docs/window/side-panel.mdx 的 #236 小节，保留分票 provenance 与最终接受界线。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	5	J	最终无探针产品、native、真 SSH、系统 IME、平台分发与负责人接受分别记录	保留双用途可观察验收门禁，未验证组合明确留缺口。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	7	M	固定源为 Zorite 指定 SHA，16 摘要针对 git blobs	UPSTREAM.toml 为清单，可比对 pinned blob 的 digest 和本地改动范围。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	7	M	导入限 MIT editor/bidi/ratex-gpui，不引入 GPL app 编排	crate licenses/、根 LICENSE、UPSTREAM.toml 和导入路径可核，许可判断保留人工审。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	7	M	Zorite grammar registry 锁定且关闭默认 view feature	Cargo manifest 和 lock 的 metadata/feature tree 为权威。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	7	M	GPUI 通过 Kit Fast 单图，无第二 runtime	Cargo graph 与生产 configure，检查重复 GUI provider 的依赖图。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	11	M	Document 权威含身份、LF/UTF-8、原始行尾、格式、历史和单调修订	crate foundation 与 :33 的生产双视图消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	12	M	每 presentation 独立 selection、direction、focus、scroll、preedit、layout 缓存	workbench_views::shared_context_and_ime_handoff 与 :13-16 几何消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	12	M	Arc 文本只读 revision，普通编辑用增量事件，无 set_text/整篇 diff 同步	foundation DocumentEvent 校验和双视图编辑消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	13	M	本地显式选择/导航/输入/Undo 请求 reveal，独立于焦点，其他 view 文档通知不滚动	:129 原生 distant-jump 与 wrapped navigation，增加跨视图通知后滚动稳定边界。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	13	M	同 wrap byte 两侧的 caret/anchor affinity 局部归属，并为输入命中和 popup/IME bounds 共用	native wrapped pointer case。link/range 保留各自映射。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	13	J	实际两侧点击、往返、Undo 与非聚焦跳转需要字体及原生证据	保留消费者条件和焦点/滚动观察。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	14	M	非焦点 caret 所在逻辑行真实 shaping，其他屏外行可占位	:129 input-free distant-jump 验证非零列几何与能滚动。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	14	M	真实 shaping 不强制 reveal caret-local markers 或全篇 shaping	非焦点 Live 移动检查原来的可见 marker 状态，另查屏外 pass 成本。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	15	M	同 pass 复用行起点，无每行全扫	采样 :158 固定案例与窄性能测量，源路径分析可门禁重复计算。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	15	M	仅 shaping band 变才申请一次后续帧，靠产品事件补正文	:129 对自然请求帧与非 caret 行实际命中，保留不靠假 redraw 的验证。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	16	M	Markdown inset 留首列 caret 于 resize hitbox 外，不叠外层 padding	固定窗口宽度及 zoom 测 caret/手柄几何，不改真实测试指针。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	16	M	留白在滚动 owner 内，scrollbar 仍贴边，resize hitbox 不变	:36 及真实宽窄、zoom 对照，分别测左右边界。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	17	M	每次修改及 Undo/Redo 发送有序 LF/UTF-8 范围、removed/inserted 和 revision	crate foundation 以多 edit/Unicode fixture 重放，验证后一范围基于前一次应用。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	17	M	消费者只采用更新 revision	通过预制乱序通知检查旧更改被拒。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	18	M	new/reload 是显式载入协议，保留未编辑公式、未知语法和结尾	foundation 与 saving::fidelity fixture 字节往返。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	19	M	splice 原子改源码与行尾，未涉及行尾保留	foundation 混合 CRLF/LF 保存、撤销、重做精确比较。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	19	M	新 LF 使用首选行尾、显式 CRLF 保持	同一文档输入两种序列再 encode。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	19	M	删除/拆行更新表示，重排行携带行尾，撤销重做恢复两者	真实结构 edit 与格式比较，见 :135。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	20	M	单一 Document composition lease，view 只管 marked range，切换先结束旧 lease	workbench_views::shared_context_and_ime_handoff。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	20	M	关闭 view 仅提交其自身 lease，文档 finalize 处理当前 owner	foundation composition owner close 与 :145。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	20	M	已销毁 owner 后续 claim 原子提交旧 preedit，具历史及事件	夹具销毁后重新 claim，再观察 Undo 与后续发布。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	21	M	工作台独占 BufferId、Host/path、dirty/保存冲突关闭、导航和状态栏	:45-46、:141 的生产生命周期消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	21	M	两真实消费者共用 lyrel-document text codec，GUI-free Apache 2.0 且 editor 无 app/core 依赖	Cargo graph、许可证和 :61 文本层入口。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	21	M	I/O 从工作台捕获 owning Host 走 worker	保存/重开 mapped Host 隔离和本机同名诱饵。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	22	M	保存捕获源文、行尾、格式、Host/path	saving::fidelity 生产消费者，断言快照字节。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	22	M	晚完成不清较新 dirty，不修改另 group 的 close intent	:67、:141在途 fixture 加 group close 分支。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	23	M	格式转换是独立事务，后续 typing 可分开撤销	saving::fidelity 若干显式策略 case。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	23	M	no-op batch 不覆盖上次 Undo 选区	用 no-op Trim 后 Undo 校验原选择和字节。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	23	M	完整双语菜单 Labels 注入并即时刷新旧视图	writing native/工作台场景对照切换前后 AX 菜单。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	24	M	图片扫描权威 snapshot 与 renderer 同语法，不用 view 缓存推断新版	resources_tests 走实际 revision 以及最新图片语法。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	24	M	cache/preview 共享释放 lease，最后消费者才 drop_image	释放各消费者并读取 atlas 收尾事件。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	24	M	Mermaid 替换、移除、关闭回收 atlas，旧 lease 无法发布	mermaid_host::native_stale_completion 与 :71-75。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	25	M	MDX↔Markdown 同步链接能力，source-only 不导航	rename/保存及 resources 的真实点击/hover 矩阵。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	25	M	菜单 refocus 及焦点转移保护由 Kit PopupMenu 生命周期拥有	锁版本源和原生取消/焦点已转移消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	29	J	排除构造保留源码及去掉假 provider 与 inert 控件，失败/未运行照录	保留 #236 的范围与接受边界。原生通过单独读取最终证据。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	33	M	两真实 presentation 同源编辑/Undo/Redo，独立 selection/scroll/geometry，composition 换/关后继续输入及保存	:62、:129、:141 与 native registry。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	34	M	BOM 与混合行尾无改保存，第二视图输入、range action、Undo/Redo 和关闭重开	foundation/saving fidelity，mapped Host 同名路径不动。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	35	M	行列与 Unicode 导航从当前 presentation 共享源文获得	native workbench focused_consumers_and_layout，验证选择与修改后状态。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	35	M	Markdown go-to 仅一次设置选择，view-local reveal 等待布局	:129 distant-jump，加入后续用户选择与分屏独立场景。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	36	M	fluid 排版、1.75/1 rem inset、Arial 1 rem、1.45 行高与 1.8/1.5/1.3 H1–3	markdown::configure 与 writing native 的生产几何，参数源可查，实窗跟固定参考比。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	36	M	列表、引用、callout 图标/间距随正文缩放	native_wrapped_starts_prose_heading_list_quote_zoom，并补 callout 的图标位置。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	36	M	每次呈现从语义主题取色且模式/选区/history 保留，scrollbar 贴 pane	固定 view 切主题和 zoom，核对状态和原生布局。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	36	M	标题 chevron 仅 hover/折叠绘制，不新增占行	拍摄 hover/fold 前后编辑区，比较行几何。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	37	M	格式/列表/任务/转换及 caret-local reveal 保留，引用风格 Enter 续 >，空引用退出	:81 writing_tests::continuous_writing。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	37	M	Ctrl/Cmd+Alt+F 局部 fold 不 dirty，callout +/- 和任务切换改同一可撤销源文	workbench 写作与 native 输入用实际快捷键、Undo。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	37	R	输入沿基础 affinity/composition	:13、:20 是权威具体合同。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	38	M	行首 / 或 Ctrl/Cmd+/ 开同一 Kit 菜单，箭头/Enter 选，Escape 原样返焦	writing 消费者用键盘操作和史/焦状态对照。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	38	M	插入项支持正文、H1-6、列表任务、引用、五类 callout、代码公式、分隔、链接和行内公式	捕获真实菜单条目及写入文档片段。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	38	M	插入捕获 view/revision/range，不清历史，取消无写，过期拒绝	两 presentation 菜单打开期间编辑，并跨 Undo 核对。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	38	M	表格键鼠 8×8、自定义 1–100、四样式及单次历史事务	:164 的 table_code_tests::workflow 与 native table 真实消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	38	M	通用菜单复用 table picker 和 owning Host 插图动作	:64、:164，确认通过实际命令生成资源而无复制 picker。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	39	M	两视图设 Kit/tree-sitter 着色且按主题缓存	theme 切换后实际 fenced token，两个 presentation 一致。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	39	M	表内 pointer/Unicode、键导航、drag/双击 fit 与行列/对齐/样式/宽窄菜单	:116-117 和 :164 的生产 selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	39	M	code 语言修改仅改 token，保留其他 metadata，复制正文及 delimiter 同 editor	:164 的消费入口，比较准确源与剪贴板。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	40	M	真实 ColorSelect/HSLA/hex 与应用、取消、清除，安装 provider 后启 custom swatch 且保留 PickColor	writing::native_text_color_picker_clear_geometry_and_shared_history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	40	M	Ctrl/Cmd+Alt+C/H 直开对应 picker，草稿不改源，提交校验 view/revision/range	native 触发快捷键并做晚到 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	40	M	改色或清色各为共享历史原子步骤	writing native 双视图 Undo。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	41	M	owning Host/path 解析普通链接，每 view 真实 OpenLink/HoverLink 订阅后才启用	markdown::links、ImageHost::attach、:111-114。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	41	M	release 激活，拖动取消，Shift/Control 保持选中/编辑	:114 native_wrapped_link_drag_retains_upper_wrap_anchor。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	41	M	wrapped 起止 affinity 各自计算且中间行均命中，hover 实际目标	:111-112 及第三 wrapped-link case。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	41	M	异步动作捕获 tab/group/BufferId/revision/owning epoch，错误可见	切 tab/Host 后完成请求验证旧结果拒写。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	41	M	外部只许 HTTP(S)/mailto，SSH 拒 file URL/Windows/UNC，wiki/tag/block 不安装链接	resources Tests 用允许及拒绝矩阵，显式查看源码。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	ImageHost owning bitmap cache，loading/error、view 订阅和路径 generation	:64 resources consumer，mapped Host 与原生渲染另记。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	文件面板/OS drop/截图走 worker，UUID create-new 写所属 assets，未保存提示且不创建目录	生产 Host clipboard/drop 与路径消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	插入/resize 共享历史，Undo 保留资源，旧 source/selection 结果不插	resources native 验插入、撤销、重做和过期完成。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	真图单击预览，键盘可达 zoom/fit/滚动，拖角仅改 width 且版本变取消	:64 的 native preview/zoom/resize/drop。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	HTTP(S) 本地 client 遵循代理，拒重定向与 SVG 嵌套资源	resources_tests 通过受控来源核只读请求及阻止嵌套。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	42	M	输入 32 MiB/单图 1600 万像素/文档 256 MiB，失败保留源和重试	按边界上下的有界 fixture，检查无资源残留和 retry。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	43	M	MIT ratex-gpui 0.4.1 九摘要，RaTeX registry renderer 0.1.15	UPSTREAM.toml、Cargo.lock 和 licenses 作为可核验来源。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	43	M	每 view 独立 seat/bitmap，校验文档身份/版本/选区/range 后提交 batch	:87-97 公式消费者与状态 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	43	M	Enter/箭头应用退出、Escape 取消、Ctrl/Cmd+S 先提交再保存，菜单及焦点返回	公式 native selector，核验独立快捷键结果及保存字节。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	44	M	两 view configure 安装 Merman→resvg_safe→Kit SVG，caret 入块可编辑原 fence	:71-75 与 mermaid_host::native_edit_refresh_history_save_reopen。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	44	M	loading/error 有可见首行状态，编辑/撤销同一原文，修复后重新渲染	mermaid_host native 对错误到恢复与 history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	45	M	MarkdownPresentations 稳定 TabId/GroupId 保留状态，split 继承来源模式、选区、滚动	:141-145 workbench views 真实消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	45	M	view 通知更新工作台，输入和搜索焦点定位捕获组	workbench_views::focused_consumers_and_layout。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	45	R	MDX 路径变只换能力，不换文档/历史	:131、:170 具体行为与 selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	46	M	SaveContent 快照含源码/表示/格式/字节，成功才接纳另存目标，新编辑退休旧 close	:67 saving::fidelity 生产保存与冲突入口。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	46	M	六类编码/BOM、格式转换、cleanup Undo、保存失败/冲突/取消/MDX 与第二视图在途都有消费者	UTF-8 BOM、UTF-16LE/BE、GB18030、Windows-1252 逐字节夹具，真实 SSH 另验。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	47	M	超 65,536 px 的 nowrap 视觉有界折行，不插源换行、不截断、不改偏好	foundation 完整 2,523,166 B selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	47	M	caret 几何按视觉行号一次乘行高，避免累计误差	同 native extreme case 以接近尾部 pointer 命中与坐标反算验证。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	47	J	#235 not_planned 无 SDK 修复实证	保留 provenance 与验收限制。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	48	M	保留 bidi 源/显示/原生坐标关系	UPSTREAM.toml 导入表及 native 映射消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	48	J	完整 RTL 在批准验收范围外	保留决策，普通 Unicode 证据范围有限。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	54	M	notebook/wiki/backlinks/块引用等不安装体验，相关源码保留	测 [[...]]、![[...]]、#^... 保存不变及无 hover/nav，许可来源见 :7。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	55	M	property 不建 inspector/provider/slash，源码直显可编辑	inputs 用 key::value、frontmatter、未知构造，核对选区、输入及菜单。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	56	M	旧 rich MDX/inspectors/workspace embeds/extensions 退出，测试亦不保留旧内核	buffers.rs 及 :131 当期生产路由，保留历史出处。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	60	R	editor 全 crate 命令包括 unit、结构公式、foundation	Cargo test targets；只选一项的结果对应一项验收。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	61	R	lyrel-document 文本层 GUI-free 命令	crate manifest 为选择权威，命令导航可迁 Lyrel 开发 skill。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	62	R	独立工作台 lib 与 app 窗口两个入口	manifests 与 src/ui/code_editor/markdown/foundation.rs 给出消费者索引。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	63	R	native 字体 runner 命令及 stderr/nocapture 入口	tests/native_markdown.rs、Cargo.toml required-features，Windows 用开发 skill 当前 wrapper。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	63	M	test settle 递送 SDK next-frame，pointer move/down/up 为实际输入次序	native consumer 的可执行基础设施，验证真实 pointer 和帧后的未截断几何。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	63	J	字体 runner 无产品 OS 窗口，系统 IME 与 SSH 各留证据	保留验收层级与人类条件。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	64	R	#238 资源窄入口及注册的两个 owning-Host/三 wrapped/preview 场景族	根据 resources_tests 与 native registry 发现 selector，已运行状态查最终记录。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	64	M	3768 B 完整资源与 400034 B 混合/硬换行 fixture 使用生产 ImageHost	:121、:123 几何、输入、保存、Undo 各应保全，校验完整 SHA。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	64	M	插图经同一插入动作，不常驻整行工具栏	writing/slash 与 resources 共同验证命令可到达。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	65	R	Linux 验证使用安装指南 headless 选包且含 GUI-free codec	website 安装指南与 CI 命令权威，保持有效链接。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	66	J	每平台/真实 IME、SSH、性能各保 commit、fixture、序列、display、命令、退出码、缺失前提	保留按需验收清单，历史结论以版本为界。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	67	M	普通 Markdown 保存不执行 EditorConfig cleanup，显式去尾只删对应字节且 Undo 完整恢复	saving::fidelity 用精确编码字节 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	67	M	另存写失败不改身份，转 MDX 不重建 Document	saving::fidelity_tests::markdown_save_as_target_conflict_and_extension_rename_keep_document_history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	71	M	MermaidHost 单 presentation，provider 保活，关闭释放订阅/缓存并取消，结果目标不用焦点	:75 原生 stale 及双视图消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	72	M	Merman 0.9.2 features、字体测宽、resvg_safe/Kit Fast，拒绝外部资源及浏览器/Node/项目脚本	registry graph、production renderer 和包含外部资源的失败 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	72	M	Mermaid 单边 4096 px/800 万像素、每 view cache 和 batch 各 64 MiB	边界 fixture 检查源码保留及减少源后正常重试。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	73	M	每块独立 owner 和 request，身份、revision/source/style 校验，普通文编辑保留图与在途	native_stale_completion 用实际渲染延迟，不伪造结果。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	73	M	删除撤 lease，相同文本重现建立新身份，迟到不能写回旧版/另一文档或复活块	native_stale_completion 的固定竞态。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	74	M	provider 分 Loading/Failed/Ready，Ready 是逻辑尺寸，随 pane 限宽且源布局统一映射	native_theme_zoom_scroll_geometry 与 DPI 变化消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	74	M	异步高度用该 view ScrollHandle 锚定首可见源行，不移动其他 view	native_theme_zoom_scroll_geometry 的离屏场景。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	75	R	Mermaid 三个原生 selectors 覆盖历史保存、stale、主题和滚动	具体 executable registry 权威，保留可追责交接边界。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	75	M	延迟 seam 只编译 native feature 且使用真实渲染	cfg 与消费入口可机械检查。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	76	R	Mermaid 窄命令及分票检查未执行	以 registry 查入口，实际状态查最终记录。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	76	J	Zorite 同源对照、系统 IME、SSH、macOS 与许可证验收各留实际结果	双用途验收保留及 :102 产物边界。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	81	R	写作工作台与两个原生入口，完整极端长行/affinity 门禁保留	registry 与 :110-123 映射，可通过 selector list 验存在；执行须看最终证据。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	83	J	早期 1092 B Light 对照测 5px vs 28px，缺 callout 图标与 wrap 节奏，属于失败基准	读者保留历史证据和参考，修复后的 Light/Dark、docked/full、zoom、IME、连写均需原生复验。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	87	M	公式在两创建路线独立 provider/seat，显示和草稿不改 Document，未改提交不重写	markdown_formula native unchanged/cancel 与 shared history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	87	M	仅替换精确 body range，保 fences/邻文/原行尾，对齐同次 batch	结构编辑原生测试前后以精确字节比较。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	87	M	结构入口用 AST 保真拒绝不可表示样式/环境/无效语法，renderer 可原样显示支持语法	native unsupported/unchanged 与结构 crate 测试。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	89	M	缩进 display/closing 尾空格/单行外围空白保留，空 fence 初改在 body 新增行	逐字节硬换行/空公式 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	89	M	只有模型变化才同步栅格化，主题/zoom/DPR 仍刷新显示	native 计数 seam + caret 行为及实际位图几何。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	92	M	草稿 Undo 独立，提交只占共享 Doc 一项，EntityInputHandler preedit 不进源码	native 公式逐步输入、取消和 Undo 历史。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	92	M	IME bounds 与 pointer 共用真实公式图片/caret 几何	受控几何消费者与 Windows/macOS 系统候选分开。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	92	M	主题/zoom/DPR/revision 隔离 bitmap，关闭回收，NBSP spacer 不进源文	多请求乱序和 hard-break fragment native fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	94-96	R	公式工作台、crate 与 native 四场景入口	分别看 formula_workbench、math:: 与 markdown_formula registry，保留完全 fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	97	J	同文参考实窗验证二维交互、系统 IME、保存字节、Host/主题缩放	双用途接受清单保留，各运行方式不能代替其他层。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	102	M	根 LICENSE 汇总三份 MIT 归属及 RaTeX/KaTeX 字体	crate/licenses/、根 LICENSE 与 UPSTREAM.toml 比对完整字节和正确信息。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	102	M	同 SHA LICENSE 进可下载输入、Windows stage/ZIP/Inno 和 macOS app/ZIP/DMG	.github/workflows/release-build.yml、bundle-windows.ps1、windows-installer.iss、bundle-macos.sh。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	102	M	Windows updater/根 allowlist 接受 LICENSE.txt，验证 ZIP/Inno SHA 和 macOS app/ZIP 字节	verify-windows-package.ps1 与 bundle-macos.sh，查真实输出的 hash。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	102	J	每平台真实归档以 SHA/命令/产物/结果举证	保持 Windows installer 与 macOS 缺运行前提边界，许可传递须实物复核。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	106	J	旧 registry 基线 5a38d0a，行为与几何保留，明确退休交互才移除	以 baseline registry 逐条映射 :110-123，案例数量无证明力。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	106	R	旧 Rope/SourcePresentation/投影与菜单已退役	现行 buffers.rs 与 native registry，历史不驱动恢复双引擎。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	110	M	逐视觉行 Down/Up 与 wrap-boundary 两侧往返	:129 新 foundation wrapped selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	111	M	wrap 首 downstream glyph hover、修改/Undo、普通单击 owning Host	resources::first_soft_wrapped_link_grapheme_hovers_edits_and_opens。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	112	M	fragment 尾 glyph hover、修改/Undo 和打开	resources::fragment_tail_link_grapheme_hovers_edits_and_opens。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	113	M	点击 wrap 两侧，导航、输入、Undo 不换侧	foundation native wrapped pointer navigation。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	114	M	link drag 保源锚点及选区替换 Undo，无导航，普通单击单验	resources::native_wrapped_link_drag_retains_upper_wrap_anchor。旧 Ctrl+Click-only 边界已明确替换。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	115	M	完整 2,523,166 B nowrap 源码与 pointer/selection 保持	foundation::zorite_foundation_complete_extreme_line_paint_caret_input_save_undo。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	116	M	表格真实 Unicode cell 命中、复制、选择、drag/fit 与精确 Undo	table_code_tests::aligned_geometry 并保原 selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	117	M	88,987 B 48 列/64 行表格窄宽滚到第 47 列且文档未滚动	table_code_tests::wide_table 保原 selector；真实滚动和视图位置断言。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	117	M	R0/R63 C47 输入、保存、Undo、关闭重开和 drag/fit	wide_table 与 aligned_geometry 各职责，旧 inspector id 归档。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	118	M	Home/End、Unicode word/grapheme 行为迁移	:129 native navigation。旧 Rope chunk 实现断言可归档。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	119	M	色彩 picker 自定义/取消/清除、几何及共享 history	writing::native_text_color_picker_clear_geometry_and_shared_history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	120	M	完整 400000 B fenced code、全部诊断及首尾真输入/准定位/保存/撤销/重开	foundation::native_long_code 保 legacy selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	121	M	完整 400034 B 图和高公式在 wrap/nowrap 真输入、取消、保存、撤销及邻文命中	markdown_formula::native_full_mixed_tall_formula_pointer_fragments。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	122	M	prose/heading/list/quote/zoom 行首与 pointer 一致	writing::native_wrapped_starts_prose_heading_list_quote_zoom。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	123	M	完整 hard-break 图/公式跨行不串，真 raster/bitmap 后核输入、保存、Undo	markdown_formula::native_hard_break_formula_fragments。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	125	J	行为测试避开拼写/default/mock echo	保留迁移质量判断，覆盖重叠逐条可复核。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	125	M	无 filter 执行全 registry，substring/--exact 定位，零个 case exit 2，OS 主线程与真字体 guard	tests/native_markdown.rs，检查 filter 及主线程前提。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	125	M	编辑器窗口/状态/chrome/普通 code/save/close 原消费者继续有效	根 library 的具体 selectors 与新 registry 各自保留。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	129	R	复述 wrapped 与 extreme line 及六项 foundation registry	:110-115、:120 与可执行 registry。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	129	M	distant jump 递送产品请求帧，非 caret 行真实几何与精确输入/保存/Undo	native foundation selector，禁止强制无关 redraw 给出假成功。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	131	M	MDX source_only 分屏复制，ToggleDocumentPreview 拒绝，状态栏源码按钮禁用	mdx_source_only_survives_mode_action_split_history_save_reopen。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	131	M	MDX BOM/混合行尾/未知 JSX/公式往返保存，另存重命名保编码	上述 selector 与 saving fidelity。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	135	M	native Editor context 不让普通输入框截获，Host Backspace/Delete 同路径	同窗真实键绑定 consumer。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	135	M	split 保缩进宽度，多行缩进有序 batch 保选区和正文，Undo 复原	跨视图 workbench fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	135	M	行重排保原行尾，无末尾换行时只补需要的连接	foundation 混合行尾 byte-level fixture。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	137	M	Next/All occurrence 选择仅本 view，实际 quads/carets 与原子编辑	native selection/生产 workbench 多光标入口。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	137	M	晚到 reload 遇到 revision/composition 保用户编辑且显示 conflict	:150 的请求适用性交互，与保存晚到分开。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	141	R	多视图生产入口及共享 Undo/IME/在途精确写字节	:45-46、:145 和 src/ui/code_editor/workbench_views.rs 现行 executable source。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	141	M	现有普通 Code 扩展名变化保持同类型，MDX 改名各 view 共享原历史	workbench_views 生产 rename 和重开 scenario。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	143	M	无中间 draw 时 focus 后菜单仍指正确组，搜索返焦，状态/outline 跟前景	workbench_views::focused_consumers_and_layout。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	143	M	Light/Dark、zoom、Dock/Fill、窄回退放宽和旧几何/close/root 状态 case 均保留	native workbench views 与 document_column::gpui_tests 等原 consumer。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	145	M	只拒 retired 且失焦 lease 迟到回调，仍拥有的失焦提交合法，unmark 只结束自己的 lease	native shared_context_and_ime_handoff 加两种失焦观察。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	150	M	reload_request 区分真实读请求，reload_seq 判源文适用，旧读遇编辑报冲突	工作台保存/重载消费者捕获进度，不以普通编辑当新读。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	150	M	新 reload、context 无效、路径移动或删除才淘汰旧 request	每个 invalidator 受控异步测试，无覆盖新 preedit。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	152	R	完整长代码原 selector、生产输入/Undo/精确重开范围	:120 与 executable registry，历史分票状态查最终记录。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	156	J	#237 固定 Zorite Release、991 B/722000 B 会话及 100 次历史、中文 IME 基础细项	人用历史证据，保候选身份和步骤，不能归到 #245。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	158	J	历史卡顿 0.83–0.91s/帧修复至不积压，CPU 4.875s 与 private bytes 171→346 MB	保留相同工作负载/历史全长以及指标边界。未测 input-to-paint，内存并非历史独占。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	160	J	#237 loopback SSH 保混合行尾和同名诱饵隔离，macOS 缺前提	保存历史覆盖边界，图/公式/Mermaid/宽表与最终候选另验。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	164	M	生产表格、code 与 picker 写混合行尾，两个 view 共享历史并保存重开	table_code_workbench_controls_history_host_reopen 与 native table；wide fixture 完整生成。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	164	J	实窗、固定参考、系统 IME、SSH 与 macOS 为分票外的验收组合	保留实测计划与未运行的历史状态。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	168	M	新 Markdown 从未命名创建唯一路由，普通新建和 scrollback 保持 code	code_editor/buffers.rs 的 create 与 :171 首存 selector。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	169	M	primary/secondary 安装共同语义、writing/Mermaid/table，独立 formula seat，owning Host 图片及真实链接事件	markdown::configure、markdown_formula::install、editor_buffer_created、render_editor_body 及各生产消费者。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	170	M	set_source_only 更新所有 view，rename/save-as 只改身份能力，Code 重开才按新扩展路由	:171 四个用例锁保存/变更路径与 history。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	171	R	首存及 MDX 的四个 production selector 对应文档保持	native registry 与真实 workbench test 源权威，清单保可追溯。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	173	J	最终需固定参考完整四类文档、连续书写/IME/选导/格式/资源等，local/SSH、各种外观和长行逐项	双用途接受矩阵保完整 fixture 和史，记录前提失败、实际回归、未接受取舍。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	178	R	#283 SVG 借 Markdown Document 和 plain_source 的旧实现	已被 ADR 0003 与 buffers.rs:1051 结构代码路线覆盖。留作历史，不用作现态指导。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	178	M	SVG 源码按标准文字输入，保留 caret、选择、IME、滚动，禁用 Markdown 写作语义	当前 Kit code buffer 消费者验证，历史 plain_source 机制已变。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	180	M	SVG 单文件共享文本/预览、多组独立源码选择/取景及 split 时默认相反面	当前 svg_document.rs:220-799 核对共享/独立状态。旧 Arc/Markdown presentation 说法由 ADR 0003 覆盖。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	181	M	保存 dirty/reload/conflict/close 由工作台，现行 SVG 保存保表示	ADR 0003 统一 Code 与 TextFormat，旧 source_document 分支需修订，真实 SVG 保存字节与冲突仍须检查。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	182	M	安全资源 resolver、debounce、合并版本、每文件单在途及过期结果排除	当前 svg_document.rs 与 native preview 测试，旧 markdown::images::decode_svg_source 指向须核。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	183	M	首次选区替换与连续 grapheme 同一 Undo，程序化修改隔离	以当前 SVG/Code 生产输入和多 view Undo 回归，旧 Markdown 路径不可外推。
+crates/lyrel-markdown-editor/HOST_CAPABILITIES.md	184	R	SVG 窄 test 入口、fixtures 自带，真实产品/IME/SSH/macOS/性能分开	Cargo selector 及当前 SVG tests，真机检查方法保留。
+docs/adr/0001-ime-composition-blur-policy.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0001-ime-composition-blur-policy.md	7	R	0.11.0 上游接管 InputBaseState 失焦输入并由平台结束组合	ADR 指向上游 #4032，Cargo.toml:382 已为 0.12.0，保留历史出处与缘由，版本查锁文件。
+docs/adr/0001-ime-composition-blur-policy.md	7	R	旧应用拦截四类控件并在 Windows 主动取消组合	src/ui/ime.rs 的当前入口专用于 Markdown，旧行为留作人用迁移背景。
+docs/adr/0001-ime-composition-blur-policy.md	9	M	标准 InputState、TextareaState、EditorState 交上游处理失焦	src/ui/ime.rs 的生产拦截仅面向 Markdown。扩展实窗脚本矩阵分别观察三个标准控件的提交。
+docs/adr/0001-ime-composition-blur-policy.md	9	M	自有 Markdown 失焦单独 unmark 并在 Windows 原生取消	src/ui/ime.rs 的焦点边界实现及 :159、:219 GPUI 消费者。真实 Windows IME 另验。
+docs/adr/0001-ime-composition-blur-policy.md	13	J	去掉重复 hook 与平台特化的维护收益	人用取舍，保留原因。
+docs/adr/0001-ime-composition-blur-policy.md	14	M	标准框失焦不再由应用主动丢词	受控输入源测试未选词拼音与提交字节，真实系统候选窗需原生验。
+docs/adr/0001-ime-composition-blur-policy.md	14	J	两个标准控件之间依赖 IMM32	保留平台特定观察要求，跨平台测试平台无法代表系统 IME。
+docs/adr/0001-ime-composition-blur-policy.md	15	J	Windows 手工核验 输入框↔输入框、输入框↔终端、Markdown↔其他	上游 #4032 的验收边界及 src/ui/ime.rs GPUI 测试不能提供系统候选证据。保留按需验收矩阵。
+docs/adr/0002-html-preview-via-host-loopback-server.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0002-html-preview-via-host-loopback-server.md	7	R	#382 只允许 HTTP(S) 与 about:blank，双层禁用 file URL	历史来源留 ADR，当前回归 src/ui/browser/html_preview_tests.rs:308。
+docs/adr/0002-html-preview-via-host-loopback-server.md	7	M	终端、文件树、编辑器和 lyrel preview 路由本机或远端三类 HTML 扩展	src/ui/browser.rs 与 html_preview_tests.rs:463、:1267 覆盖 Host 分支。补入口×扩展×Host 行为矩阵。
+docs/adr/0002-html-preview-via-host-loopback-server.md	7	M	终端 HTTP(S) 链接默认走内置浏览器	以真实链接操作捕获用户可见目标，和普通 URL 及预览分别进行。
+docs/adr/0002-html-preview-via-host-loopback-server.md	9	M	协议和 WebView 层均拒绝 file URL	src/ui/browser/html_preview_tests.rs:308 验证功能边界。原生 Win/mac 导航还需各走其 WebView。
+docs/adr/0002-html-preview-via-host-loopback-server.md	9	M	桌面按需在 127.0.0.1:0 建立只读服务	src/ui/browser/html_preview.rs 实现，html_preview_tests.rs:435 验证关闭停服。监听地址与未首次使用不占端口可测。
+docs/adr/0002-html-preview-via-host-loopback-server.md	9	M	读取经 owning Host 并限定父目录，拒绝遍历及越界符号链接	src/ui/browser/html_preview.rs:862-1324 路由与读边界，保留本机与映射/真实 SSH 负例。
+docs/adr/0002-html-preview-via-host-loopback-server.md	9	M	随机令牌只存于内部 URL，界面使用路径	html_preview_tests.rs:548 验证持久化不泄漏令牌。追加 AX/路径栏不暴露令牌的原生观察。
+docs/adr/0002-html-preview-via-host-loopback-server.md	13	M	首个挂载共享唯一 loopback 服务，无预览零端口与线程	html_preview_tests.rs:435 验关闭回收。多挂载同端口、无挂载前后线程数可用受控夹具核对。
+docs/adr/0002-html-preview-via-host-loopback-server.md	13	M	仅 GET/HEAD 且响应 Cache-Control no-store	html_preview.rs 服务层，HTTP 消费者校验 HEAD 无正文、其他方法拒绝和响应头。
+docs/adr/0002-html-preview-via-host-loopback-server.md	13	M	无活跃挂载即回收端口线程，退出无临时文件	html_preview_tests.rs:435 验证停服，进程隔离目录可核对无落盘遗留。
+docs/adr/0002-html-preview-via-host-loopback-server.md	13	J	空闲监听宣称 0% CPU	取受控空闲采样报告测量阈值及时间窗，保留为取舍及目标。
+docs/adr/0002-html-preview-via-host-loopback-server.md	14	M	内置挂载随页签关闭、导航离站、工作区关闭、Host 断开注销，重连换 SharedHost	html_preview_tests.rs:435、:728、:846、:958，按事件分支校验挂载未泄漏。
+docs/adr/0002-html-preview-via-host-loopback-server.md	14	M	系统浏览器同文件复用挂载，无短时 TTL，以 LRU、Host 断开和退出释放	html_preview_tests.rs:463 覆盖远端断连及系统浏览器。补满容量淘汰与旧令牌失效。
+docs/adr/0002-html-preview-via-host-loopback-server.md	18	J	否决本机 file URL 与远端回环混合，因跨端一致、模块兼容与本地文件隔离	保留人用威胁模型与备选理由。WebView2/WKWebView 对多资源的行为须各平台实测。
+docs/adr/0002-html-preview-via-host-loopback-server.md	19	R	本机远端共用读取、零依赖、未使用零端口线程	与 :9、:13 重述。新依赖历史从相应提交 diff 核对。
+docs/adr/0002-html-preview-via-host-loopback-server.md	19	M	支持多文件静态资源和 ES Modules	用自有 HTML+相对 JS 模块及 fetch 素材经过本机和远端原生窗口加载。
+docs/adr/0002-html-preview-via-host-loopback-server.md	20	M	系统和内置浏览器共用回环映射，退出或断开失效	html_preview_tests.rs:463、:1267。实际跨 browser 渲染截图另做。
+docs/adr/0002-html-preview-via-host-loopback-server.md	20	J	使用 Finder/文件夹打开本机原文件是离开 Lyrel 后的用户路径	人用文档保留入口提示。
+docs/adr/0003-structured-source-on-code-editor.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0003-structured-source-on-code-editor.md	7	R	原六类 plain_source 路径出自 Markdown 文档，源码无四项代码能力	历史缘由，详细现态由 structured_document.rs 与 buffers.rs 给出。
+docs/adr/0003-structured-source-on-code-editor.md	9	M	六类非 Markdown 结构视图只用一个 Kit 可变文本缓冲	crates/lyrel-workbench-editor/src/code_editor/structured_document.rs:1 与 buffers.rs:1051。SVG 可直接用现行代码对照 HOST_CAPABILITIES.md:176-184 的旧描述。
+docs/adr/0003-structured-source-on-code-editor.md	9	M	派生树、表、预览订阅缓冲修订	structured_document.rs 的派生更新，消费者在原生结构与源码间往返检查一致。
+docs/adr/0003-structured-source-on-code-editor.md	9	M	结构编辑写局部范围，共享撤销重做，保留编码/BOM 及 TextFormat 换行	structured_view.rs:760-949 是编辑入口，添加/复用真实保存字节与撤销消费者。
+docs/adr/0003-structured-source-on-code-editor.md	9	M	六格式各保默认打开模式，打开时具备 LspStore 接入	buffers.rs:957-1298 及 crates/lyrel-workbench-editor/src/lsp/editor.rs，按六格式实用矩阵验证。
+docs/adr/0003-structured-source-on-code-editor.md	9	M	Markdown 编辑器保持自己的文档权威	crates/lyrel-markdown-editor/HOST_CAPABILITIES.md:9-25，保留生产路由回归。
+docs/adr/0003-structured-source-on-code-editor.md	13	J	否决 plain_source 只补高亮，因为仍双套维护并缺代码能力	人用 ADR 保留取舍。
+docs/adr/0003-structured-source-on-code-editor.md	14	J	否决双向缓冲同步以免 Undo/Redo 和版本漂移	人用 ADR 保留取舍，由唯一缓冲消费者覆盖结果。
+docs/adr/0003-structured-source-on-code-editor.md	15	J	新非写作类具有预览或树的文本格式默认沿唯一代码缓冲	保留架构准入判断，可补 CLI/应用可达格式的表驱动检查。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	7	R	双层高亮及 Host-backed 多 Server 架构	crates/lyrel-workbench-editor/src/lsp/tests.rs:4018-4204 有混合高亮测试。保留历史上下文。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	7	J	原旧层首次解析、编辑全文重扫与 LSP 冷启动无回退导致体验弱	保留缺陷史与取舍。速度比较需固定夹具测延迟。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	10	M	Tree-sitter 主层沿用旧树后台做增量，大文件关闭 AST 折叠	通过小 edit 后 old tree 生效及大文件消费者折叠结果检验。高亮体验取舍继续留 ADR。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	10	M	Syntect 按行缓存、视口局部回溯、按帧预算	lsp/tests.rs 的高亮组，对同一 token 与帧工作量单独断言。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	10	M	超长行跳过并透传词法状态，首用前后台预热	通过跨超长行状态与首帧避免 UI 冷加载的窄测试，机制线索见 lsp/tests.rs:4018-4204。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	11	M	本地默认 Auto 且缺服务静默回退，SSH/WSL 默认 OnDemand	crates/lyrel-protocol/src/core/lsp.rs 配置合同及 crates/lyrel-workbench-editor/src/lsp/tests.rs，用真实生命周期冻结默认与远端不自动启动。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	11	M	未启用、未安装、启动/索引中、缺能力时即时定义/用法/文档符号	四个状态分别经真实命令收结果，检查来源提示及定义处 F12 转用法。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	11	M	用法经 Host 搜索并用词法过滤注释/字符串，文档符号覆盖 Tier 2 和结构化文件	以本机/远端映射夹具使用同源样例检查过滤与格式覆盖。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	11	M	LSP 就绪且脱离索引后采用权威结果	锁定空结果及非空结果均不会混入启发式候选。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	11	M	搜索按当前文件→打开缓冲→相关语言工作区并限制数量与耗时	构造三层不同匹配与超时夹具，验证优先级及部分结果。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	15	J	否决自研 DFA，长期语言规则维护风险超过投入收益	人用 ADR 保留取舍。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	16	J	否决双端都 Auto 或都 OnDemand，平衡远程资源授权与本机首用	人用 ADR 保留取舍。
+docs/adr/0004-lsp-with-instant-navigation-fallback.md	17	M	格式化仅经 LspStore/lsp_servers，无独立外部 CLI 命令体系	检查生产 Format 入口及无 LSP 时不启动格式器的行为。扩边的政策判断留 ADR。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	7	R	Mintlify 配置及 40 页中文与内部工程资料原混放	迁移历史留人用 ADR，当前站点文件以 website/ 为准。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	7	J	托管方式与原 tty7 视觉绑定促成迁移	保留取舍与来源。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	10	M	website/ 独立维护 Astro/Starlight/npm lock，公开文档在 website/src/content/docs	website/package-lock.json 与 .github/workflows/docs.yml 是可执行来源，npm ci 构建验证。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	10	J	docs/ 保持中文内部工程边界	AGENTS.md 与目录归类。保留目录职责说明，归类仍需判断读者。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	11	M	Pages 站点当前使用 dlivxpr.github.io/lyrel，默认简体中文，英文 /en/	站点配置及 Pages 构建输出路径可查，核对中英路径集合与 canonical URL。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	11	M	全量双语页面无未翻译回退	构建后逐页匹配 locale 路径和语言归属。页面实际翻译质量由人审。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	11	J	暖白/深炭与品牌蓝、分区导航、真机图替代原动效	docs/design-system.md:42-43 和品牌 SVG 作规范，导航与首页层次需视觉审查。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	12	M	website 改动触发独立 PR docs build，main 走 Pages 发布且不维护 gh-pages	.github/workflows/docs.yml:12-18、:71-82 静态源，部署验证按授权单独保留。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	12	M	文档改动不触发重型 Rust CI	.github/scripts/ci-changes.cjs 与对应 fixture 检查 website/** 归类。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	16	J	否决在 docs/ 混放工程以保持内外文档边界	人用 ADR 保留取舍。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	17	J	否决 VitePress/Docusaurus，考虑 MDX 与维护成本	人用 ADR 保留时期特定比较，当前依赖能力另查正式文档。
+docs/adr/0005-github-pages-docs-with-astro-starlight.md	18	J	否决英文部分翻译与页面 fallback 以避免语言体验割裂	人用 ADR 保留国际用户取舍。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	7	R	#544 引入保留、休眠、恢复标记、视口分页、观察接管、分块与远程 Kitty 验证	具体合同见 ADR 0007/0008 与协议源，保留 provenance。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	9	J	兼容异构节点且避免静默降级与反序列化错位	保留架构风险及理由。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	11	M	Control 与 Pane 版本分开，Control 枚举增删必须递增 CONTROL_VERSION	crates/lyrel-protocol/src/daemon/control.rs:131 当前为 32，Pane 独立在 daemon/protocol.rs。建议基线 diff/序列化判据比对两者版本。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	11	M	Pane 帧结构变动独立推进 Pane 协议版本	用旧/新帧 fixture 核对 version gating，不能以 Control 增量替代。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	12	M	握手协商可选字段及能力位	lyrel-protocol daemon/protocol.rs、control.rs，维持旧 hello 缺位及新位成功的编码/解码测试。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	12	M	不支持时拒发并显式返回 unsupported	在消费者捕获对端实际请求数与可见拒绝，混版本夹具拒绝静默成功。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	13	M	设置与诊断均展示本地和远程版本及协商能力	增加异构连接 fixture 驱动诊断与设置显示，源中的 schema 测试不替代 UI 可见性。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	17	J	线协议安全兼容及升级原因可定位	保留人用理由。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	18	J	新消息评估破坏性与可选增量	保留评审决策。编码、协商测试作为相邻独立检查。
+docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md	18	M	编解码与协商由 lyrel-protocol 单测锁定	control.rs:2648 起有测试组，消费者拒发另验。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	7	J	误关丢进程、保存失败仍停进程及空闲资源成本共同触发生命周期决策	保留历史问题与用户取舍。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	9	M	普通关闭守护进程持有约 60 秒 pending-close，客户端断连不停止时钟	crates/lyrel-core/src/core/machine/store/pending_close.rs。守护进程用假钟检验重连及到期。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	9	M	到期前撤销原位恢复同进程 PID，到期终止	pending_close.rs 与 server suite/joint_handoffs.rs。区分用原身份恢复与新建 shell。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	9	M	UI 立即终止和显式 CLI 终止绕过保留	受控 shell 经两个真实入口观测 PID 消失及无待关闭记录。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	9	M	关闭历史留存 24 小时、每工作区 20 条	对持久化队列用假钟和两个工作区验证裁剪与隔离。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	10	M	所有窗格历史保存成功后才停止进程	注入一个窗格保存故障，核对整页 PID 均存活，再经重试完成。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	10	M	保存失败显示原因和重试入口，定时快照仅成功写盘标记保存	窄 UI 消费者与持久化失败夹具分别验证。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	10	M	本地、RemoteHost、原生 SSH 都恢复历史并分隔旧输出及新 shell	joint_handoffs 适合作为联合基础，本机/真实远端以终端可见分隔及 PID 转换验证。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	11	M	空闲释放专用读线程及可回收终端状态，保持同 PTY/SSH 和进程	lyrel-core/src/daemon/{server,pane}.rs 为实现线索。测唤醒前后 PID、句柄及资源存活。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	11	M	常驻轻量状态/端口/标题/cwd/程序状态/OSC7577 供轮询不唤醒	消费者查询前后核对 idle 状态及恢复记录，逐字段断言。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	11	M	新输出或输入透明唤醒并保持顺序	跨空闲状态发送有序夹具，验证输出拼接与无新会话。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	15	J	降低误关、丢历史和常驻资源开销	人用价值说明，资源效果需同条件测量。
+docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md	16	M	回收不换进程，显式休眠落盘后换 shell，联合回归保留	crates/lyrel-server/tests/suite/joint_handoffs.rs。按路径查看 selector 与真实结果，无需复述步骤进常驻文。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	3	J	决策已接受	人用 ADR，保留决策状态。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	7	J	工作区租约、输入控制与每客户端视口解耦，以同一 seq 满足首屏和隔离	保留架构原因及可接受权衡。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	9	M	附着先给 ViewportCheckpoint 和单调 seq，客户端立即可交互	crates/lyrel-server/tests/suite/viewport_attach.rs:170。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	9	M	旧页由新到旧后台分页，和实时输出无缺口无重复	viewport_attach.rs:170 及 joint_handoffs.rs:450。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	9	M	缩放先本地重排，再与 PTY 尺寸回声对齐	用 production TerminalView 实际 resize 检验视觉顺序和最终几何。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	10	M	唯一控制端可输入与调整 PTY，其他端只读并有提示/接管按钮	multi_client.rs:320 有输入尺寸边界，界面可见与按钮行为需 GPUI/实窗检查。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	10	M	只有显式 TakeControl 转移，断开不提升观察者，重连旧控制端亦只读	multi_client.rs:369。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	11	M	独立有界观察队列，短断 ObserveSince 求增量，过期则 checkpoint 重建	multi_client.rs:502 及 joint_handoffs.rs:450。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	11	M	慢观察端不阻塞控制端输出	multi_client.rs 队列场景，执行时以受控慢读取与控制端完成条件验证。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	15	J	首屏与历史尺寸解耦，明确单写入语义	保留 ADR 效果与缘由。延迟量化见 viewport_attach.rs:357 基准入口。
+docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md	16	R	指定 viewport_attach、multi_client、joint_handoffs 与 GPUI 验收	server suite 文件是可执行权威。保留 selectors 及真机验收分层。
+docs/ci-optimization/ci-and-test-optimization-plan.md	3-7	J	11-17 一体化优化已确认且适用两端	人用历史报告，保留决策日期与相关范围，命令和 gate 以当前脚本为准。
+docs/ci-optimization/ci-and-test-optimization-plan.md	8	J	保持 main 及发行质量、安全与平台覆盖	人用实施取舍。
+docs/ci-optimization/ci-and-test-optimization-plan.md	8	M	当时拟本地秒级/分钟级、云端消耗/排队改善 50%	:210-215 仅预测，复采等量事件与队列 p50/p90 才可宣称达成。
+docs/ci-optimization/ci-and-test-optimization-plan.md	14	M	Draft 快速 preflight/Linux/Windows，Ready 或 ci:full 开完整	.github/workflows/ci.yml:9-13 与 ci-changes.cjs:411-440。普通 Ready synchronize 与 Draft 不同，旧措辞需纠正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	14	M	跨平台 server 工作安排在完整 gate 及 main	ci-changes.cjs classifyEvent 与 server 条件基于 diff 输入，现态按事件矩阵。
+docs/ci-optimization/ci-and-test-optimization-plan.md	15	M	禁止失败写回缓存	.github/workflows/ci.yml 与 release-build.yml 的 cache-on-failure 配置。
+docs/ci-optimization/ci-and-test-optimization-plan.md	15	J	清 3 个坏缓存与旧 release-v2，控制约 10 GB	保历史授权与因果，当前缓存状态用只读统计核对。实际清理是独立受权操作。
+docs/ci-optimization/ci-and-test-optimization-plan.md	16	M	PR 生产图 check、main/发行保留 build，消除重复 check	当前 .github/workflows/ci.yml 与 release-build.yml 的 gate 表达式。
+docs/ci-optimization/ci-and-test-optimization-plan.md	16	M	PR 测试产物过 Windows CRT	.github/workflows/ci.yml:295、:343 的现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	17	R	六类双端优化叙述	具体映射 :246-367 与当前 config/scripts。
+docs/ci-optimization/ci-and-test-optimization-plan.md	25	M	历史 290 runs/2402 jobs（10-20 至 11-17，另有一个 HTTP 502 缺口）	按相同冻结时间和分页重放只读 run/job 数据，保缺口。
+docs/ci-optimization/ci-and-test-optimization-plan.md	27	M	rerun 按 name/start/end 去重	固定 attempt 重复 fixture 校验聚合。
+docs/ci-optimization/ci-and-test-optimization-plan.md	28	M	非 skip Job 按持续整分钟上取整	报告估算口径，依据原始 job timestamps 可复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	29	J	7 天窗口 77 runs/642 jobs 更代表新产品阶段	保选择理由和固定日期。当前决策重新选样。
+docs/ci-optimization/ci-and-test-optimization-plan.md	33	M	最近 7 天实际 Runner 分钟/天（估算基线） 的历史 Linux 分钟/天为 160.9	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	33	M	最近 7 天实际 Runner 分钟/天（估算基线） 的历史 Windows 分钟/天为 468.9	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	33	M	最近 7 天实际 Runner 分钟/天（估算基线） 的历史 macOS 分钟/天为 552.9	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	33	M	最近 7 天实际 Runner 分钟/天（估算基线） 的历史合计分钟/天为 1,182.6	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	34	M	最近 28 天实际 Runner 分钟/天 的历史 Linux 分钟/天为 137.7	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	34	M	最近 28 天实际 Runner 分钟/天 的历史 Windows 分钟/天为 289.1	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	34	M	最近 28 天实际 Runner 分钟/天 的历史 macOS 分钟/天为 322.5	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	34	M	最近 28 天实际 Runner 分钟/天 的历史合计分钟/天为 749.3	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	35	M	最近 7 天标准计费乘数加权（Linux×1, Win×2, macOS×10） 的历史 Linux 分钟/天为 160.9	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	35	M	最近 7 天标准计费乘数加权（Linux×1, Win×2, macOS×10） 的历史 Windows 分钟/天为 937.7	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	35	M	最近 7 天标准计费乘数加权（Linux×1, Win×2, macOS×10） 的历史 macOS 分钟/天为 5,528.6	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	35	M	最近 7 天标准计费乘数加权（Linux×1, Win×2, macOS×10） 的历史合计分钟/天为 6,627.1	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	36	M	最近 28 天标准计费乘数加权 的历史 Linux 分钟/天为 137.7	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	36	M	最近 28 天标准计费乘数加权 的历史 Windows 分钟/天为 578.2	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	36	M	最近 28 天标准计费乘数加权 的历史 macOS 分钟/天为 3,225.0	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	36	M	最近 28 天标准计费乘数加权 的历史合计分钟/天为 3,940.9	按 :25-29 的原始 jobs 和单位，对当期统计复算。保留历史报告，不当现态。
+docs/ci-optimization/ci-and-test-optimization-plan.md	39	J	公库标准 runner 成本与并发槽口径	历史服务政策需按当时 runner 与官方计费规则核对。
+docs/ci-optimization/ci-and-test-optimization-plan.md	39	M	历史 macOS/Windows 排队 p90 22.3/27.2m，CI p50/p90 26.1/77.9m	只读 jobs/runs 可重算，按 platform、completion 和队列差值。
+docs/ci-optimization/ci-and-test-optimization-plan.md	39	J	减少占用可缓解拥堵	保因果假设，runner 分钟与 queue 时间分别量测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	49	M	CI pull_request 的历史 7 天 Job 数为 313	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	49	M	CI pull_request 的历史 7 天总分钟为 4,431	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	49	M	CI pull_request 的历史 7 天日均为 633.0 (53.5%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	49	M	CI pull_request 的历史 7 天加权日均为 3,577.0	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	49	M	CI pull_request 的历史 28 天日均为 444.7	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	50	M	CI push (main) 的历史 7 天 Job 数为 198	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	50	M	CI push (main) 的历史 7 天总分钟为 2,671	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	50	M	CI push (main) 的历史 7 天日均为 381.6 (32.3%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	50	M	CI push (main) 的历史 7 天加权日均为 2,155.7	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	50	M	CI push (main) 的历史 28 天日均为 228.2	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	51	M	CI workflow_dispatch 的历史 7 天 Job 数为 45	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	51	M	CI workflow_dispatch 的历史 7 天总分钟为 542	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	51	M	CI workflow_dispatch 的历史 7 天日均为 77.4 (6.5%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	51	M	CI workflow_dispatch 的历史 7 天加权日均为 437.3	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	51	M	CI workflow_dispatch 的历史 28 天日均为 23.0	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	52	M	Release push (v*) 的历史 7 天 Job 数为 52	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	52	M	Release push (v*) 的历史 7 天总分钟为 358	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	52	M	Release push (v*) 的历史 7 天日均为 51.1 (4.3%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	52	M	Release push (v*) 的历史 7 天加权日均为 257.7	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	52	M	Release push (v*) 的历史 28 天日均为 35.9	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	53	M	Release workflow_dispatch 的历史 7 天 Job 数为 32	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	53	M	Release workflow_dispatch 的历史 7 天总分钟为 269	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	53	M	Release workflow_dispatch 的历史 7 天日均为 38.4 (3.2%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	53	M	Release workflow_dispatch 的历史 7 天加权日均为 198.4	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	53	M	Release workflow_dispatch 的历史 28 天日均为 15.9	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	54	M	Dependabot Updates dynamic 的历史 7 天 Job 数为 2	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	54	M	Dependabot Updates dynamic 的历史 7 天总分钟为 7	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	54	M	Dependabot Updates dynamic 的历史 7 天日均为 1.0 (0.1%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	54	M	Dependabot Updates dynamic 的历史 7 天加权日均为 1.0	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	54	M	Dependabot Updates dynamic 的历史 28 天日均为 1.5（含触发的 PR CI 则达 69.6）	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	55	M	合计 — 的历史 7 天 Job 数为 642	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	55	M	合计 — 的历史 7 天总分钟为 8,278	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	55	M	合计 — 的历史 7 天日均为 1,182.6 (100%)	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	55	M	合计 — 的历史 7 天加权日均为 6,627.1	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	55	M	合计 — 的历史 28 天日均为 749.3	按事件和 workflow 聚合固定 dates 的 jobs。保留历史性能报告，当前 CI 另采。
+docs/ci-optimization/ci-and-test-optimization-plan.md	61	M	CI / build & test (aarch64-apple-darwin) 的历史 7 天运行数为 61	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	61	M	CI / build & test (aarch64-apple-darwin) 的历史 7 天日均 runner 分钟为 421.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	61	M	CI / build & test (aarch64-apple-darwin) 的历史负载占比为 35.6%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	61	M	CI / build & test (aarch64-apple-darwin) 的历史耗时 p50 分钟为 49.3	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	61	M	CI / build & test (aarch64-apple-darwin) 的历史耗时 p90 分钟为 70.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	62	M	CI / build & test (x86_64-pc-windows-msvc) 的历史 7 天运行数为 55	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	62	M	CI / build & test (x86_64-pc-windows-msvc) 的历史 7 天日均 runner 分钟为 384.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	62	M	CI / build & test (x86_64-pc-windows-msvc) 的历史负载占比为 32.5%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	62	M	CI / build & test (x86_64-pc-windows-msvc) 的历史耗时 p50 分钟为 42.9	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	62	M	CI / build & test (x86_64-pc-windows-msvc) 的历史耗时 p90 分钟为 78.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	63	M	CI / build & test (x86_64-unknown-linux-gnu) 的历史 7 天运行数为 52	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	63	M	CI / build & test (x86_64-unknown-linux-gnu) 的历史 7 天日均 runner 分钟为 55.3	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	63	M	CI / build & test (x86_64-unknown-linux-gnu) 的历史负载占比为 4.7%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	63	M	CI / build & test (x86_64-unknown-linux-gnu) 的历史耗时 p50 分钟为 7.0	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	63	M	CI / build & test (x86_64-unknown-linux-gnu) 的历史耗时 p90 分钟为 8.2	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	64	M	CI / lyrel-server macOS (aarch64-apple-darwin) 的历史 7 天运行数为 55	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	64	M	CI / lyrel-server macOS (aarch64-apple-darwin) 的历史 7 天日均 runner 分钟为 49.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	64	M	CI / lyrel-server macOS (aarch64-apple-darwin) 的历史负载占比为 4.2%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	64	M	CI / lyrel-server macOS (aarch64-apple-darwin) 的历史耗时 p50 分钟为 5.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	64	M	CI / lyrel-server macOS (aarch64-apple-darwin) 的历史耗时 p90 分钟为 8.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	65	M	CI / lyrel-server musl (aarch64-unknown-linux-musl) 的历史 7 天运行数为 52	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	65	M	CI / lyrel-server musl (aarch64-unknown-linux-musl) 的历史 7 天日均 runner 分钟为 37.0	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	65	M	CI / lyrel-server musl (aarch64-unknown-linux-musl) 的历史负载占比为 3.1%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	65	M	CI / lyrel-server musl (aarch64-unknown-linux-musl) 的历史耗时 p50 分钟为 4.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	65	M	CI / lyrel-server musl (aarch64-unknown-linux-musl) 的历史耗时 p90 分钟为 5.7	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	66	M	CI / release-validation / build (aarch64-apple-darwin) 的历史 7 天运行数为 8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	66	M	CI / release-validation / build (aarch64-apple-darwin) 的历史 7 天日均 runner 分钟为 34.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	66	M	CI / release-validation / build (aarch64-apple-darwin) 的历史负载占比为 2.9%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	66	M	CI / release-validation / build (aarch64-apple-darwin) 的历史耗时 p50 分钟为 27.8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	66	M	CI / release-validation / build (aarch64-apple-darwin) 的历史耗时 p90 分钟为 36.2	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	67	M	CI / lyrel-server musl (x86_64-unknown-linux-musl) 的历史 7 天运行数为 52	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	67	M	CI / lyrel-server musl (x86_64-unknown-linux-musl) 的历史 7 天日均 runner 分钟为 33.7	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	67	M	CI / lyrel-server musl (x86_64-unknown-linux-musl) 的历史负载占比为 2.9%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	67	M	CI / lyrel-server musl (x86_64-unknown-linux-musl) 的历史耗时 p50 分钟为 4.1	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	67	M	CI / lyrel-server musl (x86_64-unknown-linux-musl) 的历史耗时 p90 分钟为 4.8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	68	M	CI / release-validation / build (x86_64-pc-windows-msvc) 的历史 7 天运行数为 8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	68	M	CI / release-validation / build (x86_64-pc-windows-msvc) 的历史 7 天日均 runner 分钟为 32.7	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	68	M	CI / release-validation / build (x86_64-pc-windows-msvc) 的历史负载占比为 2.8%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	68	M	CI / release-validation / build (x86_64-pc-windows-msvc) 的历史耗时 p50 分钟为 28.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	68	M	CI / release-validation / build (x86_64-pc-windows-msvc) 的历史耗时 p90 分钟为 37.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	69	M	Release / production / build (aarch64-apple-darwin) 的历史 7 天运行数为 8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	69	M	Release / production / build (aarch64-apple-darwin) 的历史 7 天日均 runner 分钟为 31.3	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	69	M	Release / production / build (aarch64-apple-darwin) 的历史负载占比为 2.6%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	69	M	Release / production / build (aarch64-apple-darwin) 的历史耗时 p50 分钟为 31.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	69	M	Release / production / build (aarch64-apple-darwin) 的历史耗时 p90 分钟为 34.3	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	70	M	Release / production / build (x86_64-pc-windows-msvc) 的历史 7 天运行数为 8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	70	M	Release / production / build (x86_64-pc-windows-msvc) 的历史 7 天日均 runner 分钟为 30.0	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	70	M	Release / production / build (x86_64-pc-windows-msvc) 的历史负载占比为 2.5%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	70	M	Release / production / build (x86_64-pc-windows-msvc) 的历史耗时 p50 分钟为 32.0	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	70	M	Release / production / build (x86_64-pc-windows-msvc) 的历史耗时 p90 分钟为 36.0	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	71	M	CI / release-validation / server-macos 的历史 7 天运行数为 9	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	71	M	CI / release-validation / server-macos 的历史 7 天日均 runner 分钟为 10.6	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	71	M	CI / release-validation / server-macos 的历史负载占比为 0.9%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	71	M	CI / release-validation / server-macos 的历史耗时 p50 分钟为 6.8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	71	M	CI / release-validation / server-macos 的历史耗时 p90 分钟为 15.3	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	72	M	CI / preflight 的历史 7 天运行数为 65	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	72	M	CI / preflight 的历史 7 天日均 runner 分钟为 9.4	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	72	M	CI / preflight 的历史负载占比为 0.8%	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	72	M	CI / preflight 的历史耗时 p50 分钟为 0.6	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	72	M	CI / preflight 的历史耗时 p90 分钟为 0.8	按 job 名称及 :25-29 的固定样本复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	78	M	success 的历史 Job 数为 453	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	78	M	success 的历史 7 天日均为 829.0	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	78	M	success 的历史占比为 70.1%	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	79	M	failure 的历史 Job 数为 63	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	79	M	failure 的历史 7 天日均为 284.6	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	79	M	failure 的历史占比为 24.1%	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	79	J	历史失败多数在 40–50 分钟编译后，macOS/Windows 日均失败分钟分别 158/117.7	固定 logs 的平台和失败 step 聚合。保失败分析口径。
+docs/ci-optimization/ci-and-test-optimization-plan.md	80	M	cancelled 的历史 Job 数为 19	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	80	M	cancelled 的历史 7 天日均为 69.0	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	80	M	cancelled 的历史占比为 5.8%	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	80	M	历史取消 p50 已跑15.3min、p90 已跑56.4min	比较推送取消时间戳和运行开始。
+docs/ci-optimization/ci-and-test-optimization-plan.md	81	M	其中：attempt > 1（重跑） 的历史 Job 数为 20	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	81	M	其中：attempt > 1（重跑） 的历史 7 天日均为 45.1	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	81	M	其中：attempt > 1（重跑） 的历史占比为 3.8%	按结论/attempt 指标重算，重跑与其余行可能重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	81	J	手动重跑主要因超时、端口/daemon 竞争	保历史诊断分类，trace 才能验证原因。
+docs/ci-optimization/ci-and-test-optimization-plan.md	91	M	2026-10-19 macOS 的历史样本数为 51	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	91	M	2026-10-19 macOS 的历史 Job p50为 8.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	91	M	2026-10-19 macOS 的历史 Job p90为 10.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	91	M	2026-10-19 macOS 的历史 build 步骤耗时为 1.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	91	M	2026-10-19 macOS 的历史 test 执行耗时为 4.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	92	M	2026-10-26 macOS 的历史样本数为 43	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	92	M	2026-10-26 macOS 的历史 Job p50为 20.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	92	M	2026-10-26 macOS 的历史 Job p90为 26.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	92	M	2026-10-26 macOS 的历史 build 步骤耗时为 1.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	92	M	2026-10-26 macOS 的历史 test 执行耗时为 10.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	93	M	2026-11-02 macOS 的历史样本数为 49	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	93	M	2026-11-02 macOS 的历史 Job p50为 21.7	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	93	M	2026-11-02 macOS 的历史 Job p90为 46.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	93	M	2026-11-02 macOS 的历史 build 步骤耗时为 2.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	93	M	2026-11-02 macOS 的历史 test 执行耗时为 12.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史样本数为 61	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 Job p50为 46.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 Job p90为 61.2	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 check 步骤耗时为 1.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 build 步骤耗时为 5.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 all --no-run 耗时为 16.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 test 执行耗时为 14.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 native_md 编译耗时为 3.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	94	M	2026-11-09 macOS 的历史 native 执行耗时为 1.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史样本数为 17	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 Job p50为 66.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 Job p90为 75.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 check 步骤耗时为 3.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 build 步骤耗时为 16.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 lib --no-run 耗时为 19.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 all --no-run 耗时为 4.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 test 执行耗时为 18.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 native_md 编译耗时为 3.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	95	M	2026-11-16 macOS 的历史 native 执行耗时为 2.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	96	M	2026-10-19 Windows 的历史样本数为 50	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	96	M	2026-10-19 Windows 的历史 Job p50为 11.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	96	M	2026-10-19 Windows 的历史 Job p90为 17.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	96	M	2026-10-19 Windows 的历史 build 步骤耗时为 2.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	96	M	2026-10-19 Windows 的历史 test 执行耗时为 6.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	97	M	2026-10-26 Windows 的历史样本数为 43	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	97	M	2026-10-26 Windows 的历史 Job p50为 14.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	97	M	2026-10-26 Windows 的历史 Job p90为 24.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	97	M	2026-10-26 Windows 的历史 build 步骤耗时为 3.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	97	M	2026-10-26 Windows 的历史 test 执行耗时为 7.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	98	M	2026-11-02 Windows 的历史样本数为 48	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	98	M	2026-11-02 Windows 的历史 Job p50为 23.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	98	M	2026-11-02 Windows 的历史 Job p90为 43.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	98	M	2026-11-02 Windows 的历史 build 步骤耗时为 3.7	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	98	M	2026-11-02 Windows 的历史 test 执行耗时为 8.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史样本数为 58	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 Job p50为 39.0	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 Job p90为 76.8	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 check 步骤耗时为 1.7	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 build 步骤耗时为 6.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 all --no-run 耗时为 12.7	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 test 执行耗时为 8.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 native_md 编译耗时为 3.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	99	M	2026-11-09 Windows 的历史 native 执行耗时为 1.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史样本数为 14	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 Job p50为 61.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 Job p90为 78.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 check 步骤耗时为 2.9	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 build 步骤耗时为 17.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 lib --no-run 耗时为 16.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 all --no-run 耗时为 4.2	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 test 执行耗时为 9.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 native_md 编译耗时为 8.4	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	100	M	2026-11-16 Windows 的历史 native 执行耗时为 1.6	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	101	M	2026-10-19 → 11-16 Linux 的历史样本数为 41→13	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	101	M	2026-10-19 → 11-16 Linux 的历史 Job p50为 3.0 → 8.1	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	101	M	2026-10-19 → 11-16 Linux 的历史 Job p90为 3.6 → 8.5	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	101	M	2026-10-19 → 11-16 Linux 的历史 build 步骤耗时为 0.4 → 2.2	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	101	M	2026-10-19 → 11-16 Linux 的历史 test 执行耗时为 1.8 → 4.3	按周、平台与当时同名步骤的原始日志聚合。现行 job 已演进。
+docs/ci-optimization/ci-and-test-optimization-plan.md	107	M	src/（根包 lyrel） 的历史 Rust 文件数为 512	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	107	M	src/（根包 lyrel） 的历史 LOC为 356,209	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	107	M	src/（根包 lyrel） 的历史测试属性计数为 3,533	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	107	M	src/（根包 lyrel） 的历史独立集成测试目标数为 2 (native_markdown, native_terminal)	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	108	M	crates/lyrel-core 的历史 Rust 文件数为 255	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	108	M	crates/lyrel-core 的历史 LOC为 152,994	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	108	M	crates/lyrel-core 的历史测试属性计数为 2,211	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	108	M	crates/lyrel-core 的历史独立集成测试目标数为 5 (skills*, statistics_pricing)	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	109	M	crates/lyrel-markdown-editor 的历史 Rust 文件数为 24	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	109	M	crates/lyrel-markdown-editor 的历史 LOC为 25,303	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	109	M	crates/lyrel-markdown-editor 的历史测试属性计数为 179	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	109	M	crates/lyrel-markdown-editor 的历史独立集成测试目标数为 1 (foundation)	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	110	M	crates/lyrel-server 的历史 Rust 文件数为 23	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	110	M	crates/lyrel-server 的历史 LOC为 14,913	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	110	M	crates/lyrel-server 的历史测试属性计数为 144	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	110	M	crates/lyrel-server 的历史独立集成测试目标数为 20 (client_lib, handoff, program_status 等)	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	111	M	crates/lyrel-cli 的历史 Rust 文件数为 54	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	111	M	crates/lyrel-cli 的历史 LOC为 12,744	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	111	M	crates/lyrel-cli 的历史测试属性计数为 191	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	111	M	crates/lyrel-cli 的历史独立集成测试目标数为 1 (cli_e2e，含 28 个 E2E 用例)	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	112	M	crates/lyrel-pdf 的历史 Rust 文件数为 5	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	112	M	crates/lyrel-pdf 的历史 LOC为 3,150	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	112	M	crates/lyrel-pdf 的历史测试属性计数为 30	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	112	M	crates/lyrel-pdf 的历史独立集成测试目标数为 0	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	113	M	crates/lyrel-epub 的历史 Rust 文件数为 10	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	113	M	crates/lyrel-epub 的历史 LOC为 3,087	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	113	M	crates/lyrel-epub 的历史测试属性计数为 18	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	113	M	crates/lyrel-epub 的历史独立集成测试目标数为 0	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	114	M	crates/lyrel-text 的历史 Rust 文件数为 1	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	114	M	crates/lyrel-text 的历史 LOC为 1,276	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	114	M	crates/lyrel-text 的历史测试属性计数为 37	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	114	M	crates/lyrel-text 的历史独立集成测试目标数为 0	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	115	M	合计 的历史 Rust 文件数为 884	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	115	M	合计 的历史 LOC为 569,676	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	115	M	合计 的历史测试属性计数为 6,343	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	115	M	合计 的历史独立集成测试目标数为 29	对历史 checkout 复算文件/代码/属性，独立目标以 Cargo metadata 校正。
+docs/ci-optimization/ci-and-test-optimization-plan.md	123-126	M	三个旧 CI 缓存键、大小、指定 UTC 时间，历史活跃 11 条	只读原 cache listing 逐项核对，缓存当前可能已轮替。
+docs/ci-optimization/ci-and-test-optimization-plan.md	127-128	M	run 43821030240 的 Cargo 版本变未同锁，三个 job 1–3s 失败且无产物	原 run 日志和版本提交历史，保运行身份。
+docs/ci-optimization/ci-and-test-optimization-plan.md	129-130	J	原允许失败 post 写回，部分缓存 full match 后覆盖不了，修复 lock 未换 workspace key	留失效机理为人用诊断。当前 cache-on-failure 已 false，精确 action semantics 查锁定实现。
+docs/ci-optimization/ci-and-test-optimization-plan.md	131	M	历史两个 job full match 仍重编 Win 237/macOS 249 crate，17–23/17–21min	Job 日志 ID 与 compilation steps 可复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	132	M	历史缓存合计 10,720,133,687 B，五 release-v2 约 4.76GB	固定列表相加，当前容量单独读，10 GB 政策另核。
+docs/ci-optimization/ci-and-test-optimization-plan.md	136-145	J	历史三 feature 集漂移会重编	保带日志的因果，现态按 workspace/选择集 cargo tree。
+docs/ci-optimization/ci-and-test-optimization-plan.md	140	M	历史产图无 JobObjects/test-util/test-support，237–249 crate	保同 job 历史 log，当前生产差异另列。
+docs/ci-optimization/ci-and-test-optimization-plan.md	141	M	旧常规多包测试增三 feature，Windows 重编 80，macOS 32	同样按日志复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	142	M	旧 native 单包丢 JobObjects/test-util，仍含 Kit test-support，Win 15/macOS 依赖重编	现 .cargo/config.toml、core test-support 均已变，保历史统计。
+docs/ci-optimization/ci-and-test-optimization-plan.md	149	M	旧后续链接 4.1–5.7 分，最长 lyrel-server gap	原编译日志聚合。
+docs/ci-optimization/ci-and-test-optimization-plan.md	150-152	M	旧 20 server+5 core targets，40–80 MB/个，纯链接 4–5 分，历史磁盘估 2–4GB	Cargo metadata、旧产物和链接 trace 可复查，标题 26 与正文 25 口径需保原缺口。
+docs/ci-optimization/ci-and-test-optimization-plan.md	156-160	M	旧 root lib 测 3533 项及 962.3/314.2 s	两历史 job 日志可复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	160	M	旧 graphics self-exe 105 用例衍生 220–300 个 GUI helper	已由 crates/lyrel-test-support/src/graphics_fixture.rs 轻量入口替换。历史进程数按旧 workload 验。
+docs/ci-optimization/ci-and-test-optimization-plan.md	160	M	旧多 4K PNG 个例 60–110s	保历史 fixture 与日志，当前常规/容量在 lyrel-terminal 分开。
+docs/ci-optimization/ci-and-test-optimization-plan.md	161	M	旧 CLI harness=false 串行 28，Win 135s/macOS 28s	历史日志与 cli_e2e main 对照。
+docs/ci-optimization/ci-and-test-optimization-plan.md	162	M	旧 core 2211 个 48.6/53.7s	原日志。
+docs/ci-optimization/ci-and-test-optimization-plan.md	163	M	旧 server 20 个进程 35/42s	原日志与 Cargo targets。
+docs/ci-optimization/ci-and-test-optimization-plan.md	168	R	旧 wrapper 静默文件重定向	scripts/cargo-windows.ps1:108-123 当前流式，历史问题留报告。
+docs/ci-optimization/ci-and-test-optimization-plan.md	169	R	旧每目录反复整文件 SHA	现 scripts/cargo-windows.ps1 的 ConPTY staging 权威，时间优化应保完整性。
+docs/ci-optimization/ci-and-test-optimization-plan.md	170	R	旧 wrapper test 编译后再 Cargo 解析	现在 nextest list/binaries metadata 和直接执行选路须查脚本。
+docs/ci-optimization/ci-and-test-optimization-plan.md	174	J	旧 CGU=16 与大分片增加改单文件成本	Cargo.toml:420 是 256。35.6 万 LOC/平均并非真实 CGU profile，效果要小修改前后实测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	176	R	旧频繁默认 macOS 和三 server 链路	现 .github/workflows/ci.yml 及分类器分层。
+docs/ci-optimization/ci-and-test-optimization-plan.md	177	R	旧文档/agent 被误 FULL	当前 ci-changes.cjs:247-274，.agent 规则主要匹配已知文本类型。
+docs/ci-optimization/ci-and-test-optimization-plan.md	178	R	旧 squash 同树还重测	当前 .github/scripts/ci-main-reuse.cjs 和 ci-main-reuse.test.cjs 是去重权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	179	R	旧 dispatch 默认全量打包	现 scope 以 .github/workflows/ci.yml:16 和 classifier 为准。
+docs/ci-optimization/ci-and-test-optimization-plan.md	185	J	以最近 7 天 1182.6 runner 分/天同时估云端日收益与本地单次收益	保留报告估算口径。实测单位与采样窗需一致。
+docs/ci-optimization/ci-and-test-optimization-plan.md	189	R	PR 分层方案重复 :14	~145 min/day 预估应重取 cohort。
+docs/ci-optimization/ci-and-test-optimization-plan.md	189	M	PR 分层预计节省 ~145 分钟/天	按 Draft 或中间迭代比例及对应 macOS 两类用时复算，历史假设 50%。
+docs/ci-optimization/ci-and-test-optimization-plan.md	190	R	修缓存方案重复 :15	~120/90–230 min/day 是有重叠预测，需同事件采样和 cache hit 改善。
+docs/ci-optimization/ci-and-test-optimization-plan.md	190	M	缓存预计节省 ~120 分钟/天，区间 90–230	在同一任务观察 cache 命中与重编耗时，多次采样。
+docs/ci-optimization/ci-and-test-optimization-plan.md	191	R	PR check/main build 重述 :16	118/叠加后90 min/day 是估算，核当前各 step。
+docs/ci-optimization/ci-and-test-optimization-plan.md	191	M	PR check/main build 预计 118 分钟/天，叠加后 90	比较步骤耗时，扣缓存收益交叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	192	R	拆包/CGU/sccache 组合重述 L6	现 workspace 包和 profile 权威，~80min/day、20–60s 预测独立测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	192	M	分包/CGU/sccache 预计 80 分钟/天及本地 20–60s	固定小编辑与产物链接采时，分离改动因素。
+docs/ci-optimization/ci-and-test-optimization-plan.md	193	R	feature 对齐、native 共编与 alias 重述 L1/C2	~65min/day、节省 10–25min 是旧估算，Cargo tree/timings 可复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	193	M	feature 对齐预计节省约 65 分钟/天，本地 10–25 分钟	检查依赖重编次数与对应步骤耗时。
+docs/ci-optimization/ci-and-test-optimization-plan.md	194	R	helper/缩图/CLI 并行重述 L3/L4	~60min/day、执行 2–5min/35s 仅预期，保历史基线。
+docs/ci-optimization/ci-and-test-optimization-plan.md	194	M	图形/CLI 优化预计 60 分钟/天	同个兼容 workload 追踪图形测试、cli_e2e 与平台分开。
+docs/ci-optimization/ci-and-test-optimization-plan.md	195	R	按 server 输入触发重述 C3	~50min/day 取决于变更分布，当前分类器及 fixture。
+docs/ci-optimization/ci-and-test-optimization-plan.md	195	M	server 相关变更触发预计节省 50 分钟/天	复算触发分布和真实跨平台构建，历史 60% 假设另测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	196	R	合并 tests 重述 L2	~45min/day、3.5–4.5 分/2–4GB 仅计划，当前 test targets 列表与量测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	196	M	测试合并预计 45 分钟/天，本地 3.5–4.5 分/2–4GB	统计链接和磁盘并核 selector 覆盖。
+docs/ci-optimization/ci-and-test-optimization-plan.md	197	R	nextest 调度与超时，自动重试提案	.config/nextest.toml:12、:20 默认 retries=0，45.1 历史 rerun min/day 另行记录。
+docs/ci-optimization/ci-and-test-optimization-plan.md	197	M	nextest 预计省 45 分钟/天	按失败重跑比例和真实配置测，当前默认 0 retries。
+docs/ci-optimization/ci-and-test-optimization-plan.md	198	R	手动 scope 重述 :606	~40min/day 原估计，与分类和事件重叠。
+docs/ci-optimization/ci-and-test-optimization-plan.md	198	M	release-validation scope 预计省 40 分钟/天	按 dispatch 中 default/full 及 PR 包改动复算。
+docs/ci-optimization/ci-and-test-optimization-plan.md	199	R	Dependabot 聚合重述 :613	1950/28 天→69.6 旧基线，35 日省为预测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	199	M	Dependabot 预计省 35 分钟/天	以 28 天内实际触发 PR 及聚合后采样。
+docs/ci-optimization/ci-and-test-optimization-plan.md	200	R	同 tree promotion 重述 :378	~30min/day 仅估算，当前 ci-main-reuse.cjs 保比较资格检查。
+docs/ci-optimization/ci-and-test-optimization-plan.md	200	M	main 同树去重预计省 30 分钟/天	复用资格、miss 与实际任务节省分别计。
+docs/ci-optimization/ci-and-test-optimization-plan.md	201	R	路径分类重述 :540-601	旧 ~21min/day .agent 样本，~20 节省为预期。
+docs/ci-optimization/ci-and-test-optimization-plan.md	201	M	文件分类预计省 20 分钟/天	用 .agent/文档历史改动重放当前分类。
+docs/ci-optimization/ci-and-test-optimization-plan.md	202	R	Windows wrapper 三优化重述 L5	15–45s 及 ~5min/day 仅估算，当前脚本核 SHA 与参数。
+docs/ci-optimization/ci-and-test-optimization-plan.md	202	M	Windows wrapper 预计省 5 分钟/天，本地 15–45s/次	热/冷缓存和 ConPTY 预备状态分开测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	206	J	组合收益应扣重复 Job/步骤	历史估算方法保留，现需用可归因实验。
+docs/ci-optimization/ci-and-test-optimization-plan.md	210	M	预测 1182.6→520–580 min/day	固定等量 post 7 天 cohort 复测，报告未记达成。
+docs/ci-optimization/ci-and-test-optimization-plan.md	211	M	预测桌面 macOS 66.9→22–28、Win 61.5→20–26 min	同 runner/event/cache 状态比较步骤中位。
+docs/ci-optimization/ci-and-test-optimization-plan.md	212	M	预测切换 10–25min 重编降为零外部依赖重编	相邻标准命令 cargo timing 与 feature graph 验。
+docs/ci-optimization/ci-and-test-optimization-plan.md	213	M	预测改一文件 3–8min→20–60s	固定改动的 incremental producer 测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	214	M	预测 macOS 全 lib 16→4–6、Win 5.2–6.2→2–3min	历史范围与当前包拆分需同等 selectors 和条件。
+docs/ci-optimization/ci-and-test-optimization-plan.md	215	M	预测 Windows CLI 全量 135–140→30–40s	同隔离条件，先对同组窄 workload，保持失败/排序语义。
+docs/ci-optimization/ci-and-test-optimization-plan.md	223-240	R	Mermaid 图重复本地 L1-L6 与云端 C1-C3 及预计成果	人用历史图，分支实际以脚本为准。
+docs/ci-optimization/ci-and-test-optimization-plan.md	248-251	R	Windows/tokio feature 根因重述 :136-145	当前核心 manifest :192、:245。
+docs/ci-optimization/ci-and-test-optimization-plan.md	253	M	core 普通 Windows deps 加 JobObjects	crates/lyrel-core/Cargo.toml:192，可机械检查。
+docs/ci-optimization/ci-and-test-optimization-plan.md	254	M	本地验证命令对齐 tokio/Kit feature 图	.cargo/config.toml:8-15 与 crates/lyrel-core/Cargo.toml 的 test-support，比实际代表性 metadata。
+docs/ci-optimization/ci-and-test-optimization-plan.md	258	R	25 目标与链接成本历史重述 :149-152	报告证据留人用。
+docs/ci-optimization/ci-and-test-optimization-plan.md	260-262	M	core 五个集成并为 core_integration/suite	Cargo 目标与 suite 真 selectors 为权威，后来目标调整不能强锁旧计数。
+docs/ci-optimization/ci-and-test-optimization-plan.md	263	M	server 计划把 20 个目标合为 4 个	crates/lyrel-server/tests/server_integration.rs 加三个原 SSH 目标是当时映射，当前独立目标另以 Cargo metadata 核。
+docs/ci-optimization/ci-and-test-optimization-plan.md	264	M	保留三个 SSH 原目标名维持引用兼容	crates/lyrel-server/Cargo.toml:18-30，旧 docs/remote/ssh.mdx 路径已历史化，核对 website SSH 操作。
+docs/ci-optimization/ci-and-test-optimization-plan.md	265	M	其他 17 个 server suite 进入 server_integration	crates/lyrel-server/tests/server_integration.rs 为当前 registry，:265 可作历史映射。
+docs/ci-optimization/ci-and-test-optimization-plan.md	266	M	目标数声称 25→4，过滤名可跑，节约 3.5–4.5 分/2–4GB	core 1+server 4 已为 5，现 server 另有其它 targets，Cargo metadata 与 timing 可辨。
+docs/ci-optimization/ci-and-test-optimization-plan.md	270-273	R	旧自拉起和大图根因重述 :160	轻量 fixture 已在 lyrel-test-support，常规和容量各自查当前测试。
+docs/ci-optimization/ci-and-test-optimization-plan.md	275-277	M	选择 daemon/sender 使用无 GUI helper 并绕开 libtest	crates/lyrel-test-support/src/main.rs 和 graphics_fixture.rs，核运行入口与环境隔离。
+docs/ci-optimization/ci-and-test-optimization-plan.md	277	J	另案复用 daemon 只用于隔离安全类型	历史备选，需测试相互状态与生命周期。
+docs/ci-optimization/ci-and-test-optimization-plan.md	278-280	M	缩常规图但保 4096 字节分块、锚点、裁切、ring 回放等语义，只容量保大图	crates/lyrel-terminal/src/graphics_capacity_consumer_tests.rs 和常规 consumer。降低至 1–3s 是提案，需记录同覆盖度。
+docs/ci-optimization/ci-and-test-optimization-plan.md	284	R	CLI 串行/隔离根因重述 :161	当前测试源和 fixture 权威，历史无跨状态断言需现测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	286-317	M	CLI 固定工作池默认最多四、并发可配置，捕获 panic 和时间、每 case daemon 销毁	查 crates/lyrel-cli/tests/cli_e2e.rs 真实 runner，参数/失败码以脚本为准。
+docs/ci-optimization/ci-and-test-optimization-plan.md	319	M	保 harness=false 和自充 daemon 子进程	CLI manifest/test entry，实际耗时需同条件测。
+docs/ci-optimization/ci-and-test-optimization-plan.md	324-326	M	wrapper 实时输出 JSON 诊断，收 executable 与非 JSON 流	scripts/cargo-windows.ps1:108-123。
+docs/ci-optimization/ci-and-test-optimization-plan.md	327	M	ConPTY 源 SHA 一次且目标大小/校验确定安全跳过	用固定 manifest 与相同大小坏内容夹具。硬链接属草案。
+docs/ci-optimization/ci-and-test-optimization-plan.md	328	M	wrapper nextest 用已编 binaries metadata，跳二次构建	scripts/cargo-windows.ps1:19-85。
+docs/ci-optimization/ci-and-test-optimization-plan.md	332-341	M	dev CGU256/opt1/limited/unpacked，release CGU1/thin	Cargo.toml:420-455 为权威，CGU 体积与性能预测留历史。
+docs/ci-optimization/ci-and-test-optimization-plan.md	342-344	M	编辑格式拆到独立 crate，终端与编辑器改动的编译边界	当前 crate 为 lyrel-workbench-editor，另有 lyrel-terminal，cargo graph/timing 验依赖。
+docs/ci-optimization/ci-and-test-optimization-plan.md	352	R	cache-on-failure false 重复 :15	两 workflow 的 cache 配置为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	353	M	旧迁移 ci-v2→ci-v3	.github/workflows/ci.yml:207 桌面已 v4，server 等用 v3，保历史因果。
+docs/ci-optimization/ci-and-test-optimization-plan.md	354	J	清缓存需按当前 scope 重核与独立授权	保历史动机，~6 GB 与 ~4.5 GB 预期可由当时前后 cache 清单核。
+docs/ci-optimization/ci-and-test-optimization-plan.md	358	M	PR 路径通过事件类型选中	.github/workflows/ci.yml，查精确事件用例与 scope。
+docs/ci-optimization/ci-and-test-optimization-plan.md	359-360	R	PR check 与省掉生产 build 计划重述 :16	当前 workflow 与 package selector 给实际 gate。
+docs/ci-optimization/ci-and-test-optimization-plan.md	361	M	Windows PR 由测试产出四 EXE 跑 CRT 检测	.github/workflows/ci.yml:295、:343 与断言脚本。
+docs/ci-optimization/ci-and-test-optimization-plan.md	362	M	草案把所有非 PR 写成 main 路径条件	当前 dispatch 与 main 区分，事件 fixture 核对。
+docs/ci-optimization/ci-and-test-optimization-plan.md	363-364	R	main 跳 check 保 build+CRT，重述 :16	当前 CI、发行任务与 reuse 表达式是权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	365	R	合并常规/native 编译重述 :367	当前 CI、alias 与缓存证据为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	366	M	原计划共同 features/--bins/--tests 省 doctest	当前 ci-changes.cjs:348 与 CI :386、:447 明确保留 doctest，旧说法归档。
+docs/ci-optimization/ci-and-test-optimization-plan.md	367	M	两 native 目标共享 feature 基线避免重复独立 compile	当前 .github/workflows/ci.yml:350-427，nextest 排除 harness=false，native 另真实运行，复用由 trace 验。
+docs/ci-optimization/ci-and-test-optimization-plan.md	372-374	R	事件及变更驱动 preflight 分支图	实际 event fixture 和 :373-379。
+docs/ci-optimization/ci-and-test-optimization-plan.md	373	M	preflight 跑 classifier/actionlint/shell/pwsh/rustfmt/Host 边界	.github/workflows/ci.yml preflight 与各 script tests。
+docs/ci-optimization/ci-and-test-optimization-plan.md	375	R	文档/.agent/模板只 preflight 的路径重述	ci-changes.cjs:247-274。新增 audit TSV 是否包含在 docs 匹配规则是缺口。
+docs/ci-optimization/ci-and-test-optimization-plan.md	376-377	R	快速与完整层及 server 输入重述 :14	ci-changes.test.cjs 覆盖前提与事件，时长为历史估计。
+docs/ci-optimization/ci-and-test-optimization-plan.md	378-379	M	同树跳重复，不同树保持生产与平台检查，server 产物复用需资格	.github/scripts/ci-main-reuse.cjs 与 .github/workflows/ci.yml。核失败/旧 SHA 正确拒绝复用。
+docs/ci-optimization/ci-and-test-optimization-plan.md	388-396	R	dev profile 片段复述 :332-341	Cargo.toml 当前权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	397-418	R	Windows deps 完整草案复制 manifest	crates/lyrel-core/Cargo.toml:192 局部合同，其余 FFI 特性按现态查。
+docs/ci-optimization/ci-and-test-optimization-plan.md	422-427	R	标准别名/默认 dev 的旧特性宣称	当前 config 及 workspace Graph。
+docs/ci-optimization/ci-and-test-optimization-plan.md	428	R	t-check 原草案全 workspace	.cargo/config.toml:8 当前含 all-targets 与 native/test-support。
+docs/ci-optimization/ci-and-test-optimization-plan.md	429	R	t-core 原仅 lib	.cargo/config.toml:10 当前含 test-support，范围查定义。
+docs/ci-optimization/ci-and-test-optimization-plan.md	430	R	t-lib 原仅根包 updater/native	.cargo/config.toml:11 当前四包。
+docs/ci-optimization/ci-and-test-optimization-plan.md	431	R	t-editor 原 crate selector	.cargo/config.toml:12 可直接查。
+docs/ci-optimization/ci-and-test-optimization-plan.md	432	R	t-cli 原 CLI 集成 selector	.cargo/config.toml:13 当前也开 core test-support。
+docs/ci-optimization/ci-and-test-optimization-plan.md	433	R	t-native-md 原 updater/native+--nocapture	.cargo/config.toml:14 当前 feature/args 权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	434	R	t-native-term 原 updater/native+--nocapture	.cargo/config.toml:15 当前 feature/args 权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	442-451	R	wrapper 旧仅 build/test 与 --no-run JSON	scripts/cargo-windows.ps1 现更丰富，按当前 usage 长命令传 exit。
+docs/ci-optimization/ci-and-test-optimization-plan.md	453-468	M	wrapper 可重定位 .conpty 并按实际 pinned manifest 验两个组件与许可	scripts/cargo-windows.ps1 及 assets/windows/conpty/manifest.json。常规已备文件勿删除。
+docs/ci-optimization/ci-and-test-optimization-plan.md	470-486	M	wrapper 流式收可执行输出目录，错误 exit 保真	scripts/cargo-windows.ps1:108-123，草案漏展示 rendered 分支。
+docs/ci-optimization/ci-and-test-optimization-plan.md	488-501	M	staging 目标大小/hash 一致跳过，复制后校验	当前脚本验证真失配必须拒绝。
+docs/ci-optimization/ci-and-test-optimization-plan.md	503-506	R	wrapper 示意 test 仍第二次 cargo	当前直接 runner/nextest binaries metadata，草案与 L5 不一致。
+docs/ci-optimization/ci-and-test-optimization-plan.md	512-515	R	旧 classifier 示例的 Node 模式及导入	.github/scripts/ci-changes.cjs 实际源码为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	517-518	R	FULL scopes/SHA 常量	条件查 .github/scripts/ci-changes.cjs。
+docs/ci-optimization/ci-and-test-optimization-plan.md	520-529	R	发行专用路径集	当前分类器 :15 与 tests 为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	531-538	R	共享发行输入路径集	当前分类器 :25 与 tests 为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	540-555	M	preflight 分类文档、agent、模板、检查脚本和 repo config	ci-changes.cjs:251 正式判据含 website/ 和缩窄 agent，path fixture 防误 skip。
+docs/ci-optimization/ci-and-test-optimization-plan.md	557-567	M	桌面分类 src/build/markdown/tests/图标 etc	ci-changes.cjs:274 实际依赖边界。workspace 已拆包。
+docs/ci-optimization/ci-and-test-optimization-plan.md	569-577	M	CLI/text/epub/pdf 和 core/server 测试分类 desktop+linux	ci-changes.cjs:295 与 package closure tests。
+docs/ci-optimization/ci-and-test-optimization-plan.md	579-585	M	空文件无法判别时保 full，Cargo 清单及 config 改动需关键范围	以 classifier 的事件空集/缺失前提分别观察。
+docs/ci-optimization/ci-and-test-optimization-plan.md	586-597	M	发布、desktop、desktop+Linux、未知，以及共享发行输入各分支	ci-changes.cjs:388-404，Gate 判断现从 isFullPrGate 分离，采用可执行测试。
+docs/ci-optimization/ci-and-test-optimization-plan.md	598-601	R	示例分类函数返回 scopes	当前 classifier 及测试为权威。
+docs/ci-optimization/ci-and-test-optimization-plan.md	606	M	PR 五事件，dispatch scope 默认 CI/full 控 release validation	.github/workflows/ci.yml:13-35 及 classifyEvent fixtures。
+docs/ci-optimization/ci-and-test-optimization-plan.md	607	R	cache v3 及 false 重述 :352-353	当期 desktop v4。
+docs/ci-optimization/ci-and-test-optimization-plan.md	608	R	PR check/main build 与 feature 步骤重述 :359-367	workflow 当前 feature 与 native selector。
+docs/ci-optimization/ci-and-test-optimization-plan.md	609	R	Windows 四二进制 CRT 重述 :361	当前 ci.yml:295、:343。
+docs/ci-optimization/ci-and-test-optimization-plan.md	613	M	Dependabot 两生态 monthly / PR limit 2，Cargo 聚合	.github/dependabot.yml，配置结构可验。
+docs/ci-optimization/ci-and-test-optimization-plan.md	613	M	精确固定 crate ignore 名单	Dependabot :17 与 Cargo.toml 锁定生态现态，列表可 diff。
+docs/ci-optimization/ci-and-test-optimization-plan.md	621	R	历史 Step 1 重述旧 cache 清理	:15、:352-354 处有依据，当前操作需重新授权。
+docs/ci-optimization/ci-and-test-optimization-plan.md	622	R	Step 2 重述 features/alias/CGU/wrapper	L1、L5、L6 与实际配置，收益待独立测量。
+docs/ci-optimization/ci-and-test-optimization-plan.md	623	R	Step 3 重述套件合并/CLI 并行与预估	L2/L4 target、CLI runner 与同条件数据。
+docs/ci-optimization/ci-and-test-optimization-plan.md	624	R	Step 4 重述 helper/常规图及 50–70% 预计	L3 出处，现在支持 crate 与容量 consumer。
+docs/ci-optimization/ci-and-test-optimization-plan.md	625	R	Step 5 重述 CI 分类/Dependabot 及预估	当前 workflow、ci-changes.test.cjs、Dependabot，数字来自历史预测。
+docs/design-system.md	3	M	应用色与用户 shell/TUI/语法内容颜色分离	crates/lyrel-terminal/src/element/colors.rs 与 src/ui/theme.rs。用主题切换验证 ANSI 和 UI 角色各自解析。
+docs/design-system.md	3-4	M	窗口和工作台共享 lyrel-ui-base 角色，不在页面另配颜色	检查生产颜色调用与 role 冲突，常用组件主题快照验证。
+docs/design-system.md	6-7	R	工作台专门布局和交互另按文档及 SVG	docs/workbench-ui.md 作为按功能指针，通用规范独立保留。
+docs/design-system.md	11	J	终端/文档/diff 是最大主区且正文最清	双用途设计判断，宽窄实际窗口验收。
+docs/design-system.md	12	J	当前工作区/标签、键盘候选及主操作次于内容	查看焦点与持久选择不混用，保留设计优先级。
+docs/design-system.md	13	J	右栏及辅助导航中性且常见	查看无 hover 的入口及窄窗可达性。
+docs/design-system.md	14	J	路径分支数量键帽及说明维持次级	微缩和浅深主题视觉比较。
+docs/design-system.md	15	J	状态局部，文字/形状和颜色冗余	role 可测，信息表达人工检查。
+docs/design-system.md	17-18	M	当前标签中性底+medium，工具页签正文+medium，主操作才实色且每区唯一	终端、侧栏、Git 等按可见状态做截屏/样式检查，所选页签的底见 :64、:105。
+docs/design-system.md	24	M	基础表面用于内容、设置和输入，未聚焦输入非 selected	theme palette 与生产设置控件状态测试。
+docs/design-system.md	25	M	rail 向正文偏 3% 且薄线分隔	src/ui/theme.rs 的主题源，保留 role，默认 hex 从主题文件计算。
+docs/design-system.md	26	M	sidebar 同内容表面且细线划界	:104，查实际两侧栏/内容颜色。
+docs/design-system.md	27	J	popover 亮升、阴影仅浮层	保留样式判断，实际浅深窗口比较。
+docs/design-system.md	28	M	foreground 正文至少 4.5:1	src/ui/theme.rs 的主题对比度用例。
+docs/design-system.md	28	J	普通正文不普遍加粗	保留文字层级判断。
+docs/design-system.md	29	J	muted_foreground 仍可读且与正文区分	机械下限见 :82，视觉层级保留。
+docs/design-system.md	30	J	控件 border 强于区域 divider，避免整页线框	实窗密度审查，色角色数值查主题源。
+docs/design-system.md	31	M	input_border 对应 Kit input，不能融进内容背景	主题映射加常规输入或按钮状态边缘检查。
+docs/design-system.md	32	M	主操作强调色底/配对前景及三交互态对比	src/ui/theme.rs 的配色及常用组件验证。
+docs/design-system.md	32	M	Git 提交使用反色中性	:117-118 的实际控件三态。
+docs/design-system.md	33	M	当前标签中性 selected+medium	src/ui/tab_sidebar.rs 与 :84 的测宽/渲染消费者。
+docs/design-system.md	34	M	菜单 keyboard choice 强调浅底，hover 中性，随处搜索/切换器用中性 selected	产品搜索与 PopupMenu 分别经键盘及鼠标验收。
+docs/design-system.md	35	J	secondary 用于次级导航与普通按钮	保留视觉语义，避免主次动作同级。
+docs/design-system.md	36	J	danger 红且配文字、图标或确认语义	从危险动作和冲突状态看可达性。
+docs/design-system.md	37	J	warning 琥珀，普通 Git 修改只用尾部记号	文件树消费验证状态范围，设计语义保留。
+docs/design-system.md	38	J	success 绿只表成功/Git 新增	对照状态 role，装饰用途需人工审。
+docs/design-system.md	39	M	info/link 同主题强调色及焦点族	查 theme 角色映射与链接/focus 样式。
+docs/design-system.md	40	M	accent_ink 每中性表面对比 4.5:1，不替换 accent 实底	对比测试与 docs/workbench-ui.md:75 的咖啡因消费者。
+docs/design-system.md	42-43	R	默认亮暗颜色与光标色复制自主题	src/ui/theme.rs 与 assets/themes/ 为权威，品牌纸墨配色授权与现态分别留痕。
+docs/design-system.md	44	M	Git 新增/修改种子色按对比度修正	src/ui/theme.rs role 及 L/D contrast fixture。
+docs/design-system.md	45	M	这些语义不随 ANSI 调色板槽位变化	固定主题 semantic 角色并变化 ANSI，检验仍同义。
+docs/design-system.md	46	M	真实背景下文字、状态色、主按钮配色达标	自动校色覆盖可枚举背景，原生合成用 :57-58 的像素实测。
+docs/design-system.md	50	M	一个整窗材质，终端和两栏共用，不建专属 blur/子窗	src/ui/theme.rs 解析及窗口所有权，原生证据检验外观。
+docs/design-system.md	51	M	透明状态只看已解析 opacity，覆盖 Auto/Off 与 macOS 本地 blur	窄主题单测枚举配置 override 与材质路径。
+docs/design-system.md	52	M	两侧栏语义 tint，Windows alpha 0.15×(1-opacity)，其他 0.15 src-over	src/ui/theme.rs:629 附历史说明，像素按 :58 进行。
+docs/design-system.md	52	J	隔离 Light/off/0.88 对照 RGB 相同且约 96.8% 底层透出，旧 85% 不成立	关联 :360 原生记录与三后台身份，显示证据只限测试场景。
+docs/design-system.md	52	R	Pre/Fast DirectX ONE/INV_SRC_ALPHA，较旧 0.3.9 累加不能解释	留历史诊断，版本以 lock/官方源为准。
+docs/design-system.md	52	M	opacity 满或未启用恢复不透明，图/渐变由窗口层	theme/style fixtures 加生产窗口回归。
+docs/design-system.md	53	M	角色随主题，行尾覆盖与控件可实、侧栏全局不可复原不透明	实窗浅深图色矩阵与遮盖文字对照。
+docs/design-system.md	54	M	theme.sidebar token 不透明且设置文件 diff 覆盖保持策略	验证未将 workspace tint 写回主题全局。
+docs/design-system.md	55	M	切材质保主题字体/opacity，优先 override→主题→平台；Auto 不自动透明	配置切换与保存读回测试，平台实窗另测。
+docs/design-system.md	56	M	Windows DWM/WCA 回退及激活/DPI 重放，macOS 本地 blur/appearance	平台运行案例分别保留，版本门槛查实现。
+docs/design-system.md	56	J	Mica 非桌面实时 blur，浏览器半径与饱和度不可承诺同像素	保留平台语义警示与原生证据边界。
+docs/design-system.md	57	J	配色单测限底色，真实隔离矩阵涵盖 L/D/自定义及材质往返、侧栏 resize、活跃与焦点，各平台分记	抽出按需 GUI 验收清单，历史结果见 :355-365。
+docs/design-system.md	58	M	透明用黑白受控背景差分，blur 用同一高对比棋盘开关	测量过程可由截图输入、ROI 和 manifest 固化，排除遮挡/最小化/正文。
+docs/design-system.md	62	M	Rest 工具按钮离开鼠标仍可见	GPUI action/AX 静止状态检查。
+docs/design-system.md	63	M	Hover 仅交互目标的淡中性底，设置说明行不整行亮	设置实窗 hover 对照。
+docs/design-system.md	64	M	Selected 持久中性+medium，无额外横条	tab/sidebar 实窗与 :33、:105 同源主题。
+docs/design-system.md	65	M	键盘 focus 用强调色环或清晰当前行，与 hover 独立	仅键盘/仅鼠标两路实际走控件。
+docs/design-system.md	66	J	Pressed 同系加深	皮肤合同检查，不把状态色误用为 pressed。
+docs/design-system.md	67	M	Disabled 保边界和标签，降低对比并不可触发	快照与点击后无执行的消费者。
+docs/design-system.md	68	J	Error 含状态色、文字和恢复入口，普通修改不升格	保留产品错误层级判断。
+docs/design-system.md	70	M	局部关闭按钮/渐变取实际行底	按 resting/hover/selected 逐态截图采样。
+docs/design-system.md	74	M	菜单/命令/按钮名无结尾省略号，例外提示、占位、截断	可脚本枚举对应 L10nKey，设计文第 :579「更多…」的例外需明确裁决。
+docs/design-system.md	75	M	界面 SVG 24×24、1.8 stroke、圆端；工具栏图标 16/命中 32	可批量解析自有 SVG，GPUI 测真实 hitbox。
+docs/design-system.md	76	M	折叠两态开关保持尺寸及中心，右边距固定	src/ui/window_chrome.rs 真实消费者。
+docs/design-system.md	77	M	开关图标以对应填充表达可见，外框/线不变	SVG 状态变体与实际 AX toggle 对照。
+docs/design-system.md	78	M	行内按钮至少 24px, 放大图标不挤文本	窄宽及字号变化的命中、截断测试。
+docs/design-system.md	79	J	工具用中性色，品牌形状识别，饱和色供状态	保留设计决策。
+docs/design-system.md	80	M	正文/说明/标题按 14/12/16 over 16 随缩放	计算实际字体几何，参照共享设计 token。
+docs/design-system.md	81	M	分组标题三种层级及 Session 字段同正文尺寸	左栏、右栏、设置和 Session 四面动态缩放测试，含字重与颜色。
+docs/design-system.md	82	M	辅助文字三个中性背景 4.5:1，无额外 alpha；静态 PID 中性	主题 contrast tests 加 panel_monitor 实际展示。
+docs/design-system.md	83	M	放大同步 Git 行高/设置导航，窄优先分支，长文件明确截断并可查路径	GPUI 几何与 hover 提示矩阵。
+docs/design-system.md	84	M	当前 tab 测宽和渲染同 medium，分组 medium，其他 regular	tab title 测宽/可见行消费。
+docs/design-system.md	85	J	紧凑区域不全大写，靠字重颜色层级	检查本地化展示，避免全局字符串禁用误伤专名。
+docs/design-system.md	86	J	4px 栅格，4–8 紧密/8–12 行内/24–32 块间，外边距与文本预算同步	视觉指导保留，公共 token 数值可校验。
+docs/design-system.md	87	M	row=7、popover=10、两组 2rem 命中/1rem 图标及固定中心	现成常量为权威，注意 :138、:145 专用浮层为 12px。
+docs/design-system.md	88	M	3rem 透明 chrome，左右三按钮顺序，两端锚定，中间空白且无遮线阴影	src/ui/window_chrome.rs 和 :412 操作几何检查。
+docs/design-system.md	88	M	四显隐组合高度与终端顶/PTY 行数一致，只改内容宽度	window chrome plus terminal resize 消费者。
+docs/design-system.md	88	M	产品控件统一缩放，交通灯/Windows 按钮原生尺寸操作	GPUI 模拟加对应原生 OS。
+docs/design-system.md	88	M	空白能标题栏拖动和双击，终端首行不可被盖	真手势按移放，验证实际位置与首行可达。
+docs/design-system.md	89	M	macOS 窗态留灯，占位全屏移除，两端 0.75rem 且同高拖动，退出恢复	运行独立 macOS 产品，Windows 不受该例外影响。
+docs/design-system.md	90	M	标签 30/42，高间距 1/16，16px 头像、11.5px 分支头截断、5px agent 点	假 git/agent 状态真实 layout，对照间距与文本。
+docs/design-system.md	90	M	完整两端间的独立工作区切换行，首字母/名/箭头，无重复过滤输入	tab_sidebar 与 :402。
+docs/design-system.md	94	M	右工具紧凑图文页签，单实例、可关/滚动/拖序，固定 +	真实工具页签宽窄/拖动测试，:105 重述布局。
+docs/design-system.md	94	M	收起隐藏全部页签和 +，仅窗口开关；只允许右侧停靠	工作区布局元数据及可见性检查。
+docs/design-system.md	94	M	每工作区保存打开、顺序、当前、展开；首次信息+折叠；宽偏好全局且暂时窄限	跨工作区、重开及放宽，比较持久状态。
+docs/design-system.md	94	M	关当前先右后左，关非当前不切，最后收起；重开最近或信息	表驱动消费者按实际按钮操作。
+docs/design-system.md	95	M	工具/底部 Git 跟随最后有效终端，文档/菜单/右栏不改	GLOSSARY.md:16-17，保留焦点切换回归。
+docs/design-system.md	95	M	普通打开/切换不抢焦点，显式输入除外，收起关闭恢复合法焦点	真实键鼠入口与有效消失的焦点状态。
+docs/design-system.md	95	M	文件树/名称/内容搜索共用归属根，非 Git 用 cwd，本远一致	组合 Host fixture，对照三个工具结果。
+docs/design-system.md	95	M	无目录/能力显示原因且保持页签，随处搜索范围不变、可打开全工具	缺能力/目录 fake Host，仅能力错误机械注入。
+docs/design-system.md	95	M	关闭只展示，保本次 search/expand/filter/draft，提交草稿按工作树隔离不持久	跨重开、工作树切换和应用重启验证。
+docs/design-system.md	96	M	Git 两入口共用工作树子菜单且保原分隔；新建在顶，目录/分支/分离 HEAD/区分路径	规范指向固定源，菜单消费者双入口比对。
+docs/design-system.md	96	M	选工作树聚焦对应已有 pane 否则 owning Host 根开新终端；旧检出不 cd、不切分支	受控多检出 shell 验证 PID/cwd/HEAD。
+docs/design-system.md	96	M	增删数独开更改，GitHub PR/issue 复用文档窄铺满，关闭恢复源及 dirty	真生产右栏/文档焦点，删除边界另看引用研究。
+docs/design-system.md	97	M	每工作区一个浏览器工具、可滚动页表，打开详情使用文档停靠和窄铺满	src/ui/browser.rs 与 overlay tests。
+docs/design-system.md	97	M	页主机和长标题截断，工具栏地址，关详情保网页并恢复背景内容	浏览器消费者对照关闭和状态持久。
+docs/design-system.md	98	J	固定 Diri 行为参考，Kit 独立移植，不引入专有功能源码	双用途设计审查保留出处。
+docs/design-system.md	98	M	五档动效/固定控件，过渡不逐帧 PTY resize	主题设置枚举和假钟捕获 PTY resize 次数。
+docs/design-system.md	102-103	J	名称优先于分支与数，品牌避免彩墙	视觉审查。
+docs/design-system.md	102-103	M	左分组 22px medium 辅色，右侧分支与增删等宽，chevron 仅折叠	侧栏行和 group 状态 fixture。
+docs/design-system.md	104	M	两栏从 chrome 下缘，左底独立右同内容，分隔 hairline 不跨标题栏	Chrome GPUI 布局测量及透明场景截图。
+docs/design-system.md	105	R	页签外观/定 +/滚动区域与顶栏分离	:94 为行为，:105 留设计与 Diri 指针。
+docs/design-system.md	105	M	预留关闭区不因 hover 变宽，仅更改附真实计数，无旧固定文字标签	对比真实 hover 与工具计数组件树。
+docs/design-system.md	106-108	M	信息页 Session/Ports 两组，28px 标题/行、16px 节距无分线、标签列≥76px、cwd 父路径头截断	生产信息工具布局测试与 docs/workbench-ui.md:19。
+docs/design-system.md	108	M	Ports 顶尾加号和单行空态	对实际端口列表与空夹具。
+docs/design-system.md	109-110	M	监视器 26px 行/14px 逐层缩进、数值右对齐等宽，表头固定及折叠子数	panel_monitor_tests.rs 与 docs/workbench-ui.md:35。
+docs/design-system.md	111	J	文件名主体用侧栏标题色，selected medium、根字重，Git 文件正文/路径次级	视觉与可访问主题审查。
+docs/design-system.md	112-114	M	文件树 28 搜索/7 圆角、26 行/6圆角、目录 chevron 与文件空同宽、尾标及目录 5px 点	生产目录树 fixture，核对状态色与 geometry。
+docs/design-system.md	114	M	ignored 弱色半透明不斜，只有冲突整行突显	文件状态矩阵，注意避免实际文本低于对比要求。
+docs/design-system.md	115-116	M	Git 固定顶区几何、分支菜单保工作树、26 同步可达，分支省略悬停全名	生产 Git panel 窄/宽及长名测试。
+docs/design-system.md	116	M	直接选择分支只操作当前检出，提交框 56px 淡底	受控 Git worktree 真实路由及布局。
+docs/design-system.md	117-118	M	分体提交 26px/6/0.5，唯一可提交实色反中性，无效恢复淡底	Git panel 有效/无效 fixture 与 screenshot。
+docs/design-system.md	119-120	M	组距 16/标题 22/medium/句首大写，数量右对齐；行26/6、字母状态色、文件宽≥40	GPUI Git 几何，结合同一组 L10n。
+docs/design-system.md	121-123	M	目录头截断，History 分线/32 标题/26 行/1 线/7 节点，HEAD 实心胶囊，单 lane 中性，时间右对齐	实际多/单 lane 图例与窄宽渲染。
+docs/design-system.md	124-126	M	设置层级、rail 底和细线、28 搜索/导航/7/8、选中中性、标题带48并用所列分组指标	SettingsWindow 消费者缩放/搜索/选中状态。
+docs/design-system.md	127-130	M	设置行/标签/描述密度与 hover/search 外扩，搜索非强调色	选择布局测量和双语搜索图。
+docs/design-system.md	128-130	M	28 输入/下拉、26 按钮/步进、淡底无描边；开关 bool、下拉单选、滑块连续、步进整数	给真实数据变化断言，保控件职责设计判断。
+docs/design-system.md	131-132	M	设置主操作单一反色，无效淡底；开关滑块强调色	保存主题草稿/连接/安装更新各检查有效态。
+docs/design-system.md	132-133	M	SSH 标题按钮26、搜索28、组标题22、行42、地址副色，表单标签右齐	生产远端设置固定夹具测文本和几何。
+docs/design-system.md	134-135	M	主题卡片淡底无框/展开 selected、同色面板，键帽淡底及 0.5 分线	主题设置与快捷键面板截图。
+docs/design-system.md	136	J	菜单/搜索亮升有限阴影，键盘行突出、普通无色，窄窗滚动	保留到实窗视觉门禁。
+docs/design-system.md	137	R	Kit 0.9.0 PopupMenu 默认 2px/26px/14px 例外	Cargo.toml:382 已 0.12.0，保历史版本取舍，与上游几何重新核对。
+docs/design-system.md	137	J	应用菜单保持既有规格，不复制 Kit 私有实现，Fast Dark Blurred 场景重测	双用途例外边界，保留原生对照要求。
+docs/design-system.md	138-144	M	切换器 760/112/12，top48/body420/footer40，左340/52与状态点，右 preview28/44	GPUI 工作区切换器按实布局检查，细线/键帽/按钮顺序一并保。
+docs/design-system.md	139-144	M	工作区头像26/状态8四态、次行机器路径时间、右标签数、预览18/5点与侧栏同步、选中中性	四链接状态及活跃 agent fixture。
+docs/design-system.md	145-149	M	搜索与切换器共享圆角阴影距顶，矮上移，宽≤600，上下40，行32/8/8/10，分组28与18键帽	真窄/矮窗 geometry 消费；设计数值按共享 token 查。
+docs/design-system.md	146-147	M	用公开 API 保焦点/筛选/清空/键导航，空 esc 由布局算中心	src/ui/search/ 真实输入、列表、恢复行为。
+docs/design-system.md	148-149	M	页脚键位提示、当前行为 selected+medium 非强调色、分组辅助色同列	键盘导航与真实绑定/颜色快照。
+docs/design-system.md	150	M	分屏静止一设备像素 divider，hover/拖1px accent；侧栏纯 hover 不显蓝线	真实 DPI 下采样与手柄 resize。
+docs/design-system.md	150-151	M	文档栏在 chrome 下，文件名/dirty/26px 关闭/细 divider	实际 layout 及 :279 流程。
+docs/design-system.md	152-154	M	文档局部栏 1.625rem，真实行列/问题/wrap/模式/缩进/编码/EOL/语言，ghost/等宽	docs/workbench-ui.md:65 及 editor consumer，界面与全局分别验证。
+docs/design-system.md	155	M	极窄 diff 文本收缩省略，Split/Unified、Dock/Fill、关闭可命中，patch 数据原样	src/ui/diff_overlay.rs:6970-7137 的几何测试线索与实窗。
+docs/design-system.md	156	R	Markdown 默认 Zorite/mdx source-only、独立新建命令	HOST_CAPABILITIES.md:5、:168-171 为权威。
+docs/design-system.md	157	J	#236 参考源码 MIT 固定 SHA，替代 #204 再实现，普通 click 与 caret reveal 采用上游	HOST_CAPABILITIES.md:7、:41 机械对应，保留默认实现迁移原因。
+docs/design-system.md	158	J	文档排版对照上游，工作台外框保持 Lyrel 主题缩放	固定参考同文双窗，实窗层级判断。
+docs/design-system.md	158	M	宽表折行，窄过列最小宽度才表内横滚	HOST_CAPABILITIES.md:116-117 的真实宽表消费者。
+docs/design-system.md	158	M	关 wrap 时底部常显滚条，开 wrap 贴页，普通内容无旧展开	native 文档与 extreme nowrap 同尺寸下区分；例外见 :160。
+docs/design-system.md	159	R	保未编辑字节及表示、权威和 presentation 分离，两个路线 provider 均接入并移除旧/inert	HOST_CAPABILITIES.md:9-56、:168-171 详细连接与测试权威。
+docs/design-system.md	160	J	同源原生 Light/Dark/dock/fill/窄/zoom/连续写和 disclosure 是独立验收层	HOST_CAPABILITIES.md:173 的验收矩阵，旧 #204/#237 不代表 #245。
+docs/design-system.md	160	R	extreme nowrap、bidi 保留、完整 RTL 排除与 #235 not_planned	HOST_CAPABILITIES.md:47-48。
+docs/design-system.md	161-162	M	SFTP 与本地树行同样尺寸，编辑井淡底，进度细条且失败红	src/ui/file_tree/transfers.rs 与两 Host 生产布局。
+docs/design-system.md	163	M	SFTP 确认/转发/SSH 重联用反色中性	真实控制 footer/button role 对照。
+docs/design-system.md	164-169	M	统一 dialog 外壳、圆角/阴影遮罩/112、48/esc，内容边距18/字段14，标签/输入，40页脚右主按钮	ui::dialog 及 SSH/新建 worktree 实窗 geometry 与 L10n。
+docs/design-system.md	168-170	M	主钮反中性、次钮 hover、disabled 淡底不可点，指纹等宽，只有已变更密钥 Override 红色和描边	使用受控 SSH host key 四状态检验确认控件。
+docs/design-system.md	171	M	Toast 中性边，6px 首点表警告/断连，严重级另有文本	结合本文件 :475 的文字要求。
+docs/design-system.md	172-173	M	首页快捷操作 340/28/7、rest 空底、hover 阶、18 键帽	首页真实组件 geometry。
+docs/design-system.md	174	J	ANSI 为内容色，UI 语义保持独立	对照 :3 与 theme。
+docs/design-system.md	175-176	M	ConPTY 光标补偿只绘制，原 VT 状态与后续相对输出保持；整屏 repaint 前流式检查	:283-286 真实隔离 fixture 和 terminal native 消费者。
+docs/design-system.md	177	M	图片预算淘汰保原裁切，在区域渲染双语 L10nKey 提示，muted role	用直接与占位两图夹具淘汰后比 AX 和终端像素。
+docs/design-system.md	178	M	提示无复制/行数/PTY/Toast/交互副作用，主动删除/clear/reset/历史过期不出现	真实端到端 graphics consumer 各类退役路径，原生主题及语言另验。
+docs/design-system.md	179-181	M	U+239B–U+23AD 数学括号按 cell 接续，沿用前景且不改源码/选区/公式布局	terminal 字形坐标及独立可见文字断言。
+docs/design-system.md	181-183	J	历史 Windows omp18.12.6 重放，矩阵间隙 6→0，几何覆盖 1/1.25/1.5/2	保留原生工作负载和结果，macOS/其他字体 DPI 另验。
+docs/design-system.md	184-186	M	PUA 非 Powerline 可借兼容空格，背景/选择/search 命中一致；保护非空/组合/装饰	crates/lyrel-terminal/src/element/text.rs 与 text/segment.rs，逐约束消费者负例。
+docs/design-system.md	186-187	M	primary/fallback 同判据、fallback 保 ink fitting，借位不改 Rio 列、复制、命中、滚动	真实相邻选择搜索及 native DPI 另验。
+docs/design-system.md	188	J	tty7 固定 SHA 为借位语义来源	保留来源与适配决策。
+docs/design-system.md	190-193	R	overhang 输入夹具与 q/s 操作，需隔离 pane/字体对两种路线	scripts/terminal-icon-overhang.mjs 权威，保留测试前提和对照。
+docs/design-system.md	194-197	M	Windows PNG 脚本检默认/同底 overhang 且缺超格 glyph 报失败	scripts/measure-terminal-icon-overhang.ps1 的 VerifyMatching 接口，证据解释仅像素场景。
+docs/design-system.md	196-197	J	另验搜索/选区/滚动/命中/字体 fallback/GPU 原始分辨率，记录平台与 DPI	保留能力边界，不能由量尺代证。
+docs/design-system.md	201-203	M	一条 TerminalElement 绘制/命中管线，TerminalView 独占每 pane grid/字体/focus/连接，绘制模块借用无第二 Entity/cache/锁	crates/lyrel-terminal/src/element/ 与 view 源；生产帧消费者固定原连接和分配预算。
+docs/design-system.md	205-207	M	同 snapshot 解析 cell/选区/搜索/link，锁忙稳态复用旧帧，阻塞只在首帧或不等行列 resize	element/snapshot.rs，以等面积异行列与占锁夹具保护。
+docs/design-system.md	208-211	M	hold 或竞争按旧行列索引，ordered Size 前仅裁切，ESU/期限不提前生效，VT 尺寸未齐等待政策 Wakeup	当前 terminal graph 及 :347 所指生产 red/green，保留 live/held 边界。
+docs/design-system.md	211	M	relink 首 hold 无旧 snapshot 用新 surface 空帧	生产连接替换 fixture 保随机旧尺寸不会泄漏。
+docs/design-system.md	212-213	M	ReadingView 保存 256 字符、偏移、空行和旧几何，1024 候选内择最近，几何 clamp 与 pending 用户滚动	crates/lyrel-terminal/src/reading.rs、reading_consumer_tests.rs；测可见内容锚点和退路。
+docs/design-system.md	214-216	M	resize revision 与 destructive generation 分离，graphic Screen 与 Size 同版后原子捕获	VT/graphics 同 guard 加受控晚到 Screen，对照文字与图片同步。
+docs/design-system.md	216	M	pending 复用 committed picture，多个 resize 只发布最新目标	两轮 resize 竞态及中间尺寸消费者。
+docs/design-system.md	217-218	M	FrameFacts 统一绘制模式/selection/caret/prompt，先有效事实，同 guard 应用滚轮位置	terminal view 与 scrollbar 消费者。
+docs/design-system.md	218-220	M	render 不等 PTY，锁忙多路 process 共 wait，grid 可用通知单 pane 重绘，隐藏不唤醒	真实锁竞争 seam，捕获 notify_output 次数及隐藏状态。
+docs/design-system.md	221	M	同尺寸实际校正后重绘一帧，尺寸/metrics 匹配不重发 resize	核验事实和几何并拦截 resize 请求计数。
+docs/design-system.md	222-223	M	shell handoff 的所有权、settle/flush 与 writer enqueue 共实时 guard，按键/鼠标/prompt 读取实时状态	生产输入竞争测试，缓存模式与实际状态设相反值。
+docs/design-system.md	224-226	M	held 复制按 committed，Tab 只压 stop 前填空，内部空行与 soft-wrap 保留，尾空/全空不加换行，行选择保一个	用显式可见字面量与正常 Rio copy 双核对。
+docs/design-system.md	227-229	J	旧 Rio 0.5.28–30 LeadingSpacer normal copy 读前行首字符的已知例外	保留历史上游行为边界，held 不掺未选 wide base 或前行。
+docs/design-system.md	230-231	M	ParseBridge 同 mutex/guard 记录 HTS/TBC/RIS 和 resize stops，不克隆整表/新增解析器	element/snapshot.rs、终端普通与 committed copy fixture。
+docs/design-system.md	232	M	presented 拖选无需 live grid 锁，live selection 才取	持真实锁模拟拖选完成和结果。
+docs/design-system.md	233-234	M	ANSI/truecolor/主题/dim 由 colors.rs，解析 style 仅 snapshot 内缓存	主题/调色板变化的可见重画。
+docs/design-system.md	235-236	M	text/segment/powerline 处理 cluster、宽/组合/fallback/分隔，不变单元格列	native 字形和 :184 的借位约束。
+docs/design-system.md	237-238	M	decorations 绘制选择/搜索/背景/下划线/caret/preedit，借用同 buffer，无额外逐帧 clone/alloc/lock	crates/lyrel-terminal/src/element/ 源和稳定帧微测。
+docs/design-system.md	240-242	M	image store 保 claim/register/atlas/clip，绘序保低层/背景/负 z/字/非负 z/caret/IME/bell	相互覆盖 graphics fixtures 验可见层级。
+docs/design-system.md	243-246	M	ReadingView 捕获同语义行和图切片，借 lease、按行裁切与 origin 重投影，保小数 sliver	reading_consumer_tests.rs 和 reading_lifecycle_consumer_tests.rs。
+docs/design-system.md	247-250	M	erase/ID 重传/删除不改冻结行，仅保 viewport/sliver/链接上下文/选区，退役后释放 lease 及 atlas	多行图 ID 重用、scrollback 淘汰、退回 live 的生产竞争回归。
+docs/design-system.md	251-252	M	选择/绘制/跨视口复制共绝对语义行与 Tab stops，禁止再复制 styled cells	reading 消费者及可见复制字节。
+docs/design-system.md	252-255	M	链接能读冻结前缀，search 用绝对 origin 覆盖 live，identity 不匹配不画	retained history 随后台 offset 和淘汰移动的 fixture。
+docs/design-system.md	254-255	M	视口移动复用匹配，仅 query/集合变重扫且 regex 不占 grid guard	用搜索重扫描计数及 parser 并发 fixture。
+docs/design-system.md	255-256	M	冻结历史按当前主题重解析且不显示 live caret/IME	reading 主题和光标消费者。
+docs/design-system.md	256-258	M	新行在单 store transaction 批量裁图，直接 placement 遍历一次，长期冻结与 synchronized lease 分离	受控多行图片 store 次数及 teardown 场景。
+docs/design-system.md	260-261	R	绘制测试按职责分组，小 fixture test_support.rs，真实 terminal/graphics 保原窗口 seam	crates/lyrel-terminal/src/element/test_support.rs 与 consumer tests 为权威。
+docs/design-system.md	263-264	J	职责迁移后分别留自动与隔离实窗 Unicode/选择/图/resize/输出/锁忙证据	按需验收，不挪历史证据。
+docs/design-system.md	269	R	0.8.0 框架组件 macOS 精确滚动弹、普通轮不弹	Cargo.toml:382 已为 0.12.0，维护版本史；查当前上游与系统触控板实测。
+docs/design-system.md	269	J	自绘侧栏树 Git 不为统一弹性重写	保留取舍和当前职责。
+docs/design-system.md	271	M	嵌套输入/编辑器 edge 捕获，放得下与单行垂直可外传	内外 scroll consumer 两种输入源及各边缘 fixture。
+docs/design-system.md	271	M	scroll_bounce 只关弹性，不改父接管；水平 strip 轮边界另验	查官方版本页和当前原生行为，避免全局拦截。
+docs/design-system.md	275-277	R	ui:: 是原选择器，涵盖主题/交互状态合同，真实界面仍各场景检查	当前源码拆分 ui-base/terminal/workbench，按开发 skill 及 selector；保留最小自动/原生分层。
+docs/design-system.md	279	M	生产文档列/内容/实际输入三框铺满且不越右，resize/font/5 scale 测量	document_column::gpui_tests 与实窗不同 scale 单独留证。
+docs/design-system.md	279	M	Dock/Fill、Split/Unified 垂直中心/dirty/focus/patch 不掉，窄后放宽复原	走真实控件往返且观测未保存字节与 patch。
+docs/design-system.md	279	J	Windows/macOS 原生控件、全屏与真 DPI 分开验	GPUI scale 不代表原生，保留双用途核验。
+docs/design-system.md	281	J	0.8.0 历史 Windows Unicode 保存/长文/实际 LSP/MultiLine/主题/布局实窗范围	以固定候选历史存档，macOS 触控板/动量/焦点和中文 IME 留缺口。
+docs/design-system.md	283-286	J	Windows omp18.12.4 askDialog、恢复历史、GUI/daemon 重启及 ConPTY 三相邻帧证据	保留确定性 fixture、原生扩展和未调用模型的历史边界，不能推广到真实模型/macOS/SSH。
+docs/design-system.md	290	J	#168/#172 随合并关闭且接受实现，#167 承接 macOS	保留人用收尾决策与 blocked/unverified 状态。
+docs/design-system.md	291	J	#172 原始证据在验收机外部目录	证据短路径仍用于追溯，交接记录包含工作区外定位，无原始文件时标未复核。
+docs/design-system.md	297	J	baseline 069eade7 与 Kit/Pre/Rio 版本	人用历史身份，锁摘要在 :299。
+docs/design-system.md	298	J	最终 ead83a2 Kit 0.9.0、Fast 0.1.13、transport/Rio 正式来源	人用候选身份，保源码与依赖组合证据；当前锁另查。
+docs/design-system.md	299-300	M	两个历史锁 SHA	若获得 baseline-Cargo.lock 与 candidate 同 SHA 产物可机械复算。
+docs/design-system.md	301-302	M	两个历史 GUI 可执行字节数和 SHA	审阅固定 .exe 和 identity json 可复算。
+docs/design-system.md	303	J	历史机器/CPU/GPU/驱动/内存/工具版本	保留测量环境，不能推广到主机差异。
+docs/design-system.md	304	J	历史显示/缩放/字体/Release/AX/空闲测试条件	保留测量条件与实验控制。
+docs/design-system.md	306-307	J	候选包含 Explorer 隔离和 SSH 补丁，旧候选/取消运行不是最终证据	固定 SHA 和候选 lineage，保留人工接受边界。
+docs/design-system.md	308	J	Linux headless/SSH 和 musl 分别 source SHA，GUI-only 源码等同性仅为比较	保留跨平台证据范围。
+docs/design-system.md	310	J	隔离生产 GUI 关闭安装 PATH 和自动更新，重定向配置且无用户账户变更	保留历史授权和自有数据前提，也适合作为按需实窗指南。
+docs/design-system.md	311	M	历史 Explorer registry 两键及子树与 LastWriteFileTime 同哈希，仅只读比较	native-registry-isolation-comparison.json，源码不替代原始观测。
+docs/design-system.md	311	M	用户 PATH 原始类型和值哈希相同	native-user-path-comparison.json，应保持脱敏。
+docs/design-system.md	315-321	J	ead83a2 的三条历史命令、清 wrapper、核 ConPTY、无覆盖 crt-static	保留当时验收可复查，不当当前命令规范。
+docs/design-system.md	323	M	历史三项退出零，5166 passed/56 ignored 与 26 CLI、updater 已计数	reviewed-final-windows-test-summary.json 与原始 log 可重算，helper 不重复。
+docs/design-system.md	324	J	ignored 与 Unix gated 零项不计通过，warnings 留原始	按需验证的真实性边界。
+docs/design-system.md	325	M	复合耗时 1470.66s，非纯 Release 时间	历史聚合时间证据与同条件测量。
+docs/design-system.md	327-328	M	历史 Windows bundle/verifier/CRT 三脚本通过，版本/架构/分发文件及 ConPTY 独立检查	reviewed-windows-package.log 与 package-reviewed-stage-identity.json。
+docs/design-system.md	328	J	未运行安装器、系统注册、签名或发布	人用产物验收限制保留。
+docs/design-system.md	329	M	历史 ZIP 和 setup.exe 各字节数及 SHA，本地未发布	对原归档可机械验，发布仍另依授权。
+docs/design-system.md	331	M	musl 固定 source、真实 zigbuild/SIMD、assert-static、时间/大小/SHA	reviewed-musl-build-identity.json 的 raw，保 GNU/musl 身份及先前异常。
+docs/design-system.md	335	J	Windows 最终候选原生交互的原观察、PNG/AX 与生命周期记录	人用历史证据索引，按 :291 的目录和候选身份逐项复查。
+docs/design-system.md	339	J	Windows 原生 ConPTY Unicode/分片中间/alternate screen 实际恢复	native-reviewed-workflows/observations.json，保历史屏幕证据。
+docs/design-system.md	340	J	真实终端选择搜索 Copy、编辑器 context menu 选复制证据	同观察目录，保持用户动作来源与剪贴板可见字节。
+docs/design-system.md	341	J	Windows held 截屏与 quiet 完成上界约 300ms，150ms 来自生产 Root/reader fixture	同原生与自动两层证据，指标分类不互代。
+docs/design-system.md	342	J	编辑输入/复制/Wrap/搜索/文件保存、Markdown 表/Mermaid/live-source 及 Git unified 原生证据	PNG 与 AX，Unicode 文本非系统 IME 证据。
+docs/design-system.md	343	J	搜索/复制、上下文菜单、未保存确认已有见证	同观察目录，不扩大覆盖率。
+docs/design-system.md	344	J	主题/字号/两栏 resize/折叠/全屏/最大化仅 scale1	保留同场景身份与缺口。
+docs/design-system.md	345	M	GUI 正常退出保同 daemon/Node PTY 及重附	lifecycle.json 可核前后 PID，历史结果保留。
+docs/design-system.md	347	M	等面积/ordered Size/hold/relink/Tab/拖选各经生产 seam red-green	handoff-review168.md 历史索引，当前 selectors 另核。
+docs/design-system.md	348	J	同几何 CLI/GUI 收敛，隐藏 atlas 释放不醒及返回正确像素	两 selector 在最终 log，覆盖实际预期但原生/GPU/物理延迟独立。
+docs/design-system.md	350	M	31712d8 Windows→真实 Linux SSH 5 图形+1 lifecycle，含 nested，无 skip	windows-ssh-317 日志与 result.json 分别按 source。
+docs/design-system.md	352	J	最终 GUI 远程工作台 host key pin、同进程身份、双色图重连、文件树与中文 Markdown 读	native-reviewed-ssh 证据保留。
+docs/design-system.md	353	J	远端实际编辑只收到部分文字，焦点/保存未确认	保留失败与工具边界，不归因为产品缺陷，无写入通过。
+docs/design-system.md	357-358	J	ead83a2 16px checker 和纯黑白控制、真实 Light/Dark	保留原生实验设置和 manifest。
+docs/design-system.md	360	M	opaque 三 ROI 差0、0.88 Off 三 ROI 30/31/30，RGB 与旧版相同	captures/checker stats，并关联 :52 的 85% 历史误认。
+docs/design-system.md	361	M	96×96 ROI Off 两主题 15.5、Blur≈0.302786，往返 Off 均值方差恢复	原始 PNG/manifest 可重算，Mica/Acrylic 均匀不能证明 blur。
+docs/design-system.md	362	J	名为 dark 的初五为 Light，verified-dark 5–9 才 Dark，退出码/复原设置记录	保留按原始 manifest 验主题，避免文件名假阳性。
+docs/design-system.md	364-365	J	材质证据只知 scale1/已测主题，DPI/激活/任意对比/macOS 和清理未覆盖	保留验收缺口与父会话边界。
+docs/design-system.md	369-370	J	三轮 40s load/20s idle 样本，显示验证与旧 baseline 非交错采样	保存 cohort、独立性、旧基线不重启的安全理由。
+docs/design-system.md	374	M	历史 producer drain 116.7022→118.5506ms，样本 5/15	同条件结果 JSON 重算中位与区间。
+docs/design-system.md	375	M	历史 redraw workload 4843.6184→4852.0646ms，样本 5/15	同条件结果 JSON 重算。
+docs/design-system.md	376	M	历史 cold working set 147705856→152086528 bytes，3/3	同条件结果 JSON 重算。
+docs/design-system.md	377	M	历史 cold private 140646400→137811968 bytes，3/3	同条件结果 JSON 重算。
+docs/design-system.md	378	M	历史 load working set 180166656→185876480 bytes，1/3 cohort	保留少基线局限。
+docs/design-system.md	379	M	历史 load private 175075328→172591104 bytes，1/3 cohort	保留少基线局限。
+docs/design-system.md	380	M	历史 load CPU 0.091638→0.092809 CPU 秒/墙钟秒，1/3 cohort	保留少基线局限。
+docs/design-system.md	381	M	历史 idle CPU 0.017006→0.013913，同指标 3/3	比绝对用量，并保原始 spread。
+docs/design-system.md	383-384	J	已测中位退化不超 5%，保全部 spread 和 idle 绝对量；load 基线无法同强度判噪声	人用统计解释，原始数据可复算。
+docs/design-system.md	385	J	producer/drain/FPS 与 CPU/GPU/物理输入延迟分离，未测 cache，构建尺寸另报	保留验收指标边界。
+docs/design-system.md	389	J	IME blocked，后台无可靠输入，LSP 未安装，系统 shim 不能代表实例	历史未测保留，实窗设备提前核实前提。
+docs/design-system.md	390	J	旧后台快捷键误投与 takeover 焦点未证，实际菜单选择 Copy 有证	保留工具限制、恢复记录和原生验收缺口。
+docs/design-system.md	391	J	多 DPI/材质激活/任意背景/弹层焦点/物理延迟/安装注册发布未验证	人用关单边界保留。
+docs/design-system.md	392	J	macOS #167 与 Linux #173 独立，正确性回归不以百分比豁免	保留既有影响判断及专门验收入口。
+docs/design-system.md	397-398	M	App::render 保窗口命令/设置/认证/切换搜索，render_work_area 唯一组合内容和 drop	src/ui/app.rs 生产入口以及 tab/tests_pane_chrome.rs。
+docs/design-system.md	399-400	M	状态栏与工作区是布局兄弟，内容 flex 单独裁切，不在 tab 导航扣高度	src/ui/status_bar.rs 和停放 ref 验内容上下边与命中。
+docs/design-system.md	402	R	透明 chrome 归 window_chrome.rs，与侧栏宽闭无关，品牌常见	:88 几何约束，源为实现权威。
+docs/design-system.md	402	M	tab_sidebar 单个左导航，tab_strip 只共享渲染/菜单，无横向标签	config migration 和实际窄滑条消费者。
+docs/design-system.md	403	M	横向模式、ToggleTabSidebar、hover 隐 chrome 退役，迁移保其他偏好	快照升级测试精确比较旧键删除与其余值。
+docs/design-system.md	404	M	右页签低于标题栏，macOS 窗态保灯 Win/mac 全屏同高无失效控件，Fill 不遮窗控	src/ui/window_chrome.rs、document_column 实窗/测试。
+docs/design-system.md	406	M	WindowChrome 只收 ChromeCommand/显隐/可分屏/新建实体，不读写整个 App	app.rs 挂载与 window_chrome.rs 依赖图，行为回归优先。
+docs/design-system.md	406	M	新标签菜单由导航所有，工作台处理命令与最终焦点	真点击新建和 toggle 后恢复合适终端。
+docs/design-system.md	408	M	高度/中心/tile/品牌/交通灯/原生可见共用 window_chrome，消费者不经 app/tab_strip 重导	对七类实际标题挂载逐个测几何，查模块依赖。
+docs/design-system.md	410	M	armed 私有稳定 keyed state 重绘保持，按下不拖，首次移动一次，松开或外按清除	window_chrome 的拖动测试组。
+docs/design-system.md	410	M	resize 手柄/按钮阻挡标题栏拖命中	:414 完整手势，实际原生单独验。
+docs/design-system.md	412	R	window_chrome 三类消费者覆盖缩放/全屏/重绘后拖/松开和 resize	src/ui/window_chrome.rs 与 test fixture 为可执行权威，职责迁移后实窗独立记录。
+docs/design-system.md	414	M	标题按钮按下及命中均阻断 TitleBar，微移动后释放仍执行，空白可拖动	真按钮按移放，验证实际命令和窗口不移动，不能用直接 action 代证。
+docs/design-system.md	416	J	Windows 历史原生体检含四种侧栏、窄/放大/主题、透明/全屏分屏、折叠行数和微拖	透明捕捉只布局结论，合成证据走 :58。
+docs/design-system.md	418	J	macOS 历史原生样本限默认字号/浅色，四状态/全屏/灯/分屏/搜索微拖	GPUI 760/1440 和 16/20 是自动范围，深色/透明与其他界面仍各验。
+docs/design-system.md	420	M	Dock 只挂一内容，Fill 保叠层，复用 Entity/连接/focus 不新建会话	production 文档与 pane 生命周期组合消费者。
+docs/design-system.md	420	M	搜索关闭还原原终端/文档，文档/面板关闭仍走本动作返焦	实际 focus 变化和交替关闭。
+docs/design-system.md	422-424	M	src/ui/search catalog 构建动作/终端/文件/会话，history 所有 Host 缓存/去重/排序/匹配	对 catalog 的输入差异和按 Host 历史 fixture 取实际结果。
+docs/design-system.md	425-427	M	SearchState 持有视图/订阅/先前焦点，关闭替换换工作区先退休旧视图，迟到不能导航/关新	watch 一个旧 view 保持引用并在新 view 后完成。
+docs/design-system.md	427	M	App 只执行语义事件与主题/符号预览焦点交接，无重复 bridge	搜索与设置两个 lifecycle case。
+docs/design-system.md	428-430	M	键盘回原终端/文档，指针回打开前控件包括 toolbar	按两入口真实打开/选/dismiss/focus，原生记录由集成单独保存。
+docs/design-system.md	432-433	M	SettingsWindow 持输入/草稿/录制/订阅/任务，工作台无这些可变状态	src/ui/settings 与 settings_bridge.rs，测试关闭重开。
+docs/design-system.md	434-435	M	settings_bridge 只读按需资料与明确请求，App 管 pane 树/打开/焦点	连接、开文件、重启、配置回调逐个消费者。
+docs/design-system.md	436	M	重开恢复分区和 scroll，草稿先确认，延迟任务不能改新会话	双窗口句柄和在途设置 fixture。
+docs/design-system.md	438	R	全局状态栏 1.625rem 描述已旧，当前 2rem	docs/workbench-ui.md:65 与 crates/lyrel-ui-base/src/display.rs:16，保局部栏 1.625rem，迁移历史归档。
+docs/design-system.md	438	M	左设置图标开独立窗口，主机入口开切换器	status_bar.rs 真实按钮消费者。
+docs/design-system.md	439	R	旧全局 Git 细竖线分隔	docs/workbench-ui.md:66 的药丸分组及实际 status_bar.rs:354-514，旧样式归档。
+docs/design-system.md	439	M	检出与分支及根 hover，增删独点、有正负和色，路径复制保持远端原格式	状态栏内容与 Clipboard/AX fixture。
+docs/design-system.md	439	M	Git 依 context pane，Agent 依真实会话	GLOSSARY.md:16-17 与 docs/workbench-ui.md:67-68。
+docs/design-system.md	440	M	时钟本机每分更新独立实体，不使终端重绘，中区不显示切换创建事件	fake clock pulse 和实际终端重绘计数。
+docs/design-system.md	441	M	长路径分支收缩，固定操作保留	docs/workbench-ui.md:67 用窄窗实际命中。
+docs/design-system.md	443-445	M	CPU/MEM 为所属整机，daemon Host 采样，CPU 归一 0–100%、物理 RAM 不含 swap，提示主机和 GiB	src/ui/host_metrics.rs 与 host_metrics_tests.rs；位置由 workbench-ui 定义。
+docs/design-system.md	446	M	首轮 CPU 等待，断/不可用/失败保持占位与文本	host_metrics_tests.rs 的主机进度。
+docs/design-system.md	447	M	RemoteHost/control 访问同远端采样，不调用本机路径/指标	host_metrics_tests.rs:990。
+docs/design-system.md	448-450	M	HostId 共享，daemon 身份改变拒旧，同 daemon 重连可留成功，旧错误不得盖新；各连接态分开	host_metrics_tests.rs:1071 与不同 Host fixture。
+docs/design-system.md	452	M	daemon 需求共享、至多每秒，闲十秒后 CPU 重新基线	假钟及 daemon 请求计数。
+docs/design-system.md	453	M	HostOps pool 做系统/IPC，GUI 多窗口每 Host 独立实体，最后终端离开停轮询	多窗口两 Host 控制采样次数。
+docs/design-system.md	454	M	指标跟前景 workflow，不被 PiP 或其他焦点冒充 Host	host_metrics_tests.rs:412、:990。
+docs/design-system.md	455	R	CONTROL_VERSION=18 与四类历史新消息	crates/lyrel-protocol/src/daemon/control.rs:131 当前 32，独立版本策略见 ADR 0006。
+docs/design-system.md	456	J	采样具 Windows/macOS/Linux server，编译与真实读值/实窗分别记录	保留平台矩阵。
+docs/design-system.md	458	M	pane 手柄 2.25rem 叠在内容，不给终端顶部永久空隙	tab/tests_pane_chrome.rs 生产几何。
+docs/design-system.md	459-460	M	静止藏，hover/焦点/菜单展开可见，标准控件可导航关，shell Tab 不被抢	窄 GPUI 真实焦点与 shell input。
+docs/design-system.md	462-464	M	前景终端/文档驱动状态，Diff 用自身 Host/path，不借被盖行列，临时焦点保上下文	status_bar 与实际 editor/diff 生产组合。
+docs/design-system.md	465-466	M	当前 buffer、owning Host 保存，远端原路径；go-to Escape 与各文档状态动作还焦点	Markdown native focused_consumers_and_layout 和普通 Code 操作。
+docs/design-system.md	467	R	局部栏紧贴全局上方、窄可滚且两者项目分开	:152-154、docs/workbench-ui.md:65、:58 指指标现置顶，不沿用本段旧列举。
+docs/design-system.md	471-472	M	最右铃铛共用本地通知，主窗口和独立设置四级统一 notify_app	src/ui/notification_history.rs 与 src/ui/settings/notification_matrix_tests.rs。
+docs/design-system.md	473	M	Toast 可重试/关闭，右下上叠栏高+8，不盖控件，源含时间级别与位置	crates/lyrel-ui-base/src/presentation.rs:171 与真实截图。
+docs/design-system.md	474-475	M	活跃来源可跳，停放只预览无输入/布局变化，消失禁跳保历史，严重有文案	受控 pane 删除/停放及点击。
+docs/design-system.md	477	M	最新 500 条本地入 notifications.json 保存 unread	notification_history 的持久化及容量 fixture。
+docs/design-system.md	478-480	M	打开标已读多窗同步，虚拟列表缩放，Esc/外点返焦；GUI 关闭不补事件	本地两窗及重新启动消费者，无远程持久层。
+docs/design-system.md	482	M	清空一次清各窗和未读，无确认/成功 Toast	测可见状态、历史记录、无新增通知。
+docs/design-system.md	483-484	M	单 writer 顺序 clear、append、已读、补源，旧完成不回写，退出 drain	控制 writer 延迟，验证先清后新真实通知与旧记录淘汰。
+docs/design-system.md	488	J	#23 Windows 原生样例验证，#22 生产另验	保人用 provenance 和集成条件。
+docs/design-system.md	489-491	M	整卡 Latin/CJK 原生 SVG 变换、每 sprite 层、逆变换命中及同裁在状态栏上	src/ui/tab/tests_parking.rs 与真实 CJK 截图。
+docs/design-system.md	493-494	J	用户批准只大选中预览为 120×112 rem 设计单位，静堆/扇/单牌抬升/翻面保原	保留人用设计/HTML 历史理由。
+docs/design-system.md	495	M	暖交互色独立于 warning，恢复按钮用配对主色	主题 token 和实际状态快照。
+docs/design-system.md	496	M	reduce motion 默认继承平台，不用 false 覆盖	fake preference 与 OS 设置真实启动各验证。
+docs/design-system.md	498-500	R	整窗材质与 tint 边界重述	:50-58 为现行规范，历史 Windows 场景留档。
+docs/design-system.md	499-500	J	#22/#23 特定获豁免 macOS gate，渲染/焦点/Spaces/Retina/IME 保未验证	仅该票批准边界，保留人用记录。
+docs/design-system.md	504-506	M	PiP presentation 与原树分离、无 PaneClose，原唯一 TerminalView/PTY，单 pane 可留空	src/ui/tab/tests_pip.rs 生产 action 与生命周期。
+docs/design-system.md	508-511	M	默认右下，真实标题/停放/还原，可拖顶和 resize 右下，不劫焦点，clip 在内容，至少20×12rem 且受实际区约束	tests_pip_geometry.rs、pip_geometry.rs、tests_pip_native.rs。
+docs/design-system.md	510-511	M	随侧栏/窗口/zoom 重新解析不落盘裁切像素，按钮只改目标	跨两尺寸与两个状态项对照。
+docs/design-system.md	513-516	M	每 tab 一 PiP、替换先 restore，持久 sibling/轴/比例/侧和归一化几何	tests_pip.rs、tests_pip_remote.rs 与 client 不同窗口测量。
+docs/design-system.md	515-516	M	restore 保后来布局，sibling 失效就旁放/空填，replay 保身份及原 SSH view	tests_pip_remote.rs，真实 SSH 另验。
+docs/design-system.md	518-519	M	menu/search/key 动作同源，Tab 可达手柄，方向调整、Enter/Esc 返焦	tests_pip_menu.rs 与原生操作。
+docs/design-system.md	519-521	M	手势仅 client，释放才 daemon 持久，远端不盖进行中或抢焦点，换 tab 取消	tests_pip_remote.rs 的实时竞争窗口，实窗另保实际输入/选择/滚动。
+docs/design-system.md	523-526	M	远程工作区里的本机 SSH 仍本地 daemon 拥有，ScopedPane 与 RemoteRef 持久组合且同号不冲突	tests_pip_remote.rs 及 daemon 两主机拥有者 fixture。
+docs/design-system.md	526	M	同机重开挂同会话，另一机无本地进程不能伪附着	跨客户端实际 attach/identity 观测。
+docs/design-system.md	527	M	带身份 semantic replay；旧快照保持新分屏/呈现，显式关闭与跨标签移动分离	tests_pip_remote.rs 竞争与重建。
+docs/design-system.md	528-529	M	显式关闭杀无主会话，重排/接管不杀，单本地 pane 关闭三投影原子保另 owner 同号	用受控两进程和 daemon 持久状态验证。
+docs/design-system.md	530	M	旧版本不能复活、夺转移 pane，断线/缺 view/已退出记录非关闭	以晚到操作矩阵核对生命周期。
+docs/design-system.md	531	M	缺 view 为 attach-only 等待，保 ID/owner，失败可重试无新 shell，晚到只断自身	tests_pip_remote.rs，检查流程真实 PID/argv。
+docs/design-system.md	535-538	M	停放保每 pane 原分屏关系/树/会话，PiP 恢复 tiled，选定恢复不回滚其他布局，缺 sibling fallback	tests_parking.rs 真实 action fixture。
+docs/design-system.md	540-541	M	三入口同 Action，全停有卡、标签、新建入口但不自动壳，预览无终端实体/输入	tests_parking.rs 生产窗口和 daemon 会话数。
+docs/design-system.md	542-543	M	树内已退可恢复看，显式关删记录，旧请求不复活，CLI 按原 ID 能发现/输入/捕获	生命周期 fixture 结合 PID/CLI 输出。
+docs/design-system.md	545-549	M	牌堆静态→hover 扇形→目标抬升拉直→翻 120×112，真标题路径状态及 Restore	生产动作和真实 CJK、缩放。
+docs/design-system.md	547-549	M	Latin/CJK mask + matrix 同时变外壳文字背面，独立 layer 和统一 viewport、用暖 role	src/ui/tab/tests_parking.rs 与不同主题实窗。
+docs/design-system.md	551-552	M	箭头/Home/End/Enter/Esc 可选预览恢复，无 hover，Esc/外点归焦	键盘、鼠标两入口消费者。
+docs/design-system.md	552-553	M	另一客户端不接 hover/预览/键选/动画，换 tab 清瞬态	跨端重放只含 durable 状态。
+docs/design-system.md	553	M	减动态到同终态，正常动画中断反向/静止不求帧	假钟与帧请求计数。
+docs/design-system.md	554	M	卡片预览和恢复是稳定 pane 身份的原生按钮，辅助技术可直接激活	AX role 与重叠情况下按目标实际执行。
+docs/design-system.md	555-556	M	隐终端仍解析但不显示不逐包 wake，无总停放数量上限	受控后台输出及多 pane 消费者。
+docs/design-system.md	557	M	后序迭代线性节点，避免可见查询反复遍历及深栈	深层隐藏树 stress 小模型与可视内容；保程式检查与实窗分别记录。
+docs/design-system.md	559-561	M	平铺最后窗格/缩放或 PiP 两种移动 grip 启动即显示内容顶部半圆 Park，初始可无停放及远指针	tests_parking.rs 各手柄真实输入。
+docs/design-system.md	561-564	M	半圆 360×104 rem 向下，窄裁弧不改胶囊，viewport 随侧栏/窗口/字号	生产几何/逐点截图。
+docs/design-system.md	564-565	M	半椭圆真实命中，空角/状态栏不接，入内轮廓加强	GPUI target 真实几何及边界点。
+docs/design-system.md	565-568	M	矩形内椭圆外丢弃 move/重排，完全离开才普通落位，caption 屏蔽后复原	tests_parking.rs 真实拖放与原生 caption 切换。
+docs/design-system.md	570-572	M	仅有效左释放走 park_pane，PiP 临时位置丢弃，残留显示和原 tiled 恢复，正常落点照常	同菜单入口比较 daemon 变更与几何。
+docs/design-system.md	572-574	M	Esc、丢键、离窗、失活、换 tab 取消 capture 无新焦点；有效后按原命令选焦点	生产事件矩阵，键盘菜单不会耦合手势。
+docs/design-system.md	576-578	R	窄消费者覆盖最后 pane、非焦点、PiP 两 grip、Escape/外部/边界/放大	tests_parking.rs 为 executable，真实 Shell smoke 独立。
+docs/design-system.md	579-580	M	overflow 由 viewport/rem 与抬牌高度预算决定，保原几何和独立入口，无总上限	tests_parking.rs 20 panes、放大/窄窗。更多… 文案与 :74 明确冲突需选例外。
+docs/design-system.md	581-583	M	虚拟列表只建可见行，token 是 EntityId 而非下标/daemon ID，真实标题路径状态和提示	列表窗口/跨客户端重排消费者。
+docs/design-system.md	585-587	M	内容区内滚动不越状态栏，方向/Home/End/Pg 和 Enter 两段，Escape 顺序返回，放宽返牌堆	tests_parking.rs 与实窗键盘滚动。
+docs/design-system.md	587-589	M	跨客户端重排保 token，删除清旧 preview，换 tab 清状态；稳定布局身份不被 focus trap 覆盖	实际身份和 focus/布局 consumers。
+docs/design-system.md	591-593	J	二十窗格自动夹具覆盖多状态，真实二十 Shell Windows/CJK/缩放另留缺口	保留试验边界及历史未跑陈述。
+docs/design-system.md	596-598	J	app 与 daemon/CLI 消费者覆盖动作、焦点、跨端和原 shell，Windows 原生另做，macOS 特定豁免	保留人用集成验收范围。
+docs/design-system.md	604-605	J	批准 C 弦弧图形为两定稿 SVG 源	docs/brand/lyrel-icon.svg 和 lyrel-mark.svg，保 approved 几何语义。
+docs/design-system.md	606-607	M	彩色三种固定色，单色前景外供，品牌不污染主题/工具色	解析 SVG 并对照 palette，避免宽泛静态字符串误报。
+docs/design-system.md	609-612	R	唯一生成命令及 Python/resvg/pillow 版本和栅格写入策略	scripts/generate-brand-assets.py 为权威，首用网络/Python 前提保留在按需品牌流程。
+docs/design-system.md	616	M	app-icon.svg 彩色定稿供 README、Windows 托盘	按 generator 输出和实际资源引用检验。
+docs/design-system.md	617	M	app-icon.png 1024² 供 macOS 裸二进制 Dock	生成尺寸与原生使用另证。
+docs/design-system.md	618	M	logo.svg/png 旧资源名延用，PNG 1024²	generator 和消费路径。
+docs/design-system.md	619	M	logo@256.png 非 macOS 窗内品牌	验尺寸及 app 实际加载。
+docs/design-system.md	620	M	tray.svg 单色 macOS 系统 template	原生菜单栏状态对照及 SVG 源。
+docs/design-system.md	621	M	favicon.ico 七帧供 EXE 与 Inno	generator、build.rs 与 windows-installer.iss 可检查帧。
+docs/design-system.md	622	M	lyrel.icns 六尺寸供 macOS bundler	bundle-macos.sh 与真实容器可解析。
+docs/design-system.md	623	M	文档站彩色 SVG/ICO 的 favicon/图标	website 构建产物与正式资源一致。
+docs/design-system.md	624	M	站头单色 SVG 亮暗前景各一个	真实渲染与生成文件清单。
+docs/design-system.md	625	M	social-preview 定稿图及底 2560×1280，无其他品牌词/性能宣传	generator 尺寸检查及人审画面。
+docs/design-system.md	627-628	M	bundle lyrel.icns 路径和 plist 的 CFBundleIconFile 一致	包文件及 plist 可机械核对。
+docs/design-system.md	629-630	M	正式派生图跟定稿发布，临时资源不跟，派生由脚本生成	在隔离副本重生成比对跟踪输出，保发布授权。
+docs/design-system.md	632-633	J	品牌评审只留两批准定稿，替换不影响许可或署名，不作商标结论	保留人用权利边界，许可文件单独核对。
+docs/design-system.md	637-640	J	隔离真实 Windows/macOS 观察窗口/应用/任务栏或 Dock/托盘两背景和注意状态，留 scale 和截图	生成或编译不能替代原生视觉。
+docs/design-system.md	642-643	J	Win 实窗/嵌入/安装图标，macOS .app、Finder/Dock、模板各验	各自实际包/原生证据与精确授权边界。
+docs/design-system.md	643-644	M	Linux 只 headless/Remote，无 GUI/AppImage/桌面托盘	.github/workflows/release-build.yml 和安装指南产品矩阵。
+docs/design-system.md	644-645	J	包、签名、公证、安装、注册各平台分记，勿改用户真实注册	人用安全验收和隔离准备保留。
+docs/design-system.md	647-648	J	每个候选分别记录生成、真实窗、包、系统集成，缺证保持未验收	按需验收规则保留。
+docs/workbench-ui.md	3	J	工作台六组场景使用真实窗口对照对应 SVG	双用途验收规范保留。SVG 固定坐标与读数属比例示意，动态值走产品逻辑。
+docs/workbench-ui.md	3	R	缩放配色控件间距键盘遵循 design-system	指针已指向 docs/design-system.md，按工作台变更加载。
+docs/workbench-ui.md	7	M	会话历史布局基准图	docs/images/workbench-session-history.svg 可检查引用及快照。图本身供人审。
+docs/workbench-ui.md	9	M	会话历史独立工具	src/ui/session_history.rs，打开工具与已有其他页签共存。
+docs/workbench-ui.md	9	M	目录行只列一个路径，含标签与下拉，路径表达工作树	生产 AX 子树断言出现次数、顺序及选项。
+docs/workbench-ui.md	9	M	有结果直接展示，诊断只在空状态	注入同 provider 的正常列表及无结果，检查可见区域。
+docs/workbench-ui.md	10	M	紧凑单行依智能体、标题、相对时间排序展示	src/ui/session_history.rs，按 DOM/AX 顺序和宽窗/窄窗对照。
+docs/workbench-ui.md	10	M	最近活动在先，选中行给操作，实际绑定生成提示，行内无重复路径	夹具设相同目录不同时间及自定义键，全量核对行状态。
+docs/workbench-ui.md	11	M	默认 host/cwd，菜单可跟随或选同仓库其他工作树	src/ui/session_history.rs。双主机多目录夹具复用真实菜单。
+docs/workbench-ui.md	11	M	改选只刷新历史列表，选回后重新跟随 cd	遥控自有 shell 同时验证原 cwd 不变和续随事件。
+docs/workbench-ui.md	12	M	五种智能体原生会话可发现	OpenCode、Oh My Pi、pi、Kimi Code、Hermes 以原生目录 fixture 检查。
+docs/workbench-ui.md	12	M	已开会话按四元组判定并跳到原窗格	GLOSSARY.md:25-26 与 src/ui/session_history_resume_tests.rs。检查同原生 ID 的不同存储不碰撞。
+docs/workbench-ui.md	13	M	恢复使用来源主机和目录	session_history_resume_tests.rs 的生产动作路径。分别测试本机与映射/真实 SSH。
+docs/workbench-ui.md	13	M	空闲 Shell 复用，智能体/普通程序/未知空闲则右分屏	session_history_resume_tests.rs:752-915 有 alternate screen 边界，其他分支读取退出/布局。
+docs/workbench-ui.md	13	M	保护原程序与未提交输入	在原 pane 输入未提交标记并运行独立进程，恢复后检查二者仍在。
+docs/workbench-ui.md	17	M	默认 2 分钟、折叠 Lyrel 明细及进程树的 SVG	docs/images/workbench-activity-monitor.svg 与真实状态转换。
+docs/workbench-ui.md	19	M	活动监视器独立工具，信息页只剩会话和端口	src/ui/panel_monitor.rs，两个页签组件树核对。
+docs/workbench-ui.md	20	M	顶部标记当前窗格主机，磁贴按 CPU/内存/GPU、网络/磁盘顺序	src/ui/host_metrics_tests.rs:412 与 panel_monitor_tests.rs，断言宽窗两排。
+docs/workbench-ui.md	20	M	窄窗重排行列且不丢标签或读数	控制 viewport 后观测节点和边界。
+docs/workbench-ui.md	21	M	CPU/GPU 百分比、RAM 已用/总量、网络收发	采样 fixture 在磁贴同时验证单位及值。
+docs/workbench-ui.md	21	M	四趋势共用 2/15/60 分钟选择器，默认 2 分钟	panel_monitor_tests.rs，同次切换检查各图时间范围。
+docs/workbench-ui.md	21	M	顶栏与监视器用同主机样本	host_metrics_tests.rs:412、:990。
+docs/workbench-ui.md	22	M	CPU、RAM 按需约每秒，切换范围不改采样	假钟记录 Host 读取次数与事件，不靠壁钟等待。
+docs/workbench-ui.md	22	M	长窗按段汇总保峰值，内存保存，缺段不填	带时间空洞与高峰的历史序列，切换后验证两状态。
+docs/workbench-ui.md	22	M	无指标显示占位与原因	panel_monitor_tests.rs 与 host_metrics_tests.rs 的能力和连接状态夹具。
+docs/workbench-ui.md	23	M	磁盘显示目录大小/卷总量、扫描目录、最近完成结果	模拟目录切换及晚到完成，核对源目录标签与单位。
+docs/workbench-ui.md	24	M	同排图底对齐，磁盘说明窄窗可折行	用实际 pane geometry 及多宽度截图核对。
+docs/workbench-ui.md	24	J	资源标签保持中性	主题视觉验收，语义 role 可抽查。
+docs/workbench-ui.md	28	M	Lyrel 明细展开 SVG	docs/images/workbench-activity-monitor-lyrel.svg 与生产树实测。
+docs/workbench-ui.md	30	M	Lyrel 折叠摘要位于五磁贴下，标主机及三指标	panel_monitor_tests.rs，fixture 区分桌面和 daemon 与用户任务。
+docs/workbench-ui.md	31	M	展开显示 CPU/RAM/GPU/收发，远端 server 按 Host 单列	远程 Host fixture 及 panel_monitor_tests.rs，验证各 host 不合并。
+docs/workbench-ui.md	31	M	Shell/智能体独立在窗格进程区，无进程读数用占位	同时布置守护进程与用户任务，断言两个区域与不可用项。
+docs/workbench-ui.md	35	M	只收上下文窗格进程，默认折根并显示子数	panel_monitor_tests.rs:995-1580 支持树与进程动作消费。
+docs/workbench-ui.md	35	M	展开缩进，固定表头，PID/CPU/内存右对齐	实际滚动/展开后用 GPUI 几何和实窗核对。
+docs/workbench-ui.md	36	M	名称/PID 筛选临时展开命中祖先，清空恢复	panel_monitor_tests.rs，保存并比对清空前后状态。
+docs/workbench-ui.md	36	M	CPU/RAM 仅在同级排序，刷新按身份保选中	构造分支、顺序突变及 PID 重用 fixture。
+docs/workbench-ui.md	37	M	结束单进程与结束树分别送单目标与完整后代	panel_monitor_tests.rs，受控进程基于 daemon 实际回复。
+docs/workbench-ui.md	37	M	确认列范围，daemon 使用完整进程表，执行前复核身份归属	测筛选隐藏项、改树及 PID 重用，逐项核对确认清单与回执。
+docs/workbench-ui.md	38	M	shell ssh 只显示标注本地，原生 SSH 仅展示采样远端	panel_monitor.rs:1093-2029。验证来源标签与缺少动作，嵌套 SSH 按最外层。
+docs/workbench-ui.md	38	M	无法核验归属的过旧 daemon 与其他来源只读	验证菜单动作缺失并验证后端拒发。
+docs/workbench-ui.md	42	M	单条详情布局 SVG	docs/images/workbench-session-settings.svg，真实设置窗口对照。
+docs/workbench-ui.md	44	M	左列表右详情，默认本机所有目录，换主机重置目录	src/ui/settings/sessions.rs:1-369、:544-1273。
+docs/workbench-ui.md	45	M	按智能体/活动/目录组合，搜索标题或 ID	settings/sessions.rs；组合 fixture 验交集范围。
+docs/workbench-ui.md	45	M	活动五种范围，本机选择器与远端目录浏览入口	时间边界用固定日期，Host 分支进入实际选择器。
+docs/workbench-ui.md	46	M	会话/已隐藏两页，标题开详情，详情显示六字段可复制 ID	src/ui/settings/sessions.rs:1461-2403，用详情与剪贴板可见结果验。
+docs/workbench-ui.md	46	J	阅读会话正文在原生智能体界面	保留产品职责和数据范围。
+docs/workbench-ui.md	48	M	会话多选基准 SVG	docs/images/workbench-session-settings-selection.svg，真实三态与不可删原因。
+docs/workbench-ui.md	50	M	复选框只勾选，标题只详情，三态仅限当前主机/页签/筛选	settings/sessions.rs 生产动作，跨范围选择用 fixture。
+docs/workbench-ui.md	50	M	切主机、页签或筛选清勾选	对每条转换断言集合及三态。
+docs/workbench-ui.md	51	M	右栏多选展示清单、取消及批量操作，隐藏可重新显示	settings/sessions.rs。核对原生文件未改及重新显示现象。
+docs/workbench-ui.md	52	M	不可删计数及逐条原因、可删按钮计数	settings/sessions.rs:773 build_delete_plan，UI 消费者对混合支持/运行状态。
+docs/workbench-ui.md	52	M	删除重新核验来源目标影响和排除理由，仅删除确认项	专用临时存储夹具捕获实际删除目标及竞态后未删除记录。
+docs/workbench-ui.md	56	M	顶栏资源图基准 SVG	docs/images/workbench-titlebar-metrics.svg，位置与真实窗口比较。
+docs/workbench-ui.md	58	M	CPU/RAM/GPU 移到右按钮组左侧，按标签、趋势和值	src/ui/host_metrics_tests.rs:412，检查底栏不重复。
+docs/workbench-ui.md	58	M	CPU/GPU 百分比，RAM 已用容量	聚合采样到顶栏，验证表示与单位。
+docs/workbench-ui.md	59	M	胶囊与右按钮组间距 0.75rem	从实际布局测 16/20 字号下距离。
+docs/workbench-ui.md	60	M	指标随窗格 Host，共用监视器样本，悬停详情，点击打开工具	host_metrics_tests.rs:412、:990、:1071。
+docs/workbench-ui.md	60	M	缺读数显示占位	缺能力/断开及首次 CPU 采样，未用 0 伪造。
+docs/workbench-ui.md	61	M	窄窗先藏趋势，保留数字、拖动区、原生按钮	生产 chrome 几何，Windows/macOS 实窗复核命中。
+docs/workbench-ui.md	61	M	三指标独立可由工具栏设置启停	host_metrics_tests.rs 与真实设置消费者。
+docs/workbench-ui.md	65	M	全局 2rem 与局部 1.625rem 并存，内边距 12px	crates/lyrel-ui-base/src/display.rs:16 和 src/ui/status_bar.rs:354；覆盖 docs/design-system.md:438 的旧 1.625rem 全局描述。
+docs/workbench-ui.md	66	M	主机/路径/检出分支/改动数/程序各自中性药丸，无分隔线	status_bar.rs:354-514，采用产品布局与主题快照。
+docs/workbench-ui.md	66	M	咖啡因、时钟、通知为无底 ghost，时钟等宽	status_bar.rs 状态栏实现，图标及数字样式对照。
+docs/workbench-ui.md	67	M	程序五状态语义点加文字，有名省略前缀	各状态 fixture 核对 L10n 和语义颜色。
+docs/workbench-ui.md	67	M	长路径分支截断，不挤出固定工具，提示距栏 8px	crates/lyrel-ui-base/src/presentation.rs:171；实际窗口窄及缩放检查。
+docs/workbench-ui.md	68	M	Git 改动数打开更改，主机/路径/咖啡因/时钟/通知可开关	真实设置和底栏操作验证。
+docs/workbench-ui.md	72	M	咖啡因三模式 SVG	docs/images/workbench-caffeine.svg。真实测试另含失败状态。
+docs/workbench-ui.md	74	M	点击咖啡杯打开三项菜单，当前勾选，底部显示实际请求状态	src/ui/caffeine_consumer_tests.rs。
+docs/workbench-ui.md	75	M	四状态由实际请求派生，持有填杯用 accent_ink 且 4.5:1	src/ui/caffeine.rs 及 caffeine_consumer_tests.rs，主题对比度与状态测试。
+docs/workbench-ui.md	75	M	关闭或等待用中性描边，等待有点，失败为 danger 描边与失败说明	caffeine_consumer_tests.rs，主题图标与 AX 验证。
+docs/workbench-ui.md	76	M	可访问名同时含模式与实际状态	使用 AX 状态转换核准持有和释放，失败单列。
+docs/workbench-ui.md	77	M	本机/已连接远程智能体工作触发自动，停止或等人释放	caffeine_consumer_tests.rs:601-792，受控状态与 OS 持有证据分离。
+docs/workbench-ui.md	78	M	系统睡眠请求不禁止屏幕熄灭或锁定	运行在自有系统会话，检查电源请求类别及释放实际状态。
+docs/workbench-ui.md	78	M	多窗共享、退出释放、重启关闭	同进程多窗和新进程状态分别验证。
+docs/workbench-ui.md	82	M	工具栏设置基准 SVG	docs/images/workbench-toolbar-settings.svg 与真实控件状态。
+docs/workbench-ui.md	84	M	单设置入口、顶栏/状态栏两分组、左名称右即时开关	逐项核对生产设置窗口及配置立即回写。
+docs/workbench-ui.md	85	M	顶栏三指标顺序和状态栏八组选项，Git 分支和数值共用开关	真实设置及生产状态栏可见性矩阵。
+docs/workbench-ui.md	85	M	工具栏隐藏设置入口后快捷键仍可用	窄消费者关闭入口并发送真实快捷键。
+docs/workbench-ui.md	86	M	隐藏咖啡因立即释放，恢复默认关闭	caffeine_consumer_tests.rs:427。
+docs/workbench-ui.md	90	J	Windows、macOS 与远程工作区分别保留实窗结果	双用途验收保留观察矩阵和 SVG。
+docs/workbench-ui.md	94	R	会话历史验收重述目录及三恢复分支	:11-13 为行为，:94 可作为按需用例安排。
+docs/workbench-ui.md	95	R	监视器验收重述时间、断连、磁盘、明细、树和终止	:19-38 可执行对应，保留实窗检查矩阵。
+docs/workbench-ui.md	96	R	设置验收重述筛选、选择、计数、隐藏和重新核验	:44-52 可执行对应，真删除使用隔离 fixture。
+docs/workbench-ui.md	97	R	资源及顶状态栏验收重述主题、尺寸、同步与控件	:58-68 的消费者外补原生可操作性。
+docs/workbench-ui.md	98	R	咖啡因验收重述四状态、三模式、释放、重新打开	:74-86 的消费者外补透明表面/系统真实请求。
+docs/workbench-ui.md	102	J	Wave Sysinfo 样本数、频率及按连接有界历史为研究对照	人用调研依据，原文固定 v0.14.5 链接。部署行为以产品采样为准。
+docs/workbench-ui.md	103	J	Activity Monitor 采样与 Netdata 长短粒度为取舍对照	人用调研保留 Apple、Netdata 资料。
+docs/workbench-ui.md	104	J	Wave Process Viewer 紧凑资源列与 htop 同级排序提供参考	人用调研及原链接保留。
+docs/workbench-ui.md	105	J	Wake 清理确认与 Magpie 三态框提供参考	人用调研保留固定提交来源。
+docs/workbench-ui.md	106	J	图标参考 Sheprd，模式参考 Orca	人用研究来源与品牌取舍。

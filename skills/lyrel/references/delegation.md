@@ -15,7 +15,7 @@
 <a id="1-a-place-to-work"></a>
 ## 1. 提供工作场所
 
-**需要写入文件的工作智能体必须拥有独立的 git 工作树。** 两个智能体共用一个检出目录，或者智能体使用用户正在编辑的检出目录，都会互相干扰：尚未写完的文件出现在彼此的差异中，构建相互争抢资源，`git status` 也不再具有明确意义。整个并行智能体工具领域最终都采用了同一个方案：一个任务、一个工作树、一个分支。
+写入文件的外部工作智能体使用独立 Git worktree 和分支，避免交叉改动与用户正在编辑的检出目录。
 
 ```bash
 REPO=/path/to/repo
@@ -25,28 +25,19 @@ read -r WS PANE < <(lyrel new --json "$WT" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], "%%%d" % d["pane"])')
 ```
 
-使用 `lyrel new` 而不是 `split`，原因与使用工作树相同，只是层级更高：独立工作区可以避免工作智能体干扰用户的窗口布局。如果只有一个短期运行、且用户希望观察的工作智能体，拆分自己的窗格也没问题；但拆分到三层时，窗口就难以使用了。
-
-只有在工作智能体不会写入文件时，才可以省略工作树：例如研究问题、阅读代码、提供第二意见。对于这些任务，在当前检出目录中使用 `split` 即可。如果用户明确要求工作智能体操作其正在使用的检出目录，应说明风险，然后按要求执行。
+新建独立 Lyrel 工作区可保持用户原来的窗格布局。短时且需要观看的任务可以拆分自有窗格。只读任务可共享检出目录。用户要求共享写入同一检出目录时，先说明互相覆盖的风险并核对在途改动。
 
 <a id="2-handing-over-the-task"></a>
 ## 2. 交付任务
 
-将任务作为参数传给**交互式**命令——绝不要使用 `-p`：
+使用智能体产品已确认的原生交互入口，便于用户观察、接管和追问。查阅[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/#which-agents)确认对应产品的投递方式。管道模式或 `-p` 可能不保留交互界面。投递失败时保留错误和任务内容。
 
-```bash
-TASK="为 src/lexer.rs 中分词器的边界情况添加测试。
-完成后，提交到当前分支，并在提交说明中写明
-做了什么以及验证了什么。不要推送。"
-lyrel send "$PANE" "omp \"$TASK\"" --enter
-```
-
-为什么要使用交互模式：两种模式都会运行一轮后停止，因此区别不在于工作智能体做什么，而在于它工作时其他人能看到什么。交互模式会绘制 TUI，因此窗格会实时显示工作智能体的推理和工具调用；这正是用户观察的内容，也是 `capture --plain` 读回的内容。`-p` 是管道模式：它不绘制任何内容，在这一轮结束前，窗格屏幕始终**空白**——看起来与工作智能体卡死完全一样——而且结束后会话就消失了，无法继续追问。把使用 `-p` 的工作智能体放进窗格，就丢掉了使用窗格的唯一理由。如果你只想得到一个字符串形式的答案，而且不需要任何人观察过程，应使用 `lyrel run` 或你自己的 Bash 工具，而不是窗格。
+在独立窗格里先启动交互入口，确认该入口就绪，再输入任务。投递多行前，用 `lyrel procs "$PANE" --json` 确认 `context.bracketed_paste` 为 `true`。将任务写入本次专用的文件后，用 `lyrel send "$PANE" --stdin --paste < "$TASK_FILE"` 发送。确认任务完整到达输入框后再提交。没有括号粘贴支持时，使用该产品已确认的投递方式。
 
 每个任务提示词都应包含两项内容：
 
-- **交付约定。** “完成后提交到当前分支”能把结果转化为 git 可以完整交付给你的内容——参见[第 5 步](#5-collect-through-git-not-the-screen)。否则，你只能阅读屏幕末尾的 40 行，然后猜测结果。
-- **边界。** “不要推送”“仅在此目录内操作”“删除前先询问”——工作智能体不会继承你的任何上下文，只会收到它的提示词。
+- **交付约定**。约定用 Git 工作树的差异交付。在用户授权提交时，指定当前分支和需要记录的验证，收集该分支的提交。参见[第 5 步](#5-collect-through-git-not-the-screen)。
+- **边界**。传递任务范围、禁止推送、删除权限和验收要求。外部会话需要显式交接。
 
 <a id="3-prove-it-started"></a>
 ## 3. 确认已经启动
@@ -55,11 +46,11 @@ lyrel send "$PANE" "omp \"$TASK\"" --enter
 
 | 故障 | 你看到的现象 | 检查方法 |
 |---|---|---|
-| 新启动的 shell 吞掉了回车 | 命令停留在提示符处，始终没有执行 | `capture --plain \| tail -3`；如果仍停留在提示符处 → `lyrel send "$PANE" --enter` |
-| `lyrel agents` 报告的是过时状态 | 卡在提示符处的窗格仍可能显示 `working` | 以屏幕最后几行为准，而不是状态 |
-| `lyrel procs` 显示 `nothing running` | 看起来像工作智能体已经终止 | 它并没有终止——`procs` 看不到智能体；此处忽略它 |
+| 新 shell 吞掉 Enter | 启动命令仍完整停在提示符 | `lyrel capture "$PANE" --plain --tail 3` 核对后才补按 Enter |
+| `lyrel agents` 状态陈旧 | 列表仍显示旧的 `working` 或 `done` | 对照窗格和本轮产出 |
+| `lyrel procs` 无结果 | 进程树信息不足 | 核对 hook、窗格和本轮产出 |
 
-对任何刚创建的窗格执行首次 `send` 后，都必须进行第一项检查。在这里花三十秒，胜过对一个从未开始工作的智能体执行 `wait`，然后等到 900 秒超时。
+首次向新窗格发送启动命令后，确认命令已经离开 shell 提示符，再等待智能体状态。
 
 <a id="4-wait-and-babysit"></a>
 ## 4. 等待并照看
@@ -77,7 +68,7 @@ lyrel wait "$PANE" --until waiting,done --changed --timeout 1800
 | `waiting` | **已停止，需要你介入**——例如权限提示或提问 |
 | `done` | 已完成本轮任务 |
 | `idle` | 智能体尚未开始一轮任务 |
-| `free` | 没有智能体：前台命令已退出 |
+| `free` | 进程树或提示符等证据表明窗格已回到空闲 shell |
 | `no-agent` | 没有任何组件在此报告状态——可能是普通 shell，也可能是未安装钩子 |
 | `exit` | 窗格已不存在；无论你是否指定此状态，它都会结束所有等待 |
 
@@ -91,85 +82,47 @@ lyrel wait "$PANE" --until waiting,done --changed --timeout 1800
 <a id="the-babysit-loop"></a>
 ### 照看循环
 
-`waiting` 表示工作智能体停下来等待人工介入。在你能够处理时，就由你来回应：
+看到 `waiting` 时先读提示。仅对授权范围内的请求回应。
 
 ```bash
-lyrel capture "$PANE" --plain | tail -20   # 它在询问什么？
-lyrel send "$PANE" --key down --key enter  # 回应菜单或权限提示
-lyrel send "$PANE" '是的，使用现有的测试夹具文件' --enter   # 回答问题
+lyrel capture "$PANE" --plain --tail 20
 ```
 
-然后继续等待。对于任务边界已经涵盖的问题，可以自行回答；任何超出边界的事项——破坏性操作、范围变更、凭据——都应报告给用户，并附上窗格 ID，方便用户亲自查看。无法安全代答时，就由用户接管工作智能体；这种交接是功能，不是失败。
-
-要停止失控的工作智能体，使用 `lyrel send "$PANE" --key C-c`——将 `^C` 作为文本输入，只会发送两个无害字符。
+根据实际界面使用 `lyrel send "$PANE" --key KEY` 或发送已核对的文本。需要破坏性操作、扩大范围或提供凭据时，把窗格 ID 和当前请求交给用户接管。若需要中止自己启动的工作智能体，用 `lyrel send "$PANE" --key C-c`。
 
 `wait` 返回 `0` 表示匹配，`124` 表示超时。遇到退出码 `1`，读取 JSON 的 `status`。`exit` 表示窗格先退出，`unknown` 表示等待空闲时缺少判定证据，原因见 `free_unknown`。
 
 <a id="5-collect-through-git-not-the-screen"></a>
 ## 5. 通过 git 收集成果，而不是屏幕
 
-第 2 步中的交付约定会在这里发挥作用：
+记录派发时的基线提交 SHA，检查当前分支的提交、差异与未提交文件。
 
 ```bash
-git -C "$WT" log --oneline main..HEAD    # 它声称交付了什么
-git -C "$WT" diff main...HEAD            # 实际变更
-git -C "$WT" status --short              # 是否留下未提交的内容
+git -C "$WT" log --oneline "$BASE"..HEAD
+git -C "$WT" diff "$BASE"...HEAD
+git -C "$WT" status --short
 ```
 
-内容完整、不因屏幕宽度而折行，也不会因滚动而丢失——而且在任何一个字节进入用户分支之前，都可以审查。你就是合并的把关点：阅读差异，根据任务需要运行测试，然后合并或报告。
-
-`capture --plain | tail` 用于*诊断*——它卡在哪里、刚刚输出了什么——而不是收集成果。屏幕只是一个 120 列宽的矩形，有用的部分通常早已从顶部滚出。
-
-如果工作智能体已完成却没有提交任何内容，应从屏幕中查明原因；这是屏幕末尾内容成为交付物的唯一情况。
+审查实际差异及对应验证。若工作智能体完成却没有提交，检查工作树是否留下改动。可用画面排查失败原因。只有授权覆盖整合操作时才合并。只读任务按事先约定收结果。
 
 <a id="6-clean-up"></a>
 ## 6. 清理
 
-```bash
-lyrel ws rm "$WS"                          # 挂断工作区内的窗格
-git -C "$REPO" worktree remove "$WT"      # 工作区不干净时会拒绝删除——这是有意的保护
-git -C "$REPO" branch -D agent/parser-tests   # 合并或决定不采用之后执行
-```
+先确认清理获准，且临时窗格中没有用户仍需保留的进程。对本次创建的独立工作区用 `lyrel ws rm "$WS"`，拆分得到的工作窗格用 `lyrel pane close "$PANE"`。
 
-`worktree remove` 拒绝执行，意味着那里还有未提交的工作——作出任何决定之前先查看这些内容，并询问用户，而不是用 `--force` 删除尚未阅读的变更。如果工作智能体是通过 `split` 打开的，则只需执行 `lyrel pane close "$PANE"`。
+用 `git worktree remove "$WT"` 移除干净的工作树。拒绝删除时先检查原因与未提交内容。按授权处理专用分支。删除前确认不会丢失尚未集成的改动。
 
 <a id="running-several-workers"></a>
 ## 运行多个工作智能体
 
-并行分派就是对每个工作智能体执行上述六步——**每个都有独立的工作树和分支**——再加上一个不会被任何单个卡住的工作智能体阻塞的成果收集循环：
+对每个 worker 执行同样的隔离和启动检查，分别记录窗格 ID、工作区、工作树和基线 SHA。用有界的 `lyrel wait --json --until waiting,done --timeout SECS` 轮流检查，避免一个窗格拖住全部收集。按实际结果处理。
 
-```bash
-: > /tmp/agent-workers
-for task in parser lexer codegen; do
-  WT=/tmp/agent-wt/$task
-  git -C "$REPO" worktree add "$WT" -b "agent/$task"
-  read -r WS PANE < <(lyrel new --json "$WT" \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], "%%%d" % d["pane"])')
-  lyrel send "$PANE" "omp \"为 $task 添加测试。完成后提交到当前分支；不要推送。\"" --enter
-  echo "$task $PANE $WT $WS" >> /tmp/agent-workers
-done
-# 开始等待之前，确认每个工作智能体都已启动（第 3 步）
+- `done`：确认本轮产出，收集 Git 证据。
+- `waiting`：读取提示，按授权答复或请用户接管。先核对提示已消失或本轮已有产出，再把该窗格放回检查队列。
+- 超时（124）：检查当前状态及实际进展，稍后再看。持续无进展时诊断并报告用户。
+- 失败（1）：读 JSON 的 `status` 和可选的 `free_unknown`，区分窗格退出和证据不足。
 
-cp /tmp/agent-workers /tmp/agent-pending
-while [ -s /tmp/agent-pending ]; do
-  : > /tmp/agent-still
-  while read -r task PANE WT WS; do
-    lyrel wait "$PANE" --until waiting,done --timeout 120; rc=$?
-    if [ $rc -eq 0 ]; then
-      : # done → 收集成果（第 5 步）；waiting → 照看（第 4 步），然后重新入队
-    elif [ $rc -eq 124 ]; then
-      echo "$task $PANE $WT $WS" >> /tmp/agent-still   # 尚未完成——稍后再来
-    else
-      echo "$task：窗格 $PANE 已不存在" >&2             # 1：已终止；无需重新入队
-    fi
-  done < /tmp/agent-pending
-  mv /tmp/agent-still /tmp/agent-pending
-done
-```
-
-关键就在于每个工作智能体的超时时间要短：如果按顺序对每个工作智能体执行一次长时间的 `wait`，第一个卡住的工作智能体就会让你无法看到后面所有工作智能体的情况。以 120 秒为周期轮询，可以让你不断巡视——收集已完成的成果、回应受阻的工作智能体，并向用户报告连续三轮毫无进展的那个。
-
-这里读取持续状态，因为工作智能体可能已在你轮询其他窗格时完成任务。回应 `waiting` 后，先检查原提示是否已消失，或本轮是否已产生结果，再重新入队。短暂等待 `working --changed` 可能错过已经发生的转换。
+轮流检查时，worker 可能已经完成。读取保留的状态并核对本轮成果。刚回应提示后，短暂等待 `working --changed` 可能错过已经发生的转换。
 
 不要构建这样的协作方式：工作智能体彼此通信，或将各自的分支相互合并。应保持星形拓扑——你分派互不重叠的任务，每个工作智能体交付到自己的分支，所有差异都依次经过你审查。两个工作智能体分支之间涉及多个部分的冲突，由你在合并时解决；这也正是任务一开始就不应重叠的原因。
 
@@ -196,4 +149,4 @@ lyrel send "$PANE" '你的上一轮因 API 错误而中断。请继续，并按�
 <a id="tail-enough-lines-to-see-the-spinner"></a>
 ### 保留足够多的末尾行，以便看到进度动画
 
-TUI 会将输入框固定在屏幕**底部**，因此过短的末尾输出——例如 `tail -5`——无论工作智能体处于空闲状态，还是已经深入编辑了三个文件，显示的都是空白输入框：真正能区分二者的是十几行上方的进度动画或耗时行，而过短的末尾输出会将其截掉。只要问题是“它有没有在做事”，就应使用 `tail -15` 或更多行，并观察进度动画，而不是提示符。“底部看起来像提示符”对于 *shell* 窗格来说是有用证据（第 3 步中的启动检查）；但对于 TUI 窗格，屏幕本来就始终是这个样子。
+用 `lyrel capture "$PANE" --plain --tail 20` 读取输入框上方的状态、进度或错误。TUI 即便正在工作，底部也可能一直显示输入框。启动阶段看到完整命令停在 shell 提示符，才是检查是否吞掉 Enter 的依据。

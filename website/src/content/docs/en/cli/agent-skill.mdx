@@ -18,17 +18,17 @@ npx skills add dlivxpr/lyrel
 
 The source lives in the repository's
 [`skills/lyrel/`](https://github.com/dlivxpr/lyrel/tree/main/skills/lyrel)
-directory: a `SKILL.md` plus two reference documents — the full command table, and the delegation playbook an agent should read before handing work to another agent.
+directory, with `SKILL.md`, an offline command reference, and a delegation guide.
 
 <Aside type="note">
-  This is lyrel's only skill — nothing under **Settings → Integrations** installs a skill for you. The workflow for using the CLI to run *other* agents — creating worker panes, using `lyrel wait`, collecting results — is covered in a separate document.
+  If your version bundles the guide, choose an install target under **Settings → Skills → Lyrel usage guide** or run `lyrel skill setup`. Use `lyrel skill show` to read the bundled guide. Check `lyrel skill --help` for the commands in your binary.
   [Orchestration →](/en/agents/orchestration/)
 </Aside>
 
 <a id="updating-it"></a>
 ## Updating it
 
-`add` does not refresh an already-installed skill — updating has its own command, and the skill's name is `lyrel`:
+Update the bundled guide in Settings or by running `lyrel skill setup` again. If you installed through `npx skills`, use its update commands.
 
 ```bash
 npx skills update lyrel    # update this skill
@@ -58,9 +58,9 @@ For operations that start, finish, and exit, the Bash-style tools an agent alrea
   The panes on this machine carry the user's real work, and some of them have other coding agents in the middle of a task. Any pane the agent did not create is read-only.
 </Aside>
 
-- **Never `send` to a pane you didn't open.** Keystrokes land in whatever is happening there. Check `lyrel agents` first.
+- **Treat panes you did not create as read-only.** `send` and `exec` write into a live session. Check the target with `lyrel agents` first.
 - **Never close a pane, tab, or workspace you didn't create.**
-- **Don't run `server stop` or `server restart` on your own initiative.** Both change server state. Stopping or restarting in place kills the panes the server manages.
+- **Let the user decide when to stop or restart the server.** An in-place restart attempts to preserve sessions when supported. A stop, hard restart, or restart without handoff ends panes.
 - When `doctor` reports the server is unreachable, **never run `lyrel server start` yourself** — starting a server the user didn't ask for changes what their GUI connects to. Tell the user instead.
 - **Clean up what you create.** When a temporary pane has served its purpose, run `lyrel pane close %83`.
 
@@ -73,8 +73,8 @@ The skill steers agents away from scraping screen contents and toward the primit
 # Look at the process tree. Combine with the shell prompt or exit code to decide
 lyrel procs %83 --json
 
-# Get the result, not the picture
-lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
+# Get the exit result from a new PTY. JSON goes to stdout and terminal output to stderr.
+lyrel run --json -- cargo test
 
 # Wait for a status or activity change after the first sample, then verify this round's result
 lyrel wait %3 --until waiting,done --changed --timeout 600

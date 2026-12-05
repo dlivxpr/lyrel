@@ -72,12 +72,10 @@ lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval 
 <a id="waiting-on-a-command-instead-of-an-agent"></a>
 ### 等待命令，而不是智能体
 
-智能体会报告自己何时完成。`cargo test` 不会——因此，对于普通窗格，需要判断的是 shell 前台是否仍有程序在运行，而 `free` 回答的正是这个问题：
+普通命令没有智能体状态钩子。已在交互 shell 中启动命令时，可以等待窗格回到空闲状态。
 
 ```bash
-lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-lyrel wait "$PANE" --until free --changed --timeout 900
-cat /tmp/t.rc /tmp/t.log
+lyrel wait "$PANE" --until free --timeout 900
 ```
 
 检查 `free` 会增加一次轮询请求。只有显式请求 `free`，且该次轮询未读到所列的智能体状态时，Lyrel 才查询窗格是否空闲。
@@ -131,11 +129,7 @@ lyrel agents --json   # 相同信息，采用可解析的格式
 <a id="teaching-an-agent-to-do-this"></a>
 ## 教会智能体执行这些操作
 
-lyrel 不会为此向智能体的技能目录安装任何内容——**设置 → 集成**中的任何开关都不会写入技能，以后也不会。智能体需要了解的内容随仓库提供，以技能的形式由你自行安装：
-
-```bash
-npx skills add dlivxpr/lyrel
-```
+在「设置 → 技能 → Lyrel 使用指南」或通过 `lyrel skill setup` 安装当前版本内置的指南。也可用 `npx skills add dlivxpr/lyrel` 安装仓库发布的技能。
 
 该技能涵盖窗格操作这一部分——窗格在哪里、如何打开窗格、向窗格发送内容、读取窗格内容，以及下文的规则——参见[智能体技能](/cli/agent-skill/)。`wait` 步骤则在本页说明。
 

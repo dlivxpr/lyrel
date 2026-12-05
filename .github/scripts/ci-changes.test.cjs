@@ -378,6 +378,15 @@ test('release build workflow changes select real packaging validation, not unrel
   assert.deepEqual(scopes(repo.classify(event, merge, 'pull_request')), [false, false, false, true]);
 });
 
+test('only Markdown inside a named project skill can lighten a mixed change', () => {
+  const { classify } = require('./ci-changes.cjs');
+  const notes = '.agent/skills/build/references/deep/guide.md';
+  for (const input of ['.agent/policy.md', '.agent/skills/build/input.json', '.agent/skills/build/tool.cjs',
+    '.agent/skills/build/SKILL.md.bak', '.agent/skills/build/helpXmd', '.agent/skills/README.md']) {
+    assert.deepEqual(scopes(classify([notes, 'website/package.json', input])), [true, true, true, false], input);
+  }
+});
+
 for (const [name, files, expected] of [
   ['GUI changes keep both desktop platforms', { 'src/ui/app.rs': 'fn ui() {}' }, [true, false, false, false]],
   ['core integration tests still run on all test platforms', { 'crates/lyrel-core/tests/session.rs': 'fn test() {}' }, [true, true, false, false]],
@@ -391,12 +400,16 @@ for (const [name, files, expected] of [
   ['embedded license changes validate every test platform', { LICENSE: 'license' }, [true, true, false, false]],
   ['lockfile changes rebuild every Rust target', { 'Cargo.lock': '# lock' }, [true, true, true, false]],
   ['CLI manifests can alter workspace resolution and require all Rust targets', { 'crates/lyrel-cli/Cargo.toml': '[package]\nname = "lyrel-cli"' }, [true, true, true, false]],
-  ['unknown and embedded skill inputs are not treated as documentation', { 'skills/example/SKILL.md': '# Skill' }, [true, true, false, false]],
+  ['embedded skill guides are build inputs even when changed with project notes', { 'skills/lyrel/references/commands.md': '# Commands', '.agent/skills/build/SKILL.md': '# Build' }, [true, true, false, false]],
   ['shared binary assertions also validate the release pipeline', { '.github/scripts/assert-static.sh': 'exit 1' }, [true, true, true, true]],
   ['Mach-O assertions validate the standalone server and release packaging', { '.github/scripts/assert-macho.sh': 'exit 1' }, [true, true, true, true]],
   ['standalone macOS server build changes trigger server validation', { '.github/scripts/build-macos-server.sh': 'exit 1' }, [true, true, true, false]],
   ['desktop SDK selection also validates release packaging', { '.github/scripts/select-macos-sdk.sh': 'exit 1' }, [true, true, false, true]],
-  ['agent notes are not build inputs', { '.agent/pr-123.md': '# notes', '.agent/config.json': '{}' }, [false, false, false, false]],
+  ['project skill markdown uses preflight', { '.agent/skills/build/SKILL.md': '# Build', '.agent/skills/build/references/linux.md': '# Linux' }, [false, false, false, false]],
+  ['executable skill resources select both test platforms', { '.agent/skills/build/scripts/check.sh': 'exit 1' }, [true, true, false, false]],
+  ['other agent configuration selects both test platforms', { '.agent/config.json': '{}' }, [true, true, false, false]],
+  ['a sibling of the project skills directory is a build input', { '.agent/skills-next/example/SKILL.md': '# Guide' }, [true, true, false, false]],
+  ['the plural agents directory is a build input', { '.agents/skills/example/SKILL.md': '# Guide' }, [true, true, false, false]],
   ['documentation site content is not a build input', { 'website/astro.config.mjs': 'export default {}', 'website/package-lock.json': '{}', 'website/src/content/docs/guide/index.mdx': '# Guide' }, [false, false, false, false]],
   ['the documentation deployment workflow is not a build input', { '.github/workflows/docs.yml': 'name: Docs' }, [false, false, false, false]],
   ['documentation site changes do not mask Rust code changes', { 'website/src/content/docs/cli/overview.mdx': '# CLI', 'src/ui/app.rs': 'fn ui() {}' }, [true, false, false, false]],

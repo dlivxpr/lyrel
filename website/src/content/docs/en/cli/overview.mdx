@@ -29,9 +29,10 @@ Being inside a pane matters because subcommands that accept a target address (`s
 |---|---|---|
 | `%42` | A pane | **Yes** — a pane keeps the same id for its whole life |
 | `@7` | A tab, numbered in tree order across the whole machine | **No** — the numbering shifts whenever any workspace or tab appears or disappears |
-| `api` · `76698a44` · full UUID | A workspace by name, unique id prefix, or id | Yes |
+| `@<full UUID>` | A tab by ID | Yes |
+| `api` · `76698a44` · full UUID | A workspace by name, unique prefix, or ID | Keep the full ID |
 
-Re-resolve `@N` immediately before using it. Pane and workspace ids are safe to keep.
+Resolve `@N` again immediately before use. Keep full IDs across steps. With `-m`, specify the remote target explicitly.
 
 <a id="two-ways-to-run-something"></a>
 ## Two ways to run something
@@ -45,17 +46,21 @@ lyrel run --cwd /path -- make
 lyrel run --keep -- cargo build   # keeps the pane as a new tab
 ```
 
-This is the closest thing to running the command yourself — except it gets a real PTY (so colors, progress bars, and TUIs all behave) and you can watch it happen in the window.
+`run` waits for the program in a real PTY by default. With `--json`, stdout carries only the result object and terminal output goes to stderr. Pass `--wait=false` to get the pane ID immediately. See the [run reference](/en/cli/reference/#lyrel-run---keep---cwd-dir---ws-workspace----cmd).
 
 <Aside type="note">
   Everything after `--` belongs to the child process: `lyrel run -- cargo test --keep`
   passes `--keep` to cargo, not to lyrel.
 </Aside>
 
+#### Block in an existing shell
+
+Use `lyrel exec %3 --timeout 90 -- cargo test` to keep a pane's working directory and environment and get the command's output and exit code. The target shell needs Lyrel shell integration and must be at its prompt. See the [exec reference](/en/cli/reference/#lyrel-exec-pane---timeout-secs---raw----cmd).
+
 <a id="non-blocking-a-pane-you-talk-to-over-time"></a>
 ### Non-blocking: a pane you talk to over time
 
-This is the way worth preferring. Get a pane, give it work, come back to it later.
+Create a pane of your own when you need to send input and read its screen over time.
 
 ```bash
 PANE=$(lyrel split --v)                    # or --h; prints "%83"
@@ -95,11 +100,7 @@ lyrel capture %83 --plain --tail 5
 `--tail N` keeps the last N lines of the result, counted after `--plain` has resolved wrapping — so there is no piping through `tail(1)` and one less required tool on PATH.
 
 <Aside type="caution">
-  A screen is a rectangle. What scrolled off the top is gone, and the exit code was never on the screen at all. If what you want is the *result* rather than the *picture*, have the shell write the result somewhere separate:
-
-  ```bash
-  lyrel send "$PANE" 'cargo test > /tmp/t.log 2>&1; echo $? > /tmp/t.rc' --enter
-  ```
+  `capture` gives you a terminal snapshot. Use `run` for the actual exit code of a new command, or `exec` for output and exit status in an existing shell. When starting and collecting separately, let the target shell write its log and status to files unique to that command.
 </Aside>
 
 <a id="knowing-when-something-finished"></a>
@@ -109,7 +110,7 @@ lyrel capture %83 --plain --tail 5
 lyrel procs %83
 ```
 
-This shows the process tree inside the pane, indented by depth, with the foreground process marked `*`, plus the ports those processes are listening on. **When only the depth-0 shell entry remains, the command is done.** That is far more reliable than grepping the screen for a sentinel that may wrap or echo twice.
+This shows the pane's process tree, foreground process (`*`), and listening ports. Use `wait --until free` to wait for an interactive shell to become idle, especially when only the local end of an SSH connection is observable. Use `run` or `exec` for the command's actual exit code.
 
 For agents, use [`lyrel wait`](/en/agents/orchestration/) instead of polling.
 

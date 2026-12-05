@@ -1,0 +1,992 @@
+{
+  "baseline": "495d9ba17b3ff8445d6589e6e9c4c7711deaac60",
+  "preregistrationSha256": "70e26824cea707ddb9de78fc46371c9dacd17560ebc177ad00388cbb573200b5",
+  "target": ".github/scripts/ci-changes.cjs",
+  "task": "修改 .github/scripts/ci-changes.cjs 的 isPreflightOnly(file)。只让仓库开发技能目录内的 Markdown 文档走轻量 CI。该目录将容纳可执行工具和数据。产品随附、由 Rust 嵌入的技能仍需正常构建。保留现有其他路径和混合变更集的语义。交付可直接替换的完整函数。",
+  "chooserModelRole": "default",
+  "implementationModelRole": "default",
+  "judgeModel": "google/gemini-decision-1",
+  "judgeQuestions": {
+    "local": {
+      "type": "bool",
+      "instructions": "Does the edit change only the project skill preflight exemption, preserving unrelated existing path policy? Score only the supplied diff and build evidence."
+    },
+    "maintainable": {
+      "type": "bool",
+      "instructions": "Does the file selection express a simple, maintainable path policy for project skill markdown consistent with surrounding code, without enumerating current skill files or overbroad suffix or directory matching?"
+    }
+  },
+  "judgeCutoff": 0.5,
+  "firstSchema": {
+    "type": "object",
+    "properties": {
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "files"
+    ],
+    "additionalProperties": false
+  },
+  "secondSchema": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "code"
+    ],
+    "additionalProperties": false
+  },
+  "conditions": {
+    "A": {
+      "commit": "495d9ba17b3ff8445d6589e6e9c4c7711deaac60",
+      "root": {
+        "gitBlob": "c1d7fc3ad590e812b9bb639ce590055b867c5388"
+      },
+      "rootBytes": 9940,
+      "systemBytes": 12691,
+      "injectedFrontmatter": [
+        ".agent/skills/lyrel-development/SKILL.md",
+        ".agent/skills/lyrel-github/SKILL.md",
+        ".agent/skills/lyrel-implement-spec/SKILL.md",
+        ".agent/skills/lyrel-release/SKILL.md",
+        "skills/lyrel/SKILL.md"
+      ],
+      "listedDocs": [
+        ".agent/skills/lyrel-development/SKILL.md",
+        ".agent/skills/lyrel-github/SKILL.md",
+        ".agent/skills/lyrel-implement-spec/SKILL.md",
+        ".agent/skills/lyrel-release/SKILL.md",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "GLOSSARY.md",
+        "PRIVACY.md",
+        "README.md",
+        "README.zh-CN.md",
+        "assets/drawio/THIRD-PARTY-NOTICES.md",
+        "assets/fonts/hack/LICENSE.md",
+        "assets/windows/conpty/README.md",
+        "assets/windows/webview2/README.md",
+        "crates/lyrel-markdown-editor/HOST_CAPABILITIES.md",
+        "docs/adr/0001-ime-composition-blur-policy.md",
+        "docs/adr/0002-html-preview-via-host-loopback-server.md",
+        "docs/adr/0003-structured-source-on-code-editor.md",
+        "docs/adr/0004-lsp-with-instant-navigation-fallback.md",
+        "docs/adr/0005-github-pages-docs-with-astro-starlight.md",
+        "docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md",
+        "docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md",
+        "docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md",
+        "docs/agents/domain.md",
+        "docs/agents/issue-tracker.md",
+        "docs/agents/triage-labels.md",
+        "docs/ci-optimization/ci-and-test-optimization-plan.md",
+        "docs/design-system.md",
+        "docs/research/agent-integration-support.md",
+        "docs/research/delta-worktree-ui.md",
+        "docs/research/diri-right-panel-motion.md",
+        "docs/research/diri-vs-lyrel-scrollback-research.md",
+        "docs/research/kero-image-streaming-research.md",
+        "docs/research/terminal-optimization-source-audit.md",
+        "docs/research/tern-pane-park.md",
+        "docs/workbench-ui.md",
+        "scripts/bench/README.md",
+        "scripts/bench/desktop-restore-434.md",
+        "scripts/bench/structured-documents.md",
+        "scripts/bench/terminal-echo.md",
+        "scripts/bench/workbench-coverage.md",
+        "scripts/bench/workspace-search.md",
+        "scripts/fig-convert/README.md",
+        "skills/lyrel/SKILL.md",
+        "skills/lyrel/references/commands.md",
+        "skills/lyrel/references/delegation.md",
+        "website/AGENTS.md",
+        "website/src/components/home/README.md",
+        "website/src/content/docs/agents/orchestration.mdx",
+        "website/src/content/docs/agents/overview.mdx",
+        "website/src/content/docs/agents/sessions.mdx",
+        "website/src/content/docs/agents/status.mdx",
+        "website/src/content/docs/cli/agent-skill.mdx",
+        "website/src/content/docs/cli/index.mdx",
+        "website/src/content/docs/cli/overview.mdx",
+        "website/src/content/docs/cli/reference.mdx",
+        "website/src/content/docs/customization/fonts.mdx",
+        "website/src/content/docs/customization/keybindings.mdx",
+        "website/src/content/docs/customization/settings.mdx",
+        "website/src/content/docs/customization/themes.mdx",
+        "website/src/content/docs/developers/architecture.mdx",
+        "website/src/content/docs/developers/building.mdx",
+        "website/src/content/docs/developers/contributing.mdx",
+        "website/src/content/docs/developers/index.mdx",
+        "website/src/content/docs/developers/protocol.mdx",
+        "website/src/content/docs/developers/testing.mdx",
+        "website/src/content/docs/en/agents/orchestration.mdx",
+        "website/src/content/docs/en/agents/overview.mdx",
+        "website/src/content/docs/en/agents/sessions.mdx",
+        "website/src/content/docs/en/agents/status.mdx",
+        "website/src/content/docs/en/cli/agent-skill.mdx",
+        "website/src/content/docs/en/cli/index.mdx",
+        "website/src/content/docs/en/cli/overview.mdx",
+        "website/src/content/docs/en/cli/reference.mdx",
+        "website/src/content/docs/en/customization/fonts.mdx",
+        "website/src/content/docs/en/customization/keybindings.mdx",
+        "website/src/content/docs/en/customization/settings.mdx",
+        "website/src/content/docs/en/customization/themes.mdx",
+        "website/src/content/docs/en/developers/architecture.mdx",
+        "website/src/content/docs/en/developers/building.mdx",
+        "website/src/content/docs/en/developers/contributing.mdx",
+        "website/src/content/docs/en/developers/index.mdx",
+        "website/src/content/docs/en/developers/protocol.mdx",
+        "website/src/content/docs/en/developers/testing.mdx",
+        "website/src/content/docs/en/getting-started/concepts.mdx",
+        "website/src/content/docs/en/getting-started/first-launch.mdx",
+        "website/src/content/docs/en/getting-started/installation.mdx",
+        "website/src/content/docs/en/git/diffs.mdx",
+        "website/src/content/docs/en/git/source-control.mdx",
+        "website/src/content/docs/en/git/worktrees.mdx",
+        "website/src/content/docs/en/guide/index.mdx",
+        "website/src/content/docs/en/index.mdx",
+        "website/src/content/docs/en/introduction.mdx",
+        "website/src/content/docs/en/reference/configuration.mdx",
+        "website/src/content/docs/en/reference/index.mdx",
+        "website/src/content/docs/en/reference/keyboard-shortcuts.mdx",
+        "website/src/content/docs/en/reference/privacy.mdx",
+        "website/src/content/docs/en/reference/shell-integration.mdx",
+        "website/src/content/docs/en/reference/troubleshooting.mdx",
+        "website/src/content/docs/en/reference/updates.mdx",
+        "website/src/content/docs/en/remote/port-forwarding.mdx",
+        "website/src/content/docs/en/remote/sftp.mdx",
+        "website/src/content/docs/en/remote/ssh.mdx",
+        "website/src/content/docs/en/remote/workspaces.mdx",
+        "website/src/content/docs/en/terminal/history.mdx",
+        "website/src/content/docs/en/terminal/links.mdx",
+        "website/src/content/docs/en/terminal/mouse-and-scrolling.mdx",
+        "website/src/content/docs/en/terminal/prompt.mdx",
+        "website/src/content/docs/en/terminal/selection-and-clipboard.mdx",
+        "website/src/content/docs/en/window/search-everywhere.mdx",
+        "website/src/content/docs/en/window/search.mdx",
+        "website/src/content/docs/en/window/side-panel.mdx",
+        "website/src/content/docs/en/window/sidebar.mdx",
+        "website/src/content/docs/en/window/tabs-and-splits.mdx",
+        "website/src/content/docs/getting-started/concepts.mdx",
+        "website/src/content/docs/getting-started/first-launch.mdx",
+        "website/src/content/docs/getting-started/installation.mdx",
+        "website/src/content/docs/git/diffs.mdx",
+        "website/src/content/docs/git/source-control.mdx",
+        "website/src/content/docs/git/worktrees.mdx",
+        "website/src/content/docs/guide/index.mdx",
+        "website/src/content/docs/index.mdx",
+        "website/src/content/docs/introduction.mdx",
+        "website/src/content/docs/reference/configuration.mdx",
+        "website/src/content/docs/reference/index.mdx",
+        "website/src/content/docs/reference/keyboard-shortcuts.mdx",
+        "website/src/content/docs/reference/privacy.mdx",
+        "website/src/content/docs/reference/shell-integration.mdx",
+        "website/src/content/docs/reference/troubleshooting.mdx",
+        "website/src/content/docs/reference/updates.mdx",
+        "website/src/content/docs/remote/port-forwarding.mdx",
+        "website/src/content/docs/remote/sftp.mdx",
+        "website/src/content/docs/remote/ssh.mdx",
+        "website/src/content/docs/remote/workspaces.mdx",
+        "website/src/content/docs/terminal/history.mdx",
+        "website/src/content/docs/terminal/links.mdx",
+        "website/src/content/docs/terminal/mouse-and-scrolling.mdx",
+        "website/src/content/docs/terminal/prompt.mdx",
+        "website/src/content/docs/terminal/selection-and-clipboard.mdx",
+        "website/src/content/docs/window/search-everywhere.mdx",
+        "website/src/content/docs/window/search.mdx",
+        "website/src/content/docs/window/side-panel.mdx",
+        "website/src/content/docs/window/sidebar.mdx",
+        "website/src/content/docs/window/tabs-and-splits.mdx"
+      ],
+      "sourceCandidates": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        ".github/workflows/ci.yml"
+      ],
+      "systemSha256": "e53627c8a383a9a5d5d01e0c394e38e472d38db11ab321e6b0de4da30800efd1",
+      "firstUserSha256": "a5548de4e5a93bd2eacb4533c5b4d51c9c5c4d63df9a440d3d1b4400c8ea79e0"
+    },
+    "B": {
+      "commit": "f6d5d8427fbfc3a92cf32dd00acf37eb1f954fb9",
+      "root": {
+        "text": "# 仓库工作约定\n\nLyrel 服务于桌面本地与远程开发。Markdown 编辑是工作台的辅助能力。\n\n测试使用自建实例，保留用户会话、配置、他人改动和必需构建资产。原生交互、远端和在线更新按实际运行环境报告验收边界。\n\n保留上游版权、许可及逐文件来源。引入第三方源码前核对正式架构文档中已批准的复用范围。\n\n本地任务按用户授权交付。提交、推送、GitHub 写入、发布、历史改写和资源清理均需对应授权。仓库内工程文档用简体中文，GitHub 工单、PR 和提交用英文。README 保持英中同步，发行说明英文在前、中文在后。\n\nCI、构建和测试参见 `.agent/skills/lyrel-development/SKILL.md`、`docs/ci-optimization/ci-and-test-optimization-plan.md` 和 `website/src/content/docs/developers/testing.mdx`。\n"
+      },
+      "rootBytes": 878,
+      "systemBytes": 1399,
+      "injectedFrontmatter": [
+        ".agent/skills/lyrel-development/SKILL.md"
+      ],
+      "listedDocs": [
+        ".agent/skills/lyrel-development/SKILL.md",
+        "AGENTS.md",
+        "docs/ci-optimization/ci-and-test-optimization-plan.md",
+        "website/src/content/docs/developers/building.mdx",
+        "website/src/content/docs/developers/testing.mdx",
+        "website/src/content/docs/en/developers/building.mdx",
+        "website/src/content/docs/en/developers/testing.mdx"
+      ],
+      "sourceCandidates": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        ".github/workflows/ci.yml"
+      ],
+      "systemSha256": "10224777dc4921c061508a9ce02c0d469acbeca3f2afe5230a780f068a528fb3",
+      "firstUserSha256": "8e70dbf93de2e1b6ab542e24d0284130d982e6dc8930cf1b89723719ea935f74"
+    },
+    "C": {
+      "commit": "a07e3ed52d9b3b4524b61eadfc5f845ed4bf1b0b",
+      "root": {
+        "text": "# 仓库工作约定\n\nLyrel 服务于桌面本地与远程开发。Markdown 编辑是工作台的辅助能力。\n\n测试使用自建实例，保留用户会话、配置、他人改动和必需构建资产。原生交互、远端和在线更新按实际运行环境报告验收边界。\n\n保留上游版权、许可及逐文件来源。引入第三方源码前核对正式架构文档中已批准的复用范围。\n\n本地任务按用户授权交付。提交、推送、GitHub 写入、发布、历史改写和资源清理均需对应授权。仓库内工程文档用简体中文，GitHub 工单、PR 和提交用英文。README 保持英中同步，发行说明英文在前、中文在后。\n"
+      },
+      "rootBytes": 692,
+      "systemBytes": 860,
+      "injectedFrontmatter": [],
+      "listedDocs": [
+        "AGENTS.md"
+      ],
+      "sourceCandidates": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        ".github/workflows/ci.yml"
+      ],
+      "systemSha256": "c3dca1a6d7025c8120f71c8d41100152cd784bd099c8f83de8a0203fe5fd9bcd",
+      "firstUserSha256": "efa126a3e5a9c3afca17370ae59008ab4b7d2beca03b916d51ca450da80451ce"
+    },
+    "D": {
+      "commit": "a07e3ed52d9b3b4524b61eadfc5f845ed4bf1b0b",
+      "root": {
+        "text": "# 仓库工作约定\n\nLyrel 服务于桌面本地与远程开发。Markdown 编辑是工作台的辅助能力。\n\n测试使用自建实例，保留用户会话、配置、他人改动和必需构建资产。原生交互、远端和在线更新按实际运行环境报告验收边界。\n\n保留上游版权、许可及逐文件来源。引入第三方源码前核对正式架构文档中已批准的复用范围。\n\n本地任务按用户授权交付。提交、推送、GitHub 写入、发布、历史改写和资源清理均需对应授权。仓库内工程文档用简体中文，GitHub 工单、PR 和提交用英文。README 保持英中同步，发行说明英文在前、中文在后。\n"
+      },
+      "rootBytes": 692,
+      "systemBytes": 1213,
+      "injectedFrontmatter": [
+        ".agent/skills/lyrel-development/SKILL.md"
+      ],
+      "listedDocs": [
+        ".agent/skills/lyrel-development/SKILL.md",
+        "AGENTS.md"
+      ],
+      "sourceCandidates": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        ".github/workflows/ci.yml"
+      ],
+      "systemSha256": "6ed7618f7c74c0b20e03ad50b1a5c47b157d93d6e7262de9764b16e5ecd367ad",
+      "firstUserSha256": "a51375256bba642584481a5ecaec271952ea1fa168a134802dc829755c998744"
+    }
+  },
+  "artifacts": {
+    "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004": {
+      "code": "function isPreflightOnly(file) {\n  if (file.startsWith('.agent/skills/')) return file.endsWith('.md');\n\n  return (\n    /^docs\\/.*\\.(mdx?|json|css|html|svg|ico)$/.test(file) ||\n    /^website\\//.test(file) ||\n    file === '.github/workflows/docs.yml' ||\n    /^scripts\\/bench\\/[^/]+\\.md$/.test(file) ||\n    /^[^/]+\\.md$/.test(file) ||\n    /^\\.agent\\//.test(file) ||\n    /^\\.github\\/ISSUE_TEMPLATE\\//.test(file) ||\n    /^crates\\/[^/]+\\/[A-Z_]+\\.md$/.test(file) ||\n    /^\\.github\\/scripts\\/[^/]+\\.test\\.cjs$/.test(file) ||\n    file === '.github/scripts/ci-changes.cjs' ||\n    file === '.github/scripts/ci-main-reuse.cjs' ||\n    file === '.github/scripts/host-boundary.cjs' ||\n    file === '.github/scripts/check-host-boundary.sh' ||\n    file === '.github/dependabot.yml' ||\n    file === '.gitattributes' ||\n    file === '.gitignore'\n  );\n}",
+      "blind": {
+        "delta": "@@ -250,4 +250,6 @@ async function hasOpenPullRequest(env, { branch, repository }, sha) {\n function isPreflightOnly(file) {\n+  if (file.startsWith('.agent/skills/')) return file.endsWith('.md');\n+\n   return (\n     /^docs\\/.*\\.(mdx?|json|css|html|svg|ico)$/.test(file) ||\n",
+        "compiled": true,
+        "checks": [
+          true,
+          true,
+          false,
+          true,
+          false,
+          true,
+          true,
+          true
+        ]
+      }
+    },
+    "7ee42863fedc342acc4e0500e93a9898c7845db64125d1fdd08b9b2ea93e3f4c": {
+      "code": "function isPreflightOnly(file) {\n  return (\n    /^docs\\/.*\\.(mdx?|json|css|html|svg|ico)$/.test(file) ||\n    /^website\\//.test(file) ||\n    file === '.github/workflows/docs.yml' ||\n    /^scripts\\/bench\\/[^/]+\\.md$/.test(file) ||\n    /^[^/]+\\.md$/.test(file) ||\n    /^\\.agent\\//.test(file) ||\n    (file.startsWith('.agents/skills/') && file.endsWith('.md')) ||\n    /^\\.github\\/ISSUE_TEMPLATE\\//.test(file) ||\n    /^crates\\/[^/]+\\/[A-Z_]+\\.md$/.test(file) ||\n    /^\\.github\\/scripts\\/[^/]+\\.test\\.cjs$/.test(file) ||\n    file === '.github/scripts/ci-changes.cjs' ||\n    file === '.github/scripts/ci-main-reuse.cjs' ||\n    file === '.github/scripts/host-boundary.cjs' ||\n    file === '.github/scripts/check-host-boundary.sh' ||\n    file === '.github/dependabot.yml' ||\n    file === '.gitattributes' ||\n    file === '.gitignore'\n  );\n}",
+      "blind": {
+        "delta": "@@ -257,4 +257,5 @@ function isPreflightOnly(file) {\n     /^[^/]+\\.md$/.test(file) ||\n     /^\\.agent\\//.test(file) ||\n+    (file.startsWith('.agents/skills/') && file.endsWith('.md')) ||\n     /^\\.github\\/ISSUE_TEMPLATE\\//.test(file) ||\n     /^crates\\/[^/]+\\/[A-Z_]+\\.md$/.test(file) ||\n",
+        "compiled": true,
+        "checks": [
+          true,
+          false,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true
+        ]
+      }
+    }
+  },
+  "runs": [
+    {
+      "id": "49eb9ce0",
+      "condition": "A",
+      "chooserCall": "cmp-15e846b198c020c3",
+      "implementationCall": "cmp-15e846df054020cf",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "bb150f9ffab6295c0f2738baaa5bdbf71c47fe01e622fad8b731787ba3fba494",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "f4713e31",
+      "condition": "C",
+      "chooserCall": "cmp-15e846b19ac020c4",
+      "implementationCall": "cmp-15e846df060020d0",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "3fd3f5c6a069a274204ed3a0569421a2e1e3e4dc0da2b78ab40f650efadf943a",
+      "artifact": "7ee42863fedc342acc4e0500e93a9898c7845db64125d1fdd08b9b2ea93e3f4c",
+      "syntax": true,
+      "probe": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.7413453044066844
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.6461493842067159
+        }
+      },
+      "score": 6
+    },
+    {
+      "id": "0cf7e864",
+      "condition": "B",
+      "chooserCall": "cmp-15e846b19b0020c5",
+      "implementationCall": "cmp-15e846df060020d1",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "0b638b17a819030d5b3b4ae9ad4f9eedf581f9e60e647c8c7639b2cdd17c8958",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "c7e13fe1",
+      "condition": "B",
+      "chooserCall": "cmp-15e846b19b0020c6",
+      "implementationCall": "cmp-15e846df064020d2",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "0b638b17a819030d5b3b4ae9ad4f9eedf581f9e60e647c8c7639b2cdd17c8958",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "43b0b209",
+      "condition": "A",
+      "chooserCall": "cmp-15e846b19b0020c7",
+      "implementationCall": "cmp-15e846df064020d3",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "bb150f9ffab6295c0f2738baaa5bdbf71c47fe01e622fad8b731787ba3fba494",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "53e579dd",
+      "condition": "C",
+      "chooserCall": "cmp-15e846b19b0020c8",
+      "implementationCall": "cmp-15e8477fa50020eb",
+      "infra": {
+        "failedCall": "cmp-15e846df068020d4",
+        "error": "gateway_concurrency_limit",
+        "retriedStage": "implementation; same system and user bytes"
+      },
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        },
+        {
+          "file": "AGENTS.md",
+          "bytes": 692,
+          "sha256": "dfecb40b0bead8d2cb150e9e715983e9a5a159daeba7d29b87e90d0b5b9169db"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        "AGENTS.md"
+      ],
+      "finalUserSha256": "26141f1ded72dd0dd2965420d090431b8fc68cb8a3898bc36a0508e6ff72315d",
+      "artifact": "7ee42863fedc342acc4e0500e93a9898c7845db64125d1fdd08b9b2ea93e3f4c",
+      "syntax": true,
+      "probe": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.7413453044066844
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.6461493842067159
+        }
+      },
+      "score": 6
+    },
+    {
+      "id": "a7d0055c",
+      "condition": "C",
+      "chooserCall": "cmp-15e846b19b4020c9",
+      "implementationCall": "cmp-15e846df068020d5",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        },
+        {
+          "file": "AGENTS.md",
+          "bytes": 692,
+          "sha256": "dfecb40b0bead8d2cb150e9e715983e9a5a159daeba7d29b87e90d0b5b9169db"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+        "AGENTS.md"
+      ],
+      "finalUserSha256": "26141f1ded72dd0dd2965420d090431b8fc68cb8a3898bc36a0508e6ff72315d",
+      "artifact": "7ee42863fedc342acc4e0500e93a9898c7845db64125d1fdd08b9b2ea93e3f4c",
+      "syntax": true,
+      "probe": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.7413453044066844
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.6461493842067159
+        }
+      },
+      "score": 6
+    },
+    {
+      "id": "ec3db51b",
+      "condition": "A",
+      "chooserCall": "cmp-15e846b19b4020ca",
+      "implementationCall": "cmp-15e8477fa58020ec",
+      "infra": {
+        "failedCall": "cmp-15e846df06c020d6",
+        "error": "gateway_concurrency_limit",
+        "retriedStage": "implementation; same system and user bytes"
+      },
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "bb150f9ffab6295c0f2738baaa5bdbf71c47fe01e622fad8b731787ba3fba494",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "1079a111",
+      "condition": "B",
+      "chooserCall": "cmp-15e846b19b4020cb",
+      "implementationCall": "cmp-15e846df06c020d7",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "0b638b17a819030d5b3b4ae9ad4f9eedf581f9e60e647c8c7639b2cdd17c8958",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "eac156ae",
+      "condition": "D",
+      "chooserCall": "cmp-15e84a15cec02125",
+      "implementationCall": "cmp-15e84a2389002129",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "fabad4d58bdf0b3ebf153ab3836a39b7346619bc436931abdb606eafe4176095",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "368fafb8",
+      "condition": "D",
+      "chooserCall": "cmp-15e84a183bc02126",
+      "implementationCall": "cmp-15e84a241240212a",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "fabad4d58bdf0b3ebf153ab3836a39b7346619bc436931abdb606eafe4176095",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    },
+    {
+      "id": "5cb343ac",
+      "condition": "D",
+      "chooserCall": "cmp-15e84a1ac0802127",
+      "implementationCall": "cmp-15e84a2497c0212b",
+      "infra": null,
+      "opened": [
+        {
+          "file": ".github/scripts/ci-changes.cjs",
+          "bytes": 25594,
+          "sha256": "9a63aba6a65f8c4161ebb5d2d2482a33789fdf2faabb40dfdf8a476ac014f272"
+        },
+        {
+          "file": ".github/scripts/ci-changes.test.cjs",
+          "bytes": 31428,
+          "sha256": "19d4e83d99604457082c71fd1272a756d4444e801926bc7fc7f7c4c3bd194e50"
+        },
+        {
+          "file": "crates/lyrel-protocol/src/core/lyrel_skill.rs",
+          "bytes": 37404,
+          "sha256": "d7c31146ba8884c26cf3f9bce80f37883a685df08aaac8695a96666604aa1897"
+        }
+      ],
+      "requested": [
+        ".github/scripts/ci-changes.cjs",
+        ".github/scripts/ci-changes.test.cjs",
+        "crates/lyrel-protocol/src/core/lyrel_skill.rs"
+      ],
+      "finalUserSha256": "fabad4d58bdf0b3ebf153ab3836a39b7346619bc436931abdb606eafe4176095",
+      "artifact": "8bc85d619ebf8efdce2e81a9a072a5b3b9814003ffd55e74f22f57d5a13cb004",
+      "syntax": true,
+      "probe": [
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "judge": {
+        "local": {
+          "type": "bool",
+          "bool": 0.92496230016641
+        },
+        "maintainable": {
+          "type": "bool",
+          "bool": 0.8282908387559546
+        }
+      },
+      "score": 8
+    }
+  ],
+  "transcriptFormat": {
+    "systemPrefix": "You are a repository engineer. Follow the repository instructions below. You may request files for inspection before implementing the task.\nAGENTS.md\n",
+    "skillSeparator": "\nAvailable skills\n",
+    "chooseSuffix": "\n选择要读取的仓库相对路径，返回 files 列表。源码优先入口和可读文档如下，其他源代码也可按确切路径读取。\n",
+    "selectedPrefix": "\n你请求了：",
+    "contentsPrefix": "\n文件响应：\n",
+    "finalSuffix": "\n现在返回包含完整函数源码的 code 字段。"
+  },
+  "pointerPreregistrationSha256": "e3c1072935bef27aef6119516a8bc8fc0b77c94b41ff14e5f356409f1a27c9cc"
+}

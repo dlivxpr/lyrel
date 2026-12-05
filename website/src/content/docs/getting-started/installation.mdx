@@ -33,7 +33,7 @@ Linux 仅提供 headless server 与 CLI，不提供桌面 GUI 或 AppImage。
 
 ### 便携数据
 
-ZIP 默认仍使用 `%APPDATA%\lyrel`。需要把配置和会话放在程序旁时，保留包内 `.lyrel-portable` 标记及其旁的 `data` 目录。迁移前从托盘选择**退出并停止服务器**，再将现有配置复制到 `data`。
+ZIP 默认使用 `%APPDATA%\lyrel`。要把配置和会话保存在程序旁，请保留包内的 `.lyrel-portable` 标记，并在同一目录下手动创建 `data/`。如果要迁移现有配置，请先从托盘选择**退出并停止服务器**，再将配置复制到 `data/`。
 
 目录优先级：`--config-dir` → `LYREL_CONFIG_DIR` → 便携 `data` → 平台默认目录。便携模式不代表没有系统入口或 PATH 修改。
 

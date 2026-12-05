@@ -15,7 +15,7 @@ May appear anywhere on the command line, before or after the subcommand.
 | Flag | Effect |
 |---|---|
 | `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local server already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). Uses only already-connected machine links; if the connection is down, the request is refused with an explanation rather than reconnecting. When `-m` is specified, local `$LYREL_PANE` and `$LYREL_WS` from your local shell are ignored; pass an explicit `%pane`, `@tab`, or workspace for address commands. |
-| `--json` | Print one JSON object on stdout instead of a human-readable table. |
+| `--json` | Write structured results to stdout. `events` writes NDJSON. |
 | `-q, --quiet` | Print nothing on success. Errors still go to stderr. |
 
 <a id="environment"></a>
@@ -25,7 +25,7 @@ Set inside every lyrel pane and inherited by everything launched from it.
 
 | Variable | Meaning |
 |---|---|
-| `LYREL_PANE` | The current pane's id, e.g. `71` or `%71` (both forms accepted). Default target for `split`, `send`, `capture`, `procs`, `wait`, and `pane close`. |
+| `LYREL_PANE` | The current pane's ID, such as `71` or `%71`. Pane commands that accept an address can use it as their default target. |
 | `LYREL_WS` | The current pane's workspace id. Default workspace for `run --keep`, `tab new`, `tab ls`, and `ws tree`. |
 | `LYREL_CONFIG_DIR` | The server's config directory, which the CLI uses to find the right server. No socket path needed. |
 
@@ -59,13 +59,11 @@ change none of the CLI's input, capture, and lifecycle commands, and leave the p
 | `0` | Success |
 | `1` | The command failed; one line on stderr prefixed with `lyrel:` |
 | `2` | Usage error: unknown command, missing argument, or wrong type |
-| `124` | `lyrel wait` timed out (following the `timeout(1)` convention) |
+| `124` | `lyrel wait` or `lyrel exec` timed out |
 | `141` | Unix only: the read end went away — e.g. piping into `head -1`, where SIGPIPE terminates the process exactly the way it terminates `cat`. This is not a failure. Windows has no equivalent signal to emulate, so the same situation returns 0. |
-| *other* | Only from `lyrel run`, which passes the child's exit code through unchanged |
+| *Other* | `lyrel run` and `lyrel exec` can pass through the child process's exit code |
 
-If `run` cannot learn the child's exit code, it prints an explanation on stderr and exits 1,
-while including `"exit_code_known": false` in the JSON, so a real exit code 1
-can be told apart from the substitute value.
+If `run` or `exec` cannot determine the command's exit code, it exits with 1 and includes `"exit_code_known": false` in JSON.
 
 <a id="top-level-verbs"></a>
 ## Top-level verbs
@@ -90,18 +88,24 @@ JSON: `{"workspaces":[{"id","name","tabs","panes","attached"}]}`.
 `-` when nobody is attached.
 
 <a id="lyrel-run---keep---cwd-dir---ws-workspace----cmd"></a>
-### `lyrel run [--keep] [--cwd DIR] [--ws WORKSPACE] -- CMD...`
+### `lyrel run [OPTIONS] -- CMD...`
 
-Creates a pane running `CMD`, streams its output to stdout, waits for the command to finish,
-and exits with its exit code. The command must come after `--`.
+Runs the program and arguments after `--` in a new PTY. By default, it streams to stdout, waits, and passes through the exit code. With `--json`, terminal output goes to stderr and stdout contains one result object.
 
-- `--keep` keeps the pane as a new tab afterwards. This option needs a workspace, so provide
-  `--ws` or `$LYREL_WS`; a missing workspace is an error, never a silent fallback.
-- `--cwd` sets the working directory. `--ws` also sets the pane's `LYREL_WS`.
-- Interrupting `run` may leave an orphan pane — see `pane ls --all`.
+- `--keep` requires `--ws` or `LYREL_WS` and puts the pane in a workspace tab. `--focus` requests keyboard focus for that tab in an attached GUI. The default leaves focus in place.
+- `--wait=false` returns the pane ID immediately while the command keeps running. Add `--keep` to make that pane available as a tab in the GUI.
+- `--cwd` sets the working directory. Interrupting `run` can leave a running orphan pane. See `pane ls --all`.
 
-JSON: `{"pane","exit","exit_code_known","kept"}`, printed **after** the streamed output.
-The combined output stream is not valid JSON — read the last line.
+JSON fields are `pane`, `pane_id` (such as `"%6"`), `kept`, `focus`, and `waiting`. Waiting mode adds `exit` and `exit_code_known`. With `waiting: false`, obtain the command's exit code separately.
+
+<a id="lyrel-exec-pane---timeout-secs---raw----cmd"></a>
+### `lyrel exec [%PANE] [--timeout SECS] [--raw] -- CMD...`
+
+Runs a command in an existing pane using its shell's working directory, environment, and history. The target shell must have Lyrel shell integration and be at its prompt. Arguments after `--` are joined into one line for that shell to interpret. Quote shell operators, as in `lyrel exec %3 --timeout 90 -- 'make && ./run'`.
+
+Output is rendered as terminal text by default. `--raw` preserves escape sequences. A completed command passes its exit code through. A timeout returns 124 and leaves any running command or incomplete shell input in place.
+
+JSON fields are `pane`, `command`, `exit`, `exit_code_known`, `timed_out`, `pane_exited`, `output`, `bytes`, and `elapsed_ms`. `bytes` counts retained raw output bytes.
 
 <a id="lyrel-new-path---open"></a>
 ### `lyrel new [PATH] [--open]`
@@ -123,7 +127,7 @@ starting a shell in the same working directory. Exactly one axis is required:
 Prints `%NN`. JSON: `{"pane"}`.
 
 <a id="lyrel-send-pane-text---enter---key-key"></a>
-### `lyrel send [%PANE] [TEXT] [--enter] [--key KEY]…`
+### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
 
 Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key enter`,
 appending a CR after the text, or pressing Enter alone when there is no text. So
@@ -159,7 +163,9 @@ There is one case exception: Alt is implemented by prefixing ESC, so its charact
 Each key is delivered as an independent event, 200 milliseconds apart,
 so a raw-mode TUI reads the sequence as keystrokes rather than a paste.
 
-JSON: `{"pane","sent","enter","keys"}`.
+Use `--stdin` or `--from-file` for authorized secrets to keep them out of argv and shell history. Check that the receiving program suppresses echo. `--paste` sends multiline input as one block only when the target enables bracketed paste. Otherwise, each line break may submit input.
+
+JSON fields are `pane`, `sent`, `source`, `bytes`, `paste`, `bracketed`, `bracketed_paste_mode`, `enter`, and `keys`. `sent` is `null` for stdin and file input.
 
 <a id="lyrel-capture-pane---plain---scrollback---tail-n"></a>
 ### `lyrel capture [%PANE] [--plain] [--scrollback] [--tail N]`
@@ -196,13 +202,13 @@ Trimming happens last, after `--plain` has decided how to break lines:
 a soft-wrapped logical line still counts as one line in the grid, so `--plain --tail 1`
 returns the complete final line, not just the row it ended up displayed on.
 `N` must be at least 1, otherwise returning nothing could be mistaken for a blank pane.
-The daemon still replays the full ring buffer; what is saved is pipe processing, not network transfer.
+Trimming does not change the replay range requested from the daemon.
 
 What is returned is a snapshot at subscription time. A daemon that supports the replay-end marker replays terminal bytes and pane state to the CLI without waiting for image replay. If the connection drops before the snapshot is confirmed complete, the CLI reports failure.
 
 JSON: `{"pane","text","bytes"}`. `text` is what was printed, with `--tail` applied;
 `bytes` is the number of bytes the replay carried, counted before `--plain` rendering or `--tail` trimming.
-It helps distinguish the cases where `text` is empty: `0` means the pane has never printed anything;
+It helps distinguish the cases where `text` is empty. `0` means this replay carried no bytes.
 a non-zero byte count with no text means those bytes produced nothing visible on screen
 (e.g. the pane was cleared). The latter case also prints a line on stderr,
 so the hint is visible even to scripts that never read the JSON.
@@ -486,7 +492,7 @@ so `pane ls --all --json` can quickly find "the pane running X".
 | `server stop` | Stop the server: **every pane on this machine dies** (local only; does not accept `-m`) |
 | `server restart [--hard]` | When the endpoint supports handoff, tries an in-place restart by default, which can keep local PTY sessions; with `--hard`, or when the endpoint does not support handoff, stops and starts, ending the original sessions. Supports `-m` to restart a connected remote `lyrel-server` |
 
-Automation should check the JSON's `sessions_kept`. A refused in-place restart is reported as an error. If the daemon exits during handoff, the CLI tries to start a new one.
+When a local daemon was already running, the restart result's `sessions_kept` field reports whether it kept the sessions. Remote restart reports `restarted` and `machine`. A refused in-place restart returns an error.
 
 <Aside type="caution">
   Do not run `start`, `stop`, or `restart` on someone else's behalf.
