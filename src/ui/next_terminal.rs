@@ -2,6 +2,7 @@
 
 mod connection;
 mod grid;
+mod input;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,9 +23,8 @@ use lyrel_wire::terminal::{Launch, Precision, Process, Row, Screen, Size, Termin
 use rio_vt::crosswords::Mode;
 use smol::channel::Sender;
 
-use self::connection::{Command, Entry, Event, Route};
-
-pub(crate) use self::connection::local_route;
+pub(crate) use self::connection::Route;
+use self::connection::{Command, Entry, Event};
 
 // Release policy changes only after the N+1 rollback and native platform gates.
 // This opt-in lets qualification run the same workbench action beforehand.
@@ -49,6 +49,7 @@ pub struct NextTerminal {
     size: Size,
     font_size: f32,
     error: Option<String>,
+    marked_text: String,
     connected: bool,
 }
 
@@ -91,6 +92,7 @@ impl NextTerminal {
             size: INITIAL_SIZE,
             font_size,
             error,
+            marked_text: String::new(),
             connected: false,
         }
     }
@@ -206,7 +208,12 @@ impl Render for NextTerminal {
         let owner = cx.weak_entity();
         let theme = cx.theme();
         let screen = self.live.as_ref().map(|(screen, _)| screen);
-        let alive = screen.is_some_and(|screen| matches!(screen.process, Process::Running { .. }));
+        let alive = screen.is_some_and(|screen| {
+            matches!(
+                screen.process,
+                Process::Running { .. } | Process::SshConnected
+            )
+        });
         let controlling = self.controller();
         let viewing_history = !self.history.is_empty();
         let (status, precision) = screen.map_or_else(
@@ -224,6 +231,8 @@ impl Render for NextTerminal {
                     Process::HolderLost { .. } => {
                         message("Holder unavailable", "终端进程持有者不可用")
                     }
+                    Process::SshConnected => message("SSH connected", "SSH 已连接"),
+                    Process::SshDisconnected { .. } => message("SSH disconnected", "SSH 已断开"),
                 };
                 let precision = match &screen.precision {
                     Precision::Exact => message("Exact screen", "画面精确"),
@@ -256,12 +265,29 @@ impl Render for NextTerminal {
         let cursor = (!viewing_history)
             .then(|| screen.map(|screen| screen.cursor))
             .flatten();
-        let grid = grid::canvas(rows, cursor, self.font_size, cx, move |size, window, cx| {
-            let owner = owner.clone();
-            window.defer(cx, move |_, cx| {
-                let _ = owner.update(cx, |view, _| view.resize(size));
-            });
-        });
+        let terminal = cx.entity();
+        let focus = self.focus.clone();
+        let grid = grid::canvas(
+            rows,
+            cursor,
+            self.font_size,
+            cx,
+            move |size, caret, window, cx| {
+                if controlling && focus.is_focused(window) {
+                    window.handle_input(
+                        &focus,
+                        input::TerminalInput {
+                            view: terminal,
+                            caret,
+                        },
+                        cx,
+                    );
+                }
+                window.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |view, _| view.resize(size));
+                });
+            },
+        );
         div()
             .id("next-terminal-surface")
             .role(gpui_kit::Role::MultilineTextInput)
@@ -276,15 +302,32 @@ impl Render for NextTerminal {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
             )
-            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if this.controller()
-                    && let Some((bytes, _)) =
-                        key_event_to_bytes(&event.keystroke, this.key_flags(), KeyEventType::Press)
-                {
-                    this.send(Command::Input(bytes), cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.prefer_character_input
+                        || !this.focus.is_focused(window)
+                        || !this.marked_text.is_empty()
+                    {
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !window.has_pending_keystrokes()
+                        && lyrel_terminal::input::defer_to_ime(&event.keystroke, this.key_flags())
+                    {
+                        return;
+                    }
+                    if this.controller()
+                        && let Some((bytes, _)) = key_event_to_bytes(
+                            &event.keystroke,
+                            this.key_flags(),
+                            KeyEventType::Press,
+                        )
+                    {
+                        this.send(Command::Input(bytes), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
                 if this.controller()
                     && let Some(bytes) = key_release_to_bytes(&event.keystroke, this.key_flags())

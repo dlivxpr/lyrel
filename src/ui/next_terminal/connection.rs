@@ -7,29 +7,51 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::Client;
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, Launch, Row, Screen, Size, Terminal, WriteOutcome,
+    ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Screen, Size, SshHost, Terminal,
+    WriteOutcome,
 };
 use smol::channel::{Receiver, Sender};
 
 use super::INITIAL_SIZE;
 
 #[derive(Clone)]
-pub(crate) struct Route(PathBuf);
-
-pub(crate) fn local_route() -> Route {
-    Route(
-        lyrel_core::core::config::config_dir_path()
-            .unwrap_or_default()
-            .join("next-terminal"),
-    )
+pub(crate) enum Route {
+    Local,
+    Bare(SshHost),
+    Managed(ManagedSsh),
 }
 
 impl Route {
     pub(super) fn local_conpty(&self) -> bool {
-        cfg!(windows)
+        cfg!(windows) && matches!(self, Self::Local)
     }
+
     pub(super) fn supports_handover(&self) -> bool {
-        true
+        !matches!(self, Self::Managed(_))
+    }
+
+    fn connect(&self, after_transfer: bool) -> Result<Client> {
+        let state = lyrel_core::core::config::config_dir_path()
+            .context("No configuration directory for the Next terminal Runtime")?
+            .join("next-terminal");
+        match self {
+            Self::Local | Self::Bare(_) => connect_local(&state, after_transfer),
+            Self::Managed(spec) => {
+                let (runtime, _) = helpers(&state)?;
+                Client::connect_managed(&runtime, spec)
+                    .context("Connecting to the managed Next terminal Runtime")
+            }
+        }
+    }
+
+    fn open(&self, launch: Launch) -> ClientRequest {
+        match self {
+            Self::Bare(host) => ClientRequest::OpenSsh {
+                host: host.clone(),
+                launch,
+            },
+            Self::Local | Self::Managed(_) => ClientRequest::Open(launch),
+        }
     }
 }
 
@@ -79,9 +101,9 @@ fn serve(
     commands: Receiver<Command>,
     updates: &Sender<Event>,
 ) -> Result<()> {
-    let mut client = connect(&route.0, false)?;
+    let mut client = route.connect(false)?;
     let (terminal, fresh) = match entry {
-        Entry::Open(launch) => match client.request(ClientRequest::Open(launch))? {
+        Entry::Open(launch) => match client.request(route.open(launch))? {
             ClientResponse::Opened(terminal) => (terminal, true),
             _ => bail!("The Runtime did not return the new terminal identity"),
         },
@@ -156,7 +178,7 @@ fn serve(
                 pending = None;
                 rev = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
-                if let Err(error) = connect(&route.0, true) {
+                if let Err(error) = route.connect(true) {
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
             } else if Instant::now() >= next_frame {
@@ -174,7 +196,7 @@ fn serve(
             if let Some(Command::Resize(next)) = command {
                 size = next;
             }
-            match connect(&route.0, false).and_then(|mut client| {
+            match route.connect(false).and_then(|mut client| {
                 client.attach(terminal, size)?;
                 Ok(client)
             }) {
@@ -202,7 +224,7 @@ fn publish(client: &Client, updates: &Sender<Event>, revision: &mut Option<u64>)
     Ok(())
 }
 
-fn connect(state: &Path, after_transfer: bool) -> Result<Client> {
+fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {
     static START: Mutex<()> = Mutex::new(());
     let _guard = START.lock().unwrap();
     if !after_transfer && let Ok(client) = Client::connect(state) {

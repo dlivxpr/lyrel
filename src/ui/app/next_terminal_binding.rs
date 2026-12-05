@@ -1,46 +1,88 @@
 use super::*;
 
-use crate::ui::next_terminal::{self, NextTerminal};
+use crate::ui::next_terminal::{self, NextTerminal, Route};
+use anyhow::Context as _;
 use lyrel_core::core::machine::workbench::{WorkbenchBlock, WorkbenchLayout, WorkbenchLayoutOp};
-use lyrel_wire::terminal::Terminal;
+use lyrel_core::daemon::protocol::{NativeSshSpec, SshAuthMode, SshProxy};
+use lyrel_wire::terminal::{Launch, ManagedSsh, SshHost, Terminal};
 
 const KIND: &str = "terminal-next";
 
 impl LyrelApp {
     pub(super) fn open_next_terminal(
         &mut self,
+        cwd: Option<&std::path::Path>,
+        requested_shell: Option<&ShellSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !next_terminal::enabled() || self.window_workspace(cx).is_some() {
+        if !next_terminal::enabled() {
             return false;
         }
         if !self.guard_local_spawn(window, cx) {
             return true;
         }
-        let cwd = self.tabs.get(self.tabs.active_index()).and_then(|tab| {
-            tab.pane
-                .focused_or_first(window, cx)?
-                .read(cx)
-                .spawnable_cwd()
-        });
-        let group = self.spawn_group(cwd.as_deref(), cx);
-        let launch = next_terminal::launch(
-            cwd,
-            cx.global::<Config>()
-                .shell
-                .as_ref()
-                .map(|shell| (shell.program.clone(), shell.args.clone())),
-        );
-        let view = cx.new(|cx| {
-            NextTerminal::new(
-                next_terminal::local_route(),
-                launch,
-                None,
-                self.font_size,
-                cx,
-            )
-        });
+        let route = match self.window_workspace(cx) {
+            None => Route::Local,
+            Some(ws) => {
+                let Some(route) = ws.spec.as_deref().and_then(managed_route) else {
+                    return false;
+                };
+                route
+            }
+        };
+        let shell = if matches!(route, Route::Local) {
+            requested_shell
+                .map(|shell| (shell.program.clone(), shell.args.clone()))
+                .or_else(|| {
+                    cx.global::<Config>()
+                        .shell
+                        .as_ref()
+                        .map(|shell| (shell.program.clone(), shell.args.clone()))
+                })
+        } else {
+            Some(("/bin/sh".into(), vec!["-l".into()]))
+        };
+        let launch = next_terminal::launch(cwd.map(std::path::Path::to_path_buf), shell);
+        self.insert_next_terminal(route, launch, cwd, window, cx);
+        true
+    }
+
+    pub(super) fn open_next_bare_terminal(
+        &mut self,
+        spec: &NativeSshSpec,
+        cwd: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host) = next_terminal::enabled().then(|| ssh_host(spec)).flatten() else {
+            return false;
+        };
+        let launch = cwd
+            .map(|path| {
+                path.to_str()
+                    .context("The SSH directory cannot be represented as UTF-8")
+            })
+            .transpose()
+            .map(|cwd| Launch {
+                argv: vec![],
+                cwd: cwd.map(str::to_owned),
+                size: next_terminal::INITIAL_SIZE,
+            });
+        self.insert_next_terminal(Route::Bare(host), launch, None, window, cx);
+        true
+    }
+
+    fn insert_next_terminal(
+        &mut self,
+        route: Route,
+        launch: anyhow::Result<Launch>,
+        group_cwd: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = self.spawn_group(group_cwd, cx);
+        let view = cx.new(|cx| NextTerminal::new(route, launch, None, self.font_size, cx));
         let workspace = self.workspace;
         cx.subscribe_in(
             &view,
@@ -63,7 +105,6 @@ impl LyrelApp {
         self.focus_active(window, cx);
         self.save_session(cx);
         cx.notify();
-        true
     }
 
     fn watch_next_terminal(
@@ -115,9 +156,15 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.window_workspace(cx).is_some() {
-            return;
-        }
+        let route = match self.window_workspace(cx) {
+            None => Route::Local,
+            Some(ws) => {
+                let Some(route) = ws.spec.as_deref().and_then(managed_route) else {
+                    return;
+                };
+                route
+            }
+        };
         let Some(root) = &layout.root else { return };
         let attached = self
             .tabs
@@ -140,7 +187,7 @@ impl LyrelApp {
             }
             let view = cx.new(|cx| {
                 NextTerminal::new(
-                    next_terminal::local_route(),
+                    route.clone(),
                     next_terminal::launch(None, None),
                     Some(terminal),
                     self.font_size,
@@ -171,4 +218,43 @@ impl LyrelApp {
             |_, _, _| {},
         );
     }
+}
+
+fn managed_route(spec: &NativeSshSpec) -> Option<Route> {
+    let host = ssh_host(spec)?;
+    let runtime = std::env::var("LYREL_NEXT_MANAGED_RUNTIME")
+        .unwrap_or_else(|_| "./.local/share/lyrel-next/lyrel-runtime".into());
+    let state = std::env::var("LYREL_NEXT_MANAGED_STATE")
+        .unwrap_or_else(|_| "./.local/share/lyrel-next/terminal".into());
+    Some(Route::Managed(ManagedSsh {
+        host,
+        runtime,
+        state,
+    }))
+}
+
+fn ssh_host(spec: &NativeSshSpec) -> Option<SshHost> {
+    if !matches!(spec.auth_mode, SshAuthMode::Auto | SshAuthMode::PublicKey)
+        || spec.identity_files.len() != 1
+        || spec.jump.is_some()
+        || !matches!(spec.proxy, SshProxy::None)
+        || !spec.verify_host_keys
+        || spec.key_passphrases.is_some()
+        || spec.agent_forward
+        || !spec.forwards.is_empty()
+    {
+        return None;
+    }
+    let identity = lyrel_core::core::ssh_profile::expand_identity_placeholders(
+        &spec.identity_files[0],
+        &spec.host,
+        &spec.user,
+    );
+    Some(SshHost {
+        host: spec.host.clone(),
+        port: spec.port,
+        user: spec.user.clone(),
+        identity: identity.into(),
+        known_hosts: lyrel_core::daemon::ssh::known_hosts::default_path()?,
+    })
 }

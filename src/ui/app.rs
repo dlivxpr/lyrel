@@ -2244,7 +2244,6 @@ impl LyrelApp {
                     crate::ui::agent_launch::run_when_ready(&slot, line, cx);
                 }
             }
-            _ if self.open_next_terminal(window, cx) => {}
             _ => self.new_tab_with_shell(None, window, cx),
         }
     }
@@ -2331,7 +2330,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.new_tab_slot(cwd, shell, window, cx);
+        if !self.open_next_terminal(cwd.as_deref(), shell.as_ref(), window, cx) {
+            self.new_tab_slot(cwd, shell, window, cx);
+        }
     }
 
     /// [`Self::new_tab_with_cwd`], answering with the pane it opened — `None`
@@ -2386,6 +2387,9 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_next_bare_terminal(&spec, remote_start_dir.as_deref(), window, cx) {
+            return;
+        }
         let view = Self::new_terminal_native(
             self.font_size,
             self.workspace,

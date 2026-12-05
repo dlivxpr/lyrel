@@ -13,7 +13,7 @@ pub(super) fn canvas(
     cursor: Option<Cursor>,
     font_size: f32,
     cx: &App,
-    resize: impl FnOnce(Size, &mut Window, &mut App) + 'static,
+    resize: impl FnOnce(Size, Option<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let fg = theme.foreground;
@@ -25,7 +25,7 @@ pub(super) fn canvas(
     );
     let font_size = px(font_size);
     gpui_canvas(
-        move |bounds, window, cx| {
+        move |_, window, _| {
             let line = window.text_system().shape_line(
                 "M".into(),
                 font_size,
@@ -38,17 +38,25 @@ pub(super) fn canvas(
                 None,
             );
             let cell = size(line.width().max(px(1.)), font_size * 1.25);
+            (font, cell)
+        },
+        move |bounds, (font, cell), window, cx| {
+            let caret = cursor.map(|cursor| Bounds {
+                origin: point(
+                    bounds.origin.x + cell.width * f32::from(cursor.col),
+                    bounds.origin.y + cell.height * f32::from(cursor.row),
+                ),
+                size: cell,
+            });
             resize(
                 Size {
                     cols: ((bounds.size.width / cell.width).floor() as u16).clamp(2, 400),
                     rows: ((bounds.size.height / cell.height).floor() as u16).clamp(1, 200),
                 },
+                caret,
                 window,
                 cx,
             );
-            (font, cell)
-        },
-        move |bounds, (font, cell), window, cx| {
             window.paint_quad(fill(bounds, bg));
             for (row_ix, row) in rows.iter().enumerate() {
                 let y = bounds.origin.y + cell.height * row_ix as f32;
@@ -56,8 +64,8 @@ pub(super) fn canvas(
                     break;
                 }
                 for run in &row.runs {
-                    let mut foreground = color(run.style.fg, fg, bg);
-                    let mut background = color(run.style.bg, fg, bg);
+                    let mut foreground = color(run.style.fg, fg);
+                    let mut background = color(run.style.bg, bg);
                     let flags = run.style.flags;
                     if flags & 32 != 0 {
                         std::mem::swap(&mut foreground, &mut background);
@@ -152,16 +160,10 @@ pub(super) fn canvas(
     .w_full()
 }
 
-fn color(color: Color, fg: Hsla, bg: Hsla) -> Hsla {
+fn color(color: Color, default: Hsla) -> Hsla {
     let index = match color {
         Color::Rgb(r, g, b) => return rgb(u32::from_be_bytes([0, r, g, b])).into(),
-        Color::Named(16..=u8::MAX) => {
-            return if matches!(color, Color::Named(255)) {
-                bg
-            } else {
-                fg
-            };
-        }
+        Color::Named(16..=u8::MAX) => return default,
         Color::Named(index) | Color::Indexed(index) => index,
     };
     let value = match index {
