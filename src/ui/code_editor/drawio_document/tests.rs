@@ -48,6 +48,20 @@ fn until(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContex
     settle(cx);
 }
 
+fn wait_for_save(app: &Entity<LyrelApp>, cx: &mut VisualTestContext, id: BufferId, path: &Path) {
+    // On Windows a direct read can fail while the Host holds the write lock.
+    // Acknowledge the save in the editor before inspecting the destination.
+    until(cx, |cx| {
+        app.read_with(cx, |app, cx| {
+            app.editor
+                .read(cx)
+                .buffers
+                .get(id)
+                .is_some_and(|file| file.path == path && !file.dirty && !file.saving)
+        })
+    });
+}
+
 fn fixture(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
@@ -676,17 +690,7 @@ fn a_save_writes_the_committed_bytes_and_clears_dirty(tcx: &mut TestAppContext) 
     });
     settle(&mut cx);
     confirm_pending_sync(&app, &mut cx);
-    // The Host write and its UI acknowledgement complete on different executors.
-    until(&mut cx, |cx| {
-        std::fs::read(&path).unwrap().as_slice() == committed.as_ref()
-            && app.read_with(cx, |app, cx| {
-                app.editor
-                    .read(cx)
-                    .buffers
-                    .get(id)
-                    .is_some_and(|file| !file.dirty)
-            })
-    });
+    wait_for_save(&app, &mut cx, id, &path);
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     app.read_with(&cx, |app, cx| {
         let file = app
@@ -857,12 +861,7 @@ fn a_mapped_host_round_trips_the_committed_diagram(tcx: &mut TestAppContext) {
     });
     settle(&mut cx);
     confirm_pending_sync(&app, &mut cx);
-    until(&mut cx, |_cx| {
-        std::fs::read(remote_dir.join("remote.drawio"))
-            .unwrap()
-            .as_slice()
-            == committed.as_ref()
-    });
+    wait_for_save(&app, &mut cx, id, Path::new("/remote.drawio"));
     assert_eq!(
         std::fs::read(remote_dir.join("remote.drawio"))
             .unwrap()
@@ -900,21 +899,11 @@ fn an_engine_save_request_writes_through_the_workbench(tcx: &mut TestAppContext)
         view.on_surface_event(SurfaceEvent::Save, cx);
     });
     settle(&mut cx);
-    // The frame sweep owns the request. Wait for both the Host write and
-    // its asynchronous acknowledgement in the editor.
+    // The frame sweep owns the request.
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     settle(&mut cx);
     confirm_pending_sync(&app, &mut cx);
-    until(&mut cx, |cx| {
-        std::fs::read(&path).unwrap().as_slice() == committed.as_ref()
-            && app.read_with(cx, |app, cx| {
-                app.editor
-                    .read(cx)
-                    .buffers
-                    .get(id)
-                    .is_some_and(|file| !file.dirty)
-            })
-    });
+    wait_for_save(&app, &mut cx, id, &path);
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     app.read_with(&cx, |app, cx| {
         assert!(
@@ -1091,9 +1080,8 @@ fn a_deferred_save_flushes_every_presentation_and_writes_once(tcx: &mut TestAppC
         view.on_surface_event(SurfaceEvent::SyncConfirmed { request }, cx);
     });
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
-    until(&mut cx, |_cx| {
-        std::fs::read(&target).is_ok_and(|bytes| bytes.as_slice() == committed.as_ref())
-    });
+    wait_for_save(&app, &mut cx, id, &target);
+    assert_eq!(std::fs::read(&target).unwrap().as_slice(), committed.as_ref());
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
     // The committer wrote without a second sync; the sibling reloaded to the
     // newer document, which retires its old engine session instead of asking
@@ -1223,9 +1211,8 @@ fn a_save_waits_for_each_presentations_own_sync_confirmation(tcx: &mut TestAppCo
         );
     });
     app.update_in(&mut cx, |app, window, cx| app.editor_sync(window, cx));
-    until(&mut cx, |_cx| {
-        std::fs::read(&target).is_ok_and(|bytes| bytes.as_slice() == original.as_slice())
-    });
+    wait_for_save(&app, &mut cx, id, &target);
+    assert_eq!(std::fs::read(&target).unwrap(), original);
     app.read_with(&cx, |app, cx| {
         let file = app
             .editor
@@ -1506,9 +1493,7 @@ fn save_as_writes_the_confirmed_model_to_the_chosen_target(tcx: &mut TestAppCont
     settle(&mut cx);
     // The engine answers the exact flush the save-as asked for.
     confirm_pending_sync(&app, &mut cx);
-    until(&mut cx, |_cx| {
-        std::fs::read(&target).is_ok_and(|bytes| bytes.as_slice() == committed.as_ref())
-    });
+    wait_for_save(&app, &mut cx, id, &target);
     assert_eq!(
         std::fs::read(&target).unwrap().as_slice(),
         committed.as_ref(),
