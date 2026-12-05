@@ -168,6 +168,7 @@ try {
     if ($new -notmatch 'NEXT-PORTABLE-602 (\d+)' -or [int]$Matches[1] -eq $portableOriginal.Id) { throw 'Separate portable Next terminal did not return a different PID' }
     $portableNextPid = [int]$Matches[1]
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows portable side-by-side kept foreground PID $($portableOriginal.Id) interactive. Next terminal PID $portableNextPid responded."
+    Write-Output "Windows portable side-by-side: daemon=$($portableDaemon.Id) foreground=$($portableOriginal.Id) next=$portableNextPid"
 
     $portableStage = Join-Path $fixture 'portable-update'
     New-Item -ItemType Directory -Path $portableStage | Out-Null
@@ -200,9 +201,14 @@ try {
     if ($LASTEXITCODE -eq 0 -or ($output -join "`n") -notmatch 'legacy Pane endpoint') { throw 'Portable replacement left the old legacy entry reachable' }
     if (Test-Path -LiteralPath "$portableConfig/daemon.port") { throw 'Opening the ended portable entry started a replacement endpoint' }
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Released Windows portable updater ended foreground PID $($portableOriginal.Id) and the old daemon. The separate Next daemon survived."
+    Write-Output "Windows portable in-place: stopped daemon=$($portableDaemon.Id) foreground=$($portableOriginal.Id), independent Next daemons survive"
 } finally {
     foreach ($daemon in $started) {
         if (-not $daemon.HasExited) { $daemon.Kill($true); $daemon.WaitForExit(5000) | Out-Null }
         $daemon.Dispose()
     }
 }
+
+# The final legacy CLI probe must fail. Report the scenario's own result
+# after its assertions and cleanup so the runner does not copy that probe's exit code.
+exit 0
