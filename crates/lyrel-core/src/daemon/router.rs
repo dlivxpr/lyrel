@@ -273,6 +273,13 @@ async fn drive(local: Stream, header: &RouteHeader) -> io::Result<()> {
                 write_frame(&mut write_half, ROUTE_KIND, &payload).await?;
                 None
             }
+            Ok(Performed::Runtime(paths)) => {
+                let mut ack = RouteAck::acted(RouteAction::EnsureRuntime);
+                ack.runtime_paths = Some(paths);
+                let payload = ack_payload(&ack)?;
+                write_frame(&mut write_half, ROUTE_KIND, &payload).await?;
+                None
+            }
             Err(e) => {
                 let message = format!("{e}");
                 log::warn!("route to {} failed: {message}", header.describe());
@@ -415,6 +422,7 @@ fn deliver(kind: u8, payload: &[u8], setup: &RouteSetup, relay: &Relay) {
 enum Performed {
     Linked(Box<RemoteLink>, Option<Arc<SshConnection>>),
     Acted(RouteAction),
+    Runtime((String, String)),
 }
 
 async fn perform(header: &RouteHeader, setup: &RouteSetup) -> anyhow::Result<Performed> {
@@ -428,6 +436,19 @@ async fn perform(header: &RouteHeader, setup: &RouteSetup) -> anyhow::Result<Per
         | RouteAction::UpdateServer) => {
             restart_server(header, setup, action).await?;
             Ok(Performed::Acted(action))
+        }
+        RouteAction::EnsureRuntime => {
+            let RouteTarget::Ssh(spec) = &header.target else {
+                anyhow::bail!("managed Runtime deployment requires an SSH host");
+            };
+            if !spec.verify_host_keys {
+                anyhow::bail!("managed Runtime deployment requires SSH host key verification");
+            }
+            Ok(Performed::Runtime(
+                SshManager::global()
+                    .ensure_remote_runtime(spec, setup)
+                    .await?,
+            ))
         }
     }
 }
@@ -822,6 +843,7 @@ mod tests {
                 link: Some("local-stdio".into()),
                 action: Some(RouteAction::Forward),
                 error: None,
+                runtime_paths: None,
             }
             .write(&mut daemon)
             .unwrap();
@@ -871,6 +893,7 @@ mod tests {
                 link: Some("session-exec".into()),
                 action: Some(RouteAction::Forward),
                 error: None,
+                runtime_paths: None,
             }
             .write(&mut daemon)
             .unwrap();
@@ -1045,6 +1068,7 @@ mod tests {
             link: Some("session-exec".into()),
             action: Some(RouteAction::Forward),
             error: None,
+            runtime_paths: None,
         };
         assert!(!forwarded.performed(RouteAction::RestartServer));
         assert!(forwarded.performed(RouteAction::Forward));
@@ -1152,6 +1176,7 @@ mod tests {
                 link: Some("wsl".into()),
                 action: Some(RouteAction::Forward),
                 error: None,
+                runtime_paths: None,
             }
             .write(&mut daemon)
             .unwrap();

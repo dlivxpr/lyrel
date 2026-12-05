@@ -123,14 +123,23 @@ pub(super) fn canvas(
                         if text.is_empty() || (text == " " && flags & (8 | 128 | 0xf00) == 0) {
                             continue;
                         }
-                        if let Some(glyph) = graphics.as_ref().and_then(|(graphics, _)| {
-                            graphics.glyph(text.chars().next()?.into())
-                        }) {
+                        if let Some(glyph) = graphics
+                            .as_ref()
+                            .and_then(|(graphics, _)| graphics.glyph(text.chars().next()?.into()))
+                        {
                             let baseline = *glyph_baseline.get_or_insert_with(|| {
                                 let text = window.text_system();
-                                text.baseline_offset(text.resolve_font(&font), font_size, cell.height)
+                                text.baseline_offset(
+                                    text.resolve_font(&font),
+                                    font_size,
+                                    cell.height,
+                                )
                             });
-                            let span = if run.cells.get(column + 1).is_some_and(String::is_empty) { 2 } else { 1 };
+                            let span = if run.cells.get(column + 1).is_some_and(String::is_empty) {
+                                2
+                            } else {
+                                1
+                            };
                             lyrel_terminal::glyph::paint(
                                 window,
                                 Bounds::new(point(x + cell.width * column as f32, y), cell),

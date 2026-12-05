@@ -194,9 +194,8 @@ impl Fingerprint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskConflict {
     /// Something else wrote the file while the buffer had edits of its own.
-    /// Carries the modification time that was seen, so "Keep mine" can accept
-    /// exactly that version as the one a save may replace.
-    Changed(Option<MTime>),
+    /// Keep Mine accepts only the version that was observed.
+    Changed(Option<MTime>, Option<lyrel_core::host::DocumentVersion>),
     /// The file is gone. The buffer is all that is left of it.
     Deleted,
 }

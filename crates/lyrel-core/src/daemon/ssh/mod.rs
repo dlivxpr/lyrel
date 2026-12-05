@@ -587,6 +587,20 @@ impl SshManager {
         Ok(())
     }
 
+    pub(crate) async fn ensure_remote_runtime(
+        &self,
+        spec: &NativeSshSpec,
+        setup: &RouteSetup,
+    ) -> anyhow::Result<(String, String)> {
+        // A deployment never borrows a session opened with weaker host trust.
+        let (conn, _) = self
+            .open_connection_for(spec, &setup.broker, ConnectionUse::Probe)
+            .await?;
+        Ok(setup
+            .blocking(move || crate::daemon::install::next::ensure(&conn))
+            .await??)
+    }
+
     pub fn open_remote_link_blocking(
         &self,
         spec: &NativeSshSpec,

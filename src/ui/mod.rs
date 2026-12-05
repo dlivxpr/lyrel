@@ -35,13 +35,13 @@ pub(crate) mod host_metrics;
 pub(crate) mod ime;
 pub mod keymap;
 pub(crate) mod legacy_sessions;
-mod next_terminal;
 pub mod local_link;
 pub(crate) mod lyrel_usage;
 pub mod machine_mirror;
 pub(crate) mod motion;
 #[cfg(test)]
 mod navigation_consumer_tests;
+mod next_terminal;
 pub mod notice;
 pub(crate) mod notification_history;
 pub(crate) mod palette;

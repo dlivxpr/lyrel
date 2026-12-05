@@ -404,6 +404,8 @@ fn byte_fixture() {
     output.flush().unwrap();
     let mut line = Vec::new();
     let mut replies = 0;
+    let mut batch = 0;
+    let wrapping_line = "wrap".repeat(16);
     while input.read_until(b'\n', &mut line).unwrap() > 0 {
         match line.as_slice() {
             b"split\n" => {
@@ -415,8 +417,21 @@ fn byte_fixture() {
             b"finish\n" => {
                 output.write_all(b"34;56mSTYLE\x1b[0m\x1b[?25lEND").unwrap();
             }
-            b"query\n" => {
-                output.write_all(b"\x1b[c").unwrap();
+            b"fill\n" => {
+                for index in 0..45 {
+                    writeln!(output, "\r{index:03} {wrapping_line} cells\r").unwrap();
+                }
+                batch += 1;
+                write!(output, "\r\nfill-complete:{batch}\r\n").unwrap();
+            }
+            b"query-start\n" => {
+                output.write_all(b"\r\nquery-pending:\x1b[").unwrap();
+            }
+            b"query\n" | b"query-end\n" => {
+                if line == b"query\n" {
+                    output.write_all(b"\x1b[").unwrap();
+                }
+                output.write_all(b"c").unwrap();
                 output.flush().unwrap();
                 let mut byte = [0];
                 let mut response = Vec::new();
@@ -428,6 +443,9 @@ fn byte_fixture() {
                 assert!(response.starts_with(b"\x1b[?"), "{response:?}");
                 replies += 1;
                 write!(output, "\r\nanswer:{replies}\r\n").unwrap();
+            }
+            b"fresh\n" => {
+                write!(output, "\r\nfresh:{pid}\r\n").unwrap();
             }
             b"blocked\n" => {
                 output.write_all(b"\r\nblocked-input\r\n").unwrap();

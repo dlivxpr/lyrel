@@ -31,9 +31,15 @@ impl Graphics {
         let reuse = previous.filter(|old| revision.is_some() && old.revision == revision);
         if let Some(old) = reuse.filter(|old| {
             old.placements == resources.placements
-                && old.placements.iter().all(|p| old.images.contains_key(&p.graphic))
+                && old
+                    .placements
+                    .iter()
+                    .all(|p| old.images.contains_key(&p.graphic))
                 && resources.glyphs.len() == old.glyphs.len()
-                && resources.glyphs.iter().all(|cp| old.glyphs.contains_key(cp))
+                && resources
+                    .glyphs
+                    .iter()
+                    .all(|cp| old.glyphs.contains_key(cp))
         }) {
             return old.clone();
         }
@@ -41,7 +47,8 @@ impl Graphics {
         let visible_glyphs = resources.glyphs.clone();
         let mut images = BTreeMap::new();
         for placement in &placements {
-            if let std::collections::btree_map::Entry::Vacant(slot) = images.entry(placement.graphic)
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                images.entry(placement.graphic)
                 && let Some(image) = reuse
                     .and_then(|old| old.images.get(&placement.graphic).cloned())
                     .or_else(|| Image::read(client, placement.graphic).map(Arc::new))
@@ -49,13 +56,21 @@ impl Graphics {
                 slot.insert(image);
             }
         }
-        let glyphs = visible_glyphs.into_iter().filter_map(|cp| {
-            let glyph = reuse
-                .and_then(|old| old.glyphs.get(&cp).cloned())
-                .or_else(|| registered_glyph(client, cp).map(Arc::new))?;
-            Some((cp, glyph))
-        }).collect();
-        Arc::new(Self { revision, placements, images, glyphs })
+        let glyphs = visible_glyphs
+            .into_iter()
+            .filter_map(|cp| {
+                let glyph = reuse
+                    .and_then(|old| old.glyphs.get(&cp).cloned())
+                    .or_else(|| registered_glyph(client, cp).map(Arc::new))?;
+                Some((cp, glyph))
+            })
+            .collect();
+        Arc::new(Self {
+            revision,
+            placements,
+            images,
+            glyphs,
+        })
     }
 
     pub(super) fn glyph(&self, cp: u32) -> Option<&GlyphView> {
@@ -64,7 +79,10 @@ impl Graphics {
 
     pub(super) fn retire(&self, next: Option<&Self>, cx: &mut App) {
         for (&id, image) in &self.images {
-            if !next.and_then(|next| next.images.get(&id)).is_some_and(|new| Arc::ptr_eq(image, new)) {
+            if !next
+                .and_then(|next| next.images.get(&id))
+                .is_some_and(|new| Arc::ptr_eq(image, new))
+            {
                 cx.drop_image(image.data.clone(), None);
             }
         }
@@ -101,7 +119,10 @@ impl Graphics {
                 let fit = (available_width / width as f32).min(available_height / height as f32);
                 (fit, fit)
             } else {
-                (available_width / width as f32, available_height / height as f32)
+                (
+                    available_width / width as f32,
+                    available_height / height as f32,
+                )
             };
             if sx <= px(0.) || sy <= px(0.) {
                 continue;
@@ -120,7 +141,14 @@ impl Graphics {
                 size(sx * image.width as f32, sy * image.height as f32),
             );
             window.paint_layer(visible, |window| {
-                let _ = window.paint_image(visible, full, Corners::default(), image.data.clone(), 0, false);
+                let _ = window.paint_image(
+                    visible,
+                    full,
+                    Corners::default(),
+                    image.data.clone(),
+                    0,
+                    false,
+                );
             });
         }
     }
@@ -128,7 +156,13 @@ impl Graphics {
 
 impl Image {
     fn read(client: &mut Client, id: ResourceId) -> Option<Self> {
-        let ResourceContent::Pixels { width, height, channels, mut bytes } = client.resource(id).ok()? else {
+        let ResourceContent::Pixels {
+            width,
+            height,
+            channels,
+            mut bytes,
+        } = client.resource(id).ok()?
+        else {
             return None;
         };
         let pixels = width.checked_mul(height)?;
@@ -154,15 +188,25 @@ impl Image {
         let height = height.try_into().ok()?;
         let rgba = image::RgbaImage::from_raw(width, height, bytes)?;
         let data = RenderImage::new(SmallVec::from_elem(image::Frame::new(rgba), 1));
-        Some(Self { data: Arc::new(data), width, height })
+        Some(Self {
+            data: Arc::new(data),
+            width,
+            height,
+        })
     }
 }
 
 fn registered_glyph(client: &mut Client, cp: u32) -> Option<GlyphView> {
-    let ResourceContent::Glyph { units_per_em, width, layout, outlines, colors: None } =
-        client.resource(ResourceId::Glyph(cp)).ok()? else {
-            return None;
-        };
+    let ResourceContent::Glyph {
+        units_per_em,
+        width,
+        layout,
+        outlines,
+        colors: None,
+    } = client.resource(ResourceId::Glyph(cp)).ok()?
+    else {
+        return None;
+    };
     let outline = glyf_decode::decode(outlines.first()?).ok()?;
     Some(GlyphView {
         revision: 0,
@@ -173,9 +217,23 @@ fn registered_glyph(client: &mut Client, cp: u32) -> Option<GlyphView> {
             aw: layout.advance,
             lh: layout.height,
             ymin: layout.ymin,
-            size: *[GlyphSize::Height, GlyphSize::Advance, GlyphSize::Contain, GlyphSize::Cover, GlyphSize::Stretch].get(layout.size as usize)?,
-            align_h: *[GlyphAlignH::Start, GlyphAlignH::Center, GlyphAlignH::End].get(layout.align_horizontal as usize)?,
-            align_v: *[GlyphAlignV::Start, GlyphAlignV::Center, GlyphAlignV::End, GlyphAlignV::Baseline].get(layout.align_vertical as usize)?,
+            size: *[
+                GlyphSize::Height,
+                GlyphSize::Advance,
+                GlyphSize::Contain,
+                GlyphSize::Cover,
+                GlyphSize::Stretch,
+            ]
+            .get(layout.size as usize)?,
+            align_h: *[GlyphAlignH::Start, GlyphAlignH::Center, GlyphAlignH::End]
+                .get(layout.align_horizontal as usize)?,
+            align_v: *[
+                GlyphAlignV::Start,
+                GlyphAlignV::Center,
+                GlyphAlignV::End,
+                GlyphAlignV::Baseline,
+            ]
+            .get(layout.align_vertical as usize)?,
             pad: layout.padding.map(f32::from_bits),
         },
     })

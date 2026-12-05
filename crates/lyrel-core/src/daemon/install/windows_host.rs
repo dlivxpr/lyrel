@@ -225,6 +225,20 @@ pub(crate) fn stop_command(binary: &str) -> String {
 /// nonce, exactly like the unix wrapper.
 /// Resolve the supervisor on the target, never from the client's installation.
 /// Selection happens once; a failed launch is not retried with another shell.
+pub(crate) fn next_runtime_launch(runtime: &str, state: &str, holder: &str) -> String {
+    let supervisor = script(
+        "next-supervise",
+        &format!(
+            "& {} {} {} *>> {}\nexit $LASTEXITCODE\n",
+            ps_quote(runtime),
+            ps_quote(state),
+            ps_quote(holder),
+            ps_quote(&format!("{state}.startup.log")),
+        ),
+    );
+    launch_supervisor(&supervisor)
+}
+
 pub(crate) fn launch_command(binary: &str, log: &str, exit: &str, nonce: &str) -> String {
     let exe = asset::windows_native_path(binary).unwrap_or_else(|| binary.to_string());
     let log_native = asset::windows_native_path(log).unwrap_or_else(|| log.to_string());
@@ -253,6 +267,10 @@ pub(crate) fn launch_command(binary: &str, log: &str, exit: &str, nonce: &str) -
             nonce = ps_quote(nonce),
         ),
     );
+    launch_supervisor(&supervisor)
+}
+
+fn launch_supervisor(supervisor: &str) -> String {
     // The supervisor is encoded on the far end rather than here: encoding it
     // twice would put it on the wire as base64 of base64 of UTF-16, and the
     // outer line has to fit cmd.exe's 8191 characters.
@@ -280,7 +298,7 @@ pub(crate) fn launch_command(binary: &str, log: &str, exit: &str, nonce: &str) -
                exit 1\n\
              }}\n\
              exit 0\n",
-            supervisor = ps_quote(&supervisor),
+            supervisor = ps_quote(supervisor),
         ),
     )
 }

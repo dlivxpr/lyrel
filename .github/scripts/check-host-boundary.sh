@@ -162,6 +162,16 @@ crates/lyrel-workbench-editor/src/lsp/locations.rs|std::fs::read_to_string
 crates/lyrel-workbench-editor/src/lsp/mod.rs|std::fs::read_to_string
 crates/lyrel-workbench-editor/src/lsp/servers.rs|std::fs::metadata
 crates/lyrel-workbench-editor/src/lsp/servers.rs|std::fs::read_to_string
+# The Windows helper source is a fixed child of current_exe's installation
+# directory. Destinations live in the local Runtime state cache and its tempdir.
+src/ui/next_terminal/connection.rs|std::fs::create_dir_all(&cache)
+src/ui/next_terminal/connection.rs|std::fs::copy(source, &destination)
+src/ui/next_terminal/connection.rs|std::fs::File::open(&destination)
+src/ui/next_terminal/connection.rs|std::fs::create_dir_all(&destination)
+src/ui/next_terminal/connection.rs|std::fs::read(conpty.join(name))
+src/ui/next_terminal/connection.rs|std::fs::write(destination.join(name), bytes)
+src/ui/next_terminal/connection.rs|std::fs::rename(staged.path(), &target)
+
 # LSP fixtures are excluded through their actual cfg(test) module declaration.
 EOF
 )

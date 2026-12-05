@@ -1464,8 +1464,22 @@ impl EditorBuffers {
         let Some(id) = self.at(host.id(), path) else {
             return;
         };
-        let Some(seq) = self.get(id).map(|file| file.reload_seq) else {
+        let Some(file) = self.get(id).filter(|file| !file.saving) else {
             return;
+        };
+        let seq = file.reload_seq;
+        let baseline = file.disk_mtime;
+        let dirty = file.dirty
+            || file
+                .input
+                .source_document(cx)
+                .is_some_and(|doc| doc.read(cx).has_composition());
+        let read_limit = if !dirty || !file.input.is_savable() {
+            0
+        } else if file.input.drawio().is_some() {
+            drawio::MAX_DOCUMENT_BYTES as u64
+        } else {
+            MAX_FILE_BYTES
         };
         let generation = self.watch_generation;
         let target = path.to_path_buf();
@@ -1474,12 +1488,26 @@ impl EditorBuffers {
             host.clone(),
             window,
             cx,
-            move |h| match h.stat(&target) {
-                Ok(meta) => Observed::Present(meta.mtime),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Observed::Missing,
-                Err(_) => Observed::Present(None),
+            move |h| {
+                let observed = match h.stat(&target) {
+                    Ok(meta) => Observed::Present(meta.mtime),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Observed::Missing,
+                    Err(_) => Observed::Present(None),
+                };
+                let version = match observed {
+                    Observed::Present(mtime)
+                        if read_limit != 0 && (mtime.is_none() || mtime != baseline) =>
+                    {
+                        read_file_segmented(h, &target, read_limit, &CancelToken::default(), |_| {})
+                            .ok()
+                            .filter(|read| read.meta.mtime == mtime)
+                            .map(|read| DocumentVersion::of_bytes(&read.bytes))
+                    }
+                    _ => None,
+                };
+                (observed, version)
             },
-            move |view, observed, window, cx| {
+            move |view, (observed, version), window, cx| {
                 let owner = &mut view.buffers;
                 if owner.watch_generation != generation {
                     return;
@@ -1490,7 +1518,7 @@ impl EditorBuffers {
                 {
                     return;
                 }
-                if owner.apply_external_change(id, observed, cx) {
+                if owner.apply_external_change(id, observed, version, cx) {
                     owner.reload(
                         id,
                         window,
@@ -1509,6 +1537,7 @@ impl EditorBuffers {
         &mut self,
         id: BufferId,
         observed: Observed,
+        version: Option<DocumentVersion>,
         cx: &mut Context<E>,
     ) -> bool {
         let Some(file) = self.get_mut(id) else {
@@ -1527,13 +1556,15 @@ impl EditorBuffers {
             ExternalChange::Ignore => {}
             ExternalChange::Conflict => {
                 if let Observed::Present(mtime) = observed {
-                    file.conflict = Some(DiskConflict::Changed(mtime));
+                    file.conflict = Some(DiskConflict::Changed(mtime, version));
                 }
+                super::draft::publish_disk(file, cx);
                 cx.notify();
             }
             ExternalChange::Deleted => {
                 file.conflict = Some(DiskConflict::Deleted);
                 file.disk_mtime = None;
+                super::draft::publish_disk(file, cx);
                 cx.notify();
             }
             ExternalChange::Reload => return true,
@@ -1728,7 +1759,10 @@ impl EditorBuffers {
                             // The freshest bytes stay on disk while the engine
                             // edits live in the document; "Keep mine" now has
                             // a real side to keep.
-                            file.conflict = Some(DiskConflict::Changed(drawio.mtime));
+                            file.conflict = Some(DiskConflict::Changed(
+                                drawio.mtime,
+                                Some(DocumentVersion::of_bytes(&drawio.bytes)),
+                            ));
                             cx.notify();
                             return;
                         }
@@ -1813,7 +1847,8 @@ impl EditorBuffers {
                     || input_lease
                         .is_some_and(|lease| file.input.source_edit_revision(cx) != Some(lease))
                 {
-                    file.conflict = Some(DiskConflict::Changed(Some(mtime)));
+                    file.conflict = Some(DiskConflict::Changed(Some(mtime), Some(version)));
+                    super::draft::publish_disk(file, cx);
                     cx.notify();
                     return;
                 }
@@ -1823,7 +1858,8 @@ impl EditorBuffers {
                             .as_ref()
                             .is_none_or(|document| document.read(cx).has_composition())
                 }) {
-                    file.conflict = Some(DiskConflict::Changed(Some(mtime)));
+                    file.conflict = Some(DiskConflict::Changed(Some(mtime), Some(version)));
+                    super::draft::publish_disk(file, cx);
                     cx.notify();
                     return;
                 }
