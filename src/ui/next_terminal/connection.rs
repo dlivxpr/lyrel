@@ -19,7 +19,10 @@ use super::graphics::Graphics;
 #[derive(Clone)]
 pub(crate) enum Route {
     Local,
-    Bare(SshHost),
+    Bare {
+        spec: Box<NativeSshSpec>,
+        host: SshHost,
+    },
     Managed {
         spec: Box<NativeSshSpec>,
         host: SshHost,
@@ -36,7 +39,7 @@ impl Route {
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
         match self {
-            Self::Local | Self::Bare(_) => connect_local(&state, after_transfer),
+            Self::Local | Self::Bare { .. } => connect_local(&state, after_transfer),
             Self::Managed { spec, host } => {
                 if after_transfer || managed.is_none() {
                     crate::daemon::spawn::ensure_running()
@@ -62,7 +65,7 @@ impl Route {
 
     fn open(&self, launch: Launch) -> ClientRequest {
         match self {
-            Self::Bare(host) => ClientRequest::OpenSsh {
+            Self::Bare { host, .. } => ClientRequest::OpenSsh {
                 host: host.clone(),
                 launch,
             },

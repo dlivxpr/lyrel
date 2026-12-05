@@ -3119,6 +3119,14 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneSlot> {
+        let active = self.tabs.get(self.tabs.active_index())?;
+        if let Some(PaneSlot::Next(source)) = active.command_target(window, cx) {
+            let tab = active.id();
+            if !self.guard_local_spawn(window, cx) {
+                return None;
+            }
+            return self.split_next_slot(tab, source, axis, spawn, cwd.as_deref(), window, cx);
+        }
         let workspace_override = cwd.as_ref().map(|_| self.window_workspace(cx));
         let request = self.tabs.get(self.tabs.active_index())?.prepare_split(
             spawn,
@@ -3214,6 +3222,10 @@ impl LyrelApp {
         }
         if !confirmed && let Some(reason) = self.focused_pane_close_reason(window, cx) {
             self.ask_before_closing(CloseTarget::Pane(pane), reason, window, cx);
+            return;
+        }
+        if let PaneSlot::Next(view) = slot {
+            self.close_next_leaf(self.tabs.active_index(), view, mode, window, cx);
             return;
         }
         self.maximized = None;
@@ -4477,7 +4489,8 @@ impl LyrelApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let retain_next = !mode.terminate_now() && self.tabs[index].next_terminal().is_some();
+        let retain_next = !mode.terminate_now() && !next.is_empty()
+            && next.len() == self.tabs[index].pane.leaves().len();
         if !retain_next
             && next
                 .iter()
@@ -4560,7 +4573,7 @@ impl LyrelApp {
         let sidebar_had_focus = self.sidebar_nav_focus.is_focused(window);
         let removed = self.tabs.remove(index);
         if retain_next {
-            self.retain_next_close(removed, index, window, cx);
+            self.retain_next_close(removed, index, None, window, cx);
         }
         // The closed tab's Working agents went with it; automatic mode
         // re-evaluates once this update unwinds.

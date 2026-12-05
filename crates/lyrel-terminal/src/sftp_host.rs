@@ -362,6 +362,7 @@ impl Host for SftpHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyrel_ui_base::route::SftpRoute;
 
     #[test]
     fn the_host_id_is_stable_and_never_local() {
