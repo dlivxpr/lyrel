@@ -14,12 +14,18 @@ use lyrel_wire::terminal::{
 
 pub struct Client {
     wire: Wire,
+    save_wire: Option<SaveConnection>,
     screen: Option<Screen>,
     rows: Vec<Row>,
     resources: ViewportResources,
     state: Option<std::path::PathBuf>,
     draining: bool,
     _tunnel: Option<Tunnel>,
+}
+
+enum SaveConnection {
+    Managed,
+    Current(Wire),
 }
 
 struct Tunnel(Child);
@@ -71,6 +77,7 @@ impl Client {
     pub fn connect(state: &Path) -> Result<Self> {
         Ok(Self {
             wire: dial(&Endpoint::runtime(state)?)?,
+            save_wire: None,
             screen: None,
             rows: Vec::new(),
             state: Some(state.to_path_buf()),
@@ -84,6 +91,7 @@ impl Client {
         let (wire, tunnel) = managed_tunnel(runtime, spec)?;
         Ok(Self {
             wire,
+            save_wire: None,
             screen: None,
             rows: Vec::new(),
             resources: ViewportResources::default(),
@@ -102,30 +110,60 @@ impl Client {
         baseline: lyrel_wire::file::Baseline,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        self.wire
-            .send(&ClientRequest::File(lyrel_wire::file::Request::Save {
-                id: id.into(),
-                target,
-                baseline,
-                bytes,
-            }))?;
+        if self.save_wire.is_some() {
+            bail!("await the outstanding document save first");
+        }
+        let writer = self.current_file_writer()?;
+        let request = ClientRequest::File(lyrel_wire::file::Request::Save {
+            id: id.into(),
+            target,
+            baseline,
+            bytes,
+        });
+        self.save_wire = Some(if let Some(mut wire) = writer {
+            wire.send(&request)?;
+            SaveConnection::Current(wire)
+        } else {
+            self.wire.send(&request)?;
+            SaveConnection::Managed
+        });
         Ok(())
     }
 
     pub fn finish_save(&mut self) -> Result<lyrel_wire::file::Reply> {
-        match self.receive()? {
+        let response = match self.save_wire.take().context("no outstanding save")? {
+            SaveConnection::Current(mut wire) => Self::receive(&mut wire)?,
+            SaveConnection::Managed => Self::receive(&mut self.wire)?,
+        };
+        match response {
             ClientResponse::File(reply) => Ok(reply),
             _ => bail!("unexpected document writer reply"),
         }
     }
 
     pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
-        self.wire.send(&request)?;
-        self.receive()
+        let mut writer = if matches!(request, ClientRequest::File(_)) {
+            self.current_file_writer()?
+        } else {
+            None
+        };
+        if writer.is_none() && matches!(self.save_wire, Some(SaveConnection::Managed)) {
+            bail!("await the outstanding managed save before reusing its connection");
+        }
+        let wire = writer.as_mut().unwrap_or(&mut self.wire);
+        wire.send(&request)?;
+        Self::receive(wire)
     }
 
-    fn receive(&mut self) -> Result<ClientResponse> {
-        let response = self.wire.recv()?;
+    fn current_file_writer(&self) -> Result<Option<Wire>> {
+        self.state
+            .as_ref()
+            .map(|state| dial(&Endpoint::runtime(state)?))
+            .transpose()
+    }
+
+    fn receive(wire: &mut Wire) -> Result<ClientResponse> {
+        let response = wire.recv()?;
         match response {
             ClientResponse::Error { code, message } => bail!("{code}: {message}"),
             response => Ok(response),

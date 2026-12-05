@@ -40,7 +40,10 @@ fn status_is(error: &Error, code: StatusCode) -> bool {
 }
 
 fn time(attrs: &FileAttributes) -> Option<MTime> {
-    attrs.mtime.map(|secs| MTime { secs: secs.into(), nanos: 0 })
+    attrs.mtime.map(|secs| MTime {
+        secs: secs.into(),
+        nanos: 0,
+    })
 }
 
 fn unsupported(message: &'static str) -> anyhow::Error {
@@ -57,11 +60,23 @@ fn strings(parts: &[&str]) -> Vec<u8> {
 }
 
 impl Session {
-    pub async fn open(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self> {
+    pub async fn open(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<Self> {
         let raw = RawSftpSession::new(stream);
         let version = raw.init().await?;
-        let supported = |key| version.extensions.get(key).is_some_and(|version| version == "1");
-        Ok(Self { raw, replace: supported(POSIX_RENAME), create: supported(HARDLINK), sync: supported(FSYNC) })
+        let supported = |key| {
+            version
+                .extensions
+                .get(key)
+                .is_some_and(|version| version == "1")
+        };
+        Ok(Self {
+            raw,
+            replace: supported(POSIX_RENAME),
+            create: supported(HARDLINK),
+            sync: supported(FSYNC),
+        })
     }
 
     async fn canonical(&self, path: &str) -> Result<String> {
@@ -82,16 +97,22 @@ impl Session {
     }
 
     pub async fn read(&self, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
-        let handle = match self.raw.open(path, OpenFlags::READ, FileAttributes::empty()).await {
+        let handle = match self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+        {
             Ok(handle) => handle.handle,
             Err(error) if status_is(&error, StatusCode::NoSuchFile) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let result = async {
             let mut output = Vec::new();
-            self.scan(&handle, max, |bytes| output.extend_from_slice(bytes)).await?;
+            self.scan(&handle, max, |bytes| output.extend_from_slice(bytes))
+                .await?;
             Ok(Some(output))
-        }.await;
+        }
+        .await;
         let _ = self.raw.close(handle).await;
         result
     }
@@ -99,7 +120,10 @@ impl Session {
     async fn scan(&self, handle: &str, max: u64, mut feed: impl FnMut(&[u8])) -> Result<u64> {
         let mut count = 0;
         loop {
-            let request = max.saturating_sub(count).saturating_add(1).min(u64::from(CHUNK)) as u32;
+            let request = max
+                .saturating_sub(count)
+                .saturating_add(1)
+                .min(u64::from(CHUNK)) as u32;
             match self.raw.read(handle, count, request).await {
                 Ok(data) => {
                     if data.data.is_empty() {
@@ -107,7 +131,11 @@ impl Session {
                     }
                     count += data.data.len() as u64;
                     if count > max {
-                        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "SFTP document exceeds size limit").into());
+                        return Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            "SFTP document exceeds size limit",
+                        )
+                        .into());
                     }
                     feed(&data.data);
                 }
@@ -118,19 +146,38 @@ impl Session {
     }
 
     async fn version_matches(&self, path: &str, expected: DocumentVersion) -> Result<bool> {
-        let handle = self.raw.open(path, OpenFlags::READ, FileAttributes::empty()).await?.handle;
+        let handle = self
+            .raw
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await?
+            .handle;
         let result = async {
             let metadata = self.raw.fstat(&handle).await?.attrs;
-            if metadata.size.is_some_and(|size| size != expected.byte_len()) {
+            if metadata
+                .size
+                .is_some_and(|size| size != expected.byte_len())
+            {
                 return Ok(false);
             }
             let mut digest = Sha256::new();
-            match self.scan(&handle, expected.byte_len(), |bytes| digest.update(bytes)).await {
-                Ok(len) => Ok(DocumentVersion::from_digest(len, digest.finalize().into()) == expected),
-                Err(error) if error.downcast_ref::<io::Error>().is_some_and(|err| err.kind() == io::ErrorKind::FileTooLarge) => Ok(false),
+            match self
+                .scan(&handle, expected.byte_len(), |bytes| digest.update(bytes))
+                .await
+            {
+                Ok(len) => {
+                    Ok(DocumentVersion::from_digest(len, digest.finalize().into()) == expected)
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|err| err.kind() == io::ErrorKind::FileTooLarge) =>
+                {
+                    Ok(false)
+                }
                 Err(error) => Err(error),
             }
-        }.await;
+        }
+        .await;
         let _ = self.raw.close(handle).await;
         result
     }
@@ -155,33 +202,79 @@ impl Session {
         }
     }
 
-    pub async fn write(&self, path: &str, bytes: &[u8], baseline: WriteBaseline) -> Result<DocumentWrite> {
+    pub async fn write(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        baseline: WriteBaseline,
+    ) -> Result<DocumentWrite> {
         let version = DocumentVersion::of_bytes(bytes);
         if baseline == WriteBaseline::Overwrite {
-            let handle = self.raw.open(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE, FileAttributes::empty()).await
+            let handle = self
+                .raw
+                .open(
+                    path,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                    FileAttributes::empty(),
+                )
+                .await
                 .map_err(|error| -> anyhow::Error {
-                    if matches!(error, Error::Status(_)) { error.into() } else { OutcomeUnknown.into() }
-                })?.handle;
+                    if matches!(error, Error::Status(_)) {
+                        error.into()
+                    } else {
+                        OutcomeUnknown.into()
+                    }
+                })?
+                .handle;
             let result = self.fill(&handle, bytes).await;
             let close = self.raw.close(&handle).await;
             if result.is_err() || close.is_err() {
                 return Err(OutcomeUnknown.into());
             }
-            return Ok(DocumentWrite::Saved { version, mtime: None });
+            return Ok(DocumentWrite::Saved {
+                version,
+                mtime: None,
+            });
         }
 
-        let original = self.attrs(path).await.context("cannot validate SFTP target; use Save As or explicit overwrite")?;
+        let original = self
+            .attrs(path)
+            .await
+            .context("cannot validate SFTP target; use Save As or explicit overwrite")?;
         let (target, attrs) = match (baseline, original) {
-            (WriteBaseline::Version(_), None) => return Ok(DocumentWrite::Conflict { mtime: None }),
-            (WriteBaseline::Missing, Some(attrs)) => return Ok(DocumentWrite::Conflict { mtime: time(&attrs) }),
-            (WriteBaseline::Version(_), Some(_)) if !self.replace => return Err(unsupported("SFTP atomic replacement is unavailable; use Save As or explicit overwrite")),
-            (WriteBaseline::Missing, None) if !self.create => return Err(unsupported("SFTP exclusive publication is unavailable; use another Save As location or explicit overwrite")),
+            (WriteBaseline::Version(_), None) => {
+                return Ok(DocumentWrite::Conflict { mtime: None });
+            }
+            (WriteBaseline::Missing, Some(attrs)) => {
+                return Ok(DocumentWrite::Conflict {
+                    mtime: time(&attrs),
+                });
+            }
+            (WriteBaseline::Version(_), Some(_)) if !self.replace => {
+                return Err(unsupported(
+                    "SFTP atomic replacement is unavailable; use Save As or explicit overwrite",
+                ));
+            }
+            (WriteBaseline::Missing, None) if !self.create => {
+                return Err(unsupported(
+                    "SFTP exclusive publication is unavailable; use another Save As location or explicit overwrite",
+                ));
+            }
             (WriteBaseline::Version(_), Some(_)) => {
                 let target = self.canonical(path).await?;
-                let attrs = self.attrs(&target).await?.context("SFTP symlink target is unavailable")?;
+                let attrs = self
+                    .attrs(&target)
+                    .await?
+                    .context("SFTP symlink target is unavailable")?;
                 let mode = attrs.permissions.filter(|mode| mode & 0o170000 == 0o100000);
-                if mode.is_none() || attrs.uid.is_none() || attrs.gid.is_none() || mode.is_some_and(|mode| mode & 0o222 == 0) {
-                    return Err(unsupported("SFTP cannot preserve file ownership or mode; use Save As or explicit overwrite"));
+                if mode.is_none()
+                    || attrs.uid.is_none()
+                    || attrs.gid.is_none()
+                    || mode.is_some_and(|mode| mode & 0o222 == 0)
+                {
+                    return Err(unsupported(
+                        "SFTP cannot preserve file ownership or mode; use Save As or explicit overwrite",
+                    ));
                 }
                 (target, Some(attrs))
             }
@@ -192,7 +285,15 @@ impl Session {
         let temp = format!("{parent}/.lyrel-save-{}", Uuid::new_v4());
         let mut initial = FileAttributes::empty();
         initial.permissions = Some(0o600);
-        let handle = self.raw.open(&temp, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, initial).await?.handle;
+        let handle = self
+            .raw
+            .open(
+                &temp,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                initial,
+            )
+            .await?
+            .handle;
         let prepared = self.fill(&handle, bytes).await;
         let closed = self.raw.close(&handle).await;
         let result = async {

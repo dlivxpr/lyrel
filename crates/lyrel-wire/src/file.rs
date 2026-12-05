@@ -17,7 +17,10 @@ pub struct Version {
 
 impl Version {
     pub fn of(bytes: &[u8]) -> Self {
-        Self { len: bytes.len() as u64, sha256: Sha256::digest(bytes).into() }
+        Self {
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
     }
 }
 
@@ -42,17 +45,35 @@ pub struct Target {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    SetSftpPolicy { host: SshHost, best_effort: bool },
+    SetSftpPolicy {
+        host: SshHost,
+        best_effort: bool,
+    },
     Read(Target),
-    Save { id: Uuid, target: Target, baseline: Baseline, bytes: Vec<u8> },
-    Reconcile { id: Uuid, target: Target },
-    Acknowledge { id: Uuid },
+    Save {
+        id: Uuid,
+        target: Target,
+        baseline: Baseline,
+        bytes: Vec<u8>,
+    },
+    Reconcile {
+        id: Uuid,
+        target: Target,
+    },
+    Acknowledge {
+        id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
-    Policy { best_effort: bool, disclosure: String },
-    Read { bytes: Option<Vec<u8>> },
+    Policy {
+        best_effort: bool,
+        disclosure: String,
+    },
+    Read {
+        bytes: Option<Vec<u8>>,
+    },
     Saved(Version),
     Conflict,
     /// A read found the original baseline. Submit a new operation to retry.

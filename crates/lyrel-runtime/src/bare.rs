@@ -33,7 +33,8 @@ pub(crate) enum Command {
 
 impl Bare {
     pub fn spawn(host: SshHost, launch: Launch) -> Result<Self> {
-        if !launch.size.valid() || launch.argv.iter().any(|arg| arg.contains('\0'))
+        if !launch.size.valid()
+            || launch.argv.iter().any(|arg| arg.contains('\0'))
             || launch.cwd.as_ref().is_some_and(|path| path.contains('\0'))
         {
             bail!("invalid SSH terminal command or size");
@@ -46,7 +47,8 @@ impl Bare {
             offset: 0,
         }));
         let tracked = Arc::clone(&state);
-        let (commands, mut receive) = async_mpsc::channel::<(Command, mpsc::SyncSender<Result<()>>)>(16);
+        let (commands, mut receive) =
+            async_mpsc::channel::<(Command, mpsc::SyncSender<Result<()>>)>(16);
         let (ready, opened) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("bare-ssh-terminal".into()).spawn(move || {
             let run = || -> Result<Option<u32>> {
@@ -110,9 +112,14 @@ impl Bare {
             state.process = Process::SshDisconnected { exit_code };
             state.revision += 1;
         })?;
-        opened.recv_timeout(Duration::from_secs(10)).context("waiting for SSH terminal startup")??;
+        opened
+            .recv_timeout(Duration::from_secs(10))
+            .context("waiting for SSH terminal startup")??;
         Ok(Self {
-            id: Terminal { id: Uuid::new_v4(), generation: Uuid::new_v4() },
+            id: Terminal {
+                id: Uuid::new_v4(),
+                generation: Uuid::new_v4(),
+            },
             controller: Mutex::new(None),
             state,
             commands,
@@ -125,7 +132,9 @@ impl Bare {
 
     pub fn command(&self, command: Command) -> Result<WriteOutcome> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.commands.try_send((command, reply)).context("SSH terminal disconnected or busy")?;
+        self.commands
+            .try_send((command, reply))
+            .context("SSH terminal disconnected or busy")?;
         Ok(match result.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => WriteOutcome::Applied,
             _ => WriteOutcome::OutcomeUnknown,

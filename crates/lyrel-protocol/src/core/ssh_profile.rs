@@ -39,6 +39,8 @@ pub struct SshProfile {
     /// clipboard with OSC 5522. Off by default because terminal output is
     /// otherwise enough to replace data outside the terminal.
     pub remote_clipboard_write: bool,
+    /// Opt in to best-effort conditional Save on bare SFTP for this host.
+    pub best_effort_sftp: bool,
     pub login_scripts: Vec<String>,
     pub x11: bool,
 
@@ -71,6 +73,7 @@ impl Default for SshProfile {
             skip_banner: false,
             shell_integration: true,
             remote_clipboard_write: false,
+            best_effort_sftp: false,
             login_scripts: Vec::new(),
             x11: false,
             algorithms: Algorithms::default(),
@@ -587,6 +590,7 @@ mod tests {
         assert_eq!(p.auth, AuthMode::Auto);
         assert!(p.credential_ref.is_none());
         assert!(!p.remote_clipboard_write);
+        assert!(!p.best_effort_sftp);
 
         let p: SshProfile =
             serde_json::from_str(r#"{"name":"old","host":"h","use_system_ssh":true}"#).unwrap();
@@ -614,6 +618,7 @@ mod tests {
         original.algorithms.kex = vec!["curve25519-sha256".to_string()];
         original.credential_ref = Some(CredentialRef::password("deploy", "10.0.0.9", 2222));
         original.remote_clipboard_write = true;
+        original.best_effort_sftp = true;
 
         let json = serde_json::to_string(&original).unwrap();
         let back: SshProfile = serde_json::from_str(&json).unwrap();
