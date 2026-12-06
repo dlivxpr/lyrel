@@ -13,7 +13,7 @@ use lyrel_wire::terminal::{Row, Terminal};
 mod write;
 pub(crate) use write::{
     ColdSwap, ColdWriter, EncodedPage, drop_commit_reply, fault, idle_age, quota_spans,
-    remove_pages, stage,
+    ready_for_swap, remove_pages, stage,
 };
 
 pub(crate) struct ColdHistory {

@@ -16,7 +16,7 @@ impl Local {
         }
         self.next_cold_attempt = now + Duration::from_millis(100);
         let count = self.grid.cold_ready(cold::idle_age());
-        if count == 0
+        if !cold::ready_for_swap(count)
             || !self.logical
             || self.disk.is_none()
             || self.entry.holder_v2.is_none()

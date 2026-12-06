@@ -33,6 +33,14 @@ pub(crate) fn idle_age() -> Duration {
     Duration::from_secs(60)
 }
 
+pub(crate) fn ready_for_swap(pages: usize) -> bool {
+    #[cfg(feature = "cold-test-hooks")]
+    if std::env::var_os("LYREL_NEXT_COLD_TEST_PAUSE").is_some() {
+        return pages >= 3;
+    }
+    pages != 0
+}
+
 pub(crate) fn fault(root: &Path, point: &str) {
     #[cfg(feature = "cold-test-hooks")]
     if std::env::var("LYREL_NEXT_COLD_TEST_PAUSE").as_deref() == Ok(point) {

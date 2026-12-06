@@ -15,6 +15,28 @@ fn memory_only_content_stays_off_disk_during_handover() {
     assert!(
         matches!(pixels, lyrel_wire::terminal::ResourceContent::Pixels { bytes, .. } if bytes.starts_with(b"image-privacy-609"))
     );
+    let image = *client.resources().images.first().expect("image generation");
+    assert!(client.start_image(image).unwrap());
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        match client.next(Duration::from_millis(50)).unwrap() {
+            Some(PushNotice::Image {
+                image: received,
+                outcome,
+            }) => {
+                assert_eq!(received, image);
+                assert!(
+                    matches!(outcome.unwrap(), lyrel_wire::terminal::ResourceContent::Pixels { bytes, .. } if bytes.starts_with(b"image-privacy-609"))
+                );
+                break;
+            }
+            Some(PushNotice::Display { .. }) => client.acknowledge_display().unwrap(),
+            Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
+            _ => {}
+        }
+        assert!(Instant::now() < until, "image transfer timed out");
+    }
+    assert_private_files(state.path());
     assert!(
         client
             .request(ClientRequest::Hibernate(launch()))
@@ -51,7 +73,7 @@ fn memory_only_content_stays_off_disk_during_handover() {
     target.wait();
     assert_private_files(state.path());
     println!(
-        "memory-only text + decoded image, live handover checkpoint, blocked surface, hibernation refused"
+        "memory-only text + decoded image, streamed image transfer, live handover checkpoint, blocked surface, hibernation refused"
     );
 }
 

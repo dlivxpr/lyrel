@@ -50,6 +50,15 @@ fn foreground() {
                 }
                 write!(out, "overflow-done").unwrap();
             }
+            "expire-output" => {
+                let padding = b"\x1b[0m".repeat(1024);
+                for _ in 0..12 {
+                    out.write_all(&padding).unwrap();
+                    out.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                write!(out, "\r\noutput-expired").unwrap();
+            }
             "fresh" => write!(out, "\r\nfresh:{pid}").unwrap(),
             "private" => {
                 write!(out, "\r\ntext-privacy-609-KVF4H9JD\r\n\x1b_Ga=T,f=32,s=8,v=1,i=609,q=2,C=1;aW1hZ2UtcHJpdmFjeS02MDktS1ZGNEg5SkQwMDAwMDA=\x1b\\\r\nprivacy-ready").unwrap();
@@ -59,6 +68,14 @@ fn foreground() {
                 "\x1b_t;surface-privacy-609-KVF4H9JD\x1b\\\r\nsurface-ready"
             )
             .unwrap(),
+            command if command.starts_with("quota") => {
+                let batch = &command[5..];
+                writeln!(out, "\r").unwrap();
+                for row in 0..1800 {
+                    write!(out, "disk-quota-{batch}-{row:04}\r\n").unwrap();
+                }
+                write!(out, "quota-done-{batch}").unwrap();
+            }
             other => panic!("unknown fixture input {other:?}"),
         }
         out.flush().unwrap();
@@ -105,7 +122,7 @@ fn wait_visible(client: &mut PushClient, expected: impl Fn(&PushClient) -> bool)
         match client.next(Duration::from_millis(50)).unwrap() {
             Some(PushNotice::Display { .. }) => client.acknowledge_display().unwrap(),
             Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
-            None => {}
+            _ => {}
         }
         assert!(
             Instant::now() < until,
@@ -298,7 +315,14 @@ mod swap {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
         command
             .arg(state)
-            .env("LYREL_NEXT_EVENT_BYTES", "262144")
+            .env(
+                "LYREL_NEXT_EVENT_BYTES",
+                if pause.is_some_and(|point| point != "after-page-write") {
+                    "32768"
+                } else {
+                    "262144"
+                },
+            )
             .stdout(Stdio::null());
         if !real_idle {
             command.env("LYREL_NEXT_COLD_TEST_IDLE_MS", "800");
@@ -312,7 +336,7 @@ mod swap {
         Runtime(command.spawn().unwrap())
     }
 
-    fn index(state: &Path, terminal: Terminal) -> (Writer, Option<ColdIndex>) {
+    fn holder(state: &Path, terminal: Terminal) -> (lyrel_transport::Wire, Writer) {
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join("terminal-catalog-v1.json")).unwrap())
                 .unwrap();
@@ -331,6 +355,11 @@ mod swap {
         let Response::Claimed { writer, .. } = wire.recv().unwrap() else {
             panic!("expected Holder owner")
         };
+        (wire, writer)
+    }
+
+    fn index(state: &Path, terminal: Terminal) -> (Writer, Option<ColdIndex>) {
+        let (mut wire, writer) = holder(state, terminal);
         wire.send(&Request::ReadRecovery { writer }).unwrap();
         let Response::Recovery(recovery) = wire.recv().unwrap() else {
             panic!("missing Holder index")
@@ -378,6 +407,37 @@ mod swap {
             input(&mut client, "records\n");
             wait_visible(&mut client, |c| c.text().contains("records-done"));
             let before = anchor_of(&walk(&mut client, terminal), "log-0100-fixture");
+            let selected = client
+                .find_history(terminal, "log-0100-fixture")
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.first, before);
+            let expired = if point != "after-page-write" {
+                let byte_head = client.screen().unwrap().retained_output.unwrap().end;
+                input(&mut client, "expire-output\n");
+                wait_visible(&mut client, |c| c.text().contains("output-expired"));
+                let (mut wire, _) = holder(state.path(), terminal);
+                wire.send(&Request::Read {
+                    from: lyrel_wire::holder::Position {
+                        next_needed: u64::MAX,
+                        last_resize: u64::MAX,
+                    },
+                })
+                .unwrap();
+                let Response::Read { evidence, .. } = wire.recv().unwrap() else {
+                    panic!("expected Holder journal evidence")
+                };
+                assert!(evidence.first_kept.next_needed > byte_head);
+                assert!(
+                    !state
+                        .path()
+                        .join(format!("terminal-checkpoint-{}-v1.json", terminal.id))
+                        .exists()
+                );
+                Some(evidence.first_kept.next_needed)
+            } else {
+                None
+            };
             until(Duration::from_secs(8), || {
                 std::fs::read_to_string(state.path().join("cold-fixture-paused"))
                     .ok()
@@ -385,6 +445,18 @@ mod swap {
             });
             let (writer, committed) = index(state.path(), terminal);
             assert_eq!(committed.is_none(), point == "after-page-write");
+            if let Some(index) = &committed {
+                assert!(
+                    index
+                        .pages
+                        .iter()
+                        .any(|page| (page.first..page.end).contains(&before))
+                );
+                println!(
+                    "{point} Holder first retained byte {} is after selected output",
+                    expired.unwrap()
+                );
+            }
             let created = files(state.path());
             assert!(created.len() >= 3);
             for file in &created {
@@ -404,6 +476,10 @@ mod swap {
             assert_eq!(
                 anchor_of(&walk(&mut client, terminal), "log-0100-fixture"),
                 before
+            );
+            assert_eq!(
+                client.history_selection_text(selected).unwrap(),
+                "log-0100-fixture"
             );
             client.request(ClientRequest::TakeControl).unwrap();
             input(&mut client, "fresh\n");
@@ -496,6 +572,71 @@ mod swap {
         println!(
             "lost ack generation={} damaged={damaged:?} adjacent={older:?},{newer:?}",
             index.generation
+        );
+        client.request(ClientRequest::Shutdown).unwrap();
+        runtime.wait();
+    }
+
+    #[test]
+    fn rolling_disk_quota_evicts_only_the_oldest_committed_ranges() {
+        let state = fixture_state();
+        let mut runtime = start(state.path(), None, false, false);
+        let (mut client, terminal, _) = open_fixture(state.path(), true);
+        let mut previous = 0;
+        for batch in 0..5 {
+            input(&mut client, &format!("quota{batch}\n"));
+            wait_visible(&mut client, |c| {
+                c.text().contains(&format!("quota-done-{batch}"))
+            });
+            let index = until(Duration::from_secs(8), || {
+                index(state.path(), terminal).1.filter(|index| {
+                    index.generation > previous
+                        && index
+                            .pages
+                            .last()
+                            .is_some_and(|page| page.end.anchor > (batch + 1) * 1800 - 20)
+                })
+            });
+            previous = index.generation;
+        }
+        let (_, Some(index)) = index(state.path(), terminal) else {
+            panic!("expected a cold index")
+        };
+        let count = index
+            .pages
+            .iter()
+            .map(|page| usize::from(page.rows))
+            .sum::<usize>();
+        assert!(count <= 8192);
+        let page = client
+            .history_page(HistoryRequest {
+                terminal,
+                before: None,
+                rows: 4,
+                bytes: HISTORY_BYTES,
+            })
+            .unwrap();
+        let truncated = page.truncated.expect("expected rolling disk eviction");
+        assert_eq!(truncated.reason, HistoryLoss::Quota);
+        assert_eq!(truncated.end, index.pages.first().unwrap().first);
+        assert_eq!(page.earliest, Some(truncated.end));
+        assert!(
+            client
+                .find_history(terminal, "disk-quota-0-0000")
+                .unwrap()
+                .is_none()
+        );
+        let recent = client
+            .find_history(terminal, "disk-quota-4-1500")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client.history_selection_text(recent).unwrap(),
+            "disk-quota-4-1500"
+        );
+        println!(
+            "disk quota count={count} truncated={truncated:?} recent={:?}",
+            recent.first
         );
         client.request(ClientRequest::Shutdown).unwrap();
         runtime.wait();
