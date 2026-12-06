@@ -1,6 +1,6 @@
 use std::io::{BufRead, Read, Write};
 
-use lyrel_client::Client;
+use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{Event, Position, Request, Response};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Color, Launch, ResourceId, Size};
@@ -105,6 +105,33 @@ fn compact_foreground_preserves_styled_cells_links_graphics_and_queries() {
     );
     assert!(client.text().starts_with("e\u{301}中link"));
     assert!(client.rows()[1].wrapped);
+
+    let mut observer = PushClient::connect(state.path()).unwrap();
+    observer.attach(terminal, START, None).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let notice = observer
+            .next(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        match notice {
+            Some(PushNotice::Display { .. }) => {
+                observer.acknowledge_display().unwrap();
+                if observer.text().contains("primary") {
+                    break;
+                }
+            }
+            Some(PushNotice::Event(event)) => observer.acknowledge_event(event.cursor).unwrap(),
+            None => panic!("the pushed viewport never showed the foreground"),
+        }
+    }
+    assert_eq!(observer.rows(), client.rows());
+    let runs = &observer.rows()[0].runs;
+    assert!(runs.iter().any(|run| {
+        run.hyperlink
+            .as_ref()
+            .is_some_and(|link| link.uri == "https://example.test/guide")
+    }));
+    assert!(runs.iter().any(|run| run.hyperlink.is_none()));
 
     raw_input(&mut client, b"alternate\n");
     await_text(&mut client, "alternate 👩\u{200d}💻");

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::terminal::{
-    ClientRequest, ClientResponse, Frame, Process, Row, Screen, Size, Style, StyleRun, Terminal,
-    ViewportResources,
+    ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
+    Terminal, ViewportResources,
 };
 
 pub const VERSION: u16 = 2;
@@ -93,6 +93,8 @@ struct PackedRow {
 struct PackedRun {
     column: u16,
     style: Style,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyperlink: Option<Hyperlink>,
     text: String,
     /// UTF-8 byte lengths in display-cell order. Zero denotes a wide continuation.
     lengths: Vec<u32>,
@@ -127,6 +129,7 @@ impl From<Frame> for Display {
                             PackedRun {
                                 column: run.column,
                                 style: run.style,
+                                hyperlink: run.hyperlink,
                                 text,
                                 lengths,
                             }
@@ -164,6 +167,7 @@ impl TryFrom<Display> for Frame {
                 runs.push(StyleRun {
                     column: run.column,
                     style: run.style,
+                    hyperlink: run.hyperlink,
                     cells,
                 });
             }
