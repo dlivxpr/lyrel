@@ -330,6 +330,9 @@ fn text_commands_and_save_leave_a_diagram_alone(tcx: &mut TestAppContext) {
         assert!(file.conflict.is_none());
     });
     settle(&mut cx);
+    // The save runs on a host thread and holds the destination's write lock
+    // on Windows; acknowledge it in the editor before reading the file.
+    wait_for_save(&app, &mut cx, id, &path);
     assert_eq!(
         std::fs::read(&path).unwrap(),
         before,
