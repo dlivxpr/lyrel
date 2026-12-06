@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::push::{
-    Attachment, BULK, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, Gap, SURFACE, SurfaceFrame, VERSION as PUSH_V3,
+    Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
+    DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, SURFACE, SURFACE_MAX_BYTES,
+    SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
 use uuid::Uuid;
@@ -260,6 +261,43 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
     runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
+struct BytesDownload {
+    data: Vec<u8>,
+    sent: usize,
+    received: usize,
+}
+
+impl BytesDownload {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            sent: 0,
+            received: 0,
+        }
+    }
+
+    fn acknowledge(&mut self, received: usize) -> Result<bool> {
+        anyhow::ensure!(
+            received > self.received && received <= self.sent,
+            "invalid bulk delivery credit"
+        );
+        self.received = received;
+        Ok(received == self.data.len())
+    }
+
+    fn queue(&mut self, wire: &mut Mux) -> Result<bool> {
+        let end = (self.sent + FRAGMENT_BYTES)
+            .min(self.data.len())
+            .min(self.received + BULK_WINDOW);
+        if end == self.sent {
+            return Ok(false);
+        }
+        wire.queue_bytes(BULK, &self.data[self.sent..end])?;
+        self.sent = end;
+        Ok(true)
+    }
+}
+
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let protocol_version = wire.version();
     let mut delivery = None::<Delivery>;
@@ -272,7 +310,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut upload = None::<Upload>;
     let mut committing = None::<(Uuid, Receiver<ClientResponse>)>;
     let mut download = None::<Download<'_>>;
+    let mut bytes_download = None::<BytesDownload>;
     let mut bulk_due = false;
+    let mut surface_cursor: u64 = 0;
+    let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -344,6 +385,25 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 limit: info.reliable_bytes as u64,
                             });
                             initial = Some(frame);
+                            if protocol_version >= PUSH_V3
+                                && let Ok(handle) = runtime.terminal(attached.terminal)
+                            {
+                                let mut local = handle.lock().unwrap();
+                                local.tsp.set_window_visibility(id, true);
+                                surface_cursor = local.surface_seq;
+                                for snapshot in local.tsp.all_snapshots() {
+                                    let bytes = serde_json::to_vec(&snapshot)
+                                        .map(|v| v.len())
+                                        .unwrap_or(0);
+                                    pending_surface_frames.push_back(
+                                        SurfaceFrame::SnapshotAvailable {
+                                            surface_id: snapshot.id,
+                                            seq: snapshot.seq,
+                                            bytes,
+                                        },
+                                    );
+                                }
+                            }
                             let nonce = Uuid::new_v4();
                             probe = Some((nonce, None));
                             reply = Some(Control::Attached(info));
@@ -496,6 +556,71 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             },
                         );
                     }
+                    Command::ReadSurfaceSnapshot { surface_id } => {
+                        let requested = (|| {
+                            let view = view
+                                .as_ref()
+                                .context("attach to a terminal before reading surface snapshots")?;
+                            anyhow::ensure!(
+                                download.is_none() && bytes_download.is_none(),
+                                "a bulk transfer is already active"
+                            );
+                            let handle = runtime.terminal(view.terminal)?;
+                            let local = handle.lock().unwrap();
+                            let snapshot = local
+                                .tsp
+                                .surface_snapshot(&surface_id)
+                                .context("unknown surface")?;
+                            let data = serde_json::to_vec(&snapshot)?;
+                            let header = SurfaceSnapshotHeader {
+                                seq: snapshot.seq,
+                                bytes: data.len(),
+                            };
+                            if !data.is_empty() {
+                                bytes_download = Some(BytesDownload::new(data));
+                            }
+                            Ok::<_, anyhow::Error>(header)
+                        })();
+                        reply = Some(Control::SurfaceSnapshot {
+                            surface_id,
+                            result: requested.map_err(|error| error.to_string()),
+                        });
+                    }
+                    Command::ReadBlob { blob_id } => {
+                        let requested = (|| {
+                            let view = view
+                                .as_ref()
+                                .context("attach to a terminal before reading blobs")?;
+                            anyhow::ensure!(
+                                download.is_none() && bytes_download.is_none(),
+                                "a bulk transfer is already active"
+                            );
+                            let handle = runtime.terminal(view.terminal)?;
+                            let local = handle.lock().unwrap();
+                            let blob = local.tsp.blob(&blob_id).context("unknown blob")?;
+                            let header = BlobHeader {
+                                mime: blob.mime.clone(),
+                                bytes: blob.data.len(),
+                            };
+                            if !blob.data.is_empty() {
+                                bytes_download = Some(BytesDownload::new(blob.data.clone()));
+                            }
+                            Ok::<_, anyhow::Error>(header)
+                        })();
+                        reply = Some(Control::Blob {
+                            blob_id,
+                            result: requested.map_err(|error| error.to_string()),
+                        });
+                    }
+                    Command::BulkCredit { received } => {
+                        if bytes_download
+                            .as_mut()
+                            .context("no bulk transfer active")?
+                            .acknowledge(received)?
+                        {
+                            bytes_download = None;
+                        }
+                    }
                     Command::Request(request)
                         if !matches!(
                             request,
@@ -553,7 +678,36 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                     }
                 }
                 SURFACE if protocol_version >= PUSH_V3 => {
-                    let _surface: SurfaceFrame = decode_payload(payload)?;
+                    let surface: SurfaceFrame = decode_payload(payload)?;
+                    if let Some(view) = view.as_ref()
+                        && let Ok(handle) = runtime.terminal(view.terminal)
+                    {
+                        let mut local = handle.lock().unwrap();
+                        match surface {
+                            SurfaceFrame::PaintAck { surface_id, seq } => {
+                                let controller = local.controller;
+                                if let Some(ack_bytes) =
+                                    local.tsp.record_paint(id, controller, &surface_id, seq)
+                                {
+                                    let _ = local.write_pty_bytes(&ack_bytes);
+                                }
+                            }
+                            SurfaceFrame::Event { surface_id, event } => {
+                                let is_controller = local.controller == Some(id);
+                                if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
+                                    is_controller,
+                                    &surface_id,
+                                    event,
+                                ) {
+                                    let _ = local.write_pty_bytes(&ev_bytes);
+                                }
+                            }
+                            SurfaceFrame::Visibility { visible } => {
+                                local.tsp.set_window_visibility(id, visible);
+                            }
+                            SurfaceFrame::Ops { .. } | SurfaceFrame::SnapshotAvailable { .. } => {}
+                        }
+                    }
                 }
                 _ => bail!("invalid terminal push channel"),
             }
@@ -617,6 +771,59 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 bulk_due = false;
                 continue;
             }
+            if bulk_due
+                && let Some(download) = bytes_download.as_mut()
+                && download.queue(wire)?
+            {
+                bulk_due = false;
+                continue;
+            }
+            if protocol_version >= PUSH_V3
+                && let Some(view) = view.as_ref()
+            {
+                if pending_surface_frames.is_empty()
+                    && let Ok(handle) = runtime.terminal(view.terminal)
+                {
+                    let local = handle.lock().unwrap();
+                    if local.surface_seq > surface_cursor {
+                        for (seq_id, update) in &local.surface_journal {
+                            if *seq_id <= surface_cursor {
+                                continue;
+                            }
+                            surface_cursor = *seq_id;
+                            let frame = SurfaceFrame::Ops {
+                                surface_id: update.surface_id.clone(),
+                                seq: update.seq,
+                                payload: update.payload.clone(),
+                            };
+                            let encoded_len = serde_json::to_vec(&frame)
+                                .map(|v| v.len())
+                                .unwrap_or(usize::MAX);
+                            if encoded_len <= SURFACE_MAX_BYTES {
+                                pending_surface_frames.push_back(frame);
+                            } else if let Some(snapshot) =
+                                local.tsp.surface_snapshot(&update.surface_id)
+                            {
+                                let bytes = serde_json::to_vec(&snapshot)
+                                    .map(|v| v.len())
+                                    .unwrap_or(0);
+                                pending_surface_frames.push_back(
+                                    SurfaceFrame::SnapshotAvailable {
+                                        surface_id: snapshot.id,
+                                        seq: snapshot.seq,
+                                        bytes,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(frame) = pending_surface_frames.pop_front() {
+                    wire.queue(SURFACE, &frame)?;
+                    bulk_due = true;
+                    continue;
+                }
+            }
             if let Some((view, delivery)) = view.as_mut().zip(delivery.as_mut()) {
                 let (frame, event) =
                     with_source(runtime, view.terminal, id, |source, journal, _| {
@@ -643,6 +850,11 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 }
             }
             if let Some(download) = download.as_mut()
+                && download.queue(wire)?
+            {
+                continue;
+            }
+            if let Some(download) = bytes_download.as_mut()
                 && download.queue(wire)?
             {
                 continue;

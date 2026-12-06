@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
 use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
-use lyrel_wire::push::{Change, EventCursor};
+use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
     Screen, Size, SshHost, Terminal, WriteOutcome,
@@ -121,15 +121,36 @@ fn attach(
 }
 
 #[derive(Default)]
-pub(super) struct Painted(AtomicU64);
+pub(super) struct Painted {
+    revision: AtomicU64,
+    surfaces: Mutex<Vec<(String, u64)>>,
+}
 
 impl Painted {
     pub(super) fn record(&self, revision: u64) {
-        self.0.fetch_max(revision, Ordering::Release);
+        self.revision.fetch_max(revision, Ordering::Release);
+    }
+
+    pub(super) fn record_surfaces(&self, seqs: &[(String, u64)]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut guard = self.surfaces.lock().unwrap();
+        for (id, seq) in seqs {
+            if let Some((_, existing)) = guard.iter_mut().find(|(s, _)| s == id) {
+                *existing = (*existing).max(*seq);
+            } else {
+                guard.push((id.clone(), *seq));
+            }
+        }
     }
 
     fn take(&self) -> u64 {
-        self.0.swap(0, Ordering::AcqRel)
+        self.revision.swap(0, Ordering::AcqRel)
+    }
+
+    fn take_surfaces(&self) -> Vec<(String, u64)> {
+        std::mem::take(&mut *self.surfaces.lock().unwrap())
     }
 }
 
@@ -154,11 +175,18 @@ pub(super) enum Command {
         request: lyrel_wire::file::Request,
         done: Sender<Result<lyrel_wire::file::Reply>>,
     },
+    SurfaceEvent {
+        surface_id: String,
+        event: serde_json::Value,
+    },
+    SurfaceVisibility(bool),
 }
 
 pub(super) enum Event {
     Frame(Screen, Arc<[Row]>, Arc<Graphics>, Option<Arc<Painted>>),
     Reliable(Change, Option<uuid::Uuid>),
+    Surface(SurfaceFrame),
+    SurfaceSnapshot(Vec<u8>),
     History(Vec<Row>),
     Closed,
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
@@ -283,6 +311,18 @@ fn serve(
                                     }
                                 });
                         let _ = done.try_send(reply);
+                        continue;
+                    }
+                    Command::SurfaceEvent { surface_id, event } => {
+                        if let TerminalClient::Push(client) = client {
+                            let _ = client.send_surface_event(surface_id, event);
+                        }
+                        continue;
+                    }
+                    Command::SurfaceVisibility(visible) => {
+                        if let TerminalClient::Push(client) = client {
+                            let _ = client.set_surface_visibility(visible);
+                        }
                         continue;
                     }
                     Command::Input(bytes) => ClientRequest::Input(bytes),
@@ -491,7 +531,18 @@ fn update(
     if revision != 0 {
         client.acknowledge_painted(revision)?;
     }
+    for (surface_id, seq) in painted.take_surfaces() {
+        let _ = client.send_surface_paint_ack(surface_id, seq);
+    }
     match client.next(Duration::from_millis(2))? {
+        Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable { surface_id, .. })) => {
+            if let Ok((_, bytes)) = client.read_surface_snapshot(surface_id) {
+                updates.send_blocking(Event::SurfaceSnapshot(bytes))?;
+            }
+        }
+        Some(PushNotice::Surface(frame)) => {
+            updates.send_blocking(Event::Surface(frame))?;
+        }
         Some(PushNotice::Event(event)) => {
             updates.send_blocking(Event::Reliable(event.change, client.attachment_id()))?;
             client.acknowledge_event(event.cursor)?;

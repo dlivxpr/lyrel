@@ -1,0 +1,860 @@
+//! Pure-state TSP v1 protocol engine driven by `lyrel-runtime`.
+//!
+//! `lyrel-vt` stays completely unaware of TSP semantics; all document trees,
+//! chunk reassembly, Blob storage, resource budgets, and `ev: ack` state live
+//! here.
+
+pub mod budget;
+pub mod framing;
+pub mod protocol;
+pub mod tree;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub use budget::{
+    BLOB_CAP_BYTES, CHUNK_STAGING_MAX_BYTES, CHUNK_TIMEOUT, DEFAULT_GLOBAL_BUDGET_BYTES,
+    GlobalBudget, Limits, MAX_ACTIVE_NODES, SETTLED_BUDGET_BYTES,
+};
+pub use framing::{ReverseFraming, encode_event, encode_reply, encode_reverse, escape_c1_for_osc877};
+pub use protocol::{
+    CloseMsg, DEFAULT_APC_LIMIT, DEFAULT_CREDITS, Font, FrameMsg, MAX_BLOB_BYTES, Mode, OpenMsg,
+    PROTOCOL_VERSION, ParsedApc, Region, SAFE_KINDS, SheetMsg, TERMINAL_FEATURES, WireNode,
+    blob_sha256_hex, parse_apc_content,
+};
+pub use tree::{Surface, SurfaceNode, SurfaceSnapshot};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredBlob {
+    pub id: String,
+    pub mime: Option<String>,
+    pub data: Vec<u8>,
+}
+
+struct ChunkBuffer {
+    verb: String,
+    params: Vec<(String, String)>,
+    body: Vec<u8>,
+    started: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceUpdate {
+    pub surface_id: String,
+    pub seq: u64,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ApcOutcome {
+    /// Synchronous reply (`hello` or `blobs`) to write via Holder `Request::Reply`
+    /// keyed by the APC end offset before trailing bytes (such as `DA1`) are fed.
+    pub sync_reply: Option<Vec<u8>>,
+    /// Incremental surface updates to forward to attached v3 clients.
+    pub updates: Vec<SurfaceUpdate>,
+    /// Optional error/gone events to emit back to the program.
+    pub events: Vec<Vec<u8>>,
+}
+
+pub struct TspEngine {
+    framing: ReverseFraming,
+    limits: Limits,
+    global_budget: Arc<GlobalBudget>,
+    term_version: String,
+    surfaces: BTreeMap<String, Surface>,
+    live_surface_id: Option<String>,
+    blobs: HashMap<String, StoredBlob>,
+    blob_order: Vec<String>,
+    blob_bytes: usize,
+    settled_bytes: usize,
+    global_reserved: usize,
+    settled_seq: u64,
+    chunks: HashMap<String, ChunkBuffer>,
+    visible_windows: HashSet<Uuid>,
+    program_features: Vec<String>,
+    revision: u64,
+}
+
+impl TspEngine {
+    pub fn new(framing: ReverseFraming, global_budget: Arc<GlobalBudget>) -> Self {
+        Self::with_limits(framing, Limits::default(), global_budget)
+    }
+
+    pub fn with_limits(
+        framing: ReverseFraming,
+        limits: Limits,
+        global_budget: Arc<GlobalBudget>,
+    ) -> Self {
+        Self {
+            framing,
+            limits,
+            global_budget,
+            term_version: env!("CARGO_PKG_VERSION").to_owned(),
+            surfaces: BTreeMap::new(),
+            live_surface_id: None,
+            blobs: HashMap::new(),
+            blob_order: Vec::new(),
+            blob_bytes: 0,
+            settled_bytes: 0,
+            global_reserved: 0,
+            settled_seq: 0,
+            chunks: HashMap::new(),
+            visible_windows: HashSet::new(),
+            program_features: Vec::new(),
+            revision: 0,
+        }
+    }
+
+    pub fn framing(&self) -> ReverseFraming {
+        self.framing
+    }
+
+    pub fn set_framing(&mut self, framing: ReverseFraming) {
+        self.framing = framing;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn has_open_chunk(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
+    pub fn integrity_ok(&self) -> bool {
+        true
+    }
+
+    pub fn surfaces(&self) -> &BTreeMap<String, Surface> {
+        &self.surfaces
+    }
+
+    pub fn surface(&self, id: &str) -> Option<&Surface> {
+        self.surfaces.get(id)
+    }
+
+    pub fn surface_snapshot(&self, id: &str) -> Option<SurfaceSnapshot> {
+        self.surfaces.get(id).map(Surface::snapshot)
+    }
+
+    pub fn all_snapshots(&self) -> Vec<SurfaceSnapshot> {
+        self.surfaces.values().map(Surface::snapshot).collect()
+    }
+
+    pub fn blob(&self, id: &str) -> Option<&StoredBlob> {
+        self.blobs.get(id)
+    }
+
+    pub fn active_node_count(&self) -> usize {
+        self.surfaces.values().map(Surface::active_node_count).sum()
+    }
+
+    pub fn settled_bytes(&self) -> usize {
+        self.settled_bytes
+    }
+
+    pub fn blob_bytes(&self) -> usize {
+        self.blob_bytes
+    }
+
+    pub fn program_supports_send(&self) -> bool {
+        self.program_features.iter().any(|f| f == "send")
+    }
+
+    /// Updates visibility for an attached window. When all windows are detached
+    /// or hidden, `record_paint` will not emit `ev: ack`.
+    pub fn set_window_visibility(&mut self, window: Uuid, visible: bool) {
+        if visible {
+            self.visible_windows.insert(window);
+        } else {
+            self.visible_windows.remove(&window);
+        }
+    }
+
+    pub fn detach_window(&mut self, window: Uuid) {
+        self.visible_windows.remove(&window);
+    }
+
+    pub fn visible_window_count(&self) -> usize {
+        self.visible_windows.len()
+    }
+
+    /// Processes a `DisplayPainted` confirmation from a window.
+    ///
+    /// - Never emits `ack` if `surface.listen == false` or `seq <= surface.acked_seq`.
+    /// - Never emits `ack` when no window is visible (all windows detached/hidden).
+    /// - Prefers the controller window when the controller is visible; falls back
+    ///   to any visible read-only observer when the controller is absent or hidden.
+    /// - Deduplicates per `(surface_id, seq)`.
+    pub fn record_paint(
+        &mut self,
+        window: Uuid,
+        controller: Option<Uuid>,
+        surface_id: &str,
+        seq: u64,
+    ) -> Option<Vec<u8>> {
+        if !self.visible_windows.contains(&window) {
+            return None;
+        }
+        let controller_visible = controller.is_some_and(|c| self.visible_windows.contains(&c));
+        if controller_visible && controller != Some(window) {
+            // Controller is visible; wait for controller's DisplayPainted.
+            return None;
+        }
+        let surface = self.surfaces.get_mut(surface_id)?;
+        if !surface.listen || seq == 0 || seq <= surface.acked_seq || seq > surface.seq {
+            return None;
+        }
+        surface.acked_seq = seq;
+        Some(encode_event(
+            self.framing,
+            &json!({
+                "ev": "ack",
+                "sf": surface_id,
+                "s": seq,
+            }),
+        ))
+    }
+
+    /// Validates and encodes a user interaction event. Strictly rejects events
+    /// from non-controller (read-only observer) windows.
+    pub fn encode_interaction_event(
+        &self,
+        is_controller: bool,
+        surface_id: &str,
+        mut event: Value,
+    ) -> Result<Vec<u8>, &'static str> {
+        if !is_controller {
+            return Err("read-only observers cannot submit interactive TSP events");
+        }
+        let surface = self.surfaces.get(surface_id).ok_or("unknown surface")?;
+        if !surface.listen || surface.tombstone {
+            return Err("surface is not listening for events");
+        }
+        let Some(obj) = event.as_object_mut() else {
+            return Err("TSP event must be a JSON object");
+        };
+        obj.entry("sf".to_owned())
+            .or_insert_with(|| Value::String(surface_id.to_owned()));
+        Ok(encode_event(self.framing, &event))
+    }
+
+    /// Handles one in-band APC payload (the bytes after `ESC _ tsp;` and before ST/BEL).
+    pub fn handle_apc(
+        &mut self,
+        content: &[u8],
+        cursor_anchor: u64,
+        cols: u32,
+        now: Instant,
+    ) -> ApcOutcome {
+        self.expire_stale_chunks(now);
+        let mut outcome = ApcOutcome::default();
+        let Some(parsed) = parse_apc_content(content) else {
+            return outcome;
+        };
+
+        // Chunk reassembly (`c=<id>`, optional `m=1`).
+        if let Some(chunk_id) = parsed.param("c") {
+            let more = parsed.param("m") == Some("1");
+            let entry = self.chunks.entry(chunk_id.to_owned()).or_insert_with(|| {
+                ChunkBuffer {
+                    verb: parsed.verb.to_owned(),
+                    params: parsed
+                        .params
+                        .iter()
+                        .filter(|(k, _)| *k != "c" && *k != "m")
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                    body: Vec::new(),
+                    started: now,
+                }
+            });
+            if entry.body.len().saturating_add(parsed.body.len()) > self.limits.chunk_staging_bytes
+            {
+                self.chunks.remove(chunk_id);
+                outcome.events.push(encode_event(
+                    self.framing,
+                    &json!({
+                        "ev": "error",
+                        "msg": "chunk reassembly staging limit exceeded",
+                    }),
+                ));
+                return outcome;
+            }
+            entry.body.extend_from_slice(parsed.body);
+            if more {
+                return outcome;
+            }
+            let assembled = self.chunks.remove(chunk_id).unwrap();
+            let param_refs: Vec<(&str, &str)> = assembled
+                .params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            self.dispatch(
+                &assembled.verb,
+                &param_refs,
+                &assembled.body,
+                cursor_anchor,
+                cols,
+                &mut outcome,
+            );
+            return outcome;
+        }
+
+        self.dispatch(
+            parsed.verb,
+            &parsed.params,
+            parsed.body,
+            cursor_anchor,
+            cols,
+            &mut outcome,
+        );
+        outcome
+    }
+
+    fn expire_stale_chunks(&mut self, now: Instant) {
+        let timeout = self.limits.chunk_timeout;
+        self.chunks
+            .retain(|_, buf| now.saturating_duration_since(buf.started) <= timeout);
+    }
+
+    fn dispatch(
+        &mut self,
+        verb: &str,
+        params: &[(&str, &str)],
+        body: &[u8],
+        cursor_anchor: u64,
+        cols: u32,
+        outcome: &mut ApcOutcome,
+    ) {
+        match verb {
+            "q" => self.handle_query(body, cols, outcome),
+            "o" => self.handle_open(body, cursor_anchor, outcome),
+            "f" => self.handle_frame(body, outcome),
+            "b" => self.handle_blob(params, body, outcome),
+            "s" => self.handle_sheet(body, outcome),
+            "x" => self.handle_close(body, outcome),
+            _ => {}
+        }
+    }
+
+    fn handle_query(&mut self, body: &[u8], cols: u32, outcome: &mut ApcOutcome) {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+            return;
+        };
+        match map.get("q").and_then(Value::as_str) {
+            Some("hello") => {
+                if let Some(features) = map.get("features").and_then(Value::as_array) {
+                    self.program_features = features
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+                let apc_limit = match self.framing {
+                    ReverseFraming::Osc877 => 8192,
+                    ReverseFraming::Apc => DEFAULT_APC_LIMIT,
+                };
+                let reply = json!({
+                    "r": "hello",
+                    "v": PROTOCOL_VERSION,
+                    "term": "lyrel",
+                    "ver": self.term_version,
+                    "kinds": SAFE_KINDS,
+                    "features": TERMINAL_FEATURES,
+                    "apc": apc_limit,
+                    "credits": DEFAULT_CREDITS,
+                    "cols": cols,
+                    "dark": true,
+                });
+                outcome.sync_reply = Some(encode_reply(self.framing, &reply));
+            }
+            Some("blobs") => {
+                let ids = map
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|id| self.blobs.contains_key(*id))
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let reply = json!({
+                    "r": "blobs",
+                    "have": ids,
+                });
+                outcome.sync_reply = Some(encode_reply(self.framing, &reply));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_open(&mut self, body: &[u8], cursor_anchor: u64, outcome: &mut ApcOutcome) {
+        let Ok(msg) = serde_json::from_slice::<OpenMsg>(body) else {
+            return;
+        };
+        let id = msg.id.clone();
+        if msg.adopt == Some(true)
+            && let Some(existing) = self.surfaces.get_mut(&id)
+            && !existing.tombstone
+        {
+            existing.open = true;
+            existing.settled = false;
+            if let Some(title) = msg.title {
+                existing.title = Some(title);
+            }
+            if let Some(listen) = msg.listen {
+                existing.listen = listen;
+            }
+            if let Some(font) = msg.font {
+                existing.font = font;
+            }
+            self.live_surface_id = Some(id.clone());
+            self.revision += 1;
+            outcome.updates.push(SurfaceUpdate {
+                surface_id: id.clone(),
+                seq: existing.seq,
+                payload: json!({ "op": "adopt", "snapshot": existing.snapshot() }),
+            });
+            return;
+        }
+        let surface = Surface::open(msg, cursor_anchor);
+        let initial_bytes = surface.estimated_bytes();
+        self.reserve_global(initial_bytes);
+        let snapshot = surface.snapshot();
+        self.surfaces.insert(id.clone(), surface);
+        self.live_surface_id = Some(id.clone());
+        self.revision += 1;
+        outcome.updates.push(SurfaceUpdate {
+            surface_id: id,
+            seq: 0,
+            payload: json!({ "op": "open", "snapshot": snapshot }),
+        });
+    }
+
+    fn handle_frame(&mut self, body: &[u8], outcome: &mut ApcOutcome) {
+        let Ok(frame) = serde_json::from_slice::<FrameMsg>(body) else {
+            return;
+        };
+        let mut remaining_nodes = self
+            .limits
+            .max_active_nodes
+            .saturating_sub(self.active_node_count());
+        let Some(surface) = self.surfaces.get_mut(&frame.sf) else {
+            outcome.events.push(encode_event(
+                self.framing,
+                &json!({
+                    "ev": "error",
+                    "sf": frame.sf,
+                    "s": frame.s,
+                    "msg": "unknown surface",
+                }),
+            ));
+            return;
+        };
+        let old_bytes = surface.estimated_bytes();
+        for (idx, op) in frame.ops.iter().enumerate() {
+            if let Err(msg) = surface.apply_op(op, &mut remaining_nodes) {
+                outcome.events.push(encode_event(
+                    self.framing,
+                    &json!({
+                        "ev": "error",
+                        "sf": frame.sf,
+                        "s": frame.s,
+                        "op": idx as u64,
+                        "msg": msg,
+                    }),
+                ));
+                break;
+            }
+        }
+        surface.seq = surface.seq.max(frame.s);
+        let new_bytes = surface.recompute_size();
+        let listen = surface.listen;
+        let seq = surface.seq;
+        self.adjust_global(old_bytes, new_bytes);
+        self.revision += 1;
+        outcome.updates.push(SurfaceUpdate {
+            surface_id: frame.sf.clone(),
+            seq,
+            payload: json!({
+                "op": "frame",
+                "s": frame.s,
+                "ops": frame.ops,
+                "listen": listen,
+            }),
+        });
+    }
+
+    fn handle_blob(&mut self, params: &[(&str, &str)], body: &[u8], outcome: &mut ApcOutcome) {
+        let Ok(data) = base64::engine::general_purpose::STANDARD.decode(body) else {
+            return;
+        };
+        if data.len() > MAX_BLOB_BYTES {
+            outcome.events.push(encode_event(
+                self.framing,
+                &json!({
+                    "ev": "error",
+                    "msg": "blob exceeds 16 MiB limit",
+                }),
+            ));
+            return;
+        }
+        let id = blob_sha256_hex(&data);
+        if self.blobs.contains_key(&id) {
+            return;
+        }
+        let mime = params
+            .iter()
+            .find_map(|(k, v)| (*k == "mime").then_some((*v).to_owned()));
+        let len = data.len();
+        // Evict oldest blobs if over per-terminal cap or global budget.
+        while self.blob_bytes.saturating_add(len) > self.limits.blob_cap_bytes
+            && !self.blob_order.is_empty()
+        {
+            let oldest = self.blob_order.remove(0);
+            if let Some(evicted) = self.blobs.remove(&oldest) {
+                self.blob_bytes = self.blob_bytes.saturating_sub(evicted.data.len());
+                self.release_global(evicted.data.len());
+            }
+        }
+        if self.blob_bytes.saturating_add(len) > self.limits.blob_cap_bytes
+            || !self.global_budget.try_reserve(len)
+        {
+            outcome.events.push(encode_event(
+                self.framing,
+                &json!({
+                    "ev": "error",
+                    "msg": "blob memory budget exceeded",
+                }),
+            ));
+            return;
+        }
+        self.global_reserved += len;
+        self.blob_bytes += len;
+        self.blob_order.push(id.clone());
+        self.blobs.insert(id.clone(), StoredBlob { id, mime, data });
+        self.revision += 1;
+    }
+
+    fn handle_sheet(&mut self, body: &[u8], _outcome: &mut ApcOutcome) {
+        let Ok(msg) = serde_json::from_slice::<SheetMsg>(body) else {
+            return;
+        };
+        let target = msg.sf.as_deref().or(self.live_surface_id.as_deref());
+        let Some(target_id) = target.map(str::to_owned) else {
+            return;
+        };
+        if let Some(surface) = self.surfaces.get_mut(&target_id) {
+            let old = surface.estimated_bytes();
+            match msg.css {
+                Some(css) => {
+                    surface.sheets.insert(msg.name, css);
+                }
+                None => {
+                    surface.sheets.remove(&msg.name);
+                }
+            }
+            let new = surface.recompute_size();
+            self.adjust_global(old, new);
+            self.revision += 1;
+        }
+    }
+
+    fn handle_close(&mut self, body: &[u8], outcome: &mut ApcOutcome) {
+        let Ok(msg) = serde_json::from_slice::<CloseMsg>(body) else {
+            return;
+        };
+        if self.live_surface_id.as_deref() == Some(msg.id.as_str()) {
+            self.live_surface_id = None;
+        }
+        if !msg.keep {
+            if let Some(removed) = self.surfaces.remove(&msg.id) {
+                if removed.settled {
+                    self.settled_bytes = self.settled_bytes.saturating_sub(removed.estimated_bytes);
+                }
+                self.release_global(removed.estimated_bytes);
+                self.revision += 1;
+                outcome.updates.push(SurfaceUpdate {
+                    surface_id: msg.id,
+                    seq: removed.seq,
+                    payload: json!({ "op": "close", "keep": false }),
+                });
+            }
+            return;
+        }
+        if let Some(surface) = self.surfaces.get_mut(&msg.id) {
+            surface.open = false;
+            surface.keep = true;
+            if !surface.settled {
+                surface.settled = true;
+                self.settled_seq += 1;
+                surface.settled_order = self.settled_seq;
+                self.settled_bytes = self.settled_bytes.saturating_add(surface.estimated_bytes);
+            }
+            let seq = surface.seq;
+            self.revision += 1;
+            outcome.updates.push(SurfaceUpdate {
+                surface_id: msg.id.clone(),
+                seq,
+                payload: json!({ "op": "close", "keep": true }),
+            });
+        }
+        self.evict_settled_if_needed(outcome);
+    }
+
+    fn evict_settled_if_needed(&mut self, outcome: &mut ApcOutcome) {
+        while self.settled_bytes > self.limits.settled_bytes {
+            // Pick the oldest non-tombstone settled surface (preferring `flow` surfaces).
+            let candidate = self
+                .surfaces
+                .values()
+                .filter(|s| s.settled && !s.tombstone)
+                .min_by_key(|s| (s.mode != Mode::Flow, s.settled_order))
+                .map(|s| s.id.clone());
+            let Some(id) = candidate else {
+                break;
+            };
+            let Some(surface) = self.surfaces.get_mut(&id) else {
+                break;
+            };
+            let freed = surface.convert_to_tombstone();
+            let seq = surface.seq;
+            let anchor = surface.anchor;
+            self.settled_bytes = self.settled_bytes.saturating_sub(freed);
+            self.release_global(freed);
+            self.revision += 1;
+            outcome.updates.push(SurfaceUpdate {
+                surface_id: id,
+                seq,
+                payload: json!({
+                    "op": "tombstone",
+                    "anchor": anchor,
+                }),
+            });
+        }
+    }
+
+    fn reserve_global(&mut self, bytes: usize) {
+        if self.global_budget.try_reserve(bytes) {
+            self.global_reserved += bytes;
+        }
+    }
+
+    fn release_global(&mut self, bytes: usize) {
+        let actual = bytes.min(self.global_reserved);
+        self.global_reserved -= actual;
+        self.global_budget.release(actual);
+    }
+
+    fn adjust_global(&mut self, old: usize, new: usize) {
+        if new > old {
+            self.reserve_global(new - old);
+        } else {
+            self.release_global(old - new);
+        }
+    }
+}
+
+impl Drop for TspEngine {
+    fn drop(&mut self) {
+        self.global_budget.release(self.global_reserved);
+        self.global_reserved = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn hello_whitelist_excludes_web_media_and_deferred_m4_kinds() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let outcome = engine.handle_apc(
+            br#"q;{"q":"hello","v":[1],"app":"test","features":["send"]}"#,
+            42,
+            100,
+            Instant::now(),
+        );
+        let reply = outcome.sync_reply.expect("hello reply");
+        let text = std::str::from_utf8(&reply).unwrap();
+        assert!(text.starts_with("\x1b_tsp;r;"));
+        assert!(text.ends_with("\x1b\\"));
+        let json_str = &text["\x1b_tsp;r;".len()..text.len() - 2];
+        let body: Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(body["r"], "hello");
+        assert_eq!(body["v"], 1);
+        assert_eq!(body["term"], "lyrel");
+        let kinds: Vec<&str> = body["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(kinds.contains(&"col"));
+        assert!(kinds.contains(&"card"));
+        assert!(kinds.contains(&"button"));
+        assert!(!kinds.contains(&"web"), "web must be excluded by zero-trust");
+        assert!(
+            !kinds.contains(&"media"),
+            "media must be excluded by zero-trust"
+        );
+        assert!(
+            !kinds.contains(&"lyrel.ast_diff"),
+            "lyrel.ast_diff is deferred to M4"
+        );
+        assert!(
+            !kinds.contains(&"lyrel.markdown"),
+            "lyrel.markdown is deferred to M4"
+        );
+        assert!(engine.program_supports_send());
+    }
+
+    #[test]
+    fn osc877_reverse_framing_escapes_c1_codepoints() {
+        let payload = json!({
+            "ev": "send",
+            "sf": "s1",
+            "id": "composer",
+            "text": format!("a{}b{}c", '\u{0080}', '\u{009f}'),
+        });
+        let encoded = encode_event(ReverseFraming::Osc877, &payload);
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.starts_with("\x1b]877;tsp;e;"));
+        assert!(text.ends_with("\x1b\\"));
+        assert!(text.contains(r"\u0080"));
+        assert!(text.contains(r"\u009f"));
+        assert!(!text.chars().any(|c| ('\u{0080}'..='\u{009f}').contains(&c)));
+    }
+
+    #[test]
+    fn chunk_reassembly_and_timeout_and_limit() {
+        let mut limits = Limits::default();
+        limits.chunk_staging_bytes = 64;
+        limits.chunk_timeout = Duration::from_millis(50);
+        let mut engine = TspEngine::with_limits(
+            ReverseFraming::Apc,
+            limits,
+            GlobalBudget::default_shared(),
+        );
+        let t0 = Instant::now();
+        let o1 = engine.handle_apc(br#"o;c=1;m=1;{"id":"s1","#, 7, 80, t0);
+        assert!(o1.updates.is_empty());
+        assert!(engine.has_open_chunk());
+        let o2 = engine.handle_apc(br#"o;c=1;"mode":"flow"}"#, 7, 80, t0);
+        assert!(!engine.has_open_chunk());
+        assert_eq!(o2.updates.len(), 1);
+        let surface = engine.surface("s1").unwrap();
+        assert_eq!(surface.mode, Mode::Flow);
+        assert_eq!(surface.anchor, 7);
+
+        // Stale chunk expires after timeout
+        engine.handle_apc(br#"o;c=2;m=1;{"id":"s2""#, 8, 80, t0);
+        assert!(engine.has_open_chunk());
+        engine.handle_apc(
+            br#"q;{"q":"blobs","ids":[]}"#,
+            8,
+            80,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(!engine.has_open_chunk());
+
+        // Oversize chunk is rejected with error event
+        let big = vec![b'x'; 80];
+        let mut payload = b"o;c=3;m=1;".to_vec();
+        payload.extend_from_slice(&big);
+        let o3 = engine.handle_apc(&payload, 9, 80, t0 + Duration::from_millis(100));
+        assert!(!o3.events.is_empty());
+        assert!(!engine.has_open_chunk());
+    }
+
+    #[test]
+    fn evicting_settled_flow_surface_leaves_tombstone_at_anchor() {
+        let mut limits = Limits::default();
+        limits.settled_bytes = 1024;
+        let mut engine = TspEngine::with_limits(
+            ReverseFraming::Apc,
+            limits,
+            GlobalBudget::default_shared(),
+        );
+        let now = Instant::now();
+        engine.handle_apc(br#"o;{"id":"f1","mode":"flow","title":"first"}"#, 10, 80, now);
+        let big_text = "A".repeat(400);
+        let frame1 = format!(
+            r#"f;{{"sf":"f1","s":1,"ops":[["add","n1","main",null,{{"id":"n1","k":"text","p":{{"text":"{big_text}"}}}}]]}}"#
+        );
+        engine.handle_apc(frame1.as_bytes(), 10, 80, now);
+        engine.handle_apc(br#"x;{"id":"f1","keep":true}"#, 10, 80, now);
+
+        engine.handle_apc(br#"o;{"id":"f2","mode":"flow","title":"second"}"#, 25, 80, now);
+        let frame2 = format!(
+            r#"f;{{"sf":"f2","s":1,"ops":[["add","n2","main",null,{{"id":"n2","k":"text","p":{{"text":"{big_text}"}}}}]]}}"#
+        );
+        engine.handle_apc(frame2.as_bytes(), 25, 80, now);
+        let close2 = engine.handle_apc(br#"x;{"id":"f2","keep":true}"#, 25, 80, now);
+
+        assert!(close2.updates.iter().any(|u| u.surface_id == "f1" && u.payload["op"] == "tombstone"));
+        let f1 = engine.surface("f1").unwrap();
+        assert!(f1.tombstone);
+        assert_eq!(f1.anchor, 10);
+        assert_eq!(f1.title.as_deref(), Some("first"));
+        assert_eq!(f1.node_count(), 0);
+    }
+
+    #[test]
+    fn ack_prefers_controller_falls_back_to_observer_deduplicates_and_pauses_when_hidden() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(br#"o;{"id":"s1","mode":"inline"}"#, 1, 80, now);
+        engine.handle_apc(
+            br#"f;{"sf":"s1","s":1,"ops":[["add","b1","main",null,{"id":"b1","k":"button","p":{"label":"Go"}}]]}"#,
+            1,
+            80,
+            now,
+        );
+
+        let controller = Uuid::from_u128(1);
+        let observer = Uuid::from_u128(2);
+
+        // No visible windows -> ack paused
+        assert!(engine.record_paint(controller, Some(controller), "s1", 1).is_none());
+
+        // Both visible -> observer paint ignored in favor of controller
+        engine.set_window_visibility(controller, true);
+        engine.set_window_visibility(observer, true);
+        assert!(engine.record_paint(observer, Some(controller), "s1", 1).is_none());
+        let ack = engine
+            .record_paint(controller, Some(controller), "s1", 1)
+            .expect("controller ack");
+        assert!(std::str::from_utf8(&ack).unwrap().contains(r#""ev":"ack""#));
+
+        // Duplicate ack for same seq is deduplicated
+        assert!(engine.record_paint(controller, Some(controller), "s1", 1).is_none());
+
+        // Next frame: controller hidden -> visible observer fallback emits ack
+        engine.handle_apc(br#"f;{"sf":"s1","s":2,"ops":[]}"#, 1, 80, now);
+        engine.set_window_visibility(controller, false);
+        let ack2 = engine
+            .record_paint(observer, Some(controller), "s1", 2)
+            .expect("observer fallback ack");
+        assert!(std::str::from_utf8(&ack2).unwrap().contains(r#""s":2"#));
+
+        // Read-only observer cannot submit interaction events
+        assert!(engine
+            .encode_interaction_event(false, "s1", json!({"ev":"action","id":"b1","act":"click"}))
+            .is_err());
+        assert!(engine
+            .encode_interaction_event(true, "s1", json!({"ev":"action","id":"b1","act":"click"}))
+            .is_ok());
+    }
+}

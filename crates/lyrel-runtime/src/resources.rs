@@ -26,7 +26,6 @@ pub(crate) enum Requirement {
     Kitty(Kitty),
     Glyph(Option<u32>),
     Atlas(u64),
-    Surface,
 }
 
 pub(crate) struct Kitty {
@@ -143,7 +142,6 @@ impl Resources {
                 }
                 Some(Requirement::Kitty(command))
             }
-            (b'_', Some(b't')) => Some(Requirement::Surface),
             (b'_', Some(b'2')) if header.starts_with(b"25") => {
                 if header.starts_with(b"25a1;r;") {
                     let header = std::str::from_utf8(header).ok()?;
@@ -168,7 +166,6 @@ impl Resources {
 impl Requirement {
     pub(crate) fn missing(self, terminal: &lyrel_vt::Grid) -> Option<RecoveryReason> {
         match self {
-            Self::Surface => Some(RecoveryReason::MissingSurface),
             Self::Glyph(cp) => (!cp.is_some_and(|cp| terminal.has_glyph(cp)))
                 .then_some(RecoveryReason::MissingBlob),
             Self::Atlas(before) => {

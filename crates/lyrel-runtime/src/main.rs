@@ -11,6 +11,7 @@ mod push;
 mod resources;
 mod resume;
 mod saves;
+mod splitter;
 mod ssh;
 mod store;
 mod streamed_save;
@@ -53,6 +54,7 @@ struct Runtime {
     staged_peak: AtomicUsize,
     transport_peak: Arc<lyrel_transport::QueuePeak>,
     image_bytes: AtomicUsize,
+    tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -140,6 +142,7 @@ impl Runtime {
             launch,
             self.retained_bytes,
             disk_history,
+            self.tsp_budget.clone(),
         )?;
         let id = terminal.entry.terminal;
         if let Some((source, record)) = hibernated {
@@ -447,6 +450,7 @@ impl Runtime {
             && let Ok(handle) = self.terminal(view.terminal)
         {
             let mut terminal = handle.lock().unwrap();
+            terminal.tsp.detach_window(client);
             if terminal.controller == Some(client) {
                 terminal.set_controller(None);
             }
@@ -625,8 +629,9 @@ fn run() -> Result<()> {
     let mut terminals = HashMap::new();
     let mut pending_claim = false;
     let mut claimed = Vec::new();
+    let tsp_budget = lyrel_tsp::GlobalBudget::default_shared();
     for entry in &catalog.entries {
-        let mut terminal = Local::new(entry.clone(), &root, owner);
+        let mut terminal = Local::new(entry.clone(), &root, owner, tsp_budget.clone());
         if let Some(source) = entry.hibernated_from
             && let Some(record) = load_hibernation(&root, source)?
         {
@@ -749,6 +754,7 @@ fn run() -> Result<()> {
         staged_peak: AtomicUsize::new(0),
         transport_peak: Arc::default(),
         image_bytes: AtomicUsize::new(0),
+        tsp_budget,
         #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),

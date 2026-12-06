@@ -385,6 +385,9 @@ impl Grid {
     pub(crate) fn cursor(&self, viewport: Size) -> Cursor {
         self.terminal.cursor(viewport)
     }
+    pub(crate) fn cursor_anchor(&self) -> u64 {
+        self.terminal.cursor_anchor()
+    }
     pub(crate) fn modes(&self) -> TerminalModes {
         self.terminal.modes()
     }

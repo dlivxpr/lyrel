@@ -6727,6 +6727,7 @@ dependencies = [
  "lyrel-protocol",
  "lyrel-sftp",
  "lyrel-transport",
+ "lyrel-tsp",
  "lyrel-vt",
  "lyrel-wire",
  "rio-graphics",
@@ -6737,6 +6738,7 @@ dependencies = [
  "sha2 0.11.1",
  "subtle",
  "tempfile",
+ "tern-sdk",
  "tokio",
  "uuid",
  "windows-sys 0.61.2",
@@ -6841,6 +6843,17 @@ dependencies = [
  "sha2 0.11.1",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-tsp"
+version = "0.5.6"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -11599,6 +11612,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "tern-sdk"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdd2e17898b82d216e8b70770271fa28d33c40b69d838af4ba1002bfecdcbb07"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
