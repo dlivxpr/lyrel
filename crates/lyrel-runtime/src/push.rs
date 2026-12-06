@@ -2,22 +2,24 @@ use std::collections::VecDeque;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::push::{
-    Attachment, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event,
-    EventCursor, Gap,
+    Attachment, BULK, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
+    Event, EventCursor, Gap,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, Size};
 use uuid::Uuid;
 
+use crate::streamed_save::Upload;
 use crate::{Runtime, View, continuity::FrameSource};
 
 const RETAINED_BYTES: u64 = 16 * 1024;
-const POLL: Duration = Duration::from_millis(4);
+const POLL: Duration = Duration::from_millis(1);
 
 struct Entry {
     sequence: u64,
@@ -240,7 +242,7 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
     runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
-fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
+fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let mut delivery = None::<Delivery>;
     let mut displays = Displays::default();
     let mut initial = None;
@@ -248,6 +250,8 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
     let mut operation = None;
     let mut probe = None;
     let mut display_first = false;
+    let mut upload = None::<Upload>;
+    let mut committing = None::<(Uuid, Receiver<ClientResponse>)>;
     loop {
         let mut progressed = false;
         if reply.is_none()
@@ -330,6 +334,44 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                             displays.observe_rtt(Instant::now().duration_since(started));
                         }
                     }
+                    Command::StartSave {
+                        id,
+                        target,
+                        baseline,
+                        candidate,
+                    } if upload.is_none() && committing.is_none() => {
+                        reply = Some(
+                            match Upload::start(runtime, id, target, baseline, candidate) {
+                                Ok(started) => {
+                                    upload = Some(started);
+                                    Control::SaveProgress { id, received: 0 }
+                                }
+                                Err(error) => Control::SaveFinished {
+                                    id,
+                                    response: Runtime::error(
+                                        "StreamedSaveFailed",
+                                        format!("{error:#}"),
+                                    ),
+                                },
+                            },
+                        );
+                    }
+                    Command::FinishSave(id)
+                        if upload.as_ref().is_some_and(|upload| upload.id == id) =>
+                    {
+                        match upload.take().unwrap().finish() {
+                            Ok(completion) => committing = Some((id, completion)),
+                            Err(error) => {
+                                reply = Some(Control::SaveFinished {
+                                    id,
+                                    response: Runtime::error(
+                                        "StreamedSaveFailed",
+                                        format!("{error:#}"),
+                                    ),
+                                })
+                            }
+                        }
+                    }
                     Command::Request(request)
                         if !matches!(
                             request,
@@ -359,6 +401,15 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                         delivery.acknowledge(cursor, journal)
                     })?;
                 }
+                BULK if upload.is_some() => {
+                    let upload = upload.as_mut().unwrap();
+                    if let Some(received) = upload.receive(payload)? {
+                        reply = Some(Control::SaveProgress {
+                            id: upload.id,
+                            received,
+                        });
+                    }
+                }
                 _ => bail!("invalid v2 terminal channel"),
             }
         }
@@ -381,6 +432,21 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                 continue;
             }
             drop(operation.take());
+            if let Some((id, completion)) = &committing {
+                let response = match completion.try_recv() {
+                    Ok(response) => Some(response),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(Runtime::error(
+                        "StreamedSaveFailed",
+                        "Save worker stopped before recording its result",
+                    )),
+                };
+                if let Some(response) = response {
+                    wire.queue(CONTROL, &Control::SaveFinished { id: *id, response })?;
+                    committing = None;
+                    continue;
+                }
+            }
             if let Some(frame) = initial.take() {
                 displays.send(frame, wire)?;
                 continue;

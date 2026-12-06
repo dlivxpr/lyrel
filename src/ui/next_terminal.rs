@@ -4,6 +4,8 @@ mod connection;
 mod graphics;
 mod grid;
 mod input;
+#[cfg(feature = "test-support")]
+pub(crate) mod transport_gate;
 
 pub(super) use self::connection::connect_local;
 use std::path::PathBuf;
@@ -50,6 +52,9 @@ pub struct NextTerminal {
     route: Route,
     recipe: Option<Launch>,
     live: Option<(Screen, Arc<[Row]>)>,
+    painted: Option<Arc<connection::Painted>>,
+    #[cfg(feature = "test-support")]
+    gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
     history: Arc<[Row]>,
     history_pending: bool,
@@ -103,6 +108,9 @@ impl NextTerminal {
             route,
             recipe,
             live: None,
+            painted: None,
+            #[cfg(feature = "test-support")]
+            gate: None,
             graphics: Arc::default(),
             history: Arc::from([]),
             history_pending: false,
@@ -142,7 +150,8 @@ impl NextTerminal {
 
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Frame(screen, rows, graphics) => {
+            Event::Frame(screen, rows, graphics, painted) => {
+                self.painted = painted;
                 if !Arc::ptr_eq(&self.graphics, &graphics) {
                     self.graphics.retire(Some(&graphics), cx);
                     self.graphics = graphics;
@@ -162,6 +171,26 @@ impl NextTerminal {
                     cx.emit(SleepChanged(screen.hibernated));
                 }
                 self.live = Some((screen, rows));
+            }
+            Event::Reliable(lyrel_wire::push::Change::Process(process), _) => {
+                if let Some((screen, _)) = &mut self.live {
+                    screen.process = process;
+                }
+            }
+            Event::Reliable(lyrel_wire::push::Change::Controller(controller), client) => {
+                if let Some((screen, _)) = &mut self.live {
+                    screen.controlling = client.is_some() && client == controller;
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Event::Save {
+                id,
+                outcome,
+                peak_in_flight,
+            } => {
+                if let Some(gate) = &self.gate {
+                    gate.lock().unwrap().save = Some((id, outcome, peak_in_flight));
+                }
             }
             Event::Closed => {
                 self.closed = true;
@@ -419,6 +448,12 @@ impl Render for NextTerminal {
             .flatten();
         let terminal = cx.entity();
         let focus = self.focus.clone();
+        let paint_receipt = screen
+            .filter(|_| !viewing_history)
+            .zip(self.painted.as_ref())
+            .map(|(screen, painted)| (screen.rev, painted.clone()));
+        #[cfg(feature = "test-support")]
+        let gate = self.gate.clone();
         let grid = grid::canvas(
             rows,
             cursor,
@@ -441,6 +476,15 @@ impl Render for NextTerminal {
                 window.defer(cx, move |_, cx| {
                     let _ = owner.update(cx, |view, _| view.resize(size));
                 });
+            },
+            move |_rows| {
+                #[cfg(feature = "test-support")]
+                if let Some(gate) = gate {
+                    gate.lock().unwrap().paint(_rows);
+                }
+                if let Some((revision, painted)) = paint_receipt {
+                    painted.record(revision);
+                }
             },
         );
         div()

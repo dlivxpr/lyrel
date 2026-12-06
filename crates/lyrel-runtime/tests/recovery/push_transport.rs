@@ -22,6 +22,7 @@ fn await_screen(client: &mut PushClient, marker: &str) {
             }
             Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
             None => {}
+            Some(_) => panic!("unexpected operation receipt"),
         }
         assert!(
             Instant::now() < deadline,
@@ -69,6 +70,7 @@ fn next_frame(client: &mut PushClient) -> Option<u64> {
         match next_notice(client) {
             PushNotice::Display { base_revision } => return base_revision,
             PushNotice::Event(event) => client.acknowledge_event(event.cursor).unwrap(),
+            _ => panic!("unexpected operation receipt"),
         }
     }
 }
@@ -81,6 +83,7 @@ fn next_event(client: &mut PushClient) -> Event {
                 return event;
             }
             PushNotice::Display { .. } => client.acknowledge_display().unwrap(),
+            _ => panic!("unexpected operation receipt"),
         }
     }
 }

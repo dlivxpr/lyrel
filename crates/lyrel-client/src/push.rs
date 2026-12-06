@@ -1,13 +1,16 @@
 use std::collections::VecDeque;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::push::{
-    Attachment, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event, EventCursor,
+    Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
+    Event, EventCursor, FRAGMENT_BYTES, MAX_STREAMED_FILE,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ManagedSsh, Row, Screen, Size, Terminal,
@@ -19,14 +22,34 @@ use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub enum PushNotice {
-    Display { base_revision: Option<u64> },
+    Display {
+        base_revision: Option<u64>,
+    },
     Event(Event),
+    Input(ClientResponse),
+    Save {
+        id: uuid::Uuid,
+        outcome: Result<Reply>,
+        peak_in_flight: usize,
+    },
 }
 
 enum Incoming {
     Control(Control),
     Display(Display),
     Event(Event),
+    Input(ClientResponse),
+}
+
+struct Upload {
+    id: uuid::Uuid,
+    source: Box<dyn Read + Send>,
+    length: u64,
+    sent: u64,
+    confirmed: Option<u64>,
+    peak: usize,
+    finished: bool,
+    next_fragment: Instant,
 }
 
 /// The renderer consumes notices on the same connection as its input.
@@ -42,7 +65,10 @@ pub struct PushClient {
     confirmed_event: Option<EventCursor>,
     delivered_event: Option<EventCursor>,
     recovering: bool,
+    input_requests: usize,
+    upload: Option<Upload>,
     _tunnel: Option<Tunnel>,
+    attachment_id: Option<uuid::Uuid>,
 }
 
 impl PushClient {
@@ -54,6 +80,10 @@ impl PushClient {
         if draining_endpoint(state, terminal)?.is_some() {
             return Ok(None);
         }
+        Self::prefer_current(state)
+    }
+
+    pub fn prefer_current(state: &Path) -> Result<Option<Self>> {
         match Self::connect(state) {
             Ok(client) => Ok(Some(client)),
             Err(error)
@@ -95,7 +125,10 @@ impl PushClient {
             confirmed_event: None,
             delivered_event: None,
             recovering: false,
+            input_requests: 0,
+            upload: None,
             _tunnel: tunnel,
+            attachment_id: None,
         })
     }
 
@@ -117,14 +150,19 @@ impl PushClient {
             Control::Attached(info) => {
                 self.confirmed_event = Some(info.cursor);
                 self.delivered_event = Some(info.cursor);
+                self.attachment_id = Some(info.client);
                 Ok(info)
             }
             Control::Reply(response) => {
                 check_response(response)?;
                 bail!("expected a terminal subscription")
             }
-            Control::Probe(_) => unreachable!("probe consumed while awaiting control reply"),
+            _ => bail!("expected a terminal subscription"),
         }
+    }
+
+    pub fn attachment_id(&self) -> Option<uuid::Uuid> {
+        self.attachment_id
     }
 
     pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
@@ -135,8 +173,138 @@ impl PushClient {
         }
     }
 
+    pub fn send_input(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if self.input_requests >= 64 {
+            bail!("Too many unconfirmed terminal input requests");
+        }
+        self.wire
+            .send(CONTROL, &Command::Request(ClientRequest::Input(bytes)))?;
+        self.input_requests += 1;
+        Ok(())
+    }
+
+    pub fn start_save(
+        &mut self,
+        id: uuid::Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: Version,
+        source: impl Read + Send + 'static,
+    ) -> Result<()> {
+        if candidate.len > MAX_STREAMED_FILE as u64 || self.upload.is_some() {
+            bail!("Streamed save exceeds the limit or another save is active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::StartSave {
+                id,
+                target,
+                baseline,
+                candidate,
+            },
+        )?;
+        self.upload = Some(Upload {
+            id,
+            source: Box::new(source),
+            length: candidate.len,
+            sent: 0,
+            confirmed: None,
+            peak: 0,
+            finished: false,
+            next_fragment: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn send_bulk(&mut self) -> Result<bool> {
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(false);
+        };
+        let Some(confirmed) = upload.confirmed else {
+            return Ok(false);
+        };
+        if upload.finished {
+            return Ok(false);
+        }
+        if Instant::now() < upload.next_fragment {
+            return Ok(false);
+        }
+        if upload.sent == upload.length {
+            self.wire.send(CONTROL, &Command::FinishSave(upload.id))?;
+            upload.finished = true;
+            return Ok(true);
+        }
+        let size = (upload.length - upload.sent).min(FRAGMENT_BYTES as u64) as usize;
+        if upload.sent - confirmed + size as u64 > BULK_WINDOW as u64 {
+            return Ok(false);
+        }
+        let mut fragment = [0; FRAGMENT_BYTES];
+        upload.source.read_exact(&mut fragment[..size])?;
+        self.wire.queue_bytes(BULK, &fragment[..size])?;
+        if !self.wire.flush()? {
+            bail!("v2 terminal bulk write timed out");
+        }
+        upload.sent += size as u64;
+        upload.peak = upload.peak.max((upload.sent - confirmed) as usize);
+        upload.next_fragment = Instant::now() + Duration::from_millis(4);
+        Ok(true)
+    }
+
+    fn save_notice(&mut self, control: Control) -> Result<Option<PushNotice>> {
+        match control {
+            Control::SaveProgress { id, received } => {
+                let upload = self
+                    .upload
+                    .as_mut()
+                    .filter(|upload| upload.id == id)
+                    .context("unexpected save progress")?;
+                if received > upload.sent
+                    || upload
+                        .confirmed
+                        .is_some_and(|previous| received <= previous)
+                {
+                    bail!("invalid streamed save acknowledgement");
+                }
+                upload.confirmed = Some(received);
+                Ok(None)
+            }
+            Control::SaveFinished { id, response } => {
+                let upload = self
+                    .upload
+                    .take()
+                    .filter(|upload| upload.id == id)
+                    .context("unexpected save receipt")?;
+                let outcome = check_response(response).and_then(|response| match response {
+                    ClientResponse::File(reply) => Ok(reply),
+                    _ => bail!("invalid streamed save receipt"),
+                });
+                Ok(Some(PushNotice::Save {
+                    id,
+                    outcome,
+                    peak_in_flight: upload.peak,
+                }))
+            }
+            _ => bail!("unsolicited terminal control response"),
+        }
+    }
+
     pub fn next(&mut self, timeout: Duration) -> Result<Option<PushNotice>> {
         let deadline = Instant::now() + timeout;
+        // The bulk class receives at most four fragments per turn. The owner
+        // polls interactive commands between turns, and each fragment is
+        // bounded by the advertised receiver window.
+        let mut pumped = false;
+        for _ in 0..4 {
+            if !self.send_bulk()? {
+                break;
+            }
+            pumped = true;
+        }
+        let deadline = if pumped {
+            deadline.min(Instant::now() + Duration::from_millis(1))
+        } else {
+            deadline
+        };
         loop {
             let incoming = match self.notices.pop_front() {
                 Some(incoming) => incoming,
@@ -146,6 +314,7 @@ impl PushClient {
                 },
             };
             match incoming {
+                Incoming::Input(response) => return Ok(Some(PushNotice::Input(response))),
                 Incoming::Event(event) => {
                     let previous = self.delivered_event.context("event before attachment")?;
                     if event.cursor.stream != previous.stream
@@ -182,7 +351,15 @@ impl PushClient {
                 Incoming::Control(Control::Probe(nonce)) => {
                     self.wire.send(CONTROL, &Command::Pong(nonce))?
                 }
-                Incoming::Control(_) => bail!("unsolicited terminal control response"),
+                Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
+                    self.input_requests -= 1;
+                    return Ok(Some(PushNotice::Input(response)));
+                }
+                Incoming::Control(control) => {
+                    if let Some(notice) = self.save_notice(control)? {
+                        return Ok(Some(notice));
+                    }
+                }
             }
         }
     }
@@ -190,6 +367,10 @@ impl PushClient {
     /// Confirm the latest painted frame, including all earlier painted frames.
     pub fn acknowledge_display(&mut self) -> Result<()> {
         let revision = self.screen.as_ref().context("no display baseline")?.rev;
+        self.acknowledge_painted(revision)
+    }
+
+    pub fn acknowledge_painted(&mut self, revision: u64) -> Result<()> {
         Ok(self.wire.send(DISPLAY, &DisplayAck::Applied(revision))?)
     }
 
@@ -224,6 +405,24 @@ impl PushClient {
         &self.rows
     }
 
+    pub fn resources(&self) -> &ViewportResources {
+        &self.resources
+    }
+
+    pub fn resource(
+        &mut self,
+        resource: lyrel_wire::terminal::ResourceId,
+    ) -> Result<lyrel_wire::terminal::ResourceContent> {
+        let screen_rev = self.screen.as_ref().map_or(0, |screen| screen.rev);
+        match self.request(ClientRequest::ReadResource {
+            resource,
+            screen_rev,
+        })? {
+            ClientResponse::Resource(content) => Ok(content),
+            _ => bail!("expected a terminal resource"),
+        }
+    }
+
     pub fn text(&self) -> String {
         render(self.rows(), false)
     }
@@ -252,6 +451,15 @@ impl PushClient {
             match incoming {
                 Incoming::Control(Control::Probe(nonce)) => {
                     self.wire.send(CONTROL, &Command::Pong(nonce))?
+                }
+                Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
+                    self.input_requests -= 1;
+                    self.notices.push_back(Incoming::Input(response));
+                }
+                Incoming::Control(
+                    control @ (Control::SaveProgress { .. } | Control::SaveFinished { .. }),
+                ) => {
+                    self.notices.push_back(Incoming::Control(control));
                 }
                 Incoming::Control(reply) => return Ok(reply),
                 notice => self.notices.push_back(notice),

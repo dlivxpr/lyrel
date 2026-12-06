@@ -9,6 +9,7 @@ mod resume;
 mod saves;
 mod ssh;
 mod store;
+mod streamed_save;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -40,6 +41,8 @@ struct Runtime {
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
+    staged_bytes: AtomicUsize,
+    staged_peak: AtomicUsize,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
     stopping: AtomicBool,
     clients: AtomicUsize,
@@ -689,6 +692,8 @@ fn run() -> Result<()> {
         endpoint: endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
+        staged_bytes: AtomicUsize::new(0),
+        staged_peak: AtomicUsize::new(0),
         catalog: Mutex::new(catalog),
         terminals: Mutex::new(terminals),
         stopping: AtomicBool::new(false),

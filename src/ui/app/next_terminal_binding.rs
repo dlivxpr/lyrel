@@ -717,6 +717,8 @@ impl LyrelApp {
                                 .map(|shell| (shell.program.clone(), shell.args.clone())),
                         ),
                         Route::Bare { .. } => bare_launch(None),
+                        #[cfg(feature = "test-support")]
+                        Route::Fixture { .. } => next_terminal::launch(None, None),
                     };
                     let view = cx.new(|cx| {
                         NextTerminal::new(

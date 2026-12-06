@@ -4,6 +4,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::file::{Baseline, Target, Version as FileVersion};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Process, Row, Screen, Size, Style, StyleRun, Terminal,
     ViewportResources,
@@ -13,6 +14,12 @@ pub const VERSION: u16 = 2;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
+pub const BULK: u32 = 3;
+pub const FRAGMENT_BYTES: usize = 16 * 1024;
+pub const BULK_WINDOW: usize = 640 * 1024;
+pub const BULK_ACK_BYTES: usize = 8 * FRAGMENT_BYTES;
+pub const MAX_STREAMED_FILE: usize = 16 * 1024 * 1024;
+pub const RUNTIME_STAGING_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -23,6 +30,13 @@ pub enum Command {
     },
     Request(ClientRequest),
     Pong(Uuid),
+    StartSave {
+        id: Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: FileVersion,
+    },
+    FinishSave(Uuid),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,6 +44,8 @@ pub enum Control {
     Probe(Uuid),
     Attached(Attachment),
     Reply(ClientResponse),
+    SaveProgress { id: Uuid, received: u64 },
+    SaveFinished { id: Uuid, response: ClientResponse },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

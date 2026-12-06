@@ -17,6 +17,7 @@ pub(super) fn canvas(
     font_size: f32,
     cx: &App,
     resize: impl FnOnce(Size, Option<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
+    painted: impl FnOnce(&[Row]) + 'static,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let fg = theme.foreground;
@@ -206,6 +207,7 @@ pub(super) fn canvas(
                     fg.opacity(0.45),
                 ));
             }
+            painted(&rows);
         },
     )
     .flex_1()

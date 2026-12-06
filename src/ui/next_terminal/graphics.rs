@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::connection::TerminalClient;
 use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, point, px, size};
-use lyrel_client::Client;
 use lyrel_terminal::glyph::GlyphView;
 use lyrel_wire::terminal::{Placement, ResourceContent, ResourceId};
 use rio_graphics::glyph::glyf_decode;
@@ -25,7 +25,7 @@ pub(super) struct Graphics {
 }
 
 impl Graphics {
-    pub(super) fn read(client: &mut Client, previous: Option<&Arc<Self>>) -> Arc<Self> {
+    pub(super) fn read(client: &mut TerminalClient, previous: Option<&Arc<Self>>) -> Arc<Self> {
         let resources = client.resources();
         let revision = resources.revision;
         let reuse = previous.filter(|old| revision.is_some() && old.revision == revision);
@@ -162,7 +162,7 @@ impl Graphics {
 }
 
 impl Image {
-    fn read(client: &mut Client, id: ResourceId) -> Option<Self> {
+    fn read(client: &mut TerminalClient, id: ResourceId) -> Option<Self> {
         let ResourceContent::Pixels {
             width,
             height,
@@ -203,7 +203,7 @@ impl Image {
     }
 }
 
-fn registered_glyph(client: &mut Client, cp: u32) -> Option<GlyphView> {
+fn registered_glyph(client: &mut TerminalClient, cp: u32) -> Option<GlyphView> {
     let ResourceContent::Glyph {
         units_per_em,
         width,

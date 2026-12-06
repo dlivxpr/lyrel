@@ -42,6 +42,13 @@ impl Mux {
             let mut envelope = self.header;
             envelope[6..10].fill(0);
             let size = frame::decode_header(envelope, push::VERSION, frame::PUBLIC)?;
+            let channel = u32::from_le_bytes(self.header[6..10].try_into().unwrap());
+            if channel == push::BULK && size > push::FRAGMENT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversize bulk fragment",
+                ));
+            }
             self.input.resize(size, 0);
         }
         if !read_part(&mut self.stream, &mut self.input, &mut self.input_read)? {
@@ -81,7 +88,12 @@ impl Mux {
     }
 
     pub fn queue_bytes(&mut self, channel: u32, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > frame::MAX_FRAME {
+        let limit = if channel == push::BULK {
+            push::FRAGMENT_BYTES
+        } else {
+            frame::MAX_FRAME
+        };
+        if payload.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "oversize Next frame",

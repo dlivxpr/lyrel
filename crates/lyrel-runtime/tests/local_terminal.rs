@@ -10,6 +10,9 @@ mod push_transport;
 #[path = "recovery/scenarios.rs"]
 mod recovery;
 
+#[path = "recovery/streamed_save.rs"]
+mod streamed_save;
+
 struct Runtime(Child);
 
 impl Runtime {
