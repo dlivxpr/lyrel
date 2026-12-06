@@ -6,7 +6,9 @@ mod group;
 #[cfg(any(target_os = "linux", windows))]
 mod image_mapping;
 mod image_transfer;
+mod lens;
 mod local;
+mod program_status;
 mod push;
 mod resources;
 mod resume;
@@ -55,6 +57,7 @@ struct Runtime {
     transport_peak: Arc<lyrel_transport::QueuePeak>,
     image_bytes: AtomicUsize,
     tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
+    lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -143,6 +146,7 @@ impl Runtime {
             self.retained_bytes,
             disk_history,
             self.tsp_budget.clone(),
+            self.lens_registry.clone(),
         )?;
         let id = terminal.entry.terminal;
         if let Some((source, record)) = hibernated {
@@ -630,8 +634,15 @@ fn run() -> Result<()> {
     let mut pending_claim = false;
     let mut claimed = Vec::new();
     let tsp_budget = lyrel_tsp::GlobalBudget::default_shared();
+    let lens_registry = Arc::new(RwLock::new(lens::CommandLensRegistry::with_builtins()));
     for entry in &catalog.entries {
-        let mut terminal = Local::new(entry.clone(), &root, owner, tsp_budget.clone());
+        let mut terminal = Local::new(
+            entry.clone(),
+            &root,
+            owner,
+            tsp_budget.clone(),
+            lens_registry.clone(),
+        );
         if let Some(source) = entry.hibernated_from
             && let Some(record) = load_hibernation(&root, source)?
         {
@@ -755,6 +766,7 @@ fn run() -> Result<()> {
         transport_peak: Arc::default(),
         image_bytes: AtomicUsize::new(0),
         tsp_budget,
+        lens_registry,
         #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),

@@ -6622,12 +6622,14 @@ name = "lyrel-holder"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "lyrel-conpty",
  "lyrel-transport",
  "lyrel-wire",
  "portable-pty",
  "serde_json",
+ "sha2 0.11.1",
  "uuid",
  "windows-sys 0.61.2",
 ]

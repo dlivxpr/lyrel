@@ -7,7 +7,9 @@ use crate::terminal::{Launch, Process, RecoveryIssue, Size, Terminal, WriteOutco
 mod recovery;
 pub use recovery::{
     COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, HistoryPoint, HistorySpan,
-    LOGICAL_CHECKPOINT_VERSION, LOGICAL_STATE_BYTES, LogicalCheckpoint, RecoveryMaterial,
+    LOGICAL_CHECKPOINT_VERSION, LOGICAL_STATE_BYTES, LogicalCheckpoint,
+    MEMORY_HANDOVER_BUDGET_BYTES, MEMORY_HANDOVER_CHUNK_BYTES, MEMORY_STATE_VERSION,
+    MemoryStateMeta, RecoveryMaterial,
 };
 
 pub const VERSION_V2: u16 = 2;
@@ -21,6 +23,8 @@ pub struct Bootstrap {
     pub state_dir: std::path::PathBuf,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_handover_budget: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +188,31 @@ pub enum Request {
         pin_from: Position,
         checkpoint: LogicalCheckpoint,
     },
+    PrepareMemoryBegin {
+        writer: Writer,
+        target: Uuid,
+        through: Position,
+        total_bytes: usize,
+        sha256: String,
+    },
+    PrepareMemoryChunk {
+        writer: Writer,
+        target: Uuid,
+        offset: usize,
+        data: String,
+    },
+    PrepareMemoryCommit {
+        writer: Writer,
+        target: Uuid,
+    },
+    ReadMemoryInfo {
+        writer: Writer,
+    },
+    ReadMemoryChunk {
+        writer: Writer,
+        offset: usize,
+        max_bytes: usize,
+    },
     ReadRecovery {
         writer: Writer,
     },
@@ -243,6 +272,11 @@ pub enum Response {
         saturated: bool,
     },
     Recovery(RecoveryMaterial),
+    MemoryInfo(Option<MemoryStateMeta>),
+    MemoryChunk {
+        offset: usize,
+        data: String,
+    },
     ColdWriter(u64),
     ColdCommitted(u64),
     Checkpoint(Option<Checkpoint>),

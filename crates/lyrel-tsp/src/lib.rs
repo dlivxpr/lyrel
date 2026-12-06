@@ -30,6 +30,25 @@ pub use protocol::{
 };
 pub use tree::{Surface, SurfaceNode, SurfaceSnapshot};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TspIntegrityError {
+    MissingSurface,
+    MissingBlob,
+}
+
+/// Complete parser-safe snapshot of `TspEngine` state for in-memory Holder handover.
+/// Open chunk reassembly buffers are intentionally excluded; handover freezes at the
+/// last parser-safe cut before any open APC/chunk and replays the pinned tail.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TspStateSnapshot {
+    pub surfaces: BTreeMap<String, Surface>,
+    pub live_surface_id: Option<String>,
+    pub blobs: Vec<StoredBlob>,
+    pub settled_seq: u64,
+    pub program_features: Vec<String>,
+    pub revision: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredBlob {
     pub id: String,
@@ -127,8 +146,144 @@ impl TspEngine {
         !self.chunks.is_empty()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.surfaces.is_empty() && self.blobs.is_empty() && self.chunks.is_empty()
+    }
+
+    /// Real integrity verification of all TSP surfaces and Blobs.
+    pub fn verify_integrity(&self) -> Result<(), TspIntegrityError> {
+        for (id, blob) in &self.blobs {
+            if blob_sha256_hex(&blob.data) != *id {
+                return Err(TspIntegrityError::MissingBlob);
+            }
+        }
+        for (id, surface) in &self.surfaces {
+            if surface.id != *id {
+                return Err(TspIntegrityError::MissingSurface);
+            }
+            if surface.tombstone {
+                continue;
+            }
+            let nodes = surface.nodes();
+            for region in ["main", "dock", "layer"] {
+                if !nodes.contains_key(region) {
+                    return Err(TspIntegrityError::MissingSurface);
+                }
+            }
+            for node in nodes.values() {
+                for child_id in &node.children {
+                    if !nodes.contains_key(child_id) {
+                        return Err(TspIntegrityError::MissingSurface);
+                    }
+                }
+                if let Some(blob_id) = node.props.get("blob").and_then(Value::as_str)
+                    && !self.blobs.contains_key(blob_id)
+                {
+                    return Err(TspIntegrityError::MissingBlob);
+                }
+                if let Some(src) = node.props.get("src").and_then(Value::as_str)
+                    && let Some(blob_id) = src.strip_prefix("blob:")
+                    && !self.blobs.contains_key(blob_id)
+                {
+                    return Err(TspIntegrityError::MissingBlob);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn integrity_ok(&self) -> bool {
-        true
+        self.verify_integrity().is_ok()
+    }
+
+    pub fn export_state(&self) -> TspStateSnapshot {
+        let blobs = self
+            .blob_order
+            .iter()
+            .filter_map(|id| self.blobs.get(id).cloned())
+            .collect();
+        TspStateSnapshot {
+            surfaces: self.surfaces.clone(),
+            live_surface_id: self.live_surface_id.clone(),
+            blobs,
+            settled_seq: self.settled_seq,
+            program_features: self.program_features.clone(),
+            revision: self.revision,
+        }
+    }
+
+    pub fn restore_state(&mut self, state: TspStateSnapshot) -> Result<(), TspIntegrityError> {
+        self.release_global(self.global_reserved);
+        self.surfaces = state.surfaces;
+        self.live_surface_id = state.live_surface_id;
+        self.blobs.clear();
+        self.blob_order.clear();
+        self.blob_bytes = 0;
+        self.settled_bytes = 0;
+        self.chunks.clear();
+        self.settled_seq = state.settled_seq;
+        self.program_features = state.program_features;
+        self.revision = state.revision;
+
+        let mut total_bytes = 0usize;
+        for surface in self.surfaces.values_mut() {
+            let bytes = surface.recompute_size();
+            total_bytes = total_bytes.saturating_add(bytes);
+            if surface.settled && !surface.tombstone {
+                self.settled_bytes = self.settled_bytes.saturating_add(bytes);
+            }
+        }
+        for blob in state.blobs {
+            let len = blob.data.len();
+            self.blob_bytes = self.blob_bytes.saturating_add(len);
+            total_bytes = total_bytes.saturating_add(len);
+            self.blob_order.push(blob.id.clone());
+            self.blobs.insert(blob.id.clone(), blob);
+        }
+        self.reserve_global(total_bytes);
+        self.verify_integrity()
+    }
+
+    /// Installs an internal settled `flow` surface (e.g. a Command Lens card)
+    /// under the same settled-surface retention budget and tombstone eviction.
+    pub fn install_lens_surface(&mut self, mut surface: Surface) -> Vec<SurfaceUpdate> {
+        let mut outcome = ApcOutcome::default();
+        self.settled_seq += 1;
+        surface.settled = true;
+        surface.settled_order = self.settled_seq;
+        let bytes = surface.recompute_size();
+        self.reserve_global(bytes);
+        self.settled_bytes = self.settled_bytes.saturating_add(bytes);
+        let id = surface.id.clone();
+        let seq = surface.seq;
+        let snapshot = surface.snapshot();
+        self.surfaces.insert(id.clone(), surface);
+        self.revision += 1;
+        outcome.updates.push(SurfaceUpdate {
+            surface_id: id,
+            seq,
+            payload: json!({ "op": "open", "snapshot": snapshot }),
+        });
+        self.evict_settled_if_needed(&mut outcome);
+        outcome.updates
+    }
+
+    /// Removes a surface immediately (used when aborting/unfolding an active Command Lens).
+    pub fn remove_surface(&mut self, id: &str) -> Option<SurfaceUpdate> {
+        let removed = self.surfaces.remove(id)?;
+        if self.live_surface_id.as_deref() == Some(id) {
+            self.live_surface_id = None;
+        }
+        if removed.settled && !removed.tombstone {
+            self.settled_bytes = self.settled_bytes.saturating_sub(removed.estimated_bytes);
+        }
+        self.release_global(removed.estimated_bytes);
+        self.revision += 1;
+        Some(SurfaceUpdate {
+            surface_id: id.to_owned(),
+            seq: removed.seq,
+            payload: json!({ "op": "close", "keep": false }),
+        })
     }
 
     pub fn surfaces(&self) -> &BTreeMap<String, Surface> {
