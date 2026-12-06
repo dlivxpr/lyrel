@@ -61,7 +61,7 @@ struct Runtime {
     image_bytes: AtomicUsize,
     tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
-    _host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
+    host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -83,6 +83,19 @@ struct View {
 }
 
 impl Runtime {
+    pub(crate) fn host_blocks(&self) -> Vec<lyrel_wire::push::HostBlockInfo> {
+        self.host_plugins
+            .host_blocks()
+            .into_iter()
+            .map(|b| lyrel_wire::push::HostBlockInfo {
+                plugin_id: b.plugin_id,
+                kind: b.kind,
+                title: b.title,
+                payload: b.payload,
+            })
+            .collect()
+    }
+
     fn error(code: &str, message: impl Into<String>) -> ClientResponse {
         ClientResponse::Error {
             code: code.into(),
@@ -831,7 +844,7 @@ fn run() -> Result<()> {
         image_bytes: AtomicUsize::new(0),
         tsp_budget,
         lens_registry,
-        _host_plugins: host_plugins,
+        host_plugins,
         #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),

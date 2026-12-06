@@ -585,6 +585,14 @@ jobs:
       - name: Assert the binary is static
         run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-server"
 
+      - name: Build static lyrel-runtime (with vendored Luau)
+        run: cargo zigbuild --release --locked -p lyrel-runtime --target ${{ matrix.target }}
+        env:
+          CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
+
+      - name: Assert lyrel-runtime is static
+        run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-runtime"
+
       - name: Record verified server provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "target/${{ matrix.target }}/release/lyrel-server" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"

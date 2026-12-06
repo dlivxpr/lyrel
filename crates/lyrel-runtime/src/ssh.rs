@@ -177,6 +177,21 @@ fn ps_literal(value: &str) -> String {
     value.replace(['\'', '‘', '’', '‚', '‛'], "''")
 }
 
+fn posix_runtime_preamble(runtime: &str, state: &str) -> String {
+    let rt_expr = if runtime.is_empty() {
+        "RT=\"$(command -v lyrel-runtime || printf '%s' \"$HOME/.local/bin/lyrel-runtime\")\""
+            .to_owned()
+    } else {
+        format!("RT={}", quote(runtime))
+    };
+    let st_expr = if state.is_empty() {
+        "ST=\"$HOME/.config/lyrel/next-terminal\"".to_owned()
+    } else {
+        format!("ST={}", quote(state))
+    };
+    format!("{rt_expr}; {st_expr}")
+}
+
 fn endpoint_command(runtime: &str, state: &str) -> String {
     if is_windows_remote(runtime) {
         let script = format!(
@@ -186,18 +201,8 @@ fn endpoint_command(runtime: &str, state: &str) -> String {
         );
         encode_powershell_command(&script)
     } else if runtime.is_empty() || state.is_empty() {
-        let rt_expr = if runtime.is_empty() {
-            "RT=\"$(command -v lyrel-runtime || printf '%s' \"$HOME/.local/bin/lyrel-runtime\")\""
-                .to_owned()
-        } else {
-            format!("RT={}", quote(runtime))
-        };
-        let st_expr = if state.is_empty() {
-            "ST=\"$HOME/.config/lyrel/next-terminal\"".to_owned()
-        } else {
-            format!("ST={}", quote(state))
-        };
-        format!("{rt_expr}; {st_expr}; \"$RT\" \"$ST\" --endpoint")
+        let preamble = posix_runtime_preamble(runtime, state);
+        format!("{preamble}; \"$RT\" \"$ST\" --endpoint")
     } else {
         format!("{} {} --endpoint", quote(runtime), quote(state))
     }
@@ -216,22 +221,12 @@ pub(crate) fn bootstrap_command(runtime: &str, state: &str, holder: Option<&str>
         );
         encode_powershell_command(&script)
     } else if runtime.is_empty() || state.is_empty() {
-        let rt_expr = if runtime.is_empty() {
-            "RT=\"$(command -v lyrel-runtime || printf '%s' \"$HOME/.local/bin/lyrel-runtime\")\""
-                .to_owned()
-        } else {
-            format!("RT={}", quote(runtime))
-        };
-        let st_expr = if state.is_empty() {
-            "ST=\"$HOME/.config/lyrel/next-terminal\"".to_owned()
-        } else {
-            format!("ST={}", quote(state))
-        };
+        let preamble = posix_runtime_preamble(runtime, state);
         let holder_arg = holder
             .map(|h| format!(" {}", quote(h)))
             .unwrap_or_default();
         format!(
-            "{rt_expr}; {st_expr}; test -x \"$RT\" && nohup \"$RT\" \"$ST\"{holder_arg} </dev/null >/dev/null 2>&1 &"
+            "{preamble}; test -x \"$RT\" && nohup \"$RT\" \"$ST\"{holder_arg} </dev/null >/dev/null 2>&1 &"
         )
     } else {
         let holder_arg = holder

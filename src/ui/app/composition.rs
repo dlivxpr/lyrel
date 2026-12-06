@@ -747,18 +747,37 @@ impl LyrelApp {
 
 impl LyrelApp {
     /// Reserved mount containers for declarative plugin panel slots
-    /// (`plugin:<plugin_id>:<panel_id>`). M3b (`#620`) attaches live
-    /// `window.luau` panel views into these slots without rewriting native
-    /// GPUI component internals.
+    /// Render declared `window.luau` plugin slots (`plugin:<plugin_id>:<panel_id>`)
+    /// via [`crate::ui::window_plugins::WindowPluginRuntime`], displaying the rendered
+    /// panel title/content or a clear quarantined/unavailable notice without rewriting
+    /// native GPUI component internals.
     fn render_reserved_plugin_slots(
         region: &lyrel_wire::layout::RegionLayout,
         cx: &Context<Self>,
     ) -> Vec<gpui_kit::AnyElement> {
-        region
-            .visible_plugin_slots()
+        let visible = region.visible_plugin_slots();
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        if let Some(plugin_rt) = cx.try_global::<crate::ui::window_plugins::WindowPluginRuntime>()
+            && let Some(layout_rt) = cx.try_global::<crate::ui::shell_layout::ShellLayoutRuntime>()
+        {
+            plugin_rt.sync_shell_snapshot(layout_rt.active_layout(), layout_rt.is_safe_mode());
+        }
+        let mut budget = lyrel_luau::window::FrameBudget::new();
+        let theme = cx.theme();
+        visible
             .into_iter()
             .map(|(slot, plugin_id, panel_id)| {
                 let selector = format!("plugin-slot-{}", slot.id);
+                let content = cx
+                    .try_global::<crate::ui::window_plugins::WindowPluginRuntime>()
+                    .map(|rt| rt.render_slot_content(&plugin_id, &panel_id, &mut budget))
+                    .unwrap_or_else(|| {
+                        crate::ui::window_plugins::PluginSlotContent::Unavailable(
+                            "plugin runtime unavailable".to_owned(),
+                        )
+                    });
                 let mut el = div()
                     .id(gpui_kit::SharedString::from(selector.clone()))
                     .test_support()
@@ -766,11 +785,28 @@ impl LyrelApp {
                         let sel = selector.clone();
                         d.debug_selector(move || sel.clone())
                     })
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
                     .px_2()
                     .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{plugin_id}:{panel_id}"));
+                    .text_xs();
+                el = match content {
+                    crate::ui::window_plugins::PluginSlotContent::Rendered(panel) => el
+                        .text_color(theme.foreground)
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(panel.title),
+                        )
+                        .child(div().text_color(theme.muted_foreground).child(panel.body)),
+                    crate::ui::window_plugins::PluginSlotContent::Quarantined(reason) => el
+                        .text_color(theme.danger)
+                        .child(format!("{plugin_id}:{panel_id} (quarantined: {reason})")),
+                    crate::ui::window_plugins::PluginSlotContent::Unavailable(reason) => el
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{plugin_id}:{panel_id} ({reason})")),
+                };
                 if let Some(size) = slot.size.as_ref() {
                     if let Some(w) = size.px {
                         let clamped =

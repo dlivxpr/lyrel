@@ -42,7 +42,7 @@ impl Replay {
         self.cost += event.checkpoint_cost();
         match event {
             Event::Output { start, bytes } => {
-                self.grid.feed(start, &bytes, false);
+                self.grid.feed(start, &bytes, false, None);
             }
             Event::Resize { size, .. } => self.grid.resize(size),
         }

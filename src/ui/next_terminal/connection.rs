@@ -173,6 +173,10 @@ pub(super) enum Command {
         event: serde_json::Value,
     },
     SurfaceVisibility(bool),
+    RespondPtyConfirm {
+        confirm_id: uuid::Uuid,
+        approved: bool,
+    },
 }
 
 pub(super) enum Event {
@@ -309,6 +313,17 @@ fn serve(
                     Command::SurfaceEvent { surface_id, event } => {
                         if let TerminalClient::Push(client) = client {
                             let _ = client.send_surface_event(surface_id, event);
+                        }
+                        continue;
+                    }
+                    Command::RespondPtyConfirm {
+                        confirm_id,
+                        approved,
+                    } => {
+                        if let TerminalClient::Push(client) = client
+                            && let Err(error) = client.respond_pty_confirm(confirm_id, approved)
+                        {
+                            updates.send_blocking(Event::Error(format!("{error:#}")))?;
                         }
                         continue;
                     }

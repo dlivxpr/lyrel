@@ -143,7 +143,7 @@ impl Resources {
                 }
                 Some(Requirement::Kitty(command))
             }
-            (b'_', Some(b't')) if !header.starts_with(b"tsp;") => Some(Requirement::Surface),
+            (b'_', Some(b't')) => Some(Requirement::Surface),
             (b'_', Some(b'2')) if header.starts_with(b"25") => {
                 if header.starts_with(b"25a1;r;") {
                     let header = std::str::from_utf8(header).ok()?;
@@ -166,9 +166,13 @@ impl Resources {
 }
 
 impl Requirement {
-    pub(crate) fn missing(self, terminal: &lyrel_vt::Grid) -> Option<RecoveryReason> {
+    pub(crate) fn missing(
+        self,
+        terminal: &lyrel_vt::Grid,
+        surface_issue: Option<RecoveryReason>,
+    ) -> Option<RecoveryReason> {
         match self {
-            Self::Surface => Some(RecoveryReason::MissingSurface),
+            Self::Surface => surface_issue,
             Self::Glyph(cp) => (!cp.is_some_and(|cp| terminal.has_glyph(cp)))
                 .then_some(RecoveryReason::MissingBlob),
             Self::Atlas(before) => {
@@ -196,5 +200,32 @@ impl Requirement {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_requirement_reflects_real_tsp_integrity_status() {
+        let grid = lyrel_vt::Grid::new(lyrel_wire::terminal::Size { cols: 80, rows: 24 }, 0);
+        let mut scanner = Resources::default();
+        let mut req = None;
+        for &b in b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\" {
+            if let Some(found) = scanner.advance(b, 0) {
+                req = Some(found);
+            }
+        }
+        assert!(matches!(req, Some(Requirement::Surface)));
+        assert_eq!(Requirement::Surface.missing(&grid, None), None);
+        assert_eq!(
+            Requirement::Surface.missing(&grid, Some(RecoveryReason::MissingSurface)),
+            Some(RecoveryReason::MissingSurface)
+        );
+        assert_eq!(
+            Requirement::Surface.missing(&grid, Some(RecoveryReason::MissingBlob)),
+            Some(RecoveryReason::MissingBlob)
+        );
     }
 }

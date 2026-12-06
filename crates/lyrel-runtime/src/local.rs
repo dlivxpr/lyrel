@@ -537,6 +537,7 @@ impl Local {
     }
 
     fn feed_vt_chunk(&mut self, start: u64, bytes: &[u8], reply: bool) {
+        let surface_issue = self.tsp_integrity_issue();
         if self.logical
             && let Some(safe) = self.cut.advance(bytes)
         {
@@ -545,20 +546,29 @@ impl Local {
                     self.safe_checkpoint = None;
                 }
             } else if safe != 0 || self.safe_checkpoint.is_none() {
-                self.pending
-                    .extend(self.grid.feed(start, &bytes[..safe], reply));
+                self.pending.extend(self.grid.feed(
+                    start,
+                    &bytes[..safe],
+                    reply,
+                    surface_issue,
+                ));
                 if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
                     self.safe_checkpoint = self.checkpoint_at(Position {
                         next_needed: start + safe as u64,
                         last_resize: self.position.last_resize,
                     });
                 }
-                self.pending
-                    .extend(self.grid.feed(start + safe as u64, &bytes[safe..], reply));
+                self.pending.extend(self.grid.feed(
+                    start + safe as u64,
+                    &bytes[safe..],
+                    reply,
+                    surface_issue,
+                ));
                 return;
             }
         }
-        self.pending.extend(self.grid.feed(start, bytes, reply));
+        self.pending
+            .extend(self.grid.feed(start, bytes, reply, surface_issue));
     }
 
     fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {

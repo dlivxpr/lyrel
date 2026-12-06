@@ -7,10 +7,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::layout::layout_json_schema;
-use crate::methods::METHODS;
+use crate::methods::{default_capabilities, openrpc_document};
 use crate::push;
 
 /// Subdirectory under `<config_dir>` containing generated read-only schemas.
@@ -34,41 +34,9 @@ pub struct RuntimeApiArtifacts {
     pub plugin_types_path: PathBuf,
 }
 
-/// Generate the OpenRPC 1.3.2 specification document from `methods::METHODS`.
+/// Generate the OpenRPC 1.3.2 specification document via the canonical builder in `methods`.
 pub fn methods_openrpc_json() -> Value {
-    let methods: Vec<Value> = METHODS
-        .iter()
-        .map(|entry| {
-            let desc = entry.to_descriptor();
-            json!({
-                "name": desc.name,
-                "summary": desc.summary,
-                "paramStructure": "by-name",
-                "params": [{
-                    "name": "params",
-                    "required": true,
-                    "schema": desc.params_schema,
-                }],
-                "result": {
-                    "name": "result",
-                    "schema": desc.result_schema,
-                },
-                "x-lyrel-capabilities": desc.capabilities,
-                "x-lyrel-permissions": desc.permissions,
-                "x-lyrel-idempotency": desc.idempotency,
-            })
-        })
-        .collect();
-
-    json!({
-        "openrpc": "1.3.2",
-        "info": {
-            "title": "Lyrel Next Runtime API",
-            "version": format!("v{}", push::VERSION),
-            "description": "Auto-generated read-only OpenRPC specification derived from lyrel-wire::methods::METHODS."
-        },
-        "methods": methods,
-    })
+    openrpc_document(push::VERSION, &default_capabilities())
 }
 
 /// Luau `--!strict` type definitions for Dual-Half plugins (`host.luau` and `window.luau`).
