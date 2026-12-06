@@ -78,6 +78,18 @@ impl Images {
         std::mem::swap(&mut self.active, &mut self.inactive);
     }
 
+    pub(crate) fn primary_placements(
+        &mut self,
+        alternate_active: bool,
+    ) -> impl Iterator<Item = &mut Placement> {
+        let screen = if alternate_active {
+            &mut self.inactive
+        } else {
+            &mut self.active
+        };
+        screen.placements.values_mut().map(|(placement, _)| placement)
+    }
+
     pub(crate) fn clear_inactive(&mut self) {
         self.bytes -= self
             .inactive

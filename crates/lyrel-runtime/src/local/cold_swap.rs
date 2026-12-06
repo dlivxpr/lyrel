@@ -42,6 +42,10 @@ impl Local {
         if self.cold_pending.is_some() {
             bail!("cold history index commit is still being confirmed");
         }
+        // A logical cut skips the queries it already parsed. Confirm their
+        // Holder receipts before offering that cut to a successor.
+        self.flush_replies()?;
+        self.report_rendered()?;
         self.preparing_history = true;
         Ok(())
     }

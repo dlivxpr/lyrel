@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::fs::{File, OpenOptions, read_dir, read_to_string};
+#[cfg(target_os = "linux")]
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::time::{Duration, Instant};
 
@@ -10,6 +14,15 @@ use lyrel_vt::ImagePixels;
 use lyrel_wire::push::{ImageHeader, MapOffer, MapProof, MappedFile};
 use lyrel_wire::terminal::ImageRef;
 use uuid::Uuid;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows::{Peer, Section, descriptor, exited, sealed_pixels, verified_peer};
+#[cfg(target_os = "linux")]
+type Peer = OwnedFd;
+#[cfg(target_os = "linux")]
+type Section = File;
 
 const LEASE: Duration = Duration::from_secs(2);
 const PER_ATTACHMENT: usize = 256 * 1024;
@@ -23,8 +36,8 @@ pub(crate) struct Mappings {
 struct Lease {
     attachment: Uuid,
     deadline: Instant,
-    peer: OwnedFd,
-    file: Option<File>,
+    peer: Peer,
+    file: Option<Section>,
     bytes: usize,
     accepted: bool,
     retired: bool,
@@ -53,8 +66,8 @@ impl Mappings {
         if size == 0 || bytes + size > TOTAL || owned + size > PER_ATTACHMENT {
             return None;
         }
-        let file = sealed_pixels(pixels.pixels()).ok()?;
         let id = Uuid::new_v4();
+        let file = sealed_pixels(pixels.pixels(), id).ok()?;
         self.leases.insert(
             id,
             Lease {
@@ -89,14 +102,9 @@ impl Mappings {
             return None;
         }
         let file = lease.file.as_ref()?;
-        let metadata = file.metadata().ok()?;
+        let descriptor = descriptor(file, &lease.peer)?;
         lease.accepted = true;
-        Some(MappedFile {
-            pid: std::process::id(),
-            fd: file.as_raw_fd(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+        Some(descriptor)
     }
 
     pub(crate) fn release(&mut self, attachment: Uuid, id: Uuid) {
@@ -143,7 +151,8 @@ impl Mappings {
     }
 }
 
-fn sealed_pixels(bytes: &[u8]) -> io::Result<File> {
+#[cfg(target_os = "linux")]
+fn sealed_pixels(bytes: &[u8], _: Uuid) -> io::Result<File> {
     // SAFETY: the name is NUL terminated; a successful syscall returns an owned file descriptor.
     let fd = unsafe {
         libc::memfd_create(
@@ -165,6 +174,7 @@ fn sealed_pixels(bytes: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
 fn verified_peer(local: SocketAddr, remote: SocketAddr, proof: &MapProof) -> Option<OwnedFd> {
     if !local.ip().is_loopback() || !remote.ip().is_loopback() || proof.pid == 0 || proof.fd < 0 {
         return None;
@@ -212,6 +222,7 @@ fn verified_peer(local: SocketAddr, remote: SocketAddr, proof: &MapProof) -> Opt
     (owns_socket && !exited(&peer)).then_some(peer)
 }
 
+#[cfg(target_os = "linux")]
 fn exited(peer: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
         fd: peer.as_raw_fd(),
@@ -220,4 +231,15 @@ fn exited(peer: &OwnedFd) -> bool {
     };
     // SAFETY: poll points to a single live descriptor for the duration of the call.
     unsafe { libc::poll(&mut poll, 1, 0) != 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor(file: &File, _: &Peer) -> Option<MappedFile> {
+    let metadata = file.metadata().ok()?;
+    Some(MappedFile {
+        pid: std::process::id(),
+        fd: file.as_raw_fd(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
 }

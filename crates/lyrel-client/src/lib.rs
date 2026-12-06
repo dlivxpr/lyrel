@@ -2,7 +2,10 @@
 
 #[cfg(target_os = "linux")]
 mod image_mapping;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+#[path = "image_mapping_windows.rs"]
+mod image_mapping;
+#[cfg(any(target_os = "linux", windows))]
 pub use image_mapping::ImageMapping;
 mod file_writer;
 mod history;

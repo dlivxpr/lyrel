@@ -73,6 +73,12 @@ impl Graphics {
                     previous
                         .filter(|old| old.generations.contains(&generation))
                         .and_then(|old| old.images.get(&id).cloned())
+                }).or_else(|| {
+                    push.with_local_image(generation, Image::from_mapping)
+                        .ok()
+                        .flatten()
+                        .flatten()
+                        .map(Arc::new)
                 });
                 if image.is_none() {
                     let _ = push.start_image(generation);
@@ -198,6 +204,28 @@ impl Image {
         Self::from_content(client.resource(id).ok()?)
     }
 
+    fn from_mapping(header: lyrel_wire::push::ImageHeader, pixels: &[u8]) -> Option<Self> {
+        let count = header.width.checked_mul(header.height)?;
+        if count == 0 || count.checked_mul(header.channels.into())? != pixels.len() {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(count.checked_mul(4)?);
+        match header.channels {
+            3 => {
+                for &[r, g, b] in pixels.as_chunks::<3>().0 {
+                    bytes.extend([b, g, r, 255]);
+                }
+            }
+            4 => {
+                for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+                    bytes.extend([b, g, r, a]);
+                }
+            }
+            _ => return None,
+        }
+        Self::from_bgra(header.width, header.height, bytes)
+    }
+
     fn from_content(content: ResourceContent) -> Option<Self> {
         let ResourceContent::Pixels {
             width,
@@ -227,6 +255,10 @@ impl Image {
             }
             _ => return None,
         }
+        Self::from_bgra(width, height, bytes)
+    }
+
+    fn from_bgra(width: usize, height: usize, bytes: Vec<u8>) -> Option<Self> {
         let width = width.try_into().ok()?;
         let height = height.try_into().ok()?;
         let rgba = image::RgbaImage::from_raw(width, height, bytes)?;

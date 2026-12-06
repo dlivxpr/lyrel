@@ -494,7 +494,36 @@ impl PushClient {
         Ok(true)
     }
 
-    #[cfg(target_os = "linux")]
+    /// Reads an eligible local image before releasing its mapping. The caller
+    /// can start streaming if the platform or attachment cannot map it.
+    pub fn with_local_image<T>(
+        &mut self,
+        image: ImageRef,
+        read: impl FnOnce(ImageHeader, &[u8]) -> T,
+    ) -> Result<Option<T>> {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if self.download.is_some() {
+                return Ok(None);
+            }
+            let Some(offer) = self.offer_mapping(image)? else {
+                return Ok(None);
+            };
+            let Some(mapping) = self.accept_mapping(offer)? else {
+                return Ok(None);
+            };
+            let image = read(mapping.header(), mapping.pixels());
+            self.release_mapping(mapping)?;
+            Ok(Some(image))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (image, read);
+            Ok(None)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     pub fn offer_mapping(&mut self, image: ImageRef) -> Result<Option<lyrel_wire::push::MapOffer>> {
         if self._tunnel.is_some() {
             return Ok(None);
@@ -508,7 +537,7 @@ impl PushClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn accept_mapping(
         &mut self,
         offer: lyrel_wire::push::MapOffer,
@@ -531,7 +560,7 @@ impl PushClient {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn release_mapping(&mut self, mapping: crate::ImageMapping) -> Result<()> {
         let id = mapping.lease;
         drop(mapping);

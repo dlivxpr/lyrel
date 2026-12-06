@@ -3,7 +3,7 @@ mod cold;
 mod continuity;
 mod grid;
 mod group;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod image_mapping;
 mod image_transfer;
 mod local;
@@ -51,7 +51,7 @@ struct Runtime {
     staged_peak: AtomicUsize,
     transport_peak: Arc<lyrel_transport::QueuePeak>,
     image_bytes: AtomicUsize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
     stopping: AtomicBool,
@@ -745,7 +745,7 @@ fn run() -> Result<()> {
         staged_peak: AtomicUsize::new(0),
         transport_peak: Arc::default(),
         image_bytes: AtomicUsize::new(0),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),
         terminals: Mutex::new(terminals),

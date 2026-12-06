@@ -84,3 +84,26 @@ fn a_long_log_compresses_without_losing_logical_positions() {
         .collect::<String>();
     assert_eq!(grid.history_text(earliest).unwrap(), text.trim_end());
 }
+
+#[test]
+fn image_follows_its_text_through_primary_reflow() {
+    let wide = Size { cols: 12, rows: 8 };
+    let narrow = Size { cols: 6, rows: 8 };
+    let mut grid = Grid::new(wide, 1000);
+    grid.advance(b"abcdefghij\r\nab\x1b_Ga=T,f=32,s=1,v=1,i=31,c=1,r=1,C=1,q=2;EQAA/w==\x1b\\marker");
+    let placement = |grid: &Grid, size| {
+        let rows = grid.rows(size);
+        let resources = grid.resources(size, &rows);
+        let point = &resources.placements[0];
+        let image = grid.image(resources.images[0]).unwrap();
+        assert_eq!(image.pixels(), [17, 0, 0, 255]);
+        (point.row, point.column)
+    };
+    assert_eq!(placement(&grid, wide), (1, 2));
+    grid.resize(narrow);
+    assert_eq!(placement(&grid, narrow), (2, 2));
+    let mut restored = Grid::restore(&grid.checkpoint().unwrap()).unwrap();
+    assert_eq!(placement(&restored, narrow), (2, 2));
+    restored.resize(wide);
+    assert_eq!(placement(&restored, wide), (1, 2));
+}

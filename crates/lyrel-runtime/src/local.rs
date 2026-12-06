@@ -633,6 +633,13 @@ impl Local {
                 return Ok(());
             }
         }
+        #[cfg(feature = "cold-test-hooks")]
+        if self.recovering_to.is_none()
+            && !self.pending.is_empty()
+            && std::env::var_os("LYREL_NEXT_DEFER_QUERY_REPLY").is_some()
+        {
+            return Ok(());
+        }
         if self.recovering_to.is_none() {
             self.flush_replies()?;
         }
@@ -693,6 +700,14 @@ impl Local {
             }
             if self.position != before {
                 self.rev += 1;
+            }
+            #[cfg(feature = "cold-test-hooks")]
+            if self.recovering_to.is_none()
+                && !self.pending.is_empty()
+                && let Some(marker) = std::env::var_os("LYREL_NEXT_DEFER_QUERY_REPLY")
+            {
+                std::fs::write(marker, [])?;
+                return Ok(());
             }
             if self.recovering_to.is_none() {
                 self.flush_replies()?;

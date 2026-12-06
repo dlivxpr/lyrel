@@ -1,5 +1,5 @@
 use lyrel_wire::terminal::{
-    Color, Cursor, HistoryRange, Hyperlink, Row, Size, Style, TerminalModes,
+    Color, Cursor, HistoryRange, Hyperlink, Placement, Row, Size, Style, TerminalModes,
 };
 use rio_vt::ansi::{CursorShape, KeyboardModes};
 use rio_vt::crosswords::pos::{CharsetIndex, StandardCharset};
@@ -58,7 +58,14 @@ impl Screen {
         }
     }
 
-    fn resize(&mut self, size: Size, reflow: bool, history: &mut History, next: &mut u64) {
+    fn resize<'a>(
+        &mut self,
+        size: Size,
+        reflow: bool,
+        history: &mut History,
+        next: &mut u64,
+        placements: impl Iterator<Item = &'a mut Placement>,
+    ) {
         let cols = usize::from(size.cols);
         let rows = usize::from(size.rows);
         let cursor = self.locate(self.caret);
@@ -73,16 +80,32 @@ impl Screen {
             self.lines = retained;
         }
         if reflow && self.lines[0].cells.len() != cols {
+            let first_row = history.first as i64;
+            let old_cols = self.lines[0].cells.len();
+            let end_row = first_row + self.lines.len() as i64;
+            let mut placements: Vec<_> = placements
+                .filter(|p| (first_row..end_row).contains(&p.row) && p.column < old_cols)
+                .collect();
+            placements.sort_unstable_by_key(|p| (p.row, p.column));
+            let mut remaining = placements.as_mut_slice();
             let mut output: Vec<Line> = Vec::new();
             let mut col = 0;
             let mut previous_wrapped = false;
-            for old in self.lines.drain(..) {
+            for (row, old) in self.lines.drain(..).enumerate() {
+                let old_row = first_row + row as i64;
+                let count = remaining.partition_point(|p| p.row == old_row);
+                let (on_row, rest) = remaining.split_at_mut(count);
+                remaining = rest;
                 if !previous_wrapped {
                     output.push(Line::new(cols, old.position, DEFAULT_STYLE.bg));
                     col = 0;
                 }
                 previous_wrapped = old.wrapped;
                 let mut end = old.content_len();
+                if let Some(p) = on_row.last() {
+                    end = end.max(p.column + 1);
+                }
+                let mut on_row = on_row.iter_mut().peekable();
                 for position in [cursor, saved] {
                     if position.anchor == old.position.anchor
                         && position.grapheme >= old.position.grapheme
@@ -111,9 +134,15 @@ impl Screen {
                         output.push(Line::new(cols, position, DEFAULT_STYLE.bg));
                         col = 0;
                     }
+                    let row_index = output.len() - 1;
                     let line = output.last_mut().unwrap();
                     if cols == 1 && kind == Kind::Tail {
                         continue;
+                    }
+                    while on_row.peek().is_some_and(|p| p.column <= i) {
+                        let placement = on_row.next().unwrap();
+                        placement.row = first_row + row_index as i64;
+                        placement.column = col;
                     }
                     line.copy_cell(&old, i, col);
                     col += 1;
@@ -318,11 +347,27 @@ impl Terminal {
 
     pub(crate) fn resize(&mut self, size: Size) {
         let alt = self.alternate();
-        self.screen
-            .resize(size, !alt, &mut self.history, &mut self.next_anchor);
-        if !self.other.lines.is_empty() {
-            self.other
-                .resize(size, alt, &mut self.history, &mut self.next_anchor);
+        let primary = self.graphics.primary_placements(alt);
+        let (primary_screen, alternate_screen) = if alt {
+            (&mut self.other, &mut self.screen)
+        } else {
+            (&mut self.screen, &mut self.other)
+        };
+        primary_screen.resize(
+            size,
+            true,
+            &mut self.history,
+            &mut self.next_anchor,
+            primary,
+        );
+        if !alternate_screen.lines.is_empty() {
+            alternate_screen.resize(
+                size,
+                false,
+                &mut self.history,
+                &mut self.next_anchor,
+                std::iter::empty(),
+            );
         }
         let old_cols = self.tabs.len();
         self.tabs.resize_with(usize::from(size.cols), || false);

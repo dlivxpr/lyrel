@@ -16,6 +16,7 @@ const SIDE: usize = 256;
 #[test]
 #[ignore = "started by the image transport acceptance test"]
 fn image_producer() {
+    #[cfg(unix)]
     assert!(
         std::process::Command::new("stty")
             .args(["raw", "-echo"])
@@ -23,6 +24,20 @@ fn image_producer() {
             .unwrap()
             .success()
     );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        // SAFETY: the test process owns its console input handle.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT);
+            }
+        }
+    }
     let mut output = std::io::stdout().lock();
     let render = |stdout: &mut std::io::StdoutLock<'_>, channel: u8| {
         let pixels = [channel, 0, 0, 255].repeat(SIDE * SIDE);
@@ -117,7 +132,7 @@ fn wait_withdrawal(client: &mut PushClient, id: uuid::Uuid) {
     panic!("mapping lease was not withdrawn");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn streamed_images_keep_identity_and_mapping_leases_bound_stalled_observers() {
     let state = fixture_state();

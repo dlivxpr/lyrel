@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use super::*;
 use lyrel_client::{PushClient, PushNotice};
@@ -21,6 +21,7 @@ fn long_line() -> String {
 #[test]
 #[ignore = "started inside the isolated PTY by the cold history tests"]
 fn foreground() {
+    #[cfg(unix)]
     assert!(
         Command::new("stty")
             .args(["raw", "-echo"])
@@ -28,6 +29,20 @@ fn foreground() {
             .unwrap()
             .success()
     );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        // SAFETY: the test process owns its console input handle.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT);
+            }
+        }
+    }
     let pid = std::process::id();
     let mut out = std::io::stdout().lock();
     writeln!(out, "ready:{pid}\r").unwrap();
@@ -452,6 +467,101 @@ mod swap {
         client.attach(terminal, WIDE, None).unwrap();
         wait_visible(&mut client, |client| client.screen().is_some());
         client
+    }
+
+    #[test]
+    fn handover_aborts_if_promised_cold_history_becomes_unreadable() {
+        use lyrel_wire::holder::Position;
+
+        let state = fixture_state();
+        let mut source = Runtime(
+            Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
+                .arg(state.path())
+                .env("LYREL_NEXT_COLD_TEST_IDLE_MS", "100")
+                .env("LYREL_NEXT_HANDOVER_TEST_WAIT", "1")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let (mut client, terminal, pid) = open_fixture(state.path(), true);
+        input(&mut client, "records\n");
+        wait_visible(&mut client, |client| client.text().contains("records-done"));
+        let (writer, cold) = until(Duration::from_secs(8), || {
+            let (writer, index) = index(state.path(), terminal);
+            index.map(|index| (writer, index))
+        });
+        assert!(
+            client
+                .find_history(terminal, "log-0020-fixture")
+                .unwrap()
+                .is_some()
+        );
+        let path = state.path().join(cold.pages[0].file_name());
+        let mut coordinator = await_client(state.path());
+        let result = std::thread::scope(|scope| {
+            let handover = scope.spawn(|| coordinator.request(ClientRequest::Handover).unwrap());
+            let (mut wire, _) = holder(state.path(), terminal);
+            until(Duration::from_secs(8), || {
+                wire.send(&Request::Read {
+                    from: Position {
+                        next_needed: u64::MAX,
+                        last_resize: u64::MAX,
+                    },
+                })
+                .unwrap();
+                let Response::Read { evidence, .. } = wire.recv().unwrap() else {
+                    panic!("expected Holder evidence");
+                };
+                evidence.pinned.then_some(())
+            });
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(state.path().join("group-fixture-continue"), []).unwrap();
+            handover.join().unwrap()
+        });
+        let ClientResponse::HandoverBlocked { blockers } = result else {
+            panic!("promised cold history loss must stop handover: {result:?}");
+        };
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].terminal, terminal);
+        assert_eq!(holder(state.path(), terminal).1, writer);
+        input(&mut client, "query\n");
+        wait_visible(&mut client, |client| client.text().contains("reply:1"));
+        assert_eq!(client.screen().unwrap().process, Process::Running { pid });
+        client.request(ClientRequest::Shutdown).unwrap();
+        source.wait();
+    }
+
+    #[test]
+    fn query_reaches_original_process_once_if_source_crashes_after_handover_decision() {
+        let state = fixture_state();
+        let marker = state.path().join("query-queued");
+        let mut source = Runtime(
+            Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
+                .arg(state.path())
+                .env("LYREL_NEXT_DEFER_QUERY_REPLY", &marker)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let (mut client, terminal, pid) = open_fixture(state.path(), false);
+        input(&mut client, "query\n");
+        until(Duration::from_secs(8), || marker.exists().then_some(()));
+        let mut coordinator = await_client(state.path());
+        assert!(matches!(
+            coordinator.request(ClientRequest::Handover).unwrap(),
+            ClientResponse::Transferred { .. }
+        ));
+        let _ = source.0.kill();
+        let _ = source.0.wait().unwrap();
+        let mut successor = start(state.path(), None, false, false);
+        let mut resumed = connect(state.path(), terminal);
+        wait_visible(&mut resumed, |client| client.text().contains("reply:1"));
+        assert_eq!(resumed.screen().unwrap().process, Process::Running { pid });
+        resumed.request(ClientRequest::TakeControl).unwrap();
+        input(&mut resumed, "query\n");
+        wait_visible(&mut resumed, |client| client.text().contains("reply:2"));
+        resumed.request(ClientRequest::Shutdown).unwrap();
+        successor.wait();
     }
 
     #[test]

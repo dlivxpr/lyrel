@@ -64,6 +64,21 @@ impl ColdHistory {
         ColdRows::decode(page, &ciphertext).ok_or_else(damaged)
     }
 
+    pub(crate) fn readable_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.index
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, page)| self.read(page).is_ok().then_some(index))
+    }
+
+    pub(crate) fn page_readable(&self, index: usize) -> bool {
+        self.index
+            .pages
+            .get(index)
+            .is_some_and(|page| self.read(page).is_ok())
+    }
+
     pub(crate) fn earliest(&self) -> Option<Position> {
         self.index
             .pages

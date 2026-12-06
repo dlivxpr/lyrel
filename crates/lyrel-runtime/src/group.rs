@@ -62,6 +62,7 @@ struct Participant {
     verified: Position,
     exception: Option<RecoveryIssue>,
     replay: Option<Replay>,
+    cold_pages: Vec<usize>,
     frozen: bool,
 }
 
@@ -258,6 +259,7 @@ impl Runtime {
                 verified: local.position,
                 exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
                 replay: None,
+                cold_pages: Vec::new(),
                 frozen: false,
             };
             let known_issue = local.recovery_issue.clone();
@@ -274,6 +276,9 @@ impl Runtime {
                     continue;
                 }
                 participant.frozen = true;
+                if let Some(cold) = &local.grid.cold {
+                    participant.cold_pages.extend(cold.readable_pages());
+                }
             }
             let logical = (exact && participant.logical)
                 .then(|| local.logical_checkpoint())
@@ -478,6 +483,33 @@ impl Runtime {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The cold index stays fixed while preparation is active. Check the
+        // pages that were readable at its start before publishing a decision.
+        for participant in &preparation.participants {
+            if participant.cold_pages.is_empty() {
+                continue;
+            }
+            let local = participant.local.lock().unwrap();
+            let available = local.grid.cold.as_ref().is_some_and(|cold| {
+                participant
+                    .cold_pages
+                    .iter()
+                    .all(|&page| cold.page_readable(page))
+            });
+            drop(local);
+            if !available {
+                let evidence = participant.evidence().ok();
+                blockers.push(participant.issue(
+                    RecoveryReason::MissingOutput,
+                    evidence.as_ref(),
+                    None,
+                ));
+            }
+        }
+        if !blockers.is_empty() {
+            return Ok(self.blocked(blockers));
         }
 
         // Keep the current writer until outstanding saves finish. Once the

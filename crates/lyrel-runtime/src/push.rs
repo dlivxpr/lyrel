@@ -254,7 +254,7 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
             }
             result
         });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     runtime.mappings.lock().unwrap().retire(id);
     runtime.release(id, view.as_ref());
     runtime.clients.fetch_sub(1, Ordering::AcqRel);
@@ -272,7 +272,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut committing = None::<(Uuid, Receiver<ClientResponse>)>;
     let mut download = None::<Download<'_>>;
     let mut bulk_due = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
         let mut progressed = false;
@@ -434,7 +434,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         }
                     }
                     Command::OfferMapping { image, proof } => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         let offer = (|| {
                             let view = view.as_ref()?;
                             if !displays.images.contains(&image) {
@@ -454,7 +454,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 .unwrap()
                                 .offer(id, local, remote, proof, image, &data)
                         })();
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         let offer = {
                             let _ = (image, proof);
                             None
@@ -462,16 +462,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         reply = Some(Control::Mapping(offer));
                     }
                     Command::AcceptMapping(lease) => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         let file = runtime.mappings.lock().unwrap().accept(id, lease);
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         let file = None;
                         reply = Some(Control::MappingAccepted { id: lease, file });
                     }
                     Command::Unmap(lease) => {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         runtime.mappings.lock().unwrap().release(id, lease);
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         let _ = lease;
                     }
                     Command::Request(request)
@@ -552,7 +552,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 continue;
             }
             drop(operation.take());
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if Instant::now() >= next_lease_check {
                 next_lease_check = Instant::now() + Duration::from_millis(25);
                 if let Some(lease) = runtime.mappings.lock().unwrap().reap(id) {

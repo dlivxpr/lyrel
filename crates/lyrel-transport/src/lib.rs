@@ -1,5 +1,7 @@
 //! Authenticated loopback transport for Next terminals.
 mod mux;
+#[cfg(windows)]
+pub mod windows_mapping;
 
 pub use mux::{CONNECTION_QUEUE_LIMIT, Mux, QueuePeak};
 

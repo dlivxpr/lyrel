@@ -179,6 +179,7 @@ impl Holder {
         if checkpoint
             .as_ref()
             .is_some_and(|value| !value.valid_for(self.terminal))
+            || (logical.is_some() && !out.rendered.covers(baseline))
             || (!allow_inexact && !out.journal.contains(baseline))
         {
             return Self::error(
@@ -301,6 +302,7 @@ impl Holder {
                     || !index.valid_for(terminal)
                     || !checkpoint.valid_for(terminal)
                     || !out.journal.contains(checkpoint.through)
+                    || !out.rendered.covers(checkpoint.through)
                     || self
                         .recovery
                         .checkpoint
